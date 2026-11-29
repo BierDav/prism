@@ -78,6 +78,9 @@ internal object Pairing {
     private val toResolve = ArrayList<NsdServiceInfo>()
     private var resolving = false
     private var port: Int? = null
+
+    /** The pairing dialog's port, once found: the watch's adb bridge connects the cluster to it (watch/WatchAdb.kt). */
+    internal fun pairingPort(): Int? = port
     private var service: String? = null
     private var pendingCode: String? = null // typed before the port was found; memory only
 

@@ -31,7 +31,7 @@ object Settings {
         "telemetry_url", "telemetry_user", "telemetry_password", "netbird_setup_key", "netbird_management_url",
         "background_restricted", "background_charging_only", "activity_recognition_denied", "hotspot_key",
         "assistant_url", "assistant_api_key", "assistant_model", "dictation_model", "dictation_language", "matrix_homeserver", "matrix_access_token",
-        "call_mac",
+        "call_mac", "watch_name",
     )
 
     /** Sent inside the app after provisioned settings changed. */
@@ -148,9 +148,24 @@ object Settings {
     @JvmStatic
     fun rockyPeers(c: Context): String = get(c, "rocky_peers")
 
-    /** This phone's name: the Prism device and the metrics' instance label. */
+    /**
+     * This device's name: the Prism device and the metrics' instance label;
+     * on the owner's watch (watch/Watch.kt) the watch's, which the phone also
+     * answers its approvals and questions as.
+     */
     @JvmStatic
-    fun deviceName(c: Context): String = get(c, "device_name").ifEmpty { "david-pixel" }
+    fun deviceName(c: Context): String = get(c, "device_name").ifEmpty {
+        if (at.quickme.prism.watch.Watch.on(c)) at.quickme.prism.watch.Watch.DEFAULT_NAME else "david-pixel"
+    }
+
+    /**
+     * The paired watch's Prism device (watch/PhoneHub.kt): what the phone
+     * answers the watch's approvals and questions as, and the instance of the
+     * watch's metrics; the workers check its approvals against
+     * devices.<name>.key.
+     */
+    @JvmStatic
+    fun watchName(c: Context): String = get(c, "watch_name").ifEmpty { at.quickme.prism.watch.Watch.DEFAULT_NAME }
 
     /**
      * Prometheus remote write for the phone metrics (android/METRICS.md): the

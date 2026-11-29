@@ -70,6 +70,15 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        if (at.quickme.prism.watch.Watch.on(this)) {
+            // The watch has screens of its own (watch/WatchUi.kt); this is
+            // the launcher's entry only until WatchSide.start switched it.
+            super.onCreate(savedInstanceState)
+            at.quickme.prism.watch.WatchSide.start(this)
+            startActivity(at.quickme.prism.watch.WatchSide.home(this))
+            finish()
+            return
+        }
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         // Recreated, the back stack comes back on its own (HomeNav.Saver).
@@ -85,6 +94,7 @@ class MainActivity : ComponentActivity() {
         Metrics.schedule(this)
         Netbird.start(this)
         Updater.schedule(this)
+        at.quickme.prism.watch.AdbBridge.start(this)
         setContent {
             PrismTheme {
                 Home(request, onRequestDone = { request = null })

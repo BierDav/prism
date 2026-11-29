@@ -119,6 +119,42 @@ the same without the workers, and is the only way to change
 A TV (`--serial <ip>:5555`) gets no `rocky_provisioning`: every replica
 holds all of Prism's data, and a TV only updates Prism.
 
+## Enrolling the watch
+
+The owner's watch (`david-watch`, a Pixel Watch on Wear OS) runs the same APK
+(`android/src/at/quickme/prism/watch/`). It can't have a Device Owner, because
+its setup adds accounts. The phone is its hub: the watch gets no Rocky
+replica, no relay connection of its own and no NetBird. It shows the
+phone's approvals and questions, its button opens Prism's assistant, and it
+sends its battery metrics to the phone.
+
+1. On the watch, turn on Developer options and Wireless debugging (on Wi-Fi,
+   with "Always allow on this network"), and pair this Mac's adb with it
+   (`adb pair <ip>:<port>`, then `adb connect <ip>:<port>`).
+2. Run `prism-phone-enroll --watch --serial <ip>:<port>` (enroll.py
+   `--watch`), with no settings: the phone hands the watch its relay
+   settings and its name over the Data Layer. This installs Prism as its own
+   installer, so its updates need no tap (the watch updates only while it
+   charges), and grants what the Device Owner grants on the phone: DUMP,
+   WRITE_SECURE_SETTINGS, the microphone and notifications. It also puts Prism
+   on the battery allowlist and turns Gemini off for the owner
+   (`pm disable-user com.google.android.wearable.assistant`, undone with
+   `pm enable`), so the watch's button opens Prism's assistant. It prints
+   the watch's key.
+3. Put that key in selfhosted-platform's `prism-config.json` as
+   `devices.david-watch.key`. The watch signs its approvals with it (a
+   StrongBox key, usable only while the watch is unlocked, i.e. on the
+   wrist), and the phone hands them to the workers as `david-watch`.
+4. Pair the cluster's adb key: in Prism on the watch, "Pair with the
+   cluster", then Wireless debugging › Pair new device, and type the code
+   into Prism's notification. The cluster reaches the watch through the
+   phone (`david-pixel` ports 5556-5558, `AdbBridge.kt`), starts the shell
+   server there (battery stats per app) and runs `adb tcpip 5555`. After a
+   reboot the watch turns Wi-Fi on for up to 10 minutes (at the start, and
+   while it charges) until the cluster has done that again. Agents reach it
+   as `adb -s david-watch` (fleet's adb, through shizuku-bootstrap's container
+   "watch").
+
 ## Giving the role up
 
 The main screen's "Release device owner…" ends the role for good. After

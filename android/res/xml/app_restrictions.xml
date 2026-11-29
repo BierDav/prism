@@ -16,6 +16,8 @@
         android:title="@string/rocky_peers" android:description="@string/rocky_peers_about" />
     <restriction android:key="device_name" android:restrictionType="string"
         android:title="@string/device_name" android:description="@string/device_name_about" />
+    <restriction android:key="watch_name" android:restrictionType="string"
+        android:title="@string/watch_name" android:description="@string/watch_name_about" />
     <restriction android:key="telemetry_url" android:restrictionType="string"
         android:title="@string/telemetry_url" android:description="@string/telemetry_url_about" />
     <restriction android:key="telemetry_user" android:restrictionType="string"

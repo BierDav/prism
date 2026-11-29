@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- The watch asks for Wi-Fi for wireless debugging after a reboot (watch/WatchServices.kt). -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- The assistant's voice input (Voice.kt); granted by Prism itself as the Device Owner. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -56,6 +58,8 @@
          (LEANBACK_LAUNCHER below). -->
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
+    <!-- And on the owner's watch (src/at/quickme/prism/watch/Watch.kt). -->
+    <uses-feature android:name="android.hardware.type.watch" android:required="false" />
 
     <!-- An agent's chat opens in T3 Code's app when it is installed (T3Activity.intent). -->
     <queries>
@@ -89,6 +93,10 @@
         android:usesCleartextTraffic="false"
         android:dataExtractionRules="@xml/data_extraction_rules">
 
+        <!-- On the watch: Wear OS's library, there only, and Prism needs no
+             Wear OS app on the phone to run (watch/Watch.kt). -->
+        <uses-library android:name="com.google.android.wearable" android:required="false" />
+        <meta-data android:name="com.google.android.wearable.standalone" android:value="true" />
         <!-- Managed configuration, if an MDM sets it (Settings.kt). -->
         <meta-data android:name="android.content.APP_RESTRICTIONS" android:resource="@xml/app_restrictions" />
 
@@ -276,6 +284,73 @@
             </intent-filter>
         </activity>
 
+        <!-- The watch (watch/): Play services' callbacks on both ends, the
+             watch's screens, its assistant on the watch's button
+             (VOICE_ASSIST; enabled on a watch only, watch/WatchSide.kt), the
+             foreground service of an adb connection through the phone, and
+             Wi-Fi for wireless debugging while charging. -->
+        <service android:name=".watch.HubService" android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.DATA_CHANGED" />
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <action android:name="com.google.android.gms.wearable.CHANNEL_EVENT" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/prism/" />
+            </intent-filter>
+        </service>
+        <activity
+            android:name=".watch.WatchActivity"
+            android:exported="true"
+            android:enabled="false"
+            android:label="Prism"
+            android:theme="@android:style/Theme.DeviceDefault"
+            android:taskAffinity="at.quickme.prism.watch">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity
+            android:name=".watch.WatchApproveActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.DeviceDefault"
+            android:taskAffinity="at.quickme.prism.watch"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:showWhenLocked="false"
+            android:turnScreenOn="true" />
+        <activity
+            android:name=".watch.WatchQuestionActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.DeviceDefault"
+            android:taskAffinity="at.quickme.prism.watch"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop" />
+        <activity
+            android:name=".watch.WatchAssistActivity"
+            android:exported="true"
+            android:enabled="false"
+            android:label="Prism"
+            android:theme="@android:style/Theme.DeviceDefault"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.VOICE_ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+        <service
+            android:name=".watch.WatchAdbService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the owner's adb connection to this watch through the paired phone" />
+        </service>
+        <service
+            android:name=".watch.WatchWifiJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
         <receiver android:name=".BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

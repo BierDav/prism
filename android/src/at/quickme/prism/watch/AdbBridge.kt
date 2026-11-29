@@ -1,0 +1,212 @@
+// The cluster's adb to the watch, through the phone: the watch has no NetBird
+// of its own (WireGuard's keepalives would wake its radio every 25 s) and
+// keeps Wi-Fi off while the phone is near. So the phone listens on its
+// NetBird address and hands each connection to the watch over a Data Layer
+// channel (Bluetooth, or Wi-Fi when Play services picks it for a busy
+// channel), where WatchAdb connects it to the watch's own adbd on loopback:
+//
+//   david-pixel.netbird.cloud:5556  →  the watch's 127.0.0.1:5555 (adbd after `adb tcpip 5555`)
+//   david-pixel.netbird.cloud:5557  →  its wireless-debugging port (TLS; Signal finds it by mDNS)
+//   david-pixel.netbird.cloud:5558  →  its pairing port, while the owner pairs (Pairing.kt)
+//
+// The cluster (shizuku-bootstrap) uses them as it uses the phone's 5555 and
+// wireless-debugging port: the watch's Signal reports "down" on the relay as
+// the phone's does (phone: david-watch), the cluster connects to 5557 (5556
+// once adbd listens on TCP), starts the shell server and runs `adb tcpip
+// 5555`, which holds until the watch reboots. adbd still asks for the
+// cluster's adb key: these ports give no more than the phone's own 5555.
+//
+// Nothing runs while nobody connects: the phone's listeners block in accept,
+// the watch sleeps until a channel opens. While one is open, the watch holds
+// a foreground service (WatchAdbService) so Android doesn't freeze the copy.
+
+package at.quickme.prism.watch
+
+import android.content.Context
+import android.util.Log
+import com.google.android.gms.wearable.ChannelClient
+import com.google.android.gms.wearable.Wearable
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.tasks.await
+import java.io.Closeable
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+
+/** The phone's listeners (see above). */
+object AdbBridge {
+    private const val TAG = "PrismAdbBridge"
+
+    /** The phone's port → the watch's target (WatchAdb.target). */
+    val PORTS: Map<Int, String> = linkedMapOf(5556 to "tcp", 5557 to "tls", 5558 to "pair")
+
+    @Volatile private var started = false
+
+    /** Starts the listeners once per process (phone only; not on a TV, which has no watch). */
+    @JvmStatic
+    @Synchronized
+    fun start(c: Context) {
+        if (started || Watch.on(c) || at.quickme.prism.DeviceKey.tv(c)) return
+        started = true
+        val app = c.applicationContext
+        for ((port, target) in PORTS) {
+            Thread({ listen(app, port, target) }, "prism-adb-bridge-$port").apply { isDaemon = true }.start()
+        }
+    }
+
+    private fun listen(app: Context, port: Int, target: String) {
+        var backoff = 5_000L
+        while (true) {
+            try {
+                ServerSocket().use { server ->
+                    server.reuseAddress = true
+                    server.bind(InetSocketAddress(port))
+                    backoff = 5_000L
+                    while (true) {
+                        val s = server.accept()
+                        // NetBird only: not the Wi-Fi's neighbours, not mobile data.
+                        if (!netbird(s)) {
+                            s.close()
+                            continue
+                        }
+                        Thread({ forward(app, s, target) }, "prism-adb-bridge-$port-conn").apply { isDaemon = true }.start()
+                    }
+                }
+            } catch (e: IOException) {
+                Log.w(TAG, "listening on $port: ${e.message}")
+            }
+            Thread.sleep(backoff)
+            backoff = minOf(backoff * 2, 5 * 60_000L)
+        }
+    }
+
+    /** Whether the connection came in on the phone's NetBird address (100.64.0.0/10). */
+    private fun netbird(s: Socket): Boolean {
+        val a = s.localAddress
+        val b = a.address
+        return a is Inet4Address && (b[0].toInt() and 0xff) == 100 && (b[1].toInt() and 0xc0) == 64
+    }
+
+    private fun forward(app: Context, s: Socket, target: String) {
+        val channels = Wearable.getChannelClient(app)
+        var channel: ChannelClient.Channel? = null
+        try {
+            val (input, output) = runBlocking {
+                val node = phoneSideWatch(app) ?: throw IOException("no watch is connected")
+                val ch = channels.openChannel(node, Watch.ADB + target).await()
+                channel = ch
+                channels.getInputStream(ch).await() to channels.getOutputStream(ch).await()
+            }
+            s.tcpNoDelay = true
+            Log.i(TAG, "${s.remoteSocketAddress} → the watch's $target")
+            splice(s.getInputStream(), s.getOutputStream(), input, output, s, input, output)
+        } catch (e: Exception) {
+            Log.w(TAG, "to the watch's $target: ${e.message}")
+        } finally {
+            closeQuietly(s)
+            channel?.let { ch -> runCatching { runBlocking { channels.close(ch).await() } } }
+        }
+    }
+
+    /** The paired watch, if connected. */
+    private suspend fun phoneSideWatch(app: Context): String? {
+        val nodes = Wearable.getNodeClient(app).connectedNodes.await()
+        return (nodes.firstOrNull { it.isNearby } ?: nodes.firstOrNull())?.id
+    }
+}
+
+/** The watch's end: a channel from the phone to one of its adbd's ports. */
+object WatchAdb {
+    private const val TAG = "PrismWatchAdb"
+
+    /** The port a channel's target means on the watch, if it listens. */
+    private fun port(target: String): Int? = when (target) {
+        "tcp" -> 5555
+        "tls" -> at.quickme.prism.shell.Signal.tlsPort()
+        "pair" -> at.quickme.prism.shell.Pairing.pairingPort()
+        else -> null
+    }
+
+    /** The watch's process started (WatchSide.start): Wi-Fi for wireless debugging while the cluster can't reach adbd. */
+    fun start(c: Context) {
+        WatchWifi.start(c.applicationContext)
+    }
+
+    /** Whether adbd listens on TCP 5555 (`adb tcpip 5555` since the last boot). */
+    fun tcpListening(): Boolean = try {
+        Socket().use { it.connect(InetSocketAddress("127.0.0.1", 5555), 500) }
+        true
+    } catch (e: IOException) {
+        false
+    }
+
+    /** The phone opened a channel (HubService): copies it to and from adbd until either side closes. */
+    fun onChannel(c: Context, channel: ChannelClient.Channel) {
+        val app = c.applicationContext
+        val target = channel.path.removePrefix(Watch.ADB)
+        Thread({ serve(app, channel, target) }, "prism-watch-adb-$target").apply { isDaemon = true }.start()
+    }
+
+    private fun serve(app: Context, channel: ChannelClient.Channel, target: String) {
+        val channels = Wearable.getChannelClient(app)
+        WatchAdbService.opened(app)
+        try {
+            val port = port(target) ?: throw IOException("adbd has no $target port now")
+            val (input, output) = runBlocking {
+                channels.getInputStream(channel).await() to channels.getOutputStream(channel).await()
+            }
+            Socket().use { s ->
+                s.connect(InetSocketAddress("127.0.0.1", port), 5_000)
+                s.tcpNoDelay = true
+                Log.i(TAG, "the phone → adbd's $target ($port)")
+                splice(input, output, s.getInputStream(), s.getOutputStream(), s, input, output)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "the phone → $target: ${e.message}")
+        } finally {
+            runCatching { runBlocking { channels.close(channel).await() } }
+            WatchAdbService.closed(app)
+        }
+    }
+}
+
+/**
+ * Copies [aIn] to [bOut] and [bIn] to [aOut] until one side ends, then closes
+ * [closing] so the other copy ends too.
+ */
+private fun splice(aIn: InputStream, aOut: OutputStream, bIn: InputStream, bOut: OutputStream, vararg closing: Closeable) {
+    val back = Thread({
+        copy(bIn, aOut)
+        closing.forEach(::closeQuietly)
+    }, "prism-adb-splice").apply { isDaemon = true }
+    back.start()
+    copy(aIn, bOut)
+    closing.forEach(::closeQuietly)
+    back.join(5_000)
+}
+
+private fun copy(from: InputStream, to: OutputStream) {
+    val buffer = ByteArray(64 * 1024)
+    try {
+        while (true) {
+            val n = from.read(buffer)
+            if (n < 0) break
+            to.write(buffer, 0, n)
+            to.flush()
+        }
+    } catch (e: IOException) {
+        // The other side closed.
+    }
+}
+
+private fun closeQuietly(c: Closeable) {
+    try {
+        c.close()
+    } catch (e: IOException) {
+        // Already closed.
+    }
+}

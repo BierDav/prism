@@ -4,6 +4,15 @@
 its settings (fleet wraps this as prism-phone-enroll). Without --apk it
 builds the release APK first (build.py, the Kotlin Toolchain).
 
+--watch enrolls the owner's watch (Wear OS, over Wireless debugging) with
+the same APK: no Device Owner (a watch has accounts from its setup), and in
+place of it what the Device Owner gives the phone, granted once over adb:
+Prism as its own installer (its updates need no tap), the microphone and
+notifications, the battery allowlist (starting the adb bridge's foreground
+service from the background), and Gemini switched off for the owner so
+the watch's button opens Prism's assistant (VOICE_ASSIST). The phone hands
+the watch its relay settings itself (src/at/quickme/prism/watch/).
+
   phone-enroll [--apk UNSIGNED.apk --version-code N]
                (--keystore-sops FILE#KEY --keystore-password-sops FILE#KEY
                 | --keystore-file KS.p12 --keystore-password-file F)
@@ -203,7 +212,8 @@ def install(adb, args):
         os.remove(ks)
         subprocess.run(["apksigner", "verify", signed], check=True)
         log("installing %s %d" % (adb.package, args.version_code) + (" over %d" % have if have else ""))
-        adb.run("install", "--no-incremental", "-r", signed)
+        # The watch: Prism as its own installer, so its updates go without a tap (Updater.kt).
+        adb.run("install", "--no-incremental", "-r", *(["-i", adb.package] if args.watch else []), signed)
 
 
 def make_owner(adb):
@@ -233,6 +243,26 @@ def grant(adb):
         if out:
             fail("pm grant %s: %s" % (permission, out))
     log("granted", ", ".join(p.rsplit(".", 1)[1] for p in GRANTS))
+
+
+# The watch's, on top of GRANTS (src/at/quickme/prism/watch/).
+WATCH_GRANTS = ["android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS"]
+# Gemini on the watch: off for the owner (pm disable-user; `pm enable` brings it back).
+WATCH_GEMINI = "com.google.android.wearable.assistant"
+
+
+def watch_setup(adb):
+    for permission in WATCH_GRANTS:
+        out = adb.shell("pm", "grant", adb.package, permission, check=False).strip()
+        if out:
+            fail("pm grant %s: %s" % (permission, out))
+    adb.shell("cmd", "deviceidle", "whitelist", "+" + adb.package)
+    # Prism's watch screens in place of the phone's (also done by the app at its first start).
+    adb.shell("pm", "enable", adb.package + "/" + RELEASE_PACKAGE + ".watch.WatchActivity", check=False)
+    adb.shell("pm", "enable", adb.package + "/" + RELEASE_PACKAGE + ".watch.WatchAssistActivity", check=False)
+    adb.shell("pm", "disable", adb.package + "/" + RELEASE_PACKAGE + ".MainActivity", check=False)
+    out = adb.shell("pm", "disable-user", "--user", "0", WATCH_GEMINI, check=False).strip()
+    log("granted", ", ".join(p.rsplit(".", 1)[1] for p in WATCH_GRANTS) + "; on the battery allowlist; Gemini: " + (out or "?"))
 
 
 def provision(adb, settings):
@@ -296,7 +326,10 @@ def main():
     p.add_argument("--secret", action="append", default=[], metavar="NAME=FILE#KEY")
     p.add_argument("--serial")
     p.add_argument("--settings-only", action="store_true", help="only write the settings (rotation)")
+    p.add_argument("--watch", action="store_true", help="the owner's watch (Wear OS): no Device Owner; the watch's grants")
     args = p.parse_args()
+    if args.watch:
+        args.no_owner = True
     if not args.settings_only and not (
             (args.keystore_sops and args.keystore_password_sops) or (args.keystore_file and args.keystore_password_file)):
         p.error("installing needs --keystore-sops and --keystore-password-sops, or --keystore-file and --keystore-password-file")
@@ -329,6 +362,8 @@ def main():
     if installed_version(adb) == 0:
         fail("%s is not installed on the phone" % adb.package)
     grant(adb)
+    if args.watch:
+        watch_setup(adb)
     s = provision(adb, settings)
 
     print()
@@ -340,7 +375,7 @@ def main():
         # approvals; a TV updates without one (GET /v1/android/release).
         print("A TV: no entry in prism-config.json (a device key there could accept approvals).")
     elif s.get("publicKey"):
-        device = settings.get("device_name") or "david-pixel"
+        device = settings.get("device_name") or ("david-watch" if args.watch else "david-pixel")
         print("The device key (devices.%s.key in selfhosted-platform's prism-config.json, which the workers read):"
               % device)
         print("  " + s["publicKey"])

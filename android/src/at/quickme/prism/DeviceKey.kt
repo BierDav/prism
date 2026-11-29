@@ -6,6 +6,12 @@
 // (macos/EnclaveKey.swift); its public key is the phone's device key in the
 // Prism workers' configuration (devices.david-pixel.key), which checks them.
 //
+// The owner's watch (watch/Watch.kt) has no biometrics either: its key signs
+// only while the watch is unlocked (setUnlockedDeviceRequired), which a Pixel
+// Watch is only on the wrist after its PIN or pattern; it locks itself when
+// taken off. Its public key is the watch's device key in the workers'
+// configuration (devices.david-watch.key).
+//
 // A TV has no biometrics: its key signs without one. A TV only
 // updates Prism (Updater, no token) and never gets a Rocky provisioning
 // (rocky_provisioning): every replica holds all of Prism's data, with no
@@ -70,11 +76,12 @@ class DeviceKey private constructor(
             val store = KeyStore.getInstance("AndroidKeyStore")
             store.load(null)
             if (!store.containsAlias(ALIAS)) {
-                val biometric = !tv(c)
+                val watch = at.quickme.prism.watch.Watch.on(c)
+                val biometric = !tv(c) && !watch
                 try {
-                    generate(true, biometric)
+                    generate(true, biometric, unlocked = watch)
                 } catch (e: StrongBoxUnavailableException) {
-                    generate(false, biometric)
+                    generate(false, biometric, unlocked = watch)
                 }
             }
             val entry = store.getEntry(ALIAS, null) as KeyStore.PrivateKeyEntry
@@ -89,7 +96,7 @@ class DeviceKey private constructor(
             return DeviceKey(entry.certificate.publicKey as ECPublicKey, entry.privateKey, strongBox, needsBiometric)
         }
 
-        private fun generate(strongBox: Boolean, biometric: Boolean) {
+        private fun generate(strongBox: Boolean, biometric: Boolean, unlocked: Boolean) {
             val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
             val spec = KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_SIGN)
                 .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
@@ -103,6 +110,8 @@ class DeviceKey private constructor(
                     .setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
                     .setInvalidatedByBiometricEnrollment(true)
             }
+            // The watch's: only while it is unlocked (on the wrist).
+            if (unlocked) spec.setUnlockedDeviceRequired(true)
             generator.initialize(spec.build())
             generator.generateKeyPair()
         }

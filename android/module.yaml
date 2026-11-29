@@ -72,6 +72,13 @@ dependencies:
   - $libs.compose.runtime
   - $libs.compose.ui
   - $libs.compose.foundation
+  # The owner's watch runs this same APK (src/at/quickme/prism/watch): the
+  # Data Layer to and from the phone, and the watch's own screens.
+  - $libs.play.services.wearable
+  - $libs.coroutines.play.services
+  - $libs.wear.compose.material3
+  - $libs.wear.compose.foundation
+  - $libs.wear.input
   # Email sending (SMTP & JMAP) for the assistant's mail tools.
   - $libs.kotlinmailer.core
   - $libs.kotlinmailer.smtp

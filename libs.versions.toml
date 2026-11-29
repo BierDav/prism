@@ -59,3 +59,11 @@ a2ui-compose-runtime = { module = "androidx.a2ui.compose:compose-runtime", versi
 kotlinmailer-core = { module = "at.quickme.kotlinmailer:core", version.ref = "kotlinmailer" }
 kotlinmailer-smtp = { module = "at.quickme.kotlinmailer:smtp", version.ref = "kotlinmailer" }
 kotlinmailer-jmap = { module = "at.quickme.kotlinmailer:jmap", version.ref = "kotlinmailer" }
+# The owner's watch (android/src/at/quickme/prism/watch): Play services'
+# Data Layer between the phone and the watch, Wear Compose for the watch's
+# screens, and Wear's text input (voice, keyboard) for its answers.
+play-services-wearable = { module = "com.google.android.gms:play-services-wearable", version = "20.0.1" }
+coroutines-play-services = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-play-services", version.ref = "coroutines" }
+wear-compose-material3 = { module = "androidx.wear.compose:compose-material3", version = "1.7.2" }
+wear-compose-foundation = { module = "androidx.wear.compose:compose-foundation", version = "1.7.2" }
+wear-input = { module = "androidx.wear:wear-input", version = "1.2.0" }

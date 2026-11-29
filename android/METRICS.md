@@ -16,6 +16,15 @@ and WireGuard's keepalives woke the modem every 25 s. Every series has `job="pri
 `instance="<device name>"` (managed config `device_name`, default
 `david-pixel`).
 
+**The watch** (`instance="david-watch"`, the phone's `watch_name`) has the
+same series under the same names. The watch takes its readings and its
+batterystats itself (through its own shell server, which the cluster starts
+through the phone), but it sends them to the phone over the Data Layer
+(`watch/WatchSide.kt`), and the phone pushes them with its own credentials.
+So the watch needs no telemetry password and no NetBird. It pushes at most
+hourly while it's off the charger with the screen off, like the phone.
+The phone's background policy and hotspot series aren't there.
+
 **When:** battery readings every 5 minutes, taken while the phone is awake
 anyway for the push connection. Everything is pushed every 15 minutes
 (Android's shortest periodic job) in one request, with each reading at its
