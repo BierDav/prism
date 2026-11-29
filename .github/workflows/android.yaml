@@ -39,8 +39,8 @@ env:
   ANDROID_NDK_VERSION: "29.0.14206865"
   # The Rust libraries the build plugins take from here instead of building
   # them (build-plugins/android-natives, build-plugins/uniffi).
-  PRISM_ANDROID_NATIVES_CACHE: ${{ github.workspace }}/../rust-outputs/natives
-  PRISM_UNIFFI_CACHE: ${{ github.workspace }}/../rust-outputs/uniffi
+  PRISM_ANDROID_NATIVES_CACHE: ${{ github.workspace }}/.rust-outputs/natives
+  PRISM_UNIFFI_CACHE: ${{ github.workspace }}/.rust-outputs/uniffi
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -62,7 +62,7 @@ jobs:
         id: rust-outputs
         uses: actions/cache@v4
         with:
-          path: ${{ github.workspace }}/../rust-outputs
+          path: ${{ github.workspace }}/.rust-outputs
           key: android-rust-outputs-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'uniffi-bindgen/**', 'build-plugins/android-natives/**', 'build-plugins/uniffi/**', 'build-plugins/support/**') }}
 
       - name: Rust toolchain
