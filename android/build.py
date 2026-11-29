@@ -60,11 +60,19 @@ def build(version_code=None, version_name=None):
     try:
         with open(VERSION_FILE, "w") as f:
             f.write(stamped)
-        subprocess.run([os.path.join(ROOT, "kotlin"), "build", "-m", "android", "-v", "release"], cwd=ROOT, check=True)
+        subprocess.run(
+            [os.path.join(ROOT, "kotlin"), "build", "-m", "android", "-v", "release"],
+            cwd=ROOT,
+            stdout=sys.stderr,
+            check=True,
+        )
     finally:
         with open(VERSION_FILE, "w") as f:
             f.write(original)
-    apks = glob.glob(os.path.join(ROOT, "build", "tasks", "_android_buildAndroidRelease", "**", "*.apk"), recursive=True)
+    task_dir = os.path.join(ROOT, "build", "tasks", "_android_buildAndroidRelease")
+    apks = glob.glob(os.path.join(task_dir, "*.apk"))
+    if not apks:
+        apks = glob.glob(os.path.join(task_dir, "**", "*.apk"), recursive=True)
     if len(apks) != 1:
         sys.exit("android-build: expected one release APK, found %s" % (apks or "none"))
     return apks[0], version_code, version_name

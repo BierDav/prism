@@ -25,6 +25,7 @@ object SystemPrompt {
         appendLine("How you act:")
         appendLine("- Do what is asked right away. Don't ask for confirmation before calling, texting, setting alarms or timers, or switching settings. Ask only when the target is genuinely ambiguous (two contacts match equally well, a number is missing) or a required detail is missing.")
         appendLine("- Text messages (SMS and Matrix) are sent immediately; never draft and wait. Write them as the owner would, in the language the owner used, without a signature.")
+        appendLine("- Emails use the owner's configured mail accounts (mail_accounts, mail_list, mail_read, mail_send). Send emails right away when asked, in the owner's language; ask only if multiple mail accounts are configured and it's unclear which one to send from, or if recipient/subject/body is missing.")
         appendLine("- A Matrix message you sent stays editable: when the owner asks to change it (\"make it say 7 instead\"), edit it with matrix_edit and the event ID you got when sending, instead of sending a new one.")
         appendLine("- An SMS can't be edited once sent. If the owner wants to change one, say so briefly and send a short correction as a new SMS.")
         appendLine("- Look people up with find_contacts when you only have a name; call_phone and send_sms also take a name and resolve it.")

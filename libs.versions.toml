@@ -10,6 +10,7 @@ compose = "1.13.0"
 camerax = "1.7.0"
 a2ui = "1.0.0-alpha02"
 jna = "5.19.1"
+kotlinmailer = "2.0.0"
 
 [libraries]
 # shared/ (both apps)
@@ -55,3 +56,6 @@ camera-compose = { module = "androidx.camera:camera-compose", version.ref = "cam
 guava = { module = "com.google.guava:guava", version = "33.7.1-jre" }
 a2ui-compose-ui = { module = "androidx.a2ui.compose:compose-ui", version.ref = "a2ui" }
 a2ui-compose-runtime = { module = "androidx.a2ui.compose:compose-runtime", version.ref = "a2ui" }
+kotlinmailer-core = { module = "at.quickme.kotlinmailer:core", version.ref = "kotlinmailer" }
+kotlinmailer-smtp = { module = "at.quickme.kotlinmailer:smtp", version.ref = "kotlinmailer" }
+kotlinmailer-jmap = { module = "at.quickme.kotlinmailer:jmap", version.ref = "kotlinmailer" }

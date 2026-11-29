@@ -400,6 +400,95 @@ data class Reasoning(
     val label: String get() = current.ifEmpty { defaultLevel.ifEmpty { "default" } }
 }
 
+/** GET/PUT /v1/settings/mail: mail server accounts synced across devices via Rocky. */
+@Serializable
+data class MailSettings(
+    val accounts: List<MailAccount> = emptyList(),
+)
+
+/** One configured mail account (IMAP/SMTP or JMAP), synced in Rocky's `settings` table. */
+@Serializable
+data class MailAccount(
+    val id: String = "",
+    val label: String = "",
+    val email: String = "",
+    val protocol: String = PROTOCOL_IMAP_SMTP,
+    val imapHost: String = "",
+    val imapPort: Int = 993,
+    val imapTls: String = TLS_IMPLICIT,
+    val smtpHost: String = "",
+    val smtpPort: Int = 465,
+    val smtpTls: String = TLS_IMPLICIT,
+    val jmapUrl: String = "",
+    val username: String = "",
+    val password: String = "",
+    val enabled: Boolean = true,
+) {
+    val displayName: String get() = label.ifBlank { email.ifBlank { "Mail account" } }
+
+    val summary: String get() = when (protocol) {
+        PROTOCOL_JMAP -> listOfNotNull(
+            email.takeIf { it.isNotBlank() },
+            jmapUrl.removePrefix("https://").removePrefix("http://").substringBefore('/').takeIf { it.isNotBlank() }?.let { "JMAP · $it" },
+        ).joinToString(" · ").ifEmpty { "JMAP" }
+        else -> listOfNotNull(
+            email.takeIf { it.isNotBlank() },
+            imapHost.takeIf { it.isNotBlank() }?.let { "$it:$imapPort" },
+            smtpHost.takeIf { it.isNotBlank() }?.let { "$it:$smtpPort" },
+        ).joinToString(" · ").ifEmpty { "IMAP / SMTP" }
+    }
+
+    companion object {
+        const val PROTOCOL_IMAP_SMTP = "imap_smtp"
+        const val PROTOCOL_JMAP = "jmap"
+
+        const val TLS_IMPLICIT = "implicit"
+        const val TLS_STARTTLS = "starttls"
+        const val TLS_NONE = "none"
+
+        fun gmail(id: String): MailAccount = MailAccount(
+            id = id,
+            label = "Gmail",
+            protocol = PROTOCOL_IMAP_SMTP,
+            imapHost = "imap.gmail.com",
+            imapPort = 993,
+            imapTls = TLS_IMPLICIT,
+            smtpHost = "smtp.gmail.com",
+            smtpPort = 465,
+            smtpTls = TLS_IMPLICIT,
+        )
+
+        fun world4you(id: String): MailAccount = MailAccount(
+            id = id,
+            label = "World4You",
+            protocol = PROTOCOL_IMAP_SMTP,
+            imapHost = "imap.world4you.com",
+            imapPort = 993,
+            imapTls = TLS_IMPLICIT,
+            smtpHost = "smtp.world4you.com",
+            smtpPort = 587,
+            smtpTls = TLS_STARTTLS,
+        )
+
+        fun jmap(id: String): MailAccount = MailAccount(
+            id = id,
+            label = "JMAP",
+            protocol = PROTOCOL_JMAP,
+            jmapUrl = "https://",
+        )
+
+        fun custom(id: String): MailAccount = MailAccount(
+            id = id,
+            label = "",
+            protocol = PROTOCOL_IMAP_SMTP,
+            imapPort = 993,
+            imapTls = TLS_IMPLICIT,
+            smtpPort = 587,
+            smtpTls = TLS_STARTTLS,
+        )
+    }
+}
+
 /** GET /v1/placement: placement profiles, available models, actions, roles, policy, and recent moves (docs/placement.md). */
 @Serializable
 data class Placement(

@@ -72,6 +72,10 @@ dependencies:
   - $libs.compose.runtime
   - $libs.compose.ui
   - $libs.compose.foundation
+  # Email sending (SMTP & JMAP) for the assistant's mail tools.
+  - $libs.kotlinmailer.core
+  - $libs.kotlinmailer.smtp
+  - $libs.kotlinmailer.jmap
 
 settings:
   android:
