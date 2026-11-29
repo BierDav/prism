@@ -184,6 +184,11 @@ pub struct FakeT3 {
     pub stalled: Arc<std::sync::atomic::AtomicBool>,
     /// `t3_thread_interrupt` calls, as sent.
     pub interrupts: Arc<Mutex<Vec<Value>>>,
+    /// More threads `t3_thread_list` lists, as T3 lists them (`status`
+    /// filtered by the call's `statuses`), newest change first.
+    pub listed: Arc<Mutex<Vec<Value>>>,
+    /// What `t3_thread_read` answers per thread.
+    pub reads: Arc<Mutex<BTreeMap<String, Value>>>,
 }
 
 impl FakeT3 {
@@ -239,14 +244,36 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
         }]}),
         "t3_environment_links" => json!({"links": []}),
         "t3_thread_list" => {
-            let threads: Vec<Value> = f
-                .pending
-                .lock()
-                .expect("pending")
-                .keys()
-                .map(|t| json!({"threadId": t, "title": format!("Thread {t}"), "link": format!("t3-thread://v2/threads/env/{t}")}))
-                .collect();
+            let statuses: Vec<&str> = args["statuses"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let mut threads: Vec<Value> = if statuses.contains(&"running") {
+                f.pending
+                    .lock()
+                    .expect("pending")
+                    .keys()
+                    .map(|t| json!({"threadId": t, "title": format!("Thread {t}"), "link": format!("t3-thread://v2/threads/env/{t}")}))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            threads.extend(
+                f.listed
+                    .lock()
+                    .expect("listed")
+                    .iter()
+                    .filter(|t| statuses.contains(&t["status"].as_str().unwrap_or("")))
+                    .cloned(),
+            );
             json!({"threads": threads})
+        }
+        "t3_thread_read" => {
+            let thread = args["threadId"].as_str().unwrap_or("");
+            match f.reads.lock().expect("reads").get(thread) {
+                Some(read) => read.clone(),
+                None => return tool_error("Thread not found."),
+            }
         }
         "t3_pending_request" => {
             let thread = args["threadId"].as_str().unwrap_or("").to_string();

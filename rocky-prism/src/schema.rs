@@ -2,11 +2,13 @@ use crate::types::PrismError;
 use rocky_sdk::{Affinity, Column, Schema, Table};
 
 /// The schema's version. Version 2 added the assistant's tables; version 3
-/// added `call_requests` for placing outgoing phone calls from a Mac. Both are
+/// added `call_requests` for placing outgoing phone calls from a Mac; version
+/// 4 added `presence` and `thread_finishes` for the phone's notifications of
+/// finished T3 threads while the owner is away from their Macs. All are
 /// additive changes, which the first issuer opening with them publishes as a
 /// `continue` seal and every other replica follows (docs/worker.md,
 /// "Schema changes").
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -540,6 +542,57 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 .column(Column::new("requested_at", Affinity::Integer).required())
                 .column(Column::new("done_at", Affinity::Integer))
                 .column(Column::new("error", Affinity::Text)),
+        )
+        .table(
+            // Whether the owner is at a Mac, one row per Mac, which only that
+            // Mac writes (rocky-prism/src/presence.rs): on every change and
+            // every `PRESENCE_HEARTBEAT_SECS` while present. `last_input_at`
+            // is the Mac's last keyboard or mouse input; `reason` says why it
+            // is or isn't present (`input`, `idle`, `lid`, `sleep`, `locked`,
+            // `display`, `quit`).
+            Table::replayed("presence")
+                .column(Column::new("device", Affinity::Text).required())
+                .column(
+                    Column::new("present", Affinity::Integer)
+                        .required()
+                        .default(false),
+                )
+                .column(Column::new("reason", Affinity::Text).required().default(""))
+                .column(
+                    Column::new("last_input_at", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(Column::new("changed_at", Affinity::Integer).required())
+                .column(Column::new("updated_at", Affinity::Integer).required()),
+        )
+        .table(
+            // The leader's view of every T3 thread it may notify the phone
+            // about, one row per thread (worker/src/threads.rs): `active`
+            // while it runs, `held` once its turn `run_id` ended while the
+            // owner was at a Mac, then `sent`, `seen` (the owner was at a Mac
+            // after it ended) or `skipped`.
+            Table::replayed("thread_finishes")
+                .column(Column::new("thread_id", Affinity::Text).required())
+                .column(
+                    Column::new("environment_id", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("host", Affinity::Text).required().default(""))
+                .column(Column::new("client", Affinity::Text).required().default(""))
+                .column(Column::new("via", Affinity::Text).required().default(""))
+                .column(Column::new("title", Affinity::Text).required().default(""))
+                .column(Column::new("run_id", Affinity::Text).required().default(""))
+                .column(Column::new("state", Affinity::Text).required())
+                .column(Column::new("status", Affinity::Text).required().default(""))
+                .column(Column::new("body", Affinity::Text).required().default(""))
+                .column(
+                    Column::new("finished_at", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(Column::new("updated_at", Affinity::Integer).required()),
         )
         .build()
         .map_err(|err| PrismError::Storage(err.to_string()))

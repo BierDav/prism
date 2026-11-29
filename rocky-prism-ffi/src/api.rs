@@ -496,6 +496,26 @@ impl Api {
                 retrying(|| c.finish_call_request(&id, now_unix(), err.as_deref())).await?;
                 ok(json!({"ok": true}))
             }
+            ("PUT", ["v1", "presence"]) => {
+                // Whether the owner is at this Mac (rocky-prism's presence.rs).
+                let Some(present) = body.get("present").and_then(Value::as_bool) else {
+                    return Err(ApiError::invalid("Say whether the owner is present."));
+                };
+                if self.device.is_empty() {
+                    return Err(ApiError::invalid("This device has no name."));
+                }
+                let reason = str_field(&body, "reason");
+                let now = now_unix();
+                let last_input = body
+                    .get("last_input_at")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .min(now);
+                let c = &self.client;
+                retrying(|| c.report_presence(&self.device, present, &reason, last_input, now))
+                    .await?;
+                ok(json!({"ok": true}))
+            }
             _ => Err(ApiError::not_found()),
         }
     }

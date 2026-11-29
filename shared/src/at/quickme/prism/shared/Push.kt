@@ -30,7 +30,8 @@ import kotlinx.serialization.json.jsonPrimitive
 data class PushMessage(
     val v: Int = 0,
     /** `alert.firing`, `alert.ended`, `agent.started`, `agent.question`, `question.closed`,
-     *  `agent.finished`, `notice`, `app.release`, `app.settings`, `placement.changed`, or something newer. */
+     *  `agent.finished`, `thread.finished`, `notice`, `app.release`, `app.settings`, `placement.changed`,
+     *  or something newer. */
     val type: String = "",
     /** Drop a message whose key was handled ([SeenKeys]). */
     val key: String = "",
@@ -59,6 +60,8 @@ data class PushMessage(
         get() = when (type) {
             "alert.firing", "alert.ended" -> "alert-$alertId"
             "agent.question", "agent.finished", "question.closed" -> "agent-" + agentId.ifEmpty { threadId }.ifEmpty { key }
+            // One per thread: its next turn's replaces the last.
+            "thread.finished" -> "thread-" + threadId.ifEmpty { key }
             else -> key
         }
 

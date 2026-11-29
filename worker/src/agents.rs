@@ -27,7 +27,7 @@ const ACTIVITY_STEP_TEXT: usize = 300;
 const MODEL_SETTING: &str = "model";
 const LAUNCH_PROMPT_PREFIX: &str = "Prism, the owner's alert and operations app, started you.";
 
-fn is_terminal_status(status: &str) -> bool {
+pub(crate) fn is_terminal_status(status: &str) -> bool {
     matches!(
         status,
         "idle" | "completed" | "interrupted" | "failed" | "cancelled" | "rolled_back"

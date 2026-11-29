@@ -37,6 +37,7 @@ object PrismPush {
     const val CHANNEL_ALERTS = "alerts"
     const val CHANNEL_AGENTS = "agents"
     const val CHANNEL_QUIET = "prism-quiet"
+    const val CHANNEL_THREADS = "threads-finished"
 
     private val main = Handler(Looper.getMainLooper())
     private val listeners = ArrayList<Runnable>()
@@ -81,7 +82,9 @@ object PrismPush {
         agents.description = "An agent waits for your answer in T3"
         val quiet = NotificationChannel(CHANNEL_QUIET, "Agent results and notices", NotificationManager.IMPORTANCE_LOW)
         quiet.description = "Finished agent turns and things to do sometime"
-        nm.createNotificationChannels(listOf(critical, alerts, agents, quiet))
+        val threads = NotificationChannel(CHANNEL_THREADS, "Finished threads", NotificationManager.IMPORTANCE_DEFAULT)
+        threads.description = "A T3 thread finished while you were away from your Mac"
+        nm.createNotificationChannels(listOf(critical, alerts, agents, quiet, threads))
     }
 
     /** Drops the connection to make a new one at once (new network, new settings). */
@@ -176,6 +179,24 @@ object PrismPush {
                     tag, 0,
                     builder(c, if (question) CHANNEL_AGENTS else CHANNEL_QUIET, title, text, tap)
                         .setCategory(if (question) Notification.CATEGORY_MESSAGE else Notification.CATEGORY_STATUS).build(),
+                )
+            }
+            "thread.finished" -> {
+                // The leader sends it only while the owner is away from their
+                // Macs (worker/src/threads.rs); tap opens the thread.
+                val open = T3Activity.intent(c, m.host, m.environmentId, m.threadId)
+                val tap = if (open != null) {
+                    PendingIntent.getActivity(c, tag.hashCode(), open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                } else {
+                    home
+                }
+                nm.notify(
+                    tag, 0,
+                    builder(c, CHANNEL_THREADS, title, text, tap)
+                        .setCategory(Notification.CATEGORY_STATUS)
+                        .setWhen(if (m.time > 0) m.time * 1000 else System.currentTimeMillis())
+                        .setShowWhen(true)
+                        .build(),
                 )
             }
             // Ended, or answered here, in T3 or elsewhere: its notification goes.

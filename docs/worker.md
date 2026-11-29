@@ -107,6 +107,11 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   thread via `t3_thread_send`; `kind` `stop`: the agent's run is stopped with
   `t3_thread_interrupt` (`stop: true`), as Go's `StopAgent` did. An agent
   that is not `active` is left alone.
+- `presence(device, present, reason, last_input_at, changed_at, updated_at)`:
+  whether the owner is at each Mac, written by that Mac (`PUT
+  /v1/presence`, docs/prism-api.md "Presence").
+- `thread_finishes(thread_id, environment_id, host, client, via, title, run_id, state, status, body, finished_at, updated_at)`:
+  the T3 threads the leader may tell the phone about ("Finished threads").
 - `agent_activity(agent_id, state, steps_json, updated_at)`: latest steps and
   run state of each agent, refreshed by the leader's agent watcher (which also
   posts `agent.finished` when an agent completes).
@@ -602,6 +607,34 @@ machines those link to, and machines without T3 over SSH from
 `ssh_runners`. Launched fix threads are recorded in `agents` and watched by the
 leader's agent watcher, which updates `agent_activity` and posts
 `agent.finished` when the run completes.
+
+## Finished threads
+
+Every other T3 thread that ends a turn while the owner is away from their
+Macs reaches the phone as `thread.finished` (`worker/src/threads.rs`). Each
+scan (30 seconds) lists the active threads on every T3 Prism reaches once,
+for the question scanner and for this, and keeps a `thread_finishes` row per
+top-level thread: not one of Prism's agents (they post `agent.finished`),
+not a subagent (`parentThreadId`) or delegated work (`delegatedFrom`). A
+watched thread no longer listed active on a T3 that answered has ended its
+turn; so has one of the 20 threads that changed last whose turn the scans
+never saw running, if it ended within five minutes. The leader reads the
+turn's end (`recentRuns[].completedAt`, T3's clock) and final message from
+T3 and holds it. A turn that was interrupted, cancelled or rolled back, or
+whose thread is snoozed, is skipped.
+
+Every leader tick (2 seconds) decides the held turns by the Macs' `presence`
+rows (`rocky_prism::finish_decision`):
+
+- input on any Mac after the turn ended: `seen`, nothing is sent;
+- no Mac present (no row, `present` false, or a row older than 100
+  seconds, as when a Mac slept before its last write synced): sent;
+- otherwise held, and sent after 15 minutes regardless.
+
+So a turn that ends while the owner sits at the Mac waits; if the idle
+minute then runs out without input, the Mac writes `present` false and the
+turn is sent retroactively. A thread that runs again supersedes a turn still
+held. Rows stay a week.
 
 ## Environment
 
