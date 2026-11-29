@@ -266,7 +266,11 @@ spec:
             failureThreshold: 10
           resources:
             requests:
-              cpu: 10m
+              # The CPU share under contention: the Oracle nodes run
+              # ClickHouse at full load, and at 10m every Rocky write took
+              # longer than its 5 s TRANSACTION_TIMEOUT, so the workers
+              # stored nothing and took minutes to catch up after a restart.
+              cpu: 500m
               memory: 256Mi
             limits:
               # A worker can retain a large Rocky history while applying sync.
