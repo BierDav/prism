@@ -277,6 +277,7 @@ class AssistActivity : ComponentActivity(), OverlayWindow {
                     unlock = ::unlock,
                     capture = capture,
                     onExternal = { awaitingResult = it },
+                    fromBuds = active?.fromBuds == true,
                 )
                 }
             }
@@ -442,6 +443,8 @@ private fun Assist(
     capture: PhoneScreenCapture,
     /** A picker or the camera is about to cover the overlay (true), or couldn't (false). */
     onExternal: (Boolean) -> Unit,
+    /** A hold on Pixel Buds opened it (BudsAssistant.kt). */
+    fromBuds: Boolean = false,
 ) {
     // Milliseconds since the overlay appeared, to the glow's end.
     val clock = remember { Animatable(if (reducedMotion) GLOW_MS else 0f) }
@@ -889,6 +892,8 @@ private fun Assist(
             sendError = null
             keyboard?.hide()
             view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+            // Gemini's sound as a spoken request goes out.
+            if (spoken != null) voice.earcons.thinking()
             scope.launch {
                 if (!unlock()) {
                     sendError = "Unlock the phone to send."
@@ -903,6 +908,7 @@ private fun Assist(
         }
         if (sending || reading > 0 || starting != null || leave.isRunning || leave.value > 0f) return
         menuOpen = false
+        if (spoken != null) voice.earcons.thinking()
         agentId?.let { return reply(it, request, files) }
         val model = AgentProfile.model(context)
         val payload = previous?.takeIf { it.target == AUTO && it.text == request && it.model == model && it.attachments == files }
@@ -960,9 +966,9 @@ private fun Assist(
     }
 
     /** Listens, and meanwhile opens the connection to the gateway, so what is heard goes out at once. */
-    fun startListening() {
+    fun startListening(onNothing: (() -> Unit)? = null) {
         session.warm()
-        voice.start(::heard)
+        voice.start(::heard, onNothing, chimed = onNothing != null)
     }
 
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -989,8 +995,10 @@ private fun Assist(
     // Gemini listens as soon as it opens: its mic pulses until speech begins.
     // Not over a kept draft (what it heard would replace and send it), and
     // only with the microphone already allowed (no prompt on every open).
+    // Opened by a hold on Pixel Buds, which chimed for the mic themselves:
+    // if nothing is said, the overlay goes, as Gemini does on headphones.
     LaunchedEffect(Unit) {
-        if (text.isEmpty() && voice.permitted()) startListening()
+        if (text.isEmpty() && voice.permitted()) startListening(if (fromBuds) ::close else null)
     }
 
     fun openThread() {
