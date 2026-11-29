@@ -541,7 +541,8 @@ private fun toolIcon(tool: String): ImageVector = when (tool) {
     Tools.WEATHER -> Icons.Rounded.LocationOn
     Tools.CALL -> Icons.Rounded.Call
     Tools.FIND_CONTACTS -> Icons.Rounded.Person
-    Tools.SEND_SMS, Tools.READ_SMS, Tools.MATRIX_ROOMS, Tools.MATRIX_READ, Tools.MATRIX_SEND, Tools.MATRIX_EDIT -> Icons.Rounded.Email
+    Tools.SEND_SMS, Tools.READ_SMS, Tools.MATRIX_ROOMS, Tools.MATRIX_READ, Tools.MATRIX_SEND, Tools.MATRIX_EDIT,
+    Tools.MAIL_ACCOUNTS, Tools.MAIL_LIST, Tools.MAIL_READ, Tools.MAIL_SEND -> Icons.Rounded.Email
     Tools.ALARM -> Icons.Rounded.Notifications
     Tools.TIMER -> PrismIcons.Clock
     Tools.CALENDAR -> Icons.Rounded.DateRange

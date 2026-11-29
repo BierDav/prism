@@ -210,6 +210,20 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
     suspend fun setReasoning(level: String): ModelSettings =
         decode(send("PUT", "/v1/settings/reasoning", buildJsonObject { put("level", level) }), ModelSettings.serializer())
 
+    // --- Mail accounts ---
+
+    /** GET /v1/settings/mail: mail server accounts synced via Rocky. */
+    @Throws(Exception::class)
+    suspend fun mailSettings(): MailSettings = decode(send("GET", "/v1/settings/mail"), MailSettings.serializer())
+
+    /** PUT /v1/settings/mail: replaces the synced mail server accounts. */
+    @Throws(Exception::class)
+    suspend fun saveMailSettings(accounts: List<MailAccount>): MailSettings =
+        decode(
+            send("PUT", "/v1/settings/mail", json.encodeToJsonElement(MailSettings.serializer(), MailSettings(accounts))),
+            MailSettings.serializer(),
+        )
+
     // --- The phone's settings ---
 
     /** GET /v1/android/settings: the calling device's published settings, or null when none are. */

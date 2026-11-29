@@ -124,7 +124,7 @@ class AssistantSession(
         val m = matrix.also { matrixClient = it }
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
-            tools = phoneTools(context, capture) + matrixTools(m) + t3Tools(app) + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }),
+            tools = phoneTools(context, capture) + matrixTools(m) + mailTools(app) + t3Tools(app) + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }),
             systemPrompt = {
                 SystemPrompt.build(
                     SystemPrompt.Context(
