@@ -19,6 +19,7 @@ struct ProfilesView: View {
     @State private var entryRowHeights: [String: CGFloat] = [:]
 
     private struct Draft {
+        var id: String = UUID().uuidString.lowercased()
         var original: PlacementProfile?
         var label = ""
         var entries: [PlacementEntry] = []
@@ -186,7 +187,7 @@ struct ProfilesView: View {
                             canMoveUp: index > 0,
                             canMoveDown: index < profiles.count - 1,
                             dragging: dragging,
-                            open: { draft = Draft(original: profile, label: profile.displayLabel, entries: profile.configuredEntries) },
+                            open: { draft = Draft(id: profile.id, original: profile, label: profile.displayLabel, entries: profile.configuredEntries) },
                             moveUp: { reorder(profiles, index, index - 1) },
                             moveDown: { reorder(profiles, index, index + 1) },
                             dragGesture: profileDragGesture(for: profile.id, in: placement.profiles)
@@ -310,7 +311,11 @@ struct ProfilesView: View {
                 Divider()
                 VStack(alignment: .leading, spacing: 10) {
                     TextField("Profile name", text: Binding(
-                        get: { draft?.label ?? "" }, set: { draft?.label = $0 }
+                        get: { draft?.label ?? "" },
+                        set: {
+                            draft?.label = $0
+                            saveDraft()
+                        }
                     ))
                     .textFieldStyle(.roundedBorder)
                     .font(.callout)
@@ -347,6 +352,7 @@ struct ProfilesView: View {
                             ForEach(Array(models.enumerated()), id: \.offset) { _, model in
                                 Button("\(model.displayLabel) · \(model.displayProvider)") {
                                     draft?.entries.append(PlacementEntry.companion.of(model: model))
+                                    saveDraft()
                                 }
                                 .disabled(draft?.entries.contains { $0.instanceId == model.instanceId && $0.model == model.model } == true)
                             }
@@ -356,6 +362,7 @@ struct ProfilesView: View {
                                 ForEach(profiles, id: \.id) { profile in
                                     Button("Profile · \(profile.displayLabel)", systemImage: "square.stack.3d.up") {
                                         draft?.entries.append(PlacementEntry.companion.reference(profile: profile, enabled: true))
+                                        saveDraft()
                                     }
                                 }
                             }
@@ -399,11 +406,6 @@ struct ProfilesView: View {
                                 .controlSize(.mini)
                                 .accessibilityLabel("Saving")
                         }
-                        Button("Cancel") { draft = nil }
-                            .keyboardShortcut(.cancelAction)
-                        Button("Save") { save() }
-                            .keyboardShortcut(.defaultAction)
-                            .disabled(draft?.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
                     }
                 }
                 .padding(14)
@@ -464,6 +466,7 @@ struct ProfilesView: View {
                     entryDragOffset = 0
                     draggedEntryKey = nil
                 }
+                saveDraft()
             }
     }
 
@@ -508,6 +511,7 @@ struct ProfilesView: View {
                     Spacer(minLength: 4)
                     Button(entry.isProfileReference ? "Remove profile" : "Remove model", systemImage: "minus.circle") {
                         self.draft?.entries.remove(at: index)
+                        saveDraft()
                     }
                     .labelStyle(.iconOnly)
                     .buttonStyle(.borderless)
@@ -533,12 +537,21 @@ struct ProfilesView: View {
                     .shadow(color: dragging ? Color.black.opacity(0.18) : .clear, radius: 4, y: 2)
             )
             .contextMenu {
-                Button("Move Up") { self.draft?.entries.swapAt(index, indices[position - 1]) }
+                Button("Move Up") {
+                    self.draft?.entries.swapAt(index, indices[position - 1])
+                    saveDraft()
+                }
                     .disabled(position == 0)
-                Button("Move Down") { self.draft?.entries.swapAt(index, indices[position + 1]) }
+                Button("Move Down") {
+                    self.draft?.entries.swapAt(index, indices[position + 1])
+                    saveDraft()
+                }
                     .disabled(position == indices.count - 1)
                 Divider()
-                Button("Remove", role: .destructive) { self.draft?.entries.remove(at: index) }
+                Button("Remove", role: .destructive) {
+                    self.draft?.entries.remove(at: index)
+                    saveDraft()
+                }
             }
         }
     }
@@ -712,6 +725,7 @@ struct ProfilesView: View {
             provider: entry.provider, reasoning: reasoning ?? entry.reasoning, enabled: enabled ?? entry.enabled,
             sessionShareOfWeekly: entry.sessionShareOfWeekly, state: entry.state,
             reason: entry.reason, runningThreads: entry.runningThreads)
+        saveDraft()
     }
 
     private func reorder(_ profiles: [PlacementProfile], _ index: Int, _ destination: Int) {
@@ -736,24 +750,19 @@ struct ProfilesView: View {
         }
     }
 
-    private func save() {
+    private func saveDraft() {
         guard let draft else { return }
         let label = draft.label.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !label.isEmpty else { return }
-        let id = draft.original?.id ?? UUID().uuidString.lowercased()
+        let id = draft.id
+        let entries = draft.entries
         Task {
             if await store.changeProfiles({ replica in
-                if let original = draft.original {
-                    let latest = try await replica.placement()
-                    guard let current = latest.profiles.first(where: { $0.id == id }),
-                          current.label == original.label,
-                          current.configuredEntries.count == original.configuredEntries.count,
-                          zip(current.configuredEntries, original.configuredEntries).allSatisfy({ sameSettings($0.0, $0.1) })
-                    else { throw ProfileChanged() }
-                }
-                return try await replica.savePlacementProfile(id: id, label: label, entries: draft.entries)
+                try await replica.savePlacementProfile(id: id, label: label, entries: entries)
             }) {
-                self.draft = nil
+                if self.draft?.id == id, let saved = store.placement?.profiles.first(where: { $0.id == id }) {
+                    self.draft?.original = saved
+                }
             }
         }
     }

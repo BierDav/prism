@@ -1,0 +1,286 @@
+// Email tools for the Prism assistant, backed by the Rocky-synced MailAccount
+// settings (Phone tab -> Mail). Sends via BierDav/Kotlinmailer (SMTP & JMAP)
+// and reads IMAP inboxes directly over TLS/STARTTLS.
+
+package at.quickme.prism.assistant
+
+import android.content.Context
+import at.quickme.kotlinmailer.email.emailBuilder
+import at.quickme.kotlinmailer.jmap.jmapMailer
+import at.quickme.kotlinmailer.smtp.smtpMailer
+import at.quickme.prism.PrismApi
+import at.quickme.prism.assistant.core.Args
+import at.quickme.prism.assistant.core.ToolArgumentException
+import at.quickme.prism.assistant.core.Tools
+import at.quickme.prism.shared.MailAccount
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.okhttp.OkHttp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.InetSocketAddress
+import java.net.Socket
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+
+internal fun mailTools(app: Context): List<AssistantTool> {
+    suspend fun enabledAccounts(): List<MailAccount> {
+        if (!PrismApi.enrolled(app)) {
+            throw IllegalStateException("Prism isn't connected to Rocky yet, so mail accounts aren't available.")
+        }
+        return PrismApi.call(app) { mailSettings() }.accounts.filter { it.enabled }
+    }
+
+    suspend fun pickAccount(query: String?): MailAccount {
+        val accounts = enabledAccounts()
+        if (accounts.isEmpty()) {
+            throw IllegalStateException("No mail accounts are configured. Add one in Prism -> Phone -> Mail.")
+        }
+        val q = query?.trim().orEmpty()
+        if (q.isEmpty()) {
+            return accounts.singleOrNull()
+                ?: throw ToolArgumentException(
+                    "Multiple mail accounts are configured: ${accounts.joinToString(", ") { "${it.displayName} (${it.email})" }}. Which one?"
+                )
+        }
+        val exact = accounts.filter {
+            it.id.equals(q, true) || it.label.equals(q, true) || it.email.equals(q, true)
+        }
+        val found = exact.ifEmpty {
+            accounts.filter { it.label.contains(q, true) || it.email.contains(q, true) }
+        }
+        return when {
+            found.isEmpty() -> throw ToolArgumentException("No mail account matches \"$q\". Configured: ${accounts.joinToString(", ") { "${it.displayName} (${it.email})" }}.")
+            found.size > 1 -> throw ToolArgumentException("Several mail accounts match \"$q\": ${found.joinToString(", ") { "${it.displayName} (${it.email})" }}. Which one?")
+            else -> found.single()
+        }
+    }
+
+    return listOf(
+        object : AssistantTool(
+            Tools.MAIL_ACCOUNTS,
+            "List the owner's configured email accounts (synced via Rocky).",
+        ) {
+            override suspend fun run(args: Args): ToolOutput {
+                val accounts = enabledAccounts()
+                if (accounts.isEmpty()) return ToolOutput("No mail accounts are configured yet (Prism -> Phone -> Mail).")
+                return ToolOutput(
+                    accounts.joinToString("\n") { "${it.displayName} <${it.email}> (${it.protocol})" },
+                )
+            }
+        },
+        object : AssistantTool(
+            Tools.MAIL_LIST,
+            "List recent emails in an IMAP inbox, newest first. Optional `query` filters by subject/sender/text.",
+            optional = listOf(
+                stringParam("account", "Account label or email address (optional if only one is configured)"),
+                stringParam("query", "Optional search text (matches subject, sender, or body)"),
+                intParam("limit", "How many emails to list (default 10, max 25)"),
+            ),
+        ) {
+            override suspend fun run(args: Args): ToolOutput {
+                val account = pickAccount(args.optString("account"))
+                if (account.protocol != MailAccount.PROTOCOL_IMAP_SMTP || account.imapHost.isBlank()) {
+                    throw ToolArgumentException("${account.displayName} doesn't have an IMAP server configured for reading.")
+                }
+                val limit = (args.optInt("limit") ?: 10).coerceIn(1, 25)
+                val query = args.optString("query")?.trim()?.takeIf { it.isNotEmpty() }
+                val items = withContext(Dispatchers.IO) { ImapReader.list(account, query, limit) }
+                if (items.isEmpty()) return ToolOutput("No matching emails in ${account.displayName}.")
+                return ToolOutput(
+                    "${account.displayName} (${account.email}), newest first:\n" + items.joinToString("\n") {
+                        "UID ${it.uid} | ${it.date} | From: ${it.from} | Subject: ${it.subject}"
+                    },
+                )
+            }
+        },
+        object : AssistantTool(
+            Tools.MAIL_READ,
+            "Read the full text of an email by its UID (from mail_list).",
+            required = listOf(intParam("uid", "The email UID from mail_list")),
+            optional = listOf(stringParam("account", "Account label or email address (optional if only one is configured)")),
+        ) {
+            override suspend fun run(args: Args): ToolOutput {
+                val account = pickAccount(args.optString("account"))
+                if (account.protocol != MailAccount.PROTOCOL_IMAP_SMTP || account.imapHost.isBlank()) {
+                    throw ToolArgumentException("${account.displayName} doesn't have an IMAP server configured for reading.")
+                }
+                val uid = args.int("uid")
+                val body = withContext(Dispatchers.IO) { ImapReader.read(account, uid) }
+                return ToolOutput(body.take(8000))
+            }
+        },
+        object : AssistantTool(
+            Tools.MAIL_SEND,
+            "Send an email right away using the owner's configured mail account (via Kotlinmailer SMTP or JMAP).",
+            required = listOf(
+                stringParam("to", "Recipient email address"),
+                stringParam("subject", "Email subject"),
+                stringParam("body", "Plain-text email body"),
+            ),
+            optional = listOf(
+                stringParam("account", "Account label or email address to send from (optional if only one is configured)"),
+            ),
+        ) {
+            override suspend fun run(args: Args): ToolOutput {
+                val account = pickAccount(args.optString("account"))
+                val to = args.string("to")
+                val subject = args.string("subject")
+                val body = args.string("body")
+                sendMail(account, to, subject, body)
+                return ToolOutput("Sent email from ${account.email} to $to (Subject: $subject).")
+            }
+        },
+    )
+}
+
+private suspend fun sendMail(account: MailAccount, to: String, subject: String, body: String) {
+    val email = emailBuilder {
+        from(account.email)
+        to(to)
+        this.subject = subject
+        text = body
+    }
+    if (account.protocol == MailAccount.PROTOCOL_JMAP) {
+        if (account.jmapUrl.isBlank()) throw ToolArgumentException("${account.displayName} has no JMAP URL configured.")
+        val http = HttpClient(OkHttp)
+        val mailer = jmapMailer(account.jmapUrl) {
+            httpClient = http
+            if (account.password.isNotBlank()) {
+                bearer(account.password)
+            }
+        }
+        try {
+            mailer.send(email)
+        } finally {
+            mailer.close()
+            http.close()
+        }
+    } else {
+        if (account.smtpHost.isBlank()) throw ToolArgumentException("${account.displayName} has no SMTP host configured.")
+        val user = account.username.ifBlank { account.email }
+        val mailer = smtpMailer(account.smtpHost) {
+            port = account.smtpPort
+            if (user.isNotBlank() && account.password.isNotBlank()) {
+                credentials(user, account.password)
+            }
+        }
+        try {
+            mailer.send(email)
+        } finally {
+            mailer.close()
+        }
+    }
+}
+
+private data class ImapSummary(val uid: Int, val from: String, val subject: String, val date: String)
+
+/** Minimal IMAP4rev1 reader over implicit TLS or STARTTLS for INBOX listing and reading. */
+private object ImapReader {
+    private const val TIMEOUT_MS = 15_000
+
+    fun list(account: MailAccount, query: String?, limit: Int): List<ImapSummary> = connect(account) { conn ->
+        conn.cmd("SELECT INBOX")
+        val searchCmd = if (query != null) {
+            val q = quote(query)
+            "UID SEARCH OR OR SUBJECT $q FROM $q TEXT $q"
+        } else {
+            "UID SEARCH ALL"
+        }
+        val searchLines = conn.cmd(searchCmd)
+        val uids = searchLines
+            .filter { it.startsWith("* SEARCH") }
+            .flatMap { it.removePrefix("* SEARCH").trim().split(Regex("\\s+")) }
+            .mapNotNull { it.toIntOrNull() }
+            .sortedDescending()
+            .take(limit)
+        if (uids.isEmpty()) return@connect emptyList()
+
+        uids.map { uid ->
+            val lines = conn.cmd("UID FETCH $uid (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
+            var from = ""
+            var subject = ""
+            var date = ""
+            for (line in lines) {
+                when {
+                    line.startsWith("From:", true) -> from = line.substringAfter(':').trim()
+                    line.startsWith("Subject:", true) -> subject = line.substringAfter(':').trim()
+                    line.startsWith("Date:", true) -> date = line.substringAfter(':').trim()
+                }
+            }
+            ImapSummary(uid, from.ifEmpty { "(unknown)" }, subject.ifEmpty { "(no subject)" }, date)
+        }
+    }
+
+    fun read(account: MailAccount, uid: Int): String = connect(account) { conn ->
+        conn.cmd("SELECT INBOX")
+        val lines = conn.cmd("UID FETCH $uid (BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)] BODY.PEEK[TEXT])")
+        lines
+            .filterNot { it.startsWith("* $uid FETCH") || it.startsWith("* ") && "FETCH" in it || it == ")" }
+            .joinToString("\n")
+            .trim()
+            .ifEmpty { "(empty message)" }
+    }
+
+    private fun <T> connect(account: MailAccount, block: (Conn) -> T): T {
+        val raw = Socket()
+        raw.connect(InetSocketAddress(account.imapHost, account.imapPort), TIMEOUT_MS)
+        raw.soTimeout = TIMEOUT_MS
+        val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        var socket: Socket = if (account.imapTls == MailAccount.TLS_IMPLICIT) {
+            (sslFactory.createSocket(raw, account.imapHost, account.imapPort, true) as SSLSocket).apply {
+                startHandshake()
+            }
+        } else {
+            raw
+        }
+        var conn = Conn(socket)
+        try {
+            conn.readLine() // server greeting
+            if (account.imapTls == MailAccount.TLS_STARTTLS) {
+                conn.cmd("STARTTLS")
+                socket = (sslFactory.createSocket(socket, account.imapHost, account.imapPort, true) as SSLSocket).apply {
+                    startHandshake()
+                }
+                conn = Conn(socket)
+            }
+            val user = account.username.ifBlank { account.email }
+            conn.cmd("LOGIN ${quote(user)} ${quote(account.password)}")
+            val result = block(conn)
+            runCatching { conn.cmd("LOGOUT") }
+            return result
+        } finally {
+            runCatching { socket.close() }
+        }
+    }
+
+    private fun quote(s: String): String = "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+    private class Conn(socket: Socket) {
+        private val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+        private val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream()))
+        private var tag = 0
+
+        fun readLine(): String = reader.readLine() ?: throw IllegalStateException("IMAP server closed the connection")
+
+        fun cmd(command: String): List<String> {
+            val t = "A${++tag}"
+            writer.write("$t $command\r\n")
+            writer.flush()
+            val out = ArrayList<String>()
+            while (true) {
+                val line = readLine()
+                if (line.startsWith("$t ")) {
+                    if (!line.startsWith("$t OK", ignoreCase = true)) {
+                        throw IllegalStateException("IMAP error: ${line.removePrefix("$t ").trim()}")
+                    }
+                    return out
+                }
+                out.add(line)
+            }
+        }
+    }
+}

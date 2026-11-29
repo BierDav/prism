@@ -173,6 +173,11 @@ fun PhoneTab(padding: PaddingValues) {
                 )
             }
         },
+        mailSettings = {
+            if (PrismApi.enrolled(context)) {
+                MailSettingsSection()
+            }
+        },
         onRelease = {
             if (!Sample.on(context)) Dpc.release(context)
             released++
@@ -190,6 +195,7 @@ internal fun PhoneContent(
     onCheckUpdates: () -> Unit,
     onRelease: () -> Unit,
     placementSettings: @Composable () -> Unit,
+    mailSettings: @Composable () -> Unit = {},
     onShell: () -> Unit = {},
     onHotspot: () -> Unit = {},
 ) {
@@ -230,6 +236,7 @@ internal fun PhoneContent(
             }
         }
         item { placementSettings() }
+        item { mailSettings() }
         item { SectionHeader("Device", Modifier.padding(start = 4.dp, top = 8.dp)) }
         item {
             Panel {
