@@ -590,3 +590,83 @@ async fn finished_requests_and_closed_rows_are_pruned_after_a_week() {
         .collect();
     assert_eq!(open, ["a-closed", "a-open"]);
 }
+
+#[tokio::test]
+async fn presence_keeps_one_row_per_mac_and_when_it_changed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+        .await
+        .expect("open");
+    let now = 1_800_000_000;
+    client
+        .report_presence("david-mb", true, "input", now - 3, now)
+        .await
+        .expect("present");
+    // A heartbeat keeps when it became present.
+    client
+        .report_presence("david-mb", true, "input", now + 25, now + 30)
+        .await
+        .expect("heartbeat");
+    client
+        .report_presence("david-mm", false, "idle", now - 600, now)
+        .await
+        .expect("other mac");
+    let rows = client.list_presence().await.expect("list");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let mb = rows.iter().find(|p| p.device == "david-mb").unwrap();
+    assert!(mb.present && mb.present_at(now + 40));
+    assert_eq!(
+        (mb.changed_at, mb.last_input_at, mb.updated_at),
+        (now, now + 25, now + 30)
+    );
+    assert!(!mb.present_at(now + 30 + rocky_prism::PRESENCE_FRESH_SECS + 1));
+
+    // Going away moves changed_at.
+    client
+        .report_presence("david-mb", false, "lid", now + 25, now + 40)
+        .await
+        .expect("away");
+    let rows = client.list_presence().await.expect("list");
+    let mb = rows.iter().find(|p| p.device == "david-mb").unwrap();
+    assert_eq!(
+        (mb.present, mb.reason.as_str(), mb.changed_at),
+        (false, "lid", now + 40)
+    );
+}
+
+#[tokio::test]
+async fn thread_finishes_are_one_row_per_thread_and_pruned() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+        .await
+        .expect("open");
+    let now = 1_800_000_000;
+    let row = |thread: &str, state: &str, at: i64| rocky_prism::ThreadFinishRow {
+        thread_id: thread.into(),
+        run_id: "r1".into(),
+        state: state.into(),
+        updated_at: at,
+        ..Default::default()
+    };
+    client
+        .save_thread_finish(&row("t1", "active", now))
+        .await
+        .unwrap();
+    client
+        .save_thread_finish(&row("t1", "held", now + 1))
+        .await
+        .unwrap();
+    client
+        .save_thread_finish(&row("t2", "sent", now - 100))
+        .await
+        .unwrap();
+    let all = client.list_thread_finishes(&[]).await.unwrap();
+    assert_eq!(all.len(), 2);
+    let held = client.list_thread_finishes(&["held"]).await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].thread_id, "t1");
+    client.prune_thread_finishes(now - 50).await.unwrap();
+    let all = client.list_thread_finishes(&[]).await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].thread_id, "t1");
+}

@@ -3,29 +3,11 @@
 
 use crate::push::Pusher;
 use crate::t3::T3Hub;
+use crate::threads::SourceThreads;
 use rocky_prism::{Notification, PrismClient, QuestionRow};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ThreadListPage {
-    #[serde(default)]
-    threads: Vec<ThreadListEntry>,
-    next_cursor: Option<i64>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ThreadListEntry {
-    #[serde(default)]
-    thread_id: String,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    link: String,
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,72 +33,35 @@ pub async fn scan_questions(
     pusher: &Pusher,
     now: i64,
 ) -> Result<(), String> {
-    let direct = t3.direct_machines().await;
-    let mut sources: Vec<(String, String, String)> = Vec::new(); // (client, via, host)
-    for m in &direct {
-        sources.push((m.clone(), String::new(), m.clone()));
-    }
-    let mut seen_envs = BTreeSet::new();
-    for m in &direct {
-        if let Ok(links) = t3.environment_links(m).await {
-            for link in links {
-                if link.environment_id.is_empty()
-                    || !seen_envs.insert(link.environment_id.clone())
-                    || (!link.status.is_empty() && link.status != "reachable")
-                {
-                    continue;
-                }
-                let host = t3.link_host(&link.label);
-                sources.push((m.clone(), link.environment_id, host));
-            }
-        }
-    }
+    let listing = crate::threads::list_active(t3).await;
+    scan_listed_questions(client, t3, pusher, &listing, now).await
+}
 
+/// [`scan_questions`] on the active threads already listed
+/// (`crate::threads::list_active`), which the finished-thread tracker reads too.
+pub async fn scan_listed_questions(
+    client: &PrismClient,
+    t3: &T3Hub,
+    pusher: &Pusher,
+    listing: &[SourceThreads],
+    now: i64,
+) -> Result<(), String> {
     let mut seen_questions = BTreeSet::new();
     let mut covered_sources = BTreeSet::new();
     // Threads listed whose questions could not be read: theirs stay open.
     let mut unread_threads = BTreeSet::new();
 
-    for (src_client, via, host) in sources {
-        let mut cursor: Option<i64> = None;
-        let mut threads = Vec::new();
-        let mut ok = true;
-        for _ in 0..20 {
-            let mut args = json!({
-                "allProjects": true,
-                "statuses": ["waiting", "running"],
-                "includeSubagents": true,
-                "limit": 100,
-            });
-            if let Some(c) = cursor {
-                args["cursor"] = json!(c);
-            }
-            match t3.call(&src_client, &via, "t3_thread_list", args).await {
-                Ok(val) => {
-                    let page: ThreadListPage =
-                        serde_json::from_value(val).unwrap_or(ThreadListPage {
-                            threads: Vec::new(),
-                            next_cursor: None,
-                        });
-                    threads.extend(page.threads);
-                    if page.next_cursor.is_none() || page.next_cursor == cursor {
-                        break;
-                    }
-                    cursor = page.next_cursor;
-                }
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if !ok {
+    for src in listing {
+        let Some(threads) = &src.threads else {
             continue;
-        }
+        };
+        let (src_client, via, host) = (&src.client, &src.via, &src.host);
         covered_sources.insert(format!("{src_client}\x00{via}"));
 
         for t in threads {
-            if t.thread_id.is_empty() {
+            // Only a running or waiting thread can ask (an empty status: an
+            // older T3 that listed only those).
+            if t.thread_id.is_empty() || !matches!(t.status.as_str(), "waiting" | "running" | "") {
                 continue;
             }
             let env_id = {
@@ -125,8 +70,8 @@ pub async fn scan_questions(
             };
             let list_val = match t3
                 .call(
-                    &src_client,
-                    &via,
+                    src_client,
+                    via,
                     "t3_pending_request",
                     json!({"action": "list", "threadId": t.thread_id}),
                 )
@@ -149,8 +94,8 @@ pub async fn scan_questions(
                 }
                 let raw = match t3
                     .call(
-                        &src_client,
-                        &via,
+                        src_client,
+                        via,
                         "t3_pending_request",
                         json!({"action": "read", "threadId": t.thread_id, "requestId": req_id}),
                     )

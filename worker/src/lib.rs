@@ -31,4 +31,5 @@ pub mod t3;
 pub mod telemetry;
 #[cfg(test)]
 mod testutil;
+pub mod threads;
 pub mod usage;

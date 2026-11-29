@@ -1,0 +1,823 @@
+//! Finished T3 threads for the phone (`thread.finished`), sent only while the
+//! owner is away from their Macs (rocky-prism's `presence.rs`).
+//!
+//! Every scan lists the active threads on every T3 Prism reaches (the
+//! question scanner reads the same listing) and keeps a `thread_finishes`
+//! row per thread it may tell about: top-level threads that are not Prism's
+//! own agents (those push `agent.finished`), not subagents or delegated
+//! work. A watched thread no longer listed active has ended its turn; so has
+//! one among the last threads to end that the scans never saw running (a
+//! turn shorter than a scan). The leader reads the turn's end and final
+//! message from T3 and holds it; every tick then asks
+//! [`rocky_prism::finish_decision`] whether to send it now, keep holding it
+//! while the owner is at a Mac, or drop it because they used a Mac after it
+//! ended.
+
+use crate::push::Pusher;
+use crate::t3::T3Hub;
+use rocky_prism::{
+    FinishDecision, Notification, PrismClient, THREAD_ACTIVE, THREAD_HELD, THREAD_SEEN,
+    THREAD_SENT, THREAD_SKIPPED, ThreadFinishRow, finish_decision, truncate,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A thread T3 lists as active: running, about to, or waiting for an answer.
+const ACTIVE_STATUSES: [&str; 5] = ["preparing", "queued", "starting", "running", "waiting"];
+/// How a turn that is worth telling about ends.
+const ENDED_STATUSES: [&str; 3] = ["idle", "completed", "failed"];
+/// How many of the threads that ended last a scan looks at for turns it never
+/// saw running.
+const RECENT_LIMIT: usize = 20;
+/// A turn the scans never saw running counts when it ended this recently.
+const RECENT_SECS: i64 = 5 * 60;
+/// A watched thread T3 can't read for this long is forgotten.
+const GIVE_UP_SECS: i64 = 24 * 60 * 60;
+/// How long ended threads' rows stay.
+const KEEP_SECS: i64 = 7 * 24 * 60 * 60;
+const MAX_BODY: usize = 1000;
+
+/// T3 sends `null` for a field it has no value for.
+fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// One thread of `t3_thread_list`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedThread {
+    #[serde(default, deserialize_with = "null_default")]
+    pub thread_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub link: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub latest_run_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub parent_thread_id: String,
+    #[serde(default)]
+    pub delegated_from: Option<Value>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub updated_at: String,
+}
+
+impl ListedThread {
+    /// A thread of its own, which the owner started or an agent made as a
+    /// new top-level thread, not a subagent or delegated work.
+    fn top_level(&self) -> bool {
+        self.parent_thread_id.is_empty() && self.delegated_from.as_ref().is_none_or(Value::is_null)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadListPage {
+    #[serde(default, deserialize_with = "null_default")]
+    threads: Vec<ListedThread>,
+    next_cursor: Option<i64>,
+}
+
+/// One T3 Prism reaches, and what it listed (None: it didn't answer).
+#[derive(Clone, Debug, Default)]
+pub struct SourceThreads {
+    /// The machine whose T3 Prism calls, and the link it calls through.
+    pub client: String,
+    pub via: String,
+    /// The machine the threads run on.
+    pub host: String,
+    pub threads: Option<Vec<ListedThread>>,
+}
+
+impl SourceThreads {
+    fn key(&self) -> String {
+        format!("{}\x00{}", self.client, self.via)
+    }
+
+    /// The thread's environment: from its link, else the link Prism calls through.
+    pub fn environment_of(&self, t: &ListedThread) -> String {
+        let e = environment_from_link(&t.link);
+        if e.is_empty() { self.via.clone() } else { e }
+    }
+}
+
+/// The environment ID in a thread's link (`t3-thread://v2/<env>/<thread>`,
+/// `…/threads/<env>/<thread>`, possibly inside a Markdown link).
+pub fn environment_from_link(link: &str) -> String {
+    for marker in ["t3-thread://v2/", "/threads/"] {
+        if let Some(pos) = link.find(marker) {
+            let rest = &link[pos + marker.len()..];
+            let env = rest.split(['/', ')']).next().unwrap_or("");
+            // `/threads/` names the env only when a thread follows it.
+            if !env.is_empty() && rest.len() > env.len() + 1 {
+                return env.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Every T3 Prism reaches: each machine it has a session with, and each
+/// reachable environment those link.
+pub async fn sources(t3: &T3Hub) -> Vec<SourceThreads> {
+    let direct = t3.direct_machines().await;
+    let mut out: Vec<SourceThreads> = direct
+        .iter()
+        .map(|m| SourceThreads {
+            client: m.clone(),
+            host: m.clone(),
+            ..SourceThreads::default()
+        })
+        .collect();
+    let mut seen_envs = BTreeSet::new();
+    for m in &direct {
+        if let Ok(links) = t3.environment_links(m).await {
+            for link in links {
+                if link.environment_id.is_empty()
+                    || !seen_envs.insert(link.environment_id.clone())
+                    || (!link.status.is_empty() && link.status != "reachable")
+                {
+                    continue;
+                }
+                out.push(SourceThreads {
+                    client: m.clone(),
+                    host: t3.link_host(&link.label),
+                    via: link.environment_id,
+                    threads: None,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Lists `statuses` on one T3, newest change first: all pages, or the
+/// first `limit` threads only.
+async fn list(
+    t3: &T3Hub,
+    src: &SourceThreads,
+    statuses: &[&str],
+    limit: Option<usize>,
+) -> Option<Vec<ListedThread>> {
+    let mut cursor: Option<i64> = None;
+    let mut threads = Vec::new();
+    for _ in 0..20 {
+        let mut args = json!({
+            "allProjects": true,
+            "statuses": statuses,
+            "includeSubagents": true,
+            "limit": limit.unwrap_or(100),
+        });
+        if let Some(c) = cursor {
+            args["cursor"] = json!(c);
+        }
+        let val = t3
+            .call(&src.client, &src.via, "t3_thread_list", args)
+            .await
+            .ok()?;
+        let page: ThreadListPage = serde_json::from_value(val).unwrap_or(ThreadListPage {
+            threads: Vec::new(),
+            next_cursor: None,
+        });
+        threads.extend(page.threads);
+        if limit.is_some() || page.next_cursor.is_none() || page.next_cursor == cursor {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    Some(threads)
+}
+
+/// The active threads on every T3 Prism reaches.
+pub async fn list_active(t3: &T3Hub) -> Vec<SourceThreads> {
+    let mut out = sources(t3).await;
+    for src in &mut out {
+        src.threads = list(t3, src, &ACTIVE_STATUSES, None).await;
+    }
+    out
+}
+
+fn parse_time(text: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|t| t.timestamp())
+}
+
+/// Whether the phone may hear of this thread: top-level, and not one of
+/// Prism's own agents (they push `agent.finished`).
+async fn watched(client: &PrismClient, t: &ListedThread) -> bool {
+    t.top_level()
+        && !t.thread_id.is_empty()
+        && !matches!(client.get_agent(&t.thread_id).await, Ok(Some(_)))
+}
+
+/// Follows every reachable T3's threads in `listing` and holds the turns
+/// that ended for [`deliver_thread_finishes`].
+pub async fn track_thread_finishes(
+    client: &PrismClient,
+    t3: &T3Hub,
+    listing: &[SourceThreads],
+    now: i64,
+) -> Result<(), String> {
+    let rows: BTreeMap<String, ThreadFinishRow> = client
+        .list_thread_finishes(&[])
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|r| (r.thread_id.clone(), r))
+        .collect();
+    let mut active = BTreeSet::new();
+    let mut covered = BTreeSet::new();
+
+    for src in listing {
+        let Some(threads) = &src.threads else {
+            continue;
+        };
+        covered.insert(src.key());
+        for t in threads {
+            if !watched(client, t).await {
+                continue;
+            }
+            active.insert(t.thread_id.clone());
+            let environment_id = src.environment_of(t);
+            if let Some(r) = rows.get(&t.thread_id)
+                && r.state == THREAD_ACTIVE
+                && r.run_id == t.latest_run_id
+                && r.title == t.title
+                && r.client == src.client
+                && r.via == src.via
+                && r.environment_id == environment_id
+            {
+                continue;
+            }
+            // Running again: a turn still held from before is superseded,
+            // its successor's end is what matters.
+            client
+                .save_thread_finish(&ThreadFinishRow {
+                    thread_id: t.thread_id.clone(),
+                    environment_id,
+                    host: src.host.clone(),
+                    client: src.client.clone(),
+                    via: src.via.clone(),
+                    title: t.title.clone(),
+                    run_id: t.latest_run_id.clone(),
+                    state: THREAD_ACTIVE.into(),
+                    updated_at: now,
+                    ..ThreadFinishRow::default()
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    // Watched threads no longer active on a T3 that answered: their turn ended.
+    for row in rows.values() {
+        if row.state != THREAD_ACTIVE
+            || active.contains(&row.thread_id)
+            || !covered.contains(&format!("{}\x00{}", row.client, row.via))
+        {
+            continue;
+        }
+        conclude(client, t3, row.clone(), false, now).await?;
+    }
+
+    // Turns that started and ended between two scans.
+    for src in listing.iter().filter(|s| s.threads.is_some()) {
+        let Some(recent) = list(t3, src, &ENDED_STATUSES, Some(RECENT_LIMIT)).await else {
+            continue;
+        };
+        for t in recent {
+            // Newest change first: the rest is older.
+            if parse_time(&t.updated_at).is_some_and(|at| now - at > RECENT_SECS) {
+                break;
+            }
+            if t.latest_run_id.is_empty() || active.contains(&t.thread_id) {
+                continue;
+            }
+            if let Some(r) = rows.get(&t.thread_id)
+                && (r.state == THREAD_ACTIVE || r.run_id == t.latest_run_id)
+            {
+                continue;
+            }
+            if !watched(client, &t).await {
+                continue;
+            }
+            let row = ThreadFinishRow {
+                thread_id: t.thread_id.clone(),
+                environment_id: src.environment_of(&t),
+                host: src.host.clone(),
+                client: src.client.clone(),
+                via: src.via.clone(),
+                title: t.title.clone(),
+                run_id: t.latest_run_id.clone(),
+                state: THREAD_ACTIVE.into(),
+                updated_at: now,
+                ..ThreadFinishRow::default()
+            };
+            conclude(client, t3, row, true, now).await?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadMeta {
+    #[serde(default, deserialize_with = "null_default")]
+    status: String,
+    #[serde(default, deserialize_with = "null_default")]
+    latest_run_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "null_default")]
+    snoozed: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadRun {
+    #[serde(default, deserialize_with = "null_default")]
+    run_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    completed_at: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadItem {
+    #[serde(default, rename = "type", deserialize_with = "null_default")]
+    kind: String,
+    #[serde(default, deserialize_with = "null_default")]
+    run_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    text: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadRead {
+    #[serde(default, deserialize_with = "null_default")]
+    thread: ReadMeta,
+    #[serde(default, deserialize_with = "null_default")]
+    recent_runs: Vec<ReadRun>,
+    #[serde(default, deserialize_with = "null_default")]
+    items: Vec<ReadItem>,
+}
+
+/// Reads how `row`'s thread ended and holds the turn, or skips it.
+/// `unseen`: the scans never saw it running, so only a recent end counts.
+async fn conclude(
+    client: &PrismClient,
+    t3: &T3Hub,
+    mut row: ThreadFinishRow,
+    unseen: bool,
+    now: i64,
+) -> Result<(), String> {
+    let raw = match t3
+        .call(
+            &row.client,
+            &row.via,
+            "t3_thread_read",
+            json!({
+                "threadId": row.thread_id,
+                "view": "messages",
+                "limit": 10,
+                "maxCharsPerItem": MAX_BODY * 2,
+            }),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(_) if !unseen && now - row.updated_at > GIVE_UP_SECS => {
+            row.state = THREAD_SKIPPED.into();
+            row.updated_at = now;
+            return client
+                .save_thread_finish(&row)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        // Try again next scan.
+        Err(_) => return Ok(()),
+    };
+    let read: ThreadRead = serde_json::from_value(raw).unwrap_or_default();
+    let status = read.thread.status.as_str();
+    if !crate::agents::is_terminal_status(status) {
+        // Between turns, or listed late: the next scan sees.
+        return Ok(());
+    }
+    if !read.thread.latest_run_id.is_empty() {
+        row.run_id = read.thread.latest_run_id.clone();
+    }
+    if !read.thread.title.is_empty() {
+        row.title = read.thread.title.clone();
+    }
+    row.finished_at = read
+        .recent_runs
+        .iter()
+        .find(|r| r.run_id == row.run_id)
+        .and_then(|r| parse_time(&r.completed_at))
+        .map_or(now, |at| at.min(now));
+    row.body = read
+        .items
+        .iter()
+        .rev()
+        .find(|i| i.kind == "assistant_message" && i.run_id == row.run_id)
+        .map(|i| truncate(i.text.trim(), MAX_BODY))
+        .unwrap_or_default();
+    row.status = status.to_string();
+    row.updated_at = now;
+    let stopped = matches!(status, "interrupted" | "cancelled" | "rolled_back");
+    let old = unseen && now - row.finished_at > RECENT_SECS;
+    row.state = if stopped || old || read.thread.snoozed || row.run_id.is_empty() {
+        THREAD_SKIPPED.into()
+    } else {
+        THREAD_HELD.into()
+    };
+    client
+        .save_thread_finish(&row)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The phone's notification of a turn that ended.
+pub fn finished_notification(row: &ThreadFinishRow, now: i64) -> Notification {
+    let title = if row.title.trim().is_empty() {
+        "T3 thread"
+    } else {
+        row.title.trim()
+    };
+    let failed = row.status == "failed";
+    let mut heading = if failed {
+        format!("Failed: {title}")
+    } else {
+        format!("Finished: {title}")
+    };
+    if !row.host.is_empty() {
+        heading = format!("{heading} · {}", row.host);
+    }
+    let body = if row.body.is_empty() {
+        "The thread ended without a final message.".to_string()
+    } else {
+        row.body.clone()
+    };
+    Notification {
+        kind: "thread.finished".into(),
+        key: format!("thread.finished:{}:{}", row.thread_id, row.run_id),
+        time: now,
+        title: heading,
+        body,
+        state: if failed {
+            "failed".into()
+        } else {
+            "finished".into()
+        },
+        host: row.host.clone(),
+        environment_id: row.environment_id.clone(),
+        thread_id: row.thread_id.clone(),
+        ..Notification::default()
+    }
+}
+
+/// Sends, keeps or drops every held turn by the Macs' presence. The leader
+/// runs it every tick, so a Mac going away sends what it held at once.
+pub async fn deliver_thread_finishes(
+    client: &PrismClient,
+    pusher: &Pusher,
+    now: i64,
+) -> Result<(), String> {
+    let held = client
+        .list_thread_finishes(&[THREAD_HELD])
+        .await
+        .map_err(|e| e.to_string())?;
+    if held.is_empty() {
+        return Ok(());
+    }
+    let presence = client.list_presence().await.map_err(|e| e.to_string())?;
+    for mut row in held {
+        let state = match finish_decision(row.finished_at, &presence, now) {
+            FinishDecision::Hold => continue,
+            FinishDecision::Seen => THREAD_SEEN,
+            FinishDecision::Send => {
+                pusher
+                    .deliver(client, &[finished_notification(&row, now)], now)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                THREAD_SENT
+            }
+        };
+        row.state = state.into();
+        row.updated_at = now;
+        client
+            .save_thread_finish(&row)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Forgets threads that ended, or stopped changing, a week ago.
+pub async fn prune_thread_finishes(client: &PrismClient, now: i64) -> Result<(), String> {
+    client
+        .prune_thread_finishes(now - KEEP_SECS)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::testutil::{FakeNtfy, FakeT3, serve};
+    use rocky_prism::{AgentRow, PRESENCE_IDLE_SECS};
+    use std::sync::Arc;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn iso(at: i64) -> String {
+        chrono::DateTime::from_timestamp(at, 0)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    struct Rig {
+        client: PrismClient,
+        t3: FakeT3,
+        hub: T3Hub,
+        ntfy: FakeNtfy,
+        pusher: Pusher,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn rig() -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .unwrap();
+        let t3 = FakeT3::default();
+        let ntfy = FakeNtfy::default();
+        let t3_url = serve(t3.router()).await;
+        let ntfy_url = serve(ntfy.router()).await;
+        let cfg = Arc::new(
+            Config::parse(
+                &json!({"cluster_machine": "david-server",
+                        "machines": {"david-server": {"t3_url": t3_url}}})
+                .to_string(),
+            )
+            .unwrap(),
+        );
+        let secrets: crate::t3::Secrets = Arc::new(|name: &str| match name {
+            "T3_ACCESS_TOKEN" => Some("t3-token".into()),
+            "PRISM_PUSH_TOKEN" => Some("push-token".into()),
+            _ => None,
+        });
+        let hub = T3Hub::new(cfg, Arc::clone(&secrets));
+        let pusher = Pusher::new(&ntfy_url, "prism-test", secrets);
+        Rig {
+            client,
+            t3,
+            hub,
+            ntfy,
+            pusher,
+            _dir: dir,
+        }
+    }
+
+    impl Rig {
+        /// Lists `thread` with `status` and run `run`, changed at `updated`.
+        fn list(&self, thread: &str, status: &str, run: &str, updated: i64, extra: Value) {
+            let mut entry = json!({
+                "threadId": thread, "title": format!("Title {thread}"),
+                "link": format!("[Title](t3-thread://v2/env-mb/{thread})"),
+                "status": status, "latestRunId": run, "parentThreadId": null,
+                "updatedAt": iso(updated),
+            });
+            for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+                entry[k] = v;
+            }
+            let mut listed = self.t3.listed.lock().unwrap();
+            listed.retain(|t| t["threadId"] != thread);
+            listed.insert(0, entry);
+        }
+
+        /// T3's read of `thread`: its run `run` ended `status` at `ended`.
+        fn ended(&self, thread: &str, status: &str, run: &str, ended: i64, message: &str) {
+            self.list(thread, status, run, ended, json!({}));
+            self.t3.reads.lock().unwrap().insert(
+                thread.into(),
+                json!({
+                    "thread": {"threadId": thread, "title": format!("Title {thread}"),
+                               "status": status, "latestRunId": run, "snoozed": false},
+                    "recentRuns": [{"runId": run, "status": status, "completedAt": iso(ended)}],
+                    "items": [
+                        {"type": "user_message", "runId": run, "text": "go"},
+                        {"type": "assistant_message", "runId": run, "text": message},
+                    ],
+                }),
+            );
+        }
+
+        async fn scan(&self, now: i64) {
+            let listing = list_active(&self.hub).await;
+            track_thread_finishes(&self.client, &self.hub, &listing, now)
+                .await
+                .unwrap();
+            deliver_thread_finishes(&self.client, &self.pusher, now)
+                .await
+                .unwrap();
+        }
+
+        async fn tick(&self, now: i64) {
+            deliver_thread_finishes(&self.client, &self.pusher, now)
+                .await
+                .unwrap();
+        }
+
+        async fn mac(&self, present: bool, last_input: i64, now: i64) {
+            let reason = if present { "input" } else { "idle" };
+            self.client
+                .report_presence("david-mb", present, reason, last_input, now)
+                .await
+                .unwrap();
+        }
+
+        fn sent(&self) -> Vec<Value> {
+            self.ntfy
+                .posts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, body)| serde_json::from_str(body["message"].as_str().unwrap()).unwrap())
+                .filter(|m: &Value| m["type"] == "thread.finished")
+                .collect()
+        }
+
+        async fn state(&self, thread: &str) -> String {
+            self.client
+                .list_thread_finishes(&[])
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|r| r.thread_id == thread)
+                .map(|r| r.state)
+                .unwrap_or_default()
+        }
+    }
+
+    #[tokio::test]
+    async fn away_from_every_mac_the_phone_hears_at_once() {
+        let r = rig().await;
+        r.list("t1", "running", "run-1", NOW, json!({}));
+        r.scan(NOW).await;
+        assert_eq!(r.state("t1").await, THREAD_ACTIVE);
+        assert!(r.sent().is_empty());
+
+        r.ended("t1", "completed", "run-1", NOW + 20, "All done.");
+        r.scan(NOW + 30).await;
+        let sent = r.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["title"], "Finished: Title t1 · david-server");
+        assert_eq!(sent[0]["body"], "All done.");
+        assert_eq!(sent[0]["threadId"], "t1");
+        assert_eq!(sent[0]["environmentId"], "env-mb");
+        assert_eq!(sent[0]["host"], "david-server");
+        assert_eq!(r.state("t1").await, THREAD_SENT);
+
+        // Once only.
+        r.scan(NOW + 60).await;
+        assert_eq!(r.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn at_the_mac_it_waits_and_the_idle_minute_sends_it_retroactively() {
+        let r = rig().await;
+        r.mac(true, NOW - 5, NOW).await;
+        r.list("t1", "running", "run-1", NOW, json!({}));
+        r.scan(NOW).await;
+        r.ended("t1", "completed", "run-1", NOW + 20, "Done.");
+        r.scan(NOW + 30).await;
+        assert!(r.sent().is_empty());
+        assert_eq!(r.state("t1").await, THREAD_HELD);
+
+        // A heartbeat without input since: still held.
+        r.mac(true, NOW + 10, NOW + 40).await;
+        r.tick(NOW + 42).await;
+        assert!(r.sent().is_empty());
+
+        // The idle minute runs out with no input after the end: sent now.
+        r.mac(false, NOW + 10, NOW + 10 + PRESENCE_IDLE_SECS).await;
+        r.tick(NOW + 72).await;
+        assert_eq!(r.sent().len(), 1);
+        assert_eq!(r.state("t1").await, THREAD_SENT);
+    }
+
+    #[tokio::test]
+    async fn input_after_the_end_means_the_owner_saw_it() {
+        let r = rig().await;
+        r.mac(true, NOW - 5, NOW).await;
+        r.list("t1", "running", "run-1", NOW, json!({}));
+        r.scan(NOW).await;
+        r.ended("t1", "completed", "run-1", NOW + 20, "Done.");
+        r.scan(NOW + 30).await;
+        assert_eq!(r.state("t1").await, THREAD_HELD);
+
+        r.mac(true, NOW + 25, NOW + 35).await;
+        r.tick(NOW + 36).await;
+        assert_eq!(r.state("t1").await, THREAD_SEEN);
+        // Leaving afterwards sends nothing.
+        r.mac(false, NOW + 25, NOW + 85).await;
+        r.tick(NOW + 90).await;
+        assert!(r.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mac_that_stops_reporting_counts_as_away() {
+        let r = rig().await;
+        r.mac(true, NOW - 5, NOW).await;
+        r.list("t1", "running", "run-1", NOW, json!({}));
+        r.scan(NOW).await;
+        r.ended("t1", "failed", "run-1", NOW + 20, "");
+        r.scan(NOW + 30).await;
+        assert!(r.sent().is_empty());
+        // The lid closed and the Mac slept before its last write synced.
+        r.tick(NOW + 30 + rocky_prism::PRESENCE_FRESH_SECS).await;
+        let sent = r.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["title"], "Failed: Title t1 · david-server");
+        assert_eq!(sent[0]["body"], "The thread ended without a final message.");
+    }
+
+    #[tokio::test]
+    async fn a_turn_shorter_than_a_scan_counts_and_old_ones_dont() {
+        let r = rig().await;
+        r.ended("quick", "completed", "run-3", NOW - 10, "Quick answer.");
+        r.scan(NOW).await;
+        assert_eq!(r.sent().len(), 1);
+        assert_eq!(r.sent()[0]["threadId"], "quick");
+
+        // Changed lately (settled, renamed), but its turn ended long ago.
+        r.ended("old", "completed", "run-9", NOW - 3600, "Old.");
+        r.list("old", "completed", "run-9", NOW + 25, json!({}));
+        r.scan(NOW + 30).await;
+        assert_eq!(r.sent().len(), 1);
+        assert_eq!(r.state("old").await, THREAD_SKIPPED);
+
+        // The quick thread's next short turn counts again.
+        r.ended("quick", "completed", "run-4", NOW + 50, "Again.");
+        r.scan(NOW + 60).await;
+        let sent = r.sent();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1]["body"], "Again.");
+    }
+
+    #[tokio::test]
+    async fn subagents_delegated_work_prism_agents_and_stops_are_left_out() {
+        let r = rig().await;
+        r.client
+            .save_agent(&AgentRow {
+                thread_id: "prism-agent".into(),
+                client: "david-server".into(),
+                state: "active".into(),
+                ..AgentRow::default()
+            })
+            .await
+            .unwrap();
+        r.list("child", "running", "r", NOW, json!({"parentThreadId": "p"}));
+        r.list(
+            "delegated",
+            "running",
+            "r",
+            NOW,
+            json!({"delegatedFrom": {"threadId": "x"}}),
+        );
+        r.list("prism-agent", "running", "r", NOW, json!({}));
+        r.list("stopped", "running", "r", NOW, json!({}));
+        r.scan(NOW).await;
+        assert_eq!(r.state("child").await, "");
+        assert_eq!(r.state("delegated").await, "");
+        assert_eq!(r.state("prism-agent").await, "");
+        assert_eq!(r.state("stopped").await, THREAD_ACTIVE);
+
+        r.ended("stopped", "interrupted", "r", NOW + 10, "");
+        r.scan(NOW + 30).await;
+        assert_eq!(r.state("stopped").await, THREAD_SKIPPED);
+        assert!(r.sent().is_empty());
+    }
+
+    #[test]
+    fn environments_come_from_the_link() {
+        assert_eq!(
+            environment_from_link("[T](t3-thread://v2/b35c/mcp:launch:abc)"),
+            "b35c"
+        );
+        assert_eq!(environment_from_link("https://x/threads/env/t"), "env");
+        assert_eq!(environment_from_link("https://x/threads/"), "");
+        assert_eq!(environment_from_link(""), "");
+    }
+}

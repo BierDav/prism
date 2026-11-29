@@ -271,6 +271,15 @@ thread ID and the machine that runs it), and watches it: every 10 seconds
 while it runs, every 5 minutes after, for three idle days. It records the
 final message of each turn and pushes `agent.finished`.
 
+Any other top-level T3 thread that finishes a turn reaches the phone as
+`thread.finished` ("Finished threads" channel), but only while the owner is
+away from their Macs: each Mac reports whether the owner is at it
+(`macos/Presence.swift`: asleep, screen locked, lid closed outside clamshell
+mode, displays asleep, or a minute without keyboard or mouse input means
+away). A turn that ends while they are at a Mac is held; input after it
+drops it, and the idle minute running out without input sends it then
+(docs/worker.md, "Finished threads").
+
 #### Questions
 
 The question scanner is the one source of agent questions: about every 30
