@@ -951,7 +951,12 @@ private fun Assist(
             return
         }
         text = spoken
-        if (editVoice) editVoice = false else send(spoken)
+        if (editVoice) {
+            editVoice = false
+        } else {
+            voice.earcons.thinking()
+            send(spoken)
+        }
     }
 
     fun listenToEdit() {

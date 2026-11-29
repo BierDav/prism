@@ -52,6 +52,13 @@ private const val END_VOICE_MS = 3000L
 
 @SuppressLint("MissingPermission") // permitted() before anything else
 internal class BudsAssistant(private val context: Context, private val onHold: () -> Unit) {
+    companion object {
+        /** When the buds' last hold was taken (elapsed realtime): their chime opens the mic, not Prism's (Earcons.kt). */
+        @Volatile
+        var lastHold = 0L
+            private set
+    }
+
     private val main = Handler(Looper.getMainLooper())
     private val links = ConcurrentHashMap<String, Link>()
     @Volatile private var running = false
@@ -184,6 +191,7 @@ internal class BudsAssistant(private val context: Context, private val onHold: (
                 val frame = Gsound.read(input) ?: break
                 if (!frame.isHold) continue
                 write(out, Gsound.ACCEPT)
+                lastHold = SystemClock.elapsedRealtime()
                 main.post { if (running) onHold() }
                 main.removeCallbacks(endVoice)
                 main.postDelayed(endVoice, END_VOICE_MS)

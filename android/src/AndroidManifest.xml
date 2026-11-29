@@ -65,6 +65,8 @@
     <queries>
         <package android:name="com.t3tools.t3code" />
         <package android:name="at.quickme.t3chat" />
+        <!-- Gemini's sounds for the assistant's mic, played from the Google app (Earcons.kt). -->
+        <package android:name="com.google.android.googlequicksearchbox" />
         <!-- Google's speech recognizer for the assistant's voice input (Voice.kt). -->
         <intent>
             <action android:name="android.speech.RecognitionService" />
