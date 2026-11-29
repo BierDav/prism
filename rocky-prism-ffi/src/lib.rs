@@ -206,13 +206,9 @@ pub async fn open_provisioned_replica(
         let attachment = device_attachment().await?;
         let network = rocky_sdk::Network::Borrowed(attachment.transport());
         let opened = async {
-            let (client, _) = PrismClient::open_invited_with_peers(
-                directory,
-                provisioning,
-                Some(network),
-                peers,
-            )
-            .await?;
+            let (client, _) =
+                PrismClient::open_invited_with_peers(directory, provisioning, Some(network), peers)
+                    .await?;
             Ok::<_, PrismError>(client)
         }
         .await;

@@ -30,6 +30,7 @@ import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.PrismCatalog
 import at.quickme.prism.assistant.core.Renderer
 import at.quickme.prism.assistant.core.ScreenshotCard
+import at.quickme.prism.assistant.core.SubscriptionCard
 import at.quickme.prism.assistant.core.SettingCard
 import at.quickme.prism.assistant.core.ShowUi
 import at.quickme.prism.assistant.core.Surface
@@ -101,7 +102,7 @@ internal fun a2uiChecks() {
 
     // --- The catalog and its checks ---
     check(PrismCatalog.basic.map { it.name }.containsAll(listOf("Text", "Image", "Icon", "Video", "AudioPlayer", "Row", "Column", "List", "Card", "Tabs", "Divider", "Modal", "Button", "CheckBox", "TextField", "DateTimeInput", "ChoicePicker", "Slider")), "the basic catalog's 18 components")
-    check(PrismCatalog.cards.map { it.name } == listOf("Weather", "Call", "Message", "Thread", "ThreadList", "Alarm", "Timer", "Setting", "Contacts", "Events", "Handoff", "Agents", "Screenshot"), "and the cards")
+    check(PrismCatalog.cards.map { it.name } == listOf("Weather", "Call", "Message", "Thread", "ThreadList", "Alarm", "Timer", "Setting", "Contacts", "Events", "Handoff", "Agents", "Screenshot", "Subscription"), "and the cards")
     check(PrismCatalog.validate(s1).isEmpty(), "a plain surface is valid")
     fun errors(components: String, data: String = "{}") = PrismCatalog.validate(Surface("x", components = Json.parseToJsonElement(components).jsonArray.map { it.jsonObject }, dataModel = obj(data)))
     check(errors("""[{"id":"top","component":"Text","text":"a"}]""").any { "root" in it }, "a surface needs a root")
@@ -149,6 +150,7 @@ internal fun a2uiChecks() {
         HandoffCard("fix it", "r1", "t-1", "prism", "Fix it"),
         AgentsCard(listOf(AgentEntry("t-1", "Fix it", "running"))),
         ScreenshotCard("Screenshot 18:15"),
+        SubscriptionCard("sub-1", "Theo's t3skills", "Tell me when Theo updates t3skills", "*/30 * * * *", "Europe/Vienna", "normal"),
     )
     for (c in cards) {
         val s = CardSurfaces.surface(c, "card")

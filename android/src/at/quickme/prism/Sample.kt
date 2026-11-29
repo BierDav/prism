@@ -22,14 +22,12 @@ import at.quickme.prism.shared.AgentThread
 import at.quickme.prism.shared.Alert
 import at.quickme.prism.shared.Approval
 import at.quickme.prism.shared.ApprovalDetail
-import at.quickme.prism.shared.Decision
 import at.quickme.prism.shared.HostMetrics
 import at.quickme.prism.shared.HostMetricsList
 import at.quickme.prism.shared.Machine
 import at.quickme.prism.shared.Machines
 import at.quickme.prism.shared.ModelChoice
 import at.quickme.prism.shared.ModelSettings
-import at.quickme.prism.shared.Outcome
 import at.quickme.prism.shared.Placement
 import at.quickme.prism.shared.PlacementAccountLimit
 import at.quickme.prism.shared.PlacementActions
@@ -52,6 +50,13 @@ import at.quickme.prism.shared.Question
 import at.quickme.prism.shared.QuestionItem
 import at.quickme.prism.shared.QuestionOption
 import at.quickme.prism.shared.Reasoning
+import at.quickme.prism.shared.Subscription
+import at.quickme.prism.shared.SubscriptionDraft
+import at.quickme.prism.shared.SubscriptionEvent
+import at.quickme.prism.shared.SubscriptionList
+import at.quickme.prism.shared.SubscriptionNotice
+import at.quickme.prism.shared.SubscriptionTest
+import at.quickme.prism.shared.Urgency
 import at.quickme.prism.shared.ThreadLink
 import at.quickme.prism.ui.Health
 import kotlinx.coroutines.delay
@@ -457,6 +462,97 @@ object Sample {
         ),
     ).filter { it.id !in answered }
 
+    // --- Subscriptions ---
+
+    private const val T3SKILLS_SCRIPT = """// Theo's t3skills: notify on every new commit on the default branch.
+const r = fetch("https://api.github.com/repos/t3dotgg/t3skills/commits?per_page=5");
+if (!r.ok) throw new Error("GitHub answered " + r.status);
+const commits = r.json();
+const latest = commits[0].sha;
+if (!first && state.sha && latest !== state.sha) {
+  const seen = commits.findIndex(c => c.sha === state.sha);
+  const fresh = commits.slice(0, seen > 0 ? seen : 1);
+  notify({
+    title: "Theo updated t3skills",
+    body: fresh.map(c => c.commit.message.split("\n")[0]).join("\n"),
+    url: "https://github.com/t3dotgg/t3skills/commits",
+  });
+}
+state.sha = latest;"""
+
+    private const val MAIL_SCRIPT = """// Alexander's offer: ring once it arrives.
+const found = mail.search({ from: "alexander.huber@example.com", subject: "Angebot", since: now - 7 * 86400 });
+state.seen = state.seen || [];
+for (const m of found) {
+  if (state.seen.includes(m.id)) continue;
+  state.seen.push(m.id);
+  if (!first) notify({ title: "Alexander's offer arrived", body: m.subject });
+}
+log("checked " + found.length + " messages");"""
+
+    private const val STATUS_SCRIPT = """// The status page: tell me when an incident opens.
+const r = fetch("https://www.githubstatus.com/api/v2/incidents/unresolved.json");
+if (!r.ok) throw new Error("githubstatus answered " + r.status);
+const open = r.json().incidents.map(i => i.id);
+for (const i of r.json().incidents) {
+  if (!(state.open || []).includes(i.id) && !first) notify({ title: "GitHub: " + i.name, body: i.impact, url: i.shortlink });
+}
+state.open = open;"""
+
+    private fun initialSubscriptions(): List<Subscription> {
+        val now = now()
+        return listOf(
+            Subscription(
+                "sub-t3skills", "Theo's t3skills", "Tell me when Theo updates t3skills", T3SKILLS_SCRIPT, "*/30 * * * *",
+                "Europe/Vienna", Urgency.NORMAL, true, "david-pixel", now - 6 * 86400, now - 6 * 86400,
+                lastRunAt = now - 11 * 60, lastStatus = "ok", lastLog = "", nextRunAt = now + 19 * 60, runs = 287, fired = 3,
+            ),
+            Subscription(
+                "sub-offer", "Alexander's offer", "Ring my phone when Alexander's email with the offer arrives", MAIL_SCRIPT, "*/5 * * * *",
+                "Europe/Vienna", Urgency.RING, true, "david-pixel", now - 2 * 3600, now - 2 * 3600,
+                lastRunAt = now - 3 * 60, lastStatus = "ok", lastLog = "checked 4 messages", nextRunAt = now + 2 * 60, runs = 24,
+            ),
+            Subscription(
+                "sub-status", "GitHub incidents", "Let me know when GitHub has an incident", STATUS_SCRIPT, "0 8-18 * * 1-5",
+                "Europe/Vienna", Urgency.SILENT, true, "david-pixel", now - 20 * 86400, now - 3 * 86400,
+                lastRunAt = now - 40 * 60, lastStatus = "error", lastError = "Error: githubstatus answered 503\n    at <eval> (subscription.js:3)",
+                lastLog = "", nextRunAt = now + 20 * 60, runs = 120, failures = 2, fired = 1,
+            ),
+            Subscription(
+                "sub-weekly", "Paperless backups", "Every Monday, tell me whether the backups ran", "", "0 9 * * 1",
+                "Europe/Vienna", Urgency.URGENT, false, "david-mb", now - 40 * 86400, now - 9 * 86400,
+                lastRunAt = now - 9 * 86400, lastStatus = "ok", runs = 5, fired = 5,
+            ),
+        )
+    }
+
+    private var subscriptions: MutableList<Subscription>? = null
+
+    private fun subscriptionsNow(): MutableList<Subscription> = subscriptions ?: initialSubscriptions().toMutableList().also { subscriptions = it }
+
+    private fun initialEvents(): List<SubscriptionEvent> {
+        val now = now()
+        return listOf(
+            SubscriptionEvent("ev-3", "sub-t3skills", "Theo updated t3skills", "Add the review skill\nFix the README's install line",
+                "https://github.com/t3dotgg/t3skills/commits", Urgency.NORMAL, now - 2 * 3600),
+            SubscriptionEvent("ev-2", "sub-status", "GitHub: Degraded performance for Actions", "minor",
+                "https://stspg.io/abc123", Urgency.SILENT, now - 26 * 3600),
+            SubscriptionEvent("ev-1", "sub-weekly", "Paperless backups ran", "All 3 backups finished on Sunday night.", "",
+                Urgency.URGENT, now - 9 * 86400),
+        )
+    }
+
+    internal fun subscriptionList(): SubscriptionList = SubscriptionList(subscriptionsNow().toList(), initialEvents())
+
+    /** A dry run as the leader would answer it: the script's first line logged, and one notification if it calls notify(). */
+    private fun subscriptionTest(script: String): SubscriptionTest = SubscriptionTest(
+        done = true, ok = "throw" !in script.substringBefore("\n"), logs = listOf("sample mode: the script didn't run"),
+        notifications = if ("notify(" in script) listOf(SubscriptionNotice("Sample notification", "What the script would send", "", "")) else emptyList(),
+        state = buildJsonObject { put("sample", true) }, durationMs = 42,
+    )
+
+    private fun subscriptionId(path: String): String = java.net.URLDecoder.decode(path.split("/")[3], "UTF-8")
+
     /** The Prism API in sample mode: the client the app uses, answered from here. */
     internal val client = PrismClient(
         "https://prism.sample.invalid", { "sample" },
@@ -494,6 +590,39 @@ object Sample {
                         stoppedAgents.add(id)
                         buildJsonObject { put("ok", true) }
                     }
+                }
+                r.method == "GET" && path == "/v1/subscriptions" -> encode(subscriptionList())
+                r.method == "POST" && path == "/v1/subscriptions/test" ->
+                    buildJsonObject { put("test", encode(subscriptionTest(field("script")))) }
+                r.method == "POST" && path == "/v1/subscriptions" -> {
+                    val d = PrismClient.json.decodeFromString(SubscriptionDraft.serializer(), body.toString())
+                    val list = subscriptionsNow()
+                    val old = list.firstOrNull { it.id == d.id }
+                    val saved = (old ?: Subscription(d.id.ifEmpty { "sub-" + java.util.UUID.randomUUID().toString().take(8) }, createdAt = now(), createdBy = "david-pixel"))
+                        .copy(title = d.title, description = d.description, script = d.script, schedule = d.schedule, timezone = d.timezone,
+                            urgency = d.urgency, enabled = d.enabled, updatedAt = now(), nextRunAt = if (d.enabled) now() + 60 else 0)
+                    if (old != null) list[list.indexOf(old)] = saved else list.add(0, saved)
+                    buildJsonObject { put("subscription", encode(saved)) }
+                }
+                r.method == "PUT" && path.startsWith("/v1/subscriptions/") && path.endsWith("/enabled") -> {
+                    val list = subscriptionsNow()
+                    val i = list.indexOfFirst { it.id == subscriptionId(path) }
+                    if (i < 0) null else {
+                        val on = body?.get("enabled")?.jsonPrimitive?.booleanOrNull ?: true
+                        list[i] = list[i].copy(enabled = on, nextRunAt = if (on) now() + 5 * 60 else 0)
+                        buildJsonObject { put("subscription", encode(list[i])) }
+                    }
+                }
+                r.method == "POST" && path.startsWith("/v1/subscriptions/") && path.endsWith("/run") -> {
+                    val list = subscriptionsNow()
+                    val i = list.indexOfFirst { it.id == subscriptionId(path) }
+                    if (i < 0) null else {
+                        list[i] = list[i].copy(lastRunAt = now(), lastStatus = "ok", lastError = "", failures = 0, runs = list[i].runs + 1)
+                        buildJsonObject { put("subscription", encode(list[i])) }
+                    }
+                }
+                r.method == "DELETE" && path.startsWith("/v1/subscriptions/") -> {
+                    if (subscriptionsNow().removeAll { it.id == subscriptionId(path) }) buildJsonObject { put("ok", true) } else null
                 }
                 r.method == "GET" && path == "/v1/questions" -> buildJsonObject { put("questions", encode(questions())) }
                 r.method == "POST" && path.startsWith("/v1/questions/") && path.endsWith("/answer") -> {
@@ -718,14 +847,4 @@ object Sample {
         ShellApps.App("io.github.muntashirakon.AppManager", "App Manager", Protocol.DECISION_NONE, false),
         ShellApps.App("com.example.tracker", "Tracker", Protocol.DECISION_DENIED, false),
     )
-
-    /** The last decisions, for the previews. */
-    internal fun history(): List<Decision> {
-        val now = now()
-        return listOf(
-            Decision(now - 180, Outcome.APPROVED, "Deploy main to the cluster", "david-server"),
-            Decision(now - 1680, Outcome.DENIED, "Delete the CommandLineTools", "david-mb"),
-            Decision(now - 6120, Outcome.EXPIRED, "Rebuild david-nuc-2", "david-nuc-2"),
-        )
-    }
 }

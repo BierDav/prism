@@ -36,6 +36,7 @@ import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.core.HourForecast
 import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.ScreenshotCard
+import at.quickme.prism.assistant.core.SubscriptionCard
 import at.quickme.prism.assistant.core.SettingCard
 import at.quickme.prism.assistant.core.ShowUi
 import at.quickme.prism.assistant.core.ThreadCard
@@ -123,6 +124,11 @@ private fun A2uiAgentsPreview() = CardSurface(
 
 @PartPreviews @Composable
 private fun A2uiScreenshotPreview() = CardSurface(ScreenshotCard("Screenshot 18:15"))
+
+@PartPreviews @Composable
+private fun A2uiSubscriptionPreview() = CardSurface(
+    SubscriptionCard("sub-t3skills", "Theo's t3skills", "Tell me when Theo updates t3skills", "*/30 * * * *", "Europe/Vienna", "normal"),
+)
 
 /** The contact picker the model shows with show_ui when two Annas match. */
 private val PICKER = """

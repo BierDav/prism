@@ -157,7 +157,7 @@ fun segmentShape(index: Int, count: Int): Shape {
 
 /** Shown until the phone has its Rocky provisioning (PrismApi). */
 @Composable
-private fun EnrollCard() {
+internal fun EnrollCard() {
     EmptyState(
         PrismIcons.Fingerprint,
         "Not connected to Prism",

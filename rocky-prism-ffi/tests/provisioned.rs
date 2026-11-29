@@ -46,7 +46,10 @@ async fn provisioned_replicas_sync_through_a_worker() {
     )
     .await
     .expect("worker");
-    let phone_inv = worker.invite(Some("david-pixel")).await.expect("invite phone");
+    let phone_inv = worker
+        .invite(Some("david-pixel"))
+        .await
+        .expect("invite phone");
     let mac_inv = worker.invite(Some("david-mb")).await.expect("invite mac");
 
     let open = |name: &str, invitation: String| {

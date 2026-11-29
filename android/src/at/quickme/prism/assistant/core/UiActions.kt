@@ -30,12 +30,14 @@ object UiActions {
     const val EDIT = "edit_message"
     const val OPEN_EVENT = "open_event"
     const val OPEN_T3 = "open_t3"
+    /** The Subscriptions tab, from a subscription's card. */
+    const val OPEN_SUBSCRIPTIONS = "open_subscriptions"
 
     /** A card's event that becomes a turn: a conversation of a list to read. */
     const val OPEN_THREAD = "open_thread"
 
     /** The events the phone handles itself, when a card's component sends them. */
-    val LOCAL = setOf(CALL, MESSAGE, REPLY, OPEN_ALARMS, OPEN_TIMERS, TOGGLE, EDIT, OPEN_EVENT, OPEN_T3)
+    val LOCAL = setOf(CALL, MESSAGE, REPLY, OPEN_ALARMS, OPEN_TIMERS, TOGGLE, EDIT, OPEN_EVENT, OPEN_T3, OPEN_SUBSCRIPTIONS)
 
     sealed interface Route {
         /** On the phone: [name] with its [context], for the card it came from ([card], when it is the surface's). */
@@ -99,6 +101,7 @@ object UiActions {
             OPEN_TIMERS -> "opened the Clock app's timers from the card of the timer${(r.card as? TimerCard)?.label?.takeIf { it.isNotEmpty() }?.let { " \"$it\"" } ?: ""} (what they changed there, if anything, the phone can't tell)"
             OPEN_EVENT -> "opened the calendar event${c.text("title")?.let { " \"$it\"" } ?: ""}"
             OPEN_T3 -> "opened the T3 agent${c.text("agentId")?.let { " $it" } ?: ""} in T3"
+            OPEN_SUBSCRIPTIONS -> "opened the subscription${c.text("title")?.let { " \"$it\"" } ?: ""} in Prism's Subscriptions tab"
             else -> words(r.name).lowercase() + " on a card"
         }
         return "The owner $what by hand" + (said.trim().takeIf { it.isNotEmpty() }?.let { "; the phone says: \"$it\"" } ?: "") + "."

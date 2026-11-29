@@ -681,3 +681,81 @@ fn register_t3_mcp_pairs_the_workers_only_when_they_want_it() {
     );
     assert_eq!(*t3.revoked.lock().unwrap(), ["s1"]);
 }
+
+#[test]
+fn notify_and_ring_send_one_notification_each() {
+    let (url, seen) = serve(Arc::new(|req: &Seen| {
+        match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/v1/notify") => (
+            202,
+            json!({"machine": "david-mb", "id": "x", "urgency": req.body["urgency"].as_str().filter(|u| !u.is_empty()).unwrap_or("normal")}).to_string(),
+        ),
+        _ => (404, "not found".into()),
+    }
+    }));
+    let e = env(vec![
+        ("PRISM_CLIENT_CONFIG", "".into()),
+        ("PRISM_URL", url),
+        ("PRISM_TOKEN", TOKEN.into()),
+    ]);
+    assert_eq!(
+        dispatch(
+            &s(&[
+                "prism",
+                "ring",
+                "Deploy failed",
+                "nixos-cluster-deploy exited 1"
+            ]),
+            &e
+        ),
+        0
+    );
+    assert_eq!(
+        dispatch(
+            &s(&[
+                "prism",
+                "notify",
+                "--urgency=urgent",
+                "--url",
+                "https://ci.example/run/1",
+                "CI done"
+            ]),
+            &e
+        ),
+        0
+    );
+    assert_eq!(dispatch(&s(&["prism", "notify", "Build done"]), &e), 0);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    let body = |i: usize| {
+        let mut b = seen[i].body.clone();
+        assert!(!b["id"].as_str().unwrap().is_empty());
+        b.as_object_mut().unwrap().remove("id");
+        b
+    };
+    assert_eq!(seen[0].auth, format!("Bearer {TOKEN}"));
+    assert_eq!(
+        body(0),
+        json!({"title": "Deploy failed", "body": "nixos-cluster-deploy exited 1", "url": "", "urgency": "ring"})
+    );
+    assert_eq!(
+        body(1),
+        json!({"title": "CI done", "body": "", "url": "https://ci.example/run/1", "urgency": "urgent"})
+    );
+    assert_eq!(body(2)["urgency"], "");
+    assert_ne!(seen[0].body["id"], seen[1].body["id"]);
+    drop(seen);
+
+    // Usage errors send nothing.
+    assert_eq!(dispatch(&s(&["prism", "notify"]), &e), 2);
+    assert_eq!(
+        dispatch(&s(&["prism", "ring", "--urgency", "silent", "x"]), &e),
+        2
+    );
+    assert_eq!(dispatch(&s(&["prism", "notify", "--loud", "x"]), &e), 2);
+    assert_eq!(dispatch(&s(&["prism", "notify", "a", "b", "c"]), &e), 2);
+    assert_eq!(
+        dispatch(&s(&["prism", "notify", "--urgency", "loud", "x"]), &e),
+        1
+    );
+}

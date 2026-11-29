@@ -249,4 +249,34 @@ object PrismIcons {
             moveTo(12f, 11f); lineTo(12f, 19.5f)
         }
     }
+
+    /** A bell: subscriptions and their notifications. */
+    val Bell = icon("Bell") {
+        stroke {
+            moveTo(6f, 16.5f); lineTo(6f, 11f); curveTo(6f, 7.7f, 8.7f, 5f, 12f, 5f); curveTo(15.3f, 5f, 18f, 7.7f, 18f, 11f)
+            lineTo(18f, 16.5f); lineTo(19.5f, 18f); lineTo(4.5f, 18f); close()
+        }
+        stroke { moveTo(10f, 20.5f); curveTo(10.4f, 21.3f, 11.1f, 21.7f, 12f, 21.7f); curveTo(12.9f, 21.7f, 13.6f, 21.3f, 14f, 20.5f) }
+        stroke { moveTo(12f, 3f); lineTo(12f, 5f) }
+    }
+
+    /** A bell that rings: the ring urgency. */
+    val BellRing = icon("BellRing") {
+        stroke {
+            moveTo(7f, 16.5f); lineTo(7f, 11.5f); curveTo(7f, 8.7f, 9.2f, 6.5f, 12f, 6.5f); curveTo(14.8f, 6.5f, 17f, 8.7f, 17f, 11.5f)
+            lineTo(17f, 16.5f); lineTo(18.5f, 18f); lineTo(5.5f, 18f); close()
+        }
+        stroke { moveTo(10.2f, 20.5f); curveTo(10.6f, 21.2f, 11.2f, 21.6f, 12f, 21.6f); curveTo(12.8f, 21.6f, 13.4f, 21.2f, 13.8f, 20.5f) }
+        stroke(1.7f) { moveTo(4.5f, 5f); curveTo(3.2f, 6.5f, 2.5f, 8.4f, 2.5f, 10.5f); moveTo(19.5f, 5f); curveTo(20.8f, 6.5f, 21.5f, 8.4f, 21.5f, 10.5f) }
+    }
+
+    /** A bell crossed out: the silent urgency, and a paused subscription. */
+    val BellOff = icon("BellOff") {
+        stroke {
+            moveTo(8f, 6.6f); curveTo(9f, 5.6f, 10.4f, 5f, 12f, 5f); curveTo(15.3f, 5f, 18f, 7.7f, 18f, 11f); lineTo(18f, 14f)
+            moveTo(15.5f, 18f); lineTo(4.5f, 18f); lineTo(6f, 16.5f); lineTo(6f, 11f)
+        }
+        stroke { moveTo(10f, 20.5f); curveTo(10.4f, 21.3f, 11.1f, 21.7f, 12f, 21.7f); curveTo(12.9f, 21.7f, 13.6f, 21.3f, 14f, 20.5f) }
+        stroke { moveTo(3.5f, 3.5f); lineTo(20.5f, 20.5f) }
+    }
 }

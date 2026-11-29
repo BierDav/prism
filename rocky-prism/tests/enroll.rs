@@ -79,7 +79,10 @@ async fn invited_devices_sync_both_ways_and_reopen_their_directory() {
     )
     .await
     .expect("open a");
-    let inv_b = client_a.invite(Some("david-pixel")).await.expect("invite b");
+    let inv_b = client_a
+        .invite(Some("david-pixel"))
+        .await
+        .expect("invite b");
     let client_b = open(&dir.path().join("b"), &inv_b, &attach_b).await;
     assert_ne!(
         client_a.node().await.expect("node a"),

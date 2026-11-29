@@ -132,6 +132,7 @@ object PrismCatalog {
         card("Handoff", "A request handed to a T3 agent; Open in T3.", HandoffCard.serializer()),
         card("Agents", "T3 agents.", AgentsCard.serializer()),
         card("Screenshot", "The screen was looked at.", ScreenshotCard.serializer()),
+        card("Subscription", "A subscription saved or deleted; Open shows it in Prism.", SubscriptionCard.serializer()),
     )
 
     @OptIn(ExperimentalSerializationApi::class)
@@ -160,6 +161,7 @@ object PrismCatalog {
         is HandoffCard -> HandoffCard.serializer()
         is AgentsCard -> AgentsCard.serializer()
         is ScreenshotCard -> ScreenshotCard.serializer()
+        is SubscriptionCard -> SubscriptionCard.serializer()
     } as KSerializer<Card>
 
     /** The catalog in a few lines, for the model (show_ui's description). */

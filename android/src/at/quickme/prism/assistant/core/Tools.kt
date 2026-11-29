@@ -1,7 +1,8 @@
 // The assistant's tools as the model sees them: their names, a line for the
 // transcript while each runs, and the parsing of their arguments (the model's
 // JSON), with errors the model can act on. The tools themselves are
-// assistant/PhoneTools.kt (Android) and assistant/T3Tools.kt.
+// assistant/PhoneTools.kt (Android), assistant/T3Tools.kt and
+// assistant/SubscriptionTools.kt, among others.
 
 package at.quickme.prism.assistant.core
 
@@ -50,6 +51,10 @@ object Tools {
     const val WAIT_FOR = "wait_for"
     const val LIST_WAITS = "list_waits"
     const val CANCEL_WAIT = "cancel_wait"
+    const val LIST_SUBSCRIPTIONS = "list_subscriptions"
+    const val TEST_SUBSCRIPTION = "test_subscription"
+    const val CREATE_SUBSCRIPTION = "create_subscription"
+    const val DELETE_SUBSCRIPTION = "delete_subscription"
 
     /** What the transcript says while [tool] runs with [args]. */
     fun label(tool: String, args: JsonObject = JsonObject(emptyMap())): String {
@@ -95,6 +100,10 @@ object Tools {
             }
             LIST_WAITS -> "Looking at what I wait for"
             CANCEL_WAIT -> "Stopping a wait"
+            LIST_SUBSCRIPTIONS -> "Looking at your subscriptions"
+            TEST_SUBSCRIPTION -> "Trying the script"
+            CREATE_SUBSCRIPTION -> s("title")?.let { "Subscribing: $it" } ?: "Setting up the subscription"
+            DELETE_SUBSCRIPTION -> "Deleting the subscription"
             else -> tool.replace('_', ' ')
         }
     }

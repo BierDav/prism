@@ -5,11 +5,13 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// added `call_requests` for placing outgoing phone calls from a Mac; version
 /// 4 added `presence` and `thread_finishes` for the phone's notifications of
 /// finished T3 threads while the owner is away from their Macs; version 5
-/// added `publications`, the services machines publish for a while. All are
+/// added `publications`, the services machines publish for a while; version
+/// 6 added the subscriptions' tables (`subscriptions`, `subscription_state`,
+/// `subscription_events`, `subscription_tests`). All are
 /// additive changes, which the first issuer opening with them publishes as a
 /// `continue` seal and every other replica follows (docs/worker.md,
 /// "Schema changes").
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -644,6 +646,161 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                         .default(""),
                 )
                 .column(Column::new("updated_at", Affinity::Integer).required()),
+        )
+        .table(
+            // The owner's subscriptions (rocky-prism/src/subscriptions.rs): a
+            // script the leader runs on `schedule` (cron, in `timezone`), one
+            // row per subscription, which devices write (a save replaces it).
+            // `deleted` makes it a tombstone; `run_requested_at` asks for a
+            // run now.
+            Table::replayed("subscriptions")
+                .column(Column::new("subscription_id", Affinity::Text).required())
+                .column(Column::new("title", Affinity::Text).required().default(""))
+                .column(
+                    Column::new("description", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("script", Affinity::Text).required().default(""))
+                .column(
+                    Column::new("schedule", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("timezone", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("urgency", Affinity::Text)
+                        .required()
+                        .default("normal"),
+                )
+                .column(
+                    Column::new("enabled", Affinity::Integer)
+                        .required()
+                        .default(true),
+                )
+                .column(
+                    Column::new("created_by", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("created_at", Affinity::Integer).required())
+                .column(Column::new("updated_at", Affinity::Integer).required())
+                .column(
+                    Column::new("run_requested_at", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(
+                    Column::new("deleted", Affinity::Integer)
+                        .required()
+                        .default(false),
+                ),
+        )
+        .table(
+            // What the leader keeps of each subscription's runs, one row per
+            // subscription, which only the leader writes: the script's state,
+            // the last run's outcome and when it runs next. `schedule_key`
+            // is the schedule `next_run_at` was computed for.
+            Table::replayed("subscription_state")
+                .column(Column::new("subscription_id", Affinity::Text).required())
+                .column(
+                    Column::new("state_json", Affinity::Text)
+                        .required()
+                        .default("{}"),
+                )
+                .column(
+                    Column::new("last_run_at", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(
+                    Column::new("last_status", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("last_error", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("last_log", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("next_run_at", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(
+                    Column::new("schedule_key", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("handled_run_request", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(Column::new("runs", Affinity::Integer).required().default(0))
+                .column(
+                    Column::new("failures", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(
+                    Column::new("fired", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(Column::new("updated_at", Affinity::Integer).required()),
+        )
+        .table(
+            // The notifications subscriptions sent, written by the leader, and
+            // those machines sent (`prism notify`, `source` the machine),
+            // written by the worker that took them; pushed as
+            // `subscription.fired` and kept a week.
+            Table::replayed("subscription_events")
+                .column(Column::new("event_id", Affinity::Text).required())
+                .column(Column::new("subscription_id", Affinity::Text).required())
+                .column(Column::new("title", Affinity::Text).required().default(""))
+                .column(Column::new("body", Affinity::Text).required().default(""))
+                .column(Column::new("url", Affinity::Text).required().default(""))
+                .column(
+                    Column::new("urgency", Affinity::Text)
+                        .required()
+                        .default("normal"),
+                )
+                .column(Column::new("source", Affinity::Text).required().default(""))
+                .column(Column::new("at", Affinity::Integer).required()),
+        )
+        .table(
+            // A device's dry run of a script, claimed and run by the leader;
+            // `result_json` is what it did. Kept a day.
+            Table::replayed("subscription_tests")
+                .column(Column::new("request_id", Affinity::Text).required())
+                .column(Column::new("script", Affinity::Text).required())
+                .column(
+                    Column::new("state_json", Affinity::Text)
+                        .required()
+                        .default("{}"),
+                )
+                .column(Column::new("requested_by", Affinity::Text).required())
+                .column(Column::new("requested_at", Affinity::Integer).required())
+                .column(Column::new("claimed_by", Affinity::Text))
+                .column(Column::new("claimed_at", Affinity::Integer))
+                .column(Column::new("done_at", Affinity::Integer))
+                .column(
+                    Column::new("result_json", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("error", Affinity::Text).required().default("")),
         )
         .build()
         .map_err(|err| PrismError::Storage(err.to_string()))

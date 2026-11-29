@@ -1,8 +1,12 @@
 // The phone's own plumbing: NetBird (Prism's server and T3's web app are on
-// it), Prism's push and metrics, the shell (uid 2000; shell/).
+// it), Prism's push and metrics, the shell (uid 2000; shell/), and the
+// device key that signs approvals (DeviceKey), its public half to copy into
+// the Prism server's configuration.
 
 package at.quickme.prism
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.Image
@@ -24,6 +28,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
@@ -51,6 +56,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -78,6 +84,7 @@ import at.quickme.prism.netbird.Netbird
 import at.quickme.prism.shell.Shell
 import at.quickme.prism.shared.Placement
 import at.quickme.prism.shared.PlacementProfile
+import at.quickme.prism.ui.CodeStyle
 import at.quickme.prism.ui.Health
 import at.quickme.prism.ui.listPadding
 import at.quickme.prism.ui.Panel
@@ -87,6 +94,8 @@ import at.quickme.prism.ui.SectionHeader
 import at.quickme.prism.ui.ShapedIcon
 import at.quickme.prism.ui.StatusRow
 import at.quickme.prism.ui.rememberChanges
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** One status line per part of the plumbing, from the live state or, in the debug build, sample data. */
 internal data class PhoneStatus(
@@ -107,6 +116,13 @@ internal data class PhoneStatus(
     val updates: String,
     val hotspot: Pair<Health, String> = Health.Off to "Instant",
 )
+
+/** The device key's kind ("P-256 in StrongBox (Titan M)") and its public key line, or why it can't be used. */
+internal data class DeviceKeyStatus(val kind: String, val publicKey: String) {
+    companion object {
+        fun failed(why: String) = DeviceKeyStatus(why, "")
+    }
+}
 
 /** The hotspot's line: its mode, and whether it's on. */
 internal fun hotspotStatus(c: Context): Pair<Health, String> = when {
@@ -158,8 +174,19 @@ fun PhoneTab(padding: PaddingValues) {
     val version = remember {
         context.packageManager.getPackageInfo(context.packageName, 0).let { "${it.versionName} (${it.longVersionCode})" }
     }
+    var key by remember { mutableStateOf<DeviceKeyStatus?>(null) }
+    LaunchedEffect(Unit) {
+        key = try {
+            val k = withContext(Dispatchers.IO) { DeviceKey.loadOrCreate(context) }
+            DeviceKeyStatus(if (k.strongBox) "P-256 in StrongBox (Titan M)" else "P-256 in the TEE (no StrongBox)", k.publicKeyLine())
+        } catch (e: Exception) {
+            DeviceKeyStatus.failed("Unusable: ${e.message}")
+        }
+    }
     PhoneContent(
         padding, s, version,
+        deviceKey = key,
+        onRaiseSample = if (Sample.on(context)) ({ Approver.raiseSample(context) }) else null,
         onNetbird = { context.startActivity(NetbirdActivity.intent(context)) },
         onHotspot = { context.startActivity(HotspotActivity.intent(context)) },
         onCheckUpdates = { Updater.checkSoon(context) },
@@ -198,6 +225,10 @@ internal fun PhoneContent(
     mailSettings: @Composable () -> Unit = {},
     onShell: () -> Unit = {},
     onHotspot: () -> Unit = {},
+    /** Null while it loads. */
+    deviceKey: DeviceKeyStatus? = null,
+    /** The debug build with sample data: it can raise a sample approval. */
+    onRaiseSample: (() -> Unit)? = null,
 ) {
     var confirmRelease by remember { mutableStateOf(false) }
     LazyColumn(
@@ -259,6 +290,7 @@ internal fun PhoneContent(
                 Text("Version $version", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+        item { KeyPanel(deviceKey, onRaiseSample) }
     }
     if (confirmRelease) {
         ReleaseOwnerDialog(
@@ -384,6 +416,48 @@ private fun netbirdSummary(s: PhoneStatus): String {
 
 /** A peer's NetBird name without the network's domain: david-server.netbird.cloud → david-server. */
 private fun peerName(fqdn: String): String = fqdn.substringBefore('.')
+
+/** The device key: what holds it, and its public key line to copy into the Prism server's configuration. */
+@Composable
+private fun KeyPanel(key: DeviceKeyStatus?, onRaiseSample: (() -> Unit)?) {
+    val context = LocalContext.current
+    val line = key?.publicKey?.takeIf { it.isNotEmpty() }?.let { "$it prism@phone" }
+    Panel {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            ShapedIcon(PrismIcons.Key, MaterialShapes.Clover4Leaf, MaterialTheme.colorScheme.primaryContainer,
+                MaterialTheme.colorScheme.onPrimaryContainer)
+            Column(Modifier.weight(1f)) {
+                Text("Device key", style = MaterialTheme.typography.titleMedium)
+                Text(key?.kind ?: "Loading…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (line != null) {
+                FilledTonalIconButton(onClick = {
+                    context.getSystemService(ClipboardManager::class.java)
+                        .setPrimaryClip(ClipData.newPlainText("Prism device key", line))
+                }) {
+                    Icon(PrismIcons.Copy, "Copy the public key")
+                }
+            }
+        }
+        if (line != null) {
+            Text("Signs approvals and the Prism enrollment: the phone's key in the Prism server's configuration.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+                SelectionContainer {
+                    Text(line, style = CodeStyle.copy(fontSize = MaterialTheme.typography.bodySmall.fontSize,
+                        lineHeight = MaterialTheme.typography.bodySmall.lineHeight), modifier = Modifier.padding(14.dp))
+                }
+            }
+        }
+        if (onRaiseSample != null) {
+            FilledTonalButton(onClick = onRaiseSample, shapes = ButtonDefaults.shapes()) {
+                Icon(PrismIcons.Shield, null, Modifier.size(18.dp))
+                Spacer(Modifier.size(8.dp))
+                Text("Raise a sample approval")
+            }
+        }
+    }
+}
 
 /** Gives up the Device Owner role for good, after a clear warning. */
 @Composable

@@ -45,7 +45,10 @@ async fn conversations_are_saved_on_the_phone_and_reach_the_workers() {
     )
     .await
     .expect("worker");
-    let phone_inv = worker.invite(Some("david-pixel")).await.expect("invite phone");
+    let phone_inv = worker
+        .invite(Some("david-pixel"))
+        .await
+        .expect("invite phone");
     let on_phone = open_provisioned_replica(
         dir.path().join("phone").display().to_string(),
         phone_inv,
