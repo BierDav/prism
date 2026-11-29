@@ -45,6 +45,11 @@ object Tools {
     const val T3_PROJECTS = "list_t3_projects"
     const val T3_PROFILES = "list_t3_profiles"
     const val SHOW_UI = "show_ui"
+    const val WEB_SEARCH = "web_search"
+    const val WEB_FETCH = "web_fetch"
+    const val WAIT_FOR = "wait_for"
+    const val LIST_WAITS = "list_waits"
+    const val CANCEL_WAIT = "cancel_wait"
 
     /** What the transcript says while [tool] runs with [args]. */
     fun label(tool: String, args: JsonObject = JsonObject(emptyMap())): String {
@@ -81,6 +86,15 @@ object Tools {
             T3_PROJECTS -> "Looking at the projects"
             T3_PROFILES -> "Looking at the profiles"
             SHOW_UI -> "Putting it on screen"
+            WEB_SEARCH -> s("query")?.let { "Searching the web: $it" } ?: "Searching the web"
+            WEB_FETCH -> "Reading the page"
+            WAIT_FOR -> when (s("kind")) {
+                Wait.EMAIL -> s("from")?.let { "Waiting for an email from $it" } ?: "Waiting for an email"
+                Wait.T3 -> "Waiting for the T3 agent"
+                else -> "Setting a wait"
+            }
+            LIST_WAITS -> "Looking at what I wait for"
+            CANCEL_WAIT -> "Stopping a wait"
             else -> tool.replace('_', ' ')
         }
     }

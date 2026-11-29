@@ -26,38 +26,43 @@ import java.net.Socket
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
-internal fun mailTools(app: Context): List<AssistantTool> {
-    suspend fun enabledAccounts(): List<MailAccount> {
-        if (!PrismApi.enrolled(app)) {
-            throw IllegalStateException("Prism isn't connected to Rocky yet, so mail accounts aren't available.")
-        }
-        return PrismApi.call(app) { mailSettings() }.accounts.filter { it.enabled }
+/** The owner's mail accounts that are on (Rocky's mail settings). */
+internal suspend fun enabledMailAccounts(app: Context): List<MailAccount> {
+    if (!PrismApi.enrolled(app)) {
+        throw IllegalStateException("Prism isn't connected to Rocky yet, so mail accounts aren't available.")
     }
+    return PrismApi.call(app) { mailSettings() }.accounts.filter { it.enabled }
+}
 
-    suspend fun pickAccount(query: String?): MailAccount {
-        val accounts = enabledAccounts()
-        if (accounts.isEmpty()) {
-            throw IllegalStateException("No mail accounts are configured. Add one in Prism -> Phone -> Mail.")
-        }
-        val q = query?.trim().orEmpty()
-        if (q.isEmpty()) {
-            return accounts.singleOrNull()
-                ?: throw ToolArgumentException(
-                    "Multiple mail accounts are configured: ${accounts.joinToString(", ") { "${it.displayName} (${it.email})" }}. Which one?"
-                )
-        }
-        val exact = accounts.filter {
-            it.id.equals(q, true) || it.label.equals(q, true) || it.email.equals(q, true)
-        }
-        val found = exact.ifEmpty {
-            accounts.filter { it.label.contains(q, true) || it.email.contains(q, true) }
-        }
-        return when {
-            found.isEmpty() -> throw ToolArgumentException("No mail account matches \"$q\". Configured: ${accounts.joinToString(", ") { "${it.displayName} (${it.email})" }}.")
-            found.size > 1 -> throw ToolArgumentException("Several mail accounts match \"$q\": ${found.joinToString(", ") { "${it.displayName} (${it.email})" }}. Which one?")
-            else -> found.single()
-        }
+/** The account [query] names (ID, label or address), or the only one. */
+internal suspend fun pickMailAccount(app: Context, query: String?): MailAccount {
+    val accounts = enabledMailAccounts(app)
+    if (accounts.isEmpty()) {
+        throw IllegalStateException("No mail accounts are configured. Add one in Prism -> Phone -> Mail.")
     }
+    val q = query?.trim().orEmpty()
+    if (q.isEmpty()) {
+        return accounts.singleOrNull()
+            ?: throw ToolArgumentException(
+                "Multiple mail accounts are configured: ${accounts.joinToString(", ") { "${it.displayName} (${it.email})" }}. Which one?"
+            )
+    }
+    val exact = accounts.filter {
+        it.id.equals(q, true) || it.label.equals(q, true) || it.email.equals(q, true)
+    }
+    val found = exact.ifEmpty {
+        accounts.filter { it.label.contains(q, true) || it.email.contains(q, true) }
+    }
+    return when {
+        found.isEmpty() -> throw ToolArgumentException("No mail account matches \"$q\". Configured: ${accounts.joinToString(", ") { "${it.displayName} (${it.email})" }}.")
+        found.size > 1 -> throw ToolArgumentException("Several mail accounts match \"$q\": ${found.joinToString(", ") { "${it.displayName} (${it.email})" }}. Which one?")
+        else -> found.single()
+    }
+}
+
+internal fun mailTools(app: Context): List<AssistantTool> {
+    suspend fun enabledAccounts() = enabledMailAccounts(app)
+    suspend fun pickAccount(query: String?) = pickMailAccount(app, query)
 
     return listOf(
         object : AssistantTool(
@@ -176,10 +181,10 @@ private suspend fun sendMail(account: MailAccount, to: String, subject: String, 
     }
 }
 
-private data class ImapSummary(val uid: Int, val from: String, val subject: String, val date: String)
+internal data class ImapSummary(val uid: Int, val from: String, val subject: String, val date: String)
 
 /** Minimal IMAP4rev1 reader over implicit TLS or STARTTLS for INBOX listing and reading. */
-private object ImapReader {
+internal object ImapReader {
     private const val TIMEOUT_MS = 15_000
 
     fun list(account: MailAccount, query: String?, limit: Int): List<ImapSummary> = connect(account) { conn ->
@@ -223,6 +228,34 @@ private object ImapReader {
             .joinToString("\n")
             .trim()
             .ifEmpty { "(empty message)" }
+    }
+
+    /** INBOX's UIDVALIDITY and UIDNEXT now: a wait for mail (Waiter) takes only what comes after. */
+    fun mark(account: MailAccount): Pair<Long, Long> = connect(account) { conn ->
+        val lines = conn.cmd("STATUS INBOX (UIDVALIDITY UIDNEXT)")
+        val status = lines.firstOrNull { it.startsWith("* STATUS", true) }.orEmpty()
+        fun num(key: String) = Regex("$key\\s+(\\d+)", RegexOption.IGNORE_CASE).find(status)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        num("UIDVALIDITY") to num("UIDNEXT")
+    }
+
+    /**
+     * Mail in INBOX from UID [from] on, from a sender and with a subject
+     * containing [sender] and [subject] (empty: any), oldest first, and
+     * INBOX's UIDVALIDITY now.
+     */
+    fun since(account: MailAccount, from: Long, sender: String, subject: String): Pair<Long, List<Long>> = connect(account) { conn ->
+        val select = conn.cmd("SELECT INBOX")
+        val validity = select.firstNotNullOfOrNull { Regex("UIDVALIDITY\\s+(\\d+)", RegexOption.IGNORE_CASE).find(it)?.groupValues?.get(1)?.toLongOrNull() } ?: 0L
+        val criteria = buildString {
+            append("UID ").append(from.coerceAtLeast(1)).append(":*")
+            if (sender.isNotBlank()) append(" FROM ").append(quote(sender.trim()))
+            if (subject.isNotBlank()) append(" SUBJECT ").append(quote(subject.trim()))
+        }
+        val uids = conn.cmd("UID SEARCH $criteria")
+            .filter { it.startsWith("* SEARCH") }
+            .flatMap { it.removePrefix("* SEARCH").trim().split(Regex("\\s+")) }
+            .mapNotNull { it.toLongOrNull() }
+        validity to uids
     }
 
     private fun <T> connect(account: MailAccount, block: (Conn) -> T): T {

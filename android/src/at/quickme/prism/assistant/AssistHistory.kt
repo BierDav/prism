@@ -136,16 +136,25 @@ import kotlinx.coroutines.launch
 
 /** The history screen's entry point. */
 object AssistHistory {
+    internal const val EXTRA_CONVERSATION = "conversation"
+
     fun open(c: Context) {
         c.startActivity(Intent(c, AssistHistoryActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
+
+    /** The history screen with conversation [id] open (a follow-up's notification, Waiter). */
+    fun intent(c: Context, id: String): Intent =
+        Intent(c, AssistHistoryActivity::class.java)
+            .putExtra(EXTRA_CONVERSATION, id)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
 }
 
 class AssistHistoryActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        setContent { PrismTheme { HistoryScreen(onClose = ::finish) } }
+        val open = if (savedInstanceState == null) intent.getStringExtra(AssistHistory.EXTRA_CONVERSATION) else null
+        setContent { PrismTheme { HistoryScreen(open = open, onClose = ::finish) } }
     }
 }
 
@@ -156,7 +165,7 @@ class AssistHistoryActivity : ComponentActivity() {
 data class HistoryItem(val conversation: AssistantConversation, val waiting: Boolean = false, val problem: String = "")
 
 @Composable
-private fun HistoryScreen(onClose: () -> Unit) {
+private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val device = remember { Settings.deviceName(context) }
@@ -234,6 +243,8 @@ private fun HistoryScreen(onClose: () -> Unit) {
             }
         }
     }
+
+    LaunchedEffect(open) { if (open != null) openConversation(open) }
 
     fun delete(id: String) {
         ConversationStore.delete(context, id)

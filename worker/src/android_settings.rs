@@ -29,7 +29,7 @@ const MAX_BODY: usize = 64 << 10;
 /// The settings the server may hand a phone: every key of the app's
 /// res/xml/app_restrictions.xml except how the phone reaches this server and
 /// NetBird's enrollment, which only enrollment over USB sets.
-const SETTING_KEYS: [&str; 17] = [
+const SETTING_KEYS: [&str; 18] = [
     "relay_url",
     "relay_token",
     "t3_url",
@@ -45,6 +45,8 @@ const SETTING_KEYS: [&str; 17] = [
     "assistant_url",
     "assistant_api_key",
     "assistant_model",
+    // Exa's web search for the assistant (web_search, web_fetch); unset, Exa's free tier.
+    "exa_api_key",
     "matrix_homeserver",
     "matrix_access_token",
     "call_mac",
@@ -206,6 +208,7 @@ mod tests {
             "assistant_url",
             "assistant_api_key",
             "assistant_model",
+            "exa_api_key",
             "matrix_homeserver",
             "matrix_access_token",
         ] {

@@ -16,6 +16,7 @@ class AppTest {
     @Test fun callLink() = callLinkChecks()
     @Test fun cleanup() = cleanupChecks()
     @Test fun lookup() = lookupChecks()
+    @Test fun waits() = waitsChecks()
 
     /** The remote-write body, decoded by the reference snappy too (remote_write_decode.py) where python3 has it. */
     @Test
