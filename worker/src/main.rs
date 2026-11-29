@@ -1,8 +1,29 @@
 use prism_worker::http::{self, AppState, router};
 use prism_worker::rocky_route::{RockyRoute, valid_node};
 use prism_worker::{auth, config, leader, lease, provision};
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{future::IntoFuture, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
+
+/// How long open requests get to finish once the worker is told to stop;
+/// the pod's termination grace period (30 s) also covers closing the replica.
+const DRAIN: Duration = Duration::from_secs(10);
+
+/// SIGTERM (Kubernetes) or Ctrl-C.
+async fn shutdown_signal() {
+    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(term) => term,
+        Err(err) => {
+            eprintln!("prism-worker: no SIGTERM handler ({err}); stopping on Ctrl-C only");
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    eprintln!("prism-worker: stopping");
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -96,11 +117,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tokio::spawn(async move { source.observe().await })
     });
     let app = router(state.with_eligibility(leader.eligible.clone()));
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    // Kubernetes stops the pod with SIGTERM; as PID 1 the worker gets no
+    // default handler for it, and without one it waits out the grace period
+    // and is killed before it hands over the lease and closes the replica.
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = stop.send(true);
+    });
+    let server = axum::serve(listener, app).with_graceful_shutdown({
+        let mut stopping = stopping.clone();
+        async move {
+            let _ = stopping.wait_for(|s| *s).await;
+        }
+    });
+    // A long-lived request (a placement stream) would hold the drain open
+    // past the grace period; the worker closes after DRAIN regardless.
+    let mut stopping = stopping;
+    tokio::select! {
+        served = server.into_future() => served?,
+        () = async {
+            let _ = stopping.wait_for(|s| *s).await;
+            tokio::time::sleep(DRAIN).await;
+        } => eprintln!("prism-worker: requests still open after {DRAIN:?}; closing anyway"),
+    }
 
     if let Some(task) = usage_task {
         task.abort();

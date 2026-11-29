@@ -290,6 +290,19 @@ and observe its result, then remove the central workflow's cron. Keep
 fork's CLI and desktop build runs after a successful `Fork check` on
 `placement-profiles` and can still be dispatched manually.
 
+### Watched CI workflows
+
+Some workflows hold back no release, such as `android.yaml`, which publishes
+the APK before it runs the tests. The leader checks each one that
+`PRISM_CI_WATCH` lists (comma-separated `owner/repo/workflow-file`; the
+deployment sets `BierDav/prism/android.yaml`) every 5 minutes. It reads that
+workflow's latest completed run on `main` that passed or failed; cancelled
+and skipped runs don't count. A failed run opens one `CiWorkflowFailed` alert
+per workflow, naming the run, its commit and the failed jobs and steps, with
+the run link. A later failure updates the description, and a run that passes
+ends the alert. The repositories are public; the worker sends the Fork Kit
+token when it has one, which only lifts GitHub's anonymous rate limit.
+
 On its own, when an alert fires, the Go server did nothing but notify, and
 so does the worker: the leader numbers the episode and posts its
 `alert.firing` push; when it ends, `alert.ended`. Fixes start only on a

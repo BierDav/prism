@@ -9,6 +9,7 @@ pub mod android;
 pub mod android_settings;
 pub mod approvals;
 pub mod auth;
+mod ci_watch;
 pub mod config;
 pub mod direct;
 mod fork_kit;

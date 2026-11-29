@@ -1,7 +1,10 @@
-# Tests shared/ and android/, and builds the unsigned release APK with the
-# Kotlin Toolchain (`./kotlin`). On main, attaches the APK (and its version
-# metadata) to the `android-latest` GitHub release so Fleet's publish/enroll
-# steps can fetch it without building locally.
+# Builds the unsigned release APK with the Kotlin Toolchain (`./kotlin`) and,
+# on main, attaches it (and its version metadata) to the `android-latest`
+# GitHub release so Fleet's publish/enroll steps can fetch it without
+# building locally. Only then does it test shared/ and android/: the tests
+# take up to 18 minutes and hold back no release. A failed run on main opens
+# a CiWorkflowFailed alert in Prism (worker/src/ci_watch.rs) until a later
+# run passes.
 name: Android APK
 on:
   push:
@@ -66,9 +69,6 @@ jobs:
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ANDROID_NDK_VERSION}"
 
-      - name: Test
-        run: ./kotlin test
-
       - name: Build release APK
         id: apk
         run: |
@@ -116,3 +116,6 @@ jobs:
               --title "Android APK (latest)" \
               --notes "$notes"
           fi
+
+      - name: Test
+        run: ./kotlin test

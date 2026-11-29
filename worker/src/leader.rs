@@ -389,6 +389,7 @@ impl LeaderWork {
             self.lead_scans(),
             self.lead_weekly_activations(),
             crate::fork_kit::lead(&self.client, &self.secrets, &self.now),
+            crate::ci_watch::lead(&self.client, &self.secrets, &self.now),
         );
     }
 
