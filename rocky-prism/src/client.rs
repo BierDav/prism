@@ -93,6 +93,8 @@ pub struct PrismClient {
     placement_usage_changed: tokio::sync::watch::Sender<()>,
     /// Serialises this process's writes of assistant conversations.
     pub(crate) assistant_lock: tokio::sync::Mutex<()>,
+    /// Serialises this process's publication writes (publications.rs).
+    pub(crate) publications_lock: tokio::sync::Mutex<()>,
 }
 
 impl PrismClient {
@@ -217,6 +219,7 @@ impl PrismClient {
             host_usage: std::sync::Mutex::default(),
             placement_usage_changed: tokio::sync::watch::channel(()).0,
             assistant_lock: tokio::sync::Mutex::new(()),
+            publications_lock: tokio::sync::Mutex::new(()),
         })
     }
 

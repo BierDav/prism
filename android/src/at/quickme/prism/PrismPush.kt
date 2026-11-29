@@ -85,7 +85,7 @@ object PrismPush {
         quiet.description = "Finished agent turns and things to do sometime"
         val threads = NotificationChannel(CHANNEL_THREADS, "Finished threads", NotificationManager.IMPORTANCE_DEFAULT)
         threads.description = "A T3 thread finished while you were away from your Mac"
-        nm.createNotificationChannels(listOf(critical, alerts, agents, quiet, threads))
+        nm.createNotificationChannels(listOf(critical, alerts, agents, quiet, threads, Publications.channel()))
     }
 
     /** Drops the connection to make a new one at once (new network, new settings). */
@@ -218,6 +218,9 @@ object PrismPush {
                         .build(),
                 )
             }
+            // A dev host publishes a service while `prism publish` runs (Publications.kt).
+            "publication.live" -> Publications.live(c, m)
+            "publication.ended" -> Publications.ended(c, m)
             // Ended, or answered here, in T3 or elsewhere: its notification goes.
             "alert.ended", "question.closed" -> nm.cancel(tag, 0)
             "notice" -> nm.notify(tag, 0, builder(c, CHANNEL_QUIET, title, text, home).build())

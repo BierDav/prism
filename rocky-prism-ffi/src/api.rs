@@ -500,6 +500,21 @@ impl Api {
                 retrying(|| c.finish_call_request(&id, now_unix(), err.as_deref())).await?;
                 ok(json!({"ok": true}))
             }
+            ("POST", ["v1", "publications", id, "stop"]) => {
+                // The owner ends a publication (worker/src/publications.rs);
+                // its `prism publish` sees it at its next renewal and stops.
+                let (c, id) = (&self.client, id.to_string());
+                let by = if self.device.is_empty() {
+                    "device"
+                } else {
+                    self.device.as_str()
+                };
+                let row = retrying(|| {
+                    c.end_publication(&id, None, rocky_prism::END_STOPPED, by, now_unix())
+                })
+                .await?;
+                ok(json!({"ok": true, "state": row.state_at(now_unix())}))
+            }
             ("PUT", ["v1", "presence"]) => {
                 // Whether the owner is at this Mac (rocky-prism's presence.rs).
                 let Some(present) = body.get("present").and_then(Value::as_bool) else {

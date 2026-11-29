@@ -98,6 +98,13 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
     suspend fun agents(state: String): List<Agent> =
         decode(send("GET", "/v1/agents?state=${T3Links.encode(state)}"), AgentList.serializer()).agents
 
+    /** Ends a publication (`prism publish`): the edge stops routing it, and
+     *  its process ends at its next renewal. */
+    @Throws(Exception::class)
+    suspend fun stopPublication(id: String) {
+        send("POST", "/v1/publications/${T3Links.encode(id)}/stop", buildJsonObject {})
+    }
+
     /** Asks T3 to stop a Prism agent, without removing its thread. */
     @Throws(Exception::class)
     suspend fun stopAgent(id: String, requestId: String) {

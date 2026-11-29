@@ -737,6 +737,13 @@ pub struct Notification {
     /// app.settings: the device whose settings changed.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub device: String,
+    /// publication.*: the publication, its address and its short link.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub publication_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub short_url: String,
 }
 
 fn is_zero(v: &i64) -> bool {
@@ -763,7 +770,7 @@ impl Notification {
             ("alert.firing", "warning") | ("agent.question", _) => 4,
             (
                 "alert.ended" | "agent.started" | "app.release" | "app.settings"
-                | "question.closed" | "placement.changed",
+                | "question.closed" | "placement.changed" | "publication.ended",
                 _,
             ) => 1,
             _ => 3,

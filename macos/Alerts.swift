@@ -514,6 +514,11 @@ final class PrismStore: ObservableObject {
             }
         case "notice":
             if fresh { notify(id: tag, message, loud: false, link: nil) }
+        case "publication.live":
+            // A dev host publishes a service (`prism publish`); click opens it.
+            if fresh { notify(id: tag, message, loud: false, link: message.url) }
+        case "publication.ended":
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [tag])
         default:
             break
         }
