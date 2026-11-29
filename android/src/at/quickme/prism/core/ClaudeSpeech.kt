@@ -116,6 +116,40 @@ object ClaudeSpeech {
         return out
     }
 
+    /**
+     * The voice's level for the listening bars, 0 to 1, as Gemini computes it
+     * (the Google app's foln and fpfg, which feed its WaveView). It is not
+     * the absolute loudness but how far the voice stands above the room: the
+     * RMS of a piece of audio (its DC offset removed) against a noise floor.
+     * The floor starts at 75 and moves 5 % of the way toward the RMS per
+     * piece when the piece is quieter, and only 0.1 % when it is louder.
+     * Then 10·log10(rms / floor), from -2 to 10 dB, gives 0 to 100 in whole
+     * steps. Android's recognizer reports this same dB as onRmsChanged.
+     */
+    class Level {
+        private var floor = 75f
+
+        fun of(pcm: ByteArray, from: Int = 0, to: Int = pcm.size): Float {
+            var sum = 0L
+            var squares = 0L
+            var n = 0
+            var i = from
+            while (i + 1 < to) {
+                val s = (pcm[i + 1].toInt() shl 8) + (pcm[i].toInt() and 0xff)
+                sum += s
+                squares += s.toLong() * s
+                n++
+                i += 2
+            }
+            if (n == 0) return 0f
+            val rms = sqrt(maxOf(0.0, (squares.toDouble() * n - sum.toDouble() * sum) / (n.toDouble() * n))).toFloat()
+            floor = if (floor < rms) floor * 0.999f + rms * 0.001f else floor * 0.95f + rms * 0.05f
+            val ratio = if (floor > 0f) rms / floor else 0f
+            val db = if (ratio > 1e-6f) 10f * log10(ratio) else -120f
+            return ((db.coerceIn(-2f, 10f) + 2f) * 100f / 12f).toInt() / 100f
+        }
+    }
+
     /** A frame's loudness in dBFS (-90 for silence). */
     fun dbfs(pcm: ByteArray, from: Int = 0, to: Int = pcm.size): Double {
         var sum = 0.0

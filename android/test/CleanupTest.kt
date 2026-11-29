@@ -67,6 +67,14 @@ internal fun cleanupChecks() {
     check(speech.contains("\"model\":\"claude-voice\"") && speech.contains("\"language\":\"de\"") && speech.contains("\"keyterms\":[\"Alexander Dickbauer\"]"), "the transcription request")
     check(speech.contains("\"type\":\"input_audio\"") && speech.contains("\"format\":\"wav\"") && speech.contains("\"data\":\"UklGR"), "the audio part")
     check(ClaudeSpeech.dbfs(ByteArray(3200)) == -90.0 && ClaudeSpeech.dbfs(ByteArray(3200) { if (it % 2 == 1) 0x40 else 0 }) > -10, "loudness")
+    // Gemini's level: against a noise floor that starts at 75 (an RMS of 75 sits at -2..10 dB's 0 dB).
+    fun tone(amplitude: Int) = ByteArray(1600) { i -> val s = if ((i / 2) % 2 == 0) amplitude else -amplitude; (if (i % 2 == 0) s and 0xff else (s shr 8)).toByte() }
+    check(ClaudeSpeech.Level().of(ByteArray(1600)) == 0f, "silence is no level")
+    check(ClaudeSpeech.Level().of(tone(75)) == 0.16f, "the floor's own loudness is 0 dB")
+    check(ClaudeSpeech.Level().of(tone(1000)) == 1f, "more than ten times the floor is the top")
+    val room = ClaudeSpeech.Level()
+    repeat(100) { room.of(tone(20)) }
+    check(room.of(tone(20)) < 0.2f && room.of(tone(300)) == 1f, "the floor follows a quiet room down, so speech in it reaches the top")
     fun run(e: ClaudeSpeech.Endpointer, frames: List<Double>) = frames.mapNotNull { e.feed(it) }
     val quiet = List(5) { -70.0 }
     check(run(ClaudeSpeech.Endpointer(), quiet + List(10) { -20.0 } + List(10) { -70.0 }) == listOf(ClaudeSpeech.Endpointer.Event.Speech, ClaudeSpeech.Endpointer.Event.End), "speech, then a second of quiet, ends")

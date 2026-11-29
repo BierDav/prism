@@ -129,17 +129,22 @@ internal class ClaudeVoice(private val context: Context, private val events: Eve
             // The utterance being streamed as it is said.
             var live: Live? = null
             val buf = ByteArray(frame)
+            // The bars get Gemini's level (ClaudeSpeech.Level) every 50 ms, half a frame.
+            val level = ClaudeSpeech.Level()
+            val half = frame / 2
             while (recording && !cancelled) {
                 var n = 0
                 while (n < frame) {
-                    val r = rec.read(buf, n, frame - n)
+                    val r = rec.read(buf, n, (if (n < half) half else frame) - n)
                     if (r <= 0) break
+                    val was = n
                     n += r
+                    if (was < half && n >= half) level.of(buf, 0, half).let { post { events.level(it) } }
                 }
                 if (n < frame) continue
+                level.of(buf, half, frame).let { post { events.level(it) } }
                 val chunk = buf.copyOf()
                 val db = ClaudeSpeech.dbfs(chunk)
-                post { events.level(((db + 50) / 40).toFloat().coerceIn(0f, 1f)) }
                 if (endpointer.speaking) {
                     utterance.write(chunk)
                     live?.add(chunk)
