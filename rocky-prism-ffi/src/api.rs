@@ -84,6 +84,8 @@ const REACHABLE_FOR: Duration = Duration::from_secs(30);
 const UNREACHABLE_FOR: Duration = Duration::from_secs(10);
 /// The `settings` key of the model launches that name none start with.
 const MODEL_SETTING: &str = "model";
+/// The `settings` key of the user's configured mail accounts (JSON array).
+const MAIL_SETTINGS: &str = "mail.accounts";
 /// The `settings` keys of each phone's published settings, by device name.
 const ANDROID_SETTINGS: &str = "android.settings.";
 /// The `settings` key the leader names the cluster machine with.
@@ -407,6 +409,8 @@ impl Api {
             ("GET", ["v1", "settings", "model"]) => self.model_settings().await,
             ("PUT", ["v1", "settings", "model"]) => self.set_model(&body).await,
             ("PUT", ["v1", "settings", "reasoning"]) => self.set_reasoning(&body).await,
+            ("GET", ["v1", "settings", "mail"]) => self.mail_settings().await,
+            ("PUT", ["v1", "settings", "mail"]) => self.set_mail_settings(&body).await,
             ("GET", ["v1", "android", "settings"]) => self.android_settings().await,
             ("GET", ["v1", "assistant", "conversations"]) => {
                 self.assistant_conversations(query(&q, "limit")).await
@@ -1431,6 +1435,46 @@ impl Api {
         let c = &self.client;
         retrying(|| c.set_setting(&key, &level, now_unix())).await?;
         self.model_settings().await
+    }
+
+    /// `GET /v1/settings/mail`: the mail server accounts synced via Rocky.
+    async fn mail_settings(&self) -> Result<Reply, ApiError> {
+        let accounts = self
+            .client
+            .get_setting(MAIL_SETTINGS)
+            .await?
+            .map(|s| parse(&s))
+            .filter(Value::is_array)
+            .unwrap_or_else(|| json!([]));
+        ok(json!({ "accounts": accounts }))
+    }
+
+    /// `PUT /v1/settings/mail`: replaces the synced mail server accounts.
+    async fn set_mail_settings(&self, body: &Value) -> Result<Reply, ApiError> {
+        let Some(accounts) = body.get("accounts").and_then(Value::as_array) else {
+            return Err(ApiError::invalid("accounts must be a list."));
+        };
+        for account in accounts {
+            if !account.is_object() {
+                return Err(ApiError::invalid("Each mail account must be an object."));
+            }
+            if str_field(account, "id").is_empty() {
+                return Err(ApiError::invalid("Each mail account needs an id."));
+            }
+            if str_field(account, "email").is_empty() {
+                return Err(ApiError::invalid("Each mail account needs an email address."));
+            }
+            let protocol = str_field(account, "protocol");
+            if protocol != "imap_smtp" && protocol != "jmap" {
+                return Err(ApiError::invalid(format!(
+                    "Unsupported mail protocol \"{protocol}\" (use imap_smtp or jmap)."
+                )));
+            }
+        }
+        let value = Value::Array(accounts.clone()).to_string();
+        let c = &self.client;
+        retrying(|| c.set_setting(MAIL_SETTINGS, &value, now_unix())).await?;
+        self.mail_settings().await
     }
 
     // --- The phone's settings -------------------------------------------------
