@@ -14,6 +14,7 @@ import org.jetbrains.amper.plugins.Output
 import org.jetbrains.amper.plugins.TaskAction
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import kotlin.io.path.Path
 import kotlin.io.path.div
 import kotlin.io.path.isRegularFile
@@ -34,6 +35,11 @@ private val isMac = System.getProperty("os.name").startsWith("Mac")
  *
  * It runs on every build that needs the bindings: cargo decides what to rebuild, and every output is only written
  * when it changed, so an unchanged crate recompiles nothing downstream.
+ *
+ * On Linux with `PRISM_UNIFFI_CACHE` set (CI), that directory holds the library and the bindgen from an earlier
+ * build of the same Rust sources: when both are there they are used and cargo doesn't run; otherwise the ones cargo
+ * builds are put there too. Whoever sets it keys the directory by everything they are built from
+ * (.github/workflows/android.yaml).
  */
 @TaskAction(executionAvoidance = ExecutionAvoidance.Disabled)
 fun generateBindings(
@@ -50,13 +56,28 @@ fun generateBindings(
     @Output defFile: Path,
 ) {
     val root = Path(workspace)
-    val cargo = findTool("cargo") ?: error("cargo is not on PATH: install Rust (rustup.rs)")
-    // Rocky's SQLite is the bundled one, with the preupdate hook it needs.
-    val env = mapOf("LIBSQLITE3_SYS_USE_PKG_CONFIG" to "0")
-    run(listOf(cargo, "build", "--release", "-p", crate, "-p", bindgen), root, env)
-    val release = cargoTargetDir(cargo, root) / "release"
-    val dylib = release / (if (isMac) "lib$library.dylib" else "lib$library.so")
-    check(dylib.isRegularFile()) { "cargo built no $dylib: is $crate's crate-type cdylib?" }
+    val dylibName = if (isMac) "lib$library.dylib" else "lib$library.so"
+    // The Mac also needs the static library, so it always builds.
+    val cache = System.getenv("PRISM_UNIFFI_CACHE")?.takeIf { it.isNotBlank() && !isMac }?.let(::Path)
+    val release = if (cache != null && (cache / dylibName).isRegularFile() && (cache / "uniffi-bindgen").isRegularFile()) {
+        println("uniffi: $dylibName and uniffi-bindgen from $cache")
+        cache
+    } else {
+        val cargo = findTool("cargo") ?: error("cargo is not on PATH: install Rust (rustup.rs)")
+        // Rocky's SQLite is the bundled one, with the preupdate hook it needs.
+        val env = mapOf("LIBSQLITE3_SYS_USE_PKG_CONFIG" to "0")
+        run(listOf(cargo, "build", "--release", "-p", crate, "-p", bindgen), root, env)
+        val built = cargoTargetDir(cargo, root) / "release"
+        check((built / dylibName).isRegularFile()) { "cargo built no ${built / dylibName}: is $crate's crate-type cdylib?" }
+        if (cache != null) {
+            Files.createDirectories(cache)
+            for (name in listOf(dylibName, "uniffi-bindgen")) {
+                Files.copy(built / name, cache / name, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES)
+            }
+        }
+        built
+    }
+    val dylib = release / dylibName
 
     val generated = defFile.parent.resolveSibling("tmp-bindings")
     deleteTree(generated)
