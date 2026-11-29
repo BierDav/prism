@@ -1,12 +1,16 @@
 # Tests and builds the prism worker image (worker/, rocky-prism/, and the
 # prism CLI it ships, cli/) on every push to main that changes it, natively
 # on an x64 and an arm64 runner (Rust with Rocky's bundled SQLite doesn't
-# cross-compile easily). Per architecture, the jobs run side by side: the
-# workspace's tests, split across runners, and the release build, which
-# pushes the binaries in a distroless image (worker/Dockerfile, target
-# prebuilt). Once all pass, publish makes one multi-architecture image and
-# pins it by name and digest in deploy/kustomization.yaml for Argo CD. Tags
-# carry the run id, so a rerun never retags (and orphans) a pinned digest.
+# cross-compile easily). The jobs run side by side: the workspace's tests,
+# split across runners, and per architecture the release build, which pushes
+# the binaries in a distroless image (worker/Dockerfile, target prebuilt).
+# Once the arm64 tests and both builds pass, publish makes one
+# multi-architecture image and pins it by name and digest in
+# deploy/kustomization.yaml for Argo CD, about two minutes after the push.
+# The x64 runs of the same tests take a minute longer on their 2-core runners,
+# so they don't hold the pin back: a failure there fails the run after the
+# pin. Tags carry the run id, so a rerun never retags (and orphans) a pinned
+# digest.
 name: Worker image
 on:
   push:
@@ -39,22 +43,20 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   LIBSQLITE3_SYS_USE_PKG_CONFIG: 0
 jobs:
-  # The tests are CPU-bound (each sync test runs several replicas), and the
-  # x64 runners' 4 vCPUs are 2 cores: three shards there, two on arm64.
+  # The tests are CPU-bound (each sync test runs several replicas). The arm64
+  # runners' 4 vCPUs are 4 cores, and their three shards gate the pin.
   test:
-    name: test (${{ matrix.arch }}, ${{ matrix.shard }}/${{ matrix.shards }})
+    name: test (arm64, ${{ matrix.shard }}/${{ matrix.shards }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { arch: amd64, runner: ubuntu-24.04, shard: 1, shards: 3 }
-          - { arch: amd64, runner: ubuntu-24.04, shard: 2, shards: 3 }
-          - { arch: amd64, runner: ubuntu-24.04, shard: 3, shards: 3 }
-          - { arch: arm64, runner: ubuntu-24.04-arm, shard: 1, shards: 2 }
-          - { arch: arm64, runner: ubuntu-24.04-arm, shard: 2, shards: 2 }
+        arch: [arm64]
+        runner: [ubuntu-24.04-arm]
+        shard: [1, 2, 3]
+        shards: [3]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
-    steps:
+    steps: &test-steps
       - uses: actions/checkout@v4
       - name: Rust toolchain
         run: |
@@ -82,8 +84,22 @@ jobs:
           cargo nextest run --locked --workspace --profile ci \
             --partition "slice:${{ matrix.shard }}/${{ matrix.shards }}"
       - name: Doc tests
-        if: matrix.shard == 1
+        if: matrix.arch == 'arm64' && matrix.shard == 1
         run: cargo test --locked --workspace --doc
+  # The same tests on x64, whose 4 vCPUs are 2 cores; publish doesn't wait
+  # for them.
+  test-amd64:
+    name: test (amd64, ${{ matrix.shard }}/${{ matrix.shards }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64]
+        runner: [ubuntu-24.04]
+        shard: [1, 2, 3]
+        shards: [3]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps: *test-steps
   build:
     strategy:
       matrix:
