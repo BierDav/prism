@@ -375,6 +375,27 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
         )
     }
 
+    /**
+     * Whether the owner is at this Mac (PUT /v1/presence): [present], why
+     * ([reason]: `input`, `idle`, `lid`, `sleep`, `locked`, `display`, `quit`)
+     * and when the last keyboard or mouse input was ([lastInputAt], seconds
+     * since 1970). The leader holds a finished T3 thread's phone notification
+     * while some Mac is present and sends it once that Mac goes away without
+     * input after the thread ended.
+     */
+    @Throws(Exception::class)
+    suspend fun reportPresence(present: Boolean, reason: String, lastInputAt: Long) {
+        send(
+            "PUT",
+            "/v1/presence",
+            buildJsonObject {
+                put("present", present)
+                put("reason", reason)
+                put("last_input_at", lastInputAt)
+            },
+        )
+    }
+
     /** Pending outgoing call requests from a Mac. */
     @Throws(Exception::class)
     suspend fun pendingCallRequests(): List<CallRequest> =

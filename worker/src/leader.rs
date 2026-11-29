@@ -130,6 +130,13 @@ impl LeaderWork {
         self.deliver_settings_pushes()
             .await
             .map_err(|err| format!("settings push: {err}"))?;
+        // Every tick, so a Mac going away sends what it held at once.
+        // Its failing must not hold up the alerts' pushes below.
+        if let Err(err) =
+            crate::threads::deliver_thread_finishes(&self.client, &self.pusher, (self.now)()).await
+        {
+            eprintln!("prism-worker: finished threads failed; retrying: {err}");
+        }
         // Alerts that fired or ended wake the phone in the same pass.
         self.deliver_alert_pushes()
             .await
@@ -211,10 +218,26 @@ impl LeaderWork {
         {
             eprintln!("prism-worker: agent watcher failed: {err}");
         }
-        if let Err(err) =
-            crate::questions::scan_questions(&self.client, &self.t3, &self.pusher, now).await
+        // One listing of the active threads for questions and finished threads.
+        let listing = crate::threads::list_active(&self.t3).await;
+        if let Err(err) = crate::questions::scan_listed_questions(
+            &self.client,
+            &self.t3,
+            &self.pusher,
+            &listing,
+            now,
+        )
+        .await
         {
             eprintln!("prism-worker: question scanner failed: {err}");
+        }
+        if let Err(err) =
+            crate::threads::track_thread_finishes(&self.client, &self.t3, &listing, now).await
+        {
+            eprintln!("prism-worker: finished-thread tracker failed: {err}");
+        }
+        if let Err(err) = crate::threads::prune_thread_finishes(&self.client, now).await {
+            eprintln!("prism-worker: pruning finished threads failed: {err}");
         }
         if let Err(err) = crate::approvals::scan_approvals(&self.client, &self.pusher, now).await {
             eprintln!("prism-worker: approval scanner failed: {err}");

@@ -648,13 +648,14 @@ own notification from the JSON.
 | `agent.question` | A T3 thread asks the owner, whether Prism started it or not | `questionId`, `agentId`, `alertId`, `host`, `environmentId`, `threadId` | Notify. Tap opens the question (`GET /v1/questions`) or the thread in T3. For a thread Prism did not start, `agentId` is the thread ID and `title` is "Agent asks: <thread title>". |
 | `question.closed` | A question was answered (in the app or in T3) or is no longer pending | `questionId`, `host`, `environmentId`, `threadId` | Remove the notification whose `agent.question` had this `questionId` and refresh the questions. Don't notify. |
 | `agent.finished` | A turn ended | `agentId`, `alertId`, `state` (`finished`/`failed`), `host`, `environmentId`, `threadId` | Notify quietly. `body` is the start of `lastMessage`. Tap opens the thread. |
+| `thread.finished` | A T3 thread Prism did not start finished a turn while the owner was away from their Macs (see "Presence") | `state` (`finished`/`failed`), `host`, `environmentId`, `threadId` | The phone notifies (one notification per thread, the newest turn's); a Mac ignores it. `title` is "Finished: <thread title> · <host>", `body` the turn's final message. Tap opens the thread. |
 | `app.settings` | A phone's settings changed | `device` | The phone with that name applies its settings. Don't notify. No values in the push. |
 | `notice` | Something the owner should do (e.g. a T3 session expires soon) | — | Notify quietly. |
 | `app.release` | A new version of an Android package is published | `package`, `versionCode` | The app with that package checks for its update. Don't notify. |
 | `placement.changed` | Placement profiles or policy changed | — | Reload the Profiles page if it is open. Don't notify. |
 
 `title` and `body` are plain text, at most 200 and 1,000 characters. For
-`agent.question` and `agent.finished` the message carries what the app needs to
+`agent.question`, `agent.finished` and `thread.finished` the message carries what the app needs to
 open the thread without asking the API. An `agent.question`'s `body` lists the
 questions, one per line.
 
@@ -769,6 +770,25 @@ the committed one.
 - `DELETE /v1/assistant/conversations/{id}` deletes it with its rows and
   leaves a tombstone, which refuses every later save of that ID; it returns
   `{"ok": true}`, also for an ID the replica never had.
+
+## Presence
+
+A Mac tells the leader whether the owner is at it, so the phone hears of a
+finished T3 thread (`thread.finished`) only while they are not:
+
+- `PUT /v1/presence` with `{"present": true, "reason": "input",
+  "last_input_at": 1795255300}` writes the calling device's `presence` row
+  and answers `{"ok": true}`. `reason` is `input` (present), `idle` (no
+  keyboard or mouse input for 60 seconds), `lid` (lid closed, not in
+  clamshell mode), `sleep`, `locked` (screen locked or another session in
+  front) or `display` (displays asleep); `last_input_at` is the last input,
+  in seconds since 1970. The Mac writes it on every change and every 30
+  seconds while present; a row older than 100 seconds counts as away.
+
+The leader sends a finished turn at once when no Mac is present. While one
+is, it holds the turn: input on any Mac after the turn ended drops it (the
+owner was there), a Mac going away without such input sends it then, and
+after 15 minutes it is sent anyway (docs/worker.md, "Finished threads").
 
 ## Health
 

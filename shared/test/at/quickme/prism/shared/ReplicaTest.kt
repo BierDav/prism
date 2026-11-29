@@ -82,6 +82,13 @@ suspend fun replicaTests(directory: String) {
     }
     check(invalid?.status == 400) { "an unknown task was accepted" }
     check(PrismReplica.peers("wss://a\n wss://b ,\n") == listOf("wss://a", "wss://b")) { "peers" }
+    // A Mac's presence lands in its row (PUT /v1/presence).
+    coroutineScope {
+        val changed = async { withTimeout(10_000) { replica.changes(listOf("presence")).first() } }
+        kotlinx.coroutines.delay(200)
+        api.reportPresence(present = true, reason = "input", lastInputAt = 100)
+        check("presence" in changed.await()) { "the presence write changed no presence row" }
+    }
 
     // The assistant's conversations: stored, read back, listed, deleted.
     val stored = api.saveAssistantConversation(
