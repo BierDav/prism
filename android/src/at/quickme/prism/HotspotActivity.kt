@@ -28,7 +28,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExposedDropdownMenu
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
@@ -101,6 +104,8 @@ internal data class HotspotState(
     /** Why there's no answer. */
     val error: String?,
     val shell: Boolean,
+    /** Whether Prism manages the hotspot (false: manual Android control). */
+    val managed: Boolean = true,
 )
 
 @Composable
@@ -155,11 +160,19 @@ private fun HotspotScreen(onBack: () -> Unit) {
     }
 
     val state = remember(changes, info, error) {
-        HotspotState(Hotspot.mode(context), if (sample) true else Hotspot.on, info, error, sample || Shell.available())
+        HotspotState(
+            Hotspot.mode(context),
+            if (sample) true else Hotspot.on,
+            info,
+            error,
+            sample || Shell.available(),
+            if (sample) true else Hotspot.managed(context),
+        )
     }
     HotspotContent(
         state, busy, notice,
         onKeepOn = { Hotspot.setMode(context, if (it) Hotspot.NORMAL else Hotspot.INSTANT) },
+        onManaged = { Hotspot.setManaged(context, it) },
         onTurnOn = { act("Turn on") { Hotspot.startNow(context); null } },
         onTurnOff = { act("Turn off") { Hotspot.stopNow(context); null } },
         onSave = { config ->
@@ -180,6 +193,7 @@ internal fun HotspotContent(
     busy: String?,
     notice: String?,
     onKeepOn: (Boolean) -> Unit,
+    onManaged: (Boolean) -> Unit = {},
     onTurnOn: () -> Unit,
     onTurnOff: () -> Unit,
     onSave: (Hotspot.Config) -> Unit,
@@ -189,10 +203,12 @@ internal fun HotspotContent(
     val normal = s.mode == Hotspot.NORMAL
     val clients = s.info?.clients
     val subtitle = when {
+        !s.managed -> if (s.on) "On · managed by Android" else "Off · managed by Android"
         !s.on -> if (normal) "Off · starting" else "Off · comes on when your Mac asks"
         clients == null -> if (normal) "On · always" else "On · instant"
         else -> (if (normal) "On · always · " else "On · instant · ") + devices(clients.size)
     }
+    var menu by remember { mutableStateOf(false) }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
@@ -201,6 +217,19 @@ internal fun HotspotContent(
                 title = { PageTitle("Hotspot") },
                 subtitle = { Text(subtitle) },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") } },
+                actions = {
+                    IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreVert, "More") }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(
+                            text = { Text("Manage hotspot") },
+                            trailingIcon = { Checkbox(checked = s.managed, onCheckedChange = null) },
+                            onClick = {
+                                menu = false
+                                onManaged(!s.managed)
+                            },
+                        )
+                    }
+                },
                 scrollBehavior = scrollBehavior,
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface,
@@ -217,29 +246,42 @@ internal fun HotspotContent(
                 bottom = padding.calculateBottomPadding() + 32.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item {
-                SettingToggle(
-                    title = "Keep it on",
-                    detail = if (normal) "On all the time, for every device with the password"
-                        else "Instant: comes on when your Mac asks, for one device, and goes off 2 minutes after it left",
-                    checked = normal,
-                    onCheckedChange = onKeepOn,
-                )
-            }
-            if (!normal && s.shell) {
+            if (!s.managed) {
                 item {
-                    Row(Modifier.padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        if (s.on) {
-                            FilledTonalButton(onClick = onTurnOff, enabled = busy == null, shapes = ButtonDefaults.shapes()) {
-                                Text("Turn off now")
+                    Panel {
+                        StatusRow(
+                            PrismIcons.Hotspot,
+                            "Prism hotspot control is off",
+                            "Turn your hotspot on or off manually in Android Settings. Re-enable from the menu above.",
+                            Health.Off,
+                        )
+                    }
+                }
+            } else {
+                item {
+                    SettingToggle(
+                        title = "Keep it on",
+                        detail = if (normal) "On all the time, for every device with the password"
+                            else "Instant: comes on when your Mac asks, for one device, and goes off 2 minutes after it left",
+                        checked = normal,
+                        onCheckedChange = onKeepOn,
+                    )
+                }
+                if (!normal && s.shell) {
+                    item {
+                        Row(Modifier.padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (s.on) {
+                                FilledTonalButton(onClick = onTurnOff, enabled = busy == null, shapes = ButtonDefaults.shapes()) {
+                                    Text("Turn off now")
+                                }
+                            } else {
+                                FilledTonalButton(onClick = onTurnOn, enabled = busy == null, shapes = ButtonDefaults.shapes()) {
+                                    Text("Turn on now")
+                                }
                             }
-                        } else {
-                            FilledTonalButton(onClick = onTurnOn, enabled = busy == null, shapes = ButtonDefaults.shapes()) {
-                                Text("Turn on now")
-                            }
+                            if (busy == "Turn on" || busy == "Turn off") LoadingIndicator(Modifier.size(28.dp))
                         }
-                        if (busy == "Turn on" || busy == "Turn off") LoadingIndicator(Modifier.size(28.dp))
                     }
                 }
             }

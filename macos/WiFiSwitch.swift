@@ -115,10 +115,12 @@ final class WiFiSwitch: NSObject, ObservableObject {
     private var scanning = false
     private var proving = false
     private var joinBusy = false
+    private var joinCancel: CancelFlag?
     private var joinStarted: Date?
     private var joinPausedUntil: Date?
     private var joinMissingLogged = false
     private var joinLookingLogged = false
+    private var joinNeedsPasswordLogged: Set<String> = []
     /// Probes in a row without working internet on `failedSSID`.
     private var failures = 0
     private var failedSSID: String?
@@ -301,6 +303,7 @@ final class WiFiSwitch: NSObject, ObservableObject {
             joinPausedUntil = nil
             joinError = nil
             joinLookingLogged = false
+            joinNeedsPasswordLogged = []
             scheduleJoin(after: 2)
         } else {
             stopJoining(reason: nil)
@@ -320,6 +323,8 @@ final class WiFiSwitch: NSObject, ObservableObject {
     private func stopJoining(reason: String?) {
         joinTimer?.invalidate()
         joinTimer = nil
+        joinCancel?.cancel()
+        joinCancel = nil
         guard joining else { return }
         joining = false
         if let reason { log("wifi: stopped looking for the phone's hotspot (\(reason))") }
@@ -359,19 +364,35 @@ final class WiFiSwitch: NSObject, ObservableObject {
             log("wifi: looking for the phone's hotspot (\(names.joined(separator: ", ")))")
         }
         joinBusy = true
+        let cancel = CancelFlag()
+        joinCancel = cancel
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { try Self.joinHotspot(names: names) }
+            let result = Result { try Self.joinHotspot(names: names, cancelled: cancel) }
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.joined(result) }
+                MainActor.assumeIsolated { self?.joined(result, cancelled: cancel) }
             }
         }
     }
 
-    private func joined(_ result: Result<JoinResult, Error>) {
+    private func joined(_ result: Result<JoinResult, Error>, cancelled: CancelFlag) {
         joinBusy = false
+        if joinCancel === cancelled { joinCancel = nil }
+        // If we already connected or stopped asking while the scan/join was in
+        // flight, ignore the stale result.
+        guard joining, !cancelled.isCancelled else { return }
         switch result {
         case .success(.notFound):
             break
+        case .success(.alreadyConnected(let ssid)):
+            joinError = nil
+            stopJoining(reason: "already on \(ssid)")
+            return
+        case .success(.needsPassword(let ssid)):
+            joinError = "waiting for macOS to join \(ssid); save its password in Prism's Wi-Fi tab to join directly"
+            if joinNeedsPasswordLogged.insert(ssid).inserted {
+                log("wifi: found \(ssid), but no password is saved in Prism's Wi-Fi tab; leaving the join to macOS")
+            }
+            joinPausedUntil = Date().addingTimeInterval(Self.joinSlowInterval)
         case .success(.joined(let ssid, let savedPassword)):
             joinError = nil
             log("wifi: joined the phone's hotspot \(ssid)\(savedPassword ? " (with the password saved in Prism)" : "")")
@@ -386,8 +407,27 @@ final class WiFiSwitch: NSObject, ObservableObject {
         nextJoin()
     }
 
+    final class CancelFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+    }
+
     enum JoinResult: Sendable {
         case notFound
+        case alreadyConnected(String)
+        case needsPassword(String)
         case joined(String, savedPassword: Bool)
     }
 
@@ -397,37 +437,52 @@ final class WiFiSwitch: NSObject, ObservableObject {
         var triedSavedPassword: Bool
         var errorDescription: String? {
             "couldn't join the phone's hotspot \(ssid): \(underlying)"
-                + (triedSavedPassword ? " (also with the password saved in Prism)" : "; if macOS doesn't know its password, save it in Prism's Wi-Fi tab")
+                + (triedSavedPassword ? " (with the password saved in Prism)" : "; save its password in Prism's Wi-Fi tab")
         }
     }
 
     /// Directed scans for `names` (hidden ones too), then joins the strongest:
-    /// first as the known network macOS keeps (nil password), then with the
-    /// password saved in Prism. Blocks for seconds; not on the main thread.
-    nonisolated static func joinHotspot(names: [String]) throws -> JoinResult {
+    /// with the password saved in Prism (or without a password for an open
+    /// network). Calling `associate(to:password:nil)` on a WPA2/WPA3 network
+    /// fails with `tmpErr (-3900)` on macOS and tears down an active or
+    /// in-progress auto-join, so protected networks without a saved password
+    /// are left to macOS auto-join. Blocks for seconds; not on the main thread.
+    nonisolated static func joinHotspot(names: [String], cancelled: CancelFlag) throws -> JoinResult {
+        guard !cancelled.isCancelled else { return .notFound }
         guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError("no Wi-Fi interface") }
         guard interface.powerOn() else { throw WiFiError("Wi-Fi is off") }
+        if let currentSSID = interface.ssid(), names.contains(currentSSID) {
+            return .alreadyConnected(currentSSID)
+        }
         var found: [String: CWNetwork] = [:]
         for name in names {
+            if cancelled.isCancelled { return .notFound }
             for network in try interface.scanForNetworks(withName: name, includeHidden: true) where network.ssid == name {
                 if found[name].map({ $0.rssiValue < network.rssiValue }) ?? true { found[name] = network }
             }
         }
+        guard !cancelled.isCancelled else { return .notFound }
+        if let currentSSID = interface.ssid(), names.contains(currentSSID) {
+            return .alreadyConnected(currentSSID)
+        }
         guard let ssid = WiFiPolicy.hotspotToJoin(scan: found.mapValues(\.rssiValue), hotspots: names),
               let network = found[ssid] else { return .notFound }
-        do {
-            try interface.associate(to: network, password: nil)
-            return .joined(ssid, savedPassword: false)
-        } catch {
-            guard let password = HotspotPassword.get(ssid) else {
-                throw JoinError(ssid: ssid, underlying: describe(error), triedSavedPassword: false)
-            }
+        if let password = HotspotPassword.get(ssid) {
             do {
                 try interface.associate(to: network, password: password)
                 return .joined(ssid, savedPassword: true)
             } catch {
                 throw JoinError(ssid: ssid, underlying: describe(error), triedSavedPassword: true)
             }
+        }
+        guard network.supportsSecurity(.none) else {
+            return .needsPassword(ssid)
+        }
+        do {
+            try interface.associate(to: network, password: nil)
+            return .joined(ssid, savedPassword: false)
+        } catch {
+            throw JoinError(ssid: ssid, underlying: describe(error), triedSavedPassword: false)
         }
     }
 
@@ -493,8 +548,7 @@ final class WiFiSwitch: NSObject, ObservableObject {
             }
         case .failure(let error):
             let text = Self.describe(error)
-            if leftPhone, Self.current(hotspots: networks.hotspotSet, expensive: expensive).seen.phoneHotspot,
-               hotspot?.release(ssid: ssid) == true {
+            if leftPhone, hotspot?.release(ssid: ssid) == true {
                 // macOS couldn't join it itself; the phone switching its
                 // instant hotspot off lets macOS auto-join the best one.
                 log("wifi: couldn't join \(ssid) (\(text)); releasing the phone's hotspot instead")

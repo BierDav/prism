@@ -129,6 +129,21 @@ object Hotspot {
     @JvmStatic
     fun mode(c: Context): String = if (prefs(c).getString("mode", INSTANT) == NORMAL) NORMAL else INSTANT
 
+    /** Whether Prism manages the hotspot (false: hands off, let Android/user control it manually). */
+    @JvmStatic
+    fun managed(c: Context): Boolean = prefs(c).getBoolean("managed", true)
+
+    @JvmStatic
+    fun setManaged(c: Context, managed: Boolean) {
+        prefs(c).edit().putBoolean("managed", managed).apply()
+        Log.i(TAG, if (managed) "managed on" else "managed off")
+        main.removeCallbacks(restart)
+        bleWaitingUntil = 0
+        checked = false
+        apply(c)
+        changed()
+    }
+
     /** Switches the mode (the tile) and applies it. */
     @JvmStatic
     fun setMode(c: Context, mode: String) {
@@ -231,13 +246,15 @@ object Hotspot {
                 instantOn = false
             }
             main.removeCallbacks(restart)
-            if (!now && mode(c) == NORMAL) {
-                // Wait a little: Wi-Fi restarts the hotspot by itself at times
-                // (a country code change), and someone switching it off sees it
-                // go off first.
-                main.postDelayed(restart, RESTART_DELAY_MS)
+            if (managed(c)) {
+                if (!now && mode(c) == NORMAL) {
+                    // Wait a little: Wi-Fi restarts the hotspot by itself at times
+                    // (a country code change), and someone switching it off sees it
+                    // go off first.
+                    main.postDelayed(restart, RESTART_DELAY_MS)
+                }
+                if (now && !checked) worker.execute { reconcile(c) }
             }
-            if (now && !checked) worker.execute { reconcile(c) }
             updateScan(c)
             changed()
         }
@@ -257,6 +274,7 @@ object Hotspot {
 
     /** On the worker thread. */
     private fun reconcile(c: Context) {
+        if (!managed(c)) return
         if (mode(c) == NORMAL) {
             if (on && checked) return
             // The tool checks what runs: a normal hotspot stays as it is, any
@@ -284,7 +302,7 @@ object Hotspot {
 
     /** On the worker thread: the Mac asked. */
     private fun startForMac(c: Context) {
-        if (mode(c) != INSTANT) return
+        if (!managed(c) || mode(c) != INSTANT) return
         val r = tool(c, "start", INSTANT)
         if (r == null) {
             bleWaitingUntil = SystemClock.elapsedRealtime() + BLE_PENDING_MS
@@ -300,7 +318,7 @@ object Hotspot {
 
     /** On the worker thread: the Mac left for a proven Wi-Fi. */
     private fun releaseForMac(c: Context) {
-        if (mode(c) != INSTANT || !on || !instantOn) return
+        if (!managed(c) || mode(c) != INSTANT || !on || !instantOn) return
         tool(c, "stop")
     }
 
@@ -449,7 +467,7 @@ object Hotspot {
     private fun updateScan(c: Context) {
         if (!supported()) return
         val scanner = scanner(c)
-        val want = mode(c) == INSTANT && key(c) != null && scanner != null &&
+        val want = managed(c) && mode(c) == INSTANT && key(c) != null && scanner != null &&
             c.getSystemService(LocationManager::class.java)?.isLocationEnabled == true &&
             known && (!on || instantOn) &&
             granted(c, Manifest.permission.BLUETOOTH_SCAN) && granted(c, Manifest.permission.ACCESS_FINE_LOCATION)
@@ -487,7 +505,7 @@ object Hotspot {
     /** Results of the scan (the PendingIntent). */
     private fun scanned(c: Context, results: List<ScanResult>, done: () -> Unit) {
         val key = key(c)
-        if (key == null || mode(c) != INSTANT) return done()
+        if (!managed(c) || key == null || mode(c) != INSTANT) return done()
         val now = System.currentTimeMillis()
         val uuids = results.flatMap { r -> r.scanRecord?.serviceUuids.orEmpty().map { it.uuid } }
         val release = on && instantOn && uuids.any { HotspotToken.accepts(key, it, now, HotspotToken.RELEASE) }
