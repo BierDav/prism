@@ -214,6 +214,8 @@
             android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
         <receiver android:name=".Updater$Done" android:exported="false" />
+        <!-- A publication's Copy link and Stop (Publications.kt). -->
+        <receiver android:name=".Publications$Receiver" android:exported="false" />
 
         <!-- Shell access (shell/, android/shizuku/README.md): the shell server hands
              its binder here, and so do its user services; only the shell user

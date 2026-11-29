@@ -148,6 +148,15 @@ pub fn router(state: AppState) -> Router {
             post(post_event).layer(DefaultBodyLimit::max(MAX_EVENT_BODY_BYTES + 1)),
         )
         .route("/v1/ping", get(ping))
+        .route(
+            "/v1/publications",
+            post(crate::publications::post_publication),
+        )
+        .route(
+            "/v1/publications/{id}",
+            put(crate::publications::put_publication)
+                .delete(crate::publications::delete_publication),
+        )
         .route("/v1/t3/client-session", put(put_t3_client_session))
         .route("/v1/t3/device-session", put(put_t3_device_session))
         .route("/v1/t3/device-sessions", get(get_t3_device_sessions))

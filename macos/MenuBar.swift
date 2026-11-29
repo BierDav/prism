@@ -90,13 +90,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         return decoded.isEmpty ? nil : decoded
     }
 
-    /// A notification about an agent opens its thread in T3 Code.
+    /// A notification about an agent opens its thread in T3 Code; one about
+    /// a publication opens its https link.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         if let text = response.notification.request.content.userInfo["link"] as? String,
-           let link = URL(string: text), link.scheme == "t3code" {
+           let link = URL(string: text), link.scheme == "t3code" || link.scheme == "https" {
             DispatchQueue.main.async { NSWorkspace.shared.open(link) }
         }
         completionHandler()

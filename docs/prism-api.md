@@ -637,7 +637,7 @@ The ntfy message's `message` field is a JSON string:
 The server also sets ntfy's `title`, `priority` and `tags`, so a stock ntfy
 client shows something useful. Priority: 5 for a critical `alert.firing`, 4 for
 a warning one and for `agent.question`, 1 for `alert.ended`,
-`agent.started`, `app.release`, `app.settings`, `placement.changed` and `question.closed`, 3 for everything else. The apps build their
+`agent.started`, `app.release`, `app.settings`, `placement.changed`, `publication.ended` and `question.closed`, 3 for everything else. The apps build their
 own notification from the JSON.
 
 | `type` | When | Extra fields | Suggested handling |
@@ -649,6 +649,8 @@ own notification from the JSON.
 | `question.closed` | A question was answered (in the app or in T3) or is no longer pending | `questionId`, `host`, `environmentId`, `threadId` | Remove the notification whose `agent.question` had this `questionId` and refresh the questions. Don't notify. |
 | `agent.finished` | A turn ended | `agentId`, `alertId`, `state` (`finished`/`failed`), `host`, `environmentId`, `threadId` | Notify quietly. `body` is the start of `lastMessage`. Tap opens the thread. |
 | `thread.finished` | A T3 thread Prism did not start finished a turn while the owner was away from their Macs (see "Presence") | `state` (`finished`/`failed`), `host`, `environmentId`, `threadId` | The phone notifies (one notification per thread, the newest turn's); a Mac ignores it. `title` is "Finished: <thread title> · <host>", `body` the turn's final message. Tap opens the thread. |
+| `publication.live` | A dev host publishes a service (`prism publish`) and the edge reaches it | `publicationId`, `url`, `shortUrl`, `host` | Notify. The phone keeps it in the shade while it is live, with Open, Copy link and Stop (`POST /v1/publications/{id}/stop`); tap opens `url`. |
+| `publication.ended` | That publication ended (its process stopped, Stop, its lease lapsed or its time ran out) | `publicationId`, `url`, `shortUrl`, `host` | Remove its notification; the phone shows a quiet note for ten minutes. |
 | `app.settings` | A phone's settings changed | `device` | The phone with that name applies its settings. Don't notify. No values in the push. |
 | `notice` | Something the owner should do (e.g. a T3 session expires soon) | — | Notify quietly. |
 | `app.release` | A new version of an Android package is published | `package`, `versionCode` | The app with that package checks for its update. Don't notify. |

@@ -87,6 +87,24 @@ spec:
       port: 8080
       targetPort: http
 ---
+# The workers' internal port: edge Traefik polls /traefik here for the
+# publications' routes (`prism publish`, docs/worker.md "Publications"). No
+# Ingress routes it, so only the cluster reaches it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: prism-worker-edge
+  namespace: monitoring
+  labels:
+    app: prism-worker
+spec:
+  selector:
+    app: prism-worker
+  ports:
+    - name: edge
+      port: 8081
+      targetPort: edge
+---
 # Rocky must be able to replicate a schema update even when all workers
 # are unready for application requests.
 apiVersion: v1
@@ -220,6 +238,8 @@ spec:
               containerPort: 7411
             - name: http
               containerPort: 8080
+            - name: edge
+              containerPort: 8081
           # /ready is 503 while the replica is incomplete, so webhooks and the
           # apps' API go to a worker that can serve them (worker/src/health.rs).
           readinessProbe:

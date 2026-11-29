@@ -4,11 +4,12 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// The schema's version. Version 2 added the assistant's tables; version 3
 /// added `call_requests` for placing outgoing phone calls from a Mac; version
 /// 4 added `presence` and `thread_finishes` for the phone's notifications of
-/// finished T3 threads while the owner is away from their Macs. All are
+/// finished T3 threads while the owner is away from their Macs; version 5
+/// added `publications`, the services machines publish for a while. All are
 /// additive changes, which the first issuer opening with them publishes as a
 /// `continue` seal and every other replica follows (docs/worker.md,
 /// "Schema changes").
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -591,6 +592,56 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                     Column::new("finished_at", Affinity::Integer)
                         .required()
                         .default(0),
+                )
+                .column(Column::new("updated_at", Affinity::Integer).required()),
+        )
+        .table(
+            // A service a machine publishes while `prism publish` runs there
+            // (rocky-prism/src/publications.rs): one row per publication,
+            // replaced on every renewal, stop or end. Edge Traefik routes
+            // `<name>.<domain>` and `<short host>/<code>` to `address:port`
+            // while it is live (worker/src/publications.rs).
+            Table::replayed("publications")
+                .column(Column::new("publication_id", Affinity::Text).required())
+                .column(Column::new("machine", Affinity::Text).required())
+                .column(Column::new("name", Affinity::Text).required())
+                .column(Column::new("code", Affinity::Text).required())
+                .column(Column::new("address", Affinity::Text).required())
+                .column(Column::new("port", Affinity::Integer).required())
+                .column(Column::new("target", Affinity::Text).required().default(""))
+                .column(Column::new("title", Affinity::Text).required().default(""))
+                .column(
+                    Column::new("keep_host", Affinity::Integer)
+                        .required()
+                        .default(false),
+                )
+                .column(Column::new("created_at", Affinity::Integer).required())
+                .column(Column::new("renewed_at", Affinity::Integer).required())
+                .column(Column::new("expires_at", Affinity::Integer).required())
+                .column(
+                    Column::new("deadline", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(
+                    Column::new("verified_at", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(
+                    Column::new("ended_at", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(
+                    Column::new("end_reason", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("ended_by", Affinity::Text)
+                        .required()
+                        .default(""),
                 )
                 .column(Column::new("updated_at", Affinity::Integer).required()),
         )

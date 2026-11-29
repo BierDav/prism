@@ -128,6 +128,8 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   `t3.device.<device>.<machine>.<client|mcp>` (a device's own T3 sessions,
   which the T3 hosts register) and `t3.config` (what the devices run their
   own requests with; both in docs/direct-fix.md).
+- `publications(...)`: services the dev hosts publish while `prism publish`
+  runs ("Publications").
 - `android_releases(package, version_code, version_name, sha256, size, uploaded_at, uploaded_by, stored_on)`:
   the published Android release per package. The APK (up to 200 MiB) stays
   off Rocky so it does not bloat phone and Mac replicas: the worker that
@@ -360,6 +362,8 @@ The worker keeps the paths that outside callers use:
   never waits on Rocky's storage. It answers with the upstream's status
   (`502` when the upstream refuses the worker's credential or is
   unreachable, `504` after 10 s, `503` until configured).
+- `POST /v1/publications`, `PUT|DELETE /v1/publications/{id}`: `prism
+  publish` creates, renews and ends a publication (machine token, "Publications")
 - `GET /health`, `GET /v1/health` (`503` only while the replica is
   incomplete; it reads nothing, so a busy database never delays it)
 
@@ -649,13 +653,68 @@ minute then runs out without input, the Mac writes `present` false and the
 turn is sent retroactively. A thread that runs again supersedes a turn still
 held. Rows stay a week.
 
+## Publications
+
+`prism publish [--name NAME] [HOST:]PORT` on a dev host publishes a local
+service at `https://<name>.quickme.at/` and the short link
+`https://quickme.at/<code>` (four digits) for as long as that process runs,
+for showing a project from abroad. It is never for lasting exposure: the
+route exists only while the process holds the publication's lease, and the
+process is the forwarder the edge reaches.
+
+1. The process listens on the machine's NetBird address, on a port in
+   `publish.port_min..=port_max` (default 47000-47099, which fleet opens on
+   the dev hosts' NetBird interface), and forwards each connection to the
+   service. It answers `/.well-known/prism-publish/<nonce>` itself.
+2. It asks for the publication (`POST /v1/publications`, machine token).
+   Only the machines in `publish.machines` may publish, each from the
+   NetBird address configured there (100.64.0.0/10 only, so a publication
+   can never route into the cluster), and never a name in `publish.reserved`
+   or the worker's own list, or one that is live already. The worker picks a
+   code no publication of the last week used, so an old short link never
+   leads to someone else's service. Without `--name` the process takes the
+   working directory's name, or the next free `<name>-2`... It ends after
+   `--for` or `publish.max_seconds` (default 7 days) regardless.
+3. Edge Traefik polls `GET /traefik` on the workers' internal port
+   (`PRISM_WORKER_EDGE_BIND`, default `:8081`, the `prism-worker-edge`
+   Service; no Ingress routes it) every 5 seconds, its HTTP provider
+   (selfhosted-platform's `values/traefik.yaml`). It routes `Host(<name>.<domain>)`
+   at priority 2, so every Ingress of the cluster outranks a publication and a
+   name that belongs to a service just doesn't reach the process. The short
+   link is a 302 at priority 1000 on `short_host` (`Path(/<code>)`), above the
+   homepage. TLS is the edge's wildcard certificate. Responses carry
+   `X-Robots-Tag: noindex`. By default the service sees the forwarder's
+   address as `Host` (dev servers such as Vite accept IP addresses), and the
+   public name in `X-Forwarded-Host`; `--keep-host` passes the public `Host`.
+   The answer is never empty (a placeholder router), because Traefik keeps a
+   provider's last configuration when the next one is empty.
+4. The process fetches its probe through the public URL until its forwarder
+   answers (90 seconds at most; otherwise it ends the publication and says
+   so), then renews with `verified`: only then does the leader push
+   `publication.live`, which the phone keeps in the shade with Open, Copy
+   link and Stop.
+5. It renews the lease (120 seconds) every 30 seconds
+   (`PUT /v1/publications/{id}`). Ctrl-C, SIGTERM or SIGHUP end it
+   (`DELETE`, reason `closed`). Stop on the phone or `POST
+   /v1/publications/{id}/stop` in the replica ends it as `stopped`; the next
+   renewal answers `state: ended` and the process exits (code 3). A process
+   that is killed outright stops renewing: the route lapses with the lease
+   and the leader marks it `expired`. Every end pushes `publication.ended`.
+
+`publications(publication_id, machine, name, code, address, port, target, title, keep_host, created_at, renewed_at, expires_at, deadline, verified_at, ended_at, end_reason, ended_by, updated_at)`
+holds one row per publication, replaced on every write; reads merge the rows
+a race between workers can leave, and an ended row always wins, so a
+renewal can't bring a stopped publication back. Ended rows stay a week. While
+no worker answers Traefik keeps its last routes, but a publication whose
+process stopped has no forwarder left to reach.
+
 ## Environment
 
 Beyond the network settings above:
 
 | Variable | Use |
 | --- | --- |
-| `PRISM_CONFIG` | The config file (default `/config/config.json`; without it and without the file, defaults). The worker reads `push`, `cluster_machine`, `machines`, `ssh_runners`, `ssh_user`, `t3_url`, `t3_workspace`, `machine_instructions`, `alertmanager_url`, `reconcile_grace_seconds`, `reconcile_uptime_seconds`, `netbird_domain`, `t3_web_port`, `metrics_url`, `metrics_user`, `telemetry_url`, `telemetry_user`, `placement_log_url`, `usage_url`, `text_generation`, `android_publishers` and `devices`. |
+| `PRISM_CONFIG` | The config file (default `/config/config.json`; without it and without the file, defaults). The worker reads `push`, `cluster_machine`, `machines`, `ssh_runners`, `ssh_user`, `t3_url`, `t3_workspace`, `machine_instructions`, `alertmanager_url`, `reconcile_grace_seconds`, `reconcile_uptime_seconds`, `netbird_domain`, `t3_web_port`, `metrics_url`, `metrics_user`, `telemetry_url`, `telemetry_user`, `placement_log_url`, `usage_url`, `text_generation`, `android_publishers`, `devices` and `publish`. |
 | `PRISM_EVENT_KEY(_FILE)` | The key machine tokens and the admin token derive from. `prism` in the pod reads it too. |
 | `T3_ACCESS_TOKEN(_FILE)` | Prism's session with the cluster machine's T3 (or the secret its `t3_token` names). |
 | `PRISM_PUSH_TOKEN(_FILE)` | ntfy's publish token. |

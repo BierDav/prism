@@ -5,6 +5,7 @@ pub mod enroll;
 pub mod events;
 pub mod phase3;
 pub mod presence;
+pub mod publications;
 pub mod rank;
 pub mod schema;
 pub mod types;
@@ -17,6 +18,7 @@ pub use enroll::is_valid_device_name;
 pub use events::*;
 pub use phase3::*;
 pub use presence::*;
+pub use publications::*;
 pub use rank::{
     PROFILE_ENTRY_INSTANCE, active_account_limit, compute_burn_rate, decide_entry,
     expand_profile_references, guess_driver, is_profile_entry, live_used, model_key,
