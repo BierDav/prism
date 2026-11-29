@@ -228,6 +228,8 @@ internal class VoiceInput(private val context: Context) {
 
     /** Stops listening and takes what was heard. */
     fun stop() {
+        // Stopped by hand (the mic or the bars tapped): someone is there, so nothing heard closes nothing.
+        onNothing = null
         if (state == State.Listening || state == State.Starting) {
             state = State.Thinking
             if (endedAt == 0L) endedAt = SystemClock.elapsedRealtime()
