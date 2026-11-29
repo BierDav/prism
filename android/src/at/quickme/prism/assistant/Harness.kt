@@ -138,7 +138,7 @@ class Harness(
     )
 
     /** A run's input: the owner's words and what they attached. */
-    private class Turn(val text: String, val attachments: List<AssistAttachment>, val note: String)
+    private class Turn(val text: String, val attachments: List<AssistAttachment>, val note: String, val found: String?)
 
     /**
      * Runs one turn after [history]: the owner's [text] with [attachments],
@@ -158,6 +158,8 @@ class Harness(
         note: String = "",
         /** What the transcript shows the owner said, when not [text] (an action on a surface: "Picked: Anna"). */
         shown: String? = null,
+        /** What the phone found for [text] (Lookup.framed: contacts, their Matrix chats, T3 agents), read ahead of it. */
+        found: String? = null,
     ): List<Message> {
         emit(Event.Said(shown ?: text, attachments.map { it.name }))
         // The latest output of each tool call, by the tool that made it: tools
@@ -231,11 +233,12 @@ class Harness(
             strategy = strategy,
             toolRegistry = registry,
         )
-        return agent.run(Turn(text, attachments, note))
+        return agent.run(Turn(text, attachments, note, found))
     }
 
     private fun ai.koog.prompt.dsl.RequestMessagePartsBuilder.userParts(turn: Turn) {
         HandNotes.framed(turn.note)?.let { part(MessagePart.Text(it)) }
+        turn.found?.let { part(MessagePart.Text(it)) }
         part(MessagePart.Text(turn.text.ifBlank { "(no text)" }))
         for (a in turn.attachments) {
             when {

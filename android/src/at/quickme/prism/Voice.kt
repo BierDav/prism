@@ -1,4 +1,9 @@
-// Speech to text for the assistant, through Google's recognizer. Gemini
+// Speech to text for the assistant. With the gateway's key (assistant_api_key)
+// it is Claude's dictation on the gateway (ClaudeVoice.kt: Claude Code's
+// dictation on the owner's Claude accounts, streamed as it is said, which
+// takes German and expects the contacts' names), cleaned up before it goes
+// (Dictation.kt: hesitations, self-corrections, spoken punctuation, the
+// names' spelling); without a key, Google's recognizer. Gemini
 // itself streams to Google's private speech service (S3), which no other app
 // can reach; the public way to Google's recognition is Android's
 // SpeechRecognizer with Speech Services by Google (com.google.android.tts),
@@ -33,6 +38,21 @@ import androidx.compose.runtime.setValue
 
 /** The recognizers to prefer, best first: Speech Services by Google, then the Google app's. */
 private val PreferredRecognizers = listOf("com.google.android.tts", "com.google.android.googlequicksearchbox")
+
+/**
+ * Google's recognizer (Speech Services by Google, else the Google app's),
+ * failing that Android's on-device one; never Prism's own, which takes no
+ * speech. The assistant listens with it.
+ */
+internal fun createSpeechRecognizer(context: Context): SpeechRecognizer? {
+    val services = context.packageManager.queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
+        .mapNotNull { it.serviceInfo }
+        .filter { it.packageName != context.packageName }
+    val best = services.minByOrNull { PreferredRecognizers.indexOf(it.packageName).let { i -> if (i < 0) Int.MAX_VALUE else i } }
+    if (best != null) return SpeechRecognizer.createSpeechRecognizer(context, ComponentName(best.packageName, best.name))
+    if (SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) return SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+    return null
+}
 
 internal class VoiceInput(private val context: Context) {
     enum class State { Idle, Starting, Listening, Thinking }
@@ -71,6 +91,8 @@ internal class VoiceInput(private val context: Context) {
     val active: Boolean get() = state != State.Idle
 
     private var recognizer: SpeechRecognizer? = null
+    private var claude: ClaudeVoice? = null
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
     private var onFinal: ((String) -> Unit)? = null
 
     // For logcat's PrismLatency: when listening was asked for, and when
@@ -88,6 +110,10 @@ internal class VoiceInput(private val context: Context) {
         heard = ""
         level = 0f
         speaking = false
+        if (Settings.assistantApiKey(context).isNotEmpty()) {
+            startClaude(onText)
+            return
+        }
         val r = create() ?: run {
             error = "No speech recognizer on this phone."
             return
@@ -117,23 +143,86 @@ internal class VoiceInput(private val context: Context) {
         }
     }
 
+    /** One utterance with Claude's dictation: it ends after a moment of quiet, or at [stop]. */
+    private fun startClaude(onText: (String) -> Unit) {
+        onFinal = onText
+        state = State.Starting
+        startedAt = SystemClock.elapsedRealtime()
+        endedAt = 0L
+        var said = ""
+        val events = object : ClaudeVoice.Events {
+            lateinit var voice: ClaudeVoice
+            override fun ready() {
+                if (claude === voice && state == State.Starting) state = State.Listening
+                Log.i(LATENCY, "Claude mic ready after ${SystemClock.elapsedRealtime() - startedAt}ms")
+            }
+            override fun level(level: Float) {
+                this@VoiceInput.level = level
+                samples++
+            }
+            override fun speech() {
+                speaking = true
+            }
+            override fun writing() {
+                state = State.Thinking
+                level = 0f
+                if (endedAt == 0L) endedAt = SystemClock.elapsedRealtime()
+            }
+            override fun utterance(text: String) {
+                said = if (said.isEmpty()) text else "$said $text"
+                heard = said
+            }
+            override fun failed(message: String) {
+                error = message
+            }
+            override fun closed() {
+                if (claude !== voice) return
+                if (endedAt > 0) Log.i(LATENCY, "Claude's text ${SystemClock.elapsedRealtime() - endedAt}ms after the end of speech")
+                val deliver = onFinal
+                if (said.isEmpty()) {
+                    release()
+                    return
+                }
+                // Cleaned up as dictation (Dictation.kt) before it goes; cancelling meanwhile drops it.
+                state = State.Thinking
+                val spoken = said
+                Thread({
+                    val text = Dictation.tidy(context, spoken)
+                    main.post {
+                        if (claude !== voice) return@post
+                        if (endedAt > 0) Log.i(LATENCY, "the message ${SystemClock.elapsedRealtime() - endedAt}ms after the end of speech")
+                        heard = text
+                        release()
+                        deliver?.invoke(text)
+                    }
+                }, "assistant-dictation").start()
+            }
+        }
+        val voice = ClaudeVoice(context, events)
+        events.voice = voice
+        claude = voice
+        voice.start(Settings.dictationLanguage(context))
+    }
+
     /** Stops listening and takes what was heard. */
     fun stop() {
         if (state == State.Listening || state == State.Starting) {
             state = State.Thinking
             if (endedAt == 0L) endedAt = SystemClock.elapsedRealtime()
-            recognizer?.stopListening()
+            claude?.stop() ?: recognizer?.stopListening()
         }
     }
 
     /** Stops listening and drops what was heard. */
     fun cancel() {
+        claude?.cancel()
         recognizer?.cancel()
         heard = ""
         release()
     }
 
     private fun release() {
+        claude = null
         recognizer?.destroy()
         recognizer = null
         onFinal = null
@@ -142,23 +231,7 @@ internal class VoiceInput(private val context: Context) {
         speaking = false
     }
 
-    private fun create(): SpeechRecognizer? {
-        val component = googleRecognizer()
-        if (component != null) return SpeechRecognizer.createSpeechRecognizer(context, component)
-        if (SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
-            return SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
-        }
-        return null
-    }
-
-    /** Google's recognition service, or any recognizer but Prism's own. */
-    private fun googleRecognizer(): ComponentName? {
-        val services = context.packageManager.queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
-            .mapNotNull { it.serviceInfo }
-            .filter { it.packageName != context.packageName }
-        val best = services.minByOrNull { PreferredRecognizers.indexOf(it.packageName).let { i -> if (i < 0) Int.MAX_VALUE else i } }
-        return best?.let { ComponentName(it.packageName, it.name) }
-    }
+    private fun create(): SpeechRecognizer? = createSpeechRecognizer(context)
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {

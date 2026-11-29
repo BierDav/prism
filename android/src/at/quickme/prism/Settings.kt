@@ -30,7 +30,7 @@ object Settings {
         "relay_url", "relay_token", "t3_url", "prism_url", "rocky_provisioning", "rocky_peers", "device_name",
         "telemetry_url", "telemetry_user", "telemetry_password", "netbird_setup_key", "netbird_management_url",
         "background_restricted", "background_charging_only", "activity_recognition_denied", "hotspot_key",
-        "assistant_url", "assistant_api_key", "assistant_model", "matrix_homeserver", "matrix_access_token",
+        "assistant_url", "assistant_api_key", "assistant_model", "dictation_model", "dictation_language", "matrix_homeserver", "matrix_access_token",
         "call_mac",
     )
 
@@ -189,6 +189,19 @@ object Settings {
     /** The assistant's model on the gateway. */
     @JvmStatic
     fun assistantModel(c: Context): String = get(c, "assistant_model").ifEmpty { "agy-pro/gemini-4-neon" }
+
+    /**
+     * The model that cleans up what is said to the assistant (Dictation.kt),
+     * on the assistant's gateway. By default one of GitHub Copilot's included
+     * models, so dictation uses no paid quota; any fast model the gateway
+     * serves will do.
+     */
+    @JvmStatic
+    fun dictationModel(c: Context): String = get(c, "dictation_model").ifEmpty { "copilot/gpt-4o-mini" }
+
+    /** The language Claude's dictation listens for (a tag such as "de"; German also takes English and mixed speech). */
+    @JvmStatic
+    fun dictationLanguage(c: Context): String = get(c, "dictation_language").ifEmpty { "de" }
 
     /** The owner's Matrix homeserver (client-server API base URL), for the assistant's Matrix tools. */
     @JvmStatic

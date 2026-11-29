@@ -108,6 +108,7 @@ class AssistantSession(
 
     init {
         hold(null)
+        PhoneIndex.refresh(app)
     }
 
     /** The T3 agent the overlay follows (its ID and title), for the model's context. */
@@ -116,7 +117,7 @@ class AssistantSession(
     /** A hand-off happened: the overlay follows its agent ([HandoffCard.agentId] empty while it starts). */
     var onHandoff: (entryId: String, card: HandoffCard) -> Unit = { _, _ -> }
 
-    private val matrix get() = MatrixClient(Settings.matrixHomeserver(app), Settings.matrixAccessToken(app))
+    private val matrix get() = PhoneIndex.matrixClient(app)
     private var matrixClient: MatrixClient? = null
 
     /** The harness for a turn, asking [model] (AssistantModel). */
@@ -164,12 +165,15 @@ class AssistantSession(
         val note = notes.take()
         val harness = harness(model)
         try {
+            // An action on a surface names nothing new; the owner's own words may.
+            val found = if (shown == null) runCatching { PhoneIndex.found(app, text) }.getOrNull() else null
             val result = harness.run(
                 history, text, attachments,
                 emit = { e -> timing.saw(e); withContext(Dispatchers.Main) { if (conversationId == mine) apply(e) } },
                 saved = { if (conversationId == mine) { history = it; save() } },
                 note = note,
                 shown = shown,
+                found = found,
             )
             if (conversationId == mine) history = result
         } catch (e: CancellationException) {
@@ -203,6 +207,7 @@ class AssistantSession(
         val url = Settings.assistantUrl(app)
         storeScope.launch(Dispatchers.IO) { Harness.warm(url) }
         storeScope.launch(Dispatchers.IO) { AssistantModel.refresh(app) }
+        PhoneIndex.refresh(app)
     }
 
     /**

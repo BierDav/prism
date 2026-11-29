@@ -17,8 +17,20 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.UUID
 
-/** The client-server API as the owner ([token]) on [homeserver]. */
-class MatrixClient(private val homeserver: String, private val token: String) {
+/**
+ * The client-server API as the owner ([token]) on [homeserver]. [known]: the
+ * rooms as last read, earlier (PhoneIndex), which find a room without
+ * reading them all again; [read] gets all rooms each time they were read;
+ * [chatsOf] a contact's own chats, most fitting first, for a name no room
+ * has ("Papa": the chat named "Herbert Bieregger").
+ */
+class MatrixClient(
+    private val homeserver: String,
+    private val token: String,
+    private val known: () -> List<Matrix.Room>? = { null },
+    private val read: (List<Matrix.Room>) -> Unit = {},
+    private val chatsOf: (String) -> List<Matrix.Room> = { emptyList() },
+) {
     val configured: Boolean get() = homeserver.isNotBlank() && token.isNotBlank()
 
     private var me: String? = null
@@ -55,6 +67,7 @@ class MatrixClient(private val homeserver: String, private val token: String) {
         }
         rooms = found
         roomsCover = cover
+        if (cover >= ALL) read(found)
         return found
     }
 
@@ -62,8 +75,18 @@ class MatrixClient(private val homeserver: String, private val token: String) {
     suspend fun room(query: String): Matrix.Room {
         val q = query.trim()
         // A room ID is taken as it is; the homeserver refuses one the owner isn't in.
-        if (q.startsWith("!") && ':' in q) return rooms(limit = ALL).firstOrNull { it.id == q } ?: Matrix.Room(q, q)
+        if (q.startsWith("!") && ':' in q) {
+            return known()?.firstOrNull { it.id == q } ?: rooms(limit = ALL).firstOrNull { it.id == q } ?: Matrix.Room(q, q)
+        }
+        // One room of that name among those read earlier: no need to read them all again.
+        if (rooms == null) {
+            known()?.let { Matrix.find(it, q) }?.let { found ->
+                val exact = found.filter { it.name.equals(q, true) }
+                (exact.singleOrNull() ?: found.singleOrNull().takeIf { exact.isEmpty() })?.let { return it }
+            }
+        }
         val found = Matrix.find(rooms(limit = ALL), query).ifEmpty { Matrix.find(rooms(fresh = true, limit = ALL), query) }
+        if (found.isEmpty()) chatsOf(q).firstOrNull()?.let { return it }
         val exact = found.filter { it.id == query.trim() || it.name.equals(query.trim(), true) }
         val pick = exact.singleOrNull() ?: found.singleOrNull().takeIf { exact.isEmpty() }
         return when {

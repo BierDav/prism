@@ -43,6 +43,12 @@
     <restriction android:key="assistant_model" android:restrictionType="string"
         android:title="@string/assistant_model" android:description="@string/assistant_model_about"
         android:defaultValue="agy-pro/gemini-4-neon" />
+    <restriction android:key="dictation_model" android:restrictionType="string"
+        android:title="@string/dictation_model" android:description="@string/dictation_model_about"
+        android:defaultValue="copilot/gpt-4o-mini" />
+    <restriction android:key="dictation_language" android:restrictionType="string"
+        android:title="@string/dictation_language" android:description="@string/dictation_language_about"
+        android:defaultValue="de" />
     <restriction android:key="matrix_homeserver" android:restrictionType="string"
         android:title="@string/matrix_homeserver" android:description="@string/matrix_homeserver_about" />
     <restriction android:key="matrix_access_token" android:restrictionType="string"

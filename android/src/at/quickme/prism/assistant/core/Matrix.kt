@@ -18,8 +18,19 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 
 object Matrix {
-    /** A joined room: its ID, its name as a client would show it, whether it is a direct chat. */
-    data class Room(val id: String, val name: String, val direct: Boolean = false, val lastActive: Long = 0, val encrypted: Boolean = false)
+    /**
+     * A joined room: its ID, its name as a client would show it, whether it
+     * is a direct chat, and the user IDs that name it (its heroes: the other
+     * person of a direct chat, @wa_4366412345678:… for a bridged WhatsApp one).
+     */
+    data class Room(
+        val id: String,
+        val name: String,
+        val direct: Boolean = false,
+        val lastActive: Long = 0,
+        val encrypted: Boolean = false,
+        val members: List<String> = emptyList(),
+    )
 
     /** A text message in a room, edits applied. */
     data class Message(val eventId: String, val sender: String, val senderName: String, val text: String, val at: Long, val edited: Boolean = false)
@@ -86,10 +97,10 @@ object Matrix {
             val encrypted = room?.arr("required_state").orEmpty().any { (it as? JsonObject)?.str("type") == "m.room.encryption" }
             // A room without a name (most direct chats) is named by its heroes, as clients show it.
             val heroes = room?.arr("heroes").orEmpty().mapNotNull { it as? JsonObject }
-                .mapNotNull { h -> h.str("displayname")?.takeIf(String::isNotBlank) ?: h.str("user_id")?.let(::localpart) }
-            val name = room?.str("name")?.takeIf { it.isNotBlank() } ?: heroes.joinToString(", ").takeIf { it.isNotBlank() } ?: id
+            val heroNames = heroes.mapNotNull { h -> h.str("displayname")?.takeIf(String::isNotBlank) ?: h.str("user_id")?.let(::localpart) }
+            val name = room?.str("name")?.takeIf { it.isNotBlank() } ?: heroNames.joinToString(", ").takeIf { it.isNotBlank() } ?: id
             // The list's order is its recency; it has no event times.
-            Room(id, name, direct = room?.get("is_dm") == JsonPrimitive(true), encrypted = encrypted)
+            Room(id, name, direct = room?.get("is_dm") == JsonPrimitive(true), encrypted = encrypted, members = heroes.mapNotNull { it.str("user_id") })
         }
     }
 
@@ -159,7 +170,7 @@ object Matrix {
                 ?: id
             val last = room.obj("timeline")?.arr("events").orEmpty().mapNotNull { (it as? JsonObject)?.long("origin_server_ts") }.maxOrNull() ?: 0
             val isDirect = id in direct || (heroes.size == 1 && stateContent("m.room.name") == null)
-            Room(id, name, isDirect, last, encrypted = stateContent("m.room.encryption") != null)
+            Room(id, name, isDirect, last, encrypted = stateContent("m.room.encryption") != null, members = heroes)
         }.sortedByDescending { it.lastActive }
     }
 
