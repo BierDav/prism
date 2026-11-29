@@ -50,6 +50,10 @@
     <!-- Calls on the Mac (Calls.kt, docs/calls.md): when a call starts. The
          bridge itself runs as the shell user, with the shell's permissions. -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- The Pixel Buds' touch and hold opens the assistant (BudsAssistant.kt,
+         docs/pixel-buds.md): their assistant channels over RFCOMM. Granted by
+         Prism itself as the Device Owner. -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
     <!-- Also on Android TV, which has neither a touchscreen nor
          a phone's hardware; the TV opens Prism from its home screen

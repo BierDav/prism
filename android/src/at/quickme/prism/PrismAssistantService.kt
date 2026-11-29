@@ -26,12 +26,17 @@ class PrismAssistantService : VoiceInteractionService() {
         // "Screen" attaches it (assistant/PhoneScreenCapture.kt).
         setDisabledShowContext(VoiceInteractionSession.SHOW_WITH_ASSIST)
         enableInvocationEffect()
+        buds.start()
     }
 
     private val main = Handler(Looper.getMainLooper())
 
+    /** The Pixel Buds' touch and hold, while Prism is the assistant (BudsAssistant.kt). */
+    private val buds by lazy { BudsAssistant(this) { showSession(null, 0) } }
+
     override fun onShutdown() {
         main.removeCallbacksAndMessages(null)
+        buds.stop()
         super.onShutdown()
     }
 
