@@ -258,10 +258,21 @@ def provision(adb, settings):
 
 
 def built_apk(args):
-    """--apk, or the release APK build.py builds now (with its version, unless given)."""
+    """--apk; the one CI built, from --release (with its version); or the release APK build.py builds now (with
+    its version, unless given)."""
     if args.apk:
         return
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    if args.release:
+        import atexit
+        import shutil
+        import release
+        directory = tempfile.mkdtemp(prefix="prism-apk-")
+        atexit.register(shutil.rmtree, directory, True)
+        args.apk, args.version_code, name = release.fetch(args.release, directory)
+        if hasattr(args, "version_name"):
+            args.version_name = name
+        return
     import build
     args.apk, args.version_code, name = build.build(args.version_code, getattr(args, "version_name", None))
     if hasattr(args, "version_name"):
@@ -271,6 +282,8 @@ def built_apk(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--apk", help="an unsigned APK; built with build.py when not given")
+    p.add_argument("--release", metavar="URL", help="instead of --apk: the GitHub release CI publishes the APK to"
+                   " (android/release.py)")
     p.add_argument("--version-code", type=int)
     p.add_argument("--keystore-sops", metavar="FILE#KEY", help="the release key in sops (base64 PKCS12)")
     p.add_argument("--keystore-password-sops", metavar="FILE#KEY")
