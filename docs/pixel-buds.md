@@ -6,6 +6,10 @@ on the power button does, instead of Gemini. No root, no firmware and no
 setting on the buds is needed (`android/src/at/quickme/prism/BudsAssistant.kt`,
 the protocol in `core/Gsound.kt`).
 
+As in Gemini on headphones, the buds' own chime opens the mic (Prism plays
+no sound over it), and if nothing is said the overlay goes again by itself,
+after Gemini's declining sound (`Earcons.kt`).
+
 ## How the hold reaches the phone
 
 The buds don't send a standard Bluetooth voice command (HFP `AT+BVRA`) and

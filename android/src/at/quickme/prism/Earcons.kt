@@ -8,7 +8,7 @@
 // - On headphones: eyes_free_robin_regular_mode_mic_on and _mic_off for the
 //   mic (#playA11yMicCloseEarcon picks _mic_off on a headphone route). A hold
 //   on Pixel Buds opens the mic with the buds' own chime, and the phone plays
-//   nothing over it (BudsAssistant.kt).
+//   nothing over it (VoiceInput's chimed, BudsAssistant.kt).
 //
 // Without the Google app (or with sounds it no longer has) Prism stays silent.
 
@@ -21,13 +21,9 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Build
-import android.os.SystemClock
 import android.util.Log
 
 private const val GOOGLE = "com.google.android.googlequicksearchbox"
-
-/** A hold on the buds this recently opened the mic: the buds chimed for it. */
-private const val BUDS_CHIME_MS = 3000L
 
 internal class Earcons(context: Context) {
     private val audio = context.getSystemService(AudioManager::class.java)
@@ -42,11 +38,7 @@ internal class Earcons(context: Context) {
         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
         .build()
 
-    fun micOpen() {
-        if (!headphones()) return play("open_mic")
-        if (SystemClock.elapsedRealtime() - BudsAssistant.lastHold < BUDS_CHIME_MS) return
-        play("eyes_free_robin_regular_mode_mic_on")
-    }
+    fun micOpen() = play(if (headphones()) "eyes_free_robin_regular_mode_mic_on" else "open_mic")
 
     fun micClose() = play(if (headphones()) "eyes_free_robin_regular_mode_mic_off" else "gemini_close_mic")
 
@@ -70,12 +62,17 @@ internal class Earcons(context: Context) {
         try {
             val player = MediaPlayer.create(google, id, attributes, audio.generateAudioSessionId()) ?: return
             // Held until it ends: a player nothing refers to is released when it is collected, mid-sound.
-            playing += player
             player.setOnCompletionListener {
                 playing -= it
                 it.release()
             }
-            player.start()
+            try {
+                player.start()
+            } catch (e: IllegalStateException) {
+                player.release()
+                throw e
+            }
+            playing += player
         } catch (e: RuntimeException) {
             Log.w("PrismEarcons", "could not play $name", e)
         }
