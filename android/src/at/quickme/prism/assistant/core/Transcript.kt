@@ -42,11 +42,17 @@ sealed interface Entry {
 
     @Serializable
     @SerialName("user")
-    data class User(override val id: String, val text: String, val attachments: List<String> = emptyList()) : Entry
+    data class User(
+        override val id: String,
+        val text: String,
+        val attachments: List<String> = emptyList(),
+        /** When it was said, Unix ms (0 in entries stored before it was kept): the worker's export to ClickHouse reads it. */
+        val at: Long = 0,
+    ) : Entry
 
     @Serializable
     @SerialName("answer")
-    data class Answer(override val id: String, val text: String) : Entry
+    data class Answer(override val id: String, val text: String, /** When it came, Unix ms (0 before it was kept). */ val at: Long = 0) : Entry
 
     /** A tool at work, or one that ended without a card. */
     @Serializable
@@ -93,8 +99,8 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
 
     /** The transcript with [event] in it. */
     fun after(event: Event): Transcript = when (event) {
-        is Event.Said -> add { Entry.User(it, event.text, event.attachments) }
-        is Event.Answer -> if (event.text.isBlank()) this else add { Entry.Answer(it, event.text.trim()) }
+        is Event.Said -> add { Entry.User(it, event.text, event.attachments, System.currentTimeMillis()) }
+        is Event.Answer -> if (event.text.isBlank()) this else add { Entry.Answer(it, event.text.trim(), System.currentTimeMillis()) }
         is Event.Failed -> add { Entry.Problem(it, event.message) }
         is Event.ToolStarted -> copy(entries = entries + Entry.Step(stepId(event.callId), event.tool, event.label))
         is Event.ToolFinished -> {

@@ -186,6 +186,10 @@ object Settings {
     @JvmStatic
     fun assistantApiKey(c: Context): String = get(c, "assistant_api_key")
 
+    /** Exa's API key for the assistant's web search (assistant/WebTools.kt); unset, Exa's free tier, which is rate limited. */
+    @JvmStatic
+    fun exaApiKey(c: Context): String = get(c, "exa_api_key")
+
     /** The assistant's model on the gateway. */
     @JvmStatic
     fun assistantModel(c: Context): String = get(c, "assistant_model").ifEmpty { "agy-pro/gemini-4-neon" }

@@ -36,6 +36,8 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
+import android.util.Log
+import at.quickme.prism.assistant.Waiter
 import at.quickme.prism.core.Checkin
 import at.quickme.prism.core.PhoneMetrics
 import at.quickme.prism.core.Procs
@@ -405,7 +407,16 @@ class MetricsJob : JobService() {
     private var worker: Thread? = null
 
     override fun onStartJob(params: JobParameters): Boolean {
-        worker = jobThread(params, "metrics-push", "PrismMetrics") { Metrics.push(this) }
+        worker = jobThread(params, "metrics-push", "PrismMetrics") {
+            val pushed = Metrics.push(this)
+            // The assistant's waits look at the inboxes on this run, so they cost no wakeup of their own (Waiter).
+            try {
+                Waiter.checkFromJob(this)
+            } catch (e: RuntimeException) {
+                Log.w("PrismWaits", "checking waits", e)
+            }
+            pushed
+        }
         return true
     }
 

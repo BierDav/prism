@@ -17,6 +17,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import at.quickme.prism.assistant.Waiter
 import at.quickme.prism.shared.PushMessage
 import at.quickme.prism.shared.RelayStream
 import at.quickme.prism.shared.SeenKeys
@@ -130,6 +131,7 @@ object PrismPush {
                 if ("questions" in tables) syncQuestions(c)
                 if ("settings" in tables) Updater.checkSoon(c) // published settings, maybe this phone's
                 if ("call_requests" in tables) Calls.handleDialRequests(c)
+                if ("agents" in tables) Waiter.onAgents(c)
             }
         }
         scope.launch {
@@ -160,6 +162,8 @@ object PrismPush {
 
     /** One prism-events message (docs/prism-api.md, "Messages"), not seen before. */
     private fun handle(c: Context, m: PushMessage) {
+        // An agent the assistant waits for (wait_for) may be there.
+        Waiter.onPush(c, m)
         val nm = c.getSystemService(NotificationManager::class.java)
         val tag = m.notificationTag
         val title = m.title.ifEmpty { "Prism" }

@@ -120,12 +120,13 @@ class AssistantSession(
     private val matrix get() = PhoneIndex.matrixClient(app)
     private var matrixClient: MatrixClient? = null
 
-    /** The harness for a turn, asking [model] (AssistantModel). */
-    private fun harness(model: String): Harness {
+    /** The harness for a turn, asking [model] (AssistantModel); [background]: a met wait's turn (Waiter), no one looking. */
+    private fun harness(model: String, background: Boolean = false): Harness {
         val m = matrix.also { matrixClient = it }
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
-            tools = phoneTools(context, capture) + matrixTools(m) + mailTools(app) + t3Tools(app) + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }),
+            tools = phoneTools(context, capture) + matrixTools(m) + mailTools(app) + t3Tools(app) + webTools(app) +
+                waitTools(app) { conversationId } + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }),
             systemPrompt = {
                 SystemPrompt.build(
                     SystemPrompt.Context(
@@ -135,6 +136,7 @@ class AssistantSession(
                         battery = batteryText(app),
                         matrix = m.configured,
                         followedAgent = followed(),
+                        background = background,
                     ),
                 )
             },
@@ -145,9 +147,10 @@ class AssistantSession(
     /**
      * One turn: [text] and [attachments] to the assistant, the transcript
      * updated as it works. Returns when the turn ended (or failed: the
-     * transcript says why).
+     * transcript says why). [background]: a met wait continues the
+     * conversation (Waiter), with no screen.
      */
-    suspend fun send(text: String, attachments: List<AssistAttachment> = emptyList(), shown: String? = null) {
+    suspend fun send(text: String, attachments: List<AssistAttachment> = emptyList(), shown: String? = null, background: Boolean = false) {
         if (running) return
         running = true
         turn = currentCoroutineContext()[Job]
@@ -163,7 +166,7 @@ class AssistantSession(
             throw e
         }
         val note = notes.take()
-        val harness = harness(model)
+        val harness = harness(model, background)
         try {
             // An action on a surface names nothing new; the owner's own words may.
             val found = if (shown == null) runCatching { PhoneIndex.found(app, text) }.getOrNull() else null
@@ -208,6 +211,7 @@ class AssistantSession(
         storeScope.launch(Dispatchers.IO) { Harness.warm(url) }
         storeScope.launch(Dispatchers.IO) { AssistantModel.refresh(app) }
         PhoneIndex.refresh(app)
+        Waiter.poke(app)
     }
 
     /**

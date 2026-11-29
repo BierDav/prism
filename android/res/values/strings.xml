@@ -36,6 +36,8 @@
     <string name="assistant_url_about">The assistant\'s model gateway, an OpenAI-compatible chat completions API (default https://ai.quickme.at)</string>
     <string name="assistant_api_key">Assistant API key</string>
     <string name="assistant_api_key_about">The gateway\'s API key; unset, the assistant overlay starts T3 agents directly</string>
+    <string name="exa_api_key">Exa API key</string>
+    <string name="exa_api_key_about">The assistant\'s web search (Exa); unset, Exa\'s rate-limited free tier</string>
     <string name="assistant_model">Assistant model</string>
     <string name="assistant_model_about">The assistant\'s model on the gateway (default agy-pro/gemini-4-neon)</string>
     <string name="dictation_model">Dictation model</string>
