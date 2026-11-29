@@ -11,7 +11,9 @@
 //     needs no tap; otherwise the owner gets a notification to confirm.
 //
 // It checks every 6 hours (UpdateJob), after boot, when the relay pushes
-// app.release (PrismPush), and on "Check for updates" on the main screen.
+// app.release (PrismPush), and on "Check for updates" on the main screen. On
+// the watch (watch/Watch.kt) only while it charges: the APK is the phone's,
+// over a hundred megabytes, which a watch on its battery shouldn't fetch.
 // Android refuses an APK signed with another key anyway; the checks here make
 // a bad download fail early and say why.
 
@@ -63,6 +65,7 @@ object Updater {
                 JobInfo.Builder(JOB_PERIODIC, ComponentName(c, UpdateJob::class.java))
                     .setPeriodic(TimeUnit.HOURS.toMillis(6), TimeUnit.HOURS.toMillis(1))
                     .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setRequiresCharging(at.quickme.prism.watch.Watch.on(c))
                     .setPersisted(true)
                     .build(),
             )
@@ -91,6 +94,7 @@ object Updater {
         js.schedule(
             JobInfo.Builder(JOB_NOW, ComponentName(c, UpdateJob::class.java))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setRequiresCharging(at.quickme.prism.watch.Watch.on(c))
                 .build(),
         )
     }
@@ -103,6 +107,7 @@ object Updater {
         c.getSystemService(JobScheduler::class.java).schedule(
             JobInfo.Builder(JOB_NOW, ComponentName(c, UpdateJob::class.java))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setRequiresCharging(at.quickme.prism.watch.Watch.on(c))
                 .build(),
         )
     }

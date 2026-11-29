@@ -153,13 +153,13 @@ object PrismApi {
     private var failure: String? = null
 
     /** The Prism API on this phone's replica, opened (again) when its settings changed. */
-    private suspend fun client(app: Context, waitSeconds: Int): PrismClient {
+    private suspend fun client(app: Context, waitSeconds: Int, device: String = Settings.deviceName(app)): PrismClient {
         if (Sample.on(app)) return Sample.client
         val replica = replica(app) ?: throw PrismError(
             401, "unauthorized",
             failure ?: "This phone has no Rocky provisioning yet (rocky_provisioning). Enroll it with prism-phone-enroll.",
         )
-        return replica.client(Settings.deviceName(app), waitSeconds = waitSeconds, prismUrl = Settings.prismUrl(app))
+        return replica.client(device, waitSeconds = waitSeconds, prismUrl = Settings.prismUrl(app))
     }
 
     /**
@@ -241,6 +241,17 @@ object PrismApi {
         val app = c.applicationContext
         hold(CALL_HOLD_MS)
         return withContext(Dispatchers.IO) { client(app, waitSeconds).block() }
+    }
+
+    /**
+     * As [call], but what it asks for is asked as [device]: the paired watch's
+     * answers (watch/PhoneHub.kt), which the workers check against the
+     * watch's key. The replica has no permissions inside it, so the phone may.
+     */
+    suspend fun <T> callAs(c: Context, device: String, block: suspend PrismClient.() -> T): T {
+        val app = c.applicationContext
+        hold(CALL_HOLD_MS)
+        return withContext(Dispatchers.IO) { client(app, 20, device).block() }
     }
 
     /** Whether the API can answer: sample mode, or a provisioned replica. */

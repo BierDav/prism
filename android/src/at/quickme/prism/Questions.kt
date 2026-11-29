@@ -168,16 +168,19 @@ object QuestionNotifications {
 
     /** A question opened (the push, `agent.question`). */
     fun posted(c: Context, m: PushMessage) {
+        at.quickme.prism.watch.PhoneHub.questionPosted(c)
         val id = m.questionId.ifEmpty { m.key.removePrefix("agent.question:") }
         show(c, id, m.threadId, m.host, m.environmentId, m.notificationTag, m.title.ifEmpty { "Prism" }, m.body, quiet = false)
     }
 
     fun cancel(c: Context, q: Question) {
         c.getSystemService(NotificationManager::class.java).cancel(tag(q), 0)
+        at.quickme.prism.watch.PhoneHub.questionGone(c, q.id)
     }
 
     /** The open questions are [open]: posts the missing, removes the rest. */
     fun sync(c: Context, open: List<Question>) {
+        at.quickme.prism.watch.PhoneHub.questions(c, open)
         val nm = c.getSystemService(NotificationManager::class.java)
         val ids = open.mapTo(HashSet()) { it.id }
         val active = nm.activeNotifications.filter { it.notification.extras.getString(EXTRA_QUESTION) != null }

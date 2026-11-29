@@ -101,6 +101,8 @@ object Approver {
                 for (a in list) if (a.id !in shown) notify(c, a)
                 shown.clear()
                 shown.addAll(ids)
+                // And on the watch (watch/PhoneHub.kt).
+                at.quickme.prism.watch.PhoneHub.approvals(c, list)
             }
         }
         scope.launch {
