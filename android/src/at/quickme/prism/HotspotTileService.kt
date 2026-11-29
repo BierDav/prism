@@ -37,6 +37,10 @@ class HotspotTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        if (!Hotspot.managed(this)) {
+            show()
+            return
+        }
         when {
             Hotspot.mode(this) == Hotspot.NORMAL -> Hotspot.setMode(this, Hotspot.INSTANT)
             Hotspot.on -> {
@@ -56,11 +60,13 @@ class HotspotTileService : TileService() {
 
     private fun show() {
         val tile = qsTile ?: return
+        val managed = Hotspot.managed(this)
         val normal = Hotspot.mode(this) == Hotspot.NORMAL
         tile.label = "Hotspot"
         tile.icon = Icon.createWithResource(this, R.drawable.ic_hotspot)
-        tile.state = if (normal || Hotspot.on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        tile.state = if ((managed && normal) || Hotspot.on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.subtitle = when {
+            !managed -> if (Hotspot.on) "On · manual" else "Manual"
             normal -> "Always on"
             Hotspot.on -> "Instant · on"
             else -> "Instant"
