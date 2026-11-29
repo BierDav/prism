@@ -129,17 +129,30 @@ async fn lead_schedules(work: &LeaderWork) {
 }
 
 async fn lead_fast(work: &LeaderWork) {
-    let mut ticker = tokio::time::interval(FAST_TICK);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        ticker.tick().await;
-        if let Err(err) = deliver(work, (work.now)()).await {
-            eprintln!("prism-worker: posting subscription notifications failed; retrying: {err}");
+    // Posting never waits for a dry run (up to 45 s): a ring goes at once.
+    let post = async {
+        let mut ticker = tokio::time::interval(FAST_TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(err) = deliver(work, (work.now)()).await {
+                eprintln!(
+                    "prism-worker: posting subscription notifications failed; retrying: {err}"
+                );
+            }
         }
-        if let Err(err) = run_tests(work).await {
-            eprintln!("prism-worker: subscription tests failed; retrying: {err}");
+    };
+    let test = async {
+        let mut ticker = tokio::time::interval(FAST_TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(err) = run_tests(work).await {
+                eprintln!("prism-worker: subscription tests failed; retrying: {err}");
+            }
         }
-    }
+    };
+    tokio::join!(post, test);
 }
 
 /// Runs the dry runs devices asked for.
@@ -211,7 +224,12 @@ enum Due {
 }
 
 fn due(sub: &SubscriptionRow, state: Option<&SubscriptionStateRow>, now: i64) -> Due {
-    let key = sub.schedule_key();
+    // Run now comes first: also for a new subscription, or one whose
+    // schedule just changed (a run asked for while paused is dropped when
+    // it is rescheduled).
+    if sub.enabled && sub.run_requested_at > state.map_or(0, |s| s.handled_run_request) {
+        return Due::Run;
+    }
     let Some(state) = state else {
         return if sub.enabled {
             Due::Reschedule
@@ -219,10 +237,7 @@ fn due(sub: &SubscriptionRow, state: Option<&SubscriptionStateRow>, now: i64) ->
             Due::No
         };
     };
-    if sub.enabled && sub.run_requested_at > state.handled_run_request {
-        return Due::Run;
-    }
-    if state.schedule_key != key {
+    if state.schedule_key != sub.schedule_key() {
         return Due::Reschedule;
     }
     if sub.enabled && state.next_run_at > 0 && now >= state.next_run_at {
@@ -236,9 +251,9 @@ fn due(sub: &SubscriptionRow, state: Option<&SubscriptionStateRow>, now: i64) ->
 /// sent is posted by [`deliver`], every second.
 pub async fn tick(work: &LeaderWork) -> Result<(), String> {
     let now = (work.now)();
-    let subs = work
+    let all = work
         .client
-        .list_subscriptions(false)
+        .list_subscriptions(true)
         .await
         .map_err(|e| e.to_string())?;
     let states = work
@@ -246,7 +261,8 @@ pub async fn tick(work: &LeaderWork) -> Result<(), String> {
         .subscription_states()
         .await
         .map_err(|e| e.to_string())?;
-    end_alerts_of_stopped(work, &subs, now).await;
+    end_alerts_of_stopped(work, &all, now).await;
+    let subs: Vec<_> = all.into_iter().filter(|s| !s.deleted).collect();
     let mut runs = Vec::new();
     for sub in subs {
         let state = states.get(&sub.id);
@@ -292,7 +308,8 @@ pub async fn tick(work: &LeaderWork) -> Result<(), String> {
 }
 
 /// Ends the failure alert of a subscription that was paused or deleted:
-/// nothing runs it any more, so nothing would end it.
+/// nothing runs it any more, so nothing would end it. One this replica
+/// doesn't know (yet) is left alone.
 async fn end_alerts_of_stopped(work: &LeaderWork, subs: &[SubscriptionRow], now: i64) {
     let failing = match work.client.failing_subscription_alerts().await {
         Ok(failing) => failing,
@@ -302,7 +319,7 @@ async fn end_alerts_of_stopped(work: &LeaderWork, subs: &[SubscriptionRow], now:
         }
     };
     for id in failing {
-        if subs.iter().any(|s| s.id == id && s.enabled) {
+        if !subs.iter().any(|s| s.id == id && (s.deleted || !s.enabled)) {
             continue;
         }
         if let Err(err) = work
@@ -493,6 +510,17 @@ mod tests {
             ..state.clone()
         };
         assert_eq!(due(&paused, Some(&paused_state), 200), Due::No);
+        // Run now, also before the first scheduling or right after a change.
+        let fresh = SubscriptionRow {
+            run_requested_at: 50,
+            ..s.clone()
+        };
+        assert_eq!(due(&fresh, None, 100), Due::Run);
+        let changed_now = SubscriptionRow {
+            run_requested_at: 150,
+            ..changed.clone()
+        };
+        assert_eq!(due(&changed_now, Some(&state), 100), Due::Run);
         // Run now.
         let asked = SubscriptionRow {
             run_requested_at: 150,

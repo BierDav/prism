@@ -105,9 +105,14 @@ internal fun subscriptionTools(c: Context): List<AssistantTool> = listOf(
             }
             val urgency = args.choice("urgency", Urgency.ALL)
             val id = args.optString("id")?.trim().orEmpty()
+            // Replacing one keeps it paused if it was; a new one gets its own id.
+            val enabled = if (id.isEmpty()) true else
+                PrismApi.call(c) { subscriptions() }.subscriptions.firstOrNull { it.id == id }?.enabled
+                    ?: throw ToolArgumentException("No subscription $id; list_subscriptions shows their IDs, or leave id out to create one.")
             val draft = SubscriptionDraft(
                 id = id, title = args.string("title").trim(), description = args.optString("description")?.trim().orEmpty(),
                 script = args.string("script"), schedule = schedule, timezone = ZoneId.systemDefault().id, urgency = urgency,
+                enabled = enabled, requestId = if (id.isEmpty()) PrismClient.requestId() else "",
             )
             val s = PrismApi.call(c) { saveSubscription(draft) }
             PrismPush.changed()

@@ -615,7 +615,7 @@ urgency. Rocky tables: `subscriptions` (what devices write),
 | Call | What |
 | --- | --- |
 | `GET /v1/subscriptions` | `{"subscriptions": [Subscription], "events": [SubscriptionEvent]}`: every subscription, newest first, and the latest 100 notifications, newest first. |
-| `POST /v1/subscriptions` | Body `{"id"?, "title", "description", "script", "schedule", "timezone", "urgency", "enabled"}`: creates one (a new `id` when none is given), or replaces the one `id` names; its state stays. The schedule and time zone are checked. Answers `{"subscription"}`. |
+| `POST /v1/subscriptions` | Body `{"id"?, "requestId"?, "title", "description", "script", "schedule", "timezone", "urgency", "enabled"}`: creates one when no `id` is given (its id comes from `requestId`, fresh per create; a retry with the same one saves the same subscription), or replaces the one `id` names; its state stays. The schedule and time zone are checked. Answers `{"subscription"}`. |
 | `PUT /v1/subscriptions/{id}/enabled` | `{"enabled": bool}`: pauses or resumes it. `{"subscription"}`. |
 | `POST /v1/subscriptions/{id}/run` | Runs it at the leader's next tick, as its schedule would. `{"subscription"}`. |
 | `DELETE /v1/subscriptions/{id}` | Deletes it. Its sent notifications stay until they are a week old. |
@@ -657,7 +657,7 @@ system and no process. What it has:
 | --- | --- |
 | `state` | An object kept between runs (JSON, at most 64 KB). Starts as `{}`. Change it in place or assign `state = {...}`. A failed run keeps the state from before it. |
 | `fetch(url, {method, headers, body})` | HTTP(S), returns `{status, ok, headers, text, json()}`. At most 20 a run, 2 MB each, 20 s each; `body` a string or an object (sent as JSON). Only public `http(s)` addresses: no cluster-internal or private ones. |
-| `mail.search({from, to, subject, text, since, unseen, account, limit})` | The owner's mail accounts (Phone tab › Mail; IMAP and JMAP), newest first: `[{id, account, from, to, subject, date, unseen}]`. `since` is seconds since 1970, a `Date` or an ISO date (default: the last 3 days); `account` an account's label or address (default: all); `limit` at most 50 (default 20). `id` is stable per message (its Message-ID), for remembering what was seen in `state`. |
+| `mail.search({from, to, subject, text, since, unseen, account, limit})` | The owner's mail accounts (Phone tab › Mail; IMAP and JMAP), newest first (over IMAP, `text` must be ASCII): `[{id, account, from, to, subject, date, unseen}]`. `since` is seconds since 1970, a `Date` or an ISO date (default: the last 3 days); `account` an account's label or address (default: all); `limit` at most 50 (default 20). `id` is stable per message (its Message-ID), for remembering what was seen in `state`. |
 | `notify({title, body, url, urgency})` or `notify(title, body)` | Sends a notification. At most 5 a run. |
 | `log(...)` / `console.log(...)` | Lines shown with the run (the last 50). |
 | `now` | The run's time, seconds since 1970. |

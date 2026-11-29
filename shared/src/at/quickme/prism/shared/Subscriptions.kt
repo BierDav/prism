@@ -105,6 +105,8 @@ data class SubscriptionDraft(
     val timezone: String,
     val urgency: String = Urgency.NORMAL,
     val enabled: Boolean = true,
+    /** For a new one ([id] empty): a fresh [PrismClient.requestId] per create, its id; a retry with it saves the same one. */
+    val requestId: String = "",
 )
 
 /** A notification a test run would have sent. */

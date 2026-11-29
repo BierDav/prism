@@ -727,6 +727,21 @@ async fn subscriptions_are_saved_changed_tested_and_deleted() {
     assert_eq!(status, 200);
     let (_, list) = call(&replica, "GET", "/v1/subscriptions", None).await;
     assert_eq!(list["subscriptions"], json!([]));
+    // Each create with its own request ID is a new subscription, also after
+    // a delete; a retry with the same one is the same.
+    let mut fresh = draft.clone();
+    fresh["requestId"] = json!("5f1e3c2a-0b7d-4e8f-9a6b-1c2d3e4f5a6b");
+    let (status, a) = call(&replica, "POST", "/v1/subscriptions", Some(fresh.clone())).await;
+    assert_eq!(status, 200, "{a}");
+    let (_, again) = call(&replica, "POST", "/v1/subscriptions", Some(fresh)).await;
+    assert_eq!(again["subscription"]["id"], a["subscription"]["id"]);
+    let mut other = draft.clone();
+    other["requestId"] = json!("0a1b2c3d-4e5f-4061-8728-394a5b6c7d8e");
+    let (_, b) = call(&replica, "POST", "/v1/subscriptions", Some(other)).await;
+    assert_ne!(a["subscription"]["id"], b["subscription"]["id"]);
+    assert_ne!(a["subscription"]["id"], json!(id));
+    let (_, list) = call(&replica, "GET", "/v1/subscriptions", None).await;
+    assert_eq!(list["subscriptions"].as_array().unwrap().len(), 2);
     // A deleted one stays deleted.
     let mut late = draft.clone();
     late["id"] = json!(id);

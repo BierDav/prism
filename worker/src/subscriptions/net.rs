@@ -39,6 +39,14 @@ pub fn public(ip: IpAddr) -> bool {
                 return public(IpAddr::V4(v4));
             }
             let s = v6.segments();
+            // IPv4-compatible ::a.b.c.d, 6to4 2002::/16 and Teredo 2001::/32
+            // carry an IPv4 address that may be a private one.
+            if (s[..6] == [0; 6] && (s[6] != 0 || s[7] > 1))
+                || s[0] == 0x2002
+                || (s[0] == 0x2001 && s[1] == 0)
+            {
+                return false;
+            }
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -95,6 +103,7 @@ pub async fn fetch(req: FetchRequest, deadline: Instant) -> Result<FetchResponse
             "the request body is over {MAX_REQUEST_BODY_BYTES} bytes"
         ));
     }
+    let origin = url.origin();
     for _ in 0..=MAX_REDIRECTS {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(format!("only http and https URLs, not {}", url.scheme()));
@@ -114,7 +123,14 @@ pub async fn fetch(req: FetchRequest, deadline: Instant) -> Result<FetchResponse
             .build()
             .map_err(|e| e.to_string())?;
         let mut request = http.request(method.clone(), url.clone());
-        for (k, v) in &req.headers {
+        // The script's headers (an Authorization, say) go only to the
+        // origin it named, not to where that redirects.
+        let headers = if url.origin() == origin {
+            req.headers.iter().collect()
+        } else {
+            Vec::new()
+        };
+        for (k, v) in headers {
             if k.eq_ignore_ascii_case("host") {
                 continue;
             }
