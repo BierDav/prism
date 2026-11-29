@@ -15,13 +15,17 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.Icon
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import at.quickme.prism.assistant.Waiter
 import at.quickme.prism.shared.PushMessage
 import at.quickme.prism.shared.RelayStream
 import at.quickme.prism.shared.SeenKeys
+import at.quickme.prism.shared.Urgency
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
@@ -32,6 +36,7 @@ object PrismPush {
     private val REFRESH_TABLES = listOf(
         "alerts", "alert_actions", "agents", "agent_activity", "questions", "approvals", "machines", "projects",
         "profiles", "profile_entries", "actions", "policy", "settings", "call_requests",
+        "subscriptions", "subscription_state", "subscription_events",
     )
 
     const val CHANNEL_CRITICAL = "alerts-critical"
@@ -39,6 +44,12 @@ object PrismPush {
     const val CHANNEL_AGENTS = "agents"
     const val CHANNEL_QUIET = "prism-quiet"
     const val CHANNEL_THREADS = "threads-finished"
+
+    // A subscription's notifications, one channel per urgency (shared/'s Urgency).
+    const val CHANNEL_SUB_SILENT = "subscriptions-silent"
+    const val CHANNEL_SUB_NORMAL = "subscriptions"
+    const val CHANNEL_SUB_URGENT = "subscriptions-urgent"
+    const val CHANNEL_SUB_RING = "subscriptions-ring"
 
     private val main = Handler(Looper.getMainLooper())
     private val listeners = ArrayList<Runnable>()
@@ -85,7 +96,20 @@ object PrismPush {
         quiet.description = "Finished agent turns and things to do sometime"
         val threads = NotificationChannel(CHANNEL_THREADS, "Finished threads", NotificationManager.IMPORTANCE_DEFAULT)
         threads.description = "A T3 thread finished while you were away from your Mac"
-        nm.createNotificationChannels(listOf(critical, alerts, agents, quiet, threads, Publications.channel()))
+        val subSilent = NotificationChannel(CHANNEL_SUB_SILENT, "Subscriptions: silent", NotificationManager.IMPORTANCE_LOW)
+        subSilent.description = "What a silent subscription found, without sound"
+        val subNormal = NotificationChannel(CHANNEL_SUB_NORMAL, "Subscriptions", NotificationManager.IMPORTANCE_DEFAULT)
+        subNormal.description = "What a subscription found"
+        val subUrgent = NotificationChannel(CHANNEL_SUB_URGENT, "Subscriptions: urgent", NotificationManager.IMPORTANCE_HIGH)
+        subUrgent.description = "What an urgent subscription found: pops up with sound"
+        // The ring's sound and vibration are the Ringer's (RingActivity.kt), as an alarm's.
+        val subRing = NotificationChannel(CHANNEL_SUB_RING, "Subscriptions: ring", NotificationManager.IMPORTANCE_HIGH)
+        subRing.description = "A subscription that rings like an alarm until you dismiss it"
+        subRing.setSound(null, null)
+        subRing.enableVibration(false)
+        subRing.setBypassDnd(true) // kept only with Do Not Disturb access (Ringer.ensureAccess)
+        subRing.lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        nm.createNotificationChannels(listOf(critical, alerts, agents, quiet, threads, subSilent, subNormal, subUrgent, subRing, Publications.channel()))
     }
 
     /** Drops the connection to make a new one at once (new network, new settings). */
@@ -115,6 +139,7 @@ object PrismPush {
             relay.status.collect {
                 if (it.connected) {
                     changed()
+                    launch(Dispatchers.IO) { Ringer.ensureAccess(c) }
                     if (PrismApi.wanted(c)) {
                         Approver.load(c)
                         syncQuestions(c)
@@ -234,10 +259,75 @@ object PrismPush {
                 if (m.device == Settings.deviceName(c)) Updater.checkSoon(c)
                 return
             }
+            "subscription.fired" -> subscriptionFired(c, m, tag, title, text)
             "placement.changed" -> {} // refresh open screens, don't notify
             else -> {} // agent.started and anything new: just refresh
         }
         changed()
+    }
+
+    /**
+     * A subscription's notification, as loud as its urgency: on the urgency's
+     * channel, ringing full screen for "ring". Tap opens its link, if any,
+     * else the Subscriptions tab. Old news from a catch-up rings nobody: it
+     * comes as a regular notification.
+     */
+    /** A machine's notification (`prism notify`, `prism ring`) names the machine. */
+    private fun Notification.Builder.fromMachine(m: PushMessage) {
+        if (m.subscriptionId.isEmpty() && m.host.isNotEmpty()) setSubText("from ${m.host}")
+    }
+
+    private fun subscriptionFired(c: Context, m: PushMessage, tag: String, title: String, text: String) {
+        val nm = c.getSystemService(NotificationManager::class.java)
+        val fresh = m.fresh(System.currentTimeMillis() / 1000)
+        val urgency = m.urgency.ifEmpty { Urgency.NORMAL }.let {
+            if (!fresh && (it == Urgency.RING || it == Urgency.URGENT)) Urgency.NORMAL else it
+        }
+        val link = m.url.trim().takeIf { it.startsWith("https://") || it.startsWith("http://") }.orEmpty()
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val time = if (m.time > 0) m.time * 1000 else System.currentTimeMillis()
+        if (urgency == Urgency.RING) {
+            val ring = PendingIntent.getActivity(c, tag.hashCode(), RingActivity.intent(c, tag, title, text, link), flags)
+            val dismiss = PendingIntent.getBroadcast(
+                c, tag.hashCode(), Intent(c, RingDismissReceiver::class.java).putExtra(RingActivity.EXTRA_TAG, tag), flags,
+            )
+            val icon = Icon.createWithResource(c, R.drawable.ic_prism)
+            val b = builder(c, CHANNEL_SUB_RING, title, text, ring).also { it.fromMachine(m) }
+                .setCategory(Notification.CATEGORY_ALARM)
+                .setFullScreenIntent(ring, true)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .setDeleteIntent(dismiss)
+                .setWhen(time)
+                .setShowWhen(true)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .addAction(Notification.Action.Builder(icon, "Dismiss", dismiss).build())
+            if (link.isNotEmpty()) {
+                val open = PendingIntent.getActivity(c, tag.hashCode() + 1, RingActivity.intent(c, tag, title, text, link, open = true), flags)
+                b.addAction(Notification.Action.Builder(icon, "Open", open).build())
+            }
+            nm.notify(tag, 0, b.build())
+            Ringer.start(c, tag)
+            return
+        }
+        val tap = if (link.isNotEmpty()) {
+            PendingIntent.getActivity(c, tag.hashCode(), Intent(Intent.ACTION_VIEW, Uri.parse(link)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), flags)
+        } else {
+            PendingIntent.getActivity(c, tag.hashCode(), MainActivity.intent(c, MainActivity.TAB_SUBSCRIPTIONS), flags)
+        }
+        val channel = when (urgency) {
+            Urgency.SILENT -> CHANNEL_SUB_SILENT
+            Urgency.URGENT -> CHANNEL_SUB_URGENT
+            else -> CHANNEL_SUB_NORMAL
+        }
+        nm.notify(
+            tag, 0,
+            builder(c, channel, title, text, tap).also { it.fromMachine(m) }
+                .setCategory(if (urgency == Urgency.URGENT) Notification.CATEGORY_REMINDER else Notification.CATEGORY_EVENT)
+                .setWhen(time)
+                .setShowWhen(true)
+                .build(),
+        )
     }
 
     private fun builder(c: Context, channel: String, title: String, text: String, tap: PendingIntent): Notification.Builder =

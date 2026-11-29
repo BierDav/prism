@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 chrono.workspace = true
 chrono-tz.workspace = true
+# Subscriptions' cron schedules (src/subscriptions.rs).
+croner = { version = "5", default-features = false, features = ["std", "chrono"] }
 data-encoding = "2"
 flate2 = "1"
 rocky-sdk.workspace = true

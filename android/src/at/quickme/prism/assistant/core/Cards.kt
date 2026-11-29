@@ -174,3 +174,24 @@ data class AgentEntry(val id: String, val title: String, val state: String, val 
 @Serializable
 @SerialName("screenshot")
 data class ScreenshotCard(val name: String = "Screenshot") : Card
+
+/**
+ * A subscription saved or deleted (create_subscription, delete_subscription):
+ * what it watches, its cron [schedule] in [timezone], and its urgency
+ * (shared/'s Urgency); Open shows it on the Subscriptions tab.
+ */
+@Serializable
+@SerialName("subscription")
+data class SubscriptionCard(
+    /** The subscription's ID (not `id`: a component's own). */
+    val subscriptionId: String,
+    val title: String,
+    val description: String = "",
+    val schedule: String = "",
+    val timezone: String = "",
+    val urgency: String = "normal",
+    val enabled: Boolean = true,
+    /** It replaced the subscription of the same id. */
+    val replaced: Boolean = false,
+    val deleted: Boolean = false,
+) : Card

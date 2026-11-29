@@ -24,7 +24,7 @@ enum class Severity {
 /** The categories in the order the contract gives; group alerts by them. */
 val alertCategories: List<String> = listOf(
     "Machines", "Cluster nodes", "etcd and DNS", "Workloads", "Storage", "Databases", "Backups",
-    "Public websites", "Monitoring", "CI and updates", "Other",
+    "Public websites", "Monitoring", "CI and updates", "Subscriptions", "Other",
 )
 
 /** One episode of something that fires: a cluster alert or a machine's failed check. */

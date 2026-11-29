@@ -1,9 +1,10 @@
 // The main screen: four tabs. Alerts (the Prism server's alerts and agents,
 // an alert beside the list where there is room), Machines (the hosts' CPU,
-// memory, disk and network), Approvals (what waits, the last decisions, the
-// device key) and Phone (NetBird, push, metrics; "TV" on a TV). Approvals and
-// T3 questions wait as sticky notifications (Approver, Questions.kt), each
-// opening its own full-screen activity. HomeNav.kt lays it out
+// memory, disk and network), Subscriptions (what the assistant's scripts
+// watch, and what they sent) and Phone (NetBird, push, metrics, the device
+// key; "TV" on a TV). Approvals and T3 questions wait as sticky
+// notifications (Approver, Questions.kt), each opening its own full-screen
+// activity. HomeNav.kt lays it out
 // for the window: a phone, a foldable, a tablet or a TV. Everything reloads
 // by itself: on resume, on every push, and every 30 s while on screen.
 
@@ -46,7 +47,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_ALERT = "alertId"
         const val TAB_ALERTS = "alerts"
         const val TAB_MACHINES = "machines"
-        const val TAB_APPROVALS = "approvals"
+        const val TAB_SUBSCRIPTIONS = "subscriptions"
         const val TAB_PHONE = "phone"
 
         /** Opens the main screen on a tab (from notifications). */
@@ -122,7 +123,7 @@ class MainActivity : ComponentActivity() {
 enum class Tab(val key: String, val label: String, private val glyph: ImageVector) {
     Alerts(MainActivity.TAB_ALERTS, "Alerts", PrismIcons.Prism),
     Machines(MainActivity.TAB_MACHINES, "Machines", PrismIcons.Server),
-    Approvals(MainActivity.TAB_APPROVALS, "Approvals", PrismIcons.Shield),
+    Subscriptions(MainActivity.TAB_SUBSCRIPTIONS, "Subscriptions", PrismIcons.Bell),
     Phone(MainActivity.TAB_PHONE, "Phone", PrismIcons.Phone);
 
     /** The tab's name; the Phone tab is "TV" on a TV. */
@@ -147,6 +148,7 @@ private fun Home(
     val alerts = remember { AlertsState() }
     val machines = remember { MachinesState() }
     val questions = remember { QuestionsState() }
+    val subscriptions = remember { SubscriptionsState() }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -165,6 +167,7 @@ private fun Home(
         val reload = Runnable {
             scope.launch { alerts.load(context) }
             scope.launch { questions.load(context) }
+            scope.launch { subscriptions.load(context) }
             scope.launch { Approver.load(context) }
         }
         PrismPush.listen(reload)
@@ -186,6 +189,7 @@ private fun Home(
 
     HomeScaffold(
         nav, alerts, pending, questions,
+        subscriptions = subscriptions,
         snackbar = snackbar,
         tabContent = { t, padding ->
             val show: (String) -> Unit = { text -> scope.launch { snackbar.showSnackbar(text) } }
@@ -195,7 +199,7 @@ private fun Home(
                     MachinesPoll(machines)
                     MachinesTab(machines, padding)
                 }
-                Tab.Approvals -> ApprovalsTab(padding)
+                Tab.Subscriptions -> SubscriptionsTab(subscriptions, padding, show)
                 Tab.Phone -> PhoneTab(padding)
             }
         },

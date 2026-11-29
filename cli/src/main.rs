@@ -26,6 +26,14 @@ const USAGE: &str = r#"Usage:
       the command's exit code.
   prism report [--severity S] [--summary TEXT] [--output FILE|-] <check> failed|ok
       Report a check result without running anything.
+  prism notify [--urgency U] [--url URL] <title> [body|-]
+      Notify the owner on their phone and Macs, from this machine. Urgency
+      is silent, normal (default), urgent (pops up with sound) or ring (the
+      phone rings like an alarm, through Do Not Disturb, until dismissed).
+      A body of - is read from stdin. For agents too: "tell me when the
+      build is done" ends with prism notify "Build done" "…".
+  prism ring [--url URL] <title> [body|-]
+      prism notify --urgency ring: ring the owner's phone.
   prism ping
       Check that the Prism server accepts this machine's token.
   prism publish [--name NAME] [--title TEXT] [--for DURATION] [--keep-host] [--json] [HOST:]PORT
@@ -102,6 +110,8 @@ fn dispatch(argv: &[String], env: Env) -> i32 {
     match command {
         "run" => run_command(args, env),
         "report" => report_command(args, env),
+        "notify" => notify_command(args, env, None),
+        "ring" => notify_command(args, env, Some("ring")),
         "ping" => {
             let pinged = Client::from_env(env).and_then(|c| c.ping().map(|m| (c.url, m)));
             match pinged {
@@ -277,6 +287,102 @@ fn run_command(args: &[String], env: Env) -> i32 {
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     )
+}
+
+/// `prism notify` and `prism ring` (`urgency` given): a notification from
+/// this machine to the owner's devices.
+fn notify_command(args: &[String], env: Env, urgency: Option<&str>) -> i32 {
+    let mut level = urgency.unwrap_or("").to_string();
+    let mut url = String::new();
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (name, inline) = match arg.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
+            _ => (arg, None),
+        };
+        match name {
+            "--urgency" if urgency.is_none() => {}
+            "--url" => {}
+            "--" => {
+                rest.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            _ if arg.starts_with("--") => return usage_error(),
+            _ => {
+                rest.push(args[i].clone());
+                i += 1;
+                continue;
+            }
+        }
+        let value = match inline {
+            Some(v) => v,
+            None => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => v.clone(),
+                    None => return usage_error(),
+                }
+            }
+        };
+        if name == "--url" {
+            url = value;
+        } else {
+            level = value;
+        }
+        i += 1;
+    }
+    if rest.is_empty() || rest.len() > 2 {
+        return usage_error();
+    }
+    let title = rest[0].clone();
+    let mut body = rest.get(1).cloned().unwrap_or_default();
+    if body == "-" {
+        let mut data = Vec::new();
+        if let Err(err) = std::io::stdin().take(64 << 10).read_to_end(&mut data) {
+            return fail(format!("read /dev/stdin: {}", client::errno_text(&err)));
+        }
+        body = run::valid_utf8(&data);
+    }
+    let level = level.trim().to_ascii_lowercase();
+    if !level.is_empty() && !["silent", "normal", "urgent", "ring"].contains(&level.as_str()) {
+        return fail(format!(
+            "urgency is silent, normal, urgent or ring, not {level:?}"
+        ));
+    }
+    // One id per call, so the client's retries notify once.
+    let id = format!(
+        "{:x}-{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        std::process::id()
+    );
+    let notification = json!({
+        "id": id,
+        "title": title,
+        "body": body,
+        "url": url,
+        "urgency": level,
+    });
+    match Client::from_env(env).and_then(|c| c.notify(&notification)) {
+        Ok(out) => {
+            let urgency = text(&out, "urgency");
+            println!(
+                "Sent to the owner's devices from {} ({}).",
+                text(&out, "machine"),
+                if urgency.is_empty() {
+                    "normal"
+                } else {
+                    &urgency
+                }
+            );
+            0
+        }
+        Err(err) => fail(err),
+    }
 }
 
 fn report_command(args: &[String], env: Env) -> i32 {

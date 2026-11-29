@@ -234,6 +234,12 @@ impl Client {
         Ok(text(&out, "state"))
     }
 
+    /// Notifies the owner's phone and Macs (`POST /v1/notify`): `{id, title,
+    /// body, url, urgency}`; the id makes a retry send nothing new.
+    pub fn notify(&self, notification: &Value) -> Result<Value, String> {
+        self.json("POST", "/v1/notify", Some(notification))
+    }
+
     /// Registers this machine's T3 client session from `t3 session issue`
     /// JSON on `input`, so the token is never in argv or logs.
     pub fn register_t3(&self, origin: &str, input: impl Read) -> Result<(), String> {

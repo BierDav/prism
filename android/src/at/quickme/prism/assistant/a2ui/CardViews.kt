@@ -89,6 +89,9 @@ import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.core.HourForecast
 import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.ScreenshotCard
+import at.quickme.prism.assistant.core.SubscriptionCard
+import at.quickme.prism.core.Schedule
+import at.quickme.prism.shared.Urgency
 import at.quickme.prism.assistant.core.SettingCard
 import at.quickme.prism.assistant.core.ThreadCard
 import at.quickme.prism.assistant.core.ThreadListCard
@@ -271,6 +274,29 @@ fun CardView(card: Card, act: CardAct) {
         }
         is ScreenshotCard -> ActionCard(Icons.Rounded.Settings, "Screen", null) {
             Text("Looked at the screen", style = MaterialTheme.typography.bodyMedium)
+        }
+        is SubscriptionCard -> ActionCard(
+            Icons.Rounded.Notifications, "Subscription",
+            if (card.deleted) "Deleted" else if (card.replaced) "Updated" else Urgency.label(card.urgency),
+        ) {
+            Text(card.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (card.description.isNotBlank() && card.description != card.title) {
+                Text(card.description, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
+            if (!card.deleted && card.schedule.isNotBlank()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(PrismIcons.Clock, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+                    Text(
+                        Schedule.describe(card.schedule) + (if (card.timezone.isNotBlank()) " • ${card.timezone}" else "") +
+                            (if (!card.enabled) " • paused" else ""),
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 6.dp),
+                    )
+                }
+            }
+            if (!card.deleted) Buttons {
+                CardButton(PrismIcons.OpenInNew, "Open in Prism") { act(UiActions.OPEN_SUBSCRIPTIONS, mapOf("id" to card.subscriptionId, "title" to card.title)) }
+            }
         }
     }
 }
