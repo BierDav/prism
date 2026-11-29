@@ -480,9 +480,12 @@ push to `main` that changes the cargo workspace (or the workflow):
    (cargo-nextest, split across runners) and, side by side, builds
    `prism-worker` and `prism` and pushes them in a distroless image
    (`worker/Dockerfile`, target `prebuilt`).
-2. The workflow merges them into one manifest list,
-   `ghcr.io/bierdav/prism-worker:<sha>-<run>` (public).
-3. It commits that name and digest into [`deploy/kustomization.yaml`](deploy/kustomization.yaml).
+2. Once the arm64 tests and both builds pass, the workflow merges the images
+   into one manifest list, `ghcr.io/bierdav/prism-worker:<sha>-<run>` (public).
+   The slower x64 tests don't hold this back; if they fail, the run fails
+   after the pin.
+3. It commits that name and digest into [`deploy/kustomization.yaml`](deploy/kustomization.yaml),
+   about two minutes after the push when the build cache is warm.
    The pin commit is pushed with the workflow's own token, so it builds nothing.
 
 Argo CD deploys `deploy/` into `monitoring` through `apps/prism.yaml` in

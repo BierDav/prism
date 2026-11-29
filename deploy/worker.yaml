@@ -226,13 +226,14 @@ spec:
           # Opening a large replica takes Rocky up to tens of minutes before
           # HTTP listens (it re-reads the WAL and audits its history), and a
           # liveness kill mid-open starts it over. Liveness begins once /health
-          # first answers; the open gets up to an hour.
+          # first answers; the open gets up to an hour. It checks every 5 s, as
+          # the rollout replaces one pod at a time and waits for each to start.
           startupProbe:
             httpGet:
               path: /health
               port: http
-            periodSeconds: 30
-            failureThreshold: 120
+            periodSeconds: 5
+            failureThreshold: 720
           livenessProbe:
             httpGet:
               path: /health
