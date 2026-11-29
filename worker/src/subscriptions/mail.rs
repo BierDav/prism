@@ -328,7 +328,18 @@ fn imap_date(t: i64) -> String {
 
 /// The SEARCH criteria: ASCII filters go to the server, the rest are
 /// checked here. True in the second place when some are left for here.
-fn imap_criteria(s: &Search) -> (String, bool) {
+fn imap_criteria(s: &Search) -> Result<(String, bool), String> {
+    // The body isn't fetched, so text the server can't search for can't be
+    // checked here either.
+    if s.text
+        .as_ref()
+        .is_some_and(|t| !t.is_ascii() || t.contains(['\r', '\n']))
+    {
+        return Err(
+            "text with non-ASCII characters can't be searched over IMAP; search for an ASCII word, or by from/subject"
+                .into(),
+        );
+    }
     let mut c = vec![format!("SINCE {}", imap_date(s.since))];
     let mut local = false;
     for (key, value) in [
@@ -348,10 +359,11 @@ fn imap_criteria(s: &Search) -> (String, bool) {
     if s.unseen {
         c.push("UNSEEN".into());
     }
-    (c.join(" "), local)
+    Ok((c.join(" "), local))
 }
 
 async fn imap(account: &MailAccount, s: &Search) -> Result<Vec<(i64, MailItem)>, String> {
+    let (criteria, local) = imap_criteria(s)?;
     let host = account.imap_host.trim();
     if host.is_empty() {
         return Err("no IMAP server is set up".into());
@@ -403,7 +415,6 @@ async fn imap(account: &MailAccount, s: &Search) -> Result<Vec<(i64, MailItem)>,
     .await
     .map_err(|e| e.replace("refused LOGIN", "refused the login"))?;
     conn.cmd("EXAMINE INBOX").await?;
-    let (criteria, local) = imap_criteria(s);
     let found = conn.cmd(&format!("UID SEARCH {criteria}")).await?;
     let mut uids: Vec<u64> = found
         .iter()
@@ -756,9 +767,15 @@ mod tests {
             limit: 5,
             ..Default::default()
         };
-        let (c, local) = imap_criteria(&s);
+        let (c, local) = imap_criteria(&s).unwrap();
         assert_eq!(c, "SINCE 29-Nov-2026 FROM \"alexander\" UNSEEN");
         assert!(local);
+        // Body text only the server could check: refused, not ignored.
+        let text = Search {
+            text: Some("Rechnung für".into()),
+            ..s
+        };
+        assert!(imap_criteria(&text).unwrap_err().contains("non-ASCII"));
     }
 
     #[test]

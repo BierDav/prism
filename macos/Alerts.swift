@@ -435,7 +435,7 @@ final class PrismStore: ObservableObject {
         let draft = SubscriptionDraft(
             id: subscription.id, title: subscription.title, description: subscription.description_,
             script: subscription.script, schedule: subscription.schedule, timezone: subscription.timezone,
-            urgency: urgency, enabled: subscription.enabled)
+            urgency: urgency, enabled: subscription.enabled, requestId: "")
         changeSubscription(subscription.id) { client in
             _ = try await client.saveSubscription(draft: draft)
         }
