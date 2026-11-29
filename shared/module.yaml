@@ -1,0 +1,54 @@
+# The code both apps share (README.md here): the Android app (android/)
+# depends on it, and the Mac links its macosArm64 half as
+# PrismShared.framework (built by Nix: default.nix; the Kotlin Toolchain
+# builds no framework for a macOS Swift app).
+product:
+  type: kmp/lib
+  platforms: [jvm, android, macosArm64]
+
+aliases:
+  # src@jvmAndAndroid: OkHttp, JNA; the JVM is the tests' platform.
+  - jvmAndAndroid: [jvm, android]
+
+plugins:
+  # rocky-prism-ffi's bindings (package at.quickme.prism.rocky), built with
+  # cargo on every build that needs them (../build-plugins/uniffi).
+  uniffi:
+    enabled: true
+    crate: rocky-prism-ffi
+    library: rocky_prism_ffi
+    config: ../rocky-prism-ffi/uniffi.toml
+
+apply:
+  - ../kotlin.module-template.yaml
+
+dependencies:
+  - $libs.coroutines.core: exported
+  - $libs.serialization.json: exported
+  - $libs.ktor.client.core: exported
+  - $libs.ktor.client.contentNegotiation
+  - $libs.ktor.serialization.json
+  - $libs.atomicfu
+
+dependencies@jvmAndAndroid:
+  - $libs.ktor.client.okhttp
+
+dependencies@jvm:
+  - $libs.jna
+
+dependencies@android:
+  # JNA's Android build: its AAR carries libjnidispatch.so for every ABI.
+  - net.java.dev.jna:jna:5.19.1@aar
+
+dependencies@apple:
+  - $libs.ktor.client.darwin
+
+settings:
+  kotlin:
+    serialization:
+      enabled: true
+      version: 1.13.0
+    # The bindings' expect/actual classes (at.quickme.prism.rocky).
+    freeCompilerArgs: [-Xexpect-actual-classes]
+  android:
+    namespace: at.quickme.prism.shared

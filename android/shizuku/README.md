@@ -35,12 +35,14 @@ passed as a single argument to `adb -s <phone>:<port> shell` (from an argv
 list, not through a local shell):
 
 ```sh
-sh -c 'p=$(pm path at.quickme.prism | sed -n "s/^package:\(.*\/base\.apk\)$/\1/p"); exec "${p%/base.apk}/lib/arm64/libprism_starter.so"'
+sh -c 'p=$(pm path at.quickme.prism | sed -n "s/^package:\(.*\/base\.apk\)$/\1/p"); unzip -o -p "$p" lib/arm64-v8a/libprism_starter.so > /data/local/tmp/libprism_starter.so && chmod 700 /data/local/tmp/libprism_starter.so && exec /data/local/tmp/libprism_starter.so'
 ```
 
-- Prism sets `extractNativeLibs`, so the package manager extracts the
-  starter to `<install dir>/lib/arm64/`. `pm path` names the current install
-  dir, so the command survives updates (the dir changes with each).
+- The APK does not extract native libraries at install, so the cluster unzips
+  `lib/arm64-v8a/libprism_starter.so` (or `armeabi-v7a` on 32-bit) from
+  `base.apk` into `/data/local/tmp/` and runs it there. `pm path` names the
+  current install dir, so the command survives updates, and the starter finds
+  `base.apk` via `pm path` when run outside `<install dir>/lib/`.
 - The starter must run as uid 2000. It kills an older `prism_shell`, starts
   `/system/bin/app_process -Djava.class.path=<base.apk> /system/bin
   --nice-name=prism_shell at.quickme.prism.shell.Server` in a new session (it

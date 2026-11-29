@@ -1,5 +1,6 @@
-// Sample data, only in the debug build (application ID *.debug), which has
-// no managed configuration and so reaches neither the relay nor Prism: the
+// Sample data, only in a debuggable build (`./kotlin build -m android`, the
+// debug variant, signed with a debug key, so never on the enrolled phone),
+// which has no managed configuration and so reaches neither the relay nor Prism: the
 // Prism API answers from here (Sample.client, typed objects sent as the
 // server's JSON), and a sample approval can be raised (its
 // answer goes to the log). The real app never sees any of it. The previews
@@ -8,6 +9,7 @@
 package at.quickme.prism
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import at.quickme.prism.netbird.Netbird
 import at.quickme.prism.shell.Protocol
 import at.quickme.prism.shell.ShellApps
@@ -69,7 +71,7 @@ object Sample {
 
     /** Whether this build may show sample data at all. */
     @JvmStatic
-    fun available(c: Context): Boolean = c.packageName.endsWith(".debug")
+    fun available(c: Context): Boolean = c.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
 
     /** Sample data is shown (default on in the debug build). */
     @JvmStatic

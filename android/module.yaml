@@ -1,0 +1,97 @@
+# Prism for Android (README.md at the root): `./kotlin build -m android`
+# builds the debug APK, `-v release` the release one (unsigned; signing
+# happens where the release key is: publish.py, enroll.py). The app's code
+# and shared/ (the code both apps share) are separate Kotlin modules:
+# shared/'s `internal` declarations are not visible here.
+product: android/app
+
+apply:
+  - ../kotlin.module-template.yaml
+  # versionCode and versionName, which build.py stamps for a release.
+  - version.module-template.yaml
+
+plugins:
+  # rocky-prism-ffi for every ABI, and NetBird's client library and the
+  # shell starter, prebuilt (../build-plugins/android-natives). jniLibs/ is
+  # its output.
+  android-natives:
+    enabled: true
+    crate: rocky-prism-ffi
+    library: rocky_prism_ffi
+    abis: [arm64-v8a, armeabi-v7a]
+    minSdk: 31
+    prebuilts:
+      # `<sha256> <url>`: android/netbird and android/shizuku, built by
+      # Nix (`nix build .#android-prebuilts`), published once per version.
+      - 0144580bd02f2447ecea07fdbafa8003d43e1a6ce5b49e433d8c04ad01232466 https://github.com/BierDav/prism/releases/download/android-prebuilts-v1/prism-android-prebuilts.zip
+
+dependencies:
+  - ../shared
+  - $libs.coroutines.android
+  - $libs.activity.compose
+  - $libs.material3
+  # The main screen's navigation (Navigation 3) and its panes: list and
+  # detail side by side where the window is wide enough (foldables, tablets,
+  # TVs).
+  - $libs.navigation3.ui
+  - $libs.adaptive.navigation3
+  - $libs.material.icons.core
+  - $libs.lifecycle.runtime.compose
+  - $libs.androidx.core
+  # shared/'s engine for Ktor here, and its replica's JNA, for Android.
+  - $libs.ktor.client.okhttp
+  - $libs.serialization.json
+  # The assistant's harness (src/at/quickme/prism/assistant): JetBrains
+  # Koog's agent core and its OpenAI-compatible chat client, over Koog's Ktor
+  # HTTP client (on the app's OkHttp engine), for the gateway
+  # (assistant_url).
+  - $libs.koog.agents.core
+  - $libs.koog.openai.client
+  - $libs.koog.http.client.ktor
+  # Koog asks for older Ktor and coroutines modules than the app has; these
+  # keep them at the app's versions.
+  - $libs.ktor.client.logging
+  - $libs.ktor.server.core
+  - $libs.ktor.server.cio
+  - $libs.ktor.server.sse
+  - $libs.coroutines.jdk9
+  - $libs.coroutines.reactive
+  # The overlay's camera in the + menu (AssistCamera.kt): CameraX with its
+  # Camera2 backend, bound to the overlay's lifecycle, its preview shown by
+  # camera-compose's viewfinder.
+  - $libs.camera.camera2
+  - $libs.camera.lifecycle
+  - $libs.camera.compose
+  - $libs.coroutines.guava
+  - $libs.guava
+  # The assistant's chat (assistant/a2ui): Google's A2UI renderer for
+  # Jetpack Compose (a2ui.org). It asks for Compose 1.13.0-alpha03; these
+  # keep Compose at 1.13.0, the release after it.
+  - $libs.a2ui.compose.ui
+  - $libs.a2ui.compose.runtime
+  - $libs.compose.runtime
+  - $libs.compose.ui
+  - $libs.compose.foundation
+
+settings:
+  android:
+    applicationId: at.quickme.prism
+    namespace: at.quickme.prism
+    # 37.1, as Google's A2UI renderer asks (its AARs' minCompileSdk 37.1).
+    # The app still targets 36: a compile SDK changes no behaviour, a target
+    # does.
+    compileSdk:
+      apiLevel: 37
+      minorApiLevel: 1
+    targetSdk: 36
+    minSdk: 31
+    # arm64-v8a for the phone, armeabi-v7a for 32-bit TVs (a 64-bit SoC
+    # with a 32-bit userspace). Keep android-natives' abis the same.
+    abiFilters: [arm64-v8a, armeabi-v7a]
+  compose: enabled
+  kotlin:
+    serialization: enabled
+    optIns:
+      - androidx.compose.material3.ExperimentalMaterial3Api
+      - androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+      - androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi

@@ -1,0 +1,7 @@
+# What the build plugins (../uniffi, ../android-natives) share:
+# running cargo and other tools, finding the Android NDK, copying outputs.
+product: jvm/lib
+
+settings:
+  kotlin:
+    allWarningsAsErrors: true

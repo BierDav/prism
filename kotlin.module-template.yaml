@@ -1,0 +1,7 @@
+# What every app module (shared/, android/) compiles with.
+settings:
+  kotlin:
+    version: 2.4.21
+    allWarningsAsErrors: true
+  jvm:
+    release: 17

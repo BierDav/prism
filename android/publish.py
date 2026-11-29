@@ -3,11 +3,13 @@
 itself and its settings from (docs/prism-api.md, "The Android app").
 
   android-publish --url https://prism.quickme.at --token-file F
-                  --apk UNSIGNED.apk --version-code N --version-name NAME
+                  [--apk UNSIGNED.apk --version-code N --version-name NAME]
                   --keystore KS.p12 --keystore-password-file F
                   [--device NAME [--setting KEY=VALUE]... [--setting-file KEY=FILE]...]
 
-Idempotent, so it runs after every deploy:
+Without --apk it builds the release APK first (build.py, the Kotlin
+Toolchain; the version from the commit). Idempotent, so it runs after every
+deploy:
 
  1. Asks the server for the published version (GET /v1/android/release) with
     this machine's event token; the machine must be in the server's
@@ -69,13 +71,24 @@ def sign(apk, keystore, password_file, out):
     subprocess.run(["apksigner", "verify", out], check=True)
 
 
+def built_apk(args):
+    """--apk, or the release APK build.py builds now (with its version, unless given)."""
+    if args.apk:
+        return
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import build
+    args.apk, args.version_code, name = build.build(args.version_code, getattr(args, "version_name", None))
+    if hasattr(args, "version_name"):
+        args.version_name = name
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--url", required=True)
     p.add_argument("--token-file", required=True)
-    p.add_argument("--apk", required=True)
-    p.add_argument("--version-code", type=int, required=True)
-    p.add_argument("--version-name", required=True)
+    p.add_argument("--apk", help="an unsigned APK; built with build.py when not given")
+    p.add_argument("--version-code", type=int)
+    p.add_argument("--version-name")
     p.add_argument("--keystore", required=True)
     p.add_argument("--keystore-password-file", required=True)
     p.add_argument("--package", default="at.quickme.prism", help="a debug build's own channel")
@@ -85,6 +98,9 @@ def main():
     args = p.parse_args()
     if (args.setting or args.setting_file) and not args.device:
         p.error("--setting needs --device")
+    if args.apk and (args.version_code is None or args.version_name is None):
+        p.error("--apk needs --version-code and --version-name")
+    built_apk(args)
     status = release(args)
     if args.device:
         settings(args)

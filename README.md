@@ -16,13 +16,14 @@ workers behind them and the `prism` CLI machines report with.
 | `docs/prism-api.md` | The contract between the workers and the apps |
 | `docs/placement.md` | Placement profiles: how Prism schedules models across T3 hosts and the phone API |
 | `macos/` | **Prism for macOS**: a menu-bar popout with the server's alerts and agents, the hosts' performance and the approvals, the approval dialog, Touch ID and the Secure Enclave key; `install.sh` builds it |
-| `shared/` | The code both apps share: Kotlin Multiplatform without Gradle, compiled into the Android app and linked into the Mac app as `PrismShared.framework` (Kotlin/Native, built by Nix); `shared/README.md` |
-| `android/` | **Prism for Android**: the same, a StrongBox key behind a fingerprint; Kotlin and Jetpack Compose (Material 3 Expressive), built by Nix without Gradle |
+| `shared/` | The code both apps share: Kotlin Multiplatform, a Kotlin Toolchain module the Android app depends on, linked into the Mac app as `PrismShared.framework` (Kotlin/Native, built by Nix); `shared/README.md` |
+| `android/` | **Prism for Android**: the same, a StrongBox key behind a fingerprint; Kotlin and Jetpack Compose (Material 3 Expressive), built with the Kotlin Toolchain (`android/module.yaml`) |
+| `project.yaml`, `kotlin`, `libs.versions.toml`, `build-plugins/` | The Kotlin Toolchain's project (`./kotlin`, its wrapper; no Gradle): the apps' modules, their libraries, and the plugins that build the Rust code the apps need with cargo as part of their builds (`uniffi`: rocky-prism-ffi's bindings and host library for shared/; `android-natives`: the Android libraries) |
 | `android/shizuku/` | Shell access (uid 2000) on Android: Prism's own shell server, started by the cluster over adb, which also serves apps built on Shizuku's API (v13) as Shizuku would, with Prism asking the owner per app; the native starter and the contract with the cluster; derived from Shizuku (Apache-2.0) and Shizuku-API (MIT), notices in `android/shizuku/NOTICE`; `android/shizuku/README.md` |
 | `android/netbird/` | NetBird's client library (github.com/netbirdio/netbird v0.83.1, `client/android`, BSD-3-Clause; notice in `android/netbird/NOTICE`, also in the APK), built with gobind and the NDK; the app joins the owner's NetBird network itself (`netbird/NetbirdVpn.kt`, a VpnService), enrolled once by the setting `netbird_setup_key`, which only enrollment over USB writes; it routes the NetBird peers, the resources (networks and domains) switched on on the Phone tab's "Resources" page (none by default), and everything through an exit node if one is picked there (`Client.networks()` / `selectRoute` / `deselectRoute`, kept in the app's preferences and applied again on every connect and route change) |
-| `android/publish.py` | Signs the APK and uploads it and the phone's settings to the Prism workers, where the phone updates itself from (`packages.<system>.android-publish`; fleet runs it on david-mm) |
-| `android/enroll.py` | Enrolls the phone over USB: installs Prism, makes it the Device Owner, writes its settings (`packages.<system>.phone-enroll`; fleet's `prism-phone-enroll` on david-mb; `docs/android-enrollment.md`) |
-| `flake.nix` | `packages.<system>.prism` (the CLI, also `default`), `android-apk`, `android-apk-dpcdebug`, `android-previews`, `android-publish`, `phone-enroll`, `netbird-android`, `prism-shared-framework` and `prism-macos-app` (Apple Silicon); `lib.macosApp`; checks |
+| `android/publish.py` | Signs the APK and uploads it and the phone's settings to the Prism workers, where the phone updates itself from; builds the release APK first (`android/build.py`) unless given one (fleet runs it on david-mm) |
+| `android/enroll.py` | Enrolls the phone over USB: installs Prism, makes it the Device Owner, writes its settings (fleet's `prism-phone-enroll` on david-mb; `docs/android-enrollment.md`) |
+| `flake.nix` | `packages.<system>.prism` (the CLI, also `default`), `prism-worker`, `android-prebuilts` and `netbird-android` (the app's prebuilt native code), `prism-shared-framework` and `prism-macos-app` (Apple Silicon); `lib.macosApp`; checks |
 
 Both apps have a generic **approval** queue (`shared/`, `Approvals.kt`):
 something asks the owner to approve, the app shows what is asked, and Approve
@@ -161,10 +162,21 @@ Android's: opening the replica (`PrismApi.kt`), the notifications
 (`PrismPush.kt`, run by `PushService.kt`, which also reloads the screens
 when the replica syncs) and the screens.
 
-Kotlin with Jetpack Compose and Material 3 Expressive; built by Nix without Gradle (`android/default.nix`:
-kotlinc with the Compose compiler plugin, the AndroidX libraries pinned by
-hash in `android/deps/lock.json`, R8). The phone runs it as its Device Owner and
-updates it from the Prism workers and its settings from its replica (`docs/android-enrollment.md`).
+Kotlin with Jetpack Compose and Material 3 Expressive, built with the Kotlin
+Toolchain (`android/module.yaml`; it drives Android's build tools itself, R8
+for a release). The build also builds rocky-prism-ffi for arm64-v8a and
+armeabi-v7a with cargo and the NDK, and unpacks NetBird's library and the
+shell starter, which Nix builds (`nix build .#android-prebuilts`) and the
+build downloads by hash (`build-plugins/android-natives`). The phone runs it
+as its Device Owner and updates it from the Prism workers and its settings
+from its replica (`docs/android-enrollment.md`). A debug build
+(`./kotlin build -m android`) is the same package, debuggable, with sample
+data; it is signed with a debug key, so it can't replace the enrolled
+phone's release app.
+
+What a build needs on the machine: the Kotlin Toolchain's wrapper fetches
+its own JDK and Android SDK; cargo (rustup, which adds the Android targets'
+standard libraries itself) for the Rust code; the NDK comes from the SDK.
 
 To look at the UI without a phone, the `@Preview` composables in
 `android/previews/` show every screen with the debug build's sample data
@@ -182,9 +194,11 @@ the previews never go into the APK.
 ### Tests
 
 ```sh
-nix flake check                    # the Android core tests, the Compose previews (where layoutlib runs) and the CLI build
-nix build .#android-apk-debug      # at.quickme.prism.debug, next to the real app, with sample data
-nix build .#android-previews -o previews   # every Compose preview as a PNG, no phone needed
+./kotlin test -m shared --platform jvm   # shared/'s checks on a JVM, with a Rocky replica
+./kotlin test -m android           # the Android core tests (android/test/)
+./kotlin build -m android          # the debug APK, with sample data
+python3 -I android/build.py        # the release APK (unsigned), with the commit's version
+nix flake check                    # the CLI and the worker
 prism self-test                    # SSHSIG approvals and enrollment messages against ssh-keygen -Y verify, and shared/
 prism preview --dark --expand 40   # the Mac's popout with sample alerts, in a window for screencapture
 prism preview --machines --snapshot m.png   # the Machines tab with sample hosts, drawn into a PNG

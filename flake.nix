@@ -117,15 +117,9 @@
           meta.mainProgram = "prism-worker";
         };
 
-      # The version code must grow with every build the phone installs: the
-      # commit time does (seconds, fits Android's int until 2038).
-      android =
-        system:
-        import ./android {
-          pkgs = androidPkgs system;
-          versionCode = self.lastModified or 1;
-          versionName = "1.0-${self.shortRev or self.dirtyShortRev or "dev"}";
-        };
+      # The Android app's prebuilt native code (android/default.nix); the app
+      # itself builds with the Kotlin Toolchain (android/module.yaml).
+      android = system: import ./android { pkgs = androidPkgs system; };
       # The code both apps share, Kotlin Multiplatform (shared/).
       shared = system: import ./shared { pkgs = nixpkgs.legacyPackages.${system}; };
     in
@@ -145,14 +139,9 @@
           prism = cli;
           default = cli;
           prism-worker = worker nixpkgs.legacyPackages.${system};
-          android-apk = (android system).apk;
-          android-apk-dpcdebug = (android system).apk-dpcdebug;
-          # The same app as at.quickme.prism.debug, debuggable, to
-          # install next to the real one (sign it with any debug key).
-          android-apk-debug = (android system).apk-debug;
-          android-publish = (android system).android-publish;
-          phone-enroll = (android system).phone-enroll;
-          # NetBird's client library inside the APK (android/netbird).
+          # NetBird's client library and the shell starter, zipped as the
+          # app's build downloads them (android/default.nix: prebuilts).
+          android-prebuilts = (android system).prebuilts;
           netbird-android = (android system).netbird;
           # rocky-prism for the apps (rocky-prism-ffi): the host's library
           # and bindgen, the Kotlin bindings, and the Android libraries
@@ -160,9 +149,6 @@
           rocky-prism-ffi = (shared system).ffi.host;
           rocky-prism-bindings = (shared system).ffi.bindings;
           rocky-prism-ffi-android = (import ./rocky-prism-ffi { pkgs = androidPkgs system; }).android;
-          # A PNG of every Compose preview (android/previews), rendered
-          # headless with layoutlib.
-          android-previews = (android system).previews;
         }
         # PrismShared.framework (shared/), which macos/install.sh links into
         # Prism.app.
@@ -178,24 +164,10 @@
 
       overlays.default = final: _prev: { prism = prism final; };
 
-      checks = forAllSystems (
-        pkgs:
-        let
-          system = pkgs.stdenv.hostPlatform.system;
-          previews = (android system).previews;
-        in
-        {
-          android-core = (android system).check;
-          shared-jvm = (shared system).check;
-          prism = self.packages.${system}.prism;
-          prism-worker = self.packages.${system}.prism-worker;
-        }
-        # Every Compose preview renders (a failing one fails the build),
-        # where layoutlib has native libraries.
-        // nixpkgs.lib.optionalAttrs (nixpkgs.lib.meta.availableOn pkgs.stdenv.hostPlatform previews) {
-          android-previews = previews;
-        }
-      );
+      checks = forAllSystems (pkgs: {
+        prism = self.packages.${pkgs.stdenv.hostPlatform.system}.prism;
+        prism-worker = self.packages.${pkgs.stdenv.hostPlatform.system}.prism-worker;
+      });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
     };
