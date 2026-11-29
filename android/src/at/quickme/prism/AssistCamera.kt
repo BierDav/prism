@@ -12,7 +12,7 @@
 //   while the photo is taken.
 // - Back (the system's too) closes the camera and shows the menu again.
 //
-// CameraX (deps/roots.txt): a Preview shown by camera-compose's viewfinder
+// CameraX (module.yaml): a Preview shown by camera-compose's viewfinder
 // and an ImageCapture, bound to the overlay's lifecycle (unbound when the
 // camera closes; CameraX closes the device when the overlay stops). The
 // build merges no library manifests, so CameraX's Camera2 backend is set in

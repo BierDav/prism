@@ -2,15 +2,14 @@
 # client/android, BSD-3-Clause, see NOTICE), built the way `gomobile bind`
 # builds it, without gomobile's own driver: gobind writes the Java bindings
 # and the JNI glue, Go links them with the NDK's clang into libgojni.so
-# (arm64-v8a for the phone, armeabi-v7a for 32-bit TVs; 16 KB pages), and
-# javac compiles the bindings against the
-# platform. The app's Java glue is in src/at/quickme/prism/netbird/.
+# (arm64-v8a for the phone, armeabi-v7a for 32-bit TVs; 16 KB pages). The
+# Java bindings compile with the app (../build-plugins/android-natives adds
+# them). The app's Kotlin glue is in src/at/quickme/prism/netbird/.
 #
-# Output: $out/classes.jar (Java package io.netbird.gomobile.android, plus
-# go.Seq, which loads libgojni) and $out/lib/<abi>/libgojni.so.
+# Output: $out/java (Java package io.netbird.gomobile.android, plus go.Seq,
+# which loads libgojni) and $out/lib/<abi>/libgojni.so.
 {
   pkgs,
-  androidJar,
   # The app's package: wireguard-go's UAPI socket would live in its cache.
   appPackage,
   minSdk,
@@ -77,17 +76,12 @@ let
   ];
 
   javaPackage = "io.netbird.gomobile";
-  jdk = pkgs.jdk17_headless;
 in
 pkgs.stdenvNoCC.mkDerivation {
   pname = "netbird-android";
   inherit version src;
 
-  nativeBuildInputs = [
-    go
-    jdk
-    pkgs.zip
-  ];
+  nativeBuildInputs = [ go ];
 
   env = {
     GOTOOLCHAIN = "local";
@@ -122,12 +116,7 @@ pkgs.stdenvNoCC.mkDerivation {
   '') abis
   + ''
 
-    # classes.jar: the generated Java, against the platform.
-    mkdir $TMPDIR/classes
-    javac -nowarn --release 11 -encoding UTF-8 -classpath ${androidJar} -d $TMPDIR/classes \
-      $(find $TMPDIR/gen/java -name '*.java')
-    (cd $TMPDIR/classes && find . -type f -exec touch -d @315532800 {} + &&
-      find . -type f | LC_ALL=C sort | zip -q -X -@ $TMPDIR/out/classes.jar)
+    cp -r $TMPDIR/gen/java $TMPDIR/out/java
     runHook postBuild
   '';
 

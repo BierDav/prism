@@ -1,0 +1,24 @@
+# The `android-natives` build plugin: the app's native libraries, written to
+# the module's jniLibs/<abi>/ (gitignored), which the APK takes them from.
+#
+# - A Rust crate's cdylib for every ABI the app packages, cross-compiled by
+#   cargo with the NDK's clang (../support/Android.kt finds the NDK;
+#   sdkmanager installs it when it is missing).
+# - Prebuilt archives (NetBird's client library, the shell starter),
+#   downloaded by hash: their lib/<abi>/*.so, and their java/ sources, which
+#   compile with the module.
+#
+# android/ enables it for rocky-prism-ffi and android/prebuilts.
+product: jvm/amper-plugin
+
+description: Builds a Rust cdylib for Android and unpacks prebuilt native libraries into the module's jniLibs
+
+pluginInfo:
+  settingsClass: at.quickme.prism.build.android.natives.Settings
+
+dependencies:
+  - ../support
+
+settings:
+  kotlin:
+    allWarningsAsErrors: true

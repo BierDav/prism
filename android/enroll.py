@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Enrolls the owner's phone over USB, or a TV over adb on the LAN
 (--serial <ip>:5555): installs Prism, makes it the Device Owner and writes
-its settings (fleet wraps this as prism-phone-enroll).
+its settings (fleet wraps this as prism-phone-enroll). Without --apk it
+builds the release APK first (build.py, the Kotlin Toolchain).
 
-  phone-enroll --apk UNSIGNED.apk --version-code N
+  phone-enroll [--apk UNSIGNED.apk --version-code N]
                (--keystore-sops FILE#KEY --keystore-password-sops FILE#KEY
                 | --keystore-file KS.p12 --keystore-password-file F)
                [--setting NAME=VALUE]... [--setting-file NAME=FILE]...
@@ -256,10 +257,21 @@ def provision(adb, settings):
     return s
 
 
+def built_apk(args):
+    """--apk, or the release APK build.py builds now (with its version, unless given)."""
+    if args.apk:
+        return
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import build
+    args.apk, args.version_code, name = build.build(args.version_code, getattr(args, "version_name", None))
+    if hasattr(args, "version_name"):
+        args.version_name = name
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--apk", required=True)
-    p.add_argument("--version-code", type=int, required=True)
+    p.add_argument("--apk", help="an unsigned APK; built with build.py when not given")
+    p.add_argument("--version-code", type=int)
     p.add_argument("--keystore-sops", metavar="FILE#KEY", help="the release key in sops (base64 PKCS12)")
     p.add_argument("--keystore-password-sops", metavar="FILE#KEY")
     p.add_argument("--keystore-file", metavar="KS.p12", help="a debug key instead (PKCS12)")
@@ -277,6 +289,10 @@ def main():
         p.error("installing needs --keystore-sops and --keystore-password-sops, or --keystore-file and --keystore-password-file")
     if args.package != RELEASE_PACKAGE and args.keystore_sops:
         p.error("a debug build (--package) is never signed with the release key")
+    if args.apk and args.version_code is None:
+        p.error("--apk needs --version-code")
+    if not args.settings_only:
+        built_apk(args)
 
     adb = Adb(pick_device(args.serial), args.package)
     settings = {}

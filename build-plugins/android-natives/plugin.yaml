@@ -1,0 +1,24 @@
+# One task writes all of jniLibs/: two tasks can't both declare outputs in
+# one directory. A plugin's outputs reach the build only as sources,
+# resources or cinterop definitions, and a task runs only when one of them
+# is needed; native libraries are none of those. The prebuilts' Java
+# sources are, so the Android build runs the task before it compiles, and
+# the libraries are in place by the time it packages.
+tasks:
+  natives:
+    action: !at.quickme.prism.build.android.natives.buildNatives
+      workspace: ${project.rootDir}
+      crate: ${pluginSettings.crate}
+      library: ${pluginSettings.library}
+      abis: ${pluginSettings.abis}
+      minSdk: ${pluginSettings.minSdk}
+      ndkVersion: ${pluginSettings.ndkVersion}
+      prebuilts: ${pluginSettings.prebuilts}
+      downloads: ${taskOutputDir}/downloads
+      jniLibs: ${module.rootDir}/jniLibs
+      javaSources: ${taskOutputDir}/java
+
+generated:
+  sources:
+    - language: java
+      directory: ${tasks.natives.action.javaSources}

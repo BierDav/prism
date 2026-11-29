@@ -1,0 +1,19 @@
+# The `uniffi` build plugin: a UniFFI crate's Kotlin Multiplatform bindings,
+# generated with gobley's bindgen (../../uniffi-bindgen) from the library
+# cargo builds for this machine, plus that library for the JVM (a resource
+# JNA loads) and, on a Mac, the static library and cinterop definition for
+# macosArm64. shared/ enables it for rocky-prism-ffi. The Android libraries
+# are ../android-natives.
+product: jvm/amper-plugin
+
+description: Builds a UniFFI crate with cargo and contributes its Kotlin Multiplatform bindings
+
+pluginInfo:
+  settingsClass: at.quickme.prism.build.uniffi.Settings
+
+dependencies:
+  - ../support
+
+settings:
+  kotlin:
+    allWarningsAsErrors: true

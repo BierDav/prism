@@ -1,0 +1,139 @@
+package at.quickme.prism.build.android.natives
+
+import at.quickme.prism.build.support.androidNdk
+import at.quickme.prism.build.support.androidTarget
+import at.quickme.prism.build.support.cargoTargetDir
+import at.quickme.prism.build.support.check16kAligned
+import at.quickme.prism.build.support.findTool
+import at.quickme.prism.build.support.ndkToolchain
+import at.quickme.prism.build.support.output
+import at.quickme.prism.build.support.run
+import at.quickme.prism.build.support.sha256
+import at.quickme.prism.build.support.syncTree
+import at.quickme.prism.build.support.deleteTree
+import org.jetbrains.amper.plugins.ExecutionAvoidance
+import org.jetbrains.amper.plugins.Output
+import org.jetbrains.amper.plugins.TaskAction
+import java.net.URI
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.util.zip.ZipInputStream
+import kotlin.io.path.Path
+import kotlin.io.path.createDirectories
+import kotlin.io.path.div
+import kotlin.io.path.isRegularFile
+import kotlin.io.path.readBytes
+
+/**
+ * Writes [jniLibs] (`<abi>/libNAME.so`) and [javaSources]:
+ *
+ * - [crate]'s cdylib for each of [abis], built by cargo with the workspace's `android` profile (small: opt-level s,
+ *   fat LTO, stripped, as the library is stored uncompressed in the APK) and linked by the NDK's clang for 16 KB
+ *   pages.
+ *   Rust's standard library for each target comes from rustup (`rustup target add`); without rustup it must
+ *   already be installed.
+ * - every one of [prebuilts]: downloaded into [downloads] unless it is there with its hash, its `lib/<abi>/` libraries
+ *   for [abis] and its `java/` sources.
+ *
+ * It runs on every build that compiles the module: cargo decides what to rebuild, and an output file is only
+ * written when it changed, so nothing downstream reruns for an unchanged library.
+ */
+@TaskAction(executionAvoidance = ExecutionAvoidance.Disabled)
+fun buildNatives(
+    workspace: String,
+    crate: String,
+    library: String,
+    abis: List<String>,
+    minSdk: Int,
+    ndkVersion: String,
+    prebuilts: List<String>,
+    @Output downloads: Path,
+    @Output jniLibs: Path,
+    @Output javaSources: Path,
+) {
+    val root = Path(workspace)
+    val staging = downloads.resolveSibling("staging")
+    deleteTree(staging)
+    for (prebuilt in prebuilts) unpack(fetch(prebuilt, downloads), staging, abis)
+    buildRust(root, crate, library, abis, minSdk, ndkVersion, staging / "lib")
+    // Every ABI's directory, even one without a prebuilt, so syncTree has something to compare against.
+    abis.forEach { (staging / "lib" / it).createDirectories() }
+    (staging / "java").createDirectories()
+    syncTree(staging / "lib", jniLibs)
+    syncTree(staging / "java", javaSources)
+    deleteTree(staging)
+}
+
+private fun buildRust(root: Path, crate: String, library: String, abis: List<String>, minSdk: Int, ndkVersion: String, into: Path) {
+    val cargo = findTool("cargo") ?: error("cargo is not on PATH: install Rust (rustup.rs)")
+    val targets = abis.map(::androidTarget)
+    findTool("rustup")?.let { rustup ->
+        val installed = output(listOf(rustup, "target", "list", "--installed"), root).lines().toSet()
+        val missing = targets.map { it.rust }.filter { it !in installed }
+        if (missing.isNotEmpty()) run(listOf(rustup, "target", "add") + missing, root)
+    }
+    val toolchain = ndkToolchain(androidNdk(ndkVersion))
+    val targetDir = cargoTargetDir(cargo, root)
+    for (target in targets) {
+        val variable = target.rust.replace('-', '_')
+        val clang = (toolchain / "bin" / "${target.clang}$minSdk-clang").toString()
+        val env = mapOf(
+            // Rocky's SQLite is the bundled one, with the preupdate hook it needs.
+            "LIBSQLITE3_SYS_USE_PKG_CONFIG" to "0",
+            // The NDK's clang compiles the C parts (SQLite, ring) and links.
+            "CC_$variable" to clang,
+            "AR_$variable" to (toolchain / "bin/llvm-ar").toString(),
+            "CARGO_TARGET_${variable.uppercase()}_LINKER" to clang,
+            "CARGO_TARGET_${variable.uppercase()}_RUSTFLAGS" to
+                "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384",
+            "BINDGEN_EXTRA_CLANG_ARGS_$variable" to "--target=${target.clang}$minSdk --sysroot=${toolchain / "sysroot"}",
+        )
+        run(
+            listOf(cargo, "rustc", "--profile", "android", "-p", crate, "--lib", "--crate-type", "cdylib", "--target", target.rust),
+            root,
+            env,
+        )
+        val built = targetDir / target.rust / "android" / "lib$library.so"
+        check(built.isRegularFile()) { "cargo built no $built" }
+        check16kAligned(toolchain, built)
+        val copy = into / target.abi / built.fileName.toString()
+        copy.parent.createDirectories()
+        Files.copy(built, copy, StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+
+/** The archive `<sha256> <url>` in [downloads], fetched first unless it is already there with its hash. */
+private fun fetch(prebuilt: String, downloads: Path): Path {
+    val (hash, url) = prebuilt.trim().split(Regex("\\s+"), limit = 2).also {
+        check(it.size == 2 && it[0].matches(Regex("[0-9a-f]{64}"))) { "a prebuilt is `<sha256> <url>`, not `$prebuilt`" }
+    }
+    val file = downloads / "$hash.zip"
+    if (file.isRegularFile() && sha256(file.readBytes()) == hash) return file
+    downloads.createDirectories()
+    println("Downloading $url")
+    val partial = downloads / "$hash.zip.part"
+    URI(url).toURL().openStream().use { Files.copy(it, partial, StandardCopyOption.REPLACE_EXISTING) }
+    val actual = sha256(partial.readBytes())
+    check(actual == hash) { "$url has SHA-256 $actual, not $hash" }
+    Files.move(partial, file, StandardCopyOption.REPLACE_EXISTING)
+    return file
+}
+
+/** The archive's lib/<abi>/ for [abis] and its java/ into [staging]; a file in two archives fails the build. */
+private fun unpack(archive: Path, staging: Path, abis: List<String>) {
+    ZipInputStream(Files.newInputStream(archive)).use { zip ->
+        generateSequence { zip.nextEntry }.filter { !it.isDirectory }.forEach { entry ->
+            val name = entry.name
+            check(!name.startsWith("/") && ".." !in name.split('/')) { "$archive: bad entry $name" }
+            val parts = name.split('/')
+            val wanted = (parts.first() == "lib" && parts.size == 3 && parts[1] in abis && name.endsWith(".so")) ||
+                (parts.first() == "java" && name.endsWith(".java"))
+            if (!wanted) return@forEach
+            val target = staging / name
+            check(!Files.exists(target)) { "$name is in more than one prebuilt archive" }
+            target.parent.createDirectories()
+            Files.copy(zip, target)
+        }
+    }
+}

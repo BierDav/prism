@@ -1,0 +1,13 @@
+# The apps (README.md): shared/ (the code both apps share) and android/,
+# built with the Kotlin Toolchain (`./kotlin`). The Mac's
+# PrismShared.framework is Nix's (shared/default.nix). The build plugins
+# build the Rust code the apps need with cargo, as part of their builds.
+modules:
+  - build-plugins/support
+  - build-plugins/uniffi
+  - build-plugins/android-natives
+  - shared
+  - android
+plugins:
+  - ./build-plugins/uniffi
+  - ./build-plugins/android-natives

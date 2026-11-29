@@ -1,90 +1,77 @@
-# The code the Mac app (Swift) and the Android app (Kotlin) share, as Kotlin
-# Multiplatform without Gradle (README.md in this directory):
+# PrismShared.framework, the Mac app's half of shared/ (README.md in this
+# directory). Everything else in shared/ builds with the Kotlin Toolchain
+# (module.yaml: `./kotlin test -m shared`, and the Android app); the
+# toolchain links no framework for a Swift app, so this does, from the same
+# sources:
 #
-# - src/commonMain: both platforms; src/jvmMain: Android (and the JVM check);
-#   src/appleMain: the Mac. expect/actual between them, one module per
-#   platform (kotlinc's -Xfragments, as Gradle's plugin passes them).
-# - Android: android/default.nix compiles commonMain and jvmMain with the
-#   app's sources in one kotlinc run (`kotlincArgs`), against the libraries
-#   of android/deps/lock.json, whose roots.txt has a shared/ block.
-# - Mac: `framework` is PrismShared.framework for macos_arm64, built by
-#   Kotlin/Native (nixpkgs' kotlin-native) in the Nix store against the klibs
-#   of deps/macos-lock.json. Its toolchain is Nix's too, not Xcode: the
+# - src/ (both platforms) and src@apple/ (the Mac) as kotlinc's fragments
+#   `common` and `apple`, with the bindings gobley's bindgen generates for
+#   rocky-prism-ffi added to them (as build-plugins/uniffi adds them for the
+#   toolchain).
+# - Kotlin/Native (nixpkgs' kotlin-native) in the Nix store, against the
+#   klibs of deps/macos-lock.json. Its toolchain is Nix's too, not Xcode: the
 #   dependencies Kotlin/Native would download into ~/.konan (LLVM, libffi)
 #   are fixed-output derivations here, the sysroot is Apple's SDK as nixpkgs
 #   fetches it, the linker is nixpkgs' ld64 (`konanData`). macos/install.sh
 #   links the framework into Prism.app.
-# - `check`: commonMain, jvmMain and the tests (src/commonTest, src/jvmTest)
-#   on a JVM.
 { pkgs }:
 let
   lib = pkgs.lib;
   kotlin = pkgs.kotlin;
   kotlinNative = pkgs.kotlin-native;
-  jdk = pkgs.jdk17_headless;
 
   # rocky-prism for the apps (../rocky-prism-ffi): the Rust library and the
   # Kotlin bindings gobley's bindgen generates from it, package
   # at.quickme.prism.rocky.
   ffi = import ../rocky-prism-ffi { inherit pkgs; };
 
-  # src/ with the generated bindings in their source sets: commonMain's
-  # expects, jvmMain's JNA actuals (the JVM and Android), and the Kotlin/Native
-  # actuals (nativeMain) in appleMain.
+  # src/ and src@apple/ with the generated bindings added: commonMain's
+  # expects to src/, the Kotlin/Native actuals (nativeMain) to src@apple/.
+  # (A Nix path can't have an @ in it, hence the string.)
   ownSources = lib.fileset.toSource {
     root = ./.;
-    fileset = ./src;
+    fileset = lib.fileset.unions [
+      ./src
+      (./. + "/src@apple")
+    ];
   };
   sources = pkgs.runCommand "prism-shared-sources" { } ''
     cp -r ${ownSources} $out
     chmod -R u+w $out
-    for set in commonMain:commonMain jvmMain:jvmMain nativeMain:appleMain; do
-      mkdir -p $out/src/''${set#*:}/kotlin
-      cp -r ${ffi.bindings}/''${set%:*}/kotlin/. $out/src/''${set#*:}/kotlin/
+    for set in commonMain:src nativeMain:src@apple; do
+      cp -r ${ffi.bindings}/''${set%:*}/kotlin/. $out/''${set#*:}/
     done
     chmod -R u+w $out
     # The generated code's own warnings, which -Werror would fail on.
-    find $out/src -path '*/at/quickme/prism/rocky/*.kt' -exec sed -i \
+    find $out -path '*/at/quickme/prism/rocky/*.kt' -exec sed -i \
       's/^@file:Suppress("RemoveRedundantBackticks")$/@file:Suppress("RemoveRedundantBackticks", "UNUSED_EXPRESSION", "UNUSED_PARAMETER", "UNUSED_VARIABLE", "NOTHING_TO_INLINE", "DEPRECATION")/' {} +
   '';
 
   # Kotlin's serialization compiler plugin, in kotlinc's distribution.
   serializationPlugin = "${kotlin}/lib/kotlinx-serialization-compiler-plugin.jar";
 
-  # Writes kotlinc's arguments for one platform's module to an argument file
-  # (kotlinc @FILE): commonMain as the `common` fragment, the platform's
-  # source set (src/<platform>Main) and the extra sources given (the app's,
-  # tests) as the platform fragment that refines it, and the serialization
-  # plugin.
-  #
-  #   ${kotlincArgs.jvm} ARGFILE [SOURCE...]
-  fragmentArgs =
-    platform: plugin:
-    pkgs.writeShellScript "prism-shared-${platform}-args" ''
-      set -eu
-      out=$1
-      shift
-      common=$(find ${sources}/src/commonMain -name '*.kt' | LC_ALL=C sort)
-      own=$(find ${sources}/src/${platform}Main -name '*.kt' | LC_ALL=C sort)
+  # kotlinc's arguments for the Mac's module (an argument file, kotlinc
+  # @FILE): src/ as the `common` fragment, src@apple/ as the `apple` fragment
+  # that refines it, as the toolchain compiles them; the serialization plugin.
+  appleArgs = pkgs.writeShellScript "prism-shared-apple-args" ''
+    set -eu
+    common=$(find ${sources}/src -name '*.kt' | LC_ALL=C sort)
+    own=$(find ${sources}/src@apple -name '*.kt' | LC_ALL=C sort)
+    {
+      echo -Xmulti-platform
+      # The bindings' expect/actual classes (at.quickme.prism.rocky).
+      echo -Xexpect-actual-classes
+      echo -Xfragments=common,apple
+      echo -Xfragment-refines=apple:common
+      printf -- '-Xfragment-sources='
       {
-        echo -Xmulti-platform
-        # The bindings' expect/actual classes (at.quickme.prism.rocky).
-        echo -Xexpect-actual-classes
-        echo -Xfragments=common,${platform}
-        echo -Xfragment-refines=${platform}:common
-        printf -- '-Xfragment-sources='
-        {
-          for f in $common; do echo "common:$f"; done
-          for f in $own "$@"; do echo "${platform}:$f"; done
-        } | paste -sd, -
-        echo "-Xplugin=${plugin}"
-        for f in $common $own "$@"; do echo "$f"; done
-      } > "$out"
-    '';
-  kotlincArgs = {
-    jvm = fragmentArgs "jvm" serializationPlugin;
-    apple = fragmentArgs "apple" serializationPlugin;
-  };
+        for f in $common; do echo "common:$f"; done
+        for f in $own; do echo "apple:$f"; done
+      } | paste -sd, -
+      echo "-Xplugin=${serializationPlugin}"
+      for f in $common $own; do echo "$f"; done
+    } > "$1"
+  '';
 
   fetchLock =
     file:
@@ -92,39 +79,6 @@ let
       inherit (d) file coordinate;
       src = pkgs.fetchurl { inherit (d) url sha256; };
     }) (builtins.fromJSON (builtins.readFile file));
-
-  # --- The JVM check ---
-
-  # The app's jars (not its AARs: Android only) and OkHttp for a desktop JVM.
-  jvmJars = map (d: d.src) (
-    lib.filter (d: lib.hasSuffix ".jar" d.file) (
-      fetchLock ../android/deps/lock.json ++ fetchLock ./deps/jvm-test-lock.json
-    )
-  );
-  testSources = lib.fileset.toSource {
-    root = ./.;
-    fileset = lib.fileset.unions [
-      ./src/commonTest
-      ./src/jvmTest
-    ];
-  };
-  check =
-    pkgs.runCommand "prism-shared-jvm-tests"
-      {
-        nativeBuildInputs = [
-          jdk
-          kotlin
-        ];
-        # The test's HTTP server is on loopback.
-        __darwinAllowLocalNetworking = true;
-      }
-      ''
-        cp=${lib.concatStringsSep ":" jvmJars}
-        ${kotlincArgs.jvm} args $(find ${testSources} -name '*.kt' | LC_ALL=C sort)
-        kotlinc -no-stdlib -no-reflect -jvm-target 17 -Werror -classpath $cp -d classes @args
-        java -Djna.library.path=${ffi.host}/lib -cp classes:$cp at.quickme.prism.shared.JvmTestKt ${pkgs.openssh}/bin/ssh-keygen
-        touch $out
-      '';
 
   # --- The Mac (Kotlin/Native, macos_arm64) ---
 
@@ -219,7 +173,7 @@ let
         -Xkotlinc-option "-Xoverride-konan-properties=airplaneMode=true;dependencies.macos_arm64=" \
         -o rocky_prism_ffi
 
-      ${kotlincArgs.apple} args
+      ${appleArgs} args
       konanc -target macos_arm64 -produce framework -Xstatic-framework -opt \
         -Xoverride-konan-properties='airplaneMode=true;dependencies.macos_arm64=' \
         -Xbinary=bundleId=at.quickme.prism.shared \
@@ -250,9 +204,6 @@ in
   inherit
     ffi
     sources
-    kotlincArgs
-    serializationPlugin
-    check
     framework
     konanDependencies
     toolchain

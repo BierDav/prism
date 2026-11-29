@@ -1,7 +1,7 @@
-# The shared module's direct dependencies for Kotlin/Native (macos_arm64);
-# android/deps/resolve.py --native macos_arm64 writes their klibs to
-# macos-lock.json. Keep the versions those of the JVM side (the "shared/"
-# block in android/deps/roots.txt). The standard library comes with
+# The Mac framework's direct dependencies for Kotlin/Native (macos_arm64),
+# for Nix (../default.nix); resolve.py --native macos_arm64 writes their
+# klibs to macos-lock.json. Keep the versions those of ../../libs.versions.toml,
+# which the Kotlin Toolchain builds with. The standard library comes with
 # kotlin-native (nixpkgs), at the compiler's version.
 org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0
 org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0

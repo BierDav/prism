@@ -19,3 +19,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+
+# The apps' Android libraries (build-plugins/android-natives): small over
+# fast, as the APK stores them uncompressed. Its own profile, so they don't
+# share (and keep rebuilding) the host's release artifacts.
+[profile.android]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

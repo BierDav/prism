@@ -1,0 +1,33 @@
+# One task builds the crate and writes every output; each generated
+# directory must be one of its @Output paths. The module needs the
+# `jvmAndAndroid` alias (jvmMain's JNA code serves both) and an Apple
+# platform for nativeMain.
+tasks:
+  bindings:
+    action: !at.quickme.prism.build.uniffi.generateBindings
+      workspace: ${project.rootDir}
+      crate: ${pluginSettings.crate}
+      library: ${pluginSettings.library}
+      bindgen: ${pluginSettings.bindgen}
+      config: ${module.rootDir}/${pluginSettings.config}
+      linkerOptions: ${pluginSettings.linkerOptions}
+      commonSources: ${taskOutputDir}/commonMain
+      jvmSources: ${taskOutputDir}/jvmMain
+      nativeSources: ${taskOutputDir}/nativeMain
+      jvmResources: ${taskOutputDir}/jvmResources
+      # The header and static library go next to it.
+      defFile: ${taskOutputDir}/cinterop/${pluginSettings.library}.def
+
+generated:
+  sources:
+    - directory: ${tasks.bindings.action.commonSources}
+    - directory: ${tasks.bindings.action.jvmSources}
+      fragment: "@jvmAndAndroid"
+    - directory: ${tasks.bindings.action.nativeSources}
+      fragment: "@apple"
+  resources:
+    - directory: ${tasks.bindings.action.jvmResources}
+      fragment: "@jvm"
+  cinteropDefinitions:
+    - defFile: ${tasks.bindings.action.defFile}
+      fragment: "@apple"
