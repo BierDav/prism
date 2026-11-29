@@ -5,8 +5,9 @@
 //   self-test               prove the SSHSIG signatures (shared/'s SshSig with a
 //                           P-256 key, as the Secure Enclave signs) against
 //                           ssh-keygen -Y verify, the shared Kotlin module
-//                           (Shared.swift), and the hotspot's and calls'
-//                           vectors (Hotspot.swift, PhoneCalls.swift)
+//                           (Shared.swift), the hotspot's and calls'
+//                           vectors (Hotspot.swift, PhoneCalls.swift) and the
+//                           presence rules (Presence.swift)
 //   sign -n NAMESPACE FILE  sign FILE (or stdin, "-") after Touch ID, like
 //                           ssh-keygen -Y sign: FILE.sig, or stdout for stdin
 //   preview                 the popout in a window, for screenshots (Preview.swift)
@@ -17,6 +18,8 @@
 //                           whether it is on the phone's hotspot, its network,
 //                           the captive probe, the phone's hotspot and the
 //                           reliable networks
+//   presence-status         what Presence.swift sees: idle time, lid,
+//                           external display, and present or why not
 
 import CryptoKit
 import Foundation
@@ -40,6 +43,7 @@ func usage() -> Never {
                prism sign -n NAMESPACE [FILE|-]
                prism hotspot-uuid [--release] [KEYHEX WINDOW]
                prism wifi-status
+               prism presence-status
                prism preview [--menu-bar] [--dark|--light] [--approval|--approvals|--machines|--profiles|--wifi] [--expand N] [--live --config FILE] [--snapshot PNG]
 
         """.utf8))
@@ -60,7 +64,8 @@ case "self-test":
     let hotspot = Hotspot.selfTest()
     let wifi = WiFiPolicy.selfTest()
     let calls = PhoneCalls.selfTest()
-    exit(signatures && shared && hotspot && wifi && calls ? 0 : 1)
+    let presence = MainActor.assumeIsolated { PresenceMonitor.selfTest() }
+    exit(signatures && shared && hotspot && wifi && calls && presence ? 0 : 1)
 
 case "hotspot-uuid":
     var rest = Array(arguments.dropFirst())
@@ -79,6 +84,9 @@ case "hotspot-uuid":
 
 case "wifi-status":
     WiFiSwitch.printStatus()
+
+case "presence-status":
+    MainActor.assumeIsolated { PresenceMonitor.printStatus() }
 
 case "sign":
     var rest = arguments.dropFirst()

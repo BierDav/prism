@@ -155,6 +155,9 @@ final class PrismStore: ObservableObject {
     private var replica: PrismReplica?
     private var client: PrismClient?
     private var relay: RelayStream?
+    /// Whether the owner is at this Mac, for the phone (Presence.swift); not in previews.
+    private var presence: PresenceMonitor?
+    private var reportsPresence = false
     private var started = false
     private var refreshing = false
     private var refreshAgain = false
@@ -199,6 +202,7 @@ final class PrismStore: ObservableObject {
         guard !started, let config else { return }
         started = true
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        reportsPresence = usePush
         if usePush {
             startPush()
             checkServerHealth()
@@ -233,8 +237,16 @@ final class PrismStore: ObservableObject {
                 directory: directory.path, provisioning: provisioning, peers: config.peers,
                 clusterMachine: config.clusterMachine ?? "")
             self.replica = replica
-            client = replica.client(device: device, waitSeconds: 20, prismUrl: "https://prism.quickme.at")
+            let client = replica.client(device: device, waitSeconds: 20, prismUrl: "https://prism.quickme.at")
+            self.client = client
             log("replica open, syncing with \(config.peers.count) worker(s)")
+            if reportsPresence && !device.isEmpty {
+                let monitor = PresenceMonitor { present, reason, lastInputAt in
+                    try await client.reportPresence(present: present, reason: reason, lastInputAt: lastInputAt)
+                }
+                presence = monitor
+                monitor.start()
+            }
             refresh()
             Task { await watchPlacement(replica) }
             for try await _ in stream(replica.updates(tables: PrismStore.shownTables)) {
