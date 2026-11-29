@@ -20,6 +20,8 @@ on:
       - rocky-prism/**
       - rocky-prism-ffi/**
       - uniffi-bindgen/**
+      # rocky-prism-ffi links the worker crate (default features off).
+      - worker/**
       - shared/**
       - android/**
       - .github/workflows/android.yaml
@@ -35,6 +37,10 @@ env:
   CARGO_INCREMENTAL: 0
   LIBSQLITE3_SYS_USE_PKG_CONFIG: 0
   ANDROID_NDK_VERSION: "29.0.14206865"
+  # The Rust libraries the build plugins take from here instead of building
+  # them (build-plugins/android-natives, build-plugins/uniffi).
+  PRISM_ANDROID_NATIVES_CACHE: ${{ github.workspace }}/../rust-outputs/natives
+  PRISM_UNIFFI_CACHE: ${{ github.workspace }}/../rust-outputs/uniffi
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -47,7 +53,20 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      # rocky-prism-ffi for both Android ABIs (fat LTO, minutes each) and for
+      # this machine with the bindgen, from a run that built the same Rust:
+      # the key covers every crate it links (rocky-prism, worker), the
+      # plugins that build it, the toolchain and the NDK. When it hits,
+      # nothing in this job runs cargo, so the Rust setup below is skipped.
+      - name: Rust outputs
+        id: rust-outputs
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/../rust-outputs
+          key: android-rust-outputs-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'uniffi-bindgen/**', 'build-plugins/android-natives/**', 'build-plugins/uniffi/**', 'build-plugins/support/**') }}
+
       - name: Rust toolchain
+        if: steps.rust-outputs.outputs.cache-hit != 'true'
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
@@ -55,19 +74,24 @@ jobs:
 
       # Rocky's bundled SQLite generates its bindings with bindgen.
       - name: libclang
+        if: steps.rust-outputs.outputs.cache-hit != 'true'
         run: |
           if ! ls /usr/lib/llvm-*/lib/libclang.so* >/dev/null 2>&1; then
             sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libclang-dev
           fi
 
       - uses: Swatinem/rust-cache@v2
+        if: steps.rust-outputs.outputs.cache-hit != 'true'
         with:
           key: android
 
+      - name: Android SDK licenses
+        run: yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+
+      # Only cargo uses the NDK (its clang compiles and links the natives).
       - name: Android NDK
-        run: |
-          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ANDROID_NDK_VERSION}"
+        if: steps.rust-outputs.outputs.cache-hit != 'true'
+        run: '"${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ANDROID_NDK_VERSION}"'
 
       - name: Build release APK
         id: apk

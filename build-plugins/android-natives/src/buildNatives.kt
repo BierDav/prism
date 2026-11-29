@@ -38,6 +38,11 @@ import kotlin.io.path.readBytes
  *
  * It runs on every build that compiles the module: cargo decides what to rebuild, and an output file is only
  * written when it changed, so nothing downstream reruns for an unchanged library.
+ *
+ * With `PRISM_ANDROID_NATIVES_CACHE` set (CI), that directory holds `<abi>/libNAME.so` from an earlier build of the
+ * same Rust sources: when every ABI's library is there it is used and cargo doesn't run, which saves the fat-LTO
+ * builds (minutes each); otherwise the libraries cargo builds are put there too. Whoever sets it keys the directory
+ * by everything the libraries are built from (.github/workflows/android.yaml).
  */
 @TaskAction(executionAvoidance = ExecutionAvoidance.Disabled)
 fun buildNatives(
@@ -66,6 +71,17 @@ fun buildNatives(
 }
 
 private fun buildRust(root: Path, crate: String, library: String, abis: List<String>, minSdk: Int, ndkVersion: String, into: Path) {
+    val cache = System.getenv("PRISM_ANDROID_NATIVES_CACHE")?.takeIf { it.isNotBlank() }?.let(::Path)
+    val file = "lib$library.so"
+    if (cache != null && abis.all { (cache / it / file).isRegularFile() }) {
+        for (abi in abis) {
+            val copy = into / abi / file
+            copy.parent.createDirectories()
+            Files.copy(cache / abi / file, copy, StandardCopyOption.REPLACE_EXISTING)
+        }
+        println("android-natives: $file for ${abis.joinToString()} from $cache")
+        return
+    }
     val cargo = findTool("cargo") ?: error("cargo is not on PATH: install Rust (rustup.rs)")
     val targets = abis.map(::androidTarget)
     findTool("rustup")?.let { rustup ->
@@ -94,12 +110,14 @@ private fun buildRust(root: Path, crate: String, library: String, abis: List<Str
             root,
             env,
         )
-        val built = targetDir / target.rust / "android" / "lib$library.so"
+        val built = targetDir / target.rust / "android" / file
         check(built.isRegularFile()) { "cargo built no $built" }
         check16kAligned(toolchain, built)
-        val copy = into / target.abi / built.fileName.toString()
-        copy.parent.createDirectories()
-        Files.copy(built, copy, StandardCopyOption.REPLACE_EXISTING)
+        for (dir in listOfNotNull(into, cache)) {
+            val copy = dir / target.abi / file
+            copy.parent.createDirectories()
+            Files.copy(built, copy, StandardCopyOption.REPLACE_EXISTING)
+        }
     }
 }
 
