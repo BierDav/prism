@@ -411,7 +411,13 @@ object HotspotTool {
         }
         Hidden.call(builder, "setHiddenSsid", o.optBoolean("hidden", false))
         val cfg = Hidden.call(builder, "build") as SoftApConfiguration
-        if (Hidden.call(wm, "setSoftApConfiguration", cfg) != true) return "error: Wi-Fi refused the configuration" to 1
+        val saved = try {
+            val service = WifiManager::class.java.getDeclaredField("mService").apply { isAccessible = true }.get(wm)
+            Hidden.call(service!!, "setSoftApConfiguration", cfg, SHELL_PACKAGE) == true
+        } catch (e: ReflectiveOperationException) {
+            Hidden.call(wm, "setSoftApConfiguration", cfg) == true
+        }
+        if (!saved) return "error: Wi-Fi refused the configuration" to 1
         Log.i(TAG, "configured")
         if (running(tm) != "normal") return "configured" to 0
         // A running AP keeps its name and password: start it again with them.

@@ -59,6 +59,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -136,6 +137,10 @@ private fun ShellScreen(onBack: () -> Unit) {
     val running = remember(changes) { sample || Shell.available() }
     val status = remember(changes) { if (sample) Sample.SHELL_STATUS else Shell.statusText() }
     val pairing = remember(changes) { Pairing.state }
+    LifecycleResumeEffect(Unit) {
+        reload++
+        onPauseOrDispose {}
+    }
     LaunchedEffect(changes, reload) {
         if (sample) {
             adb = AdbState(true, true)
@@ -229,32 +234,16 @@ internal fun ShellContent(
             }
             item {
                 Panel(Modifier.dpadStop()) {
-                    StatusRow(
-                        PrismIcons.Phone, "Wireless debugging",
-                        when (adb.wireless) {
-                            true -> "On"
-                            false -> "Off: the cluster can't reach adb"
-                            null -> "Unknown"
-                        },
-                        when (adb.wireless) {
-                            true -> Health.Good
-                            false -> Health.Bad
-                            null -> Health.Off
-                        },
-                    )
-                    StatusRow(
-                        PrismIcons.Mesh, "adb over TCP 5555",
-                        when (adb.tcp5555) {
-                            true -> "On until the next reboot: adb connect david-pixel.netbird.cloud:5555"
-                            false -> "Off: the cluster turns it on after it started the server"
-                            null -> "Unknown while the server is down"
-                        },
-                        when (adb.tcp5555) {
-                            true -> Health.Good
-                            false -> Health.Busy
-                            null -> Health.Off
-                        },
-                    )
+                    val (adbDetail, adbHealth) = when {
+                        adb.tcp5555 == true ->
+                            "On over TCP 5555 until reboot: adb connect david-pixel.netbird.cloud:5555" to Health.Good
+                        adb.wireless == true ->
+                            "Wireless debugging on; TCP 5555 turns on after the server starts" to Health.Good
+                        adb.wireless == false ->
+                            "Off: turn on Wireless or USB debugging so the cluster can reach adb" to Health.Bad
+                        else -> "Unknown" to Health.Off
+                    }
+                    StatusRow(PrismIcons.Mesh, "adb", adbDetail, adbHealth)
                 }
             }
             item {
