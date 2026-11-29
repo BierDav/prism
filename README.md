@@ -150,7 +150,7 @@ assistant's conversations are kept in Prism's replica (`assistant_*`
 tables, so on every device and across reinstalls); "New chat" starts another
 and keeps the last. Asked to be told, alerted or rung when something
 happens ("ring my phone when Alexander's email arrives"), the assistant
-finds out what is meant (`fetch_url`, the contacts and mail), writes a
+finds out what is meant (web search, the contacts and mail), writes a
 subscription's script, tries it on the leader (`test_subscription`) and
 saves it with the phone's time zone (`create_subscription`;
 `assistant/SubscriptionTools.kt`). The answer panel above the card is Gemini's (its controls

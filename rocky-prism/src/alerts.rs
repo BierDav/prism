@@ -755,7 +755,8 @@ pub struct Notification {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub short_url: String,    /// subscription.fired: the subscription and the notification's urgency
+    pub short_url: String,
+    /// subscription.fired: the subscription and the notification's urgency
     /// (`url` is the link to open, `host` the machine that sent it).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subscription_id: String,
