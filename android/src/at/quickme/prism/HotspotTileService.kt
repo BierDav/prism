@@ -41,20 +41,7 @@ class HotspotTileService : TileService() {
             show()
             return
         }
-        when {
-            Hotspot.mode(this) == Hotspot.NORMAL -> Hotspot.setMode(this, Hotspot.INSTANT)
-            Hotspot.on -> {
-                val app = applicationContext
-                Thread({
-                    try {
-                        Hotspot.stopNow(app)
-                    } catch (e: IOException) {
-                        Log.w("PrismHotspot", "tile: off now: ${e.message}")
-                    }
-                }, "hotspot-tile").start()
-            }
-            else -> Hotspot.setMode(this, Hotspot.NORMAL)
-        }
+        Hotspot.setMode(this, if (Hotspot.mode(this) == Hotspot.NORMAL) Hotspot.INSTANT else Hotspot.NORMAL)
         show()
     }
 
@@ -64,7 +51,7 @@ class HotspotTileService : TileService() {
         val normal = Hotspot.mode(this) == Hotspot.NORMAL
         tile.label = "Hotspot"
         tile.icon = Icon.createWithResource(this, R.drawable.ic_hotspot)
-        tile.state = if ((managed && normal) || Hotspot.on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        tile.state = if (managed && normal) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.subtitle = when {
             !managed -> if (Hotspot.on) "On · manual" else "Manual"
             normal -> "Always on"
