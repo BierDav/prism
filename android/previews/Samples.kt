@@ -8,16 +8,12 @@ import android.content.res.Configuration
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.tooling.preview.Preview
 import at.quickme.prism.AlertsState
 import at.quickme.prism.ApprovalsStatus
-import at.quickme.prism.Inbox
-import at.quickme.prism.InboxItem
 import at.quickme.prism.MachinesState
 import at.quickme.prism.QuestionsState
 import at.quickme.prism.Sample
-import at.quickme.prism.shared.Approval
 import at.quickme.prism.ui.PrismTheme
 
 /** The owner's phone, as Android Studio names it; the renderer draws the whole screen for it. */
@@ -64,17 +60,3 @@ internal fun sampleApprovals(empty: Boolean = false) = ApprovalsStatus(
         "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHq3cN5Yv0mYVd4kR2bq8Jt1fXc8m2T0p7xZf4G9Lw6yQe1sA3uKd0R5tN8vB2cH7jM4nP9aX6wE1rT3yU5iO0k=",
     keyFailure = null,
 )
-
-/** The inbox with the sample approval and questions, [progress] open at [page]. */
-@Composable
-internal fun rememberSampleInbox(
-    pending: List<Approval>,
-    questions: QuestionsState,
-    progress: Float = 0f,
-    page: Int = 0,
-): Inbox = remember {
-    Inbox().apply {
-        update(pending.map { InboxItem.Pending(it) } + questions.questions.map { InboxItem.Question(it) })
-        showAt(progress, page)
-    }
-}

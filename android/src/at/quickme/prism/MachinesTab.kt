@@ -1,8 +1,8 @@
-// The hosts' performance: CPU, memory, disk, network, load and uptime of every
-// fleet host and cluster node, with the last two hours of CPU and memory, from
-// the Prism server (GET /v1/machines/metrics, docs/prism-api.md). It reloads
-// every 15 seconds while it is on screen and the app in front; tap a host for
-// its filesystems.
+// The hosts' performance: CPU, memory, every disk, network, load and uptime of
+// every fleet host and cluster node, with the last two hours of CPU and memory,
+// from the Prism server (GET /v1/machines/metrics, docs/prism-api.md). It
+// reloads every 15 seconds while it is on screen and the app in front; tap a
+// host for its load, swap and memory history.
 
 package at.quickme.prism
 
@@ -205,7 +205,9 @@ private fun HostCard(host: HostMetrics, now: Long, shape: Shape) {
                     ).joinToString(" · "),
                 )
                 Meter("Memory", host.memory?.share, host.memory?.let(::usageText).orEmpty())
-                Meter("Disk", host.disk?.usage?.share, host.disk?.usage?.let(::usageText).orEmpty())
+                host.disks.forEachIndexed { i, fs ->
+                    Meter(HostFormat.diskLabel(fs.mount, first = i == 0), fs.usage.share, fs.mount + " · " + usageText(fs.usage))
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     host.network?.let { n ->
                         Fact(PrismIcons.Mesh, "↓ " + HostFormat.rate(n.receive) + "  ↑ " + HostFormat.rate(n.transmit))
@@ -241,7 +243,8 @@ private fun Meter(label: String, share: Double?, detail: String) {
     }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.Bottom) {
-            Text(label, style = MaterialTheme.typography.titleSmall, modifier = Modifier.width(72.dp))
+            Text(label, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.width(72.dp))
             Text(share?.let { HostFormat.percent(it) } ?: "–", style = MaterialTheme.typography.titleSmall,
                 color = if (level == 0) MaterialTheme.colorScheme.onSurface else fill)
             Text(detail, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -331,15 +334,12 @@ private fun Sparkline(title: String, points: List<Double?>, color: Color) {
 /** "29.6 GB of 48 GB". */
 private fun usageText(u: HostMetrics.Usage) = HostFormat.bytes(u.used) + " of " + HostFormat.bytes(u.total)
 
-/** Tap for more: load averages, swap, every filesystem, the architecture. */
+/** Tap for more: load averages, swap, the architecture. */
 @Composable
 private fun Details(host: HostMetrics) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (host.load.size == 3) Detail("Load", host.load.joinToString("  ") { HostFormat.load(it) } + "  (1, 5, 15 min)")
         host.swap?.let { Detail("Swap", usageText(it)) }
-        host.filesystems.forEach { fs ->
-            Detail(fs.mount, HostFormat.percent(fs.usage.share ?: 0.0) + " · " + usageText(fs.usage))
-        }
         host.arch.takeIf { it.isNotEmpty() }?.let { Detail("Arch", it) }
     }
 }

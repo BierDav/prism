@@ -246,14 +246,18 @@ data class HostMetrics(
     val load: List<Double> = emptyList(),
     val memory: Usage? = null,
     val swap: Usage? = null,
+    /** The main filesystem (`/`, or the data volume on macOS). */
     val disk: Filesystem? = null,
-    /** At least 1 GiB each, `disk` first. */
+    /** One per disk, at least 1 GiB and writable, `disk` first. */
     val filesystems: List<Filesystem> = emptyList(),
     val network: Network? = null,
     /** null without a battery. */
     val battery: Battery? = null,
     val history: History? = null,
 ) {
+    /** What the apps draw a bar for: [filesystems], or [disk] alone from a server that sends none. */
+    val disks: List<Filesystem> get() = filesystems.ifEmpty { listOfNotNull(disk) }
+
     @Serializable
     data class Usage(val used: Long = 0, val total: Long = 0) {
         /** used / total, or null without a total. */

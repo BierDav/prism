@@ -288,9 +288,9 @@ fun AgentCard(agent: Agent, shape: Shape, stopping: Boolean, onStop: () -> Unit)
                         maxLines = 6, overflow = TextOverflow.Ellipsis)
                 }
                 if (asks) {
-                    // Answered in the inbox, which opens at this agent's question.
+                    // Answered full screen, as from its notification.
                     FilledTonalButton(
-                        onClick = { context.startActivity(MainActivity.inboxIntent(context, InboxItem.threadKey(agent.t3?.threadId?.ifEmpty { null } ?: agent.id))) },
+                        onClick = { context.startActivity(QuestionActivity.threadIntent(context, agent.t3?.threadId?.ifEmpty { null } ?: agent.id)) },
                         shapes = ButtonDefaults.shapes(),
                         modifier = Modifier.padding(top = 4.dp),
                     ) {

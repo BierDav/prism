@@ -55,6 +55,13 @@ object HostFormat {
         else -> v.roundToLong().toString()
     }
 
+    /**
+     * A disk's bar label: "Disk" for a host's first (its main one), else the
+     * mount's last part ("/mnt/media" → "media", "/Volumes/Backup" → "Backup").
+     */
+    fun diskLabel(mount: String, first: Boolean): String =
+        if (first) "Disk" else mount.trimEnd('/').substringAfterLast('/').ifEmpty { mount }
+
     /** How full something is: 0 fine, 1 high (from 80%), 2 nearly full (from 92%). */
     fun level(share: Double): Int = when {
         share >= 0.92 -> 2

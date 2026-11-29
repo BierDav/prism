@@ -63,6 +63,8 @@ private fun objectTests() {
     val host = metrics.hosts.single()
     check(host.cpu == null && host.load.isEmpty() && host.memory?.share == 0.25 && host.disk?.usage?.share == 0.75) { "host: $host" }
     check(host.history?.cpu == listOf(0.2, null) && host.network?.transmit == 2.0) { "history: ${host.history}" }
+    // An older server's `disk` alone still gets its bar.
+    check(host.disks.map { it.mount } == listOf("/")) { "disks: ${host.disks}" }
 
     val model = json.decodeFromString(
         ModelSettings.serializer(),

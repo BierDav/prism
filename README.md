@@ -93,7 +93,10 @@ the app (the CLI hands these subcommands to
 ### Prism for Android
 
 The same alerts and actions, the Machines tab with the hosts' performance,
-approvals signed with a StrongBox key behind a fingerprint, the
+approvals signed with a StrongBox key behind a fingerprint, T3's questions
+answered on the phone (approvals and questions each wait as a sticky
+notification until they are decided or answered, here, in T3 or elsewhere;
+it opens them full screen: `ApproveActivity`, `Questions.kt`), the
 phone's metrics, NetBird (with an exit node to pick on the Phone tab, for
 all of the phone's traffic) and the shell: a server running as the adb
 shell user, which the cluster starts over adb after each reboot (then
@@ -182,11 +185,10 @@ To look at the UI without a phone, the `@Preview` composables in
 `android/previews/` show every screen with the debug build's sample data
 (`Sample.kt`: shared/'s objects, which sample mode also serves as the
 server's JSON through a `PrismTransport`), light and dark: the tabs, the alert, an approval, shell access and an app's
-request for it, the assistant composer, the inbox's bar and its
-full-screen pager on an approval and on T3 questions. `nix build .#android-previews -o previews`
+request for it, the assistant composer and a T3 question full screen. `nix build .#android-previews -o previews`
 renders them headless with layoutlib (through Paparazzi's renderer,
 `android/previews/render/Render.kt`), one PNG each at the Pixel 9 Pro's size,
-named `<Preview>-<name>.png` (`previews/InboxApproval-dark.png`,
+named `<Preview>-<name>.png` (`previews/Question-dark.png`,
 `previews/PhoneTab-whole.png` for the whole scrolling tab). Its libraries are
 pinned in `android/deps/previews-lock.json` (`android/deps/previews.txt`), and
 the previews never go into the APK.

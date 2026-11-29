@@ -155,7 +155,7 @@ internal fun AgentConversation(
                     when {
                         error != null -> Text(error, style = MaterialTheme.typography.bodySmall, color = colors.error)
                         agent?.questionPending == true -> Text(
-                            "The agent is asking you something. Answer it in Prism's inbox or in T3.",
+                            "The agent is asking you something. Answer it from its notification or in T3.",
                             style = MaterialTheme.typography.bodyMedium, color = colors.tertiary,
                         )
                         working && lines.lastOrNull().let { it !is Line.Item || it.item.status != "running" } ->
