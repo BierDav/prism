@@ -57,8 +57,18 @@ internal fun createSpeechRecognizer(context: Context): SpeechRecognizer? {
 internal class VoiceInput(private val context: Context) {
     enum class State { Idle, Starting, Listening, Thinking }
 
-    var state by mutableStateOf(State.Idle)
-        private set
+    /** Gemini's sounds for the mic and the request (Earcons.kt). */
+    val earcons = Earcons(context)
+
+    private var current by mutableStateOf(State.Idle)
+    var state: State
+        get() = current
+        private set(value) {
+            val was = current
+            current = value
+            if (value == State.Listening && was != State.Listening) earcons.micOpen()
+            if (was == State.Listening && value != State.Listening) earcons.micClose()
+        }
 
     /** What has been heard so far in this utterance. */
     var heard by mutableStateOf("")
