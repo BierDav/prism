@@ -43,6 +43,9 @@ pub const EVENT_ALERT_NAME: &str = "HostCheckFailed";
 const EVENT_SOURCE: &str = "prism";
 const FORK_SYNC_ALERT_NAME: &str = "ForkKitSyncFailed";
 const FORK_SYNC_SOURCE: &str = "prism-fork-kit";
+/// A watched GitHub Actions workflow failed on its branch (`ci_watch`).
+pub const CI_ALERT_NAME: &str = "CiWorkflowFailed";
+const CI_SOURCE: &str = "prism-ci";
 
 /// The longest instruction a fix request carries.
 pub const MAX_INSTRUCTION_CHARS: usize = 10_000;
@@ -108,8 +111,12 @@ impl AmAlert {
             && !self.label("check").is_empty()
     }
 
-    fn is_fork_sync(&self) -> bool {
-        self.label("source") == FORK_SYNC_SOURCE && self.name() == FORK_SYNC_ALERT_NAME
+    /// Whether the worker raises and ends this episode itself (Fork Kit
+    /// syncs, watched CI workflows), so Alertmanager neither updates nor
+    /// ends it.
+    fn is_worker_episode(&self) -> bool {
+        (self.label("source") == FORK_SYNC_SOURCE && self.name() == FORK_SYNC_ALERT_NAME)
+            || (self.label("source") == CI_SOURCE && self.name() == CI_ALERT_NAME)
     }
 
     fn parse(payload: &str) -> Self {
@@ -436,6 +443,11 @@ const CATALOG: &[(&str, &str, &str)] = &[
         "ForkWorkflowFailed",
         "CI and updates",
         "A fork's CI workflow failed",
+    ),
+    (
+        CI_ALERT_NAME,
+        "CI and updates",
+        "A CI workflow failed on main",
     ),
     (
         "ForkSyncStale",
@@ -870,7 +882,7 @@ impl PrismClient {
         // Alerts before an invalid one are stored, as in Go; Alertmanager
         // does not retry a 400.
         for (status, alert, raw) in alerts {
-            if alert.is_host_event() || alert.is_fork_sync() {
+            if alert.is_host_event() || alert.is_worker_episode() {
                 // The worker manages these episodes directly.
                 continue;
             }
@@ -911,11 +923,64 @@ impl PrismClient {
             ("repository".into(), repository.to_ascii_lowercase()),
             ("severity".into(), "warning".into()),
         ]);
+        let annotations = failure.map(|(link, conclusion)| {
+            BTreeMap::from([
+                (
+                    "summary".into(),
+                    format!("Fork Kit sync failed for {repository}"),
+                ),
+                (
+                    "description".into(),
+                    format!("Latest sync: {conclusion}. GitHub Actions run: {link}"),
+                ),
+            ])
+        });
+        self.record_worker_episode(labels, annotations, now).await
+    }
+
+    /// Keeps one episode per watched workflow open from its first failed run
+    /// on the branch until a later run succeeds; a further failure updates
+    /// the description (`description`: which run, which steps, the link).
+    pub async fn record_ci_result(
+        &self,
+        repository: &str,
+        workflow: &str,
+        failure: Option<&str>,
+        now: i64,
+    ) -> Result<(), PrismError> {
+        let repository = repository.to_ascii_lowercase();
+        let labels = BTreeMap::from([
+            ("alertname".into(), CI_ALERT_NAME.into()),
+            ("source".into(), CI_SOURCE.into()),
+            ("repository".into(), repository.clone()),
+            ("workflow".into(), workflow.into()),
+            ("severity".into(), "warning".into()),
+        ]);
+        let annotations = failure.map(|description| {
+            BTreeMap::from([
+                (
+                    "summary".into(),
+                    format!("{workflow} failed on {repository}'s main"),
+                ),
+                ("description".into(), description.into()),
+            ])
+        });
+        self.record_worker_episode(labels, annotations, now).await
+    }
+
+    /// Fires an episode the worker owns with these annotations, or ends the
+    /// open one when there are none.
+    async fn record_worker_episode(
+        &self,
+        labels: BTreeMap<String, String>,
+        annotations: Option<BTreeMap<String, String>>,
+        now: i64,
+    ) -> Result<(), PrismError> {
         let fingerprint = label_fingerprint(&labels);
         let _guard = self.alerts_lock.lock().await;
         let row = self.current_alert(&fingerprint).await?;
         let open = row.as_ref().filter(|row| row.is_open());
-        let Some((link, conclusion)) = failure else {
+        let Some(annotations) = annotations else {
             return match open {
                 Some(row) => self.end_alert(&row.key, ALERT_RESOLVED, now).await,
                 None => Ok(()),
@@ -929,20 +994,11 @@ impl PrismClient {
         let alert = AmAlert {
             status: "firing".into(),
             labels: Some(labels),
-            annotations: BTreeMap::from([
-                (
-                    "summary".into(),
-                    format!("Fork Kit sync failed for {repository}"),
-                ),
-                (
-                    "description".into(),
-                    format!("Latest sync: {conclusion}. GitHub Actions run: {link}"),
-                ),
-            ]),
+            annotations,
             starts_at,
             ..AmAlert::default()
         };
-        let raw = serde_json::to_string(&alert).expect("serializable Fork Kit alert");
+        let raw = serde_json::to_string(&alert).expect("serializable worker alert");
         self.fire(&fingerprint, row, &alert, &raw, now).await
     }
 
@@ -1275,7 +1331,7 @@ impl PrismClient {
         let _guard = self.alerts_lock.lock().await;
         let mut ended = Vec::new();
         for row in self.alert_rows().await? {
-            if !row.is_open() || row.alert().is_host_event() || row.alert().is_fork_sync() {
+            if !row.is_open() || row.alert().is_host_event() || row.alert().is_worker_episode() {
                 continue;
             }
             if present.contains(&row.fingerprint) {
