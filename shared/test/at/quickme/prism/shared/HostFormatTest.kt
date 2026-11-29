@@ -21,5 +21,8 @@ fun hostFormatTests() {
     expect(HostFormat.load(0.05), "0.05")
     expect(HostFormat.load(26.13), "26.1")
     expect(HostFormat.load(104.6), "105")
+    expect(HostFormat.diskLabel("/System/Volumes/Data", first = true), "Disk")
+    expect(HostFormat.diskLabel("/mnt/media/", first = false), "media")
+    expect(HostFormat.diskLabel("/Volumes/Backup", first = false), "Backup")
     check(HostFormat.level(0.5) == 0 && HostFormat.level(0.85) == 1 && HostFormat.level(0.95) == 2) { "levels" }
 }

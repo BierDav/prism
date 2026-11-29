@@ -1,8 +1,7 @@
-// The popout's Machines tab: CPU, memory, disk, network, load and uptime of
-// every fleet host and cluster node, with the last two hours of CPU, from the
-// Prism server (GET /v1/machines/metrics). It reloads every 30 seconds while
-// the popout shows it; click a host for memory history, load, swap and
-// filesystems.
+// The popout's Machines tab: CPU, memory, every disk, network, load and uptime
+// of every fleet host and cluster node, with the last two hours of CPU, from
+// the Prism server (GET /v1/machines/metrics). It reloads every 30 seconds
+// while the popout shows it; click a host for memory history, load and swap.
 
 import AppKit
 import PrismShared
@@ -121,17 +120,15 @@ struct MachinesView: View {
         }
     }
 
-    /// Worst metric severity level (0 normal, 1 high, 2 critical) across CPU, memory and filesystems.
+    /// Worst metric severity level (0 normal, 1 high, 2 critical) across CPU, memory and disks.
     private static func attentionLevel(_ host: HostMetrics) -> Int {
-        let shares = [host.cpuShare, host.memory?.fraction, host.disk?.usage.fraction]
-            + host.filesystems.map(\.usage.fraction)
+        let shares = [host.cpuShare, host.memory?.fraction] + host.disks.map(\.usage.fraction)
         return shares.compactMap { $0.map(HostText.level) }.max() ?? 0
     }
 
     /// Sort key for hosts needing attention: highest severity level first, then worst share.
     private static func severityScore(_ host: HostMetrics) -> (Int, Double) {
-        let shares = ([host.cpuShare, host.memory?.fraction, host.disk?.usage.fraction]
-            + host.filesystems.map(\.usage.fraction)).compactMap { $0 }
+        let shares = ([host.cpuShare, host.memory?.fraction] + host.disks.map(\.usage.fraction)).compactMap { $0 }
         let level = shares.map(HostText.level).max() ?? 0
         let worst = shares.max() ?? 0
         return (level, worst)
@@ -174,7 +171,10 @@ private struct HostRow: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Meter(label: "CPU", share: host.cpuShare, detail: cpuDetail)
                         Meter(label: "Memory", share: host.memory?.fraction, detail: host.memory.map(HostText.usage) ?? "")
-                        Meter(label: "Disk", share: host.disk?.usage.fraction, detail: host.disk.map { HostText.usage($0.usage) } ?? "")
+                        ForEach(Array(host.disks.enumerated()), id: \.element.mount) { i, fs in
+                            Meter(label: HostText.diskLabel(fs.mount, first: i == 0), share: fs.usage.fraction,
+                                  detail: fs.mount + " · " + HostText.usage(fs.usage))
+                        }
                         facts
                         if host.cpuHistory.contains(where: { $0 != nil }) {
                             Sparkline(title: "CPU, last 2 hours", points: host.cpuHistory, color: .accentColor)
@@ -221,13 +221,14 @@ private struct HostRow: View {
         }
     }
 
+    /// CPU, memory and one bar per disk.
     private var compactMeters: some View {
-        let worstDisk = ([host.disk?.usage.fraction] + host.filesystems.map(\.usage.fraction))
-            .compactMap { $0 }.max()
-        return HStack(spacing: 10) {
+        HStack(spacing: 10) {
             CompactMeter(label: "CPU", share: host.cpuShare)
             CompactMeter(label: "Mem", share: host.memory?.fraction)
-            CompactMeter(label: "Disk", share: worstDisk)
+            ForEach(Array(host.disks.enumerated()), id: \.element.mount) { i, fs in
+                CompactMeter(label: HostText.diskLabel(fs.mount, first: i == 0), share: fs.usage.fraction)
+            }
         }
     }
 
@@ -293,9 +294,6 @@ private struct HostRow: View {
                 detail("Load", host.loads.map(HostText.load).joined(separator: "  ") + "  (1, 5, 15 min)")
             }
             if let swap = host.swap { detail("Swap", HostText.usage(swap)) }
-            ForEach(host.filesystems, id: \.mount) { fs in
-                detail(fs.mount, HostText.percent(fs.usage.fraction ?? 0) + " · " + HostText.usage(fs.usage))
-            }
             if !host.arch.isEmpty { detail("Arch", host.arch) }
         }
     }
@@ -347,6 +345,8 @@ private struct CompactMeter: View {
                 Text(label)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Spacer(minLength: 2)
                 Text(share.map(HostText.percent) ?? "–")
                     .font(.caption.weight(.semibold).monospacedDigit())
@@ -391,6 +391,8 @@ private struct Meter: View {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 Text(label)
                     .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .frame(width: 58, alignment: .leading)
                 Text(share.map(HostText.percent) ?? "–")
                     .font(.caption.weight(.semibold).monospacedDigit())
@@ -499,4 +501,6 @@ enum HostText {
     static func load(_ v: Double) -> String { shared.load(v: v) }
 
     static func level(_ share: Double) -> Int { Int(shared.level(share: share)) }
+
+    static func diskLabel(_ mount: String, first: Bool) -> String { shared.diskLabel(mount: mount, first: first) }
 }

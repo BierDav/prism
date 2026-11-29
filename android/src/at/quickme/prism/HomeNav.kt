@@ -31,13 +31,10 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
@@ -79,7 +76,6 @@ import androidx.navigation3.ui.NavDisplay
 import at.quickme.prism.shared.Approval
 import at.quickme.prism.ui.EmptyState
 import at.quickme.prism.ui.PrismIcons
-import at.quickme.prism.ui.READABLE_WIDTH
 import at.quickme.prism.ui.SpectrumGlyph
 import at.quickme.prism.ui.readableGutter
 import at.quickme.prism.ui.shortWindow
@@ -155,8 +151,8 @@ class HomeNav(initial: List<Route> = start(Tab.Alerts)) {
 internal fun usesRail(width: Dp, height: Dp): Boolean = width >= 600.dp || height < 480.dp
 
 /**
- * The main screen as it looks: the navigation, [nav]'s entries in
- * NavDisplay, the inbox's bar and its full-screen view. Home feeds it live
+ * The main screen as it looks: the navigation and [nav]'s entries in
+ * NavDisplay. Home feeds it live
  * state; the previews feed it sample data. [tabContent] is a tab's content
  * inside the padding of its top bar and the window's edges; [alertContent]
  * is an open alert.
@@ -167,15 +163,11 @@ internal fun HomeScaffold(
     alerts: AlertsState,
     pending: List<Approval>,
     questions: QuestionsState,
-    inbox: Inbox,
-    t3Linked: Boolean,
     snackbar: SnackbarHostState,
     tabContent: @Composable (Tab, PaddingValues) -> Unit,
     alertContent: @Composable (Long) -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-        val screenHeight = constraints.maxHeight.toFloat()
-        val screenWidth = constraints.maxWidth.toFloat()
         val badge: (Tab) -> Int = { t ->
             when (t) {
                 Tab.Alerts -> alerts.criticalCount()
@@ -187,29 +179,16 @@ internal fun HomeScaffold(
         val display: @Composable (Modifier) -> Unit = { modifier ->
             HomeDisplay(nav, subtitle, snackbar, tabContent, alertContent, modifier)
         }
-        // On a short window (a TV, a phone on its side) the bar only shows
-        // while something waits: saying so would take a fifth of the height.
-        val showInboxBar = maxHeight >= 600.dp || inbox.items.isNotEmpty()
-        val inboxBar: @Composable () -> Unit = {
-            // A mini player, no wider than it reads well.
-            if (showInboxBar) {
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Box(Modifier.widthIn(max = READABLE_WIDTH)) { InboxBar(inbox, screenHeight) }
-                }
-            }
-        }
         if (usesRail(maxWidth, maxHeight)) {
             Row(Modifier.fillMaxSize()) {
                 HomeRail(nav, badge)
-                Column(Modifier.weight(1f).fillMaxHeight().consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))) {
-                    display(Modifier.weight(1f).consumeWindowInsets(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)))
-                    Box(Modifier.windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))) { inboxBar() }
+                Box(Modifier.weight(1f).fillMaxHeight().consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))) {
+                    display(Modifier.fillMaxSize())
                 }
             }
         } else {
             Column(Modifier.fillMaxSize()) {
                 display(Modifier.weight(1f).consumeWindowInsets(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)))
-                inboxBar()
                 ShortNavigationBar {
                     Tab.entries.forEach { t ->
                         ShortNavigationBarItem(
@@ -222,7 +201,6 @@ internal fun HomeScaffold(
                 }
             }
         }
-        InboxPlayer(inbox, questions, screenWidth, screenHeight, t3Linked)
     }
 }
 

@@ -2,8 +2,8 @@
 // the layout of the Mac dialog. Approve asks for a fingerprint (BiometricPrompt
 // with the device key's Signature, so the signature needs that touch), signs
 // the approval (Approver.approve) and decides it; Deny says no. It shows over
-// the lock screen; signing still needs the fingerprint. The inbox (Inbox.kt)
-// shows the same screen as one of its pages.
+// the lock screen; signing still needs the fingerprint. The approval's sticky
+// notification (Approver) opens it.
 
 package at.quickme.prism
 
@@ -146,8 +146,7 @@ class ApproveActivity : ComponentActivity() {
 
 /**
  * One approval with Deny and Approve, on a background that runs behind the
- * system bars. Also a page of the inbox pager, which passes the height of
- * its own header as [topPadding]; null pads for the status bar.
+ * system bars; [topPadding] null pads for the status bar.
  */
 @Composable
 fun ApproveScreen(

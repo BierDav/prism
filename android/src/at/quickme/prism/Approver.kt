@@ -123,7 +123,7 @@ object Approver {
         c.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
-    /** Whether the approval screen or the main screen (its inbox) is in front: then notifications don't pop up over it. */
+    /** Whether the approval screen is in front: then notifications don't pop up over it. */
     @Volatile
     private var inFront = false
 

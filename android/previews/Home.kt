@@ -1,6 +1,5 @@
 // The main screen: each tab with its sample data, as a whole screen and, for
-// the tabs that scroll, as tall as all of it; the inbox's bar above the
-// navigation bar while something waits; the assistant composer, with
+// the tabs that scroll, as tall as all of it; the assistant composer, with
 // attachments and its + menu; and the larger windows: an unfolded foldable,
 // a tablet and a TV, with the rail and an alert beside the list.
 
@@ -36,7 +35,6 @@ import at.quickme.prism.assistant.AssistAttachment
 import at.quickme.prism.assistant.Attached
 import at.quickme.prism.HomeNav
 import at.quickme.prism.HomeScaffold
-import at.quickme.prism.Inbox
 import at.quickme.prism.MachinesState
 import at.quickme.prism.MachinesTab
 import at.quickme.prism.PhoneContent
@@ -47,10 +45,7 @@ import at.quickme.prism.Tab
 import at.quickme.prism.shared.Approval
 import at.quickme.prism.ui.Appearance
 
-/**
- * The main screen on [tab] with the sample data; [pending] approvals and
- * the sample questions in the inbox when [inbox] says so.
- */
+/** The main screen on [tab] with the sample data; [pending] approvals and [questions] in its badges and subtitle. */
 @Composable
 internal fun SampleHome(
     tab: Tab,
@@ -59,14 +54,13 @@ internal fun SampleHome(
     alert: Long? = null,
     pending: List<Approval> = emptyList(),
     questions: QuestionsState = remember { QuestionsState() },
-    inbox: Inbox = rememberSampleInbox(pending, questions),
     enrolled: Boolean = true,
     approvals: ApprovalsStatus = remember { sampleApprovals() },
 ) {
     val machines = remember { sampleMachines() }
     val nav = remember { HomeNav(HomeNav.start(tab)).apply { alert?.let(::openAlert) } }
     HomeScaffold(
-        nav, alerts, pending, questions, inbox, t3Linked = true,
+        nav, alerts, pending, questions,
         snackbar = remember { SnackbarHostState() },
         tabContent = { t, padding -> SampleTab(t, padding, alerts, machines, approvals, enrolled, nav.alert) },
         alertContent = { id -> SampleAlert(id) },
@@ -136,21 +130,6 @@ private fun ApprovalsEmptyPreview() = Themed { SampleHome(Tab.Approvals, approva
 @WholePreview
 @Composable
 private fun PhoneTabPreview() = Themed { SampleHome(Tab.Phone) }
-
-/** The inbox's bar over the Alerts tab: the sample approval first, then two questions. */
-@ScreenPreviews
-@Composable
-private fun InboxBarPreview() = Themed {
-    SampleHome(Tab.Alerts, pending = remember { listOf(Sample.approval()) }, questions = remember { sampleQuestions() })
-}
-
-/** The bar alone on a question, the only thing waiting. */
-@PartPreviews
-@Composable
-private fun InboxBarQuestionPreview() = Part {
-    val questions = remember { QuestionsState().apply { questions = sampleQuestions().questions.take(1) } }
-    at.quickme.prism.InboxBar(rememberSampleInbox(emptyList(), questions), screenHeight = 2856f)
-}
 
 /** The assistant composer over the live app, with a draft. */
 @ScreenPreviews

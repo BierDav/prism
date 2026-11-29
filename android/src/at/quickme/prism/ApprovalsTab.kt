@@ -1,5 +1,5 @@
 // Approvals on the main screen: what waits (each opens the approval screen;
-// the inbox shows them too), the last decisions, and the phone's device key
+// each also a sticky notification), the last decisions, and the phone's device key
 // for the Prism server's configuration.
 
 package at.quickme.prism

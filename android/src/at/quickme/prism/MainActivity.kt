@@ -1,9 +1,9 @@
 // The main screen: four tabs. Alerts (the Prism server's alerts and agents,
 // an alert beside the list where there is room), Machines (the hosts' CPU,
 // memory, disk and network), Approvals (what waits, the last decisions, the
-// device key) and Phone (NetBird, push, metrics; "TV" on a TV). Above the
-// navigation bar, the inbox (Inbox.kt): approvals and every T3 thread's
-// questions, opened full screen to swipe through. HomeNav.kt lays it out
+// device key) and Phone (NetBird, push, metrics; "TV" on a TV). Approvals and
+// T3 questions wait as sticky notifications (Approver, Questions.kt), each
+// opening its own full-screen activity. HomeNav.kt lays it out
 // for the window: a phone, a foldable, a tablet or a TV. Everything reloads
 // by itself: on resume, on every push, and every 30 s while on screen.
 
@@ -21,7 +21,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,9 +42,6 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_TAB = "tab"
 
-        /** Opens the inbox at this item (InboxItem.key), or at the first one for "". */
-        const val EXTRA_INBOX = "inbox"
-
         /** Opens this alert (its id, a Long) on the Alerts tab. */
         const val EXTRA_ALERT = "alertId"
         const val TAB_ALERTS = "alerts"
@@ -59,12 +55,6 @@ class MainActivity : ComponentActivity() {
             .putExtra(EXTRA_TAB, tab)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
 
-        /** Opens the inbox full screen at one item (from notifications). */
-        @JvmStatic
-        fun inboxIntent(c: Context, key: String): Intent = Intent(c, MainActivity::class.java)
-            .putExtra(EXTRA_INBOX, key)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-
         /** Opens one alert (from notifications). */
         @JvmStatic
         fun alertIntent(c: Context, id: Long): Intent = Intent(c, MainActivity::class.java)
@@ -74,7 +64,6 @@ class MainActivity : ComponentActivity() {
 
     /** Where an intent asks to go, until Home has gone there. */
     private var request by mutableStateOf<Route?>(null)
-    private var openInbox by mutableStateOf<String?>(null)
     private var askedVpnConsent = false
     private val vpnConsent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == RESULT_OK) Netbird.start(this)
@@ -86,7 +75,6 @@ class MainActivity : ComponentActivity() {
         // Recreated, the back stack comes back on its own (HomeNav.Saver).
         if (savedInstanceState == null) {
             request = route(intent)
-            openInbox = intent.getStringExtra(EXTRA_INBOX)
         }
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
@@ -99,7 +87,7 @@ class MainActivity : ComponentActivity() {
         Updater.schedule(this)
         setContent {
             PrismTheme {
-                Home(request, onRequestDone = { request = null }, openInbox, onInboxOpened = { openInbox = null })
+                Home(request, onRequestDone = { request = null })
             }
         }
     }
@@ -107,7 +95,6 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         route(intent)?.let { request = it }
-        intent.getStringExtra(EXTRA_INBOX)?.let { openInbox = it }
     }
 
     private fun route(intent: Intent): Route? = when {
@@ -116,10 +103,8 @@ class MainActivity : ComponentActivity() {
         else -> null
     }
 
-    // The inbox shows approvals here: their notifications go quiet meanwhile.
     override fun onResume() {
         super.onResume()
-        Approver.setInFront(this, true)
         Shell.front()
         // NetBird connects by itself; only the system's VPN consent needs the
         // owner, once (a Device Owner's always-on VPN never asks).
@@ -132,10 +117,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onPause() {
-        Approver.setInFront(this, false)
-        super.onPause()
-    }
 }
 
 enum class Tab(val key: String, val label: String, private val glyph: ImageVector) {
@@ -160,8 +141,6 @@ enum class Tab(val key: String, val label: String, private val glyph: ImageVecto
 private fun Home(
     request: Route?,
     onRequestDone: () -> Unit,
-    openInbox: String?,
-    onInboxOpened: () -> Unit,
 ) {
     val context = LocalContext.current
     val nav = rememberSaveable(saver = HomeNav.Saver) { HomeNav() }
@@ -170,7 +149,6 @@ private fun Home(
     val questions = remember { QuestionsState() }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
-    val inbox = remember { Inbox() }
 
     LaunchedEffect(request) {
         when (request) {
@@ -205,21 +183,9 @@ private fun Home(
         }
     }
     val pending by remember { Approver.queue(context) }.pending.collectAsState()
-    val items = remember(pending, questions.questions) {
-        pending.map { InboxItem.Pending(it) } + questions.questions.map { InboxItem.Question(it) }
-    }
-    SideEffect { inbox.update(items) }
-    LaunchedEffect(openInbox) {
-        if (openInbox != null) {
-            inbox.openAt = openInbox
-            onInboxOpened()
-        }
-    }
-    InboxEffects(inbox, questions.loaded || !PrismApi.enrolled(context))
 
     HomeScaffold(
-        nav, alerts, pending, questions, inbox,
-        t3Linked = Settings.t3Url(context).isNotEmpty(),
+        nav, alerts, pending, questions,
         snackbar = snackbar,
         tabContent = { t, padding ->
             val show: (String) -> Unit = { text -> scope.launch { snackbar.showSnackbar(text) } }

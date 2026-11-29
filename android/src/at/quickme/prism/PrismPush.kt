@@ -111,7 +111,15 @@ object PrismPush {
             // Catch up with whatever happened while away.
             // (Approvals only while the replica is wanted anyway: a pending one
             // also comes as a message, which opens it.)
-            relay.status.collect { if (it.connected) { changed(); if (PrismApi.wanted(c)) Approver.load(c) } }
+            relay.status.collect {
+                if (it.connected) {
+                    changed()
+                    if (PrismApi.wanted(c)) {
+                        Approver.load(c)
+                        syncQuestions(c)
+                    }
+                }
+            }
         }
         scope.launch {
             // What the push announced arrives by Rocky's sync, a moment later
@@ -119,6 +127,7 @@ object PrismPush {
             PrismApi.changes(REFRESH_TABLES).debounce(300).collect { tables ->
                 changed()
                 if ("approvals" in tables) Approver.load(c)
+                if ("questions" in tables) syncQuestions(c)
                 if ("settings" in tables) Updater.checkSoon(c) // published settings, maybe this phone's
                 if ("call_requests" in tables) Calls.handleDialRequests(c)
             }
@@ -136,6 +145,16 @@ object PrismPush {
                     if (m.type == "approval.pending" || m.type == "approval.closed") Approver.load(c)
                 }
             }
+        }
+    }
+
+    /** The open questions from the replica, for their sticky notifications. */
+    private suspend fun syncQuestions(c: Context) {
+        if (!PrismApi.enrolled(c)) return
+        try {
+            QuestionNotifications.sync(c, PrismApi.call(c) { questions() })
+        } catch (e: at.quickme.prism.shared.PrismError) {
+            // The next change or push repairs it.
         }
     }
 
@@ -162,14 +181,11 @@ object PrismPush {
                         .build(),
                 )
             }
-            "agent.question", "agent.finished" -> {
-                val question = m.type == "agent.question"
-                // A question opens the inbox at it, to answer there; a result opens the chat.
-                val open = if (question) {
-                    MainActivity.inboxIntent(c, InboxItem.questionKey(m.questionId.ifEmpty { m.key.removePrefix("agent.question:") }))
-                } else {
-                    T3Activity.intent(c, m.host, m.environmentId, m.threadId)
-                }
+            // A question stays in the shade until it is answered (Questions.kt).
+            "agent.question" -> QuestionNotifications.posted(c, m)
+            "agent.finished" -> {
+                // A result opens the chat; it replaces the thread's question.
+                val open = T3Activity.intent(c, m.host, m.environmentId, m.threadId)
                 val tap = if (open != null) {
                     PendingIntent.getActivity(c, tag.hashCode(), open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
                 } else {
@@ -177,8 +193,7 @@ object PrismPush {
                 }
                 nm.notify(
                     tag, 0,
-                    builder(c, if (question) CHANNEL_AGENTS else CHANNEL_QUIET, title, text, tap)
-                        .setCategory(if (question) Notification.CATEGORY_MESSAGE else Notification.CATEGORY_STATUS).build(),
+                    builder(c, CHANNEL_QUIET, title, text, tap).setCategory(Notification.CATEGORY_STATUS).build(),
                 )
             }
             "thread.finished" -> {

@@ -20,7 +20,7 @@ const PROM_CPU: &str = r#"1 - sum by (instance) (rate(node_cpu_seconds_total{mod
 const PROM_CORES: &str = r#"count by (instance) (node_cpu_seconds_total{mode="idle"})"#;
 const PROM_MEMORY: &str = r#"1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes or (node_memory_internal_bytes - node_memory_purgeable_bytes + node_memory_wired_bytes + node_memory_compressed_bytes) / node_memory_total_bytes"#;
 const PROM_LAST_SEEN: &str = r#"max by (instance) (last_over_time(node_time_seconds[7d]))"#;
-const PROM_GAUGES: &str = r#"{__name__=~"node_load(1|5|15)|node_boot_time_seconds|node_memory_(MemTotal|MemAvailable|SwapTotal|SwapFree|total|internal|purgeable|wired|compressed|swap_total|swap_used)_bytes|node_power_supply_(current_capacity|charging)|node_filesystem_(size|avail)_bytes"}"#;
+const PROM_GAUGES: &str = r#"{__name__=~"node_load(1|5|15)|node_boot_time_seconds|node_memory_(MemTotal|MemAvailable|SwapTotal|SwapFree|total|internal|purgeable|wired|compressed|swap_total|swap_used)_bytes|node_power_supply_(current_capacity|charging)|node_filesystem_((size|avail)_bytes|readonly)"}"#;
 const PROM_UNAME: &str = "node_uname_info";
 const NET_DEVICES: &str = r#"device!~"lo|lo0|wg.*|nb-.*|wt[0-9]*|tun.*|utun.*|tailscale.*|veth.*|docker.*|br-.*|cilium.*|lxc.*|flannel.*""#;
 
@@ -207,11 +207,94 @@ impl HostMetricsSource {
             return Ok(Arc::clone(view));
         }
         let now = (self.now_fn)();
-        let view =
-            Arc::new(fetch_host_metrics_with_client(&self.http, &self.cfg, &self.secrets, now).await?);
+        let view = Arc::new(
+            fetch_host_metrics_with_client(&self.http, &self.cfg, &self.secrets, now).await?,
+        );
         *last = Some((Instant::now(), Arc::clone(&view)));
         Ok(view)
     }
+}
+
+/// One mounted filesystem as node-exporter reports it.
+#[derive(Default)]
+struct Mount {
+    device: String,
+    fstype: String,
+    size: i64,
+    avail: i64,
+    readonly: bool,
+}
+
+/// Filesystems smaller than this are left out.
+const MIN_FILESYSTEM_BYTES: i64 = 1 << 30;
+
+/// The host's root filesystem: `/`, or the data volume on macOS.
+fn is_main_mount(mount: &str) -> bool {
+    mount == "/" || mount == "/System/Volumes/Data"
+}
+
+/// What a filesystem's space belongs to: APFS volumes share their
+/// container's space (`/dev/disk3s1s1`, `/dev/disk3s5` → `disk3`), bind
+/// mounts and btrfs subvolumes their device's.
+fn disk_key(m: &Mount) -> String {
+    if m.fstype == "apfs"
+        && let Some(rest) = m.device.strip_prefix("/dev/disk")
+    {
+        let n: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if !n.is_empty() {
+            return format!("apfs:disk{n}");
+        }
+    }
+    m.device.clone()
+}
+
+/// One filesystem per disk, the main one first, then by mount: of at least
+/// 1 GiB, writable (mounted disk images and the sealed macOS system volume
+/// are full by design; `/` itself always counts), on a disk (not tmpfs).
+/// Where several share a disk, the main mount, else the shortest, stands
+/// for it.
+fn disks(mounts: Vec<(String, Mount)>) -> Vec<Filesystem> {
+    let mut groups: BTreeMap<String, (String, Mount)> = BTreeMap::new();
+    for (mount, m) in mounts {
+        if m.size < MIN_FILESYSTEM_BYTES
+            || (m.readonly && mount != "/")
+            || matches!(m.fstype.as_str(), "tmpfs" | "ramfs" | "devtmpfs")
+        {
+            continue;
+        }
+        // The data volume over `/` (the sealed snapshot), any main mount
+        // over the rest, then the shortest path.
+        let rank = |p: &str| {
+            (
+                p != "/System/Volumes/Data",
+                !is_main_mount(p),
+                p.len(),
+                p.to_string(),
+            )
+        };
+        match groups.entry(disk_key(&m)) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert((mount, m));
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                if rank(&mount) < rank(&e.get().0) {
+                    e.insert((mount, m));
+                }
+            }
+        }
+    }
+    let mut out: Vec<Filesystem> = groups
+        .into_values()
+        .map(|(mount, m)| Filesystem {
+            mount,
+            used: (m.size - m.avail).max(0),
+            total: m.size,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        (!is_main_mount(&a.mount), &a.mount).cmp(&(!is_main_mount(&b.mount), &b.mount))
+    });
+    out
 }
 
 pub async fn fetch_host_metrics(
@@ -385,8 +468,7 @@ async fn fetch_host_metrics_with_client(
 
     // Gauges: load, boot time, memory, swap, battery, filesystems
     let mut gauge_vals: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
-    let mut fs_size: BTreeMap<(String, String), i64> = BTreeMap::new();
-    let mut fs_avail: BTreeMap<(String, String), i64> = BTreeMap::new();
+    let mut mounts: BTreeMap<(String, String), Mount> = BTreeMap::new();
 
     for s in gauges {
         let Some(inst) = s.metric.get("instance") else {
@@ -398,12 +480,15 @@ async fn fetch_host_metrics_with_client(
         let Some((_, val)) = prom_point(&s.value) else {
             continue;
         };
-        if name == "node_filesystem_size_bytes" || name == "node_filesystem_avail_bytes" {
+        if let Some(field) = name.strip_prefix("node_filesystem_") {
             if let Some(mount) = s.metric.get("mountpoint") {
-                if name == "node_filesystem_size_bytes" {
-                    fs_size.insert((inst.clone(), mount.clone()), val.round() as i64);
-                } else {
-                    fs_avail.insert((inst.clone(), mount.clone()), val.round() as i64);
+                let m = mounts.entry((inst.clone(), mount.clone())).or_default();
+                m.device = s.metric.get("device").cloned().unwrap_or_default();
+                m.fstype = s.metric.get("fstype").cloned().unwrap_or_default();
+                match field {
+                    "size_bytes" => m.size = val.round() as i64,
+                    "avail_bytes" => m.avail = val.round() as i64,
+                    _ => m.readonly = val > 0.5,
                 }
             }
             continue;
@@ -481,29 +566,21 @@ async fn fetch_host_metrics_with_client(
         }
     }
 
-    // Filesystems (>= 1 GiB)
-    const ONE_GIB: i64 = 1 << 30;
-    for ((inst, mount), total) in &fs_size {
-        if *total < ONE_GIB {
-            continue;
-        }
-        let avail = fs_avail
-            .get(&(inst.clone(), mount.clone()))
-            .copied()
-            .unwrap_or(0);
-        let h = ensure_host(&mut hosts, inst, start, step, points);
+    let mut by_host: BTreeMap<String, Vec<(String, Mount)>> = BTreeMap::new();
+    for ((inst, mount), m) in mounts {
+        by_host.entry(inst).or_default().push((mount, m));
+    }
+    for (inst, list) in by_host {
+        let h = ensure_host(&mut hosts, &inst, start, step, points);
         if !h.online {
             continue;
         }
-        let fs = Filesystem {
-            mount: mount.clone(),
-            used: (*total - avail).max(0),
-            total: *total,
-        };
-        if mount == "/" || mount == "/System/Volumes/Data" {
-            h.disk = Some(fs.clone());
-        }
-        h.filesystems.push(fs);
+        h.filesystems = disks(list);
+        h.disk = h
+            .filesystems
+            .first()
+            .filter(|fs| is_main_mount(&fs.mount))
+            .cloned();
     }
 
     for s in rx {
@@ -615,6 +692,105 @@ mod tests {
         assert_eq!(view.hosts[0].cores, 16);
         assert_eq!(view.hosts[0].cpu, Some(0.25));
         assert_eq!(view.hosts[0].os, "Darwin 25.0");
+    }
+
+    fn mount(device: &str, fstype: &str, size: i64, avail: i64, readonly: bool) -> Mount {
+        Mount {
+            device: device.into(),
+            fstype: fstype.into(),
+            size,
+            avail,
+            readonly,
+        }
+    }
+
+    #[test]
+    fn one_filesystem_per_disk() {
+        const GIB: i64 = 1 << 30;
+        // david-mb: one APFS container behind `/`, the data volume and
+        // /nix, a read-only installer image that is full, and an external
+        // APFS disk.
+        let mac = disks(vec![
+            (
+                "/".into(),
+                mount("/dev/disk3s1s1", "apfs", 994610155520, 312773525504, true),
+            ),
+            (
+                "/System/Volumes/Data".into(),
+                mount("/dev/disk3s5", "apfs", 994610155520, 312773525504, false),
+            ),
+            (
+                "/nix".into(),
+                mount("/dev/disk3s7", "apfs", 994610155520, 312773660672, false),
+            ),
+            (
+                "/Volumes/ChatGPT Installer".into(),
+                mount("/dev/disk12s1", "hfs", 1526243328, 1966080, true),
+            ),
+            (
+                "/Volumes/Backup".into(),
+                mount("/dev/disk5s1", "apfs", 2000 * GIB, 500 * GIB, false),
+            ),
+        ]);
+        assert_eq!(
+            mac,
+            vec![
+                Filesystem {
+                    mount: "/System/Volumes/Data".into(),
+                    used: 994610155520 - 312773525504,
+                    total: 994610155520
+                },
+                Filesystem {
+                    mount: "/Volumes/Backup".into(),
+                    used: 1500 * GIB,
+                    total: 2000 * GIB
+                },
+            ]
+        );
+
+        // A Linux host: tmpfs, a bind mount of `/`, a small boot partition
+        // and a second disk.
+        let linux = disks(vec![
+            (
+                "/".into(),
+                mount("/dev/nvme0n1p2", "ext4", 400 * GIB, 100 * GIB, false),
+            ),
+            (
+                "/nix/store".into(),
+                mount("/dev/nvme0n1p2", "ext4", 400 * GIB, 100 * GIB, true),
+            ),
+            (
+                "/var/lib/docker".into(),
+                mount("/dev/nvme0n1p2", "ext4", 400 * GIB, 100 * GIB, false),
+            ),
+            (
+                "/boot".into(),
+                mount("/dev/nvme0n1p1", "vfat", GIB / 2, GIB / 4, false),
+            ),
+            (
+                "/run".into(),
+                mount("tmpfs", "tmpfs", 16 * GIB, 16 * GIB, false),
+            ),
+            (
+                "/data".into(),
+                mount("/dev/sda1", "xfs", 4000 * GIB, 1000 * GIB, false),
+            ),
+        ]);
+        assert_eq!(
+            linux,
+            vec![
+                Filesystem {
+                    mount: "/".into(),
+                    used: 300 * GIB,
+                    total: 400 * GIB
+                },
+                Filesystem {
+                    mount: "/data".into(),
+                    used: 3000 * GIB,
+                    total: 4000 * GIB
+                },
+            ]
+        );
     }
 
     #[tokio::test]

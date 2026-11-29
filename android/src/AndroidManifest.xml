@@ -109,6 +109,13 @@
             android:excludeFromRecents="true"
             android:showWhenLocked="true"
             android:turnScreenOn="true" />
+        <!-- A T3 question, from its sticky notification (Questions.kt); unlock first. -->
+        <activity
+            android:name=".QuestionActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:excludeFromRecents="true"
+            android:windowSoftInputMode="adjustResize" />
 
         <!-- The voice interaction session launches this in Android's assistant
              layer, where excludeFromRecents applies even to the front task. -->

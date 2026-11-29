@@ -533,7 +533,7 @@ from node-exporter through the cluster's metrics store (ClickHouse's
 | `memory` | Bytes in use and installed. Linux: what `MemAvailable` does not cover. macOS: Activity Monitor's "Memory Used" (app memory, wired and compressed). |
 | `swap` | Bytes of swap in use and configured, or `null` without swap. |
 | `disk` | The main filesystem (`/`, or the data volume on macOS), or `null`. |
-| `filesystems` | Every filesystem of at least 1 GiB, `disk` first. APFS volumes that share a container are listed once. |
+| `filesystems` | One per disk, `disk` first, then by mount: filesystems of at least 1 GiB that are writable (mounted disk images and the sealed macOS system volume are left out; `/` always counts) and not tmpfs. Mounts that share a disk (APFS volumes of one container, bind mounts, btrfs subvolumes) are listed once, by the main mount or else the shortest. The apps draw a bar for each. |
 | `network` | Bytes per second received and sent over the last 5 minutes, all interfaces except loopback, containers and VPN tunnels. |
 | `battery` | A laptop's charge (0–1) and whether it charges, or `null`. |
 | `history` | CPU and memory use (0–1) over the last two hours, one value per `step` seconds from `start`; `null` where the host reported nothing. |
