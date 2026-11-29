@@ -1,0 +1,354 @@
+// Speech to text with Claude's dictation, through the owner's gateway
+// (core/ClaudeSpeech.kt has the requests and the endpointing): the mic recorded
+// with AudioRecord at 16 kHz and each utterance streamed to the gateway's model
+// claude-voice as it is said, in pieces of a voice session, so Claude's
+// dictation (on whichever Claude subscription account is free) writes it
+// down while the user is still talking. The phone ends an utterance after a
+// moment of quiet, and the transcript is there about a third of a second
+// later. If a session breaks (the gateway lost it, a piece failed), the whole
+// utterance goes up in one request instead. The assistant (Voice.kt) takes
+// one utterance.
+//
+// The recognizer is told the names the owner is likely to say: the contacts,
+// starred and frequent ones first (Contacts.names).
+
+package at.quickme.prism
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.ContactsContract
+import android.util.Log
+import at.quickme.prism.core.ClaudeSpeech
+import at.quickme.prism.core.Cleanup
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Listening for one utterance, until it ends, [stop] or [cancel]. Every
+ * callback is on the main thread, and [Events.closed] comes after the
+ * utterance.
+ */
+internal class ClaudeVoice(private val context: Context, private val events: Events) {
+    interface Events {
+        fun ready()
+        fun level(level: Float)
+        /** Speech began. */
+        fun speech()
+        /** The utterance ended and is being written down. */
+        fun writing()
+        /** What was said in one utterance. */
+        fun utterance(text: String)
+        fun failed(message: String)
+        /** Listening is over and every utterance has come. */
+        fun closed()
+    }
+
+    /** The quiet that ends the utterance. */
+    private val silenceMs = 1000
+
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var recording = false
+    @Volatile private var cancelled = false
+    private var recorder: Thread? = null
+    private var pending = 0
+    private var micDone = false
+    private var closedSent = false
+
+    fun start(language: String) {
+        recording = true
+        recorder = Thread({ record(language) }, "claude-voice-mic").also { it.start() }
+    }
+
+    /** No more listening: what was said so far is still written down. */
+    fun stop() {
+        recording = false
+    }
+
+    /** No more listening, and nothing more comes. */
+    fun cancel() {
+        cancelled = true
+        recording = false
+        main.removeCallbacksAndMessages(null)
+    }
+
+    private fun post(block: () -> Unit) {
+        main.post { if (!cancelled) block() }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun record(language: String) {
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            post { events.failed("Prism may not use the microphone.") }
+            micEnded()
+            return
+        }
+        val frame = ClaudeSpeech.FRAME_BYTES
+        val min = AudioRecord.getMinBufferSize(ClaudeSpeech.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val rec = try {
+            AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, ClaudeSpeech.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, maxOf(min, frame * 4))
+        } catch (_: RuntimeException) {
+            null
+        }
+        if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+            rec?.release()
+            post { events.failed("The microphone is not available.") }
+            micEnded()
+            return
+        }
+        // The names come while the first words are said.
+        val lookup = java.util.concurrent.FutureTask { names(context) }
+        Thread(lookup, "claude-voice-names").start()
+        val keyterms = {
+            try {
+                lookup.get(3, java.util.concurrent.TimeUnit.SECONDS)
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+        try {
+            rec.startRecording()
+            post { events.ready() }
+            val endpointer = ClaudeSpeech.Endpointer(silenceMs = silenceMs)
+            // A little audio from before speech was detected, so its first sound isn't cut.
+            val lead = ArrayDeque<ByteArray>()
+            val utterance = ByteArrayOutputStream()
+            // The utterance being streamed as it is said.
+            var live: Live? = null
+            val buf = ByteArray(frame)
+            while (recording && !cancelled) {
+                var n = 0
+                while (n < frame) {
+                    val r = rec.read(buf, n, frame - n)
+                    if (r <= 0) break
+                    n += r
+                }
+                if (n < frame) continue
+                val chunk = buf.copyOf()
+                val db = ClaudeSpeech.dbfs(chunk)
+                post { events.level(((db + 50) / 40).toFloat().coerceIn(0f, 1f)) }
+                if (endpointer.speaking) {
+                    utterance.write(chunk)
+                    live?.add(chunk)
+                } else {
+                    lead.addLast(chunk)
+                    if (lead.size > 3) lead.removeFirst()
+                }
+                when (endpointer.feed(db)) {
+                    ClaudeSpeech.Endpointer.Event.Speech -> {
+                        val started = Live(language, keyterms)
+                        lead.forEach {
+                            utterance.write(it)
+                            started.add(it)
+                        }
+                        lead.clear()
+                        live = started
+                        post { events.speech() }
+                    }
+                    ClaudeSpeech.Endpointer.Event.End, ClaudeSpeech.Endpointer.Event.TooLong -> {
+                        end(live, utterance.toByteArray(), language, keyterms)
+                        live = null
+                        utterance.reset()
+                        recording = false
+                    }
+                    ClaudeSpeech.Endpointer.Event.NothingSaid -> recording = false
+                    null -> live?.flush(force = false)
+                }
+            }
+            // Stopped mid-utterance: what was said still counts.
+            if (!cancelled && endpointer.speaking && utterance.size() > frame * 3) end(live, utterance.toByteArray(), language, keyterms)
+            else live?.abandon()
+        } finally {
+            try {
+                rec.stop()
+            } catch (_: IllegalStateException) {
+            }
+            rec.release()
+            micEnded()
+        }
+    }
+
+    private fun micEnded() {
+        post {
+            micDone = true
+            maybeClose()
+        }
+    }
+
+    private fun maybeClose() {
+        if (micDone && pending == 0 && !closedSent) {
+            closedSent = true
+            events.closed()
+        }
+    }
+
+    /**
+     * An utterance ended: the last piece of its session, whose answer is the
+     * transcript, or the whole of it in one request if the session broke.
+     * After the ones before it.
+     */
+    private fun end(live: Live?, whole: ByteArray, language: String, keyterms: () -> List<String>) {
+        post {
+            pending++
+            events.writing()
+        }
+        live?.flush(force = true, final = true)
+        uploads.execute {
+            val result = try {
+                val streamed = live?.result
+                Result.success(streamed ?: transcribe(whole, language, keyterms()).also { if (live != null) Log.i(TAG, "voice session lost, sent the utterance whole") })
+            } catch (e: Exception) {
+                Log.w(TAG, "transcription failed", e)
+                Result.failure(e)
+            }
+            post {
+                pending--
+                result.onSuccess { if (it.isNotBlank()) events.utterance(it.trim()) }
+                result.onFailure { events.failed(it.message ?: "Claude could not write it down.") }
+                maybeClose()
+            }
+        }
+    }
+
+    /**
+     * One utterance streamed as it is said: a voice session on the gateway,
+     * its pieces sent one after the other on [uploads] (every [PIECE_MS],
+     * none while one is still on its way). [result] is the final piece's
+     * transcript, null if the session broke.
+     */
+    private inner class Live(private val language: String, private val keyterms: () -> List<String>) {
+        private val id = UUID.randomUUID().toString()
+        private val unsent = ByteArrayOutputStream()
+        private var seq = -1
+        private var flushedAt = 0L
+        private val inFlight = AtomicInteger()
+        @Volatile private var broken = false
+        @Volatile private var cookie: String? = null
+        @Volatile var result: String? = null
+            private set
+
+        /** More audio of the utterance (the mic's thread). */
+        fun add(chunk: ByteArray) = unsent.write(chunk)
+
+        /** The audio since the last piece as the next piece, when it is time (the mic's thread). */
+        fun flush(force: Boolean, final: Boolean = false) {
+            if (broken) return
+            val now = SystemClock.elapsedRealtime()
+            if (!force && (now - flushedAt < PIECE_MS || inFlight.get() > 0 || unsent.size() == 0)) return
+            flushedAt = now
+            val pcm = unsent.toByteArray()
+            unsent.reset()
+            val n = ++seq
+            inFlight.incrementAndGet()
+            uploads.execute {
+                try {
+                    if (!broken) {
+                        val terms = if (n == 0) keyterms() else emptyList()
+                        // Only the last piece's answer counts; the others say what was heard so far.
+                        val text = send(ClaudeSpeech.piece(pcm, id, n, final, language, terms), timed = final)
+                        if (final) result = text
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "voice session piece $n failed", e)
+                    broken = true
+                } finally {
+                    inFlight.decrementAndGet()
+                }
+            }
+        }
+
+        /** No more of this utterance: the session idles out on the gateway. */
+        fun abandon() {
+            broken = true
+        }
+
+        private fun send(body: String, timed: Boolean): String {
+            val (text, setCookie) = request(body, cookie, timed)
+            // The gateway's sticky cookie keeps the session's pieces on one gateway.
+            if (setCookie != null) cookie = setCookie
+            return text
+        }
+    }
+
+    /** The utterance [pcm] written down in one request. */
+    private fun transcribe(pcm: ByteArray, language: String, keyterms: List<String>): String =
+        request(ClaudeSpeech.body(pcm, language, keyterms), null, timed = true).first
+
+    /** One request to the gateway's claude-voice: the answer's text and the gateway's sticky cookie, if it set one. */
+    private fun request(body: String, cookie: String?, timed: Boolean): Pair<String, String?> {
+        val key = Settings.assistantApiKey(context)
+        if (key.isEmpty()) throw IOException("No gateway key (assistant_api_key).")
+        val conn = URL(Settings.assistantUrl(context).trimEnd('/') + "/v1/chat/completions").openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 60_000
+            conn.doOutput = true
+            conn.setRequestProperty("Authorization", "Bearer $key")
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("X-Fleet-Host", Settings.deviceName(context))
+            if (cookie != null) conn.setRequestProperty("Cookie", cookie)
+            conn.outputStream.use { it.write(body.toByteArray()) }
+            val code = conn.responseCode
+            if (code != 200) {
+                val why = conn.errorStream?.use { it.readBytes().decodeToString() }.orEmpty()
+                Log.w(TAG, "claude-voice answered HTTP $code: ${why.take(300)}")
+                throw IOException(if (code == 503) "No Claude account is free to write it down." else "Claude's dictation failed (HTTP $code).")
+            }
+            val sticky = conn.headerFields["Set-Cookie"]?.firstOrNull { it.startsWith("cliproxy=") }?.substringBefore(';')
+            if (timed) Log.i(TAG, "claude-voice timing: ${conn.getHeaderField("X-Claude-Voice-Timing")}")
+            return Cleanup.content(conn.inputStream.use { it.readBytes().decodeToString() }) to sticky
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    companion object {
+        private const val TAG = "PrismVoice"
+
+        /** How often a piece of the utterance being said goes up. */
+        private const val PIECE_MS = 300L
+
+        /** One upload at a time, so pieces and utterances arrive in order. */
+        private val uploads = Executors.newSingleThreadExecutor { Thread(it, "claude-voice-upload").apply { isDaemon = true } }
+
+        @Volatile private var cachedNames: Pair<Long, List<String>>? = null
+
+        /**
+         * The contacts' names, starred and frequent ones first, for the
+         * recognizer (it takes about 1 KB of them) and the cleanup. Read at
+         * most every ten minutes; none without the contacts permission.
+         */
+        fun names(context: Context): List<String> {
+            val now = System.currentTimeMillis()
+            cachedNames?.let { (at, list) -> if (now - at < 600_000) return list }
+            if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return emptyList()
+            val names = LinkedHashSet<String>()
+            fun read(uri: android.net.Uri, sort: String?) {
+                try {
+                    context.contentResolver.query(uri, arrayOf(ContactsContract.Contacts.DISPLAY_NAME_PRIMARY), null, null, sort)?.use { c ->
+                        while (c.moveToNext()) c.getString(0)?.trim()?.takeIf { it.length in 2..60 }?.let { names += it }
+                    }
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "could not read contacts", e)
+                }
+            }
+            read(ContactsContract.Contacts.CONTENT_STREQUENT_URI, null)
+            read(ContactsContract.Contacts.CONTENT_URI, ContactsContract.Contacts.DISPLAY_NAME_PRIMARY)
+            return names.toList().also { cachedNames = now to it }
+        }
+    }
+}

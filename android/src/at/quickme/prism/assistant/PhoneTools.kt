@@ -51,6 +51,7 @@ import at.quickme.prism.assistant.core.ContactEntry
 import at.quickme.prism.assistant.core.ContactsCard
 import at.quickme.prism.assistant.core.EventEntry
 import at.quickme.prism.assistant.core.EventsCard
+import at.quickme.prism.assistant.core.Lookup
 import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.PhoneNumbers
 import at.quickme.prism.assistant.core.ScreenshotCard
@@ -134,8 +135,15 @@ internal class Contacts(private val c: Context) {
                 if (out.none { it.contactId == contactId && PhoneNumbers.same(it.number, number) }) out.add(Found(name, number, type, label, contactId))
             }
         }
-        return out
+        if (out.isNotEmpty()) return out
+        // Not a name: maybe a nickname ("Papa") or what one means ("Vater").
+        return Lookup.people(query, PhoneIndex.people(c)).flatMap { p ->
+            p.numbers.map { Found(p.name, it.number, if (it.label == mobileLabel) ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE else 0, it.label, p.id) }
+        }.take(limit)
     }
+
+    private val mobileLabel: String
+        get() = ContactsContract.CommonDataKinds.Phone.getTypeLabel(c.resources, ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE, null).toString()
 
     /** The contact's name for [number], or null. */
     fun nameOf(number: String): String? {
@@ -230,15 +238,22 @@ internal fun phoneTools(c: Context, capture: ScreenCapture): List<AssistantTool>
         },
         object : AssistantTool(
             Tools.FIND_CONTACTS,
-            "Find the owner's contacts by name (or part of it); gives names, numbers and their kind (mobile, work, …).",
-            required = listOf(stringParam("query", "A name or part of it")),
+            "Find the owner's contacts by name, part of it, or nickname (\"Papa\"); gives names, numbers and their kind (mobile, work, …), and each contact's Matrix chats (room IDs for matrix_send).",
+            required = listOf(stringParam("query", "A name or part of it, or a nickname")),
         ) {
             override suspend fun run(args: Args): ToolOutput {
                 val q = args.string("query")
                 val found = withContext(Dispatchers.IO) { contacts.search(q) }
                 if (found.isEmpty()) return ToolOutput("No contact matches \"$q\".")
                 val list = found.map { ContactEntry(it.name, it.number, it.label) }
-                return ToolOutput(list.joinToString("\n") { "${it.name}: ${it.number} (${it.label})" }, ContactsCard(list))
+                val rooms = PhoneIndex.rooms(c).orEmpty()
+                val text = found.groupBy { it.contactId }.values.joinToString("\n") { numbers ->
+                    val person = Lookup.Person(numbers[0].name, numbers = numbers.map { Lookup.Number(it.number, it.label) })
+                    val chats = Lookup.chats(person, rooms)
+                    person.name + ": " + numbers.joinToString(", ") { "${it.number} (${it.label})" } +
+                        if (chats.isEmpty()) "" else "; Matrix chats: " + chats.joinToString(", ") { "${it.id} (${Lookup.network(it)}, \"${it.name}\")" }
+                }
+                return ToolOutput(text, ContactsCard(list))
             }
         },
         object : AssistantTool(

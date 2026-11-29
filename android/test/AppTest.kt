@@ -14,6 +14,8 @@ class AppTest {
     @Test fun hotspot() = hotspotChecks()
     @Test fun attachment() = attachmentChecks()
     @Test fun callLink() = callLinkChecks()
+    @Test fun cleanup() = cleanupChecks()
+    @Test fun lookup() = lookupChecks()
 
     /** The remote-write body, decoded by the reference snappy too (remote_write_decode.py) where python3 has it. */
     @Test
