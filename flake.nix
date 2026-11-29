@@ -143,6 +143,10 @@
           # app's build downloads them (android/default.nix: prebuilts).
           android-prebuilts = (android system).prebuilts;
           netbird-android = (android system).netbird;
+          # What fleet runs on the Macs: publish.py (david-mm) and enroll.py
+          # (david-mb), with the APK CI built (android/default.nix).
+          android-publish = (android system).android-publish;
+          phone-enroll = (android system).phone-enroll;
           # rocky-prism for the apps (rocky-prism-ffi): the host's library
           # and bindgen, the Kotlin bindings, and the Android libraries
           # (arm64-v8a, x86_64).
