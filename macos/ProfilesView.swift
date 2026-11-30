@@ -858,11 +858,13 @@ private struct ProfileRow<Drag: Gesture>: View {
         .padding(.trailing, 14)
         .padding(.vertical, 7)
         .background(
-            dragging
-                ? AnyShapeStyle(Color(nsColor: .controlBackgroundColor).opacity(0.95))
-                : hovering ? AnyShapeStyle(Color.primary.opacity(0.05)) : AnyShapeStyle(.clear)
+            // Lifted like a dragged entry in the profile editor: square, edge to edge.
+            Rectangle()
+                .fill(dragging
+                    ? AnyShapeStyle(Color(nsColor: .controlBackgroundColor).opacity(0.95))
+                    : hovering ? AnyShapeStyle(Color.primary.opacity(0.05)) : AnyShapeStyle(.clear))
+                .shadow(color: dragging ? Color.black.opacity(0.18) : .clear, radius: 4, y: 2)
         )
-        .shadow(color: dragging ? Color.black.opacity(0.18) : .clear, radius: 5, y: 2)
         .onHover { hovering = $0 }
         .contextMenu {
             Button("Edit \(title)", action: open)
