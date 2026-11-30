@@ -97,8 +97,11 @@ final class TrackpadDevices: @unchecked Sendable {
     static let shared = TrackpadDevices()
     let lock = NSLock()
     var entries: [Multitouch.Device: Entry] = [:]
-    /// Retains the devices of `entries`.
-    var list: CFArray?
+    /// Every device object opened so far, by its hardware ID, with the list
+    /// that retains it. A reopen uses the same object again: each new
+    /// object started keeps a thread of its own (MTDeviceStop would end it,
+    /// but after it no frames came again, macOS 27).
+    private var known: [UInt64: (device: Multitouch.Device, list: CFArray)] = [:]
     /// Gets every frame, with the device's entry (the lock held).
     var onFrame: ((Multitouch.Device, inout Entry, TouchFrame) -> Void)?
 
@@ -116,30 +119,39 @@ final class TrackpadDevices: @unchecked Sendable {
         return 0
     }
 
-    /// Opens every trackpad there is now (after closing the previous ones).
-    /// Returns how many.
+    /// Opens every trackpad there is now, with new recognizers, and lets go
+    /// of those gone. Returns how many.
     @discardableResult
     func open(recognizer: () -> GestureRecognizer?) -> Int {
         close()
         guard Multitouch.available, let list = Multitouch.createList?()?.takeRetainedValue() else { return 0 }
         var opened: [Multitouch.Device: Entry] = [:]
+        var present = Set<UInt64>()
         for index in 0..<CFArrayGetCount(list) {
             guard let raw = CFArrayGetValueAtIndex(list, index) else { continue }
-            let device = UnsafeMutableRawPointer(mutating: raw)
+            var device = UnsafeMutableRawPointer(mutating: raw)
+            var id: UInt64 = 0
+            _ = Multitouch.deviceID?(device, &id)
+            if let old = known[id] {
+                device = old.device
+            } else {
+                known[id] = (device, list)
+            }
+            present.insert(id)
             var width: Int32 = 0
             var height: Int32 = 0
             _ = Multitouch.dimensions?(device, &width, &height)
             guard width > 0, height > 0 else { continue }
-            var id: UInt64 = 0
-            _ = Multitouch.deviceID?(device, &id)
             opened[device] = Entry(
                 width: Double(width) / 100, height: Double(height) / 100, deviceID: id,
                 builtIn: Multitouch.builtIn?(device) ?? false, recognizer: recognizer())
         }
+        known = known.filter { present.contains($0.key) }
         lock.lock()
         entries = opened
-        self.list = list
         lock.unlock()
+        // Starting a started object again adds nothing, and after a wake it
+        // makes sure the frames come.
         for device in opened.keys {
             Multitouch.register?(device, Self.callback)
             _ = Multitouch.start?(device, 0)
@@ -152,14 +164,9 @@ final class TrackpadDevices: @unchecked Sendable {
         let devices = Array(entries.keys)
         entries = [:]
         lock.unlock()
-        // Only the callback goes: after MTDeviceStop no frames came again,
-        // not even to a later open (macOS 27), so the device stays started.
         for device in devices {
             Multitouch.unregister?(device, Self.callback)
         }
-        lock.lock()
-        list = nil
-        lock.unlock()
     }
 }
 
@@ -437,9 +444,7 @@ final class ScrollCapture: @unchecked Sendable {
     @MainActor
     func install() -> Bool {
         guard tap == nil else { return true }
-        // The scroll, and the gesture events (rotate 18, gesture 29, magnify
-        // 30, swipe 31), whose swipes navigate pages in some apps.
-        let mask = [CGEventType.scrollWheel.rawValue, 18, 29, 30, 31].reduce(CGEventMask(0)) { $0 | CGEventMask(1) << $1 }
+        let mask = CGEventMask(1) << CGEventType.scrollWheel.rawValue
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
             eventsOfInterest: mask,
@@ -465,7 +470,7 @@ final class ScrollCapture: @unchecked Sendable {
             momentum: event.getIntegerValueField(.scrollWheelEventMomentumPhase),
             dx: event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2),
             dy: event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
-        let kind = type == .scrollWheel ? "scroll" : NSEvent(cgEvent: event).map { "gesture \($0.type.rawValue)" } ?? "type \(type.rawValue)"
+        let kind = type == .scrollWheel ? "scroll" : "type \(type.rawValue)"
         let captured = capturing
         let result = decide(type: type, event: event)
         let outcome = result == nil ? "DROPPED" : event.getIntegerValueField(.scrollWheelEventScrollPhase) != before.phase ? "ENDED" : "passed"
@@ -478,14 +483,7 @@ final class ScrollCapture: @unchecked Sendable {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
-        if type != .scrollWheel {
-            if capturing, let gesture = NSEvent(cgEvent: event)?.type,
-               [.swipe, .magnify, .rotate, .smartMagnify].contains(gesture) {
-                return nil
-            }
-            return Unmanaged.passUnretained(event)
-        }
-        guard event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 else {
+        guard type == .scrollWheel, event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 else {
             return Unmanaged.passUnretained(event)
         }
         let phase = event.getIntegerValueField(.scrollWheelEventScrollPhase)
@@ -512,7 +510,9 @@ final class ScrollCapture: @unchecked Sendable {
             return dropMomentum ? nil : Unmanaged.passUnretained(event)
         }
         if phase == 1 || phase == 128 { dropMomentum = false }
-        if dropMomentum, phase != 1, phase != 128 { return nil }
+        // The rest of a trackpad scroll the capture cut; continuous events
+        // without a phase (smooth-scrolling mice, synthesized scrolls) pass.
+        if dropMomentum, phase != 0, phase != 1, phase != 128 { return nil }
         switch phase {
         case 1, 2: scrolling = true
         case 4, 8: scrolling = false
@@ -557,7 +557,7 @@ final class TrackpadGestures {
                 log.notice("frame \(frame.t) fingertips \(recognizer.fingerCount) contacts \(frame.contacts.filter(\.touching).count) phase \(String(describing: recognizer.phase), privacy: .public)")
             }
             let capturing = TrackpadDevices.anyCapturing(besides: recognizer) || recognizer.blocksScroll
-            if ScrollCapture.shared.capturing != capturing { ScrollCapture.shared.capturing = capturing }
+            ScrollCapture.shared.capturing = capturing
             guard !actions.isEmpty else { return }
             let deviceID = entry.deviceID
             let volumeStep = recognizer.tuning.volumeStep
@@ -620,6 +620,8 @@ final class TrackpadGestures {
         let tuning = self.tuning
         let model = self.model
         let count = TrackpadDevices.shared.open { GestureRecognizer(tuning: tuning, model: model) }
+        // A trackpad gone mid-gesture never sends the frame that ends it.
+        ScrollCapture.shared.capturing = false
         haptics.closeAll()
         log.info("trackpad gestures on \(count) trackpad(s), model \(model.source, privacy: .public)")
     }
