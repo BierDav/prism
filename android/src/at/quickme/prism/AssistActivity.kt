@@ -74,6 +74,8 @@ import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -857,15 +859,29 @@ private fun Assist(
         }
     }
 
+    /**
+     * New chat (+ in the strip): a new session is shown, and this one stays
+     * in the strip (its own session, going on in the background while it
+     * still answers), where a tap brings it back.
+     */
+    fun newChat() {
+        if (session.transcript.isEmpty || sending) return
+        at.quickme.prism.assistant.AssistantMemory(context).forget()
+        showSession(AssistantSession(context, capture, resume = false))
+    }
+
     // The chat before this one, for its chip: not while it is the one shown.
     val last = remember(session, session.transcript.isEmpty, session.conversationId) {
         at.quickme.prism.assistant.AssistantMemory(context).last()
     }?.takeIf { it.first != session.conversationId && session.configured }
+    // Every device's chats, for the recent-chats strip (those of the last 15 minutes).
+    var storedChats by remember { mutableStateOf<List<at.quickme.prism.assistant.RecentChats.Stored>>(emptyList()) }
     // Every chat kept on the phone (each opens from it), in the background.
     LaunchedEffect(Unit) {
         if (!session.configured) return@LaunchedEffect
         try {
             val stored = PrismApi.call(context) { assistantConversations() }
+            storedChats = stored.map { at.quickme.prism.assistant.RecentChats.Stored(it.id, it.title, it.createdAt, it.updatedAt) }
             ConversationStore.keepAll(context, stored.map { it.id })
         } catch (e: PrismError) {
             android.util.Log.i("PrismAssist", "chats not kept now: ${e.message}")
@@ -873,6 +889,32 @@ private fun Assist(
     }
     // Its chip opens it at once: loaded ahead (the replica can take seconds).
     LaunchedEffect(last?.first) { last?.first?.let { ConversationStore.prefetch(context, it) } }
+
+    // The recent-chats strip: this phone's sessions and every device's
+    // stored chats of the last 15 minutes, each with its label.
+    val recent = at.quickme.prism.assistant.RecentChats.pick(
+        live = AssistantSession.all().filter { !it.transcript.isEmpty }.map {
+            at.quickme.prism.assistant.RecentChats.Live(
+                it.conversationId, at.quickme.prism.assistant.core.Conversations.title(it.transcript).orEmpty(),
+                it.startedAt, it.activeAt, it.running,
+            )
+        },
+        stored = storedChats,
+        shown = session.conversationId.takeIf { !session.transcript.isEmpty },
+        nowSeconds = System.currentTimeMillis() / 1000,
+    )
+    val stripChats = recent.map { at.quickme.prism.assistant.RecentChat(it.id, at.quickme.prism.assistant.ChatLabeler.label(context, it.id), it.running, it.createdAt) }
+    // Chats without a label (another device's, or one whose labeling failed)
+    // get one, asked again each minute until they have it; each opens at once.
+    LaunchedEffect(recent.map { it.id }) {
+        recent.filter { AssistantSession.live(it.id) == null }.forEach { ConversationStore.prefetch(context, it.id) }
+        while (true) {
+            val missing = recent.filter { at.quickme.prism.assistant.ChatLabeler.label(context, it.id) == null }
+            if (missing.isEmpty()) break
+            missing.forEach { at.quickme.prism.assistant.ChatLabeler.ensure(context, it.id, it.request) }
+            delay(61_000)
+        }
+    }
 
     LaunchedEffect(text) { memory.saveDraft(text) }
 
@@ -1134,6 +1176,14 @@ private fun Assist(
     // starts the blend in the very frame [full] changes).
     val haloRoundStart = remember { LongArray(1) }
     val haloDrawnFull = remember { arrayOfNulls<Boolean>(1) }
+    // How long that blend takes and on what curve: the full screen's, or
+    // a chat's closing (with the margin and the room above the card).
+    val haloRoundMs = remember { IntArray(1) { HALO_EASE_MS } }
+    val haloRoundEase = remember { arrayOf<androidx.compose.animation.core.Easing>(EmphasizedEasing) }
+    // Whether an answer shows, as composed (set below, read as the halo
+    // draws in the same frame), and as the halo last drew.
+    val haloAnswering = remember { BooleanArray(1) }
+    val haloDrawnAnswering = remember { arrayOfNulls<Boolean>(1) }
     // Whether one of the overlay's fields has the focus, and whether the
     // keyboard came up for one (followed down to the end): the keyboard is
     // then the overlay's own, not the app's beneath it.
@@ -1182,8 +1232,23 @@ private fun Assist(
                         if (haloDrawnFull[0] != null) {
                             haloRoundFrom[0] = haloRoundLast[0]
                             haloRoundStart[0] = android.os.SystemClock.uptimeMillis()
+                            haloRoundMs[0] = HALO_EASE_MS
+                            haloRoundEase[0] = EmphasizedEasing
                         }
                         haloDrawnFull[0] = full
+                    }
+                    // A chat closing: from round the composer as a whole back
+                    // to round the card, as the panel sinks and the room above
+                    // closes, on the margin's time and curve (it went at once).
+                    val answeringNow = haloAnswering[0]
+                    if (haloDrawnAnswering[0] != answeringNow) {
+                        if (haloDrawnAnswering[0] == true && !full && !reducedMotion) {
+                            haloRoundFrom[0] = haloRoundLast[0]
+                            haloRoundStart[0] = android.os.SystemClock.uptimeMillis()
+                            haloRoundMs[0] = CLOSE_MS
+                            haloRoundEase[0] = MarginEasing
+                        }
+                        haloDrawnAnswering[0] = answeringNow
                     }
                     val roundFrom = haloRoundFrom[0]
                     // Into the full screen the chat grows from the card over all
@@ -1198,7 +1263,7 @@ private fun Assist(
                         )
                         else -> androidx.compose.ui.geometry.lerp(
                             roundFrom, live,
-                            EmphasizedEasing.transform(((android.os.SystemClock.uptimeMillis() - haloRoundStart[0]) / HALO_EASE_MS.toFloat()).coerceIn(0f, 1f)),
+                            haloRoundEase[0].transform(((android.os.SystemClock.uptimeMillis() - haloRoundStart[0]) / haloRoundMs[0].toFloat()).coerceIn(0f, 1f)),
                         )
                     }
                     if (!round.isEmpty) haloRoundLast[0] = round
@@ -1241,10 +1306,22 @@ private fun Assist(
         // page, 16 dp from the sides) or the keyboard is up, and sits back in
         // its margins otherwise.
         val answering = following || chatting
+        haloAnswering[0] = answering
+        // The halo's blend as a chat closes (above) wants a frame each frame.
+        val haloWasAnswering = remember { BooleanArray(1) }
+        LaunchedEffect(answering) {
+            val closed = haloWasAnswering[0] && !answering
+            haloWasAnswering[0] = answering
+            if (!closed || full || reducedMotion) return@LaunchedEffect
+            val start = android.os.SystemClock.uptimeMillis()
+            while (android.os.SystemClock.uptimeMillis() - start < CLOSE_MS + 32) withFrameMillis { haloTick = it }
+            haloRoundFrom[0] = null
+            haloTick = 0L
+        }
         val side = sideMargin(LocalConfiguration.current.screenWidthDp)
         val box = wideBox(LocalConfiguration.current.screenWidthDp)
         val marginSpec: FiniteAnimationSpec<androidx.compose.ui.unit.Dp> =
-            if (reducedMotion) snap() else tween(350, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f))
+            if (reducedMotion) snap() else tween(CLOSE_MS, easing = MarginEasing)
         // How far the keyboard is up (0..1), frame by frame with its own
         // animation: the card widens as it rises and narrows as it goes.
         val density = LocalDensity.current
@@ -1352,77 +1429,105 @@ private fun Assist(
         // The chat in the panel, as it is now; a panel that leaves keeps what
         // it showed (New chat empties the session before it has gone).
         val shownChat = if (chatting) ShownChat(session.conversationId, session.transcript, session.running, session) else null
-        val above = Above(shownChat, last)
+        val above = Above(shownChat, null)
+        val strip: @Composable () -> Unit = {
+            at.quickme.prism.assistant.RecentChatsStrip(
+                chats = stripChats,
+                shown = session.conversationId.takeIf { !session.transcript.isEmpty },
+                // The chat shown, tapped again, closes: the field then starts a new one.
+                onOpen = { id -> if (id == session.conversationId && !session.transcript.isEmpty) newChat() else openChat(id) },
+            )
+        }
         val selectors: @Composable () -> Unit = {
-            // A chat's panel and its chip (the last chat's) are one element:
-            // New chat shrinks the panel into the chip that now offers it, the
-            // chip grows into its panel, and from one chat to another both at
-            // once. Each side keeps what it showed (its own last chat) while
-            // it goes. The room above the card grows or shrinks with the
-            // morph, both sides kept at its bottom: what goes stays where it
-            // was, and what is in the shared containers is where it ends up
-            // (pinned) as only their edges move.
-            SharedTransitionLayout(Modifier.fillMaxWidth()) {
-                AnimatedContent(
-                    targetState = above,
+            // The recent chats stay where they are while the panel below
+            // changes: a chat that opens rises out of the composer and sinks
+            // back into it when it closes (its chip tapped again), and from
+            // one chat to another the panel stays, takes the next one's size
+            // and the chats cross-fade in it.
+            val stripShown = session.configured && (above.chat != null || (!following && stripChats.isNotEmpty()))
+            // What is above the card is laid out at the margin it is going to;
+            // the chips follow the card's margin as it moves instead, so they
+            // slide to the new one (wider with a chat, back in Gemini's
+            // margins without).
+            if (stripShown) Box(Modifier.fillMaxWidth().atMargin(targetMargin - margin).chipEnter(0)) { strip() }
+            val chatSwitch = androidx.compose.animation.core.updateTransition(above, label = "chat")
+            // From one chat to another, one panel: its background is drawn here,
+            // under the chats, as it takes the next one's size, and the chats
+            // cross-fade in it (their own backgrounds hidden meanwhile).
+            val switching = !reducedMotion && chatSwitch.currentState.chat != null &&
+                chatSwitch.targetState.chat != null && chatSwitch.currentState.chat?.id != chatSwitch.targetState.chat?.id
+            SharedTransitionLayout(Modifier.fillMaxWidth()) { Box(Modifier.fillMaxWidth()) {
+                if (switching) Box(
+                    Modifier.matchParentSize().padding(bottom = 8.dp)
+                        .geminiChip(if (dark) Color.Black else Color.White, geminiPalette(), dark, SwitchPanelRadius),
+                )
+                chatSwitch.AnimatedContent(
+                    modifier = if (switching) Modifier.graphicsLayer { shape = androidx.compose.foundation.shape.RoundedCornerShape(SwitchPanelRadius); clip = true } else Modifier,
                     contentKey = { it.chat?.id },
                     contentAlignment = Alignment.BottomCenter,
                     transitionSpec = {
-                        (EnterTransition.None togetherWith ExitTransition.None)
-                            .using(
+                        val from = initialState.chat?.id
+                        val to = targetState.chat?.id
+                        val sideways = !reducedMotion && from != null && from != to
+                        val opens = !reducedMotion && from == null && to != null
+                        if (opens) {
+                            // Out of the composer (the panel's [risen], below), the
+                            // room above opening ahead of it, so the chips above are
+                            // already out of its way as it rises.
+                            (EnterTransition.None togetherWith ExitTransition.None) using
+                                androidx.compose.animation.SizeTransform(clip = false) { _, _ -> spring(0.9f, 700f) }
+                        } else if (!sideways) {
+                            (EnterTransition.None togetherWith ExitTransition.None).using(
                                 androidx.compose.animation.SizeTransform(clip = false) { _, _ ->
                                     if (reducedMotion) snap() else tween(MORPH_MS, easing = EmphasizedEasing)
                                 },
                             )
+                        } else if (to == null) {
+                            // Closed: the opening backwards (the panel's [risen]
+                            // back to 0). The room above closes in step with the
+                            // margin (same time and curve), so the chips go down
+                            // and out to Gemini's margins together, not one then
+                            // the other.
+                            (EnterTransition.None togetherWith ExitTransition.KeepUntilTransitionsFinished) using
+                                androidx.compose.animation.SizeTransform(clip = false) { _, _ -> tween(CLOSE_MS, easing = MarginEasing) }
+                        } else {
+                            // From one chat to another: the chats cross-fade in one
+                            // panel that takes the next one's size (above).
+                            fadeIn(tween(SWITCH_FADE_MS, SWITCH_FADE_MS / 4, LinearEasing)) togetherWith
+                                fadeOut(tween(SWITCH_FADE_MS * 3 / 4, 0, LinearEasing)) using
+                                androidx.compose.animation.SizeTransform(clip = true) { _, _ -> PanelResize }
+                        }
                     },
-                    label = "chat",
                 ) { state ->
+                    // A chat opening rises out of the composer, and closing goes
+                    // back the same way: one spring from 0 (in the composer) to 1
+                    // (in place) and back, moving it, growing it from its bottom
+                    // edge and fading it in late (out early).
+                    val risesOrSinks = !reducedMotion && (chatSwitch.currentState.chat == null) != (chatSwitch.targetState.chat == null)
+                    val risen by transition.animateFloat(transitionSpec = { spring(0.8f, 320f) }, label = "risen") {
+                        if (it == androidx.compose.animation.EnterExitState.Visible || !risesOrSinks) 1f else 0f
+                    }
+                    val rise = Modifier.graphicsLayer {
+                        val p = risen
+                        if (p < 1f) {
+                            val q = p.coerceIn(0f, 1f)
+                            alpha = q * q * q * q
+                            translationY = (1f - q) * size.height / 3f
+                            transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f)
+                            scaleX = 0.9f + 0.1f * q
+                            scaleY = scaleX
+                        }
+                    }
+                    val panelMorph = if (!switching) at.quickme.prism.assistant.Morph.None
+                    else at.quickme.prism.assistant.Morph(background = Modifier.graphicsLayer { alpha = 0f })
                     val shown = state.chat
-                    val morphBounds: FiniteAnimationSpec<androidx.compose.ui.geometry.Rect> =
-                        if (reducedMotion) snap() else tween(MORPH_MS, easing = EmphasizedEasing)
                     // What is shown now (or arrives), not what goes.
                     val now = shown?.id == above.chat?.id
-                    val gone = if (reducedMotion) ExitTransition.None else fadeOut(tween(MORPH_MS / 3, 0, LinearEasing))
-                    val stay = if (reducedMotion) ExitTransition.None else fadeOut(tween(MORPH_MS), targetAlpha = 1f)
-                    // One container (both ends are Gemini's black or white
-                    // chip): the end that arrives lies beneath, its background
-                    // there at once; the end that leaves lies on it, its
-                    // background gone at once, so what it showed stays visible
-                    // where it was and fades over the first third while what
-                    // arrives fades in beneath it. Both are cut to the same
-                    // moving edges. One that becomes nothing fades as a whole.
-                    @Composable
-                    fun morph(id: String): at.quickme.prism.assistant.Morph {
-                        val alone = !now && above.chat?.id != id && above.last?.first != id
-                        val leave = if (alone) gone else stay
-                        val instant = if (reducedMotion) ExitTransition.None else fadeOut(tween(16, 0, LinearEasing))
-                        return at.quickme.prism.assistant.Morph(
-                            container = Modifier.sharedBounds(
-                                rememberSharedContentState("chat:$id"),
-                                this@AnimatedContent,
-                                enter = EnterTransition.None,
-                                exit = leave,
-                                boundsTransform = { _, _ -> morphBounds },
-                                resizeMode = SharedTransitionScope.ResizeMode.RemeasureToBounds,
-                                zIndexInOverlay = if (now) 0f else 1f,
-                                clipInOverlayDuringTransition = OverlayClip(androidx.compose.foundation.shape.RoundedCornerShape(28.dp)),
-                            ),
-                            background = Modifier.animateEnterExit(
-                                enter = EnterTransition.None,
-                                exit = if (alone) gone else instant,
-                            ),
-                            content = Modifier.pinned(this@SharedTransitionLayout).animateEnterExit(
-                                enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(MORPH_MS * 3 / 5, MORPH_MS / 5, LinearEasing)),
-                                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(MORPH_MS / 3, 0, LinearEasing)),
-                            ),
-                        )
-                    }
                     // What has no counterpart fades: in late, out early.
                     val rest = if (reducedMotion) Modifier else Modifier.animateEnterExit(
                         fadeIn(tween(MORPH_MS / 2, MORPH_MS / 2, LinearEasing)), fadeOut(tween(MORPH_MS / 3, 0, LinearEasing)),
                     )
                     val lastChat = state.last
-                    val lastMorph = if (lastChat != null) morph(lastChat.first) else at.quickme.prism.assistant.Morph.None
                     if (shown != null) {
                         AssistantTranscript(
                             transcript = shown.transcript,
@@ -1432,21 +1537,18 @@ private fun Assist(
                             onAction = act,
                             lastChat = lastChat?.second,
                             onLastChat = { lastChat?.let { openChat(it.first) } },
+                            controls = {},
                             banner = { if (now) ErrorSnackbar(error, ::dismissError, Modifier.padding(bottom = 12.dp)) },
-                            panelMorph = morph(shown.id),
-                            lastChatMorph = lastMorph,
                             newChatModifier = rest,
+                            panelMorph = panelMorph,
                             host = shown.session.surfaces,
-                            modifier = Modifier.fillMaxWidth().chipEnter(0),
+                            // A chat going keeps the width it had (not the next margin's).
+                            modifier = Modifier.fillMaxWidth().keepWidth(transition.targetState == androidx.compose.animation.EnterExitState.PostExit).then(rise).chipEnter(0),
                         )
                     } else if (!following) {
-                        if (!session.configured) NotSetUp(Modifier.chipEnter(0).then(rest))
-                        // Gemini's chip above its card: here, the last chat.
-                        else if (lastChat != null) at.quickme.prism.assistant.AssistControls(
-                            lastChat = lastChat.second, onLastChat = { openChat(lastChat.first) }, onNew = null,
-                            modifier = Modifier.chipEnter(0),
-                            lastChatMorph = lastMorph,
-                        )
+                        // Gemini's chips above its card are the recent chats, above (stripShown).
+                        // Full width with no height, so a chat that opens grows only upwards.
+                        if (!session.configured) NotSetUp(Modifier.chipEnter(0).then(rest)) else Box(Modifier.fillMaxWidth())
                     } else AgentConversation(
                         title = agentTitle.ifEmpty { activity?.agent?.title?.takeIf { it.isNotEmpty() } ?: "Agent" },
                         activity = activity,
@@ -1459,7 +1561,7 @@ private fun Assist(
                         modifier = Modifier.fillMaxWidth().chipEnter(0).then(rest),
                     )
                 }
-            }
+            } }
         }
         val transition: FiniteAnimationSpec<androidx.compose.ui.geometry.Rect> =
             if (reducedMotion) snap() else tween(FULL_MS, easing = EmphasizedEasing)
@@ -1792,6 +1894,10 @@ private const val FULL_MS = 500
 /** The halo's part round the panel coming or going (ms). */
 private const val HALO_EASE_MS = 300
 
+/** The card's margin as it moves, and a chat's closing in step with it (the room above, the halo). */
+private const val CLOSE_MS = 350
+private val MarginEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+
 
 /**
  * Laid out [extra] wider at each side than it is given (centred): at the
@@ -1806,6 +1912,26 @@ private fun Modifier.atMargin(extra: androidx.compose.ui.unit.Dp): Modifier = la
     val w = (constraints.maxWidth + more).coerceAtLeast(0)
     val p = measurable.measure(constraints.copy(minWidth = w, maxWidth = w))
     layout(constraints.maxWidth, p.height) { p.place(-more / 2, 0) }
+}
+
+/**
+ * While [hold], laid out at the width it last had otherwise (centred, as
+ * much wider or narrower than it is given): what goes keeps its width.
+ */
+@Composable
+private fun Modifier.keepWidth(hold: Boolean): Modifier {
+    val last = remember { intArrayOf(0) }
+    return layout { measurable, constraints ->
+        val held = last[0]
+        if (!hold || held == 0 || !constraints.hasBoundedWidth) {
+            val p = measurable.measure(constraints)
+            if (!hold) last[0] = p.width
+            return@layout layout(p.width, p.height) { p.place(0, 0) }
+        }
+        val p = measurable.measure(constraints.copy(minWidth = held, maxWidth = held))
+        val w = constraints.maxWidth
+        layout(w, p.height) { p.place((w - held) / 2, 0) }
+    }
 }
 
 /** A chat's panel and its chip morphing into each other (ms). */
@@ -1831,28 +1957,6 @@ internal class ComposerParts(
 ) {
     companion object {
         val None = ComposerParts()
-    }
-}
-
-/**
- * Laid out as and where it ends up (its lookahead) whatever its container
- * does meanwhile: in a shared container only the edges move, what is in it
- * stays put.
- */
-private fun Modifier.pinned(scope: androidx.compose.ui.layout.LookaheadScope): Modifier = with(scope) {
-    approachLayout(
-        isMeasurementApproachInProgress = { true },
-        isPlacementApproachInProgress = { true },
-    ) { measurable, constraints ->
-        val p = measurable.measure(Constraints.fixed(lookaheadSize.width, lookaheadSize.height))
-        layout(p.width.coerceIn(constraints.minWidth, constraints.maxWidth), p.height.coerceIn(constraints.minHeight, constraints.maxHeight)) {
-            val c = coordinates
-            if (c == null) p.place(0, 0) else {
-                val target = lookaheadScopeCoordinates.localLookaheadPositionOf(c)
-                val current = lookaheadScopeCoordinates.localPositionOf(c, Offset.Zero)
-                p.place((target.x - current.x).roundToInt(), (target.y - current.y).roundToInt())
-            }
-        }
     }
 }
 
@@ -2493,3 +2597,8 @@ internal fun ErrorSnackbar(error: String?, onDismiss: () -> Unit, modifier: Modi
 private const val SNACKBAR_MS = 4000
 private const val SNACKBAR_LONG_MS = 10_000
 private const val SNACKBAR_LONG_CHARS = 80
+
+/** Switching chats: how long the chats cross-fade, how the panel (and the room above it) takes the next one's size, its corners meanwhile (TranscriptView's PanelRadius). */
+private const val SWITCH_FADE_MS = 240
+private val PanelResize = spring(0.85f, 320f, androidx.compose.ui.unit.IntSize.VisibilityThreshold)
+private val SwitchPanelRadius = 28.dp

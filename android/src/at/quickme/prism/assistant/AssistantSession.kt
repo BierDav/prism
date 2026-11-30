@@ -98,6 +98,11 @@ class AssistantSession(
     var conversationId: String = (if (resume) memory.conversation() else null) ?: Conversations.newId()
         private set
     private var createdAt: Long = (if (resume) memory.createdAt() else 0L).takeIf { it > 0 } ?: nowSeconds()
+    /** When the conversation began, Unix s. */
+    val startedAt: Long get() = createdAt
+    /** When it last changed here, Unix s (the recent-chats strip keeps it 15 minutes). */
+    var activeAt: Long = nowSeconds()
+        private set
     /** The stored revision it was loaded at, which its first save builds on (ConversationStore keeps the later ones). */
     private var revision = 0L
 
@@ -127,7 +132,7 @@ class AssistantSession(
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
             tools = phoneTools(context, capture) + matrixTools(m) + mailTools(app) + t3Tools(app) + webTools(app) +
-                waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app) + browserTools(app) { context } + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }),
+                waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app) + browserTools(app) { context } + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null }),
             systemPrompt = {
                 SystemPrompt.build(
                     SystemPrompt.Context(
@@ -273,6 +278,9 @@ class AssistantSession(
 
     private fun apply(e: Event) {
         transcript = transcript.after(e)
+        activeAt = nowSeconds()
+        // The owner said what it is about: the strip's label (once per chat).
+        if (e is Event.Said) ChatLabeler.ensure(app, conversationId, transcript)
         if (e is Event.ToolFinished && e.card is HandoffCard && !e.failed) {
             transcript.latestHandoff()?.let { (id, card) -> onHandoff(id, card) }
         }
@@ -472,6 +480,7 @@ class AssistantSession(
         val old = conversationId
         conversationId = s.id
         createdAt = s.createdAt
+        activeAt = s.updatedAt.takeIf { it > 0 } ?: activeAt
         revision = s.revision
         transcript = Conversations.transcript(s.entries.map { it.id to it.body })
         history = Harness.decodeEach(s.history)
@@ -504,6 +513,7 @@ class AssistantSession(
         storing?.cancel()
         turn?.cancel()
         val old = conversationId
+        ChatLabeler.forget(app, old)
         transcript = Transcript()
         history = emptyList()
         notes.clear()
@@ -521,10 +531,13 @@ class AssistantSession(
         // Sessions no screen uses and that don't run make way, the oldest first.
         val idle = live.entries.filter { (_, s) -> s.attached == 0 && !s.running && s !== this }
         idle.take((live.size - LIVE_SESSIONS).coerceAtLeast(0)).forEach { live.remove(it.key) }
+        liveChanged.intValue++
     }
 
     private fun save() {
-        memory.save(transcript, history, conversationId, createdAt)
+        // Only the chat a screen shows is the one to resume: one answering
+        // in the background (another opened from the strip) leaves it.
+        if (attached > 0) memory.save(transcript, history, conversationId, createdAt)
         store()
     }
 
@@ -582,6 +595,15 @@ class AssistantSession(
 
         /** The session holding conversation [id] now, if one does. */
         fun live(id: String): AssistantSession? = synchronized(live) { live[id] }
+
+        /** Changes when a session takes or leaves a conversation (Compose state: the strip reads [all]). */
+        private val liveChanged = androidx.compose.runtime.mutableIntStateOf(0)
+
+        /** Every session holding a conversation in this process. */
+        fun all(): List<AssistantSession> {
+            liveChanged.intValue
+            return synchronized(live) { live.values.toList() }
+        }
 
         /** The overlay's session: the one holding its conversation already (the history screen's), or one resuming it. */
         fun forOverlay(c: Context, capture: ScreenCapture): AssistantSession {

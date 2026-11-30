@@ -144,6 +144,8 @@ object ShowUi {
         existing: (String) -> Surface?,
         newId: () -> String = { "s" + System.currentTimeMillis().toString(36) },
         taken: (String) -> Boolean = { false },
+        /** Whether a tool's card has the name a ToolResult gives (Transcript.cardEntry). */
+        card: (String) -> Boolean = { true },
     ): UiChange {
         val list: List<JsonElement> = when (val m = args["messages"]) {
             is JsonArray -> m
@@ -183,6 +185,10 @@ object ShowUi {
         }
         for (s in listOfNotNull(created) + updated.values) {
             PrismCatalog.validate(s).forEach { errors += "surface \"${s.surfaceId}\": $it" }
+            for (c in s.components) if (c.str("component") == PrismCatalog.TOOL_RESULT) {
+                val ref = c.str("call") ?: continue
+                if (!card(ref)) errors += "surface \"${s.surfaceId}\": \"${c.str("id")}\" (ToolResult): no tool's card \"$ref\" in this chat; use the name a tool's result gave"
+            }
             val size = UiMessage.encode(UiMessage.Create(s)).toString().encodeToByteArray().size
             if (size > MAX_BYTES) errors += "surface \"${s.surfaceId}\" is too large ($size bytes, at most $MAX_BYTES)"
         }

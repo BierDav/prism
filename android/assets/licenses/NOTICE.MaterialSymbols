@@ -1,0 +1,14 @@
+Prism for Android draws the icons of its assistant's recent-chats strip
+with Material Symbols (Rounded).
+
+Material Symbols (Rounded)
+  https://github.com/google/material-design-icons,
+  commit 10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7,
+  variablefont/MaterialSymbolsRounded[FILL,GRAD,opsz,wght].ttf
+  Copyright Google LLC
+  Licensed under the Apache License, Version 2.0 (LICENSE.MaterialSymbols)
+
+  Changed: android/res/font/material_symbols_rounded.ttf is one static
+  instance of it (FILL 0, GRAD 0, opsz 20, wght 400; fontTools' instancer).
+  android/assets/material_symbols.txt lists the icon names the Rounded
+  family has, from fonts.google.com/metadata/icons.

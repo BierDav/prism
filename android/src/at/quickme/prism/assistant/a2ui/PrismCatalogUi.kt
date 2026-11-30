@@ -128,6 +128,8 @@ import at.quickme.prism.assistant.MarkdownText
 import at.quickme.prism.assistant.core.A2ui
 import at.quickme.prism.assistant.core.Card
 import at.quickme.prism.assistant.core.PrismCatalog
+import at.quickme.prism.assistant.core.Transcript
+import androidx.compose.runtime.collectAsState
 import at.quickme.prism.assistant.core.UiAction
 import at.quickme.prism.ui.PrismIcons
 import java.text.DateFormat
@@ -159,7 +161,7 @@ fun prismCatalog(context: Context): A2uiCatalog {
     )
     return A2uiCatalog(
         catalogId = PrismCatalog.ID,
-        components = basic.components + PrismCatalog.cards.map(::CardComponent),
+        components = basic.components + PrismCatalog.cards.map(::CardComponent) + ToolResultComponent,
         // Only functions that compute: openUrl would make the phone act from a surface the model wrote.
         functions = A2uiFunctionCollection(basic.toA2uiCatalog().functions.filter { it.definition.name in PrismCatalog.FUNCTIONS }),
     )
@@ -199,6 +201,32 @@ private class CardComponent(spec: PrismCatalog.Spec) : A2uiComponent {
         Box(modifier) {
             CardView(card) { event, context -> dispatchAction(mapOf("event" to mapOf("name" to event, "context" to context))) }
         }
+    }
+}
+
+/**
+ * A tool's own card in a surface the model composed (show_ui's ToolResult):
+ * the card's surface, drawn as the tool made it, by the name the model was
+ * given (Transcript.cardRef). Its buttons are the card's and act on the phone
+ * (their events name the card's surface, not this one). Nothing while the
+ * renderer doesn't have it.
+ */
+private object ToolResultComponent : A2uiComponent {
+    private val call: DynamicA2uiProperty<Any> = A2uiProperty.dynamicValue("call", true)
+    override val name: String = PrismCatalog.TOOL_RESULT
+    override val description: String = PrismCatalog.toolResult.description
+    override val properties: List<A2uiProperty<*>> = listOf(call, A2uiProperty.dynamicValue("accessibility"), A2uiBasicCatalogV1.WeightProperty)
+
+    @Composable
+    override fun A2uiComponentScope.isReady(properties: A2uiComponentProperties): Boolean = properties.bind(call) != null
+
+    @Composable
+    override fun A2uiComponentScope.Content(properties: A2uiComponentProperties, modifier: Modifier) {
+        val ref = properties.bind(call)?.toString()?.trim() ?: return
+        val host = LocalSurfaceHost.current ?: return
+        val active by host.surfaces.collectAsState()
+        val card = active.lastOrNull { it.id.startsWith(Transcript.TOOL_SURFACE) && Transcript.cardRef(it.id) == ref } ?: return
+        A2uiSurface(host, card.id, modifier)
     }
 }
 

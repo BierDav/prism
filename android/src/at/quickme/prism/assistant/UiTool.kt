@@ -20,9 +20,10 @@ import at.quickme.prism.assistant.core.UiError
 
 /**
  * show_ui; [shown] is the model's own surface with that surfaceId, if any,
- * and [taken] says whether a tool's card has it (show_ui can't touch those).
+ * [taken] says whether a tool's card has it (show_ui can't touch those), and
+ * [card] whether a tool's card has the name a ToolResult gives.
  */
-internal fun uiTools(shown: (String) -> Surface?, taken: (String) -> Boolean): List<AssistantTool> = listOf(
+internal fun uiTools(shown: (String) -> Surface?, taken: (String) -> Boolean, card: (String) -> Boolean): List<AssistantTool> = listOf(
     object : AssistantTool(
         Tools.SHOW_UI,
         "Show the owner an interactive surface in the chat (A2UI v1.0, catalog ${PrismCatalog.ID}) when tapping beats typing: " +
@@ -43,7 +44,7 @@ internal fun uiTools(shown: (String) -> Surface?, taken: (String) -> Boolean): L
     ) {
         override suspend fun run(args: Args): ToolOutput {
             val change = try {
-                ShowUi.plan(args.json, shown, taken = taken)
+                ShowUi.plan(args.json, shown, taken = taken, card = card)
             } catch (e: UiError) {
                 throw ToolArgumentException(e.message ?: "The surface wasn't shown.")
             }
