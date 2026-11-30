@@ -23,14 +23,22 @@ import kotlinx.serialization.json.longOrNull
 
 object GmNumbers {
     /**
-     * Country calling codes for national numbers with a trunk prefix 0, when
-     * Android's own formatter (libphonenumber, PhoneNumberUtils) gives none:
-     * the owner's countries and their neighbours.
+     * Country calling codes for national numbers with the trunk prefix 0,
+     * when Android's own formatter (libphonenumber, PhoneNumberUtils) gives
+     * none: the owner's countries and their neighbours whose trunk prefix is
+     * a single 0 that E.164 drops. Not Hungary (trunk prefix 06), Italy (the
+     * 0 stays), Liechtenstein and Czechia (no trunk prefix): libphonenumber
+     * handles those.
      */
     private val TRUNK_ZERO = mapOf(
-        "at" to "43", "de" to "49", "ch" to "41", "li" to "423", "it" to "39", "si" to "386", "hr" to "385",
-        "hu" to "36", "sk" to "421", "cz" to "420", "gb" to "44", "fr" to "33", "nl" to "31", "be" to "32",
+        "at" to "43", "de" to "49", "ch" to "41", "si" to "386", "hr" to "385",
+        "sk" to "421", "gb" to "44", "fr" to "33", "nl" to "31", "be" to "32",
     )
+
+    /** `(0)` between the country code and the number (`+43 (0)664 …`): the trunk prefix, which E.164 drops. */
+    private val TRUNK_IN_PARENS = Regex("""\(\s*0\s*\)""")
+
+    private fun Char.ascii() = this in '0'..'9'
 
     /**
      * [raw] in E.164 (`+4366…`), or null if it can't be normalised (short
@@ -40,12 +48,15 @@ object GmNumbers {
      * for numbers without + or 00.
      */
     fun e164(raw: String, iso: String?, national: ((String, String) -> String?)? = null): String? {
-        val t = raw.trim()
+        var t = raw.trim()
         if (t.isEmpty()) return null
-        if (t.any { !(it.isDigit() || it in " +-()./ ") }) return null
+        // ASCII digits only: other scripts' digits aren't dialled as such.
+        if (t.any { !(it.ascii() || it in " +-()./\u00a0") }) return null
+        val international = t.startsWith("+") || t.filter { it.ascii() }.startsWith("00")
+        if (international) t = t.replace(TRUNK_IN_PARENS, "")
         val plus = t.startsWith("+")
-        val digits = t.filter { it.isDigit() }
-        if (plus || digits.startsWith("00")) {
+        val digits = t.filter { it.ascii() }
+        if (international) {
             val d = if (plus) digits else digits.drop(2)
             return if (d.length in 8..15 && !d.startsWith("0")) "+$d" else null
         }
@@ -58,13 +69,11 @@ object GmNumbers {
             } catch (e: RuntimeException) {
                 null
             }
-            if (v != null && v.startsWith("+") && v.drop(1).all { it.isDigit() } && v.length in 9..16) return v
+            if (v != null && v.startsWith("+") && v.drop(1).all { it.ascii() } && v.length in 9..16) return v
         }
         val cc = TRUNK_ZERO[country] ?: return null
         if (!digits.startsWith("0") || digits.startsWith("00")) return null
-        // Italy keeps its leading 0 after the country code.
-        val rest = if (country == "it") digits else digits.drop(1)
-        val full = cc + rest
+        val full = cc + digits.drop(1)
         return if (full.length in 8..15) "+$full" else null
     }
 
@@ -243,6 +252,30 @@ class GmMessageWatch(var lastSms: Long, var lastMms: Long, private val holdMs: L
 
     /** When a held row is due to go out as pending, or null. */
     fun nextDue(): Long? = held.values.minOrNull()?.plus(holdMs)
+
+    /**
+     * The held rows as text, to keep with [lastSms] and [lastMms] across a
+     * restart (`sms:13:1795000000000,mms:6:…`: kind, id, held since): a row
+     * counted as seen but not yet sent would otherwise be lost.
+     */
+    fun heldState(): String = held.entries.joinToString(",") { "${it.key.first}:${it.key.second}:${it.value}" }
+
+    /** Takes back what [heldState] gave; entries it can't read are skipped, [MAX_HELD] at most. */
+    fun restoreHeld(state: String) {
+        for (part in state.split(',')) {
+            val f = part.split(':')
+            if (f.size != 3 || (f[0] != "sms" && f[0] != "mms")) continue
+            val id = f[1].toLongOrNull() ?: continue
+            val since = f[2].toLongOrNull() ?: continue
+            if (held.size >= MAX_HELD) break
+            if (id <= last(f[0])) held[f[0] to id] = since
+        }
+    }
+
+    companion object {
+        /** Held rows kept across a restart: more can't be pending at once in practice. */
+        const val MAX_HELD = 200
+    }
 }
 
 /** The health of Google Messages as `health` reports it; null: unknown. */
@@ -347,10 +380,17 @@ object GmMessages {
 /**
  * What Prism does on the bridge's `state` (docs/gmessages-bridge.md): one
  * notification for the bridge, replaced by each state's; the error's only
- * once it has lasted [errorAfter] seconds. Times are Unix seconds. [state]
- * and [since] are kept across restarts by the app.
+ * once it has lasted [errorAfter] seconds. Times are Unix seconds. [state],
+ * [since], [detail] and [shown] (the error's notification went out) are kept
+ * across restarts by the app, which calls [check] after restoring them.
  */
-class GmBridgeState(var state: String = "", var since: Long = 0, var detail: String = "", private val errorAfter: Long = 15 * 60) {
+class GmBridgeState(
+    var state: String = "",
+    var since: Long = 0,
+    var detail: String = "",
+    var shown: Boolean = false,
+    private val errorAfter: Long = 15 * 60,
+) {
     enum class Notice { UNPAIRED, OTHER_BROWSER, ERROR }
 
     /**
@@ -365,15 +405,22 @@ class GmBridgeState(var state: String = "", var since: Long = 0, var detail: Str
         val checkAt: Long? = null,
     )
 
-    /** A `state` message sent at [time] arrived at [now]; one of the past (catch-up) changes the notification but doesn't revive. */
-    fun on(state: String, detail: String, time: Long, now: Long): Reaction {
+    /**
+     * A `state` message sent at [time] arrived at [now]; one of the past
+     * (catch-up) changes the notification but doesn't revive. Null for a
+     * state Prism doesn't know: nothing changes, not even a pending check.
+     */
+    fun on(state: String, detail: String, time: Long, now: Long): Reaction? {
         val at = if (time > 0) time else now
         val fresh = now - at < 10 * 60
         when (state) {
             "connected", "phone-not-responding", "unpaired", "other-browser", "error" -> {}
-            else -> return Reaction() // a newer bridge's: nothing to do
+            else -> return null // a newer bridge's: nothing to do
         }
-        if (state != this.state) since = at
+        if (state != this.state) {
+            since = at
+            shown = false
+        }
         this.state = state
         this.detail = detail
         return when (state) {
@@ -385,11 +432,57 @@ class GmBridgeState(var state: String = "", var since: Long = 0, var detail: Str
         }
     }
 
-    /** The check [Reaction.checkAt] asked for. */
-    fun check(now: Long): Reaction = if (state == "error") errorReaction(now) else Reaction()
+    /**
+     * The check [Reaction.checkAt] asked for, and the one after a restart:
+     * the error's notification once it is due, unless it went out already.
+     */
+    fun check(now: Long): Reaction = when {
+        state != "error" || shown -> Reaction()
+        else -> errorReaction(now)
+    }
 
     private fun errorReaction(now: Long): Reaction =
-        if (now - since >= errorAfter) Reaction(notice = Notice.ERROR) else Reaction(checkAt = since + errorAfter)
+        if (now - since >= errorAfter) {
+            shown = true
+            Reaction(notice = Notice.ERROR)
+        } else {
+            Reaction(checkAt = since + errorAfter)
+        }
+}
+
+/**
+ * When Prism tries `prism-gmessages` again after the relay didn't take a
+ * message: a minute for a relay it can't reach or that fails; for a lasting
+ * 401/403 (a missing ACL entry, a wrong token) twice as long each time, up
+ * to an hour, so a misconfiguration doesn't cost a request a minute.
+ */
+class GmRetry(private val baseMs: Long = 60_000, private val maxMs: Long = 3600_000) {
+    private var refused = 0
+
+    /** The relay answered [code] (-1: not reached); the wait before the next try, or null after a success. */
+    fun after(code: Int): Long? = when {
+        code / 100 == 2 -> {
+            refused = 0
+            null
+        }
+        code == 401 || code == 403 -> {
+            refused++
+            minOf(maxMs, baseMs shl minOf(refused - 1, 20))
+        }
+        else -> baseMs
+    }
+}
+
+/** At most one in [everyS] seconds: the fresh `health` a `ping` asks for. */
+class GmRateLimit(private val everyS: Long) {
+    private var last = Long.MIN_VALUE / 2
+
+    /** Whether it may happen at [now] (seconds); if so, it counts as happened. */
+    fun take(now: Long): Boolean {
+        if (now - last < everyS) return false
+        last = now
+        return true
+    }
 }
 
 private fun str(s: String?): JsonElement = if (s == null) JsonNull else JsonPrimitive(s)

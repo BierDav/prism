@@ -24,7 +24,10 @@
 // screen and says where Device pairing is.
 //
 // Work runs on the "gmessages" thread; the periodic checks ride on
-// MetricsJob's 15-minute run (tick), so they cost no wakeup of their own.
+// MetricsJob's 15-minute run (tick, which waits for them so they keep the
+// job's wakelock and network), so they cost no wakeup of their own. What is
+// still to be sent (the outbox, the held rows) is kept in Prism's private
+// storage, so a restart loses none of it.
 
 package at.quickme.prism
 
@@ -52,6 +55,8 @@ import android.telephony.SubscriptionInfo
 import android.telephony.SubscriptionManager
 import android.util.Log
 import at.quickme.prism.core.GmBridgeState
+import at.quickme.prism.core.GmRateLimit
+import at.quickme.prism.core.GmRetry
 import at.quickme.prism.core.GmHealth
 import at.quickme.prism.core.GmMessageWatch
 import at.quickme.prism.core.GmMessages
@@ -60,10 +65,13 @@ import at.quickme.prism.core.GmProvider
 import at.quickme.prism.core.GmSim
 import at.quickme.prism.core.GmSms
 import at.quickme.prism.shell.Shell
+import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
@@ -80,8 +88,13 @@ object Gmessages {
 
     private const val HEALTH_EVERY_MS = 6 * 3600_000L
     private const val SIMS_EVERY_MS = 24 * 3600_000L
-    private const val RETRY_MS = 60_000L
     private const val OUTBOX_MAX = 500
+
+    /** The most rows of one kind read per scan; more are read by another scan a second later. */
+    private const val ROWS_MAX = 200
+
+    /** How long MetricsJob's run waits for [tick]'s work. */
+    private const val TICK_WAIT_S = 30L
 
     private lateinit var app: Context
     private var handler: Handler? = null
@@ -95,15 +108,22 @@ object Gmessages {
     private var lastSimsAt = 0L
     private var lastHealth = ""
     private var lastHealthAt = 0L
-    private var triedIdentifiers = false
+    private var triedIdentifiers: Set<Int> = emptySet()
     private lateinit var bridge: GmBridgeState
+    private val retry = GmRetry()
+    private var retryAt = 0L // elapsedRealtime before which the relay isn't tried
+    private val pingHealth = GmRateLimit(5 * 60)
+    private var moreRows = false // the last scan stopped at ROWS_MAX
 
     /** What an `sms` needs of its subscription. */
     private class Sub(val key: String?, val iso: String?, val number: String?)
 
     private val SCAN = Runnable { scan() }
     private val FLUSH = Runnable { flush() }
-    private val ERROR_CHECK = Runnable { react(bridge.check(now())) }
+    private val ERROR_CHECK = Runnable {
+        react(bridge.check(now()))
+        saveBridge()
+    }
 
     /** Whether this device takes part: a phone that has Google Messages (not the watch or the TV). */
     @JvmStatic
@@ -131,7 +151,17 @@ object Gmessages {
         this.handler = handler
         channels()
         val prefs = prefs()
-        bridge = GmBridgeState(prefs.getString("state", "") ?: "", prefs.getLong("since", 0), prefs.getString("detail", "") ?: "")
+        bridge = GmBridgeState(
+            prefs.getString("state", "") ?: "", prefs.getLong("since", 0), prefs.getString("detail", "") ?: "",
+            prefs.getBoolean("shown", false),
+        )
+        handler.post {
+            // What a former process didn't get out, first.
+            loadOutbox()
+            // A pending error's notification (its timer died with the process).
+            react(bridge.check(now()))
+            saveBridge()
+        }
         // The listener is called once right away: the `sims` of the start.
         try {
             app.getSystemService(SubscriptionManager::class.java).addOnSubscriptionsChangedListener(
@@ -166,16 +196,27 @@ object Gmessages {
         }
     }
 
-    /** MetricsJob's run (every 15 minutes, hourly while idle): `health` if changed or due, `sims` if due, the outbox again. */
+    /**
+     * MetricsJob's run (every 15 minutes, hourly while idle): `health` if
+     * changed or due, `sims` if due, the outbox again. Waits for that work
+     * (up to [TICK_WAIT_S]), so it runs while the job holds its wakelock and
+     * network; what takes longer goes on without them.
+     */
     @JvmStatic
     fun tick(c: Context) {
         start(c)
         val handler = handler ?: return
+        val done = CountDownLatch(1)
         handler.post {
-            if (SystemClock.elapsedRealtime() - lastSimsAt >= SIMS_EVERY_MS) sims(true)
-            health(force = false)
-            flush()
+            try {
+                if (SystemClock.elapsedRealtime() - lastSimsAt >= SIMS_EVERY_MS) sims(true)
+                health(force = false)
+                flush()
+            } finally {
+                done.countDown()
+            }
         }
+        if (!done.await(TICK_WAIT_S, TimeUnit.SECONDS)) Log.w(TAG, "tick: still busy after ${TICK_WAIT_S}s; going on without the job")
     }
 
     /** The topics PushService's stream reads for the bridge. */
@@ -195,12 +236,15 @@ object Gmessages {
                     // A ping of the past (catch-up after a restart) has nobody waiting.
                     if (m.time > 0 && now() - m.time > 5 * 60) return@post
                     publish("pong", GmMessages.pongFields(m.id))
-                    health(force = true)
+                    // A fresh `health` at most every 5 minutes: it costs a shell command.
+                    if (pingHealth.take(SystemClock.elapsedRealtime() / 1000)) health(force = true)
                 }
                 "state" -> {
                     Log.i(TAG, "bridge: ${m.state}")
-                    react(bridge.on(m.state, m.detail, m.time, now()))
-                    prefs().edit().putString("state", bridge.state).putLong("since", bridge.since).putString("detail", bridge.detail).apply()
+                    // A state Prism doesn't know changes nothing.
+                    val r = bridge.on(m.state, m.detail, m.time, now()) ?: return@post
+                    react(r)
+                    saveBridge()
                 }
             }
         }
@@ -209,6 +253,11 @@ object Gmessages {
     private fun now(): Long = System.currentTimeMillis() / 1000
 
     private fun prefs() = app.getSharedPreferences("gmessages", Context.MODE_PRIVATE)
+
+    private fun saveBridge() {
+        prefs().edit().putString("state", bridge.state).putLong("since", bridge.since).putString("detail", bridge.detail)
+            .putBoolean("shown", bridge.shown).apply()
+    }
 
     // --- The bridge's state ---
 
@@ -299,31 +348,58 @@ object Gmessages {
 
     private fun granted(permission: String) = app.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
+    /** The SIM keys of the subscriptions seen before (a subscription id keeps its ICCID). */
+    private fun cachedKeys(): MutableMap<Int, String> =
+        (prefs().getString("keys", "") ?: "").split(',').mapNotNull { e ->
+            val f = e.split('=')
+            if (f.size == 2) f[0].toIntOrNull()?.let { it to f[1] } else null
+        }.toMap(HashMap())
+
+    /**
+     * Every subscription again with its ICCID, for the ones in [missing]: if
+     * Android withholds the ICCIDs from the Device Owner, the shell allows
+     * Prism the app op READ_DEVICE_IDENTIFIERS (which TelephonyPermissions
+     * also accepts) for this one read and sets it back afterwards, unless it
+     * was allowed before. Tried once per process for each subscription.
+     */
+    private fun withIdentifiers(sm: SubscriptionManager, all: List<SubscriptionInfo>, missing: Set<Int>): List<SubscriptionInfo> {
+        if (missing.isEmpty() || triedIdentifiers.containsAll(missing) || !Shell.available()) return all
+        triedIdentifiers = triedIdentifiers + missing
+        val op = "READ_DEVICE_IDENTIFIERS"
+        return try {
+            val before = GmHealth.appopsMode(Shell.run(15_000, "cmd", "appops", "get", app.packageName, op).stdout, op)
+            if (before == "allow") return all
+            Shell.run(15_000, "cmd", "appops", "set", app.packageName, op, "allow")
+            try {
+                readSubscriptions(sm) ?: all
+            } finally {
+                Shell.run(15_000, "cmd", "appops", "set", app.packageName, op, "default")
+                Log.i(TAG, "ICCIDs read with $op, allowed for the read only")
+            }
+        } catch (e: IOException) {
+            Log.w(TAG, "$op: " + e.message)
+            all
+        }
+    }
+
     /** Every subscription Android knows except satellite-only ones; `sims` if they changed (or [due]). */
     private fun sims(due: Boolean) {
         val sm = app.getSystemService(SubscriptionManager::class.java)
         var all = readSubscriptions(sm) ?: return
-        // ICCIDs come with READ_PHONE_STATE to the Device Owner; if Android
-        // withholds them anyway, the shell grants Prism READ_DEVICE_IDENTIFIERS
-        // (the app op TelephonyPermissions also accepts), once per process.
-        if (all.isNotEmpty() && all.all { it.iccId.isNullOrEmpty() } && !triedIdentifiers && Shell.available()) {
-            triedIdentifiers = true
-            try {
-                Shell.run(15_000, "cmd", "appops", "set", app.packageName, "READ_DEVICE_IDENTIFIERS", "allow")
-                Log.i(TAG, "no ICCIDs: allowed READ_DEVICE_IDENTIFIERS through the shell")
-                all = readSubscriptions(sm) ?: all
-            } catch (e: IOException) {
-                Log.w(TAG, "READ_DEVICE_IDENTIFIERS: " + e.message)
-            }
-        }
         val secret = secret()
+        val keys = cachedKeys()
+        val cachedBefore = HashMap(keys)
+        for (info in all) GmNumbers.simKey(secret, info.iccId)?.let { keys[info.subscriptionId] = it }
+        all = withIdentifiers(sm, all, all.map { it.subscriptionId }.filter { it !in keys }.toSet())
+        for (info in all) GmNumbers.simKey(secret, info.iccId)?.let { keys[info.subscriptionId] = it }
+        if (keys != cachedBefore) prefs().edit().putString("keys", keys.entries.joinToString(",") { "${it.key}=${it.value}" }).apply()
         val sims = ArrayList<GmSim>()
         val next = HashMap<Int, Sub>()
         for (info in all) {
             if (Build.VERSION.SDK_INT >= 35 && info.isOnlyNonTerrestrialNetwork) continue
             val iso = info.countryIso?.lowercase()?.takeIf { it.length == 2 }
             val number = ownNumber(sm, info)?.let { GmNumbers.e164(it, iso, ::platformE164) }
-            val key = GmNumbers.simKey(secret, info.iccId)
+            val key = keys[info.subscriptionId]
             val active = info.simSlotIndex >= 0
             sims.add(
                 GmSim(
@@ -395,14 +471,17 @@ object Gmessages {
                 val s = maxId(Telephony.Sms.CONTENT_URI)
                 val m = maxId(Telephony.Mms.CONTENT_URI)
                 if (s == null || m == null) return
-                p.edit().putLong("last_sms", s).putLong("last_mms", m).apply()
+                p.edit().putLong("last_sms", s).putLong("last_mms", m).putString("held", "").apply()
                 watch = GmMessageWatch(s, m)
                 return
             }
-            w = GmMessageWatch(lastSms, lastMms).also { watch = it }
+            // The rows a former process held (counted as seen, not sent yet).
+            w = GmMessageWatch(lastSms, lastMms).also { it.restoreHeld(p.getString("held", "") ?: "") }
+            watch = w
         }
         val now = System.currentTimeMillis()
         val events = ArrayList<GmSms>()
+        moreRows = false
         try {
             events.addAll(w.update("sms", smsRows(w), now))
             events.addAll(w.update("mms", mmsRows(w), now))
@@ -410,9 +489,14 @@ object Gmessages {
             Log.w(TAG, "reading the telephony provider: " + e.message)
             return
         }
-        p.edit().putLong("last_sms", w.lastSms).putLong("last_mms", w.lastMms).apply()
-        for (e in events.sortedBy { it.at }) publish("sms", GmMessages.smsFields(e))
-        w.nextDue()?.let { h.postDelayed(SCAN, (it - now).coerceAtLeast(1_000)) }
+        // The events go into the outbox (kept on disk) before the rows count as seen.
+        for (e in events.sortedBy { it.at }) queue("sms", GmMessages.smsFields(e))
+        saveOutbox()
+        p.edit().putLong("last_sms", w.lastSms).putLong("last_mms", w.lastMms).putString("held", w.heldState()).apply()
+        flush()
+        // Rows past ROWS_MAX: the next ones in a second, not at the provider's next change.
+        val due = listOfNotNull(w.nextDue()?.let { (it - now).coerceAtLeast(1_000) }, if (moreRows) 1_000L else null).minOrNull()
+        due?.let { h.postDelayed(SCAN, it) }
     }
 
     private fun maxId(uri: Uri): Long? = try {
@@ -422,7 +506,7 @@ object Gmessages {
         null
     }
 
-    /** Rows above the last seen and the held ones; ids only, the newest 200 at most. */
+    /** Rows above the last seen and the held ones, oldest first; [ROWS_MAX] at most per scan. */
     private fun selection(w: GmMessageWatch, kind: String): String {
         val held = w.heldIds(kind)
         return "_id > ${w.last(kind)}" + if (held.isEmpty()) "" else " OR _id IN (" + held.joinToString(",") + ")"
@@ -435,7 +519,11 @@ object Gmessages {
             arrayOf("_id", Telephony.Sms.TYPE, Telephony.Sms.DATE, Telephony.Sms.SUBSCRIPTION_ID, Telephony.Sms.ADDRESS),
             selection(w, "sms"), null, "_id ASC",
         )?.use { c ->
-            while (c.moveToNext() && rows.size < 200) {
+            while (c.moveToNext()) {
+                if (rows.size >= ROWS_MAX) {
+                    moreRows = true
+                    break
+                }
                 val id = c.getLong(0)
                 val ds = GmProvider.sms(c.getInt(1))
                 val event = ds?.let { (dir, status) ->
@@ -462,7 +550,11 @@ object Gmessages {
             arrayOf("_id", Telephony.Mms.MESSAGE_BOX, Telephony.Mms.MESSAGE_TYPE, Telephony.Mms.DATE, Telephony.Mms.SUBSCRIPTION_ID),
             selection(w, "mms"), null, "_id ASC",
         )?.use { c ->
-            while (c.moveToNext() && rows.size < 200) {
+            while (c.moveToNext()) {
+                if (rows.size >= ROWS_MAX) {
+                    moreRows = true
+                    break
+                }
                 val id = c.getLong(0)
                 val ds = GmProvider.mms(c.getInt(1), c.getInt(2))
                 val event = ds?.let { (dir, status) ->
@@ -563,14 +655,64 @@ object Gmessages {
 
     /** Queues one message for `prism-gmessages` and sends what is queued. */
     private fun publish(type: String, fields: Map<String, JsonElement>) {
-        val body = GmMessages.envelope(Settings.deviceName(app).trim(), type, now(), fields)
-        outbox.addLast(body)
-        while (outbox.size > OUTBOX_MAX) outbox.removeFirst()
+        queue(type, fields)
         flush()
     }
 
-    /** Sends the queue in order; what the relay didn't take is tried again in a minute. */
+    private fun queue(type: String, fields: Map<String, JsonElement>) {
+        outbox.addLast(GmMessages.envelope(Settings.deviceName(app).trim(), type, now(), fields))
+        while (outbox.size > OUTBOX_MAX) outbox.removeFirst()
+    }
+
+    /** The outbox on disk: one message per line, in Prism's private storage (no backup). */
+    private fun outboxFile() = File(app.noBackupFilesDir, "gmessages-outbox")
+
+    private fun loadOutbox() {
+        try {
+            val f = outboxFile()
+            if (!f.exists()) return
+            val lines = f.readLines(Charsets.UTF_8).filter { it.isNotBlank() }
+            for (line in lines.takeLast(OUTBOX_MAX)) outbox.addLast(line)
+            while (outbox.size > OUTBOX_MAX) outbox.removeFirst()
+            if (lines.isNotEmpty()) Log.i(TAG, "${lines.size} message(s) for the bridge from before the restart")
+        } catch (e: IOException) {
+            Log.w(TAG, "reading the outbox: " + e.message)
+        }
+    }
+
+    /** Writes the outbox as it is now (removes the file when it is empty). */
+    private fun saveOutbox() {
+        val f = outboxFile()
+        try {
+            if (outbox.isEmpty()) {
+                if (f.exists()) f.delete()
+                return
+            }
+            val tmp = File(f.path + ".tmp")
+            tmp.writeText(outbox.joinToString("\n", postfix = "\n"), Charsets.UTF_8)
+            if (!tmp.renameTo(f)) Log.w(TAG, "saving the outbox: rename failed")
+        } catch (e: IOException) {
+            Log.w(TAG, "saving the outbox: " + e.message)
+        }
+    }
+
+    /**
+     * Sends the queue in order; what the relay didn't take is tried again
+     * later (GmRetry: a minute, longer while the relay refuses Prism), and is
+     * kept on disk until then.
+     */
     private fun flush() {
+        try {
+            send()
+        } finally {
+            saveOutbox()
+        }
+    }
+
+    private fun send() {
+        if (outbox.isEmpty()) return
+        // Backing off (a refusing relay): FLUSH comes at retryAt.
+        if (SystemClock.elapsedRealtime() < retryAt) return
         h.removeCallbacks(FLUSH)
         val base = Settings.relayUrl(app)
         if (!Settings.relayAllowed(base)) {
@@ -596,14 +738,19 @@ object Gmessages {
                 -1
             }
             when {
-                code / 100 == 2 -> outbox.removeFirst()
+                code / 100 == 2 -> {
+                    retry.after(code)
+                    outbox.removeFirst()
+                }
                 code == 400 || code == 413 -> {
                     Log.w(TAG, "relay refused a message (HTTP $code); dropped")
                     outbox.removeFirst()
                 }
                 else -> {
-                    if (code > 0) Log.w(TAG, "relay answered HTTP $code on ${GmMessages.OUT_TOPIC}")
-                    h.postDelayed(FLUSH, RETRY_MS)
+                    val wait = retry.after(code) ?: 60_000L
+                    if (code > 0) Log.w(TAG, "relay answered HTTP $code on ${GmMessages.OUT_TOPIC}; next try in ${wait / 1000}s")
+                    retryAt = SystemClock.elapsedRealtime() + wait
+                    h.postDelayed(FLUSH, wait)
                     return
                 }
             }

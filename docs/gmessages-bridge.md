@@ -11,6 +11,12 @@ Prism supports the bridge from the phone:
 1. **Keeps Google Messages reachable**: Doze allowlist, standby bucket
    `active`, power-restriction exemptions, and Device Owner protection against
    force-stop and clearing (`BackgroundPolicy`, setting `background_exempt`).
+   That protection greys out Settings' **Force stop** and **Clear storage**
+   for Messages; `background_exempt=""` (set, but empty) gives them back.
+   Prism adds its packages to the Device Owner's user-control list and takes
+   back only what it added; entries put there otherwise stay. Entries of
+   `background_exempt` that aren't package names are ignored (they would
+   reach a shell), and only installed packages are exempted.
 2. **Reports the SIMs**: the active and known subscriptions (eSIM profiles
    switch in and out), so the bridge labels rooms by SIM, sends from the right
    one, and says so in the room when a room's SIM is gone.
@@ -42,8 +48,12 @@ The phone reads `gmessages-phone` in the same subscription as
 `read` on `prism-gmessages` and `write` on `gmessages-phone` (ntfy-auth in
 selfhosted-platform). Without the phone's read permission the relay refuses
 the whole subscription (403); Prism then reads `prism-events` alone and
-tries the bridge's topic again every 15 minutes, so a missing ACL entry
-costs the bridge's messages, never Prism's push.
+tries the bridge's topic again every 15 minutes, reconnecting for it even
+while `prism-events` alone is connected, so a missing ACL entry costs the
+bridge's messages, never Prism's push. Each reconnect resumes with `since=`
+the id of the last message read on either topic (ntfy looks the id up
+across topics), so `prism-events` loses nothing and the bridge's messages
+of the time in between still arrive, as far as ntfy's cache keeps them.
 
 Messages are JSON, one event per ntfy message, with the envelope
 `{"v":1,"phone":"david-pixel","type":"…","time":<unix seconds>, …}`. Unknown
@@ -58,23 +68,35 @@ senders) are hashed as given, lower-cased, without spaces. The bridge hashes
 the participants it knows the same way to match. The owner's **own** SIM
 numbers are sent in clear (the bridge needs them to match Google's SIM list).
 
+`h(number)` is **pseudonymous, not anonymous**: it is unsalted, so whoever
+reads the topic can recover a number by hashing every candidate (the
+numbers of one country are few enough), and the same number has the same
+hash everywhere. That is acceptable here because both topics are on the
+owner's own ntfy, readable only by the phone's and the bridge's users (ACL);
+the hash keeps numbers out of logs and casual view, and lets the bridge
+match without a shared secret.
+
 Normalising, exactly (`GmNumbers.e164`):
 
-1. A number with anything but digits, spaces, `+ - ( ) . /` is not
-   normalisable (alphanumeric senders).
+1. A number with anything but ASCII digits `0-9`, spaces, no-break spaces
+   and `+ - ( ) . /` is not normalisable (alphanumeric senders; digits of
+   other scripts).
 2. `+` or `00` followed by 8 to 15 digits, not starting with 0: `+` and the
-   digits. Otherwise (fewer, more, a leading 0) not normalisable.
+   digits. A `(0)` in it (`+43 (0)664 …`, the trunk prefix written along)
+   is dropped first. Otherwise (fewer, more, a leading 0) not normalisable.
 3. 6 digits or fewer: a short code, not normalisable.
 4. Else a national number, in the country of the SIM the message went
    through (its `countryIso`, else the default SMS SIM's): Android's
    formatter (`PhoneNumberUtils.formatNumberToE164`, libphonenumber); if it
    gives nothing, a leading trunk 0 is replaced by the country code for
-   AT, DE, CH, LI, SI, HR, HU, SK, CZ, GB, FR, NL, BE (Italy keeps its 0).
-   Otherwise not normalisable.
+   AT, DE, CH, SI, HR, SK, GB, FR, NL, BE, the countries whose trunk prefix
+   is a single 0 that E.164 drops. Others (Italy, which keeps its 0;
+   Hungary, 06; Liechtenstein and Czechia, none) only through Android's
+   formatter. Otherwise not normalisable.
 
 Vectors (`GmessagesTest.kt`): `h("0664 1234567")` in Austria =
-`h("+436641234567")` = `18394f4611267280`; `h("Spusu Info")` = SHA-256 of
-`spusuinfo` = `53bc54a568ccbd8f`.
+`h("+436641234567")` = `h("+43 (0)664 1234567")` = `18394f4611267280`;
+`h("Spusu Info")` = SHA-256 of `spusuinfo` = `53bc54a568ccbd8f`.
 
 ## phone → bridge (`prism-gmessages`)
 
@@ -103,10 +125,14 @@ satellite-only ones (`isOnlyNonTerrestrialNetwork`), sorted by `sub`.
 
 The ICCIDs come from `SubscriptionInfo.getIccId()`, which Android fills for
 the Device Owner holding READ_PHONE_STATE (TelephonyPermissions'
-device-identifier access). If it gives none, Prism grants itself the app op
-READ_DEVICE_IDENTIFIERS through the shell server (the other way
-TelephonyPermissions accepts) and reads again; `dumpsys isub` masks them, so
-the shell can't simply print them. The number comes from
+device-identifier access). If it gives none for a subscription Prism has
+no key for yet, Prism allows itself the app op READ_DEVICE_IDENTIFIERS
+through the shell server (the other way TelephonyPermissions accepts),
+reads again, and sets the op back to `default` at once (unless it was
+`allow` before); `dumpsys isub` masks them, so the shell can't simply print
+them. Prism keeps each subscription's `key` (not the ICCID) in its private
+storage, since a subscription id keeps its ICCID, so the op is needed once
+per new SIM profile, not at every `sims`. The number comes from
 `SubscriptionManager.getPhoneNumber` (READ_PHONE_NUMBERS), normalised as
 above.
 
@@ -136,9 +162,10 @@ it comes 24 h or a little more after the last.
 Which rows, and when (`GmMessageWatch`):
 
 - A content observer on `content://mms-sms/` (2 s debounce) reads the SMS
-  and MMS rows above the last `_id` seen of each (kept across restarts).
-  The first run only notes where the provider is: history is never sent.
-  Drafts are skipped.
+  and MMS rows above the last `_id` seen of each (kept across restarts),
+  200 of each kind at most per scan; if there are more, the next scan
+  follows a second later. The first run only notes where the provider is:
+  history is never sent. Drafts are skipped.
 - `dir`/`status` from the SMS `type`: inbox `in`/`complete`; sent
   `out`/`complete`; outbox and queued `out`/`pending`; failed
   `out`/`failed`. From the MMS `msg_box`: inbox `in`, `pending` while it is
@@ -147,7 +174,16 @@ Which rows, and when (`GmMessageWatch`):
 - A pending row is held up to 60 s and sent once with its final status, or
   as `pending` if it hasn't settled by then; a held row that disappears
   (an MMS notification replaced by the downloaded message, which is a new
-  row) is dropped.
+  row) is dropped. The held rows are kept across restarts with the last
+  `_id`s.
+- **One MMS, two `sms`**: an MMS notification that isn't downloaded within
+  the 60 s (auto-download off, roaming, no mobile data) goes out as
+  `kind` `mms`, `dir` `in`, `status` `pending`; when it is downloaded later,
+  the downloaded message is a new row and goes out again, as a second
+  `sms` with `status` `complete` (its `at` may differ: the notification's
+  date and the message's need not match). The bridge keys rows by
+  (`kind`, `at`, `addrs`) and handles both; a `pending` MMS with no
+  `complete` after it is one that hasn't been downloaded.
 - `at` is milliseconds for both (the provider stores MMS dates in seconds;
   Prism multiplies). `addrs`: for an SMS its `address` (sender or
   recipient); for an MMS from its `addr` rows, coming in the sender and the
@@ -162,8 +198,13 @@ Which rows, and when (`GmMessageWatch`):
   `read_sms`. A restricted row that becomes readable later has an `_id`
   below the last seen and is not sent. So the `sms` stream is not complete:
   the bridge must not treat a missing `sms` as a lost message.
-- If the relay can't be reached, messages wait in memory (500 at most) and
-  go out in order, retried every minute; a restart of Prism loses them.
+- If the relay can't be reached, messages wait (500 at most, the oldest
+  dropped first) and go out in order, retried every minute. While the relay
+  refuses Prism (401/403: a missing ACL entry, a wrong token), the wait
+  doubles each time up to an hour. Waiting messages are kept in Prism's
+  private storage (no backup), so a restart of Prism loses none; one sent
+  just before a crash may come twice, which the bridge's keys absorb. An
+  `sms` event is queued, and saved, before its row counts as seen.
 
 ### `health`: on change and every 6 h
 
@@ -189,9 +230,10 @@ Fields that cannot be read are `null`.
 | `network` | the active network: `wifi`, `cellular`, `ethernet`, `other`, `none` |
 
 "On change" is checked at Prism's start, at every metrics job run (15
-minutes, hourly while idle), after a `ping` and after waking Messages; the
-message goes out when it differs from the last (without `time`) or 6 h
-after it.
+minutes, hourly while idle; the job waits up to 30 s for it, so it runs
+with the job's wakelock and network), after a `ping` (at most every 5
+minutes) and after waking Messages; the message goes out when it differs
+from the last (without `time`) or 6 h after it.
 
 With the exemptions in place the bucket is 5 (EXEMPTED): on the owner's
 Pixel (Android 17), tried on 2026-11-30, both the Doze allowlist and the
@@ -227,7 +269,9 @@ bucket to `active` as well, for the case that both are taken away.
 - A `state` older than 10 minutes when it arrives (catch-up after a
   restart) still sets the notification, but doesn't re-apply or wake.
 - `error`'s 15 minutes count from the `time` of the first `error` in a
-  row; Prism keeps the state and its start across restarts.
+  row; Prism keeps the state, its start and whether the notification went
+  out across restarts, and checks at start, so an error that came due
+  while Prism wasn't running is notified then, once.
 - **Waking Messages**: Prism calls `getType()` on Messages' exported
   `SharedStorageProvider`
   (`content://com.google.android.apps.messaging.shared.datamodel.provider.sharedstorage.SharedStorageProvider/prism`).
@@ -249,8 +293,9 @@ bucket to `active` as well, for the case that both are taken away.
 ### `ping`
 
 `{"v":1,"phone":"david-pixel","type":"ping","time":…,"id":"…"}`: Prism
-answers with `pong` and a fresh `health`. A `ping` more than 5 minutes old
-when it arrives (catch-up) gets no answer.
+answers with `pong`, always, and with a fresh `health` at most once every 5
+minutes (it costs a shell command). A `ping` more than 5 minutes old when it
+arrives (catch-up) gets no answer.
 
 Messages for another `phone`, or with `v` other than 1, are ignored.
 

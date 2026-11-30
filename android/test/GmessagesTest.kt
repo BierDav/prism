@@ -12,8 +12,11 @@ import at.quickme.prism.core.GmMessageWatch
 import at.quickme.prism.core.GmMessages
 import at.quickme.prism.core.GmNumbers
 import at.quickme.prism.core.GmProvider
+import at.quickme.prism.core.GmRateLimit
+import at.quickme.prism.core.GmRetry
 import at.quickme.prism.core.GmSim
 import at.quickme.prism.core.GmSms
+import at.quickme.prism.core.PackageNames
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.jsonObject
@@ -30,6 +33,8 @@ internal fun gmessagesChecks() {
     payloadChecks()
     watchChecks()
     stateChecks()
+    relayChecks()
+    packageChecks()
     println(if (failed == 0) "all passed" else "$failed failed")
     kotlin.check(failed == 0) { "Gmessages: $failed failed" }
 }
@@ -40,7 +45,13 @@ private fun numberChecks() {
     check(e("0043 664/123-45-67") == "+436641234567", "00 and separators")
     check(e("0664 1234567") == "+436641234567", "national, Austria")
     check(e("0664 1234567", "de") == "+496641234567", "national, Germany")
-    check(e("0612345678", "it") == "+390612345678", "Italy keeps its 0")
+    // Not in the fallback: Italy (the 0 stays), Hungary (06), Liechtenstein and Czechia (no trunk 0); libphonenumber has them.
+    check(listOf("it", "hu", "li", "cz").all { e("0612345678", it) == null }, "no fallback where the trunk prefix isn't a plain 0")
+    check(GmNumbers.e164("0612345678", "it") { n, _ -> "+39$n" } == "+390612345678", "Italy through the platform")
+    check(e("+43 (0) 664 1234567") == "+436641234567" && e("0043 (0)664 1234567") == "+436641234567", "+CC (0) drops the (0)")
+    check(e("(0664) 1234567") == "+436641234567", "national with parentheses")
+    check(e("٠٦٦٤١٢٣٤٥٦٧") == null && e("+４３６６４１２３４５６") == null, "ASCII digits only")
+    check(e("+43 664 1234567") == "+436641234567", "no-break spaces")
     check(e("0664 1234567", null) == null, "national without a country")
     check(e("0664 1234567", "xx") == null, "national in an unknown country")
     check(e("6505") == null && e("0800") == null, "short codes")
@@ -59,7 +70,7 @@ private fun numberChecks() {
     val h1 = GmNumbers.h("0664 1234567", "at")
     val h2 = GmNumbers.h("Spusu Info", "at")
     println("vector: h(+436641234567) = $h1, h(\"Spusu Info\") = $h2")
-    check(h1 == "18394f4611267280" && GmNumbers.h("+436641234567", null) == h1, "h over E.164")
+    check(h1 == "18394f4611267280" && GmNumbers.h("+436641234567", null) == h1 && GmNumbers.h("+43 (0)664 1234567", null) == h1, "h over E.164")
     check(h2 == "53bc54a568ccbd8f" && GmNumbers.hashInput("Spusu Info", "at") == "spusuinfo", "h as given, lower-cased, without spaces")
     check(GmNumbers.hashInput("6505", "at") == "6505", "short code as given")
     check(h1.length == 16 && h1.all { it in "0123456789abcdef" }, "16 hex digits")
@@ -149,6 +160,19 @@ private fun watchChecks() {
     w.update("mms", listOf(GmMessageWatch.Row("mms", 6, ev("pending"))), now = 0)
     check(w.update("mms", emptyList(), now = 1).isEmpty() && w.heldIds("mms").isEmpty() && w.lastMms == 6L, "a held row that's gone is dropped")
     check(w.nextDue() == null, "nothing held")
+
+    // Held rows survive a restart: counted as seen, still sent once settled.
+    val a = GmMessageWatch(20, 9, holdMs = 60_000)
+    a.update("sms", listOf(GmMessageWatch.Row("sms", 21, ev("pending", 21))), now = 1_000)
+    a.update("mms", listOf(GmMessageWatch.Row("mms", 10, ev("pending", 10))), now = 2_000)
+    val state = a.heldState()
+    check(state == "sms:21:1000,mms:10:2000" && a.lastSms == 21L && a.lastMms == 10L, "held state: $state")
+    val b = GmMessageWatch(a.lastSms, a.lastMms, holdMs = 60_000).also { it.restoreHeld(state + ",junk,sms:x:1,sms:99:1") }
+    check(b.heldIds("sms") == listOf(21L) && b.heldIds("mms") == listOf(10L), "restored; junk and rows not yet seen skipped")
+    check(b.nextDue() == 61_000L, "the hold counts from before the restart")
+    check(b.update("sms", listOf(GmMessageWatch.Row("sms", 21, ev("complete", 21))), now = 3_000).single().at == 21L, "a restored row goes out once settled")
+    check(b.update("mms", listOf(GmMessageWatch.Row("mms", 10, ev("pending", 10))), now = 62_000).single().status == "pending", "or as pending after the hold")
+    check(b.heldState() == "", "nothing held")
 }
 
 private fun stateChecks() {
@@ -157,17 +181,52 @@ private fun stateChecks() {
     check(s.on("connected", "", now, now) == GmBridgeState.Reaction(clear = true), "connected clears")
     check(s.on("phone-not-responding", "", now, now) == GmBridgeState.Reaction(clear = true, revive = true), "not responding revives")
     check(s.on("phone-not-responding", "", now - 3600, now) == GmBridgeState.Reaction(clear = true, revive = false), "an old one doesn't")
-    check(s.on("unpaired", "", now, now).notice == GmBridgeState.Notice.UNPAIRED, "unpaired notifies")
-    check(s.on("other-browser", "", now, now).notice == GmBridgeState.Notice.OTHER_BROWSER, "other browser notifies")
-    val first = s.on("error", "boom", now, now)
+    check(s.on("unpaired", "", now, now)?.notice == GmBridgeState.Notice.UNPAIRED, "unpaired notifies")
+    check(s.on("other-browser", "", now, now)?.notice == GmBridgeState.Notice.OTHER_BROWSER, "other browser notifies")
+    val first = s.on("error", "boom", now, now)!!
     check(first.notice == null && first.checkAt == now + 900 && s.detail == "boom", "error: not yet, check in 15 min")
-    check(s.on("error", "boom again", now + 600, now + 600).checkAt == now + 900, "repeated errors keep the start")
+    check(s.on("error", "boom again", now + 600, now + 600)?.checkAt == now + 900, "repeated errors keep the start")
     check(s.check(now + 899).notice == null && s.check(now + 900).notice == GmBridgeState.Notice.ERROR, "error after 15 min")
     val t = GmBridgeState()
-    check(t.on("error", "x", now - 1000, now).notice == GmBridgeState.Notice.ERROR, "an error that began long ago notifies at once")
+    check(t.on("error", "x", now - 1000, now)?.notice == GmBridgeState.Notice.ERROR, "an error that began long ago notifies at once")
     t.on("connected", "", now, now)
     check(t.check(now + 10_000).notice == null, "no error after it ended")
-    check(t.on("something-new", "", now, now) == GmBridgeState.Reaction() && t.state == "connected", "unknown states change nothing")
+    check(t.on("something-new", "", now, now) == null && t.state == "connected", "unknown states change nothing")
+    // An unknown state doesn't cancel a pending error check (on() gives no reaction to apply).
+    val u = GmBridgeState()
+    check(u.on("error", "x", now, now)?.checkAt == now + 900, "error pending")
+    check(u.on("something-new", "", now + 1, now + 1) == null && u.state == "error" && u.check(now + 900).notice == GmBridgeState.Notice.ERROR, "unknown state: the error still comes")
+    // After a restart: the app restores the state and checks at once.
     val kept = GmBridgeState("error", now - 100, "x")
-    check(kept.check(now + 800).notice == GmBridgeState.Notice.ERROR, "state kept across restarts")
+    check(kept.check(now).checkAt == now + 800, "restored error not yet due: check again then")
+    check(kept.check(now + 800).notice == GmBridgeState.Notice.ERROR && kept.shown, "state kept across restarts")
+    check(kept.check(now + 900).notice == null, "the error's notification only once")
+    check(GmBridgeState("error", now - 2000, "x", shown = true).check(now).notice == null, "not again after a restart once shown")
+    check(GmBridgeState("unpaired", now - 2000, "").check(now) == GmBridgeState.Reaction(), "other states: nothing to check")
+    kept.on("connected", "", now + 1000, now + 1000)
+    check(kept.on("error", "y", now + 1100, now + 1100)?.checkAt == now + 2000 && !kept.shown, "a new error starts over")
+}
+
+private fun relayChecks() {
+    val r = GmRetry(baseMs = 60_000, maxMs = 3600_000)
+    check(r.after(-1) == 60_000L && r.after(503) == 60_000L, "unreachable or failing: a minute")
+    val refused = (1..9).map { r.after(403) }
+    check(refused == listOf(60_000L, 120_000L, 240_000L, 480_000L, 960_000L, 1_920_000L, 3_600_000L, 3_600_000L, 3_600_000L), "refused: doubling up to an hour: $refused")
+    check(r.after(200) == null && r.after(401) == 60_000L, "a success starts over")
+    repeat(100) { r.after(401) }
+    check(r.after(401) == 3_600_000L, "no overflow")
+
+    val ping = GmRateLimit(300)
+    check(ping.take(1000) && !ping.take(1100) && !ping.take(1299) && ping.take(1300), "a fresh health at most every 5 minutes")
+}
+
+private fun packageChecks() {
+    check(PackageNames.parse("com.google.android.apps.messaging, com.whatsapp\nat.quick_me.prism") == listOf("com.google.android.apps.messaging", "com.whatsapp", "at.quick_me.prism"), "package lists")
+    check(PackageNames.parse("com.x;reboot,com.y && reboot,\$(reboot),com.z`id`,com.ok,a.b/c,single,.x,x.,a..b") == listOf("com.y", "com.ok"), "only package names reach the shell")
+    check(PackageNames.rejected("com.x;reboot,com.ok") == listOf("com.x;reboot"), "rejected for the warning")
+    check(PackageNames.parse("") == emptyList<String>(), "empty")
+    val ours = listOf("com.google.android.apps.messaging")
+    check(PackageNames.userControlDisabled(listOf("com.other"), emptyList(), ours) == listOf("com.other", "com.google.android.apps.messaging"), "added to what's there")
+    check(PackageNames.userControlDisabled(listOf("com.other", "com.google.android.apps.messaging"), ours, emptyList()) == listOf("com.other"), "background_exempt=\"\": only Prism's taken back")
+    check(PackageNames.userControlDisabled(listOf("com.other", "com.google.android.apps.messaging"), ours, ours) == listOf("com.other", "com.google.android.apps.messaging"), "unchanged")
 }
