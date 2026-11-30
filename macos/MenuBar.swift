@@ -26,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var panel: ApprovalPanel?
     private var callPanel: CallPanel?
     private var hotspotWatch: AnyCancellable?
+    private var trackpad: TrackpadGestures?
 
     @MainActor
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -61,6 +62,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         calls.start()
         registerDefaultPhoneHandlers()
+        let trackpad = TrackpadGestures()
+        trackpad.start()
+        self.trackpad = trackpad
     }
 
     /// Registers Prism as the default handler for tel://, telprompt://, and callto:// links.
