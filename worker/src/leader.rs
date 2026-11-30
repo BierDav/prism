@@ -409,6 +409,9 @@ impl LeaderWork {
             self.lead_weekly_activations(),
             crate::fork_kit::lead(&self.client, &self.secrets, &self.now),
             crate::ci_watch::lead(&self.client, &self.secrets, &self.now),
+            // Every refresh rotates the QuickMe session's refresh token:
+            // only one holder may refresh it.
+            crate::quickme::lead(&self.client, &self.now),
             subscriptions,
         );
     }

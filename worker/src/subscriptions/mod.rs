@@ -45,6 +45,7 @@ const MAX_ERROR_CHARS: usize = 2_000;
 struct WorkerHost {
     runtime: tokio::runtime::Handle,
     accounts: Vec<mail::MailAccount>,
+    tokens: crate::quickme::MailTokens,
     now: i64,
 }
 
@@ -54,8 +55,13 @@ impl Host for WorkerHost {
     }
 
     fn mail_search(&self, query: MailQuery, deadline: Instant) -> Result<Vec<MailItem>, String> {
-        self.runtime
-            .block_on(mail::search(&self.accounts, &query, self.now, deadline))
+        self.runtime.block_on(mail::search(
+            &self.accounts,
+            &query,
+            self.now,
+            deadline,
+            &self.tokens,
+        ))
     }
 }
 
@@ -71,9 +77,18 @@ pub async fn run_script(
         Ok(Some(json)) => mail::parse_accounts(&json),
         _ => Vec::new(),
     };
+    let tokens = if accounts
+        .iter()
+        .any(|a| a.auth == crate::quickme::AUTH_QUICKME)
+    {
+        crate::quickme::MailTokens::load(client, now).await
+    } else {
+        crate::quickme::MailTokens::none()
+    };
     let host = Arc::new(WorkerHost {
         runtime: tokio::runtime::Handle::current(),
         accounts,
+        tokens,
         now,
     });
     let (script, state) = (script.to_string(), state_json.to_string());
