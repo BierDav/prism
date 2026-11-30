@@ -1,15 +1,21 @@
 // What the assistant may do during a call (assistant/core/CallGuard.kt), and
-// what set_volume reports, on a plain JVM.
+// what set_volume reports, and which media session media_control means
+// (assistant/core/MediaPick.kt), on a plain JVM.
 //
 //   ./kotlin test -m android (AppTest.kt)
 
 import at.quickme.prism.assistant.core.CallGuard
 import at.quickme.prism.assistant.core.CallGuard.Verdict
+import at.quickme.prism.assistant.core.MediaPick
+import at.quickme.prism.assistant.core.MediaSessionInfo
 import at.quickme.prism.assistant.core.OwnerTap
+import at.quickme.prism.assistant.core.SettingCard
+import at.quickme.prism.assistant.core.Toggles
 import at.quickme.prism.assistant.core.SystemPrompt
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.UiAction
 import at.quickme.prism.assistant.core.Volume
+import at.quickme.prism.assistant.core.texts
 import at.quickme.prism.core.AudioOut
 import at.quickme.prism.core.AudioState
 import kotlinx.serialization.json.JsonObject
@@ -84,6 +90,26 @@ internal fun callGuardChecks() {
     check(CallGuard.CONFIRM !in SystemPrompt.build(base), "no call: the prompt doesn't mention one")
     val prompt = SystemPrompt.build(base.copy(call = onCall.describe()))
     check("on a phone call right now" in prompt && "ear" in prompt && "show_ui" in prompt, "on a call: the prompt says so, and where")
+
+    // --- Media sessions ---
+    val spotify = MediaSessionInfo("Spotify", "com.spotify.music", playing = false, title = "Song", artist = "Band")
+    val youtube = MediaSessionInfo("YouTube Music", "com.google.android.apps.youtube.music", playing = true)
+    val cast = MediaSessionInfo("YouTube", "com.google.android.youtube", playing = true, remote = true)
+    val sessions = listOf(spotify, youtube, cast)
+    check(MediaPick.pick(sessions, "Spotify") == spotify, "an app by its name, though paused")
+    check(MediaPick.pick(sessions, "spotify ") == spotify, "names match whatever their case and spaces")
+    check(MediaPick.pick(sessions, "com.spotify.music") == spotify, "an app by its package")
+    check(MediaPick.pick(sessions, "YouTube") == cast, "a whole name beats a partial one")
+    check(MediaPick.pick(sessions, "music") == youtube, "a partial name: the one that plays first")
+    check(MediaPick.pick(sessions, null) == youtube, "no name: what plays")
+    check(MediaPick.pick(sessions, null, remote = true) == cast, "the cast")
+    check(MediaPick.pick(sessions, "Spotify", remote = true) == null, "a local app isn't a cast")
+    check(MediaPick.pick(sessions, "Deezer") == null && MediaPick.pick(emptyList(), null) == null, "nothing to pick")
+    check(MediaPick.describe(spotify) == "Spotify: \"Song\" by Band, paused", "a session described")
+    check(MediaPick.describe(cast) == "YouTube, playing, cast to another device", "a cast described")
+    check(MediaPick.list(emptyList()).startsWith("Nothing is playing"), "nothing plays")
+    check(Toggles.call(SettingCard("media", "Spotify", "Paused", on = false), true)?.second?.texts() == mapOf("action" to "play", "app" to "Spotify"), "a named app's card switches that app")
+    check(Toggles.call(SettingCard("media", "Media", "Paused", on = false), true)?.second?.texts() == mapOf("action" to "play"), "the plain media card names no app")
 
     println(if (failed == 0) "all passed" else "$failed failed")
     kotlin.check(failed == 0) { "CallGuard: $failed failed" }
