@@ -14,13 +14,13 @@
 // named next to it. Obfuscated names refer to the jadx output of base.apk
 // (package defpackage). RuntimeShader needs Android 13; the watch runs 16+.
 //
-// What is not here:
-// - The drifting dots (mwz.bf, Google's "EnergyShader" library). Gemini
-//   shows them only behind a server flag (45788878) or the debug pref
-//   "debug-enable-dots-key", so the watch normally doesn't draw them.
-// - The black scrim under the glow (pur.p): transparent at the top, black
-//   from 70 % down. Gemini's window is black (voiceplate_background), so it
-//   never shows.
+// Over the waves drift Gemini's white dots (mwz.bf, Google's "EnergyShader"
+// library; behind server flag 45788878, which the watch has on). They show
+// while the glow is open and fade as it closes.
+//
+// Under it all lies Gemini's scrim (pur.p, [WatchScrim]): the window is
+// see-through (Gemini's neg.k makes its activity translucent), and the scrim
+// darkens the watch face's lower part for the glow.
 
 package at.quickme.prism.watch
 
@@ -45,6 +45,7 @@ import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -55,8 +56,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
@@ -65,6 +68,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.wear.compose.material3.ColorScheme
@@ -162,9 +166,9 @@ internal val EaseQh = CubicBezierEasing(0.33f, 0f, 0.67f, 1f)      // qlq.h
  * - [welcome]: true while Gemini's welcome plays (ENTERING_WELCOME,
  *   LOADING_TO_WELCOME_INTRO). The first Listening then starts with a burst.
  * - [audioBoost]: the mic's pulse, from [rememberAudioBoost].
- * - [alpha], [glowAlpha], [baseGlowFillProgress], [fullScreenTransition]:
- *   Gemini's "CombinedGlowAnimationValues" and fade to black, which the
- *   screen's phase drives (WatchGlowMotion.kt).
+ * - [alpha], [glowAlpha], [baseGlowFillProgress], [dotsSpeed], [dotsAlpha],
+ *   [fullScreenTransition]: Gemini's "CombinedGlowAnimationValues" and fade
+ *   to black, which the screen's phase drives (WatchGlowMotion.kt).
  */
 @RequiresApi(33)
 @Composable
@@ -178,6 +182,8 @@ fun WatchGlow(
     glowAlpha: () -> Float = { 1f },
     baseGlowFillProgress: () -> Float = { 0f },
     fullScreenTransition: () -> Float = { 0f },
+    dotsSpeed: () -> Float = { 1f },
+    dotsAlpha: () -> Float = { 1f },
     colors: WatchGlowColors = WatchGlowColors(),
     theming: Boolean = false,
 ) {
@@ -217,7 +223,38 @@ fun WatchGlow(
         GiBackground(widthFraction, heightFraction, { isClosed.value }, fullScreenTransition, colors, theming)
         StaticGlow(micState, widthFraction, glowAlpha, colors)
         Waves(micState, welcome, glowAlpha, audioBoost, { widthFraction() * 0.8f }, colors)
+        Dots({ isClosed.value }, dotsAlpha, dotsSpeed)
     }
+}
+
+/**
+ * Gemini's scrim under the glow (pur.p, its gradient qke 12): a square as
+ * tall as the screen at its bottom, clear down to 27 % of its height, 97 %
+ * black at 70 % and black at the bottom, at [alpha]. Over a see-through
+ * window it darkens the watch face where the glow rises.
+ */
+@Composable
+fun BoxScope.WatchScrim(alpha: () -> Float, modifier: Modifier = Modifier) {
+    Box(
+        modifier
+            .align(Alignment.BottomCenter)
+            .layout { measurable, constraints ->
+                val side = constraints.maxHeight
+                val p = measurable.measure(Constraints.fixed(side, side))
+                layout(p.width, p.height) { p.place(0, 0) }
+            }
+            .graphicsLayer { this.alpha = alpha() }
+            .drawBehind {
+                drawRect(
+                    Brush.verticalGradient(
+                        0f to Color.Transparent,
+                        0.27f to Color.Transparent,
+                        0.7f to Color.Black.copy(alpha = 0.97f),
+                        1f to Color.Black,
+                    ),
+                )
+            },
+    )
 }
 
 /**
@@ -518,6 +555,102 @@ private fun BoxScope.Waves(
                 s.setFloatUniform("currentAmp2", amp2 + (0.2125f - amp2) * p)
                 s.setFloatUniform("wave1CenterX", 0.35f * shift + 0.25f)
                 s.setFloatUniform("wave2CenterX", 0.35f * shift)
+            },
+    )
+}
+
+/**
+ * The drifting dots (mwz.bf): GI_DOTS_SHADER on a box as wide as the screen
+ * and as high as the glow before it is lifted (qls 10 and 11), drawn through
+ * GI_DOTS_MASK_SHADER (gkz 19). They fade out as the glow closes (qke 20)
+ * and with [dotsAlpha] (qke 15). Their clock runs at [dotsSpeed] (oiy, gkz:
+ * each frame's time times the speed); it stops while they can't be seen.
+ */
+@RequiresApi(33)
+@Composable
+private fun BoxScope.Dots(isClosed: () -> Float, dotsAlpha: () -> Float, dotsSpeed: () -> Float) {
+    val density = LocalDensity.current.density
+    val dots = remember(density) {
+        RuntimeShader(GI_DOTS_SHADER).apply {
+            // What prv's constructor and prp's uniform map set (pqx, prc.b);
+            // the map's dp values (pru, prt) times the density, as prp.ce does.
+            val d = density
+            setFloatUniform("inCornerRadii", 10f * d, 10f * d, 10f * d, 10f * d)
+            setFloatUniform("inMargins", 0f, 0f, 0f, 0f)
+            setFloatUniform("inSpread", 0f)
+            setFloatUniform("inDotsAlpha", 1f)
+            setColorUniform("inDotsColor", android.graphics.Color.WHITE)
+            setFloatUniform("inDotsYGradientWeight", 0f)
+            setFloatUniform("inDotsHdrBoost", 1f)
+            setFloatUniform("inDotsWaveFrequency", 0.02f)
+            setFloatUniform("inDotsWaveAmplitude", 3f * d)
+            setFloatUniform("inDotsWaveSpeed", 10f)
+            setFloatUniform("inDotsMaskInnerStrokeWidth", 59f * d)
+            setFloatUniform("inDotsMaskOuterStrokeWidth", 59f * d)
+            setFloatUniform("inDotsGridSize", 3.5f * d)
+            setFloatUniform("inDotsMaxRadius", 0.12f * d)
+            setFloatUniform("inDotsMinRadius", -0.07f * d)
+            setFloatUniform("inDotsBlurRadius", 0.1f * d)
+            setFloatUniform("inDotsMoveStrength", 2f)
+            setFloatUniform("inDotsSizeNoiseScale", 0.03f, 0.04f)
+            setFloatUniform("inDotsMotionNoiseScale", 2f, 2f)
+            setFloatUniform("inDotsMotionNoiseSpeed", 0.6f, 0.9f, -1.79f)
+            setFloatUniform("inDotsThresholdMin", -0.75f)
+            setFloatUniform("inDotsThresholdMax", 1f)
+            setFloatUniform("inDotsNoiseRotationSpeed", 0.1f)
+            setFloatUniform("inDotsNoiseSpatialScale", 0.00277f * d)
+            setFloatUniform("inDotsNoiseManhattanLimit", 0.35f)
+        }
+    }
+    val mask = remember { RuntimeShader(GI_DOTS_MASK_SHADER) }
+    val visible by remember { derivedStateOf { dotsAlpha() > 0f && isClosed() < 1f } }
+    var seconds by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(visible) {
+        if (!visible) return@LaunchedEffect
+        var last = -1L
+        while (true) {
+            withFrameMillis { now ->
+                if (last >= 0) seconds += (now - last) * dotsSpeed() / 1000f
+                last = now
+            }
+        }
+    }
+    if (!visible) return
+    Box(
+        Modifier
+            .align(Alignment.BottomCenter)
+            .fractionOfMax({ 1f }, { (isClosed() * 0.1f + 0.59f) * 1.05f })
+            .graphicsLayer { alpha = dotsAlpha() }
+            .graphicsLayer {
+                alpha = 1f - isClosed()
+                compositingStrategy = CompositingStrategy.Offscreen
+            }
+            .drawWithCache {
+                val dotsBrush = ShaderBrush(dots)
+                val maskBrush = ShaderBrush(mask)
+                onDrawBehind {
+                    val w = size.width
+                    val h = size.height
+                    dots.setFloatUniform("inTime", seconds)
+                    dots.setFloatUniform("inCenterX", w / 2f)
+                    dots.setFloatUniform("inCenterY", h / 2f)
+                    dots.setFloatUniform("inWidth", w)
+                    dots.setFloatUniform("inHeight", h)
+                    dots.setFloatUniform("inResolution", w, h)
+                    drawRect(dotsBrush)
+                    // gkz 19: the mask's ellipse follows the glow's shape.
+                    val c = isClosed()
+                    val open = 1f - c
+                    mask.setFloatUniform("resolution", w, h)
+                    mask.setFloatUniform("isClosed", c)
+                    mask.setFloatUniform("ellipseCenter", 0.5f, open * 0.7f + 0.05f * c)
+                    mask.setFloatUniform(
+                        "ellipseScale",
+                        maxOf((open * 0.28f + 0.539f * c) * 0.7f, 0.001f),
+                        maxOf((0.31f * open + 0.95f * c) * (0.865f * open + 0.65f * c), 0.001f),
+                    )
+                    drawRect(maskBrush, blendMode = BlendMode.SrcIn)
+                }
             },
     )
 }

@@ -6,6 +6,12 @@
 // phone (Watch.ASSIST), whose assistant does the work with all of its tools,
 // and shows the answer as it comes (Watch.ASSIST_UPDATE). Tap the mic to go
 // on; a new opening within a minute goes on with the same conversation.
+//
+// It is an overlay as Gemini's is (its MainActivity; neg.k, neg.l, kfm 18):
+// the window is see-through (Theme.Prism.WatchAssist) and opens and closes
+// without a window animation, so the glow rises over the watch face. Once
+// the answer takes the screen, black fades in under it (500 ms, qlq.a) and
+// the window turns opaque.
 
 package at.quickme.prism.watch
 
@@ -22,12 +28,14 @@ import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -36,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
@@ -74,15 +83,20 @@ class WatchAssistActivity : ComponentActivity() {
     private var level by mutableIntStateOf(0)
     private val meter = WatchSpeechLevel()
     private var heard by mutableStateOf("")
+    /** The recognizer listens (onReadyForSpeech); before that the glow shows Gemini's connecting look. */
+    private var ready by mutableStateOf(false)
     private var lines by mutableStateOf<List<AssistLine>>(emptyList())
     private var notice by mutableStateOf<String?>(null)
     private var recognizer: SpeechRecognizer? = null
     private var request: String? = null
     private var fresh = true
     private var timeout: Job? = null
+    /** The window is opaque: the answer took the screen (it stays so until the overlay closes). */
+    private var opaque = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        noWindowAnimation()
         WatchSide.start(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         fresh = SystemClock.elapsedRealtime() - lastClosed > RESUME_MS || lastClosed == 0L
@@ -108,10 +122,26 @@ class WatchAssistActivity : ComponentActivity() {
             val glowColors = remember(scheme) { scheme?.let { WatchGlowColors.themed(it) } ?: WatchGlowColors() }
             MaterialTheme(colorScheme = scheme ?: MaterialTheme.colorScheme) {
                 CompositionLocalProvider(GeminiText.LocalColor provides (scheme?.onSurface ?: GeminiText.LocalColor.current)) {
-                    Box(Modifier.fillMaxSize().background(Color.Black)) {
-                        // Gemini's response screen takes over once words come; the
-                        // listening content fades out under it (WatchGlowPhase.Answer).
-                        val answering = glowPhase == WatchGlowPhase.Answer && lines.any { it.kind == "answer" }
+                    // Gemini's response screen takes over once words come; the
+                    // listening content fades out under it (WatchGlowPhase.Answer).
+                    val answering = glowPhase == WatchGlowPhase.Answer && lines.any { it.kind == "answer" }
+                    // Black over the watch face once the answer takes the screen
+                    // (kfm 18: 500 ms, qlq.a), then an opaque window (neg.l).
+                    val backdrop = remember { Animatable(if (opaque) 1f else 0f) }
+                    LaunchedEffect(answering) {
+                        if (answering && !opaque) {
+                            backdrop.animateTo(1f, tween(500, easing = EaseQa))
+                            opaque = true
+                            if (Build.VERSION.SDK_INT >= 30) setTranslucent(false)
+                        }
+                    }
+                    Box(Modifier.fillMaxSize().drawBehind { drawRect(Color.Black, alpha = backdrop.value) }) {
+                        // Gemini's look before its listening screen is up (no screen
+                        // data yet): the glow open, the dots on it, nothing else. Prism
+                        // keeps it until the recognizer listens and the opening has played.
+                        val opening = phase == Phase.LISTENING && heard.isEmpty() &&
+                            (!ready || glowPhase == WatchGlowPhase.Invoke)
+                        val query = heard.ifEmpty { null }.takeIf { notice == null }
                         if (Build.VERSION.SDK_INT >= 33) {
                             val motion = rememberWatchGlowMotion(glowPhase) { done ->
                                 if (done == WatchGlowPhase.Invoke && glowPhase == WatchGlowPhase.Invoke) glowPhase = WatchGlowPhase.Idle
@@ -119,23 +149,24 @@ class WatchAssistActivity : ComponentActivity() {
                             WatchAssistantGlow(
                                 phase = glowPhase,
                                 micState = when (phase) {
-                                    Phase.LISTENING -> WatchMicState.Listening
+                                    Phase.LISTENING -> if (opening) WatchMicState.ClosedNoTransition else WatchMicState.Listening
                                     Phase.THINKING -> WatchMicState.Processing
                                     Phase.ANSWERING, Phase.DONE -> WatchMicState.Closed
                                 },
                                 level = { level },
                                 // Waiting for a tap: Gemini's glow stays open and calm.
                                 micButtonVisible = phase == Phase.DONE,
+                                systemText = query == null,
                                 modifier = Modifier.fillMaxSize(),
                                 colors = glowColors,
                                 theming = scheme != null,
                                 motion = motion,
                             )
-                            if (!answering || motion.contentAlpha.value > 0f) {
+                            if (!opening && (!answering || motion.contentAlpha.value > 0f)) {
                                 WatchListeningContent(
                                     motion = motion,
                                     micButtonVisible = phase == Phase.DONE,
-                                    query = heard.ifEmpty { null }.takeIf { notice == null },
+                                    query = query,
                                     system = notice,
                                     detail = lines.lastOrNull { it.kind == "step" && it.running }?.text?.takeIf { phase == Phase.THINKING },
                                     onMic = { listen() },
@@ -200,6 +231,17 @@ class WatchAssistActivity : ComponentActivity() {
         }
     }
 
+    /** Gemini's overridePendingTransition(0, 0): no window animation in or out. */
+    @Suppress("DEPRECATION")
+    private fun noWindowAnimation() {
+        if (Build.VERSION.SDK_INT >= 34) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            overridePendingTransition(0, 0)
+        }
+    }
+
     override fun onDestroy() {
         recognizer?.destroy()
         recognizer = null
@@ -227,6 +269,7 @@ class WatchAssistActivity : ComponentActivity() {
         }
         notice = null
         heard = ""
+        ready = false
         lines = emptyList()
         phase = Phase.LISTENING
         meter.reset()
@@ -234,7 +277,9 @@ class WatchAssistActivity : ComponentActivity() {
         if (glowPhase != WatchGlowPhase.Invoke) glowPhase = WatchGlowPhase.Idle
         val r = recognizer ?: SpeechRecognizer.createSpeechRecognizer(this).also { recognizer = it }
         r.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onReadyForSpeech(params: Bundle?) {
+                ready = true
+            }
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {
                 // dB to power, which Gemini's meter takes (only its ratio to the noise floor matters).

@@ -4,8 +4,8 @@
 // glow (WatchGlow.kt) and to the screen's content.
 //
 // - Invoke (ENTERING_WELCOME, pur.F + qlt, 900 ms): the glow grows out of the
-//   bottom edge, wider before taller, and fades in after 200 ms; the
-//   screen's content fades in and rises 7.4 % of the screen's height.
+//   bottom edge, wider before taller, and fades in after 200 ms with the
+//   scrim under it; the screen's content fades in and rises 7.4 % of the screen's height.
 // - Listening and thinking aren't timelines: the mic state does them
 //   (WatchGlow's waves, processing band).
 // - Answer (TRANSITIONING into the response, pur.v + qlx, 500 ms): the glow
@@ -14,7 +14,8 @@
 // - FadeToBlack (TRANSITIONING to anything else, qmi): the glow turns black
 //   over the whole screen in 200 ms.
 // - Dismiss (EXITING, qlp.z + qln, 250 ms): the glow sinks by half the
-//   screen's height and fades out; the mic closes without its transition.
+//   screen's height and fades out, the scrim in 200 ms; the mic closes
+//   without its transition.
 //
 // The specs are copied from those classes.
 
@@ -22,6 +23,7 @@ package at.quickme.prism.watch
 
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
@@ -74,6 +76,9 @@ class WatchGlowMotion internal constructor() {
     val dotsAlpha = Animatable(1f)
     val fullScreen = Animatable(0f)
 
+    /** The scrim under the glow (pur.p's alpha, qlm.a). */
+    val scrimAlpha = Animatable(1f)
+
     /** The listening screen's content (qke 6: its icon, prompt and mic button). */
     val contentAlpha = Animatable(1f)
     val contentTranslationY = Animatable(0f)
@@ -84,7 +89,7 @@ class WatchGlowMotion internal constructor() {
 
     internal suspend fun rest() {
         scaleX.snapTo(1f); scaleY.snapTo(1f); translationY.snapTo(0f)
-        glowAlpha.snapTo(1f); fill.snapTo(0f); dotsAlpha.snapTo(1f); fullScreen.snapTo(0f)
+        glowAlpha.snapTo(1f); fill.snapTo(0f); dotsAlpha.snapTo(1f); fullScreen.snapTo(0f); scrimAlpha.snapTo(1f)
         contentAlpha.snapTo(1f); contentTranslationY.snapTo(0f)
         answerAlpha.snapTo(1f); answerTranslationY.snapTo(0f)
     }
@@ -106,18 +111,18 @@ fun rememberWatchGlowMotion(phase: WatchGlowPhase, onPhaseFinished: (WatchGlowPh
         when (phase) {
             WatchGlowPhase.Invoke -> {
                 m.rest()
-                m.glowAlpha.snapTo(0f); m.scaleX.snapTo(0f); m.scaleY.snapTo(0f); m.dotsAlpha.snapTo(0f)
+                m.glowAlpha.snapTo(0f); m.scrimAlpha.snapTo(0f); m.scaleX.snapTo(0f); m.scaleY.snapTo(0f); m.dotsAlpha.snapTo(0f)
                 m.contentAlpha.snapTo(0f); m.contentTranslationY.snapTo(windowHeight * 0.074f)
                 coroutineScope {
-                    // qbt 17: nothing for 200 ms, then in.
-                    launch {
-                        m.glowAlpha.animateTo(1f, keyframes {
-                            durationMillis = 900
-                            0f at 0 using LinearEasing
-                            0f at 200 using EaseQd
-                            1f at 900
-                        })
+                    // qbt 17: nothing for 200 ms, then in; the glow and the scrim alike.
+                    val fadeIn = keyframes {
+                        durationMillis = 900
+                        0f at 0 using LinearEasing
+                        0f at 200 using EaseQd
+                        1f at 900
                     }
+                    launch { m.glowAlpha.animateTo(1f, fadeIn) }
+                    launch { m.scrimAlpha.animateTo(1f, fadeIn) }
                     // qbt 15: the width leads...
                     launch {
                         m.scaleX.animateTo(1f, keyframes {
@@ -171,6 +176,7 @@ fun rememberWatchGlowMotion(phase: WatchGlowPhase, onPhaseFinished: (WatchGlowPh
                     launch { m.glowAlpha.animateTo(0f, tween(250, easing = FastOutLinearInEasing)) }
                     launch { m.translationY.animateTo(screenHeight * 0.5f, tween(250, easing = FastOutLinearInEasing)) }
                     launch { m.contentAlpha.animateTo(0f, tween(200, easing = FastOutLinearInEasing)) }
+                    launch { m.scrimAlpha.animateTo(0f, tween(200, easing = FastOutLinearInEasing)) }
                 }
                 finished(phase)
             }
@@ -180,13 +186,22 @@ fun rememberWatchGlowMotion(phase: WatchGlowPhase, onPhaseFinished: (WatchGlowPh
 }
 
 /**
- * Gemini's watch glow, phase timelines and all: drop it in behind a watch
- * activity's content (full screen, black behind it).
+ * Gemini's watch glow, phase timelines and all, with its scrim: drop it in
+ * behind a watch activity's content, full screen, over a see-through window
+ * (the watch face) or black.
  *
  * - [micState]: listening, processing or closed.
  * - [micButtonVisible]: Gemini shows the mic button when it waits for a tap.
  *   With it hidden, listening reacts to [level] and the glow takes its
- *   closed shape; with it visible the glow stays open and calm.
+ *   closed shape; with it visible the glow stays open, and its waves, static
+ *   glow and dots fade out (qlp's IDLE: glowAlpha and dotsAlpha 0, 200 ms
+ *   linear as qmb fades them).
+ * - [systemText]: Gemini's own words show (its welcome, the ellipsis, a
+ *   notice) rather than the owner's: the dots slow to 0.3 ("DotsSpeed",
+ *   200 ms).
+ * - Before the mic opens ([micState] ClosedNoTransition, no mic button) the
+ *   glow is open with nothing on it but the dots: Gemini's look while it
+ *   connects.
  * - [level]: the mic level 0..100 ([WatchSpeechLevel]).
  * - [colors], [theming]: WatchGlowColors.themed and true for the watch's own colours.
  * - Use [motion]'s content values for the screen's own text and buttons.
@@ -199,6 +214,7 @@ fun WatchAssistantGlow(
     level: () -> Int,
     modifier: Modifier = Modifier,
     micButtonVisible: Boolean = false,
+    systemText: Boolean = false,
     colors: WatchGlowColors = WatchGlowColors(),
     theming: Boolean = false,
     motion: WatchGlowMotion = rememberWatchGlowMotion(phase),
@@ -213,30 +229,37 @@ fun WatchAssistantGlow(
         WatchMicState.Closed, WatchMicState.ClosedNoTransition -> phase == WatchGlowPhase.Answer
     }
     val boost by rememberAudioBoost(level, enabled = listening)
-    Box(
-        modifier
-            .fillMaxSize()
-            .graphicsLayer {
-                scaleX = motion.scaleX.value
-                scaleY = motion.scaleY.value
-                translationY = motion.translationY.value
-                transformOrigin = TransformOrigin(0.5f, 1f)
-            },
-    ) {
-        WatchGlow(
-            // The whole screen, so the glow's box can sit at its bottom.
-            modifier = Modifier.fillMaxSize(),
-            micState = mic,
-            closed = closed,
-            welcome = phase == WatchGlowPhase.Invoke,
-            audioBoost = { boost },
-            alpha = { motion.glowAlpha.value },
-            glowAlpha = { motion.glowAlpha.value },
-            baseGlowFillProgress = { motion.fill.value },
-            fullScreenTransition = { motion.fullScreen.value },
-            colors = colors,
-            theming = theming,
-        )
+    val shown by animateFloatAsState(if (micButtonVisible) 0f else 1f, tween(200, easing = LinearEasing), label = "IdleGlowAlpha")
+    val dotsSpeed by animateFloatAsState(if (systemText) 0.3f else 1f, tween(200, easing = EaseQc), label = "DotsSpeed")
+    Box(modifier.fillMaxSize()) {
+        WatchScrim({ motion.scrimAlpha.value })
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = motion.scaleX.value
+                    scaleY = motion.scaleY.value
+                    translationY = motion.translationY.value
+                    transformOrigin = TransformOrigin(0.5f, 1f)
+                },
+        ) {
+            WatchGlow(
+                // The whole screen, so the glow's box can sit at its bottom.
+                modifier = Modifier.fillMaxSize(),
+                micState = mic,
+                closed = closed,
+                welcome = phase == WatchGlowPhase.Invoke,
+                audioBoost = { boost },
+                alpha = { motion.glowAlpha.value },
+                glowAlpha = { motion.glowAlpha.value * shown },
+                baseGlowFillProgress = { motion.fill.value },
+                fullScreenTransition = { motion.fullScreen.value },
+                dotsSpeed = { dotsSpeed },
+                dotsAlpha = { motion.dotsAlpha.value * shown },
+                colors = colors,
+                theming = theming,
+            )
+        }
     }
 }
 
