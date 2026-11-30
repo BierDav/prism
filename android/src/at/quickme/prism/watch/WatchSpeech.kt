@@ -73,19 +73,21 @@ internal class PhoneSpeech(private val app: Context, private val node: String, p
         if (pieces.isEmpty()) return
         val channels = Wearable.getChannelClient(app)
         var channel: ChannelClient.Channel? = null
+        var out: java.io.OutputStream? = null
         try {
-            // Made before the channel opens, so the watch plays it as it arrives.
-            var pcm = Speaker.synthesize(app, pieces[0])
-            val ch = channels.openChannel(node, Watch.SPEECH + "$request/$number").await()
-            channel = ch
-            channels.getOutputStream(ch).await().use { out ->
-                for (i in pieces.indices) {
-                    out.write(pcm)
-                    out.flush()
-                    if (i + 1 < pieces.size) pcm = Speaker.synthesize(app, pieces[i + 1])
+            // The channel opens once the first piece is made, so the watch plays it as it arrives.
+            Speaker.synthesizeInOrder(app, pieces) { i, pcm ->
+                if (i == 0) {
+                    val ch = channels.openChannel(node, Watch.SPEECH + "$request/$number").await()
+                    channel = ch
+                    out = channels.getOutputStream(ch).await()
                 }
+                val o = out ?: return@synthesizeInOrder
+                o.write(pcm)
+                o.flush()
             }
         } finally {
+            runCatching { out?.close() }
             channel?.let { ch -> withContext(kotlinx.coroutines.NonCancellable) { runCatching { channels.close(ch).await() } } }
         }
     }
