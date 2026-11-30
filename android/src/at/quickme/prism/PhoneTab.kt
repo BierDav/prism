@@ -183,6 +183,7 @@ fun PhoneTab(padding: PaddingValues) {
             DeviceKeyStatus.failed("Unusable: ${e.message}")
         }
     }
+    QuickMeChain()
     PhoneContent(
         padding, s, version,
         deviceKey = key,
@@ -198,6 +199,11 @@ fun PhoneTab(padding: PaddingValues) {
                     onOpenActions = { context.startActivity(PlacementActivity.actionsIntent(context)) },
                     onOpenLimits = { context.startActivity(PlacementActivity.limitsIntent(context)) },
                 )
+            }
+        },
+        quickMe = {
+            if (PrismApi.enrolled(context)) {
+                QuickMeSection()
             }
         },
         mailSettings = {
@@ -222,6 +228,7 @@ internal fun PhoneContent(
     onCheckUpdates: () -> Unit,
     onRelease: () -> Unit,
     placementSettings: @Composable () -> Unit,
+    quickMe: @Composable () -> Unit = {},
     mailSettings: @Composable () -> Unit = {},
     onShell: () -> Unit = {},
     onHotspot: () -> Unit = {},
@@ -267,6 +274,7 @@ internal fun PhoneContent(
             }
         }
         item { placementSettings() }
+        item { quickMe() }
         item { mailSettings() }
         item { SectionHeader("Device", Modifier.padding(start = 4.dp, top = 8.dp)) }
         item {

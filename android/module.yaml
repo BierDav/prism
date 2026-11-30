@@ -83,6 +83,9 @@ dependencies:
   - $libs.kotlinmailer.core
   - $libs.kotlinmailer.smtp
   - $libs.kotlinmailer.jmap
+  # Custom Tabs for the sign-ins (QuickMe.kt, MatrixAuth.kt): QuickMe,
+  # Matrix through MAS and FH OÖ Moodle, in the browser's own session.
+  - $libs.browser
 
 settings:
   android:

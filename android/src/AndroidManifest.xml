@@ -97,6 +97,10 @@
         <intent>
             <action android:name="android.intent.action.SET_TIMER" />
         </intent>
+        <!-- The browsers with Custom Tabs, for the sign-ins (QuickMe.kt). -->
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
+        </intent>
     </queries>
 
     <application
@@ -181,6 +185,29 @@
         <service android:name=".PrismRecognitionService" android:exported="false" />
 
         <activity android:name=".NetbirdActivity" android:exported="false" />
+        <!-- The sign-ins' redirects (QuickMe.kt, MatrixAuth.kt): QuickMe's
+             at.quickme.prism://quickme/callback and MAS's
+             at.quickme.prism:/matrix/callback, and FH OÖ Moodle's host-less
+             moodlemobile://token=…. Checked against the sign-in Prism started. -->
+        <activity
+            android:name=".AuthCallbackActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="at.quickme.prism" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="moodlemobile" />
+            </intent-filter>
+        </activity>
         <activity android:name=".PlacementActivity" android:exported="false" />
         <activity
             android:name=".assistant.AssistHistoryActivity"

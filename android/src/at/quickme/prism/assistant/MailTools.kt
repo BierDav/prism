@@ -1,17 +1,22 @@
 // Email tools for the Prism assistant, backed by the Rocky-synced MailAccount
 // settings (Phone tab -> Mail). Sends via BierDav/Kotlinmailer (SMTP & JMAP)
-// and reads IMAP inboxes directly over TLS/STARTTLS.
+// and reads IMAP inboxes directly over TLS/STARTTLS. Accounts with auth
+// "quickme" (Gmail, Microsoft) sign in with XOAUTH2 and a token QuickMe's
+// Account API gives right before (docs/quickme.md), not a password.
 
 package at.quickme.prism.assistant
 
 import android.content.Context
 import at.quickme.kotlinmailer.email.emailBuilder
 import at.quickme.kotlinmailer.jmap.jmapMailer
+import at.quickme.kotlinmailer.smtp.SmtpSecurity
 import at.quickme.kotlinmailer.smtp.smtpMailer
 import at.quickme.prism.PrismApi
+import at.quickme.prism.QuickMe
 import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.assistant.core.ToolArgumentException
 import at.quickme.prism.assistant.core.Tools
+import at.quickme.prism.core.Xoauth2
 import at.quickme.prism.shared.MailAccount
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
@@ -60,6 +65,28 @@ internal suspend fun pickMailAccount(app: Context, query: String?): MailAccount 
     }
 }
 
+/** How an account signs in to IMAP: its password, or XOAUTH2 with a token from QuickMe. */
+internal sealed class MailLogin(val user: String) {
+    class Password(user: String, val password: String) : MailLogin(user)
+    class XOAuth2(user: String, val token: String) : MailLogin(user)
+
+    override fun toString(): String = "${javaClass.simpleName}($user)"
+}
+
+/** The account's sign-in now: for a QuickMe account, a fresh token from the Account API. */
+internal suspend fun mailLogin(app: Context, account: MailAccount): MailLogin {
+    val user = account.username.ifBlank { account.email }
+    return if (account.usesQuickMe) MailLogin.XOAuth2(user, quickMeMailToken(app, account)) else MailLogin.Password(user, account.password)
+}
+
+/** The access token of the provider account a QuickMe mail account is linked as. */
+internal suspend fun quickMeMailToken(app: Context, account: MailAccount): String {
+    val target = account.quickmeTarget.ifBlank {
+        throw IllegalStateException("${account.displayName} signs in via QuickMe but doesn't say which linked account (quickmeTarget).")
+    }
+    return QuickMe.providerToken(app, target)
+}
+
 internal fun mailTools(app: Context): List<AssistantTool> {
     suspend fun enabledAccounts() = enabledMailAccounts(app)
     suspend fun pickAccount(query: String?) = pickMailAccount(app, query)
@@ -93,7 +120,8 @@ internal fun mailTools(app: Context): List<AssistantTool> {
                 }
                 val limit = (args.optInt("limit") ?: 10).coerceIn(1, 25)
                 val query = args.optString("query")?.trim()?.takeIf { it.isNotEmpty() }
-                val items = withContext(Dispatchers.IO) { ImapReader.list(account, query, limit) }
+                val login = mailLogin(app, account)
+                val items = withContext(Dispatchers.IO) { ImapReader.list(account, login, query, limit) }
                 if (items.isEmpty()) return ToolOutput("No matching emails in ${account.displayName}.")
                 return ToolOutput(
                     "${account.displayName} (${account.email}), newest first:\n" + items.joinToString("\n") {
@@ -114,7 +142,8 @@ internal fun mailTools(app: Context): List<AssistantTool> {
                     throw ToolArgumentException("${account.displayName} doesn't have an IMAP server configured for reading.")
                 }
                 val uid = args.int("uid")
-                val body = withContext(Dispatchers.IO) { ImapReader.read(account, uid) }
+                val login = mailLogin(app, account)
+                val body = withContext(Dispatchers.IO) { ImapReader.read(account, login, uid) }
                 return ToolOutput(body.take(8000))
             }
         },
@@ -135,14 +164,14 @@ internal fun mailTools(app: Context): List<AssistantTool> {
                 val to = args.string("to")
                 val subject = args.string("subject")
                 val body = args.string("body")
-                sendMail(account, to, subject, body)
+                sendMail(app, account, to, subject, body)
                 return ToolOutput("Sent email from ${account.email} to $to (Subject: $subject).")
             }
         },
     )
 }
 
-private suspend fun sendMail(account: MailAccount, to: String, subject: String, body: String) {
+private suspend fun sendMail(app: Context, account: MailAccount, to: String, subject: String, body: String) {
     val email = emailBuilder {
         from(account.email)
         to(to)
@@ -169,7 +198,15 @@ private suspend fun sendMail(account: MailAccount, to: String, subject: String, 
         val user = account.username.ifBlank { account.email }
         val mailer = smtpMailer(account.smtpHost) {
             port = account.smtpPort
-            if (user.isNotBlank() && account.password.isNotBlank()) {
+            security = when (account.smtpTls) {
+                MailAccount.TLS_IMPLICIT -> SmtpSecurity.TLS
+                MailAccount.TLS_NONE -> SmtpSecurity.NONE
+                else -> SmtpSecurity.STARTTLS
+            }
+            if (account.usesQuickMe) {
+                // XOAUTH2 with the linked account's token, asked for when the mailer signs in.
+                oauth2(user) { quickMeMailToken(app, account) }
+            } else if (user.isNotBlank() && account.password.isNotBlank()) {
                 credentials(user, account.password)
             }
         }
@@ -187,7 +224,7 @@ internal data class ImapSummary(val uid: Int, val from: String, val subject: Str
 internal object ImapReader {
     private const val TIMEOUT_MS = 15_000
 
-    fun list(account: MailAccount, query: String?, limit: Int): List<ImapSummary> = connect(account) { conn ->
+    fun list(account: MailAccount, login: MailLogin, query: String?, limit: Int): List<ImapSummary> = connect(account, login) { conn ->
         conn.cmd("SELECT INBOX")
         val searchCmd = if (query != null) {
             val q = quote(query)
@@ -220,7 +257,7 @@ internal object ImapReader {
         }
     }
 
-    fun read(account: MailAccount, uid: Int): String = connect(account) { conn ->
+    fun read(account: MailAccount, login: MailLogin, uid: Int): String = connect(account, login) { conn ->
         conn.cmd("SELECT INBOX")
         val lines = conn.cmd("UID FETCH $uid (BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)] BODY.PEEK[TEXT])")
         lines
@@ -231,7 +268,7 @@ internal object ImapReader {
     }
 
     /** INBOX's UIDVALIDITY and UIDNEXT now: a wait for mail (Waiter) takes only what comes after. */
-    fun mark(account: MailAccount): Pair<Long, Long> = connect(account) { conn ->
+    fun mark(account: MailAccount, login: MailLogin): Pair<Long, Long> = connect(account, login) { conn ->
         val lines = conn.cmd("STATUS INBOX (UIDVALIDITY UIDNEXT)")
         val status = lines.firstOrNull { it.startsWith("* STATUS", true) }.orEmpty()
         fun num(key: String) = Regex("$key\\s+(\\d+)", RegexOption.IGNORE_CASE).find(status)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
@@ -243,7 +280,7 @@ internal object ImapReader {
      * containing [sender] and [subject] (empty: any), oldest first, and
      * INBOX's UIDVALIDITY now.
      */
-    fun since(account: MailAccount, from: Long, sender: String, subject: String): Pair<Long, List<Long>> = connect(account) { conn ->
+    fun since(account: MailAccount, login: MailLogin, from: Long, sender: String, subject: String): Pair<Long, List<Long>> = connect(account, login) { conn ->
         val select = conn.cmd("SELECT INBOX")
         val validity = select.firstNotNullOfOrNull { Regex("UIDVALIDITY\\s+(\\d+)", RegexOption.IGNORE_CASE).find(it)?.groupValues?.get(1)?.toLongOrNull() } ?: 0L
         val criteria = buildString {
@@ -258,7 +295,7 @@ internal object ImapReader {
         validity to uids
     }
 
-    private fun <T> connect(account: MailAccount, block: (Conn) -> T): T {
+    private fun <T> connect(account: MailAccount, login: MailLogin, block: (Conn) -> T): T {
         val raw = Socket()
         raw.connect(InetSocketAddress(account.imapHost, account.imapPort), TIMEOUT_MS)
         raw.soTimeout = TIMEOUT_MS
@@ -280,8 +317,14 @@ internal object ImapReader {
                 }
                 conn = Conn(socket)
             }
-            val user = account.username.ifBlank { account.email }
-            conn.cmd("LOGIN ${quote(user)} ${quote(account.password)}")
+            when (login) {
+                is MailLogin.Password -> conn.cmd("LOGIN ${quote(login.user)} ${quote(login.password)}")
+                is MailLogin.XOAuth2 -> try {
+                    conn.cmd("AUTHENTICATE XOAUTH2 " + Xoauth2.initialResponse(login.user, login.token), continuation = "")
+                } catch (e: IllegalStateException) {
+                    throw IllegalStateException("${account.displayName} refused QuickMe's token for ${login.user} (${e.message}). Check the account linked at QuickMe.")
+                }
+            }
             val result = block(conn)
             runCatching { conn.cmd("LOGOUT") }
             return result
@@ -299,13 +342,24 @@ internal object ImapReader {
 
         fun readLine(): String = reader.readLine() ?: throw IllegalStateException("IMAP server closed the connection")
 
-        fun cmd(command: String): List<String> {
+        /**
+         * [command] and its untagged answers. With a [continuation], a
+         * continuation request ("+ …", as XOAUTH2's error challenge) is
+         * answered with it; without, such lines are answers like any other (a
+         * message's text can start with "+").
+         */
+        fun cmd(command: String, continuation: String? = null): List<String> {
             val t = "A${++tag}"
             writer.write("$t $command\r\n")
             writer.flush()
             val out = ArrayList<String>()
             while (true) {
                 val line = readLine()
+                if (continuation != null && line.startsWith("+")) {
+                    writer.write("$continuation\r\n")
+                    writer.flush()
+                    continue
+                }
                 if (line.startsWith("$t ")) {
                     if (!line.startsWith("$t OK", ignoreCase = true)) {
                         throw IllegalStateException("IMAP error: ${line.removePrefix("$t ").trim()}")
