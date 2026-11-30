@@ -235,7 +235,10 @@ async fn the_phone_reads_and_acts_through_its_replica() {
         .await
         .expect("worker"),
     );
-    let phone_inv = worker.invite(Some("david-pixel")).await.expect("invite phone");
+    let phone_inv = worker
+        .invite(Some("david-pixel"))
+        .await
+        .expect("invite phone");
 
     // What the leader keeps in the replica.
     let firing = json!({"status": "firing", "alerts": [{
@@ -621,4 +624,135 @@ async fn bad_requests_get_the_servers_errors() {
     let (status, body) = call(&replica, "GET", "/v1/settings/model", None).await;
     assert_eq!((status, &body["reasoning"]), (200, &Value::Null), "{body}");
     replica.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscriptions_are_saved_changed_tested_and_deleted() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let replica = rocky_prism_ffi::open_replica(dir.path().display().to_string(), false)
+        .await
+        .expect("open");
+    let draft = json!({
+        "title": "Theo's t3skills",
+        "description": "Notify me when Theo updates his t3skills repo",
+        "script": "notify('x')",
+        "schedule": "*/30 * * * *",
+        "timezone": "Europe/Vienna",
+        "urgency": "urgent",
+    });
+    let (status, body) = call(&replica, "POST", "/v1/subscriptions", Some(draft.clone())).await;
+    assert_eq!(status, 200, "{body}");
+    let sub = &body["subscription"];
+    let id = sub["id"].as_str().expect("id").to_string();
+    assert!(!id.is_empty());
+    assert_eq!(sub["enabled"], true);
+    assert_eq!(sub["createdBy"], "david-pixel");
+    assert!(sub["nextRunAt"].as_i64().unwrap() > now());
+    // The same save again is the same subscription.
+    let (_, again) = call(&replica, "POST", "/v1/subscriptions", Some(draft.clone())).await;
+    assert_eq!(again["subscription"]["id"], id.as_str());
+
+    // Replaced by id: the urgency changes.
+    let mut edit = draft.clone();
+    edit["id"] = json!(id);
+    edit["urgency"] = json!("ring");
+    let (status, body) = call(&replica, "POST", "/v1/subscriptions", Some(edit)).await;
+    assert_eq!(
+        (status, body["subscription"]["urgency"].clone()),
+        (200, json!("ring"))
+    );
+
+    let (status, body) = call(
+        &replica,
+        "PUT",
+        &format!("/v1/subscriptions/{id}/enabled"),
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        (
+            body["subscription"]["enabled"].clone(),
+            body["subscription"]["nextRunAt"].clone()
+        ),
+        (json!(false), json!(0))
+    );
+    let (status, _) = call(
+        &replica,
+        "POST",
+        &format!("/v1/subscriptions/{id}/run"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let (_, list) = call(&replica, "GET", "/v1/subscriptions", None).await;
+    assert_eq!(list["subscriptions"].as_array().unwrap().len(), 1);
+    assert_eq!(list["events"], json!([]));
+
+    // Bad drafts are refused with the reason.
+    for (field, value, says) in [
+        ("schedule", json!("every hour"), "five cron fields"),
+        ("schedule", json!("0 0 8 * * *"), "five cron fields"),
+        ("timezone", json!("Vienna"), "time zone"),
+        ("urgency", json!("loud"), "Urgency"),
+        ("title", json!(" "), "title"),
+    ] {
+        let mut bad = draft.clone();
+        bad[field] = value;
+        let (status, body) = call(&replica, "POST", "/v1/subscriptions", Some(bad)).await;
+        assert_eq!(status, 400, "{field}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains(says),
+            "{field}: {body}"
+        );
+    }
+
+    // Without a leader a dry run waits: 202, not done.
+    let (status, body) = call_waiting(
+        &replica,
+        "POST",
+        "/v1/subscriptions/test",
+        Some(json!({"script": "log(1)", "requestId": "t-1"})),
+        1,
+    )
+    .await;
+    assert_eq!(
+        (status, body["test"]["done"].clone()),
+        (202, json!(false)),
+        "{body}"
+    );
+
+    let (status, _) = call(&replica, "DELETE", &format!("/v1/subscriptions/{id}"), None).await;
+    assert_eq!(status, 200);
+    let (_, list) = call(&replica, "GET", "/v1/subscriptions", None).await;
+    assert_eq!(list["subscriptions"], json!([]));
+    // Each create with its own request ID is a new subscription, also after
+    // a delete; a retry with the same one is the same.
+    let mut fresh = draft.clone();
+    fresh["requestId"] = json!("5f1e3c2a-0b7d-4e8f-9a6b-1c2d3e4f5a6b");
+    let (status, a) = call(&replica, "POST", "/v1/subscriptions", Some(fresh.clone())).await;
+    assert_eq!(status, 200, "{a}");
+    let (_, again) = call(&replica, "POST", "/v1/subscriptions", Some(fresh)).await;
+    assert_eq!(again["subscription"]["id"], a["subscription"]["id"]);
+    let mut other = draft.clone();
+    other["requestId"] = json!("0a1b2c3d-4e5f-4061-8728-394a5b6c7d8e");
+    let (_, b) = call(&replica, "POST", "/v1/subscriptions", Some(other)).await;
+    assert_ne!(a["subscription"]["id"], b["subscription"]["id"]);
+    assert_ne!(a["subscription"]["id"], json!(id));
+    let (_, list) = call(&replica, "GET", "/v1/subscriptions", None).await;
+    assert_eq!(list["subscriptions"].as_array().unwrap().len(), 2);
+    // A deleted one stays deleted.
+    let mut late = draft.clone();
+    late["id"] = json!(id);
+    let (status, _) = call(&replica, "POST", "/v1/subscriptions", Some(late)).await;
+    assert_eq!(status, 409);
+    let (status, _) = call(
+        &replica,
+        "PUT",
+        &format!("/v1/subscriptions/{id}/enabled"),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, 404);
 }

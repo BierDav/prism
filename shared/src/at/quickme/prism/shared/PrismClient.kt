@@ -434,6 +434,61 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
         )
     }
 
+    // --- Subscriptions ---
+
+    /** Every subscription, newest first, and their recent notifications. */
+    @Throws(Exception::class)
+    suspend fun subscriptions(): SubscriptionList =
+        decode(send("GET", "/v1/subscriptions"), SubscriptionList.serializer())
+
+    /** Creates [draft], or replaces the subscription its id names (its state stays). */
+    @Throws(Exception::class)
+    suspend fun saveSubscription(draft: SubscriptionDraft): Subscription =
+        decode(
+            send("POST", "/v1/subscriptions", json.encodeToJsonElement(SubscriptionDraft.serializer(), draft)),
+            SubscriptionAnswer.serializer(),
+        ).subscription
+
+    /** Pauses or resumes a subscription. */
+    @Throws(Exception::class)
+    suspend fun setSubscriptionEnabled(id: String, enabled: Boolean): Subscription =
+        decode(
+            send("PUT", "/v1/subscriptions/${T3Links.encode(id)}/enabled", buildJsonObject { put("enabled", enabled) }),
+            SubscriptionAnswer.serializer(),
+        ).subscription
+
+    /** Asks the leader to run a subscription at once, as its schedule would. */
+    @Throws(Exception::class)
+    suspend fun runSubscription(id: String): Subscription =
+        decode(send("POST", "/v1/subscriptions/${T3Links.encode(id)}/run", buildJsonObject {}), SubscriptionAnswer.serializer())
+            .subscription
+
+    @Throws(Exception::class)
+    suspend fun deleteSubscription(id: String) {
+        send("DELETE", "/v1/subscriptions/${T3Links.encode(id)}")
+    }
+
+    /**
+     * Runs [script] once on the leader without sending anything or keeping its
+     * state, starting from [state] (a JSON object, or null for `{}`). Waits for
+     * the outcome; [SubscriptionTest.done] is false when the leader hasn't
+     * answered in time (call again with the same [requestId]).
+     */
+    @Throws(Exception::class)
+    suspend fun testSubscription(script: String, requestId: String, state: JsonElement? = null): SubscriptionTest =
+        decode(
+            send(
+                "POST",
+                "/v1/subscriptions/test",
+                buildJsonObject {
+                    put("script", script)
+                    put("requestId", requestId)
+                    if (state != null) put("state", state)
+                },
+            ),
+            SubscriptionTestAnswer.serializer(),
+        ).test
+
     // --- The exchange ---
 
     private suspend fun send(method: String, path: String, body: JsonElement? = null, authorized: Boolean = true): String {

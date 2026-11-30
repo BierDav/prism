@@ -1,9 +1,9 @@
-// `prism preview [--menu-bar] [--dark|--light] [--approval|--approvals|--machines|--profiles|--wifi] [--expand N]
+// `prism preview [--menu-bar] [--dark|--light] [--approval|--machines|--profiles|--subscriptions|--wifi] [--expand N]
 // [--live --config FILE] [--snapshot PNG]`: the popout in an ordinary window,
 // for screenshots (`screencapture -l <id>`; it prints the window id), or with
 // --menu-bar as a live menu-bar icon next to the installed app.
-// --approvals opens it on the Approvals tab, --approval shows the approval
-// dialog instead. --snapshot draws the window itself into PNG after a few
+// --subscriptions opens it on the Subscriptions tab (sample subscriptions and
+// notifications), --approval shows the approval dialog instead. --snapshot draws the window itself into PNG after a few
 // seconds and quits: no screen recording permission needed, so it works over
 // SSH. Without --live it shows sample alerts; with --live it opens this Mac's
 // replica like the app (quit the app first: one process opens it). The approvals are always samples: an answer goes
@@ -32,8 +32,8 @@ enum Preview {
         }
         if options.contains("--wifi") {
             UserDefaults.standard.set(PopoutView.Tab.wifi.rawValue, forKey: "popoutTab")
-        } else if options.contains("--approvals") {
-            UserDefaults.standard.set(PopoutView.Tab.approvals.rawValue, forKey: "popoutTab")
+        } else if options.contains("--subscriptions") {
+            UserDefaults.standard.set(PopoutView.Tab.subscriptions.rawValue, forKey: "popoutTab")
         } else if options.contains("--profiles") {
             UserDefaults.standard.set(PopoutView.Tab.profiles.rawValue, forKey: "popoutTab")
         } else if options.contains("--machines") {
@@ -43,6 +43,7 @@ enum Preview {
         }
         if let index = options.firstIndex(of: "--expand"), index + 1 < options.count {
             AlertsView.initiallyExpanded = Int64(options[index + 1])
+            SubscriptionsView.initiallyExpanded = options[index + 1]
         }
         if options.contains("--menu-bar") {
             AppDelegate.previewMode = true

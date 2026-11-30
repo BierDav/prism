@@ -12,6 +12,8 @@
     <!-- The assistant overlay's camera in its + menu (AssistCamera.kt); granted by Prism itself as the Device Owner. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- Approvals and a ringing subscription full screen (Approver.kt, RingActivity.kt); since
+         Android 14 an app op, which Prism allows itself through the shell (Ringer.ensureAccess). -->
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
@@ -39,7 +41,8 @@
     <!-- The assistant's tools (src/at/quickme/prism/assistant/PhoneTools.kt):
          calls placed and texts sent without asking, texts, contacts and the
          calendar read to answer, alarms and timers in the clock app, Do Not
-         Disturb. The runtime ones Prism grants itself as the Device Owner. -->
+         Disturb (and the ring channel's bypass of it, RingActivity.kt). The
+         runtime ones Prism grants itself as the Device Owner. -->
     <uses-permission android:name="android.permission.CALL_PHONE" />
     <uses-permission android:name="android.permission.SEND_SMS" />
     <uses-permission android:name="android.permission.READ_SMS" />
@@ -115,6 +118,16 @@
             android:excludeFromRecents="true"
             android:showWhenLocked="true"
             android:turnScreenOn="true" />
+        <!-- A subscription that rings (RingActivity.kt): over the lock screen, screen on. -->
+        <activity
+            android:name=".RingActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true" />
+        <receiver android:name=".RingDismissReceiver" android:exported="false" />
         <!-- A T3 question, from its sticky notification (Questions.kt); unlock first. -->
         <activity
             android:name=".QuestionActivity"

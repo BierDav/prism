@@ -10,10 +10,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.tooling.preview.Preview
 import at.quickme.prism.AlertsState
-import at.quickme.prism.ApprovalsStatus
+import at.quickme.prism.DeviceKeyStatus
 import at.quickme.prism.MachinesState
 import at.quickme.prism.QuestionsState
 import at.quickme.prism.Sample
+import at.quickme.prism.SubscriptionsState
 import at.quickme.prism.ui.PrismTheme
 
 /** The owner's phone, as Android Studio names it; the renderer draws the whole screen for it. */
@@ -53,10 +54,11 @@ fun sampleQuestions() = QuestionsState().apply {
     loaded = true
 }
 
-internal fun sampleApprovals(empty: Boolean = false) = ApprovalsStatus(
-    pending = if (empty) emptyList() else listOf(Sample.approval(), Sample.approval(long = true)),
-    history = if (empty) emptyList() else Sample.history(),
-    key = "P-256 in StrongBox (Titan M)" to
-        "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHq3cN5Yv0mYVd4kR2bq8Jt1fXc8m2T0p7xZf4G9Lw6yQe1sA3uKd0R5tN8vB2cH7jM4nP9aX6wE1rT3yU5iO0k=",
-    keyFailure = null,
+fun sampleSubscriptions() = SubscriptionsState().apply {
+    list = Sample.subscriptionList()
+}
+
+internal fun sampleDeviceKey() = DeviceKeyStatus(
+    "P-256 in StrongBox (Titan M)",
+    "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHq3cN5Yv0mYVd4kR2bq8Jt1fXc8m2T0p7xZf4G9Lw6yQe1sA3uKd0R5tN8vB2cH7jM4nP9aX6wE1rT3yU5iO0k=",
 )

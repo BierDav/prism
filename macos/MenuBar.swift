@@ -2,9 +2,10 @@
 // the menu-bar extra, Prism's glyph with the number of open critical alerts.
 // Its popout has five tabs: Alerts (AlertsView.swift, from the Prism
 // server), Machines (MachinesView.swift), Profiles (ProfilesView.swift),
-// Approvals: what waits for the owner, the last decisions and this Mac's
-// public key, and Wi-Fi (WiFiView.swift): the reliable networks and the
-// phone's hotspot.
+// Subscriptions (SubscriptionsView.swift): the assistant's scheduled scripts
+// and what they sent, and Wi-Fi (WiFiView.swift): the reliable networks and
+// the phone's hotspot. Approvals come as the dialog (ApprovalPanel.swift);
+// this Mac's public key is in the header's menu (Copy Public Key).
 
 import AppKit
 import Combine
@@ -43,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         approver.onQueueChange = { [weak panel] in panel?.update() }
         UNUserNotificationCenter.current().delegate = self
+        PrismStore.registerNotificationCategories()
         approver.start()
         Self.store.start()
         Self.hotspot.start()
@@ -91,16 +93,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     /// A notification about an agent opens its thread in T3 Code; one about
-    /// a publication opens its https link.
+    /// a publication opens its https link. A subscription's stops its ringing
+    /// and opens its link (http/https only), else the Subscriptions tab;
+    /// dismissing a ringing one stops it too.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        if let text = response.notification.request.content.userInfo["link"] as? String,
+        let info = response.notification.request.content.userInfo
+        if let text = info["link"] as? String,
            let link = URL(string: text), link.scheme == "t3code" || link.scheme == "https" {
             DispatchQueue.main.async { NSWorkspace.shared.open(link) }
         }
+        if info["subscription"] is String {
+            let opened = response.actionIdentifier == UNNotificationDefaultActionIdentifier
+            let url = (info["url"] as? String).flatMap(PrismStore.openableURL)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    AppDelegate.store?.stopRinging()
+                    guard opened else { return }
+                    if let url {
+                        NSWorkspace.shared.open(url)
+                    } else {
+                        AppDelegate.openPopout(on: .subscriptions)
+                    }
+                }
+            }
+        }
         completionHandler()
+    }
+
+    /// Opens the menu-bar popout on `tab`, by clicking Prism's status item
+    /// (SwiftUI's MenuBarExtra has no API for it).
+    @MainActor
+    static func openPopout(on tab: PopoutView.Tab) {
+        UserDefaults.standard.set(tab.rawValue, forKey: "popoutTab")
+        NSApp.activate()
+        for window in NSApp.windows where window.className.contains("NSStatusBarWindow") {
+            if let button = Self.statusButton(in: window.contentView) {
+                button.performClick(nil)
+                return
+            }
+        }
+    }
+
+    @MainActor
+    private static func statusButton(in view: NSView?) -> NSButton? {
+        guard let view else { return nil }
+        if let button = view as? NSButton { return button }
+        for subview in view.subviews {
+            if let button = statusButton(in: subview) { return button }
+        }
+        return nil
     }
 
     /// Shown even while the app is frontmost (the popout is open).
@@ -197,7 +241,7 @@ enum PrismGlyph {
 
 struct PopoutView: View {
     enum Tab: String, CaseIterable, Identifiable {
-        case alerts, machines, profiles, approvals = "approval", wifi
+        case alerts, machines, profiles, subscriptions, wifi
 
         var id: String { rawValue }
 
@@ -206,7 +250,7 @@ struct PopoutView: View {
             case .alerts: "Alerts"
             case .machines: "Machines"
             case .profiles: "Profiles"
-            case .approvals: "Approvals"
+            case .subscriptions: "Subscriptions"
             case .wifi: "Wi-Fi"
             }
         }
@@ -216,7 +260,7 @@ struct PopoutView: View {
             case .alerts: selected ? "bell.fill" : "bell"
             case .machines: "server.rack"
             case .profiles: selected ? "square.stack.3d.up.fill" : "square.stack.3d.up"
-            case .approvals: selected ? "checkmark.shield.fill" : "checkmark.shield"
+            case .subscriptions: "bell.and.waves.left.and.right"
             case .wifi: "wifi"
             }
         }
@@ -226,7 +270,7 @@ struct PopoutView: View {
             case .alerts: "1"
             case .machines: "2"
             case .profiles: "3"
-            case .approvals: "4"
+            case .subscriptions: "4"
             case .wifi: "5"
             }
         }
@@ -236,7 +280,7 @@ struct PopoutView: View {
             case .alerts: 1
             case .machines: 2
             case .profiles: 3
-            case .approvals: 4
+            case .subscriptions: 4
             case .wifi: 5
             }
         }
@@ -279,7 +323,7 @@ struct PopoutView: View {
                 if hotspot.keyFile != nil {
                     HotspotBanner(hotspot: hotspot, wifi: hotspot.wifi, showWifiProblem: tab != .wifi)
                 }
-                PopoutTabBar(selection: tabBinding, approver: approver, store: store, hotspot: hotspot, wifi: hotspot.wifi)
+                PopoutTabBar(selection: tabBinding, store: store, hotspot: hotspot, wifi: hotspot.wifi)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 10)
                 Divider()
@@ -293,7 +337,7 @@ struct PopoutView: View {
                 case .alerts: AlertsView(store: store)
                 case .machines: MachinesView(store: store)
                 case .profiles: ProfilesView(store: store)
-                case .approvals: ApprovalTab(approver: approver)
+                case .subscriptions: SubscriptionsView(store: store)
                 case .wifi: WiFiView(hotspot: hotspot, wifi: hotspot.wifi, networks: hotspot.wifi.networks)
                 }
             }
@@ -326,7 +370,8 @@ struct PopoutView: View {
                     if abs(height - screenHeight) > 1 { screenHeight = height }
                 },
                 onBack: { navigation.goBack(current: tab) { tab = $0 } },
-                onForward: { navigation.goForward(current: tab) { tab = $0 } }
+                onForward: { navigation.goForward(current: tab) { tab = $0 } },
+                onOpen: { store.stopRinging() }
             )
             tabShortcuts
         }
@@ -430,7 +475,6 @@ struct PopoutView: View {
 /// with a concentric sliding selection pill.
 private struct PopoutTabBar: View {
     @Binding var selection: PopoutView.Tab
-    @ObservedObject var approver: Approver
     @ObservedObject var store: PrismStore
     @ObservedObject var hotspot: Hotspot
     @ObservedObject var wifi: WiFiSwitch
@@ -471,9 +515,11 @@ private struct PopoutTabBar: View {
                 ? .red
                 : store.alerts.contains { $0.level != .info } ? .orange : .blue
             return .count(count, tint)
-        case .approvals:
-            let count = approver.pending.count
-            return count > 0 ? .count(count, .orange) : nil
+        case .subscriptions:
+            // A ringing subscription, or one whose last run failed.
+            if store.ringing { return .dot(.orange) }
+            let failing = store.subscriptions?.subscriptions.contains { $0.enabled && $0.failing } ?? false
+            return failing ? .dot(.red) : nil
         case .wifi:
             if hotspot.problem != nil || wifi.problem != nil || (wifi.joinError != nil && wifi.joining) {
                 return .dot(.orange)
@@ -493,8 +539,8 @@ private struct PopoutTabBar: View {
             let critical = store.openCritical
             let detail = critical > 0 ? "\(store.alerts.count) open, \(critical) critical" : "\(store.alerts.count) open"
             return "\(item.title), \(detail)"
-        case .approvals where !approver.pending.isEmpty:
-            return "\(item.title), \(approver.pending.count) pending"
+        case .subscriptions where store.subscriptions?.subscriptions.contains(where: { $0.enabled && $0.failing }) == true:
+            return "\(item.title), one is failing"
         case .wifi where hotspot.advertising != nil || wifi.joining || wifi.state != .away:
             return "\(item.title), hotspot active"
         case .wifi where hotspot.problem != nil || wifi.problem != nil:
@@ -761,179 +807,5 @@ private struct ServerStatus: View {
             text += "\nUpdated \(updated.formatted(date: .omitted, time: .standard))"
         }
         return text
-    }
-}
-
-/// Approvals: what waits for the owner (a click shows it in the dialog) and
-/// the last decisions.
-struct ApprovalTab: View {
-    @ObservedObject var approver: Approver
-    @Environment(\.popoutNavigation) private var navigation
-
-    var body: some View {
-        PopoutScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                if !approver.pending.isEmpty {
-                    pending
-                    Divider()
-                }
-                history
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .onAppear { navigation?.dismissSubstate = nil }
-    }
-
-    private func heading(_ text: String, count: Int? = nil) -> some View {
-        HStack(spacing: 6) {
-            SectionLabel(text)
-            if let count, count > 0 {
-                Text("\(count)")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.tertiary)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .padding(.bottom, 4)
-    }
-
-    private var pending: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            heading("Waiting for you", count: approver.pending.count)
-            ForEach(approver.pending) { request in
-                PendingRow(request: request) { approver.show(request.id) }
-            }
-            Spacer().frame(height: 6)
-        }
-    }
-
-    private var history: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            heading("Recent decisions", count: approver.history.isEmpty ? nil : approver.history.count)
-            if approver.history.isEmpty {
-                Text("No decisions yet.")
-                    .font(.callout)
-                    .foregroundStyle(.tertiary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 18)
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(approver.history.enumerated()), id: \.offset) { _, decision in
-                        HistoryRow(decision: decision)
-                    }
-                }
-                .padding(.bottom, 8)
-            }
-        }
-    }
-}
-
-/// A pending approval: what, from where, and the time left.
-private struct PendingRow: View {
-    @ObservedObject var request: PendingApproval
-    let open: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: open) {
-            HStack(alignment: .center, spacing: 9) {
-                Image(systemName: "hand.raised.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.orange)
-                    .frame(width: 18)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        HostBadge(host: request.approval.source)
-                        Spacer(minLength: 4)
-                        TimelineView(.periodic(from: .now, by: 1)) { context in
-                            let left = max(0, Int(request.expiresAt.timeIntervalSince(context.date)))
-                            Text("\(left / 60):\(String(format: "%02d", left % 60)) left")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(left < 60 ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-                        }
-                    }
-                    Text(visible(request.approval.title))
-                        .font(.callout.weight(.medium))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
-            .contentShape(Rectangle())
-            .background(hovering ? Color.primary.opacity(0.06) : .clear)
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .help("Show this approval")
-    }
-}
-
-private struct HistoryRow: View {
-    let decision: Decision
-    @State private var hovering = false
-
-    private var date: Date { Date(timeIntervalSince1970: TimeInterval(decision.time)) }
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 9) {
-            Image(systemName: symbol)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 18)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    HostBadge(host: decision.source)
-                    Text(label)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(tint)
-                    Spacer(minLength: 4)
-                    Text(date, format: .relative(presentation: .named))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Text(visible(decision.title))
-                    .font(.callout)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .foregroundStyle(.primary.opacity(0.85))
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-        .background(hovering ? Color.primary.opacity(0.06) : .clear)
-        .onHover { hovering = $0 }
-        .help("\(visible(decision.title))\n\(label) from \(visible(decision.source)), \(date.formatted(date: .abbreviated, time: .standard))")
-    }
-
-    private var label: String {
-        switch decision.outcome {
-        case .approved: "Approved"
-        case .denied: "Denied"
-        case .expired: "Expired"
-        case .withdrawn: "Withdrawn"
-        default: decision.outcome.name.capitalized
-        }
-    }
-
-    private var symbol: String {
-        switch decision.outcome {
-        case .approved: "checkmark.circle.fill"
-        case .denied: "xmark.circle.fill"
-        case .expired: "clock.badge.xmark"
-        default: "arrow.uturn.backward.circle"
-        }
-    }
-
-    private var tint: Color {
-        switch decision.outcome {
-        case .approved: .green
-        case .denied: .red
-        default: .secondary
-        }
     }
 }

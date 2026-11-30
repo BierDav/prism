@@ -290,7 +290,7 @@ pub struct AndroidReleaseRow {
 // ---------------------------------------------------------------------------
 
 impl PrismClient {
-    async fn exec_one(&self, sql: &str, args: Vec<SqlValue>) -> Result<(), PrismError> {
+    pub(crate) async fn exec_one(&self, sql: &str, args: Vec<SqlValue>) -> Result<(), PrismError> {
         let sql = sql.to_owned();
         self.db
             .write(async move |tx| tx.execute(&sql, args).await)
@@ -299,7 +299,7 @@ impl PrismClient {
             .map_err(storage_err)
     }
 
-    async fn insert_one(
+    pub(crate) async fn insert_one(
         &self,
         table: &str,
         sql: &str,
@@ -318,7 +318,11 @@ impl PrismClient {
             .map_err(storage_err)
     }
 
-    async fn request_exists(&self, table: &str, request_id: &str) -> Result<bool, PrismError> {
+    pub(crate) async fn request_exists(
+        &self,
+        table: &str,
+        request_id: &str,
+    ) -> Result<bool, PrismError> {
         let mut rows = self
             .db
             .query(
@@ -330,7 +334,7 @@ impl PrismClient {
         Ok(rows.next().await.map_err(storage_err)?.is_some())
     }
 
-    async fn claim_request(
+    pub(crate) async fn claim_request(
         &self,
         table: &str,
         request_id: &str,
@@ -1446,7 +1450,10 @@ impl PrismClient {
         .await
     }
 
-    pub async fn pending_call_requests(&self, since: i64) -> Result<Vec<CallRequestRow>, PrismError> {
+    pub async fn pending_call_requests(
+        &self,
+        since: i64,
+    ) -> Result<Vec<CallRequestRow>, PrismError> {
         let mut rows = self
             .db
             .query(

@@ -408,10 +408,7 @@ async fn noop_writes_skip_rocky_transactions() {
         })
         .await
         .expect("noop activity");
-    client
-        .prune_phase3(200, 60)
-        .await
-        .expect("empty prune");
+    client.prune_phase3(200, 60).await.expect("empty prune");
 
     // A genuine write after the no-ops should be the ONLY event emitted.
     client
