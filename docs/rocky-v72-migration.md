@@ -150,15 +150,23 @@ member list the Job waits for is taken now.
 ## 3. Pod 0 swaps
 
 Pod 0's v71 replica takes writes until it stops, and pods 1 and 2 replicate
-them from it. Right before the swap, check that they keep up: write a
-marker event on pod 0 and wait until pod 1 lists it.
+them from it. Right before the swap, check that they keep up: report a
+failing marker check on pod 0 and wait until pod 1 lists it. Only a failed
+report is stored (an `ok` one for an unknown check is dropped). It opens a
+host alert, which you resolve after the swap.
 
 ```sh
-mtok="migration-check.$(printf 'prism-machine:migration-check' | openssl dgst -sha256 -hmac "$key" | sed 's/.* //')"
-curl -fsS -H "authorization: Bearer $mtok" -H 'content-type: application/json' \
-  -d '{"check":"migration","status":"ok","summary":"before the swap"}' http://127.0.0.1:18080/v1/events
-w 1 /v1/machines | grep -c migration-check   # 1 once pod 1 has it
+mtok="rocky-v72.$(printf 'prism-machine:rocky-v72' | openssl dgst -sha256 -hmac "$key" | sed 's/.* //')"
+mark() { curl -fsS -H "authorization: Bearer $mtok" -H 'content-type: application/json' \
+  -d "{\"check\":\"swap\",\"status\":\"$2\",\"summary\":\"Rocky v72 swap marker\"}" "http://127.0.0.1:1808$1/v1/events"; }
+mark 0 failed
+w 1 /v1/machines | grep -c rocky-v72   # 1 once pod 1 has it
 ```
+
+When stopping, pod 0 first finishes its HTTP requests and hands over the
+leader lease, then closes its replica. So writes after the marker can only
+come from pod 0's last moments. Rocky syncs them live, and anything it
+missed stays in the backup of pod 0's set-aside replica.
 
 Then remove the `updateStrategy` block from `deploy/worker.yaml` and merge. Pod 0
 restarts on beta.14 and logs:
@@ -167,8 +175,8 @@ restarts on beta.14 and logs:
 prism-worker: This device's replica is from an older Rocky version (…); set it aside in /data/prism-old-<unix> and opened the linked owner replica
 ```
 
-Its node is now the linked device (`GET /v1/rocky/contact`). It imports from
-pods 1 and 2: wait for `blockers []` and `/ready`. Then check that pod 0's
+Its node is now the linked device (`GET /v1/rocky/contact`). Resolve the
+marker with `mark 1 ok`. Pod 0 imports from pods 1 and 2: wait for `blockers []` and `/ready`. Then check that pod 0's
 `/v1/machines` shows recent host events, and that a worker answers the apps.
 Watch pod 0's log for `approved members' checkpoints` and for `UnlistedCheckpoint`
 blockers that stay.
@@ -179,7 +187,6 @@ Put the partition back and merge. Then delete pod 0
 (`kubectl -n monitoring delete pod prism-worker-0`), so that it comes back on
 the old image; the crash-looping pod would otherwise stay. Check its image,
 run step 2 again, then repeat this step.
-
 
 ## 4. Phone and Macs
 
