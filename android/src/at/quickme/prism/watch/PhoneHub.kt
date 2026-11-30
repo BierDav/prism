@@ -17,6 +17,7 @@ import at.quickme.prism.PrismApi
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.AssistantSession
 import at.quickme.prism.assistant.core.Entry
+import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.Approval
 import at.quickme.prism.shared.Approvals
 import at.quickme.prism.shared.PrismClient
@@ -50,16 +51,29 @@ object PhoneHub {
     @Volatile private var approvals: List<Approval> = emptyList()
     @Volatile private var questions: List<Question>? = null
     private var publishing: Job? = null
-    /** The agents as last written for the watch. */
+    /** The agents as last read, and as last written for the watch. */
+    @Volatile private var agentRows: List<Agent>? = null
     @Volatile private var agents: AgentList? = null
     private var publishingAgents: Job? = null
+    /** How the pending write gets the agents: the most any request since the last write asked for. */
+    private var agentsRead = Read.NONE
+
+    /** Where a write of the agents gets them. */
+    private enum class Read {
+        /** As last read (the open questions changed). */
+        NONE,
+        /** From the replica if it is open, without keeping it open (it changed). */
+        IF_OPEN,
+        /** From the replica, opening it (Prism started, the watch asked, an action). */
+        OPEN,
+    }
 
     /** The phone's Prism started (PushService): the watch hears of its settings and the agents. */
     @JvmStatic
     fun start(c: Context) {
         if (Watch.on(c) || at.quickme.prism.DeviceKey.tv(c)) return
         publishSoon(c.applicationContext)
-        publishAgentsSoon(c.applicationContext)
+        publishAgentsSoon(c.applicationContext, Read.OPEN)
     }
 
     /** The pending approvals changed (Approver's queue). */
@@ -77,6 +91,7 @@ object PhoneHub {
         if (Watch.on(c)) return
         questions = open
         publishSoon(c.applicationContext)
+        publishAgentsSoon(c.applicationContext, Read.NONE)
     }
 
     /** A question was answered or closed here. */
@@ -88,6 +103,7 @@ object PhoneHub {
         if (known.none { it.id == id }) return
         questions = known.filterNot { it.id == id }
         publishSoon(c.applicationContext)
+        publishAgentsSoon(c.applicationContext, Read.NONE)
     }
 
     /** A push said a question opened: the list comes from the replica, which has it after its sync. */
@@ -117,30 +133,39 @@ object PhoneHub {
     @JvmStatic
     fun agentsChanged(c: Context) {
         if (Watch.on(c) || at.quickme.prism.DeviceKey.tv(c)) return
-        publishAgentsSoon(c.applicationContext)
+        publishAgentsSoon(c.applicationContext, Read.IF_OPEN)
     }
 
     @Synchronized
-    private fun publishAgentsSoon(app: Context) {
+    private fun publishAgentsSoon(app: Context, read: Read) {
+        if (read > agentsRead) agentsRead = read
         publishingAgents?.cancel()
         publishingAgents = scope.launch {
             delay(PUBLISH_AFTER_MS)
-            publishAgents(app)
+            publishAgents(app, synchronized(this@PhoneHub) { agentsRead })
+            // Not when cancelled: the next write reads as this one would have.
+            synchronized(this@PhoneHub) { agentsRead = Read.NONE }
         }
     }
 
-    /** Writes the agents for the watch when they differ from what it has. */
-    private suspend fun publishAgents(app: Context) {
+    /** Writes the agents for the watch when they differ from what it has: waiting while a question of theirs is open. */
+    private suspend fun publishAgents(app: Context, read: Read) {
         if (!PrismApi.enrolled(app)) return
-        val now = try {
-            WatchAgents.list(PrismApi.call(app) { agents("recent") })
+        val rows = try {
+            when (read) {
+                Read.NONE -> agentRows
+                // A change while it was open: closed by now, nothing new to read.
+                Read.IF_OPEN -> PrismApi.ifOpen(app) { agents("recent") } ?: agentRows
+                Read.OPEN -> PrismApi.call(app) { agents("recent") }
+            }
         } catch (e: PrismError) {
             Log.w(TAG, "agents for the watch: ${e.message}")
-            return
-        }
+            null
+        } ?: return
+        agentRows = rows
+        val now = WatchAgents.list(rows, questions.orEmpty())
         if (now == agents) return
-        put(app, Watch.AGENTS, WireJson.encodeToString(AgentList.serializer(), now).toByteArray())
-        agents = now
+        if (put(app, Watch.AGENTS, WireJson.encodeToString(AgentList.serializer(), now).toByteArray())) agents = now
     }
 
     @Synchronized
@@ -174,16 +199,16 @@ object PhoneHub {
         put(app, Watch.SETTINGS, WireJson.encodeToString(WatchSettings.serializer(), settings).toByteArray())
     }
 
-    /** Writes a DataItem; Play services syncs it to the watch (urgent: at once, not batched). */
-    private suspend fun put(app: Context, path: String, data: ByteArray) {
-        try {
-            Wearable.getDataClient(app).putDataItem(PutDataRequest.create(path).setData(data).setUrgent()).await()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            // No Play services (a TV), or none of its Wearable API.
-            Log.w(TAG, "can't write $path: ${e.message}")
-        }
+    /** Writes a DataItem; Play services syncs it to the watch (urgent: at once, not batched). False when it can't. */
+    private suspend fun put(app: Context, path: String, data: ByteArray): Boolean = try {
+        Wearable.getDataClient(app).putDataItem(PutDataRequest.create(path).setData(data).setUrgent()).await()
+        true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        // No Play services (a TV), or none of its Wearable API.
+        Log.w(TAG, "can't write $path: ${e.message}")
+        false
     }
 
     private suspend fun reply(app: Context, node: String, path: String, data: ByteArray) {
@@ -209,7 +234,7 @@ object PhoneHub {
                 publishSoon(app)
                 // Whatever the watch last had: it may have missed a write.
                 agents = null
-                publishAgentsSoon(app)
+                publishAgentsSoon(app, Read.OPEN)
             }
             Watch.AGENT -> scope.launch {
                 val r = decode(data, AgentRequest.serializer()) ?: return@launch
@@ -303,18 +328,20 @@ object PhoneHub {
                 "activity" -> Unit
                 "send" -> {
                     if (r.text.isBlank()) return AgentReply(r.id, "Nothing to send.")
-                    PrismApi.call(app) { sendToAgent(r.agent, r.text, PrismClient.requestId()) }
+                    // The watch's id for the tap: sent again, it isn't sent twice.
+                    PrismApi.call(app) { sendToAgent(r.agent, r.text, r.id) }
                 }
-                "stop" -> PrismApi.call(app) { stopAgent(r.agent, PrismClient.requestId()) }
+                "stop" -> PrismApi.call(app) { stopAgent(r.agent, r.id) }
                 else -> return AgentReply(r.id, "The phone doesn't know \"${r.action}\".")
             }
         } catch (e: PrismError) {
             return AgentReply(r.id, e.message ?: "The workers refused it.")
         }
-        if (r.action != "activity") publishAgentsSoon(app)
+        if (r.action != "activity") publishAgentsSoon(app, Read.OPEN)
         return try {
             val activity = PrismApi.call(app) { agentActivity(r.agent) }
-            AgentReply(r.id, agent = WatchAgents.of(activity.agent), steps = WatchAgents.steps(activity.items))
+            val asking = WatchAgents.asking(activity.agent, questions.orEmpty())
+            AgentReply(r.id, agent = WatchAgents.of(activity.agent, asking), steps = WatchAgents.steps(activity.items))
         } catch (e: PrismError) {
             // Sent or stopped all the same: only its steps didn't come.
             if (r.action == "activity") AgentReply(r.id, e.message ?: "The workers refused it.") else AgentReply(r.id)

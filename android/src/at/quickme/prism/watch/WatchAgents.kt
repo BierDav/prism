@@ -9,6 +9,7 @@ package at.quickme.prism.watch
 
 import at.quickme.prism.shared.ActivityItem
 import at.quickme.prism.shared.Agent
+import at.quickme.prism.shared.Question
 
 internal object WatchAgents {
     /** At most this many agents on the watch: every active one, then the latest that ended. */
@@ -21,20 +22,33 @@ internal object WatchAgents {
     const val MESSAGE_CHARS = 600
     const val STEP_CHARS = 120
 
-    /** [agent] as the watch lists it. */
-    fun of(agent: Agent) = WatchAgent(
-        id = agent.id,
-        title = agent.displayTitle,
-        status = agent.status,
-        place = agent.t3?.host?.ifEmpty { null } ?: agent.target,
-        since = if (agent.active) agent.createdAt else agent.lastChange,
-    )
+    /**
+     * [agent] as the watch lists it; [asking]: one of the open questions is
+     * its (the workers keep those apart and don't set questionPending).
+     */
+    fun of(agent: Agent, asking: Boolean = false): WatchAgent {
+        val status = if (asking && agent.active) "waiting" else agent.status
+        return WatchAgent(
+            id = agent.id,
+            title = agent.displayTitle,
+            status = status,
+            place = agent.t3?.host?.ifEmpty { null } ?: agent.target,
+            since = if (agent.active) agent.createdAt else agent.lastChange,
+        )
+    }
 
-    /** [agents] (GET /v1/agents?state=recent) for the watch: active ones first, newest first in each part. */
-    fun list(agents: List<Agent>): AgentList {
+    /** Whether one of [questions] is [agent]'s. */
+    fun asking(agent: Agent, questions: List<Question>): Boolean =
+        questions.any { it.agentId == agent.id || it.threadId == agent.id }
+
+    /**
+     * [agents] (GET /v1/agents?state=recent) for the watch, waiting while one
+     * of [questions] is theirs: active ones first, newest first in each part.
+     */
+    fun list(agents: List<Agent>, questions: List<Question> = emptyList()): AgentList {
         val (active, ended) = agents.partition { it.active }
         val shown = active.sortedByDescending { it.createdAt } + ended.sortedByDescending { it.lastChange }
-        return AgentList(shown.take(MAX_AGENTS).map(::of))
+        return AgentList(shown.take(MAX_AGENTS).map { of(it, asking(it, questions)) })
     }
 
     /** The latest of [items] (oldest first) as the watch shows them: words, and a line per other step. */
