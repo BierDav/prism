@@ -20,6 +20,18 @@
 //                           reliable networks
 //   presence-status         what Presence.swift sees: idle time, lid,
 //                           external display, and present or why not
+//   trackpad-status         the trackpads, Accessibility, the gestures'
+//                           tuning and intent model (Trackpad.swift)
+//   trackpad-record FILE [SECONDS]
+//                           record the trackpads' raw frames (JSON lines)
+//   trackpad-replay FILE…   run the gesture recognizer over recordings: its
+//                           decisions with their features, and its actions
+//   trackpad-train [--dry-run] FILE…
+//                           fit the gestures' intent model to recordings
+//                           (swipe*: deliberate swipes, others: not) and
+//                           write it for the app
+//   trackpad-haptic [WAVEFORM[:A:B]…]
+//                           play the trackpad actuator's clicks, numbered
 
 import CryptoKit
 import Foundation
@@ -44,6 +56,7 @@ func usage() -> Never {
                prism hotspot-uuid [--release] [KEYHEX WINDOW]
                prism wifi-status
                prism presence-status
+               prism trackpad-status | trackpad-record FILE [SECONDS] | trackpad-replay FILE... | trackpad-train [--dry-run] FILE... | trackpad-haptic [WAVEFORM[:A:B]...]
                prism preview [--menu-bar] [--dark|--light] [--approval|--machines|--profiles|--subscriptions|--wifi] [--expand N] [--live --config FILE] [--snapshot PNG]
 
         """.utf8))
@@ -65,7 +78,8 @@ case "self-test":
     let wifi = WiFiPolicy.selfTest()
     let calls = PhoneCalls.selfTest()
     let presence = MainActor.assumeIsolated { PresenceMonitor.selfTest() }
-    exit(signatures && shared && hotspot && wifi && calls && presence ? 0 : 1)
+    let gestures = GestureSelfTest.run()
+    exit(signatures && shared && hotspot && wifi && calls && presence && gestures ? 0 : 1)
 
 case "hotspot-uuid":
     var rest = Array(arguments.dropFirst())
@@ -87,6 +101,32 @@ case "wifi-status":
 
 case "presence-status":
     MainActor.assumeIsolated { PresenceMonitor.printStatus() }
+
+case "trackpad-status":
+    TrackpadTools.status()
+
+case "trackpad-record":
+    guard arguments.count == 2 || arguments.count == 3 else { usage() }
+    TrackpadTools.record(path: arguments[1], seconds: arguments.count == 3 ? Double(arguments[2]) ?? 30 : 30)
+
+case "trackpad-replay":
+    guard arguments.count >= 2 else { usage() }
+    TrackpadTools.replay(paths: Array(arguments.dropFirst()))
+
+case "trackpad-train":
+    var files = Array(arguments.dropFirst())
+    let dryRun = files.first == "--dry-run"
+    if dryRun { files.removeFirst() }
+    guard !files.isEmpty else { usage() }
+    TrackpadTools.train(paths: files, write: !dryRun)
+
+case "trackpad-haptic":
+    let clicks = arguments.dropFirst().compactMap { spec -> (Int32, Float, Float)? in
+        let parts = spec.split(separator: ":")
+        guard let waveform = Int32(parts[0]) else { return nil }
+        return (waveform, parts.count > 1 ? Float(parts[1]) ?? 0 : 0, parts.count > 2 ? Float(parts[2]) ?? 2 : 2)
+    }
+    TrackpadTools.haptic(clicks.isEmpty ? TrackpadTools.demo : clicks)
 
 case "sign":
     var rest = arguments.dropFirst()
