@@ -4,10 +4,16 @@
 //!
 //! It forwards a port on this machine's NetBird address to the service,
 //! asks the workers for the publication, waits until the edge reaches it
-//! through the public name, and renews the lease every 30 seconds. Ctrl-C,
-//! SIGTERM or SIGHUP end the publication; so does the owner in a Prism app,
-//! which ends this process. Killed outright, the lease lapses within two
-//! minutes, and the forwarder is gone with the process at once.
+//! through the public name, and renews the lease every 30 seconds. It never
+//! gives up on its own: without the network, NetBird, the workers or the
+//! service it keeps trying, and a publication whose lease lapsed meanwhile
+//! comes back with its name and short code. Ctrl-C, SIGTERM or SIGHUP end
+//! it; so does Stop in a Prism app, `--for`, or a refusal that trying again
+//! can't change. `--authenticated` lets only the owner through, signed in
+//! with QuickMe; the process checks an anonymous visitor is sent to the
+//! sign-in, and ends the publication if one ever gets through. Killed
+//! outright, the lease lapses within two minutes, and the forwarder is gone
+//! with the process at once.
 
 use crate::client::{Client, text};
 use serde_json::{Value, json};
@@ -20,12 +26,12 @@ use std::time::{Duration, Instant};
 /// fleet opens on the NetBird interface.
 const PORTS: std::ops::RangeInclusive<u16> = 47000..=47099;
 const RENEW_EVERY: Duration = Duration::from_secs(30);
-/// How long to wait for the edge to reach the forwarder.
-const VERIFY_FOR: Duration = Duration::from_secs(90);
 /// The path the forwarder answers itself, never forwarded.
 const PROBE_PREFIX: &str = "/.well-known/prism-publish/";
+/// The forwarder's own answer when the service doesn't take a connection.
+const UNANSWERED: &str = "The published service is not answering.\n";
 
-pub const USAGE: &str = "usage: prism publish [--name NAME] [--title TEXT] [--for DURATION] [--keep-host] [--json] [HOST:]PORT";
+pub const USAGE: &str = "usage: prism publish [--name NAME] [--title TEXT] [--for DURATION] [--keep-host] [--authenticated] [--json] [HOST:]PORT";
 
 static SIGNALLED: AtomicI32 = AtomicI32::new(0);
 
@@ -57,6 +63,7 @@ pub struct Options {
     pub title: String,
     pub for_seconds: i64,
     pub keep_host: bool,
+    pub authenticated: bool,
     pub json: bool,
     pub target: String,
 }
@@ -107,6 +114,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                     .ok_or_else(|| format!("--for {v}: say 90s, 45m, 8h or 2d"))?;
             }
             (true, "keep-host") => o.keep_host = true,
+            (true, "authenticated") => o.authenticated = true,
             (true, "json") => o.json = true,
             (true, _) => return Err(format!("unknown flag {a}")),
             (false, _) if o.target.is_empty() => o.target = a.to_string(),
@@ -225,17 +233,26 @@ fn serve(mut visitor: TcpStream, target: SocketAddr, nonce: &str) {
         }
     }
     let _ = visitor.set_read_timeout(None);
-    let probe = format!("GET {PROBE_PREFIX}{nonce} ");
-    if head.starts_with(probe.as_bytes()) {
+    // Anything under the probe's path is answered here and never forwarded:
+    // a signed-in-only publication routes that path without the sign-in.
+    let line = head.split(|b| *b == b'\r').next().unwrap_or_default();
+    let path = line.split(|b| *b == b' ').nth(1).unwrap_or_default();
+    if path.starts_with(PROBE_PREFIX.as_bytes()) {
+        let ok = path == format!("{PROBE_PREFIX}{nonce}").as_bytes();
+        let (status, body) = if ok {
+            ("200 OK", nonce)
+        } else {
+            ("404 Not Found", "")
+        };
         let _ = write!(
             visitor,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{nonce}",
-            nonce.len()
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
         );
         return;
     }
     let Ok(mut upstream) = TcpStream::connect_timeout(&target, Duration::from_secs(5)) else {
-        let body = "The published service is not answering.\n";
+        let body = UNANSWERED;
         let _ = write!(
             visitor,
             "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -270,69 +287,160 @@ fn nonce() -> String {
     hex::encode(raw)
 }
 
-/// Waits until the public URL reaches this forwarder. `Err` says what
-/// answered instead.
-fn verify(url: &str, nonce: &str) -> Result<(), String> {
-    let http = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
+/// One try at the probe through the public URL: whether the edge reaches
+/// this forwarder, or what answered instead.
+fn probe(http: &reqwest::blocking::Client, url: &str, nonce: &str) -> Result<(), String> {
     let probe = format!("{}{}{nonce}", url.trim_end_matches('/'), PROBE_PREFIX);
-    let started = Instant::now();
-    let mut last = String::from("no answer");
-    while started.elapsed() < VERIFY_FOR {
-        if SIGNALLED.load(Ordering::SeqCst) != 0 {
-            return Err("interrupted".into());
-        }
-        match http.get(&probe).send() {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                let body = resp.text().unwrap_or_default();
-                if status == 200 && body.trim() == nonce {
-                    return Ok(());
-                }
-                last = format!("HTTP {status}");
+    match http.get(&probe).send() {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let body = resp.text().unwrap_or_default();
+            if status == 200 && body.trim() == nonce {
+                Ok(())
+            } else {
+                Err(format!("HTTP {status}"))
             }
-            Err(err) => last = err.to_string(),
         }
-        std::thread::sleep(Duration::from_secs(2));
+        Err(err) => Err(err.to_string()),
     }
-    Err(last)
+}
+
+/// What an anonymous visitor of a signed-in-only publication gets.
+#[derive(Debug, PartialEq)]
+pub enum Gate {
+    /// Sent to QuickMe's sign-in, or refused.
+    Closed,
+    /// Reached the service (or this forwarder) without signing in.
+    Open(String),
+    /// Nothing to tell from (no answer, the route not loaded yet).
+    Unknown(String),
+}
+
+/// Judges an anonymous answer: a redirect to `sign_in` or 401/403 is the
+/// gate; a success, another redirect or the forwarder's own 502 came through.
+pub fn judge_gate(status: u16, location: Option<&str>, body: &str, sign_in: &str) -> Gate {
+    match status {
+        301 | 302 | 303 | 307 | 308 if location.is_some_and(|l| l.starts_with(sign_in)) => {
+            Gate::Closed
+        }
+        401 | 403 => Gate::Closed,
+        200..=399 => Gate::Open(format!("HTTP {status}")),
+        502 if body.starts_with(UNANSWERED) => Gate::Open("the forwarder answered".into()),
+        _ => Gate::Unknown(format!("HTTP {status}")),
+    }
+}
+
+fn gate(http: &reqwest::blocking::Client, url: &str, sign_in: &str) -> Gate {
+    match http.get(url).header("Accept", "text/html").send() {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let location = resp
+                .headers()
+                .get("location")
+                .and_then(|l| l.to_str().ok())
+                .map(str::to_owned);
+            let body = resp.text().unwrap_or_default();
+            judge_gate(status, location.as_deref(), &body, sign_in)
+        }
+        Err(err) => Gate::Unknown(err.to_string()),
+    }
 }
 
 /// Whether the short link redirects to the URL.
-fn short_link_works(short: &str, url: &str) -> bool {
-    let Ok(http) = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
-        return false;
-    };
-    for _ in 0..10 {
-        if let Ok(resp) = http.get(short).send()
-            && resp.status().is_redirection()
+fn short_link_works(http: &reqwest::blocking::Client, short: &str, url: &str) -> bool {
+    http.get(short).send().is_ok_and(|resp| {
+        resp.status().is_redirection()
             && resp.headers().get("location").and_then(|l| l.to_str().ok()) == Some(url)
-        {
-            return true;
-        }
-        std::thread::sleep(Duration::from_secs(2));
-    }
-    false
+    })
 }
 
 fn ended_why(p: &Value) -> &'static str {
     match text(p, "endReason").as_str() {
         "stopped" => "the owner stopped it in Prism",
-        "expired" => "its lease lapsed (this process could not renew it)",
+        "expired" => "its lease lapsed while this process could not renew it",
         "deadline" => "its time ran out",
         "closed" => "it was closed",
         _ => "it ended",
     }
 }
 
-pub fn run(args: &[String], client: Client) -> i32 {
+/// How the workers answered a request.
+#[derive(Debug, PartialEq)]
+pub enum Answer {
+    /// A refusal that trying again won't change (not allowed, bad input).
+    Refused(String),
+    /// The name is taken (409).
+    Taken(String),
+    /// Unknown to the workers (404): forgotten, or another machine's.
+    Gone,
+    /// No answer, or a server error: try again.
+    Offline(String),
+}
+
+pub fn classify(err: &str) -> Answer {
+    if err.contains("(409)") {
+        Answer::Taken(err.to_owned())
+    } else if err.contains("(404)") {
+        Answer::Gone
+    } else if ["(400)", "(401)", "(403)", "(413)"]
+        .iter()
+        .any(|c| err.contains(c))
+    {
+        Answer::Refused(err.to_owned())
+    } else {
+        Answer::Offline(err.to_owned())
+    }
+}
+
+/// Sleeps `d` in short steps; false when a signal came.
+fn pause(d: Duration) -> bool {
+    let until = Instant::now() + d;
+    while Instant::now() < until {
+        if SIGNALLED.load(Ordering::SeqCst) != 0 {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250).min(until - Instant::now()));
+    }
+    SIGNALLED.load(Ordering::SeqCst) == 0
+}
+
+/// Says something once per change, so an outage of hours prints one line.
+#[derive(Default)]
+struct Note(String);
+
+impl Note {
+    fn say(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if text != self.0 {
+            eprintln!("prism: {text}");
+            self.0 = text;
+        }
+    }
+}
+
+/// The next wait after `n` failures in a row: 2, 5, 10, then 30 seconds.
+fn backoff(n: u32) -> Duration {
+    Duration::from_secs(match n {
+        0 | 1 => 2,
+        2 => 5,
+        3 => 10,
+        _ => 30,
+    })
+}
+
+/// The live publication this process holds.
+struct Held {
+    publication: Value,
+    id: String,
+    url: String,
+    short: String,
+    sign_in: String,
+    verified: bool,
+    next_renewal: Instant,
+    next_check: Instant,
+}
+
+pub fn run(args: &[String], mut client: Client) -> i32 {
     let o = match parse_args(args) {
         Ok(o) => o,
         Err(err) => {
@@ -340,16 +448,48 @@ pub fn run(args: &[String], client: Client) -> i32 {
             return 2;
         }
     };
-    let (target, target_addr) = match target_addr(&o.target) {
-        Ok(t) => t,
+    catch_signals();
+    // This loop does its own retrying, for as long as the process runs.
+    client.retry = Vec::new();
+    client.timeout = Duration::from_secs(15);
+    let http = match reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(h) => h,
         Err(err) => return crate::fail(err),
     };
-    let Some(address) = netbird_address() else {
-        return crate::fail("this machine has no NetBird address (100.64.0.0/10)");
+    let mut note = Note::default();
+
+    // The service, this machine's NetBird address and a port: waited for,
+    // since any of them may come a little later.
+    let (target, target_addr) = loop {
+        match target_addr(&o.target) {
+            Ok(t) => break t,
+            Err(err) => note.say(format!("{err}; waiting for it")),
+        }
+        if !pause(Duration::from_secs(5)) {
+            return 130;
+        }
     };
-    let listener = match bind(address) {
-        Ok(l) => l,
-        Err(err) => return crate::fail(err),
+    let address = loop {
+        if let Some(a) = netbird_address() {
+            break a;
+        }
+        note.say("this machine has no NetBird address (100.64.0.0/10) yet; waiting for NetBird");
+        if !pause(Duration::from_secs(5)) {
+            return 130;
+        }
+    };
+    let listener = loop {
+        match bind(address) {
+            Ok(l) => break l,
+            Err(err) => note.say(format!("{err}; waiting for one")),
+        }
+        if !pause(Duration::from_secs(10)) {
+            return 130;
+        }
     };
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     let base = if o.name.is_empty() {
@@ -362,90 +502,236 @@ pub fn run(args: &[String], client: Client) -> i32 {
     } else {
         sanitize_name(&o.name)
     };
-    catch_signals();
     let nonce = nonce();
     forward(listener, target_addr, nonce.clone());
 
-    // The name, or the next free one (`demo-2`, ...) unless it was asked for.
-    let mut publication = Value::Null;
-    for n in 1..=9 {
-        let name = if n == 1 {
-            base.clone()
-        } else {
-            format!("{base}-{n}")
-        };
-        let body = json!({
-            "name": name, "port": port, "address": IpAddr::V4(address).to_string(),
-            "target": target, "title": o.title, "keepHost": o.keep_host,
-            "forSeconds": o.for_seconds,
-        });
-        match client.json("POST", "/v1/publications", Some(&body)) {
-            Ok(p) => {
-                publication = p;
-                break;
-            }
-            Err(err) if err.contains("(409)") && o.name.is_empty() => continue,
-            Err(err) => return crate::fail(err),
-        }
-    }
-    if publication.is_null() {
-        return crate::fail(format!("{base} and its variants are all taken"));
-    }
-    let id = text(&publication, "publicationId");
-    let url = text(&publication, "url");
-    let short = text(&publication, "shortUrl");
-    let path = format!("/v1/publications/{id}");
-    let close = |client: &Client| {
-        let _ = client.send("DELETE", &path, None);
-    };
-    eprintln!(
-        "prism: publishing {target} as {url} (forwarding {address}:{port}); waiting for the edge…"
-    );
-    if let Err(err) = verify(&url, &nonce) {
-        close(&client);
-        if SIGNALLED.load(Ordering::SeqCst) != 0 {
-            return 130;
-        }
-        return crate::fail(format!(
-            "{url} did not reach this machine within {}s ({err}): the name may belong to a cluster service, or the edge can't reach {address}:{port}",
-            VERIFY_FOR.as_secs()
-        ));
-    }
-    match client.json("PUT", &path, Some(&json!({"verified": true}))) {
-        Ok(p) => publication = p,
-        Err(err) => eprintln!("prism: renewing failed, retrying: {err}"),
-    }
-    let short_ok = short_link_works(&short, &url);
-    if o.json {
-        println!("{publication}");
-    } else {
-        println!("Published {target}");
-        println!("  {url}");
-        if short_ok {
-            println!("  {short}");
-        } else {
-            println!("  {short} (the short link does not redirect yet)");
-        }
-        println!("until this process stops (Ctrl-C ends it).");
-    }
-    let _ = std::io::stdout().flush();
-
-    let mut next = Instant::now() + RENEW_EVERY;
+    let mut held: Option<Held> = None;
+    // A publication whose lease lapsed, to take its name and code again.
+    let mut resumes = String::new();
+    let mut name = base.clone();
+    let mut variant = 1;
+    let mut failures = 0;
+    let mut announced = false;
     loop {
         if SIGNALLED.load(Ordering::SeqCst) != 0 {
-            close(&client);
-            eprintln!("prism: {url} is no longer published.");
+            if let Some(h) = &held {
+                let _ = client.send("DELETE", &format!("/v1/publications/{}", h.id), None);
+                eprintln!("prism: {} is no longer published.", h.url);
+            }
             return 0;
         }
-        if Instant::now() >= next {
-            next = Instant::now() + RENEW_EVERY;
-            match client.json("PUT", &path, Some(&json!({}))) {
-                Ok(p) if text(&p, "state") == "ended" => {
-                    eprintln!("prism: {url} is no longer published: {}.", ended_why(&p));
-                    return 3;
+        let Some(h) = held.as_mut() else {
+            // Ask for the publication, or for the lapsed one back.
+            let body = json!({
+                "name": name, "port": port, "address": IpAddr::V4(address).to_string(),
+                "target": target, "title": o.title, "keepHost": o.keep_host,
+                "authenticated": o.authenticated, "forSeconds": o.for_seconds,
+                "resumes": resumes,
+            });
+            match client.json("POST", "/v1/publications", Some(&body)) {
+                Ok(p) => {
+                    failures = 0;
+                    if o.authenticated
+                        && (p.get("authenticated") != Some(&Value::Bool(true))
+                            || text(&p, "signInUrl").is_empty())
+                    {
+                        // A worker that doesn't know --authenticated published it open.
+                        let id = text(&p, "publicationId");
+                        let _ = client.send("DELETE", &format!("/v1/publications/{id}"), None);
+                        return crate::fail(
+                            "the Prism workers don't support --authenticated yet; nothing is published",
+                        );
+                    }
+                    let now = Instant::now();
+                    let h = Held {
+                        id: text(&p, "publicationId"),
+                        url: text(&p, "url"),
+                        short: text(&p, "shortUrl"),
+                        sign_in: text(&p, "signInUrl"),
+                        publication: p,
+                        verified: false,
+                        next_renewal: now + RENEW_EVERY,
+                        next_check: now,
+                    };
+                    note.say(format!(
+                        "publishing {target} as {} (forwarding {address}:{port}); waiting for the edge…",
+                        h.url
+                    ));
+                    held = Some(h);
                 }
-                Ok(_) => {}
-                Err(err) => eprintln!("prism: renewing {url} failed, retrying: {err}"),
+                Err(err) => match classify(&err) {
+                    Answer::Refused(err) => return crate::fail(err),
+                    Answer::Taken(_) if !resumes.is_empty() => {
+                        // Stopped or ended meanwhile: a new one, with a new code.
+                        resumes.clear();
+                    }
+                    Answer::Taken(_) if o.name.is_empty() && variant < 9 => {
+                        variant += 1;
+                        name = format!("{base}-{variant}");
+                    }
+                    Answer::Taken(err) => {
+                        // Most likely this process's own last run, whose lease
+                        // lapses within two minutes.
+                        note.say(format!("{name} is taken ({err}); trying again"));
+                        if !pause(Duration::from_secs(15)) {
+                            continue;
+                        }
+                    }
+                    Answer::Gone | Answer::Offline(_) => {
+                        failures += 1;
+                        note.say(format!("Prism is unreachable ({err}); trying again"));
+                        if !pause(backoff(failures)) {
+                            continue;
+                        }
+                    }
+                },
+            }
+            continue;
+        };
+        let now = Instant::now();
+        // Until the edge reaches the forwarder (and keeps the gate closed,
+        // for --authenticated), check every few seconds; then every renewal.
+        if now >= h.next_check {
+            h.next_check = now
+                + if h.verified {
+                    RENEW_EVERY
+                } else {
+                    Duration::from_secs(3)
+                };
+            match probe(&http, &h.url, &nonce) {
+                Ok(()) if !h.verified => {
+                    let gate = if o.authenticated {
+                        gate(&http, &h.url, &h.sign_in)
+                    } else {
+                        Gate::Closed
+                    };
+                    match gate {
+                        Gate::Open(why) => {
+                            let _ =
+                                client.send("DELETE", &format!("/v1/publications/{}", h.id), None);
+                            return crate::fail(format!(
+                                "{} answered without QuickMe sign-in ({why}); ended it",
+                                h.url
+                            ));
+                        }
+                        Gate::Unknown(why) => {
+                            note.say(format!("checking the sign-in of {}: {why}", h.url))
+                        }
+                        Gate::Closed => match client.json(
+                            "PUT",
+                            &format!("/v1/publications/{}", h.id),
+                            Some(&json!({"verified": true})),
+                        ) {
+                            Ok(p) => {
+                                h.verified = true;
+                                h.publication = p;
+                                h.next_renewal = Instant::now() + RENEW_EVERY;
+                                if o.json {
+                                    println!("{}", h.publication);
+                                } else if announced {
+                                    println!("Published again: {} ({})", h.url, h.short);
+                                } else {
+                                    let short_ok = short_link_works(&http, &h.short, &h.url);
+                                    println!("Published {target}");
+                                    println!("  {}", h.url);
+                                    println!(
+                                        "  {}{}",
+                                        h.short,
+                                        if short_ok {
+                                            ""
+                                        } else {
+                                            " (the short link does not redirect yet)"
+                                        }
+                                    );
+                                    if o.authenticated {
+                                        println!("  only for you, after signing in with QuickMe");
+                                    }
+                                    println!("until this process stops (Ctrl-C ends it).");
+                                }
+                                let _ = std::io::stdout().flush();
+                                announced = true;
+                                note.say(format!("{} is live", h.url));
+                            }
+                            Err(err) => note
+                                .say(format!("confirming {} failed ({err}); trying again", h.url)),
+                        },
+                    }
+                }
+                Ok(()) => {
+                    if o.authenticated
+                        && let Gate::Open(why) = gate(&http, &h.url, &h.sign_in)
+                    {
+                        let _ = client.send("DELETE", &format!("/v1/publications/{}", h.id), None);
+                        return crate::fail(format!(
+                            "{} answered without QuickMe sign-in ({why}); ended it",
+                            h.url
+                        ));
+                    }
+                }
+                Err(why) if !h.verified => {
+                    note.say(format!(
+                        "waiting for the edge to reach {address}:{port} through {} ({why})",
+                        h.url
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+        if Instant::now() >= h.next_renewal {
+            match client.json(
+                "PUT",
+                &format!("/v1/publications/{}", h.id),
+                Some(&json!({})),
+            ) {
+                Ok(p) if text(&p, "state") == "ended" => match text(&p, "endReason").as_str() {
+                    // Offline for longer than the lease: take it back.
+                    "expired" => {
+                        note.say(format!("{} lapsed while offline; taking it back", h.url));
+                        resumes = h.id.clone();
+                        held = None;
+                        continue;
+                    }
+                    "deadline" => {
+                        eprintln!(
+                            "prism: {} is no longer published: {}.",
+                            h.url,
+                            ended_why(&p)
+                        );
+                        return 0;
+                    }
+                    _ => {
+                        eprintln!(
+                            "prism: {} is no longer published: {}.",
+                            h.url,
+                            ended_why(&p)
+                        );
+                        return 3;
+                    }
+                },
+                Ok(_) => {
+                    failures = 0;
+                    h.next_renewal = Instant::now() + RENEW_EVERY;
+                    if h.verified {
+                        note.say(format!("{} is live", h.url));
+                    }
+                }
+                Err(err) => match classify(&err) {
+                    Answer::Gone => {
+                        // Forgotten (a new database): a new publication.
+                        note.say(format!(
+                            "Prism no longer knows {}; publishing it again",
+                            h.url
+                        ));
+                        held = None;
+                        continue;
+                    }
+                    Answer::Refused(err) => return crate::fail(err),
+                    Answer::Taken(err) | Answer::Offline(err) => {
+                        failures += 1;
+                        note.say(format!("renewing {} failed ({err}); trying again", h.url));
+                        h.next_renewal = Instant::now() + backoff(failures);
+                    }
+                },
             }
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -538,9 +824,62 @@ mod tests {
         };
         assert_eq!(get("/.well-known/prism-publish/abc"), "abc");
         assert_eq!(get("/hello"), "GET /hello HTTP/1.1");
+        // Nothing under the probe's path is ever forwarded.
+        assert_eq!(get("/.well-known/prism-publish/other"), "");
+        assert_eq!(get("/.well-known/prism-publish/abc/../../admin"), "");
+    }
+
+    #[test]
+    fn the_gate_is_closed_only_by_the_sign_in() {
+        let sign_in = "https://auth.quickme.at/";
+        let to = Some("https://auth.quickme.at/oidc/auth?client_id=x");
+        assert_eq!(judge_gate(302, to, "", sign_in), Gate::Closed);
+        assert_eq!(judge_gate(401, None, "", sign_in), Gate::Closed);
+        assert!(matches!(
+            judge_gate(200, None, "<html>", sign_in),
+            Gate::Open(_)
+        ));
+        assert!(matches!(
+            judge_gate(302, Some("/login"), "", sign_in),
+            Gate::Open(_)
+        ));
+        assert!(matches!(
+            judge_gate(502, None, UNANSWERED, sign_in),
+            Gate::Open(_)
+        ));
+        // The route not loaded yet (the homepage's 404), or Traefik's 502.
+        assert!(matches!(
+            judge_gate(404, None, "", sign_in),
+            Gate::Unknown(_)
+        ));
+        assert!(matches!(
+            judge_gate(502, None, "Bad Gateway", sign_in),
+            Gate::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn answers() {
         assert_eq!(
-            get("/.well-known/prism-publish/other"),
-            "GET /.well-known/prism-publish/other HTTP/1.1"
+            classify("Prism rejected the request (403): no"),
+            Answer::Refused("Prism rejected the request (403): no".into())
         );
+        assert!(matches!(
+            classify("Prism rejected the request (409): taken"),
+            Answer::Taken(_)
+        ));
+        assert_eq!(
+            classify("Prism rejected the request (404): gone"),
+            Answer::Gone
+        );
+        assert!(matches!(classify("Prism answered 503"), Answer::Offline(_)));
+        assert!(matches!(
+            classify(
+                "Post \"https://prism-events.quickme.at/v1/publications\": dial tcp: no route to host"
+            ),
+            Answer::Offline(_)
+        ));
+        assert_eq!(backoff(1), Duration::from_secs(2));
+        assert_eq!(backoff(9), Duration::from_secs(30));
     }
 }

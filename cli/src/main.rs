@@ -36,14 +36,16 @@ const USAGE: &str = r#"Usage:
       prism notify --urgency ring: ring the owner's phone.
   prism ping
       Check that the Prism server accepts this machine's token.
-  prism publish [--name NAME] [--title TEXT] [--for DURATION] [--keep-host] [--json] [HOST:]PORT
+  prism publish [--name NAME] [--title TEXT] [--for DURATION] [--keep-host] [--authenticated] [--json] [HOST:]PORT
       Publish a local service at https://NAME.quickme.at/ and the short
       link https://quickme.at/<code> for as long as this process runs
       (NAME defaults to the working directory's name). The phone is told
       once the edge reaches it. Ctrl-C, SIGTERM or the owner in Prism end
       it; --for ends it after a while (90s, 45m, 8h, 2d; at most 7 days).
       --keep-host passes the visitor's Host header on instead of the
-      forwarder's address. Only the dev hosts may publish.
+      forwarder's address. --authenticated lets only the owner through,
+      signed in with QuickMe. It keeps trying without the network and takes
+      a lapsed publication back. Only the dev hosts may publish.
   prism token <machine>
       Print a machine's token (needs PRISM_EVENT_KEY or PRISM_EVENT_KEY_FILE).
   prism register-t3 <origin> < session.json

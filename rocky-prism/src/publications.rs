@@ -30,6 +30,11 @@ pub const END_EXPIRED: &str = "expired";
 /// It reached its deadline (`prism publish --for`, or the workers' maximum).
 pub const END_DEADLINE: &str = "deadline";
 
+/// Pass the visitor's Host header on instead of the forwarder's address.
+pub const PUBLICATION_KEEP_HOST: i64 = 1;
+/// Only the owner, signed in with their QuickMe account, gets through.
+pub const PUBLICATION_AUTHENTICATED: i64 = 2;
+
 /// How long ended publications stay, so their codes are not handed out
 /// again soon and the apps can show what ended.
 pub const PUBLICATION_KEEP_SECS: i64 = 7 * 24 * 60 * 60;
@@ -51,8 +56,9 @@ pub struct PublicationRow {
     pub target: String,
     /// A few words about what is published, for the notification.
     pub title: String,
-    /// Pass the visitor's Host header on instead of the backend's address.
-    pub keep_host: bool,
+    /// `PUBLICATION_KEEP_HOST` and `PUBLICATION_AUTHENTICATED`, in the
+    /// `keep_host` column, which schema 5 added before there was a second flag.
+    pub flags: i64,
     pub created_at: i64,
     pub renewed_at: i64,
     /// The lease: unrenewed past this, the publication ends.
@@ -70,6 +76,21 @@ pub struct PublicationRow {
 }
 
 impl PublicationRow {
+    pub fn keep_host(&self) -> bool {
+        self.flags & PUBLICATION_KEEP_HOST != 0
+    }
+
+    pub fn authenticated(&self) -> bool {
+        self.flags & PUBLICATION_AUTHENTICATED != 0
+    }
+
+    /// Whether a new publication of `machine` may take this one's name and
+    /// code again: its lease lapsed (the process lost the network or slept),
+    /// it was not stopped, closed or past its deadline.
+    pub fn resumable_by(&self, machine: &str, now: i64) -> bool {
+        self.machine == machine && !self.live_at(now) && self.end_reason_at(now) == END_EXPIRED
+    }
+
     /// Routed at `now`: not ended, its lease and deadline not passed.
     pub fn live_at(&self, now: i64) -> bool {
         self.ended_at == 0 && self.expires_at > now && (self.deadline == 0 || self.deadline > now)
@@ -109,10 +130,13 @@ pub struct NewPublication {
     pub port: i64,
     pub target: String,
     pub title: String,
-    pub keep_host: bool,
+    pub flags: i64,
     pub lease_secs: i64,
     /// 0: none.
     pub deadline: i64,
+    /// The publication whose lease lapsed that this one takes over, with
+    /// its name and code; empty: a new one.
+    pub resumes: String,
 }
 
 /// A DNS label for a publication's name: lowercase letters, digits and
@@ -153,7 +177,7 @@ fn publication_row(r: &Row) -> PublicationRow {
         port: int(r, "port"),
         target: text(r, "target"),
         title: text(r, "title"),
-        keep_host: int(r, "keep_host") != 0,
+        flags: int(r, "keep_host"),
         created_at: int(r, "created_at"),
         renewed_at: int(r, "renewed_at"),
         expires_at: int(r, "expires_at"),
@@ -276,7 +300,22 @@ impl PrismClient {
                 new.name
             )));
         }
-        if kept.iter().any(|p| p.code == new.code) {
+        // A publication that resumes a lapsed one keeps its name and code:
+        // the rows of that name and code whose leases lapsed are its own.
+        let resumable = |p: &PublicationRow| {
+            !new.resumes.is_empty() && p.name == new.name && p.resumable_by(&new.machine, now)
+        };
+        if !new.resumes.is_empty()
+            && !kept
+                .iter()
+                .any(|p| p.publication_id == new.resumes && p.code == new.code && resumable(p))
+        {
+            return Err(PrismError::Conflict(format!(
+                "{} can't be resumed: it was stopped, closed or ran out of time",
+                new.name
+            )));
+        }
+        if kept.iter().any(|p| p.code == new.code && !resumable(p)) {
             return Err(PrismError::Conflict(format!(
                 "code {} was used recently",
                 new.code
@@ -291,7 +330,7 @@ impl PrismClient {
             port: new.port,
             target: new.target.clone(),
             title: new.title.clone(),
-            keep_host: new.keep_host,
+            flags: new.flags,
             created_at: now,
             renewed_at: now,
             expires_at: now + new.lease_secs,
@@ -441,7 +480,7 @@ impl PrismClient {
                         r.port,
                         r.target,
                         r.title,
-                        if r.keep_host { 1_i64 } else { 0_i64 },
+                        r.flags,
                         r.created_at,
                         r.renewed_at,
                         r.expires_at,

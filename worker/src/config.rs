@@ -52,6 +52,16 @@ pub struct PublishConfig {
     /// Names a publication may never take (the cluster's own hosts).
     #[serde(default)]
     pub reserved: Vec<String>,
+    /// The oauth2-proxy that signs the owner in with QuickMe for
+    /// `prism publish --authenticated` (its origin, as edge Traefik reaches
+    /// it); empty: such publications are refused.
+    #[serde(default)]
+    pub auth_url: String,
+    /// Where that proxy sends a visitor who is not signed in (default
+    /// https://auth.quickme.at/): `prism publish` checks an anonymous request
+    /// goes there before it says the publication is up.
+    #[serde(default)]
+    pub sign_in_url: String,
 }
 
 impl PublishConfig {
@@ -236,6 +246,9 @@ impl Config {
         }
         if p.port_min == 0 && p.port_max == 0 {
             (p.port_min, p.port_max) = (47000, 47099);
+        }
+        if p.sign_in_url.is_empty() {
+            p.sign_in_url = "https://auth.quickme.at/".into();
         }
         if p.max_seconds == 0 {
             p.max_seconds = 7 * 24 * 60 * 60;

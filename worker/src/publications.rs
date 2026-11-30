@@ -24,12 +24,17 @@ use axum::{
     routing::get,
 };
 use rocky_prism::{
-    END_CLOSED, NewPublication, Notification, PUBLICATION_KEEP_SECS, PrismClient, PrismError,
-    PublicationRow, is_valid_publication_name, retry_unavailable,
+    END_CLOSED, NewPublication, Notification, PUBLICATION_AUTHENTICATED, PUBLICATION_KEEP_HOST,
+    PUBLICATION_KEEP_SECS, PrismClient, PrismError, PublicationRow, is_valid_publication_name,
+    retry_unavailable,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
+
+/// The `settings` key the apps read the links' domain and short host from:
+/// `{"domain": "quickme.at", "shortHost": "quickme.at"}`.
+pub const PUBLISH_LINKS_SETTING: &str = "publish.links";
 
 /// The lease a renewal grants, unless the process asks for less.
 pub const LEASE_SECS: i64 = 120;
@@ -84,7 +89,9 @@ pub fn view(cfg: &PublishConfig, p: &PublicationRow, now: i64) -> Value {
         "port": p.port,
         "target": p.target,
         "title": p.title,
-        "keepHost": p.keep_host,
+        "keepHost": p.keep_host(),
+        "authenticated": p.authenticated(),
+        "signInUrl": if p.authenticated() { cfg.sign_in_url.as_str() } else { "" },
         "state": p.state_at(now),
         "endReason": p.end_reason_at(now),
         "createdAt": p.created_at,
@@ -129,6 +136,11 @@ struct CreateBody {
     target: String,
     title: String,
     keep_host: bool,
+    /// Only the owner, signed in with QuickMe, gets through (`publish.auth_url`).
+    authenticated: bool,
+    /// A publication of this machine whose lease lapsed: take its name, code
+    /// and deadline again (`prism publish` back on the network).
+    resumes: String,
     lease_seconds: i64,
     /// End after this long (0: at the workers' maximum).
     for_seconds: i64,
@@ -218,11 +230,46 @@ pub async fn post_publication(
             format!("{name}.{} belongs to the cluster", cfg.domain),
         );
     }
+    if req.authenticated && cfg.auth_url.is_empty() {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "Prism has no QuickMe sign-in for publications (publish.auth_url)",
+        );
+    }
     let now = (state.now_fn)();
     let for_secs = if req.for_seconds > 0 {
         req.for_seconds.min(cfg.max_seconds)
     } else {
         cfg.max_seconds
+    };
+    // Resuming keeps the lapsed publication's code and deadline; the rest is
+    // checked where it is written (create_publication).
+    let resumed = if req.resumes.is_empty() {
+        None
+    } else {
+        match state.client.publication(&req.resumes).await {
+            Ok(Some(p)) if p.resumable_by(&machine, now) && p.name == name => Some(p),
+            Ok(_) => {
+                return refuse(
+                    StatusCode::CONFLICT,
+                    format!("{name} can't be resumed: it was stopped, closed or ran out of time"),
+                );
+            }
+            Err(err) => return storage_response(err),
+        }
+    };
+    let deadline = match &resumed {
+        Some(p) if p.deadline > 0 => p.deadline,
+        _ => now + for_secs,
+    };
+    let flags = if req.keep_host {
+        PUBLICATION_KEEP_HOST
+    } else {
+        0
+    } | if req.authenticated {
+        PUBLICATION_AUTHENTICATED
+    } else {
+        0
     };
     let publication_id = if req.publication_id.is_empty() {
         new_id()
@@ -234,9 +281,13 @@ pub async fn post_publication(
     }
     let client = &state.client;
     let created = retry_unavailable(|| async {
-        let used = client.used_publication_codes().await?;
-        let Some(code) = pick_code(&used) else {
-            return Err(PrismError::Conflict("no short code is free".into()));
+        let code = match &resumed {
+            Some(p) => p.code.clone(),
+            None => {
+                let used = client.used_publication_codes().await?;
+                pick_code(&used)
+                    .ok_or_else(|| PrismError::Conflict("no short code is free".into()))?
+            }
         };
         client
             .create_publication(
@@ -249,9 +300,10 @@ pub async fn post_publication(
                     port: req.port,
                     target: req.target.chars().take(200).collect(),
                     title: req.title.chars().take(200).collect(),
-                    keep_host: req.keep_host,
+                    flags,
                     lease_secs: lease(req.lease_seconds),
-                    deadline: now + for_secs,
+                    deadline,
+                    resumes: req.resumes.clone(),
                 },
                 now,
             )
@@ -352,9 +404,66 @@ pub fn traefik_config(cfg: &PublishConfig, live: &[PublicationRow]) -> Value {
             "tls": {},
         }),
     );
+    let auth = !cfg.auth_url.is_empty();
+    if auth && live.iter().any(PublicationRow::authenticated) {
+        // oauth2-proxy answers 202 for the signed-in owner and sends anyone
+        // else to QuickMe's sign-in (manifests/auth-pilot/publish-auth.yaml
+        // in selfhosted-platform). Unreachable, it fails closed.
+        middlewares.insert(
+            "publication-auth".into(),
+            json!({"forwardAuth": {
+                "address": format!("{}/", cfg.auth_url.trim_end_matches('/')),
+                "trustForwardHeader": false,
+                "authRequestHeaders": ["Cookie"],
+            }}),
+        );
+        services.insert(
+            "publication-auth".into(),
+            json!({"loadBalancer": {"servers": [{"url": cfg.auth_url}], "passHostHeader": true}}),
+        );
+    }
     for p in live {
         let id = format!("publication-{}", p.name);
         let host = format!("{}.{}", p.name, cfg.domain);
+        let server = json!([{"url": format!("http://{}:{}", p.address, p.port)}]);
+        if p.authenticated() && !auth {
+            // Never route a publication meant to be signed in without the
+            // sign-in: it simply isn't reachable.
+            continue;
+        }
+        let mut chain = vec!["publication-headers"];
+        if p.authenticated() {
+            chain.insert(0, "publication-auth");
+            // The sign-in's own paths on this host (its callback).
+            routers.insert(
+                format!("{id}-oauth2"),
+                json!({
+                    "rule": format!("Host(`{host}`) && (Path(`/oauth2`) || PathPrefix(`/oauth2/`))"),
+                    "priority": 3,
+                    "entryPoints": ["websecure"],
+                    "service": "publication-auth",
+                    "tls": {},
+                }),
+            );
+            // prism publish's probe, without sign-in, on a service of its own:
+            // its own connections, each of which the forwarder answers
+            // itself and closes, so nothing on them reaches the service.
+            routers.insert(
+                format!("{id}-probe"),
+                json!({
+                    "rule": format!("Host(`{host}`) && PathPrefix(`/.well-known/prism-publish/`)"),
+                    "priority": 3,
+                    "entryPoints": ["websecure"],
+                    "middlewares": ["publication-headers"],
+                    "service": format!("{id}-probe"),
+                    "tls": {},
+                }),
+            );
+            services.insert(
+                format!("{id}-probe"),
+                json!({"loadBalancer": {"servers": server.clone(), "passHostHeader": false}}),
+            );
+        }
         // Just above the unclaimed-hosts route (priority 1): every Ingress
         // and IngressRoute of the cluster outranks a publication.
         routers.insert(
@@ -363,7 +472,7 @@ pub fn traefik_config(cfg: &PublishConfig, live: &[PublicationRow]) -> Value {
                 "rule": format!("Host(`{host}`)"),
                 "priority": 2,
                 "entryPoints": ["websecure"],
-                "middlewares": ["publication-headers"],
+                "middlewares": chain,
                 "service": id,
                 "tls": {},
             }),
@@ -371,8 +480,8 @@ pub fn traefik_config(cfg: &PublishConfig, live: &[PublicationRow]) -> Value {
         services.insert(
             id,
             json!({"loadBalancer": {
-                "servers": [{"url": format!("http://{}:{}", p.address, p.port)}],
-                "passHostHeader": p.keep_host,
+                "servers": server,
+                "passHostHeader": p.keep_host(),
             }}),
         );
         // The short link outranks the homepage's own route on the same host.
@@ -433,6 +542,11 @@ pub fn publication_pushes(cfg: &PublishConfig, rows: &[PublicationRow]) -> Vec<N
             ..Notification::default()
         };
         let host = format!("{}.{}", p.name, cfg.domain);
+        let gate = if p.authenticated() {
+            " · QuickMe sign-in"
+        } else {
+            ""
+        };
         let what = if p.title.is_empty() {
             p.target.clone()
         } else {
@@ -444,7 +558,7 @@ pub fn publication_pushes(cfg: &PublishConfig, rows: &[PublicationRow]) -> Vec<N
             time: p.verified_at,
             title: format!("{host} is public"),
             body: format!(
-                "{what} on {} · {}/{} · while its process runs",
+                "{what} on {} · {}/{}{gate} · while its process runs",
                 p.machine, cfg.short_host, p.code
             ),
             ..base.clone()
@@ -479,6 +593,22 @@ pub async fn tick(
     worker: &str,
     now: i64,
 ) -> Result<(), String> {
+    // What the apps build a publication's links from (rocky-prism-ffi's
+    // GET /v1/publications), written once per change.
+    let links =
+        json!({"domain": cfg.publish.domain, "shortHost": cfg.publish.short_host}).to_string();
+    if client
+        .get_setting(PUBLISH_LINKS_SETTING)
+        .await
+        .map_err(|e| e.to_string())?
+        .as_deref()
+        != Some(links.as_str())
+    {
+        client
+            .set_setting(PUBLISH_LINKS_SETTING, &links, now)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     client
         .end_lapsed_publications(worker, now)
         .await
@@ -785,5 +915,142 @@ mod tests {
         assert_eq!(row.code, "1234");
         client.prune_publications(NOW + 71).await.unwrap();
         assert!(client.list_publications().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn signed_in_only_publications_route_through_quickme_and_fail_closed() {
+        let (app, _, client, _dir) = app().await;
+        // No sign-in configured: refused.
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/v1/publications",
+            "david-server",
+            json!({"name": "secret", "port": 47003, "authenticated": true}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let row = client
+            .create_publication(
+                &NewPublication {
+                    publication_id: "a1".into(),
+                    machine: "david-server".into(),
+                    name: "secret".into(),
+                    code: "4321".into(),
+                    address: "100.123.145.13".into(),
+                    port: 47003,
+                    flags: PUBLICATION_AUTHENTICATED,
+                    lease_secs: 60,
+                    ..NewPublication::default()
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+        // A worker without the sign-in never routes it.
+        let none = traefik_config(&Config::default().publish, std::slice::from_ref(&row));
+        assert!(none["http"]["routers"].get("publication-secret").is_none());
+        assert!(
+            none["http"]["routers"]
+                .get("publication-short-4321")
+                .is_none()
+        );
+
+        let mut cfg = Config::default().publish;
+        cfg.auth_url = "http://publish-auth.auth-pilot.svc.cluster.local:4180".into();
+        let c = traefik_config(&cfg, &[row]);
+        let r = &c["http"]["routers"];
+        assert_eq!(
+            r["publication-secret"]["middlewares"],
+            json!(["publication-auth", "publication-headers"])
+        );
+        assert_eq!(
+            r["publication-secret-oauth2"]["service"],
+            "publication-auth"
+        );
+        // The probe bypasses the sign-in on a service (a pool) of its own.
+        assert_eq!(
+            r["publication-secret-probe"]["service"],
+            "publication-secret-probe"
+        );
+        assert!(
+            r["publication-secret-probe"]["middlewares"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m != "publication-auth")
+        );
+        assert_eq!(
+            c["http"]["middlewares"]["publication-auth"]["forwardAuth"]["address"],
+            "http://publish-auth.auth-pilot.svc.cluster.local:4180/"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lapsed_publication_is_resumed_with_its_name_and_code() {
+        let (app, _, client, _dir) = app().await;
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/v1/publications",
+            "david-server",
+            json!({"name": "demo", "port": 47001, "forSeconds": 3600}),
+        )
+        .await;
+        let (id, code) = (
+            p["publicationId"].as_str().unwrap().to_owned(),
+            p["code"].clone(),
+        );
+        // The network went away for longer than the lease.
+        client
+            .end_lapsed_publications("prism-worker-0", NOW + LEASE_SECS + 1)
+            .await
+            .unwrap();
+        let mut state = AppState::new(Arc::clone(&client), Some(KEY.to_vec()));
+        state.cfg = Arc::new(Config::parse(r#"{"publish": {"machines": {"david-server": "100.123.145.13", "david-tp": "100.123.164.99"}}}"#).unwrap());
+        state.now_fn = Arc::new(|| NOW + 600);
+        let later = crate::http::router(state);
+        // Another machine can't take it over.
+        let (s, _) = call(
+            &later,
+            "POST",
+            "/v1/publications",
+            "david-tp",
+            json!({"name": "demo", "port": 47001, "resumes": id}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        let (s, p) = call(
+            &later,
+            "POST",
+            "/v1/publications",
+            "david-server",
+            json!({"name": "demo", "port": 47002, "resumes": id}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{p}");
+        assert_eq!(p["code"], code);
+        assert_eq!(p["deadline"], NOW + 3600, "the deadline stays");
+        // One that was stopped is not resumed.
+        let new_id = p["publicationId"].as_str().unwrap().to_owned();
+        client
+            .end_publication(
+                &new_id,
+                None,
+                rocky_prism::END_STOPPED,
+                "david-pixel",
+                NOW + 601,
+            )
+            .await
+            .unwrap();
+        let (s, _) = call(
+            &later,
+            "POST",
+            "/v1/publications",
+            "david-server",
+            json!({"name": "demo", "port": 47002, "resumes": new_id}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT);
     }
 }
