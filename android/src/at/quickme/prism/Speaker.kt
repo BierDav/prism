@@ -4,9 +4,10 @@
 // watch's answers are read on the watch (watch/WatchSpeech.kt), made here.
 //
 // One answer plays at a time, the next queued after it (an opening sentence,
-// then the answer after the tools). Its first piece (the first sentence) is
-// asked for alone and plays while the next is made, so speech starts after
-// one short request. Other audio ducks while it speaks.
+// then the answer after the tools). Its pieces (core/Speech.kt) are asked for
+// a few at a time and played in order: the first sentence alone, so speech
+// starts after one short request, the rest made while it plays. Other audio
+// ducks while it speaks.
 
 package at.quickme.prism
 
@@ -24,7 +25,6 @@ import androidx.compose.runtime.setValue
 import at.quickme.prism.assistant.AssistantSession
 import at.quickme.prism.core.Speech
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -34,6 +34,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -105,7 +107,18 @@ internal object Speaker {
         }
     }
 
-    /** Plays [pieces] in order, each made while the one before plays. */
+    /**
+     * [pieces] said in the assistant's voice, [Speech.AHEAD] asked for at a
+     * time, handed to [each] in order as soon as each and those before it
+     * are there: the pieces after the first are made while it plays.
+     */
+    suspend fun synthesizeInOrder(context: Context, pieces: List<String>, each: suspend (Int, ByteArray) -> Unit) = coroutineScope {
+        val window = Semaphore(Speech.AHEAD)
+        val made = pieces.map { p -> async(Dispatchers.IO) { window.withPermit { synthesize(context, p) } } }
+        for ((i, pcm) in made.withIndex()) each(i, pcm.await())
+    }
+
+    /** Plays [pieces] in order, the later ones made while the first plays. */
     private suspend fun play(app: Context, pieces: List<String>) = coroutineScope {
         if (pieces.isEmpty()) return@coroutineScope
         val asked = SystemClock.elapsedRealtime()
@@ -118,13 +131,10 @@ internal object Speaker {
         val track = track(attributes)
         var focused = false
         try {
-            var next: Deferred<ByteArray> = async { synthesize(app, pieces[0]) }
             var frames = 0L
-            for (i in pieces.indices) {
-                val pcm = next.await()
-                if (i + 1 < pieces.size) next = async { synthesize(app, pieces[i + 1]) }
+            synthesizeInOrder(app, pieces) { i, pcm ->
                 if (i == 0) {
-                    Log.i(AssistantSession.LATENCY,"speech: first audio ${SystemClock.elapsedRealtime() - asked}ms")
+                    Log.i(AssistantSession.LATENCY, "speech: first audio ${SystemClock.elapsedRealtime() - asked}ms")
                     withContext(Dispatchers.Main) { preparing = false }
                     focused = audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
                     track.play()
