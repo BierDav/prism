@@ -288,18 +288,25 @@ else is a new service.
      a private auth directory. A fresh sign-in is its own refresh-token
      family, so it never collides with the cluster's; the file store keeps
      its own refresh journal. The new auth files get the same account
-     prefixes (`claude-david`, ...) so the model IDs placement uses keep
-     working.
+     prefixes (`claude-david`, ...) and the account-pin alias metadata of the
+     live auth files (no credentials), because aliases apply before the
+     prefix: with prefixes alone a model shows up as
+     `claude-david/claude/claude-opus-5-5`, not the `claude-david/claude-opus-5-5`
+     fleet selects.
    - **Clients:** `prism gateway use <host>` writes a private override file
      (recovery URL and a reference to the recovery key file) that fleet's
      apply reads on every run, the boot and activation unit
      (`fleet/agents/modules/nixos.nix`, `fleet-config-<user>`) included, and
-     re-applies. `prism gateway use cluster` requires an explicit cluster key
-     file (`FLEET_CLIENT_KEY_FILE`, the same source the boot unit uses),
-     checks it, then deletes the override and re-applies; without one it
+     re-applies. The override changes only the inference settings (URL and
+     client key); the usage source (`usageLimitSources`, built from the same
+     URL today) keeps the cluster URL and its management key, so that key
+     never goes to the recovery gateway. `prism gateway use cluster` requires
+     an explicit cluster key file (`FLEET_CLIENT_KEY_FILE`, the same source
+     the boot unit uses), checks that it is non-empty and differs from the
+     recovery key, then deletes the override and re-applies; without one it
      refuses, because fleet would otherwise reuse the installed key, which is
      the recovery key at that point (`render-secrets.py`). The gateway URL
-     becomes a placeholder like the key (today `lib.nix` hard-codes it), and
+     becomes a placeholder like the key (today `agents/profiles/lib.nix` hard-codes it), and
      `apply-config.sh` reads the overlay from its file instead of a `jq`
      argument and creates its outputs with mode 0600 before writing, so no
      key shows in process arguments or a readable file. Fleet stays the one
@@ -327,7 +334,9 @@ else is a new service.
    - a **drill user** with its own home, its own loopback-only T3 instance,
      its own copy of the cluster client key (sops) and only the recovery
      inference key; it selects concrete Claude and Codex model IDs directly,
-     since a fresh T3 home has no saved placement profiles;
+     since a fresh T3 home has no saved placement profiles; its
+     `PRISM_CLIENT_CONFIG` points to a missing file, so its apply never
+     installs the host's Prism token;
    - an nftables rule dropping that user's traffic to every cluster address
      (`ai`, `prism`, `gitea`, `ntfy`, `ai-admin`).
    On david-server also a **gateway user**, separate from the drill user and
@@ -335,10 +344,13 @@ else is a new service.
    snapshot with a private auth directory; the owner signs in one Claude and
    one Codex account there with the usual prefixes. Agent tools never see
    the provider credentials. `prism gateway use` with fleet's override file
-   switches the drill users. Before the drill, record the grant hash and
-   receipt of the cluster's live Claude credential in
-   `cliproxy_ha.auth_store_refresh_journal` (redacted). Verified:
+   switches the drill users. A refresh counts as successful when its receipt
+   has neither `rejected` nor `stage`; the journal writes one receipt per
+   key and each refresh continues under a new key derived from the next
+   refresh token, and it has no timestamps. Verified:
    - cluster requests from both drill users fail before the drill starts;
+   - both exact fleet model IDs appear in the recovery gateway's
+     `/v1/models`;
    - as the drill user on both hosts, a fresh T3 turn for Claude and for
      Codex through the recovery gateway, over plain `http://`;
    - a plain fleet apply keeps the drill users on the recovery gateway
@@ -347,15 +359,22 @@ else is a new service.
    - the Claude recovery sign-in refreshes successfully while blocked (a
      successful receipt for that credential, recorded redacted), then a
      restart of the recovery gateway and the same turns again;
+   - after that, while both sign-ins are active, record the head of the
+     cluster's chain for the same Claude account in
+     `cliproxy_ha.auth_store_refresh_journal`: the newest completed key and
+     the next key derived from its refresh token (computed without printing
+     the token), and confirm the next key has no receipt yet. That key, or
+     one further down the chain, later gets a successful receipt from the
+     cluster's normal rotation, so both sign-ins coexist;
    - with the block lifted and `prism gateway use cluster`, fresh turns go
-     through the cluster, and the recorded Claude grant later shows a new
-     successful receipt from the cluster's normal rotation, so both sign-ins
-     coexist.
+     through the cluster.
    The Claude result closes the slice: delete the Claude recovery sign-in
    and roll the drill users back. The recovery gateway stays up, still
-   blocked, with only the Codex sign-in until its refresh (after about six
-   days) is recorded; then stop it and remove its auth directory with its
-   journal, the nftables rules and both users. Deleting files doesn't revoke
+   blocked, with only the Codex sign-in until its refresh is recorded, due
+   at the fresh credential's expiry minus 96 hours (confirm first in
+   `conductor_refresh.go` that CLIProxy refreshes without traffic); then stop it and remove its auth directory with its
+   journal, and the drill users and nftables rules on both hosts and the
+   gateway user. Deleting files doesn't revoke
    the drill's refresh-token families; sign them out with the provider where
    possible. Left out: macOS hosts, the phone, CLIProxy plugins, the
    automatic snapshot. Later: keep a staged recovery gateway on david-tp
@@ -389,7 +408,7 @@ else is a new service.
 
 ## Process
 
-1. **Architecture design** through the council (rounds 1-7, 2026-11-30); the
+1. **Architecture design** through the council (rounds 1-8, 2026-11-30/12-01); the
    result is the Architecture section above.
 2. **Development cycles**, one slice at a time from "Development slices":
    implementation, deployment, verification on the live system.
