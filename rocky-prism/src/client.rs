@@ -294,6 +294,72 @@ impl PrismClient {
         Ok(added)
     }
 
+    /// Every member and their devices, as Rocky lists them. Rocky lists them
+    /// only to an admin; any other device gets [`Members::NotAdmin`].
+    pub async fn members(&self) -> Result<Members, PrismError> {
+        let people = match self.db.people().await {
+            Ok(people) => people,
+            Err(err) if denied(&err) => return Ok(Members::NotAdmin),
+            Err(err) => return Err(storage_err(err)),
+        };
+        let own = self.own_node().await?;
+        let seconds = |t: rocky_sdk::Timestamp| t.unix_micros().div_euclid(1_000_000);
+        Ok(Members::Listed(
+            people
+                .into_iter()
+                .map(|person| RockyMember {
+                    person: person.id.to_string(),
+                    label: person.label,
+                    admin: person.admin,
+                    owner: person.owner,
+                    joined: seconds(person.joined),
+                    devices: person
+                        .devices
+                        .into_iter()
+                        .map(|device| RockyMemberDevice {
+                            node: device.id.to_string(),
+                            label: device.label,
+                            linked: seconds(device.linked),
+                            last_seen: device.last_seen.map(seconds),
+                            this_device: device.id.key() == own,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        ))
+    }
+
+    /// Ends the member device `node` (hex): Rocky signs a node revocation
+    /// that replicates to every peer, so they stop syncing with it and
+    /// dialing it. For a re-seeded worker's old node, or a pod that is gone.
+    /// Only the device holding the database's issuing authority, the one that
+    /// created it, may end another person's device; any other gets
+    /// [`Unlink::NotIssuer`].
+    pub async fn unlink_node(&self, node: &str) -> Result<Unlink, PrismError> {
+        let key: rocky_sdk::PublicKey = node
+            .trim()
+            .parse()
+            .map_err(|_| PrismError::InvalidInput(format!("{node:?} is not a node key")))?;
+        if key == self.own_node().await? {
+            return Err(PrismError::InvalidInput(
+                "This is the worker's own node; unlink it from another device.".into(),
+            ));
+        }
+        match self.db.unlink(rocky_sdk::DeviceId::new(key)).await {
+            Ok(()) => Ok(Unlink::Unlinked),
+            Err(err) if denied(&err) => Ok(Unlink::NotIssuer),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    rocky_sdk::ErrorKind::Link(rocky_sdk::LinkError::UnknownDevice)
+                ) =>
+            {
+                Ok(Unlink::UnknownDevice)
+            }
+            Err(err) => Err(storage_err(err)),
+        }
+    }
+
     pub async fn close(self) -> Result<(), PrismError> {
         self.db.close().await.map_err(storage_err)
     }
@@ -2609,6 +2675,57 @@ fn same_threads(a: &[StoredThread], b: &[StoredThread]) -> bool {
     a.sort();
     b.sort();
     a == b
+}
+
+/// Whether Rocky refused the call because this device lacks the right, as
+/// `people` and `unlink` do on a device that is not an admin or the issuer.
+fn denied(err: &rocky_sdk::Error) -> bool {
+    matches!(err.kind(), rocky_sdk::ErrorKind::Denied { .. })
+}
+
+/// What [`PrismClient::members`] found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Members {
+    Listed(Vec<RockyMember>),
+    /// Rocky lists members only to an admin.
+    NotAdmin,
+}
+
+/// One member (a Rocky person) and their devices. Every Prism device joins
+/// as its own person, so each normally has one device.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RockyMember {
+    pub person: String,
+    pub label: Option<String>,
+    pub admin: bool,
+    pub owner: bool,
+    /// Unix seconds.
+    pub joined: i64,
+    pub devices: Vec<RockyMemberDevice>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RockyMemberDevice {
+    /// The node key, hex, as `unlink_node` takes it.
+    pub node: String,
+    pub label: Option<String>,
+    /// Unix seconds.
+    pub linked: i64,
+    /// When this device last heard from it, unix seconds.
+    pub last_seen: Option<i64>,
+    pub this_device: bool,
+}
+
+/// What [`PrismClient::unlink_node`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unlink {
+    Unlinked,
+    /// No member has a device with that key.
+    UnknownDevice,
+    /// This device does not hold the issuing authority.
+    NotIssuer,
 }
 
 pub(crate) fn storage_err<E: std::fmt::Display + 'static>(err: E) -> PrismError {
