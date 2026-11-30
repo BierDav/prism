@@ -55,7 +55,8 @@ internal fun waitTools(app: Context, conversation: () -> String): List<Assistant
                     if (account.protocol != MailAccount.PROTOCOL_IMAP_SMTP || account.imapHost.isBlank()) {
                         throw ToolArgumentException("${account.displayName} has no IMAP server, so its mail can't be watched.")
                     }
-                    val (validity, next) = withContext(Dispatchers.IO) { ImapReader.mark(account) }
+                    val login = mailLogin(app, account)
+                    val (validity, next) = withContext(Dispatchers.IO) { ImapReader.mark(account, login) }
                     if (next <= 0) throw IllegalStateException("${account.displayName}'s server didn't say where new mail starts (UIDNEXT).")
                     base.copy(
                         account = account.id, accountName = account.displayName, from = from, subject = subject,
