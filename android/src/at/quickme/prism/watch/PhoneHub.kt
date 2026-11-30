@@ -1,7 +1,8 @@
 // The phone's half of the watch (Watch.kt): it writes the inbox (pending
-// approvals and open questions) and the settings the watch needs as
-// DataItems, and does what the watch asks: answers approvals and questions
-// as the watch's device, runs the assistant for it, and pushes its metrics.
+// approvals and open questions), the agents and the settings the watch needs
+// as DataItems, and does what the watch asks: answers approvals and questions
+// as the watch's device, shows, steers and stops agents, runs the assistant
+// for it, and pushes its metrics.
 //
 // Cheap when there is no watch: a DataItem is a local write that Play
 // services syncs once a watch connects, and nothing here runs on a timer.
@@ -49,12 +50,16 @@ object PhoneHub {
     @Volatile private var approvals: List<Approval> = emptyList()
     @Volatile private var questions: List<Question>? = null
     private var publishing: Job? = null
+    /** The agents as last written for the watch. */
+    @Volatile private var agents: AgentList? = null
+    private var publishingAgents: Job? = null
 
-    /** The phone's Prism started (PushService): the watch hears of its settings. */
+    /** The phone's Prism started (PushService): the watch hears of its settings and the agents. */
     @JvmStatic
     fun start(c: Context) {
         if (Watch.on(c) || at.quickme.prism.DeviceKey.tv(c)) return
         publishSoon(c.applicationContext)
+        publishAgentsSoon(c.applicationContext)
     }
 
     /** The pending approvals changed (Approver's queue). */
@@ -103,6 +108,39 @@ object PhoneHub {
                 if (open.isNotEmpty()) return@launch
             }
         }
+    }
+
+    /**
+     * The replica's agents changed (PrismPush): the watch's list follows,
+     * though it changes only when an agent starts, ends or begins to wait.
+     */
+    @JvmStatic
+    fun agentsChanged(c: Context) {
+        if (Watch.on(c) || at.quickme.prism.DeviceKey.tv(c)) return
+        publishAgentsSoon(c.applicationContext)
+    }
+
+    @Synchronized
+    private fun publishAgentsSoon(app: Context) {
+        publishingAgents?.cancel()
+        publishingAgents = scope.launch {
+            delay(PUBLISH_AFTER_MS)
+            publishAgents(app)
+        }
+    }
+
+    /** Writes the agents for the watch when they differ from what it has. */
+    private suspend fun publishAgents(app: Context) {
+        if (!PrismApi.enrolled(app)) return
+        val now = try {
+            WatchAgents.list(PrismApi.call(app) { agents("recent") })
+        } catch (e: PrismError) {
+            Log.w(TAG, "agents for the watch: ${e.message}")
+            return
+        }
+        if (now == agents) return
+        put(app, Watch.AGENTS, WireJson.encodeToString(AgentList.serializer(), now).toByteArray())
+        agents = now
     }
 
     @Synchronized
@@ -167,7 +205,17 @@ object PhoneHub {
         val node = m.sourceNodeId
         val data = m.data
         when (m.path) {
-            Watch.SYNC -> publishSoon(app)
+            Watch.SYNC -> {
+                publishSoon(app)
+                // Whatever the watch last had: it may have missed a write.
+                agents = null
+                publishAgentsSoon(app)
+            }
+            Watch.AGENT -> scope.launch {
+                val r = decode(data, AgentRequest.serializer()) ?: return@launch
+                val reply = agent(app, r)
+                reply(app, node, Watch.AGENT_RESULT, WireJson.encodeToString(AgentReply.serializer(), reply).toByteArray())
+            }
             Watch.APPROVAL -> scope.launch {
                 val a = decode(data, ApprovalAnswer.serializer()) ?: return@launch
                 result(app, node, a.id, approval(app, a))
@@ -242,6 +290,35 @@ object PhoneHub {
             questionGone(app, question.id)
         }
         return error
+    }
+
+    /**
+     * Does what the watch asked of an agent, as the phone's own agent screen
+     * does (with the phone's identity, as the workers know it there), and
+     * answers with the agent's latest steps.
+     */
+    private suspend fun agent(app: Context, r: AgentRequest): AgentReply {
+        try {
+            when (r.action) {
+                "activity" -> Unit
+                "send" -> {
+                    if (r.text.isBlank()) return AgentReply(r.id, "Nothing to send.")
+                    PrismApi.call(app) { sendToAgent(r.agent, r.text, PrismClient.requestId()) }
+                }
+                "stop" -> PrismApi.call(app) { stopAgent(r.agent, PrismClient.requestId()) }
+                else -> return AgentReply(r.id, "The phone doesn't know \"${r.action}\".")
+            }
+        } catch (e: PrismError) {
+            return AgentReply(r.id, e.message ?: "The workers refused it.")
+        }
+        if (r.action != "activity") publishAgentsSoon(app)
+        return try {
+            val activity = PrismApi.call(app) { agentActivity(r.agent) }
+            AgentReply(r.id, agent = WatchAgents.of(activity.agent), steps = WatchAgents.steps(activity.items))
+        } catch (e: PrismError) {
+            // Sent or stopped all the same: only its steps didn't come.
+            if (r.action == "activity") AgentReply(r.id, e.message ?: "The workers refused it.") else AgentReply(r.id)
+        }
     }
 
     // --- The assistant, for the watch ---

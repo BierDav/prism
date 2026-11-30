@@ -159,7 +159,10 @@ object PrismPush {
                 if ("questions" in tables) syncQuestions(c)
                 if ("settings" in tables) Updater.checkSoon(c) // published settings, maybe this phone's
                 if ("call_requests" in tables) Calls.handleDialRequests(c)
-                if ("agents" in tables) Waiter.onAgents(c)
+                if ("agents" in tables) {
+                    Waiter.onAgents(c)
+                    at.quickme.prism.watch.PhoneHub.agentsChanged(c)
+                }
             }
         }
         scope.launch {
