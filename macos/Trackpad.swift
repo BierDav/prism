@@ -166,7 +166,10 @@ final class TrackpadDevices: @unchecked Sendable {
 
     /// A trackpad came or went: the next open starts new objects, as a
     /// trackpad back under the same ID may be a new service whose old
-    /// object stays silent. (A wake alone reuses them.)
+    /// object stays silent. (A wake alone reuses them.) Every trackpad's
+    /// old object keeps its thread, one per trackpad per such event; with
+    /// Bluetooth multitouch devices reconnecting after wakes they add up,
+    /// which this Mac (built-in trackpad only) doesn't have.
     func forget() {
         retired += known.values.map(\.list)
         known = [:]
