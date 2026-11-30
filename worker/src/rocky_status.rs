@@ -44,6 +44,15 @@ pub async fn watch(client: Arc<PrismClient>, data_dir: PathBuf) {
     let mut summarized: Option<tokio::time::Instant> = None;
     loop {
         ticker.tick().await;
+        // Approves the rejoined workers' checkpoints after the Rocky v72
+        // migration (only an admin, pod 0, approves any).
+        match tokio::time::timeout(READ_TIMEOUT, client.approve_member_checkpoints()).await {
+            Ok(Ok(approved)) if !approved.is_empty() => {
+                eprintln!("prism-worker: approved members' checkpoints {approved:?}");
+            }
+            Ok(Err(err)) => eprintln!("prism-worker: approving members' checkpoints: {err}"),
+            _ => {}
+        }
         let line = match tokio::time::timeout(READ_TIMEOUT, client.rocky_status()).await {
             Ok(Ok(status)) => summary(&status),
             Ok(Err(err)) => format!("unreadable ({err})"),
