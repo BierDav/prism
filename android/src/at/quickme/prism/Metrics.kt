@@ -450,6 +450,12 @@ class MetricsJob : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
         worker = jobThread(params, "metrics-push", "PrismMetrics") {
             val pushed = Metrics.push(this)
+            // The Google Messages bridge's periodic health and SIMs ride on this run too (Gmessages.kt).
+            try {
+                Gmessages.tick(this)
+            } catch (e: RuntimeException) {
+                Log.w("PrismGmessages", "tick", e)
+            }
             // The assistant's waits look at the inboxes on this run, so they cost no wakeup of their own (Waiter).
             try {
                 Waiter.checkFromJob(this)

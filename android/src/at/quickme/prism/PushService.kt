@@ -5,7 +5,8 @@
 // While NetBird's tunnel is up, Android's binding of the VPN service keeps
 // Prism's process running, so the service needs no notification of its own;
 // while it is down, it is a foreground service with one ("Connected to
-// Prism"), so pushes keep arriving.
+// Prism"), so pushes keep arriving. The same stream reads the Google
+// Messages bridge's topic (Gmessages.kt), which this service also starts.
 
 package at.quickme.prism
 
@@ -126,6 +127,8 @@ class PushService : Service() {
             Hotspot.apply(this)
             // Calls on the Mac (docs/calls.md).
             Calls.watch(this)
+            // The Google Messages bridge's phone side (docs/gmessages-bridge.md).
+            Gmessages.start(this)
         }
         return START_STICKY
     }
