@@ -26,4 +26,16 @@
         <item name="android:windowLightNavigationBar">false</item>
         <item name="android:backgroundDimEnabled">false</item>
     </style>
+
+    <!-- The watch's assistant (WatchAssistActivity): an overlay as Gemini's
+         is (its MainActivity, made translucent by neg.k/neg.l): the watch
+         face stays under the glow, no window animation in or out. -->
+    <style name="Theme.Prism.WatchAssist" parent="@android:style/Theme.DeviceDefault">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
 </resources>

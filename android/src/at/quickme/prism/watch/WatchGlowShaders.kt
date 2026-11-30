@@ -455,3 +455,418 @@ half4 main(in float2 fragCoord) {
     return half4(float4(sg, sgAlpha));
 }
 """
+
+// The drifting dots (mwz.bf): Google's "EnergyShader" with only its dots
+// layer on, white, on a rounded box the size of the glow. The library
+// assembles the source at runtime (prv's constructor, from the config
+// qnp.d hands it: pqz with a 10 dp rounded box and pqx(-1, prc.b)); this is
+// the string that constructor builds, captured by running it from base.apk
+// on a JVM, unchanged. inCachedNoiseTexture is declared but never sampled.
+internal const val GI_DOTS_SHADER = """
+            uniform float inTime;
+            uniform float inCenterX;
+            uniform float inCenterY;
+            uniform float inHeight;
+            uniform float inWidth;
+            uniform vec4 inCornerRadii;
+            uniform float inSpread;
+            uniform vec4 inMargins;
+            uniform float inScrimAlpha;
+            layout(color) uniform vec4 inScrimColor;
+            uniform float inOutlineAlpha;
+            layout(color) uniform vec4 inOutlineColor;
+            uniform float inOutlineStrokeWidth;
+            
+            uniform half2 inResolution;
+
+            uniform float inDotsAlpha;
+            uniform float inDotsMaxRadius;
+            uniform float inDotsMinRadius;
+            uniform float inDotsBlurRadius;
+            layout(color) uniform vec4 inDotsColor;
+            uniform float inDotsGridSize;
+            uniform float inDotsMoveStrength;
+            uniform float inDotsHdrBoost; // copybara: internal
+
+            uniform float inDotsYGradientWeight;
+            uniform float inDotsMaskInnerStrokeWidth;
+            uniform float inDotsMaskOuterStrokeWidth;
+            uniform float inDotsWaveFrequency;
+            uniform float inDotsWaveAmplitude;
+            uniform float inDotsWaveSpeed;
+
+
+            uniform vec2 inDotsMotionNoiseScale;
+            uniform vec3 inDotsMotionNoiseSpeed;
+            uniform vec2 inDotsSizeNoiseScale;
+            uniform float inDotsThresholdMin;
+            uniform float inDotsThresholdMax;
+
+
+            uniform float inDotsNoiseRotationSpeed;
+            uniform float inDotsNoiseSpatialScale;
+            uniform float inDotsNoiseManhattanLimit;
+
+            uniform shader inCachedNoiseTexture;
+            
+            const float PI = 3.14159265359;
+            const float TWO_PI = 6.28318530718;
+
+            // copybara: internal start
+            vec3 applyHdrBoost(vec3 color, float hdrBoost) {
+                return color * hdrBoost;
+            }
+            // copybara: internal end
+
+            vec4 normalBlendPreMulti(vec4 back, vec4 front) {
+                return front + back * (1.0 - front.a);
+            }
+
+            float remap(float value, float inMin, float inMax, float outMin, float outMax) {
+                return outMin + (value - inMin) * (outMax - outMin) / (inMax - inMin);
+            }
+
+            vec3 remapToVec3(float value, float inMin, float inMax, vec3 outMin, vec3 outMax) {
+                return outMin + (value - inMin) * (outMax - outMin) / (inMax - inMin);
+            }
+
+            // Modified blurredPanel to not depend on inPanel* uniforms directly
+            float calculateBlur(float yFract, float topBlur, float bottomBlur) {
+                return mix(topBlur, bottomBlur, yFract);
+            }
+
+            float smoothpeak(float v0, float peak, float v1, float v) {
+                const float EPS = 0.0001;
+                float safe_v0 = min(v0, peak - EPS);
+                float safe_v1 = max(v1, peak + EPS);
+                float rising = smoothstep(safe_v0, peak, v);
+                float falling = 1.0 - smoothstep(peak, safe_v1, v);
+                return mix(rising, falling, step(peak, v));
+            }
+            float sdCircle(in vec2 p, in float r) {
+                return length(p) - r;
+            }
+
+            mat2 rotate2d(float angle) {
+                float s = sin(angle);
+                float c = cos(angle);
+                return mat2(c, - s, s, c);
+            }
+
+            float sdBox(in vec2 p, in vec2 b) {
+                vec2 d = abs(p) - b;
+                return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+            }
+
+            float dots(vec2 p, float r, float blur) {
+                float dot = sdBox(p, vec2(r));
+                float safeBlur = max(blur, 0.0001);
+                dot = 1.0 - smoothstep(- safeBlur, safeBlur, dot);
+                return dot;
+            }
+
+            float sinWaves(float x) {
+                return sin(x * 2.0) + sin((x + 0.2) * 12.0) * 0.12 + sin((x + 13.0) * 2.555) * 0.28;
+            }
+
+            float rotatingDistortionMask(vec2 p, vec2 center, float amp, float freq, float speed) {
+                float rotationAngle = - inTime * speed;
+                mat2 rotationMatrix = rotate2d(rotationAngle);
+                vec2 rotatedUv = rotationMatrix * p + center;
+
+                float sinX = sinWaves(rotatedUv.x * freq);
+                float sinY = sinWaves(rotatedUv.y * freq);
+
+                float combined = length(vec2(sinX, sinY));
+                float remapped = combined / 1.41421356237;  // sqrt(2.0)
+                return amp * remapped;
+            }
+
+            float yFract(float pY, float sizeY) {
+                return saturate(remap(pY, - sizeY / 2.0, sizeY / 2.0, 0.0, 1.0));
+            }
+            
+            vec2 calculateRotation(vec2 p) {
+                return p;
+            }
+            
+            vec2 calculateRotationEnergy(vec2 p) {
+                return p;
+            }
+            
+            
+                    float sdRoundedBox(in vec2 p, in vec2 b, in vec4 r) {
+                        r.xy = (p.x > 0.0) ? r.xy : r.zw;
+                        r.x = (p.y > 0.0) ? r.x : r.y;
+                        vec2 q = abs(p) - b + r.x;
+                        return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r.x;
+                    }
+                
+            float calculateShape(vec2 p, vec2 size, vec4 cornerRadius) {
+                return sdRoundedBox(calculateRotation(p), size / 2.0, cornerRadius);
+            }
+            
+            float calculateYFloat() {
+                return 0;
+            }
+            
+            float calculatePulse() {
+                return 1;
+            }
+            
+            half4 calculateBackgroundBlur(half4 inColor, float yFract, float mainSdf, vec4
+                panelColor) {
+                return inColor;
+            }
+            
+            half4 calculateReveal(half4 finalColor, vec2 fragCoord) {
+                return finalColor;
+            }
+            
+            float calculateYFractEnergy(vec2 p, float sizeY) {
+                return yFract(p.y, sizeY);
+            }
+            
+            half4 calculatePanel(half4 inColor, float blurredSdfMask, float yFract, float mainSdf,
+                vec4 panelColor) {
+                return inColor;
+            }
+            
+            half calculatePanelBlurRadius(float yFract) {
+                return 0;
+            }
+            
+            vec4 calculateGradientColor(vec2 size, vec2 center, vec2 fragCoord, float yFract, vec4
+                innerColor, vec4 outerColor) {
+                return vec4(1);
+            }
+
+            
+            half4 calculateRippleLight(half4 inColor, float ripple, float blurredSdfMask, vec4
+                rippleColor) {
+                return inColor;
+            }
+            
+            half calculaterRippleBlurRadius(vec2 center, vec2 fragCoord, out float ripple) {
+                ripple = 1;
+                return 0;
+            }
+            
+            half4 calculateRimLight(half4 inColor, float mainSdf, vec2 fragCoord, vec2 center, vec2
+                size, vec4 cornerRadius, vec2 p, vec4 radialGradientColor, float blurredSdfMask) {
+                return inColor;
+            }
+            
+            half4 calculateSpotLight(half4 inColor, float mainSdf, float yFract, vec4
+                radialGradientColor, float blurredSdfMask) {
+                return inColor;
+            }
+            
+            half4 calculateGoogleColors(
+                half4 inColor,
+                float mainSdf,
+                vec2 pRotatedEnergy,
+                float2 fragCoord,
+                vec2 center,
+                vec2 size,
+                float yFractEnergy,
+                float blurredSdfMask
+                ) {
+                return inColor;
+            }
+            float dotsMask(float blurredSdfMask, vec2 p) {
+    return blurredSdfMask;
+}
+            float calculateDotsMask(vec2 fragCoord, float yFract, float mainSdf, float
+                blurredSdfMask, vec2 pMain) {
+                float sinX = inDotsWaveAmplitude * sinWaves((fragCoord.x + inTime * inDotsWaveSpeed)
+                    *
+                    inDotsWaveFrequency);
+                float dotsMask =
+                    dotsMask(blurredSdfMask, pMain);
+                // TODO(b/481599215): Refine dotAreaMask
+                return clamp(1.0 - max(0.0, inDotsYGradientWeight) +
+                    inDotsYGradientWeight * yFract, 0.0, 1.0) *
+                    smoothpeak(- inDotsMaskInnerStrokeWidth - sinX, 0.0,
+                    inDotsMaskOuterStrokeWidth, mainSdf) * dotsMask;
+            }
+            
+            half4 mixDotsColor(
+                vec2 fragCoord,
+                vec2 center,
+                float mask,
+                float dotAreaMask,
+                float layerHdr, // copybara: internal
+                vec4 dotsColor
+            ) {
+                vec3 dotsRgb = dotsColor.rgb;
+                dotsRgb = applyHdrBoost(dotsRgb, layerHdr); // copybara: internal
+                return mask * dotAreaMask * half4(dotsRgb, dotsColor.a);
+            }
+            
+            const vec3 hash_multiplier = vec3(0.0113, 0.00991, 769.9829189);
+            const vec3 trig_hash_multiplier = vec3(12.9898, 78.233, 43758.5453);
+            float simple_value_hash(vec2 uv) {
+                return fract(hash_multiplier.z * fract(dot(uv, hash_multiplier.yx)));
+            }
+
+            float trig_value_hash(vec2 uv) {
+                return fract(sin(dot(uv, trig_hash_multiplier.xy)) * trig_hash_multiplier.z);
+            }
+
+            // value noise with gradients: returns vec3(value, d/dx, d/dy)
+            half3 value_gradient_noise(in vec2 p) {
+                vec2 i = floor(p);
+                vec2 f = fract(p);
+
+                // Cubic Hermite spline and its derivative
+                vec2 u = f * f * (3.0 - 2.0 * f);
+                vec2 du = 6.0 * f * (1.0 - f);
+
+                // Four corner hashes
+                float a = trig_value_hash(i + vec2(0, 0));
+                float b = trig_value_hash(i + vec2(1, 0));
+                float c = trig_value_hash(i + vec2(0, 1));
+                float d = trig_value_hash(i + vec2(1, 1));
+
+                // polinomial constants:
+                float k0 = a;
+                float k1 = b - a;
+                float k2 = c - a;
+                float k3 = a - b - c + d;
+
+                // The noise value
+                float value = k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+
+                // The analytical gradient
+                vec2 gradient = du * vec2(k1 + k3 * u.y, k2 + k3 * u.x);
+
+                return half3(value, gradient);
+            }
+
+            half4 calculateDots(half4 inColor, float mainSdf, vec2 fragCoord, vec2 center, float
+    yFract, vec2 pMain, float blurredSdfMask, vec4 dotsColor) {
+
+    // An array of offsets to sample around a tile for the dot generation
+    half2 offsets[5];
+    offsets[0] = half2(0, 0);
+    offsets[1] = half2(1, 0);
+    offsets[2] = half2(- 1, 0);
+    offsets[3] = half2(0, 1);
+    offsets[4] = half2(0, - 1);
+    half4 coloredDots = half4(0);
+
+    float dotAreaMask = calculateDotsMask(fragCoord, yFract, mainSdf, blurredSdfMask,
+        pMain);
+
+    if(dotAreaMask > 0.0) {
+        half2 uv = fragCoord - 0.5 * inResolution.xy;
+        uv = 0.70710678118 * half2(uv.x - uv.y, uv.x + uv.y);
+        half2 p = uv / inDotsGridSize;
+        half2 i = floor(p);
+        half2 f = fract(p);
+
+        half mask = 0.0;
+        half3 finalColor = half3(0.0);
+
+        // We will visit a total of 5 tiles to generate a single dot. This replaces the
+        // nested loops that visited 9 tiles per dot. From a geometric perspective, this
+        // sampling skips the corners of the 3x3 grid that surrounds a tile.
+        for(int k = 0; k < 5; k ++) {
+
+            half2 neighborDir = offsets[k];
+            half2 neighborID = i + neighborDir;
+            half2 cellCenterUV = (vec2(neighborID) + 0.5) * inDotsGridSize;
+
+            vec2 drift = inTime * vec2(inDotsMotionNoiseSpeed.xy);
+
+            vec2 basePos = vec2(cellCenterUV) * inDotsNoiseSpatialScale;
+            vec2 transformedID = rotate2d(PI * sin(inTime * inDotsNoiseRotationSpeed)) *
+                basePos + drift;
+
+            half3 n = value_gradient_noise(transformedID);
+            half noiseVal = n.x;
+            half2 noiseGrad = n.yz;
+
+            half theta = TWO_PI * (noiseVal + inTime * 0.2) * inDotsMotionNoiseSpeed.z;
+            half2 displacement = rotate2d(theta) * (noiseGrad *
+                inDotsMotionNoiseScale);
+
+            half manhattanDist = abs(displacement.x) + abs(displacement.y);
+            displacement = displacement / (1.0 + manhattanDist /
+                inDotsNoiseManhattanLimit);
+
+            half2 circleCenter = neighborDir + displacement * inDotsMoveStrength;
+            half2 relPos = f - (0.5 + circleCenter);
+            half blur = inDotsBlurRadius * noiseVal;
+            float radius = mix(inDotsMinRadius, inDotsMaxRadius, noiseVal);
+            half circle = dots(relPos, radius, blur);
+            if(circle > 0.0) {
+                mask = max(mask, circle);
+            }
+        }
+        half4 coloredDots = mixDotsColor(
+            fragCoord,
+            center,
+            mask,
+            dotAreaMask,
+            inDotsHdrBoost, // copybara: internal
+            dotsColor);
+        return normalBlendPreMulti(inColor, coloredDots * inDotsAlpha);
+    }
+    return inColor;
+}        half4 main(vec2 fragCoord) {
+                vec4 panelColor = vec4(0.0);
+vec4 radialGradientInnerColor = vec4(0.0);
+vec4 radialGradientOuterColor = vec4(0.0);
+vec4 rippleColor = vec4(0.0);
+vec4 dotsColor = inDotsColor;
+vec4 scrimColor = vec4(0.0);
+vec4 outlineColor = vec4(0.0);
+                vec2 center = vec2(inCenterX, inCenterY + calculateYFloat());
+            vec2 size = vec2(inWidth, inHeight);
+            vec4 cornerRadius = vec4(inCornerRadii);
+            vec2 p = fragCoord - center;
+            vec2 pRotated = calculateRotation(p);
+            vec2 pRotatedEnergy = calculateRotationEnergy(p);
+            float mainSdf = calculateShape(p, size, cornerRadius);
+            float yFract = yFract(pRotated.y, size.y);
+            float yFractEnergy = calculateYFractEnergy(p, size.y);
+            float panelBlurRadius = calculatePanelBlurRadius(yFract);
+            float ripple;
+            float rippleBlurRadius = calculaterRippleBlurRadius(center, fragCoord, ripple);
+            half4 finalColor = half4(0.0);
+            half4 gradientColor = calculateGradientColor(size, center, fragCoord, yFractEnergy,
+                radialGradientInnerColor, radialGradientOuterColor);
+
+            float blurRadius = panelBlurRadius + rippleBlurRadius;
+            float blurredSdfMask = smoothstep(blurRadius + 1, - blurRadius - 1, mainSdf);
+            finalColor = calculatePanel(finalColor, blurredSdfMask, yFractEnergy, mainSdf,
+                panelColor);
+            finalColor = calculateRippleLight(finalColor, ripple, blurredSdfMask, rippleColor);
+            finalColor = calculateRimLight(finalColor, mainSdf, fragCoord, center, size,
+                cornerRadius, pRotated, gradientColor, blurredSdfMask);
+            finalColor = calculateSpotLight(finalColor, mainSdf,
+                yFractEnergy, gradientColor, blurredSdfMask);
+            
+                finalColor = calculateDots(finalColor, mainSdf, fragCoord, center, yFract,
+                pRotated,
+                blurredSdfMask,
+                dotsColor);
+            finalColor = calculateGoogleColors(
+                finalColor, mainSdf, pRotatedEnergy, fragCoord, center, size, yFractEnergy,
+                blurredSdfMask);
+            finalColor = normalBlendPreMulti(finalColor, scrimColor * (inScrimAlpha *
+                blurredSdfMask));
+
+            float smoothness = 0.01;
+            float outlineUpperBound = 1.0 - smoothstep(- smoothness, smoothness, mainSdf);
+            float outlineLowerBound = smoothstep(- inOutlineStrokeWidth - smoothness, -
+                inOutlineStrokeWidth + smoothness, mainSdf);
+            float outlineMask = outlineUpperBound * outlineLowerBound;
+            finalColor = normalBlendPreMulti(finalColor, outlineColor * (inOutlineAlpha *
+                outlineMask));
+            finalColor *= smoothstep(1.0 + inSpread, 0.0, mainSdf);
+            finalColor = calculateReveal(finalColor, fragCoord);
+            return finalColor;
+            }"""

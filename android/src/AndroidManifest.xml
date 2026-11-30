@@ -330,7 +330,7 @@
             android:exported="true"
             android:enabled="false"
             android:label="Prism"
-            android:theme="@android:style/Theme.DeviceDefault"
+            android:theme="@style/Theme.Prism.WatchAssist"
             android:taskAffinity=""
             android:excludeFromRecents="true"
             android:launchMode="singleTask">
