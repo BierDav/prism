@@ -272,9 +272,13 @@ class WatchAgentActivity : ComponentActivity() {
                 delay(at)
                 while (true) {
                     refresh()
-                    // A failed fetch doesn't make an agent the list says works look done.
-                    val now = if (problem == null) fetched ?: listed() else listed() ?: fetched
-                    if (now?.active != true) break
+                    // After a failed fetch it goes on while either the last fetch or the list says it works.
+                    val working = if (problem == null) {
+                        (fetched ?: listed())?.active == true
+                    } else {
+                        fetched?.active == true || listed()?.active == true
+                    }
+                    if (!working) break
                     delay(REFRESH_MS)
                 }
             }
