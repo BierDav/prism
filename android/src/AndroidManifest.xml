@@ -181,6 +181,17 @@
         <service android:name=".PrismRecognitionService" android:exported="false" />
 
         <activity android:name=".NetbirdActivity" android:exported="false" />
+        <!-- The assistant's browser in front of the owner (browser_show,
+             assistant/Browser.kt): it takes the one WebView the assistant
+             drives, so it handles its configuration changes itself rather
+             than being recreated around it. -->
+        <activity
+            android:name=".BrowserActivity"
+            android:exported="false"
+            android:label="Prism browser"
+            android:excludeFromRecents="true"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density" />
         <activity android:name=".PlacementActivity" android:exported="false" />
         <activity
             android:name=".assistant.AssistHistoryActivity"

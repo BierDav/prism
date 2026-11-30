@@ -55,6 +55,19 @@ object Tools {
     const val TEST_SUBSCRIPTION = "test_subscription"
     const val CREATE_SUBSCRIPTION = "create_subscription"
     const val DELETE_SUBSCRIPTION = "delete_subscription"
+    const val BROWSER_OPEN = "browser_open"
+    const val BROWSER_READ = "browser_read"
+    const val BROWSER_CLICK = "browser_click"
+    const val BROWSER_TYPE = "browser_type"
+    const val BROWSER_SELECT = "browser_select"
+    const val BROWSER_SCROLL = "browser_scroll"
+    const val BROWSER_BACK = "browser_back"
+    const val BROWSER_WAIT = "browser_wait"
+    const val BROWSER_SHOW = "browser_show"
+    const val BROWSER_CLOSE = "browser_close"
+
+    /** Whether [tool] drives the browser (assistant/BrowserTools.kt): a turn that does gets more rounds (Harness). */
+    fun isBrowser(tool: String): Boolean = tool.startsWith("browser_")
 
     /** What the transcript says while [tool] runs with [args]. */
     fun label(tool: String, args: JsonObject = JsonObject(emptyMap())): String {
@@ -104,6 +117,17 @@ object Tools {
             TEST_SUBSCRIPTION -> "Trying the script"
             CREATE_SUBSCRIPTION -> s("title")?.let { "Subscribing: $it" } ?: "Setting up the subscription"
             DELETE_SUBSCRIPTION -> "Deleting the subscription"
+            BROWSER_OPEN -> s("url")?.let { u -> BrowserUrls.normalize(u)?.substringAfter("://")?.substringBefore('/')?.let { "Opening $it" } } ?: "Opening the page"
+            BROWSER_READ -> "Reading the page"
+            BROWSER_CLICK -> "Clicking on the page"
+            // Never the text: it may be a password or a code.
+            BROWSER_TYPE -> "Typing on the page"
+            BROWSER_SELECT -> s("option")?.let { "Choosing $it" } ?: "Choosing an option"
+            BROWSER_SCROLL -> "Scrolling the page"
+            BROWSER_BACK -> "Going back"
+            BROWSER_WAIT -> "Waiting for the page"
+            BROWSER_SHOW -> "Showing you the page"
+            BROWSER_CLOSE -> "Closing the browser"
             else -> tool.replace('_', ' ')
         }
     }
