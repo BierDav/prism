@@ -27,11 +27,26 @@ pub enum PrismError {
     /// write usually succeeds moments later; see `retry_unavailable`.
     #[error("storage busy: {0}")]
     Unavailable(String),
+    /// The replica file is from an older Rocky (an older replica format,
+    /// `ErrorKind::UnsupportedGeneration`); Rocky left it untouched. The
+    /// device sets it aside and joins again (a new invitation, or a link).
+    #[error("{0}")]
+    OldReplica(String),
+}
+
+/// What [`PrismError::OldReplica`] says.
+pub(crate) fn old_replica(err: &rocky_sdk::Error) -> PrismError {
+    PrismError::OldReplica(format!(
+        "This device's replica is from an older Rocky version ({err}); it has to join again \
+         with a fresh replica and a new invitation."
+    ))
 }
 
 impl From<rocky_sdk::Error> for PrismError {
     fn from(err: rocky_sdk::Error) -> Self {
-        if matches!(err.kind(), rocky_sdk::ErrorKind::SchemaMismatch { .. }) {
+        if matches!(err.kind(), rocky_sdk::ErrorKind::UnsupportedGeneration) {
+            old_replica(&err)
+        } else if matches!(err.kind(), rocky_sdk::ErrorKind::SchemaMismatch { .. }) {
             PrismError::SchemaMismatch(err.to_string())
         } else if err.retryable() {
             PrismError::Unavailable(err.to_string())
