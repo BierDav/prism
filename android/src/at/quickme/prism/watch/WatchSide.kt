@@ -67,6 +67,11 @@ object WatchSide {
     /** The phone's assistant at work for the watch (WatchAssistActivity). */
     val assistUpdates: SharedFlow<AssistUpdate> get() = assist
 
+    private val voice = MutableSharedFlow<VoiceEvent>(extraBufferCapacity = 16)
+
+    /** The phone's dictation of the watch's speech (WatchVoice, WatchAssistActivity). */
+    val voiceEvents: SharedFlow<VoiceEvent> get() = voice
+
     private val waiting = ConcurrentHashMap<String, CompletableDeferred<Result>>()
     @Volatile private var metricsReply: CompletableDeferred<MetricsResult>? = null
     @Volatile private var started = false
@@ -179,6 +184,7 @@ object WatchSide {
                     waiting.remove(r.id)?.complete(r)
                 }
                 Watch.ASSIST_UPDATE -> assist.tryEmit(WireJson.decodeFromString(AssistUpdate.serializer(), text))
+                Watch.VOICE_EVENT -> voice.tryEmit(WireJson.decodeFromString(VoiceEvent.serializer(), text))
                 Watch.METRICS_RESULT -> metricsReply?.complete(WireJson.decodeFromString(MetricsResult.serializer(), text))
             }
         } catch (e: IllegalArgumentException) {

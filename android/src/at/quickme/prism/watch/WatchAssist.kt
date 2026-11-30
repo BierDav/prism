@@ -1,9 +1,10 @@
 // The watch's assistant: a long press of the watch's button (VOICE_ASSIST,
 // which Prism handles in Gemini's place once it is the preferred activity,
-// enroll-watch.py) or "Ask Prism" opens it. It listens at once with the
-// watch's own recognizer (SpeechRecognizer: Google's on the watch), while
-// Gemini's watch animation plays (WatchGlow.kt), sends what it heard to the
-// phone (Watch.ASSIST), whose assistant does the work with all of its tools,
+// enroll-watch.py) or "Ask Prism" opens it. It listens at once, while
+// Gemini's watch animation plays (WatchGlow.kt): the watch's mic goes to the
+// phone, which writes it down as it does its own speech (WatchVoice.kt:
+// Claude's dictation, German too), then the phone's assistant
+// (Watch.ASSIST) does the work with all of its tools,
 // and shows the answer as it comes (Watch.ASSIST_UPDATE). Tap the mic to go
 // on; a new opening within a minute goes on with the same conversation.
 //
@@ -21,9 +22,6 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -63,7 +61,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
-import kotlin.math.pow
 
 class WatchAssistActivity : ComponentActivity() {
     private companion object {
@@ -81,13 +78,13 @@ class WatchAssistActivity : ComponentActivity() {
     private var glowPhase by mutableStateOf(WatchGlowPhase.Invoke)
     /** The mic level as Gemini measures it, 0..100 (WatchSpeechLevel). */
     private var level by mutableIntStateOf(0)
-    private val meter = WatchSpeechLevel()
     private var heard by mutableStateOf("")
-    /** The recognizer listens (onReadyForSpeech); before that the glow shows Gemini's connecting look. */
+    /** The mic records for the phone (WatchVoice); before that the glow shows Gemini's connecting look. */
     private var ready by mutableStateOf(false)
     private var lines by mutableStateOf<List<AssistLine>>(emptyList())
     private var notice by mutableStateOf<String?>(null)
-    private var recognizer: SpeechRecognizer? = null
+    /** The listening under way, its mic streamed to the phone. */
+    private var voice: WatchVoice? = null
     private var request: String? = null
     private var fresh = true
     private var timeout: Job? = null
@@ -100,6 +97,9 @@ class WatchAssistActivity : ComponentActivity() {
         WatchSide.start(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         fresh = SystemClock.elapsedRealtime() - lastClosed > RESUME_MS || lastClosed == 0L
+        lifecycleScope.launch {
+            WatchSide.voiceEvents.collect { e -> if (e.id == voice?.id) heard(e) }
+        }
         lifecycleScope.launch {
             WatchSide.assistUpdates.collect { u ->
                 if (u.id != request) return@collect
@@ -138,7 +138,7 @@ class WatchAssistActivity : ComponentActivity() {
                     Box(Modifier.fillMaxSize().drawBehind { drawRect(Color.Black, alpha = backdrop.value) }) {
                         // Gemini's look before its listening screen is up (no screen
                         // data yet): the glow open, the dots on it, nothing else. Prism
-                        // keeps it until the recognizer listens and the opening has played.
+                        // keeps it until the mic records and the opening has played.
                         val opening = phase == Phase.LISTENING && heard.isEmpty() &&
                             (!ready || glowPhase == WatchGlowPhase.Invoke)
                         val query = heard.ifEmpty { null }.takeIf { notice == null }
@@ -243,8 +243,8 @@ class WatchAssistActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        recognizer?.destroy()
-        recognizer = null
+        voice?.cancel()
+        voice = null
         lastClosed = SystemClock.elapsedRealtime()
         super.onDestroy()
     }
@@ -256,14 +256,11 @@ class WatchAssistActivity : ComponentActivity() {
     }
 
     private fun listen() {
+        voice?.cancel()
+        voice = null
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
             notice = "Prism needs the microphone."
-            phase = Phase.DONE
-            return
-        }
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            notice = "This watch has no speech recognizer."
             phase = Phase.DONE
             return
         }
@@ -272,51 +269,65 @@ class WatchAssistActivity : ComponentActivity() {
         ready = false
         lines = emptyList()
         phase = Phase.LISTENING
-        meter.reset()
         level = 0
         if (glowPhase != WatchGlowPhase.Invoke) glowPhase = WatchGlowPhase.Idle
-        val r = recognizer ?: SpeechRecognizer.createSpeechRecognizer(this).also { recognizer = it }
-        r.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {
+        val v = WatchVoice(this, object : WatchVoice.Listener {
+            override fun ready() {
                 ready = true
             }
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {
-                // dB to power, which Gemini's meter takes (only its ratio to the noise floor matters).
-                level = meter.update(10f.pow(rmsdB / 10f))
+            override fun level(level: Int) {
+                this@WatchAssistActivity.level = level
             }
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {
-                level = 0
+            override fun failed(message: String) {
+                stopped(message)
             }
-            override fun onError(error: Int) {
-                level = 0
-                Log.i(TAG, "recognizer error $error")
-                if (heard.isEmpty()) {
-                    notice = if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) "I didn't hear anything." else "Speech recognition failed ($error)."
-                    phase = Phase.DONE
-                }
-            }
-            override fun onResults(results: Bundle?) {
-                val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
-                if (text.isEmpty()) {
-                    notice = "I didn't hear anything."
-                    phase = Phase.DONE
-                } else {
-                    heard = text
-                    send(text)
-                }
-            }
-            override fun onPartialResults(partial: Bundle?) {
-                partial?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let { if (it.isNotBlank()) heard = it }
-            }
-            override fun onEvent(eventType: Int, params: Bundle?) {}
         })
-        r.startListening(
-            Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true),
-        )
+        voice = v
+        v.start()
+        // The phone gone quiet mid-listening: say so rather than wait for ever.
+        timeout?.cancel()
+        timeout = lifecycleScope.launch {
+            delay(WatchVoice.MAX_MS + 30_000)
+            if (voice === v) stopped("The phone hasn't answered.")
+        }
+    }
+
+    /** The phone's dictation of the current listening (PhoneVoice). */
+    private fun heard(e: VoiceEvent) {
+        when (e.kind) {
+            // The utterance ended: the phone writes it down.
+            "writing" -> {
+                voice?.stop()
+                level = 0
+                phase = Phase.THINKING
+            }
+            "heard" -> heard = e.text
+            "text" -> {
+                voice = null
+                if (e.text.isBlank()) {
+                    stopped("I didn't hear anything.")
+                } else {
+                    heard = e.text
+                    send(e.text)
+                }
+            }
+            "nothing" -> stopped("I didn't hear anything.")
+            "failed" -> stopped(e.text.ifEmpty { "The phone couldn't write it down." })
+        }
+    }
+
+    /** Listening ended without words: [why], and the mic to try again. */
+    private fun stopped(why: String) {
+        voice?.cancel()
+        voice = null
+        level = 0
+        if (heard.isEmpty()) {
+            notice = why
+            phase = Phase.DONE
+        } else {
+            // Words came before it broke off: they still go.
+            send(heard)
+        }
     }
 
     private fun send(text: String) {
@@ -344,6 +355,13 @@ class WatchAssistActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        // Left while listening: the mic stops, and nothing goes.
+        voice?.cancel()
+        voice = null
+        if (phase == Phase.LISTENING) {
+            notice = null
+            phase = Phase.DONE
+        }
         // Left: the phone's turn stops too, unless it is answering already.
         val id = request
         if (id != null && phase == Phase.THINKING) {

@@ -15,8 +15,10 @@
 //    workers as the watch's device (Settings.watchName, default david-watch),
 //    whose key they check it against (devices.david-watch.key).
 //  - The assistant: the watch's button (VOICE_ASSIST) opens WatchAssistActivity,
-//    which listens on the watch and has the phone's assistant answer
-//    (ASSIST, ASSIST_UPDATE).
+//    which streams the watch's mic to the phone (VOICE), whose dictation writes
+//    it down as it does the phone's own speech (Claude's, German included;
+//    WatchVoice.kt), and has the phone's assistant answer (ASSIST,
+//    ASSIST_UPDATE).
 //  - Metrics: the watch's battery readings and batterystats, as the phone's
 //    Metrics takes them, go to the phone (METRICS), which pushes them with
 //    its own credentials, instance david-watch.
@@ -65,6 +67,16 @@ object Watch {
 
     /** Watch → phone: stop the assistant's turn ([AssistRequest.id] as the payload). */
     const val ASSIST_STOP = "/prism/assist/stop"
+
+    /**
+     * A channel watch → phone, one per listening: the watch's mic as 16 kHz
+     * mono 16-bit PCM, until the watch closes it; the suffix is the
+     * listening's id. The phone tells how it goes on [VOICE_EVENT].
+     */
+    const val VOICE = "/prism/voice/"
+
+    /** Phone → watch: [VoiceEvent] of a [VOICE] listening. */
+    const val VOICE_EVENT = "/prism/voice-event"
 
     /** Phone → watch: [AssistUpdate], while the turn runs and once it ended. */
     const val ASSIST_UPDATE = "/prism/assist/update"
@@ -115,6 +127,16 @@ data class QuestionAnswer(val id: String, val answers: Map<String, List<String>>
 /** How an answer went: [error] null once it reached the workers (or the item was gone). */
 @Serializable
 data class Result(val id: String, val error: String? = null)
+
+/**
+ * How the phone's dictation of listening [id] goes. [kind]: "speech" (speech
+ * began), "writing" (the utterance ended: the watch stops sending),
+ * "heard" ([text] as heard), "text" ([text] cleaned up: what was said, the
+ * end), "nothing" (nothing was said, the end), "failed" ([text] says why,
+ * the end).
+ */
+@Serializable
+data class VoiceEvent(val id: String, val kind: String, val text: String = "")
 
 /** What the owner said to the watch's assistant; [fresh]: a new conversation, else the last one goes on. */
 @Serializable

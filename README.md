@@ -199,9 +199,11 @@ Compose: the inbox, one approval, one question, the assistant.
   `devices.david-watch.key`. An answer to a question goes the same way.
 - **Assistant:** the watch's button (VOICE_ASSIST, with Gemini off for the
   owner) opens Prism's assistant (`WatchAssist.kt`). It listens on the watch
-  while Gemini's watch animation plays (`WatchGlow.kt`), the phone's
-  assistant does the turn with all its tools, and the watch shows the answer
-  as it comes.
+  while Gemini's watch animation plays (`WatchGlow.kt`) and streams the mic
+  to the phone, which writes it down as it does its own speech (Claude's
+  dictation in `dictation_language`, German by default; `WatchVoice.kt`).
+  The phone's assistant does the turn with all its tools, and the watch
+  shows the answer as it comes.
 - **Battery:** the watch's battery readings and batterystats (through its
   own shell server), taken as the phone's Metrics takes them, go to the
   phone, which pushes them (`instance="david-watch"`).
