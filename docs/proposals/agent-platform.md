@@ -295,14 +295,14 @@ else is a new service.
      because aliases apply before the prefix: with prefixes alone a model shows up as
      `claude-david/claude/claude-opus-5-5`, not the `claude-david/claude-opus-5-5`
      fleet selects.
-   - **Clients:** `prism gateway use <host>` writes a private override file
+   - **Clients:** `fleet-gateway use <host>` (in fleet, which owns every harness config) writes a private override file
      (recovery URL and a reference to the recovery key file) that fleet's
      apply reads on every run, the boot and activation unit
      (`fleet/agents/modules/nixos.nix`, `fleet-config-<user>`) included, and
      re-applies. The override changes only the inference settings (`base_url`,
      `baseURL`, `ANTHROPIC_BASE_URL` and the client key); the usage source (`usageLimitSources`, built from the same
      URL today) keeps the cluster URL and its management key, so that key
-     never goes to the recovery gateway. `prism gateway use cluster` requires
+     never goes to the recovery gateway. `fleet-gateway use cluster` requires
      an explicit cluster key file (`FLEET_CLIENT_KEY_FILE`, the same source
      the boot unit uses), validates it the way fleet does, rejects the
      recovery key, and runs fleet's apply in an explicit one-time cluster
@@ -350,7 +350,7 @@ else is a new service.
    blocked the same way, running the extracted CLIProxy binary from the
    snapshot with a private auth directory; the owner signs in one Claude and
    one Codex account there with the usual prefixes. Agent tools never see
-   the provider credentials. `prism gateway use` with fleet's override file
+   the provider credentials. `fleet-gateway use` with fleet's override file
    switches the drill users. A refresh counts as successful when its receipt
    has neither `rejected` nor `stage`; the journal writes one receipt per
    key and each refresh continues under a new key derived from the next
@@ -374,10 +374,10 @@ else is a new service.
      cluster's normal rotation, so both sign-ins coexist. Wait for it before
      deleting the Claude recovery sign-in; a `rejected` receipt means that
      cluster account needs a new sign-in through the dashboard;
-   - with the block lifted and `prism gateway use cluster`, fresh turns go
+   - with the block lifted and `fleet-gateway use cluster`, fresh turns go
      through the cluster.
    The Claude result closes the main drill: delete the Claude recovery
-   sign-in, lift the block and run `prism gateway use cluster` on david-tp
+   sign-in, lift the block and run `fleet-gateway use cluster` on david-tp
    only. The recovery gateway
    and the david-server drill user stay, still blocked, with only the Codex
    sign-in until its refresh, due at the fresh credential's expiry minus
