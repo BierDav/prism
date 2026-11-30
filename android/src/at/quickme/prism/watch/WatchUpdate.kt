@@ -6,7 +6,9 @@
 // The watch opens a channel (Watch.APK). The phone writes its version code,
 // version name and the APK's size; the watch answers with how many bytes of
 // that version it already has, or -1 when it doesn't want it, and the phone
-// sends the rest. A transfer cut off (its job stopped after Android's
+// sends the rest; the watch says when it has all of it, and only then does
+// the phone close the channel (closing drops what is still under way). A
+// transfer cut off (its job stopped after Android's
 // 10 minutes, Bluetooth gone) goes on from there next time. The watch then
 // checks and installs it as one from the workers (Updater: this package,
 // that version, signed with this app's key; Prism is its own installer, so
@@ -69,7 +71,8 @@ object WatchUpdate {
             out.writeUTF(info.versionName ?: info.longVersionCode.toString())
             out.writeLong(if (single) apk.length() else 0L)
             out.flush()
-            val from = DataInputStream(input).readLong()
+            val answers = DataInputStream(input)
+            val from = answers.readLong()
             if (!single || from < 0) return
             if (from > apk.length()) throw IOException("the watch has more than the APK ($from bytes)")
             Log.i(TAG, "to the watch: ${info.versionName}, ${apk.length() - from} of ${apk.length()} bytes")
@@ -83,7 +86,10 @@ object WatchUpdate {
                 file.copyTo(out, 1 shl 16)
             }
             out.flush()
-            Log.i(TAG, "to the watch: done")
+            // Closing the channel now would drop what Play services still
+            // carries: the watch says when it has it all (or goes away).
+            val got = answers.read()
+            Log.i(TAG, if (got == 1) "to the watch: done" else "to the watch: it went before saying it has it all")
         } catch (e: Exception) {
             Log.w(TAG, "to the watch: ${e.message}")
         } finally {
@@ -150,6 +156,13 @@ object WatchUpdate {
                     total += n
                 }
                 out.fd.sync()
+            }
+            // All of it here: the phone may close the channel.
+            try {
+                write.writeByte(1)
+                write.flush()
+            } catch (e: IOException) {
+                // The phone went first: the APK is whole all the same.
             }
             File(part.path + ".version").delete()
             if (!part.renameTo(file)) throw IOException("can't move the APK into place")
