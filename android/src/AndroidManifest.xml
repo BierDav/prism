@@ -199,7 +199,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Keeps a connection to a self-hosted push server (ntfy) for Prism's alerts and agent questions" />
+                android:value="Keeps a connection to a self-hosted push server (ntfy) for Prism's alerts and agent questions, and keeps Prism's assistant running while it answers the owner's watch or a follow-up with no screen" />
         </service>
 
         <service

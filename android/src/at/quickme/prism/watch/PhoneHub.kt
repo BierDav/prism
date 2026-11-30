@@ -269,7 +269,8 @@ object PhoneHub {
                 }
             }
             try {
-                s.send(r.text)
+                // No screen on the phone: in the foreground, so Android lets its audio calls through.
+                at.quickme.prism.PushService.inForeground(app) { s.send(r.text) }
             } finally {
                 ticker.cancel()
                 withContext(kotlinx.coroutines.NonCancellable) {
