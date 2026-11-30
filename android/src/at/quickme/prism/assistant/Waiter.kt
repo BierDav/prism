@@ -194,15 +194,16 @@ object Waiter {
         for (w in waits) {
             val account = accounts[w.account] ?: continue
             try {
-                val (validity, found) = withContext(Dispatchers.IO) { ImapReader.since(account, w.uidNext, w.from, w.subject) }
+                val login = mailLogin(c, account)
+                val (validity, found) = withContext(Dispatchers.IO) { ImapReader.since(account, login, w.uidNext, w.from, w.subject) }
                 if (w.uidValidity != 0L && validity != 0L && validity != w.uidValidity) {
                     // The server numbered INBOX anew: from now on.
-                    val (v, next) = withContext(Dispatchers.IO) { ImapReader.mark(account) }
+                    val (v, next) = withContext(Dispatchers.IO) { ImapReader.mark(account, login) }
                     replace(c, w.copy(uidValidity = v, uidNext = next))
                     continue
                 }
                 val uid = Waits.newUids(found, w.uidNext).firstOrNull() ?: continue
-                val mail = withContext(Dispatchers.IO) { ImapReader.read(account, uid.toInt()) }
+                val mail = withContext(Dispatchers.IO) { ImapReader.read(account, login, uid.toInt()) }
                 start(c, w) { "Email UID $uid in ${account.displayName} (${account.email}):\n$mail" }?.let(turns::add)
             } catch (e: CancellationException) {
                 throw e

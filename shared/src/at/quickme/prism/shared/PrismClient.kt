@@ -237,6 +237,54 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
             MailSettings.serializer(),
         )
 
+    // --- QuickMe (docs/quickme.md) ---
+
+    /** GET /v1/quickme: who is signed in and what the account links. */
+    @Throws(Exception::class)
+    suspend fun quickMe(): QuickMeStatus = decode(send("GET", "/v1/quickme"), QuickMeStatus.serializer())
+
+    /** PUT /v1/quickme/session: hands a fresh sign-in over to the leading worker, which refreshes it from now on. */
+    @Throws(Exception::class)
+    suspend fun quickMeSignIn(refreshToken: String, accessToken: String, expiresIn: Long, idToken: String): QuickMeStatus =
+        decode(
+            send(
+                "PUT",
+                "/v1/quickme/session",
+                buildJsonObject {
+                    put("refreshToken", refreshToken)
+                    put("accessToken", accessToken)
+                    put("expiresIn", expiresIn)
+                    put("idToken", idToken)
+                },
+            ),
+            QuickMeStatus.serializer(),
+        )
+
+    /** DELETE /v1/quickme: signs out and removes the mail accounts QuickMe added. */
+    @Throws(Exception::class)
+    suspend fun quickMeSignOut() {
+        send("DELETE", "/v1/quickme")
+    }
+
+    /** GET /v1/quickme/access-token: the current QuickMe access token (404 signed out, 409 expired). */
+    @Throws(Exception::class)
+    suspend fun quickMeAccessToken(): QuickMeAccessToken =
+        decode(send("GET", "/v1/quickme/access-token"), QuickMeAccessToken.serializer())
+
+    // --- Moodle ---
+
+    /** GET /v1/settings/moodle: the Moodle sites and their tokens. */
+    @Throws(Exception::class)
+    suspend fun moodleSettings(): MoodleSettings = decode(send("GET", "/v1/settings/moodle"), MoodleSettings.serializer())
+
+    /** PUT /v1/settings/moodle: replaces the Moodle sites. */
+    @Throws(Exception::class)
+    suspend fun saveMoodleSettings(sites: List<MoodleSite>): MoodleSettings =
+        decode(
+            send("PUT", "/v1/settings/moodle", json.encodeToJsonElement(MoodleSettings.serializer(), MoodleSettings(sites))),
+            MoodleSettings.serializer(),
+        )
+
     // --- The phone's settings ---
 
     /** GET /v1/android/settings: the calling device's published settings, or null when none are. */

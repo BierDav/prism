@@ -603,6 +603,41 @@ models reported on that machine (all of them when none is), the placement
 profiles, and the machine's projects from the replica's `projects` plus the
 scratch folder.
 
+## Mail, QuickMe and Moodle
+
+These are settings in the replica, written straight into it like the
+placement edits; nothing waits for the leader. docs/quickme.md has the whole
+picture.
+
+- `GET /v1/settings/mail` returns `{"accounts": [...]}`, shared/'s
+  `MailAccount`s (setting `mail.accounts`). `PUT` with the same body replaces
+  them. Each needs an `id`, an `email` and a `protocol` (`imap_smtp` or
+  `jmap`). `auth` is `password` (or absent) or `quickme`; a `quickme`
+  account is `imap_smtp` and names its `quickmeTarget`, `gmail` or
+  `microsoft`, and has no password.
+- `GET /v1/quickme` returns `{"signedIn", "username", "email", "name",
+  "identities": [{"target", "email", "name"}], "expiresAt", "error"}`, never
+  a token. `error` says why the session stopped working (QuickMe refused the
+  refresh); the app signs in again.
+- `PUT /v1/quickme/session` `{"refreshToken", "accessToken", "expiresIn",
+  "idToken"}` hands the app's fresh sign-in over: it stores
+  `quickme.session` (with `sub`, `username`, `email` and `name` from the ID
+  token's payload, unverified: it came from the token endpoint) and a first
+  `quickme.access` with this access token and no identities yet, which the
+  leader fills in at its next check. It returns what `GET /v1/quickme`
+  does; `400` without the tokens, a positive `expiresIn` or an ID token
+  that names a subject.
+- `DELETE /v1/quickme` removes both settings and the mail accounts with
+  `auth: "quickme"`, and returns what `GET /v1/quickme` does.
+- `GET /v1/quickme/access-token` returns `{"accessToken", "expiresAt"}`, the
+  leader's current QuickMe access token, for the Account API (a linked
+  account's token). `404` when nobody is signed in or QuickMe refused the
+  session, `409` with `code: "expired"` when the token has expired (the
+  leader is late, or hasn't refreshed yet).
+- `GET /v1/settings/moodle` returns `{"sites": [{"url", "token", "userId",
+  "fullName", "siteName"}]}` (setting `moodle.sites`). `PUT` with the same
+  body replaces them; each needs an `http(s)` `url` and a `token`.
+
 ## Placement profiles
 
 See [`docs/placement.md`](placement.md) for the full contract, ranking rules and

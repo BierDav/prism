@@ -1,8 +1,13 @@
 //! The scripts' `mail.search`: the owner's mail accounts as the phone keeps
 //! them (the `mail.accounts` setting, Phone tab › Mail), searched read-only
 //! over IMAP (EXAMINE, BODY.PEEK: nothing is marked read) or JMAP.
+//!
+//! Accounts with `auth: "quickme"` sign in to IMAP with XOAUTH2 and the
+//! Gmail or Microsoft token QuickMe keeps for them, asked for right before
+//! connecting (docs/quickme.md).
 
 use super::runtime::{MailItem, MailQuery};
+use crate::quickme::{AUTH_QUICKME, MailTokens};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,6 +42,10 @@ pub struct MailAccount {
     pub username: String,
     pub password: String,
     pub enabled: bool,
+    /// `password`, or `quickme`: XOAUTH2 with a token from QuickMe.
+    pub auth: String,
+    /// For `quickme`: the linked account, `gmail` or `microsoft`.
+    pub quickme_target: String,
 }
 
 impl Default for MailAccount {
@@ -53,6 +62,8 @@ impl Default for MailAccount {
             username: String::new(),
             password: String::new(),
             enabled: true,
+            auth: crate::quickme::AUTH_PASSWORD.into(),
+            quickme_target: String::new(),
         }
     }
 }
@@ -65,6 +76,26 @@ impl MailAccount {
             &self.label
         }
     }
+
+    fn uses_quickme(&self) -> bool {
+        self.auth == AUTH_QUICKME
+    }
+
+    /// Who signs in: the username, else the address.
+    fn user(&self) -> &str {
+        if self.username.trim().is_empty() {
+            &self.email
+        } else {
+            &self.username
+        }
+    }
+}
+
+/// How an IMAP session signs in.
+enum Login {
+    Password,
+    /// XOAUTH2 with this bearer token.
+    OAuth(String),
 }
 
 pub fn parse_accounts(json: &str) -> Vec<MailAccount> {
@@ -138,6 +169,7 @@ pub async fn search(
     q: &MailQuery,
     now: i64,
     deadline: Instant,
+    tokens: &MailTokens,
 ) -> Result<Vec<MailItem>, String> {
     let wanted = q
         .account
@@ -175,10 +207,17 @@ pub async fn search(
             break;
         }
         let found = tokio::time::timeout(left, async {
-            if account.protocol == "jmap" {
+            if account.uses_quickme() {
+                if account.protocol == "jmap" {
+                    return Err("QuickMe signs in over IMAP, not JMAP".into());
+                }
+                // Asked for right before connecting: QuickMe refreshes it.
+                let token = tokens.provider_token(&account.quickme_target).await?;
+                imap(account, &search, Login::OAuth(token)).await
+            } else if account.protocol == "jmap" {
                 jmap(account, &search).await
             } else {
-                imap(account, &search).await
+                imap(account, &search, Login::Password).await
             }
         })
         .await
@@ -287,15 +326,54 @@ impl<S: Stream> Imap<S> {
         }
     }
 
+    async fn send(&mut self, line: &str) -> Result<(), String> {
+        let io = self.io.get_mut();
+        io.write_all(format!("{line}\r\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        io.flush().await.map_err(|e| e.to_string())
+    }
+
+    /// `AUTHENTICATE XOAUTH2`: the credentials go after the server's `+`.
+    /// A refusal comes as another `+` with a base64 JSON challenge (Gmail:
+    /// `{"status":"400","schemes":"Bearer",...}`), which an empty line
+    /// answers before the tagged `NO`.
+    async fn authenticate_xoauth2(&mut self, user: &str, token: &str) -> Result<(), String> {
+        self.tag += 1;
+        let tag = format!("P{}", self.tag);
+        self.send(&format!("{tag} AUTHENTICATE XOAUTH2")).await?;
+        let mut sent = false;
+        let mut challenge = String::new();
+        loop {
+            let unit = self.unit().await?;
+            if let Some(rest) = unit.text.strip_prefix('+') {
+                if sent {
+                    challenge = xoauth2_challenge(rest.trim());
+                    self.send("").await?;
+                } else {
+                    self.send(&xoauth2(user, token)).await?;
+                    sent = true;
+                }
+                continue;
+            }
+            if let Some(rest) = unit.text.strip_prefix(&format!("{tag} ")) {
+                if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case("OK") {
+                    return Ok(());
+                }
+                let mut why = format!("the IMAP server refused the sign-in: {}", rest.trim());
+                if !challenge.is_empty() {
+                    why.push_str(&format!(" ({challenge})"));
+                }
+                return Err(why);
+            }
+        }
+    }
+
     /// Sends a command and reads up to its tagged answer, which must be OK.
     async fn cmd(&mut self, command: &str) -> Result<Vec<Unit>, String> {
         self.tag += 1;
         let tag = format!("P{}", self.tag);
-        let io = self.io.get_mut();
-        io.write_all(format!("{tag} {command}\r\n").as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        io.flush().await.map_err(|e| e.to_string())?;
+        self.send(&format!("{tag} {command}")).await?;
         let mut out = Vec::new();
         loop {
             let unit = self.unit().await?;
@@ -309,6 +387,31 @@ impl<S: Stream> Imap<S> {
             out.push(unit);
         }
     }
+}
+
+/// XOAUTH2's initial response: base64 of `user=…^Aauth=Bearer …^A^A`.
+pub fn xoauth2(user: &str, token: &str) -> String {
+    data_encoding::BASE64.encode(format!("user={user}\x01auth=Bearer {token}\x01\x01").as_bytes())
+}
+
+/// What a refused XOAUTH2 challenge says, without anything secret in it:
+/// its `status` (and `scope`), or nothing when it isn't Gmail's JSON.
+fn xoauth2_challenge(b64: &str) -> String {
+    let Some(v) = data_encoding::BASE64
+        .decode(b64.as_bytes())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    else {
+        return String::new();
+    };
+    let mut out = Vec::new();
+    if let Some(status) = v["status"].as_str() {
+        out.push(format!("status {status}"));
+    }
+    if let Some(scope) = v["scope"].as_str() {
+        out.push(format!("scope {scope}"));
+    }
+    out.join(", ")
 }
 
 fn quote(s: &str) -> String {
@@ -362,7 +465,11 @@ fn imap_criteria(s: &Search) -> Result<(String, bool), String> {
     Ok((c.join(" "), local))
 }
 
-async fn imap(account: &MailAccount, s: &Search) -> Result<Vec<(i64, MailItem)>, String> {
+async fn imap(
+    account: &MailAccount,
+    s: &Search,
+    login: Login,
+) -> Result<Vec<(i64, MailItem)>, String> {
     let (criteria, local) = imap_criteria(s)?;
     let host = account.imap_host.trim();
     if host.is_empty() {
@@ -402,18 +509,18 @@ async fn imap(account: &MailAccount, s: &Search) -> Result<Vec<(i64, MailItem)>,
         conn.unit().await?; // the greeting
         conn
     };
-    let user = if account.username.trim().is_empty() {
-        &account.email
-    } else {
-        &account.username
-    };
-    conn.cmd(&format!(
-        "LOGIN {} {}",
-        quote(user),
-        quote(&account.password)
-    ))
-    .await
-    .map_err(|e| e.replace("refused LOGIN", "refused the login"))?;
+    match login {
+        Login::Password => conn
+            .cmd(&format!(
+                "LOGIN {} {}",
+                quote(account.user()),
+                quote(&account.password)
+            ))
+            .await
+            .map(drop)
+            .map_err(|e| e.replace("refused LOGIN", "refused the login"))?,
+        Login::OAuth(token) => conn.authenticate_xoauth2(account.user(), &token).await?,
+    }
     conn.cmd("EXAMINE INBOX").await?;
     let found = conn.cmd(&format!("UID SEARCH {criteria}")).await?;
     let mut uids: Vec<u64> = found
@@ -794,5 +901,100 @@ mod tests {
             ("imap.x.at", 993, "implicit")
         );
         assert_eq!(parse_accounts(r#"{"accounts":[{"id":"1"}]}"#).len(), 1);
+        assert_eq!(a[0].auth, "password");
+        let q = parse_accounts(
+            r#"[{"id":"3","email":"me@gmail.com","auth":"quickme","quickmeTarget":"gmail"}]"#,
+        );
+        assert!(q[0].uses_quickme());
+        assert_eq!(q[0].quickme_target, "gmail");
+    }
+
+    #[test]
+    fn xoauth2_says_who_and_the_token() {
+        let s = xoauth2("me@gmail.com", "ya29.t");
+        assert_eq!(
+            data_encoding::BASE64.decode(s.as_bytes()).unwrap(),
+            b"user=me@gmail.com\x01auth=Bearer ya29.t\x01\x01"
+        );
+        // The example in Google's XOAUTH2 documentation.
+        assert_eq!(
+            xoauth2(
+                "someuser@example.com",
+                "ya29.vF9dft4qmTc2Nvb3RlckBhdHRhdmlzdGEuY29tCg"
+            ),
+            "dXNlcj1zb21ldXNlckBleGFtcGxlLmNvbQFhdXRoPUJlYXJlciB5YTI5LnZGOWRmdDRxbVRjMk52YjNSbGNrQmhkSFJoZG1semRHRXVZMjl0Q2cBAQ=="
+        );
+    }
+
+    /// A scripted IMAP server on the other end of `io`: each step reads one
+    /// line (checked by `expect`) and writes the answer.
+    async fn server(io: tokio::io::DuplexStream, steps: Vec<(&'static str, &'static str)>) {
+        let mut io = BufReader::new(io);
+        for (expect, answer) in steps {
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim_end_matches(['\r', '\n']), expect);
+            io.get_mut().write_all(answer.as_bytes()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn imap_signs_in_with_xoauth2() {
+        let creds = xoauth2("me@gmail.com", "tok");
+        let creds: &'static str = Box::leak(creds.into_boxed_str());
+        let (ours, theirs) = tokio::io::duplex(4096);
+        let fake = tokio::spawn(server(
+            theirs,
+            vec![
+                ("P1 AUTHENTICATE XOAUTH2", "+ \r\n"),
+                (
+                    creds,
+                    "* CAPABILITY IMAP4rev1\r\nP1 OK Thats all she wrote!\r\n",
+                ),
+            ],
+        ));
+        let mut imap = Imap {
+            io: BufReader::new(ours),
+            tag: 0,
+        };
+        imap.authenticate_xoauth2("me@gmail.com", "tok")
+            .await
+            .unwrap();
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_xoauth2_answers_the_challenge_and_says_why() {
+        let creds: &'static str = Box::leak(xoauth2("me@gmail.com", "old").into_boxed_str());
+        // {"status":"400","schemes":"Bearer","scope":"https://mail.google.com/"}
+        let (ours, theirs) = tokio::io::duplex(4096);
+        let fake = tokio::spawn(server(
+            theirs,
+            vec![
+                ("P1 AUTHENTICATE XOAUTH2", "+\r\n"),
+                (
+                    creds,
+                    "+ eyJzdGF0dXMiOiI0MDAiLCJzY2hlbWVzIjoiQmVhcmVyIiwic2NvcGUiOiJodHRwczovL21haWwuZ29vZ2xlLmNvbS8ifQ==\r\n",
+                ),
+                (
+                    "",
+                    "P1 NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)\r\n",
+                ),
+            ],
+        ));
+        let mut imap = Imap {
+            io: BufReader::new(ours),
+            tag: 0,
+        };
+        let err = imap
+            .authenticate_xoauth2("me@gmail.com", "old")
+            .await
+            .unwrap_err();
+        fake.await.unwrap();
+        assert_eq!(
+            err,
+            "the IMAP server refused the sign-in: NO [AUTHENTICATIONFAILED] Invalid credentials (Failure) (status 400, scope https://mail.google.com/)"
+        );
+        assert!(!err.contains("old"));
     }
 }

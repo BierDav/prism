@@ -427,8 +427,14 @@ data class MailAccount(
     val username: String = "",
     val password: String = "",
     val enabled: Boolean = true,
+    /** [AUTH_PASSWORD] (`password` signs in) or [AUTH_QUICKME] (XOAUTH2 with a token from QuickMe, docs/quickme.md). */
+    val auth: String = AUTH_PASSWORD,
+    /** For [AUTH_QUICKME]: the linked account, [QUICKME_GMAIL] or [QUICKME_MICROSOFT]. */
+    val quickmeTarget: String = "",
 ) {
     val displayName: String get() = label.ifBlank { email.ifBlank { "Mail account" } }
+
+    val usesQuickMe: Boolean get() = auth == AUTH_QUICKME
 
     val summary: String get() = when (protocol) {
         PROTOCOL_JMAP -> listOfNotNull(
@@ -449,6 +455,11 @@ data class MailAccount(
         const val TLS_IMPLICIT = "implicit"
         const val TLS_STARTTLS = "starttls"
         const val TLS_NONE = "none"
+
+        const val AUTH_PASSWORD = "password"
+        const val AUTH_QUICKME = "quickme"
+        const val QUICKME_GMAIL = "gmail"
+        const val QUICKME_MICROSOFT = "microsoft"
 
         fun gmail(id: String): MailAccount = MailAccount(
             id = id,
@@ -492,6 +503,53 @@ data class MailAccount(
         )
     }
 }
+
+/** GET /v1/quickme: the owner's QuickMe sign-in (docs/quickme.md), without tokens. */
+@Serializable
+data class QuickMeStatus(
+    val signedIn: Boolean = false,
+    val username: String = "",
+    val email: String = "",
+    val name: String = "",
+    val identities: List<QuickMeIdentity> = emptyList(),
+    /** When the leader's current access token expires (Unix seconds); 0 when none. */
+    val expiresAt: Long = 0,
+    /** Why the session stopped working (refresh refused, signed out at QuickMe); empty when it works. */
+    val error: String = "",
+) {
+    fun identity(target: String): QuickMeIdentity? = identities.firstOrNull { it.target == target }
+}
+
+/** An account linked to QuickMe: `gmail`, `microsoft`, `google`, `github`, … */
+@Serializable
+data class QuickMeIdentity(
+    val target: String = "",
+    val email: String = "",
+    val name: String = "",
+)
+
+/** GET /v1/quickme/access-token: the QuickMe access token for the Account API (docs/quickme.md). */
+@Serializable
+data class QuickMeAccessToken(
+    val accessToken: String = "",
+    val expiresAt: Long = 0,
+)
+
+/** GET/PUT /v1/settings/moodle: the Moodle sites the assistant reads (docs/quickme.md, "Moodle"). */
+@Serializable
+data class MoodleSettings(
+    val sites: List<MoodleSite> = emptyList(),
+)
+
+/** A Moodle site and the web-service token of the owner's account there. */
+@Serializable
+data class MoodleSite(
+    val url: String = "",
+    val token: String = "",
+    val userId: Long = 0,
+    val fullName: String = "",
+    val siteName: String = "",
+)
 
 /** GET /v1/placement: placement profiles, available models, actions, roles, policy, and recent moves (docs/placement.md). */
 @Serializable
