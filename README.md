@@ -100,8 +100,10 @@ what is the Mac's own: the popout, the notifications and the Secure Enclave
 key.
 
 **Trackpad media gestures** (`macos/Trackpad.swift`,
-`macos/TrackpadGestures.swift`): swipe up or down with four fingers for the
-volume, and right or left for the next or previous track. A track skip has a
+`macos/TrackpadGestures.swift`): tap with four fingers to play or pause
+the current Now Playing session, or open Metrolist when there is no session.
+Swipe up or down with four fingers for the volume, and right or left for
+the next or previous track. A track skip has a
 commit point 16 mm out, with the haptics of Android's expressive
 notification swipe: short of it a low tick every 60 ms, also while the
 fingers rest, swelling from nothing as they near the point; crossing it an
