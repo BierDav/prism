@@ -265,10 +265,16 @@ object WatchSide {
     /**
      * Asks the phone about agent [agent]: [action] `activity`, `send` ([text])
      * or `stop`. The reply's error says what went wrong, the phone's or the
-     * workers'.
+     * workers'. [id] is the tap's: the same again when retrying it, so the
+     * workers do it once.
      */
-    suspend fun agent(c: Context, agent: String, action: String, text: String = ""): AgentReply {
-        val id = java.util.UUID.randomUUID().toString()
+    suspend fun agent(
+        c: Context,
+        agent: String,
+        action: String,
+        text: String = "",
+        id: String = java.util.UUID.randomUUID().toString(),
+    ): AgentReply {
         val reply = CompletableDeferred<AgentReply>()
         agentReplies[id] = reply
         try {
@@ -276,13 +282,7 @@ object WatchSide {
             if (!send(c, Watch.AGENT, WireJson.encodeToString(AgentRequest.serializer(), r).toByteArray())) {
                 return AgentReply(id, "The phone isn't connected.")
             }
-            val answer = withTimeoutOrNull(ANSWER_TIMEOUT_MS) { reply.await() } ?: return AgentReply(id, "The phone didn't answer in time.")
-            // What it did shows on the list at once, before the phone's next write.
-            answer.agent?.let { now ->
-                val list = agentsState.value
-                if (list.agents.any { it.id == now.id }) agentsState.value = AgentList(list.agents.map { if (it.id == now.id) now else it })
-            }
-            return answer
+            return withTimeoutOrNull(ANSWER_TIMEOUT_MS) { reply.await() } ?: AgentReply(id, "The phone didn't answer in time.")
         } finally {
             agentReplies.remove(id, reply)
         }

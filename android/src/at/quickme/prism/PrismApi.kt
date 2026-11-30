@@ -244,6 +244,16 @@ object PrismApi {
     }
 
     /**
+     * As [call], but only while the replica is open, and without holding it
+     * open longer: null while it is closed. For work its changes start
+     * (PrismPush), which would otherwise keep it open while they come.
+     */
+    suspend fun <T> ifOpen(c: Context, block: suspend PrismClient.() -> T): T? {
+        if (opened == null) return null
+        return withContext(Dispatchers.IO) { client(c.applicationContext, 20).block() }
+    }
+
+    /**
      * As [call], but what it asks for is asked as [device]: the paired watch's
      * answers (watch/PhoneHub.kt), which the workers check against the
      * watch's key. The replica has no permissions inside it, so the phone may.

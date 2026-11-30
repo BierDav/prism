@@ -7,6 +7,7 @@
 import at.quickme.prism.shared.ActivityItem
 import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.AgentThread
+import at.quickme.prism.shared.Question
 import at.quickme.prism.watch.AgentList
 import at.quickme.prism.watch.AgentReply
 import at.quickme.prism.watch.WatchAgents
@@ -34,6 +35,13 @@ internal fun watchAgentsChecks() {
     check(run.place == "builder" && run.since == 500L, "an active one: where its thread runs, since it started")
     check(list.first { it.id == "ask" }.let { it.status == "waiting" && it.title == "Agent" }, "a pending question: waiting, and a title")
     check(list.first { it.id == "done-new" }.since == 800L, "an ended one: since it ended")
+
+    // The workers keep questions apart (questionPending stays false): an open one of the agent's makes it wait.
+    val asked = WatchAgents.list(agents, listOf(Question("q1", agentId = "run"), Question("q2", threadId = "done-new"))).agents
+    check(asked.first { it.id == "run" }.status == "waiting", "an open question of a running agent: waiting")
+    check(asked.first { it.id == "done-new" }.status == "failed", "a question of an agent that ended doesn't bring it back")
+    check(asked.first { it.id == "ask" }.status == "waiting" && WatchAgents.list(agents).agents.first { it.id == "run" }.status == "running",
+        "without a question of its own, as the workers say")
 
     // Working doesn't change the list: only starting, ending or waiting does.
     val later = agents.map { if (it.id == "run") it.copy(updatedAt = 990, lastMessage = "more") else it }

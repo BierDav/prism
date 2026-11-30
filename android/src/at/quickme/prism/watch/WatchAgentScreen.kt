@@ -46,6 +46,9 @@ import androidx.wear.compose.material3.Text
 import androidx.wear.input.RemoteInputIntentHelper
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /** One agent: its latest steps, and reply, answer or stop. */
@@ -68,10 +71,14 @@ class WatchAgentActivity : ComponentActivity() {
     /** The agent as its steps last came, else as the list has it. */
     private var fetched by mutableStateOf<WatchAgent?>(null)
     private var steps by mutableStateOf<List<AgentStep>?>(null)
+    /** Why the steps didn't come (the last fetch); [notice]: why a reply, a stop or the mic didn't. */
+    private var problem by mutableStateOf<String?>(null)
     private var notice by mutableStateOf<String?>(null)
     private var phase by mutableStateOf(Phase.IDLE)
     /** What the phone wrote down of the owner's words, to send or not. */
     private var draft by mutableStateOf("")
+    /** The text last sent and its request id: sent again, it reaches the agent once. */
+    private var sent: Pair<String, String>? = null
     private var level by mutableIntStateOf(0)
     private var stopping by mutableStateOf(false)
     private var voice: WatchVoice? = null
@@ -85,6 +92,12 @@ class WatchAgentActivity : ComponentActivity() {
             WatchSide.voiceEvents.collect { e -> if (e.id == voice?.id) heard(e) }
         }
         follow(at = 0)
+        // A follow-up from elsewhere wakes it: the list says so, and the steps follow again.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                WatchSide.agents.map { list -> list.agents.firstOrNull { it.id == id } }.distinctUntilChanged().drop(1).collect { follow(at = 0) }
+            }
+        }
         setContent {
             // The screen stays on only while the mic records or a reply goes: the polling stops when it goes off.
             LaunchedEffect(phase) {
@@ -100,16 +113,20 @@ class WatchAgentActivity : ComponentActivity() {
             val question = inbox.questions.firstOrNull { it.agentId == id || it.threadId == id }
             val typed = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
                 val text = r.data?.let { RemoteInput.getResultsFromIntent(it) }?.getCharSequence(REPLY)?.toString()?.trim()
-                if (!text.isNullOrEmpty()) send(text)
+                if (!text.isNullOrEmpty()) {
+                    draft = text
+                    send(text)
+                }
             }
             WatchScreen(agent?.title ?: "Agent") {
                 if (agent != null) item { Line(WatchAgents.label(agent, System.currentTimeMillis() / 1000), small = true) }
                 val shown = steps
                 when {
-                    shown == null && notice == null -> item { CircularProgressIndicator() }
+                    shown == null && problem == null -> item { CircularProgressIndicator() }
                     shown != null && shown.isEmpty() -> item { Line("No steps yet.", small = true) }
                 }
                 for ((i, s) in shown.orEmpty().withIndex()) item(key = "s:$i") { Step(s) }
+                problem?.let { item { Line(it, small = true) } }
                 notice?.let { item { Line(it, small = true) } }
                 if (question != null) item {
                     Button(
@@ -195,30 +212,37 @@ class WatchAgentActivity : ComponentActivity() {
 
     /** The agent's steps from the phone; a failure keeps those shown and says why. */
     private suspend fun refresh() {
-        apply(WatchSide.agent(this, id, "activity"))
+        val r = WatchSide.agent(this, id, "activity")
+        problem = r.error
+        steps(r)
     }
 
-    private fun apply(r: AgentReply) {
-        r.agent?.let { fetched = it }
-        if (r.error == null) {
-            if (r.agent != null) steps = r.steps
-            notice = null
-        } else {
-            notice = r.error
+    /** The agent and its steps as a reply has them. */
+    private fun steps(r: AgentReply) {
+        r.agent?.let {
+            fetched = it
+            steps = r.steps
         }
     }
 
+    /** Sends [text] into the agent's thread; it stays the draft until the phone says it went. */
     private fun send(text: String) {
         if (phase == Phase.SENDING) return
         phase = Phase.SENDING
         notice = null
+        val request = sent?.takeIf { it.first == text }?.second ?: java.util.UUID.randomUUID().toString()
+        sent = text to request
         lifecycleScope.launch {
-            val r = WatchSide.agent(this@WatchAgentActivity, id, "send", text)
+            val r = WatchSide.agent(this@WatchAgentActivity, id, "send", text, id = request)
             phase = Phase.IDLE
-            if (r.error == null) draft = ""
-            apply(r)
-            // A follow-up wakes it: the steps follow while it works.
-            if (r.error == null) follow(at = REFRESH_MS)
+            notice = r.error
+            steps(r)
+            if (r.error == null) {
+                draft = ""
+                sent = null
+                // A follow-up wakes it: the steps follow while it works.
+                follow(at = REFRESH_MS)
+            }
         }
     }
 
@@ -226,7 +250,9 @@ class WatchAgentActivity : ComponentActivity() {
         stopping = true
         notice = null
         lifecycleScope.launch {
-            apply(WatchSide.agent(this@WatchAgentActivity, id, "stop"))
+            val r = WatchSide.agent(this@WatchAgentActivity, id, "stop")
+            notice = r.error
+            steps(r)
             stopping = false
         }
     }

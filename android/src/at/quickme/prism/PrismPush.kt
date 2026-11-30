@@ -28,6 +28,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 
 @OptIn(FlowPreview::class)
@@ -153,7 +154,10 @@ object PrismPush {
         scope.launch {
             // What the push announced arrives by Rocky's sync, a moment later
             // or before it: screens reload when the replica changes, too.
-            PrismApi.changes(REFRESH_TABLES).debounce(300).collect { tables ->
+            // Every table changed in the window, not only the last change's.
+            val changedTables = HashSet<String>()
+            PrismApi.changes(REFRESH_TABLES).onEach { synchronized(changedTables) { changedTables += it } }.debounce(300).collect {
+                val tables = synchronized(changedTables) { changedTables.toSet().also { changedTables.clear() } }
                 changed()
                 if ("approvals" in tables) Approver.load(c)
                 if ("questions" in tables) syncQuestions(c)
