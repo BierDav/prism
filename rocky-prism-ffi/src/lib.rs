@@ -143,6 +143,30 @@ fn now_unix() -> i64 {
         .unwrap_or_default()
 }
 
+/// A QR code: `size` × `size` modules, row by row, `true` for dark.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct QrModules {
+    pub size: u32,
+    pub modules: Vec<bool>,
+}
+
+/// The QR code of `text` (a publication's link), at error correction level
+/// M, for the apps to draw: the modules only, without the quiet zone, which
+/// the drawing leaves around them (four modules).
+#[uniffi::export]
+pub fn qr_modules(text: String) -> Result<QrModules, ReplicaError> {
+    let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M)
+        .map_err(|e| ReplicaError::InvalidInput(format!("no QR code for that text: {e}")))?;
+    Ok(QrModules {
+        size: code.width() as u32,
+        modules: code
+            .to_colors()
+            .into_iter()
+            .map(|c| c == qrcode::Color::Dark)
+            .collect(),
+    })
+}
+
 /// Opens the replica in `directory`, creating an empty database (seeded with
 /// the default profiles) when the directory is missing or empty.
 ///
@@ -206,13 +230,9 @@ pub async fn open_provisioned_replica(
         let attachment = device_attachment().await?;
         let network = rocky_sdk::Network::Borrowed(attachment.transport());
         let opened = async {
-            let (client, _) = PrismClient::open_invited_with_peers(
-                directory,
-                provisioning,
-                Some(network),
-                peers,
-            )
-            .await?;
+            let (client, _) =
+                PrismClient::open_invited_with_peers(directory, provisioning, Some(network), peers)
+                    .await?;
             Ok::<_, PrismError>(client)
         }
         .await;

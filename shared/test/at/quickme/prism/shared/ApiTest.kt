@@ -38,6 +38,16 @@ private fun objectTests() {
     val agent = alert.agents.single()
     check(agent.status == "waiting" && agent.active && agent.displayTitle == "Agent") { "agent: $agent" }
     check(agent.link == "t3code://threads/65bb/mcp%3Alaunch%3A9e47") { "link: ${agent.link}" }
+    // GET /v1/publications' objects (rocky-prism-ffi's api.rs).
+    val publication = json.decodeFromString(
+        Publication.serializer(),
+        """{"publicationId":"p-1","machine":"david-mm","name":"demo","code":"4821","url":"https://demo.quickme.at/",
+           "shortUrl":"https://quickme.at/4821","target":"localhost:5173","title":"","authenticated":true,
+           "state":"ended","endReason":"expired","createdAt":100,"expiresAt":220,"deadline":0,"verifiedAt":110,"endedAt":220}""",
+    )
+    check(publication.host == "demo.quickme.at" && publication.shortLink == "quickme.at/4821") { "links: $publication" }
+    check(!publication.live && publication.about == "localhost:5173" && publication.authenticated) { "publication: $publication" }
+    check(publication.endText == "Lost touch with david-mm") { "end: ${publication.endText}" }
     check(json.decodeFromString(Alert.serializer(), """{"id":1,"name":"","alertname":"X","agents":null}""").title == "X")
 
     val groups = groupAlerts(

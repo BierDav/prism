@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 chrono.workspace = true
 chrono-tz.workspace = true
+# Subscriptions' cron schedules (src/subscriptions.rs).
+croner = { version = "5", default-features = false, features = ["std", "chrono"] }
 data-encoding = "2"
 flate2 = "1"
 rocky-sdk.workspace = true
@@ -21,6 +23,6 @@ thiserror.workspace = true
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
-rocky-core = { git = "https://github.com/BierDav/rocky", rev = "69a15cb624ac4291e2848baaf2f8f08413128414" }
+rocky-core = { git = "https://github.com/BierDav/rocky", rev = "f8e57c9137dd588d8bdc74d8378821966ce2e4d1" }
 rocky-tcp.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

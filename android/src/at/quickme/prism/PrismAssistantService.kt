@@ -15,6 +15,9 @@ import android.util.Log
 import at.quickme.prism.watch.Watch
 import at.quickme.prism.watch.WatchAssistActivity
 
+/** In showSession's args: a hold on Pixel Buds asks (BudsAssistant.kt). */
+private const val FROM_BUDS = "at.quickme.prism.FROM_BUDS"
+
 // Invocation values sent by SystemUI's AssistManager.
 private const val INVOCATION_TYPE_CORNER_SWIPE = 1
 
@@ -28,12 +31,17 @@ class PrismAssistantService : VoiceInteractionService() {
         // "Screen" attaches it (assistant/PhoneScreenCapture.kt).
         setDisabledShowContext(VoiceInteractionSession.SHOW_WITH_ASSIST)
         enableInvocationEffect()
+        buds.start()
     }
 
     private val main = Handler(Looper.getMainLooper())
 
+    /** The Pixel Buds' touch and hold, while Prism is the assistant (BudsAssistant.kt). */
+    private val buds by lazy { BudsAssistant(this) { showSession(Bundle().apply { putBoolean(FROM_BUDS, true) }, 0) } }
+
     override fun onShutdown() {
         main.removeCallbacksAndMessages(null)
+        buds.stop()
         super.onShutdown()
     }
 
@@ -88,6 +96,10 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
 
     private var overlay: AssistActivity? = null
 
+    /** A hold on Pixel Buds began this invocation: the overlay goes if nothing is said. */
+    var fromBuds = false
+        private set
+
     /** The screen as it was when this invocation began, without the overlay, if Android sent it. */
     @Volatile var screenshot: Bitmap? = null
         private set
@@ -124,6 +136,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         }
 
         current = this
+        fromBuds = args?.getBoolean(FROM_BUDS) == true
         val intent = Intent(context, AssistActivity::class.java)
         try {
             startAssistantActivity(intent)

@@ -25,6 +25,7 @@ use tokio::sync::watch;
 pub(crate) const MAX_SYNC_BODY_BYTES: usize = 4 << 20;
 const MAX_WEBHOOK_BYTES: usize = 2 << 20;
 const MAX_EVENT_BODY_BYTES: usize = 256 << 10;
+const MAX_NOTIFY_BODY_BYTES: usize = 16 << 10;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -148,6 +149,19 @@ pub fn router(state: AppState) -> Router {
             post(post_event).layer(DefaultBodyLimit::max(MAX_EVENT_BODY_BYTES + 1)),
         )
         .route("/v1/ping", get(ping))
+        .route(
+            "/v1/publications",
+            post(crate::publications::post_publication),
+        )
+        .route(
+            "/v1/publications/{id}",
+            put(crate::publications::put_publication)
+                .delete(crate::publications::delete_publication),
+        )
+        .route(
+            "/v1/notify",
+            post(post_notify).layer(DefaultBodyLimit::max(MAX_NOTIFY_BODY_BYTES + 1)),
+        )
         .route("/v1/t3/client-session", put(put_t3_client_session))
         .route("/v1/t3/device-session", put(put_t3_device_session))
         .route("/v1/t3/device-sessions", get(get_t3_device_sessions))
@@ -426,6 +440,104 @@ async fn post_event(State(state): State<AppState>, headers: HeaderMap, body: Byt
             .into_response(),
         Err(err) => {
             eprintln!("prism-worker: event report failed: {err}");
+            (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct NotifyRequest {
+    /// The sender's id for this notification: a retry with the same one
+    /// sends nothing new.
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    urgency: String,
+}
+
+/// A machine notifies the owner (`prism notify`, `prism ring`): recorded as
+/// subscriptions' notifications are, with the machine as its source, and
+/// posted by the leader within a second (`subscription.fired`), so it rings
+/// the phone when its urgency is `ring`.
+async fn post_notify(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let machine = match require_machine_token(&state, &headers) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    if body.len() > MAX_NOTIFY_BODY_BYTES {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
+    }
+    let req: NotifyRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => return (StatusCode::BAD_REQUEST, "invalid JSON").into_response(),
+    };
+    let (title, text, url) = (req.title.trim(), req.body.trim(), req.url.trim());
+    if title.is_empty() && text.is_empty() {
+        return (StatusCode::BAD_REQUEST, "give a title or a body").into_response();
+    }
+    let urgency = match req.urgency.trim().to_ascii_lowercase() {
+        u if u.is_empty() => rocky_prism::URGENCY_NORMAL.to_string(),
+        u if rocky_prism::URGENCIES.contains(&u.as_str()) => u,
+        u => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "urgency {u:?} is not one of {}",
+                    rocky_prism::URGENCIES.join(", ")
+                ),
+            )
+                .into_response();
+        }
+    };
+    if !url.is_empty() && !(url.starts_with("https://") || url.starts_with("http://")) {
+        return (StatusCode::BAD_REQUEST, "url must be http(s)").into_response();
+    }
+    let id = req.id.trim();
+    if id.len() > 100
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return (StatusCode::BAD_REQUEST, "invalid id").into_response();
+    }
+    let now = (state.now_fn)();
+    let id = if id.is_empty() {
+        format!(
+            "{now}-{}",
+            rocky_prism::sha256_hex(&String::from_utf8_lossy(&body))
+                .get(..12)
+                .unwrap_or("")
+        )
+    } else {
+        id.to_string()
+    };
+    let event = rocky_prism::SubscriptionEventRow {
+        id: format!("notify-{machine}-{id}"),
+        subscription_id: String::new(),
+        title: rocky_prism::truncate(if title.is_empty() { &machine } else { title }, 200),
+        body: rocky_prism::truncate(text, 1_000),
+        url: url.to_string(),
+        urgency: urgency.clone(),
+        source: machine.clone(),
+        at: now,
+    };
+    match state.client.record_machine_notification(&event).await {
+        Ok(_) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "machine": machine, "id": event.id, "urgency": urgency })),
+        )
+            .into_response(),
+        Err(rocky_prism::PrismError::Conflict(msg)) => {
+            (StatusCode::TOO_MANY_REQUESTS, msg).into_response()
+        }
+        Err(err) => {
+            eprintln!("prism-worker: a notification from {machine} failed: {err}");
             (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response()
         }
     }
@@ -930,6 +1042,84 @@ mod tests {
             .unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].name, "disk");
+    }
+
+    #[tokio::test]
+    async fn machines_notify_the_owner_once_per_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = Arc::new(
+            PrismClient::open_or_create(dir.path().display().to_string(), None)
+                .await
+                .expect("open_or_create"),
+        );
+        let key = b"test-event-key-0123456789abcdef0123456789";
+        let app = router(AppState::new(Arc::clone(&client), Some(key.to_vec())));
+        let token = machine_token(key, "david-mb").unwrap();
+        let notify = |body: serde_json::Value, auth: Option<&str>| {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/v1/notify")
+                .header("content-type", "application/json");
+            if let Some(t) = auth {
+                req = req.header("authorization", format!("Bearer {t}"));
+            }
+            app.clone()
+                .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        };
+        let ring =
+            json!({"id": "abc", "title": "Deploy failed", "body": "exit 1", "urgency": "ring"});
+        assert_eq!(
+            notify(ring.clone(), None).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let res = notify(ring.clone(), Some(&token)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            json!({"machine": "david-mb", "id": "notify-david-mb-abc", "urgency": "ring"})
+        );
+        // The client's retry: nothing new.
+        assert_eq!(
+            notify(ring, Some(&token)).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        let events = client.subscription_events(0, 10).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            (
+                events[0].title.as_str(),
+                events[0].urgency.as_str(),
+                events[0].source.as_str(),
+                events[0].subscription_id.as_str()
+            ),
+            ("Deploy failed", "ring", "david-mb", "")
+        );
+        // Checked: an urgency, a link, something to say.
+        for bad in [
+            json!({"title": "x", "urgency": "loud"}),
+            json!({"title": "x", "url": "file:///etc/passwd"}),
+            json!({"title": " ", "body": ""}),
+            json!({"id": "a/b", "title": "x"}),
+        ] {
+            assert_eq!(
+                notify(bad.clone(), Some(&token)).await.unwrap().status(),
+                StatusCode::BAD_REQUEST,
+                "{bad}"
+            );
+        }
+        // At most 30 an hour per machine.
+        for i in 1..rocky_prism::MACHINE_NOTIFY_PER_HOUR {
+            let res = notify(json!({"id": format!("n{i}"), "title": "x"}), Some(&token))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::ACCEPTED);
+        }
+        let res = notify(json!({"id": "one-too-many", "title": "x"}), Some(&token))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]

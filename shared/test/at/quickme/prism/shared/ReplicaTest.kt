@@ -82,6 +82,18 @@ suspend fun replicaTests(directory: String) {
     }
     check(invalid?.status == 400) { "an unknown task was accepted" }
     check(PrismReplica.peers("wss://a\n wss://b ,\n") == listOf("wss://a", "wss://b")) { "peers" }
+    // Publications: none yet, and a stop of one that isn't there is a 404.
+    check(api.publications().isEmpty()) { "publications on an empty replica" }
+    val noPublication = try {
+        api.stopPublication("p-9")
+        null
+    } catch (e: PrismError) {
+        e
+    }
+    check(noPublication?.status == 404) { "stopping a missing publication: ${noPublication?.status}" }
+    // A link's QR code, from the bindings (version 2 at level M: 25 modules).
+    val qr = QrCode.of("https://demo.quickme.at/")
+    check(qr != null && qr.size == 25 && qr.dark(0, 0) && !qr.dark(7, 0)) { "QR code: ${qr?.size}" }
     // A Mac's presence lands in its row (PUT /v1/presence).
     coroutineScope {
         val changed = async { withTimeout(10_000) { replica.changes(listOf("presence")).first() } }

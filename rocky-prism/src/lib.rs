@@ -5,8 +5,10 @@ pub mod enroll;
 pub mod events;
 pub mod phase3;
 pub mod presence;
+pub mod publications;
 pub mod rank;
 pub mod schema;
+pub mod subscriptions;
 pub mod types;
 pub mod weekly;
 
@@ -17,6 +19,7 @@ pub use enroll::is_valid_device_name;
 pub use events::*;
 pub use phase3::*;
 pub use presence::*;
+pub use publications::*;
 pub use rank::{
     PROFILE_ENTRY_INSTANCE, active_account_limit, compute_burn_rate, decide_entry,
     expand_profile_references, guess_driver, is_profile_entry, live_used, model_key,
@@ -25,5 +28,6 @@ pub use rank::{
     selection_for_entry, usable_hours,
 };
 pub use schema::{SCHEMA_VERSION, prism_schema};
+pub use subscriptions::*;
 pub use types::*;
 pub use weekly::{ANTIGRAVITY, WeeklyActivation, account_of, is_third_party_model};

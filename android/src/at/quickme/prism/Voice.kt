@@ -57,8 +57,18 @@ internal fun createSpeechRecognizer(context: Context): SpeechRecognizer? {
 internal class VoiceInput(private val context: Context) {
     enum class State { Idle, Starting, Listening, Thinking }
 
-    var state by mutableStateOf(State.Idle)
-        private set
+    /** Gemini's sounds for the mic and the request (Earcons.kt). */
+    val earcons = Earcons(context)
+
+    private var current by mutableStateOf(State.Idle)
+    var state: State
+        get() = current
+        private set(value) {
+            val was = current
+            current = value
+            if (value == State.Listening && was != State.Listening && !chimed) earcons.micOpen()
+            if (was == State.Listening && value != State.Listening) earcons.micClose()
+        }
 
     /** What has been heard so far in this utterance. */
     var heard by mutableStateOf("")
@@ -94,6 +104,10 @@ internal class VoiceInput(private val context: Context) {
     private var claude: ClaudeVoice? = null
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
     private var onFinal: ((String) -> Unit)? = null
+    private var onNothing: (() -> Unit)? = null
+
+    /** Something else chimed as this listening began (the buds' hold): no sound of Prism's over it. */
+    private var chimed = false
 
     // For logcat's PrismLatency: when listening was asked for, and when
     // speech ended (the recognizer heard silence, or the mic was tapped).
@@ -103,9 +117,15 @@ internal class VoiceInput(private val context: Context) {
     fun permitted(): Boolean =
         context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    /** Starts listening; [onText] gets the whole utterance once speech ends (not called for nothing heard). */
-    fun start(onText: (String) -> Unit) {
+    /**
+     * Starts listening; [onText] gets the whole utterance once speech ends,
+     * [onNothing] the end of listening when nothing was said (not a cancel,
+     * not an error). [chimed]: something else already sounded the mic opening.
+     */
+    fun start(onText: (String) -> Unit, onNothing: (() -> Unit)? = null, chimed: Boolean = false) {
         if (active) return
+        this.onNothing = onNothing
+        this.chimed = chimed
         error = null
         heard = ""
         level = 0f
@@ -180,7 +200,9 @@ internal class VoiceInput(private val context: Context) {
                 if (endedAt > 0) Log.i(LATENCY, "Claude's text ${SystemClock.elapsedRealtime() - endedAt}ms after the end of speech")
                 val deliver = onFinal
                 if (said.isEmpty()) {
+                    val nothing = onNothing.takeIf { error == null }
                     release()
+                    nothing?.invoke()
                     return
                 }
                 // Cleaned up as dictation (Dictation.kt) before it goes; cancelling meanwhile drops it.
@@ -206,6 +228,8 @@ internal class VoiceInput(private val context: Context) {
 
     /** Stops listening and takes what was heard. */
     fun stop() {
+        // Stopped by hand (the mic or the bars tapped): someone is there, so nothing heard closes nothing.
+        onNothing = null
         if (state == State.Listening || state == State.Starting) {
             state = State.Thinking
             if (endedAt == 0L) endedAt = SystemClock.elapsedRealtime()
@@ -226,7 +250,9 @@ internal class VoiceInput(private val context: Context) {
         recognizer?.destroy()
         recognizer = null
         onFinal = null
+        onNothing = null
         state = State.Idle
+        chimed = false
         level = 0f
         speaking = false
     }
@@ -271,9 +297,11 @@ internal class VoiceInput(private val context: Context) {
             }
             val partial = heard.trim()
             val deliver = onFinal
+            val nothing = onNothing.takeIf { error == null && code != SpeechRecognizer.ERROR_CLIENT }
             release()
             // A cut-off utterance still counts.
             if (partial.isNotEmpty() && code != SpeechRecognizer.ERROR_CLIENT) deliver?.invoke(partial)
+            else if (partial.isEmpty()) nothing?.invoke()
         }
 
         override fun onResults(results: Bundle?) {
@@ -282,8 +310,9 @@ internal class VoiceInput(private val context: Context) {
             heard = text
             if (endedAt > 0) Log.i(LATENCY, "text ${SystemClock.elapsedRealtime() - endedAt}ms after the end of speech")
             val deliver = onFinal
+            val nothing = onNothing
             release()
-            if (text.isNotEmpty()) deliver?.invoke(text)
+            if (text.isNotEmpty()) deliver?.invoke(text) else nothing?.invoke()
         }
 
         override fun onPartialResults(partial: Bundle?) {

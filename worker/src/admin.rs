@@ -237,8 +237,8 @@ async fn proxy_invite_to_bootstrap(state: &AppState, req: &InviteBody) -> Option
         Ok(r) => r,
         Err(err) => return Some(unavailable("rocky invite proxy", err)),
     };
-    let status = StatusCode::from_u16(resp.status().as_u16())
-        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    let status =
+        StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
     let body = resp.bytes().await.unwrap_or_default();
     Some((status, [(header::CONTENT_TYPE, "application/json")], body).into_response())
 }

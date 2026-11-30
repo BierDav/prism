@@ -121,6 +121,33 @@ object PrismIcons {
         }
     }
 
+    /** Behind a sign-in (a publication only the owner reaches). */
+    val Lock = icon("Lock") {
+        stroke { roundRect(5f, 10.5f, 19f, 20.5f, 2.5f) }
+        stroke { moveTo(8f, 10.5f); lineTo(8f, 7.5f); curveTo(8f, 5.3f, 9.8f, 3.5f, 12f, 3.5f); curveTo(14.2f, 3.5f, 16f, 5.3f, 16f, 7.5f); lineTo(16f, 10.5f) }
+        fill { circle(12f, 15.5f, 1.5f) }
+    }
+
+    /** A QR code: three finder squares and a few modules. */
+    val QrCode = icon("QrCode") {
+        stroke { roundRect(4f, 4f, 10f, 10f, 1.5f); roundRect(14f, 4f, 20f, 10f, 1.5f); roundRect(4f, 14f, 10f, 20f, 1.5f) }
+        fill {
+            roundRect(6f, 6f, 8f, 8f, 0.4f); roundRect(16f, 6f, 18f, 8f, 0.4f); roundRect(6f, 16f, 8f, 18f, 0.4f)
+            roundRect(13f, 13f, 16f, 16f, 0.5f); roundRect(17f, 17f, 20f, 20f, 0.5f); roundRect(17f, 13f, 20f, 15f, 0.5f)
+            roundRect(13f, 17f, 15f, 20f, 0.5f)
+        }
+    }
+
+    /** A published link: a globe. */
+    val Globe = icon("Globe") {
+        stroke { circle(12f, 12f, 9f) }
+        stroke(1.6f) {
+            moveTo(3f, 12f); lineTo(21f, 12f)
+            moveTo(12f, 3f); curveTo(9.5f, 5.5f, 8.5f, 8.7f, 8.5f, 12f); curveTo(8.5f, 15.3f, 9.5f, 18.5f, 12f, 21f)
+            moveTo(12f, 3f); curveTo(14.5f, 5.5f, 15.5f, 8.7f, 15.5f, 12f); curveTo(15.5f, 15.3f, 14.5f, 18.5f, 12f, 21f)
+        }
+    }
+
     val Bolt = icon("Bolt") {
         fill { moveTo(13.4f, 2.4f); lineTo(5.2f, 13.4f); lineTo(11.2f, 13.4f); lineTo(10.4f, 21.6f); lineTo(18.8f, 10.4f); lineTo(12.8f, 10.4f); close() }
     }
@@ -248,5 +275,35 @@ object PrismIcons {
             moveTo(7.5f, 16f); lineTo(4f, 17.5f); moveTo(16.5f, 16f); lineTo(20f, 17.5f)
             moveTo(12f, 11f); lineTo(12f, 19.5f)
         }
+    }
+
+    /** A bell: subscriptions and their notifications. */
+    val Bell = icon("Bell") {
+        stroke {
+            moveTo(6f, 16.5f); lineTo(6f, 11f); curveTo(6f, 7.7f, 8.7f, 5f, 12f, 5f); curveTo(15.3f, 5f, 18f, 7.7f, 18f, 11f)
+            lineTo(18f, 16.5f); lineTo(19.5f, 18f); lineTo(4.5f, 18f); close()
+        }
+        stroke { moveTo(10f, 20.5f); curveTo(10.4f, 21.3f, 11.1f, 21.7f, 12f, 21.7f); curveTo(12.9f, 21.7f, 13.6f, 21.3f, 14f, 20.5f) }
+        stroke { moveTo(12f, 3f); lineTo(12f, 5f) }
+    }
+
+    /** A bell that rings: the ring urgency. */
+    val BellRing = icon("BellRing") {
+        stroke {
+            moveTo(7f, 16.5f); lineTo(7f, 11.5f); curveTo(7f, 8.7f, 9.2f, 6.5f, 12f, 6.5f); curveTo(14.8f, 6.5f, 17f, 8.7f, 17f, 11.5f)
+            lineTo(17f, 16.5f); lineTo(18.5f, 18f); lineTo(5.5f, 18f); close()
+        }
+        stroke { moveTo(10.2f, 20.5f); curveTo(10.6f, 21.2f, 11.2f, 21.6f, 12f, 21.6f); curveTo(12.8f, 21.6f, 13.4f, 21.2f, 13.8f, 20.5f) }
+        stroke(1.7f) { moveTo(4.5f, 5f); curveTo(3.2f, 6.5f, 2.5f, 8.4f, 2.5f, 10.5f); moveTo(19.5f, 5f); curveTo(20.8f, 6.5f, 21.5f, 8.4f, 21.5f, 10.5f) }
+    }
+
+    /** A bell crossed out: the silent urgency, and a paused subscription. */
+    val BellOff = icon("BellOff") {
+        stroke {
+            moveTo(8f, 6.6f); curveTo(9f, 5.6f, 10.4f, 5f, 12f, 5f); curveTo(15.3f, 5f, 18f, 7.7f, 18f, 11f); lineTo(18f, 14f)
+            moveTo(15.5f, 18f); lineTo(4.5f, 18f); lineTo(6f, 16.5f); lineTo(6f, 11f)
+        }
+        stroke { moveTo(10f, 20.5f); curveTo(10.4f, 21.3f, 11.1f, 21.7f, 12f, 21.7f); curveTo(12.9f, 21.7f, 13.6f, 21.3f, 14f, 20.5f) }
+        stroke { moveTo(3.5f, 3.5f); lineTo(20.5f, 20.5f) }
     }
 }

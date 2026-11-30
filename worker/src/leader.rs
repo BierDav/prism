@@ -137,6 +137,19 @@ impl LeaderWork {
         {
             eprintln!("prism-worker: finished threads failed; retrying: {err}");
         }
+        // Publications that went live or ended; failing must not hold up
+        // the alerts' pushes below.
+        if let Err(err) = crate::publications::tick(
+            &self.client,
+            &self.cfg,
+            &self.pusher,
+            &self.worker,
+            (self.now)(),
+        )
+        .await
+        {
+            eprintln!("prism-worker: publications failed; retrying: {err}");
+        }
         // Alerts that fired or ended wake the phone in the same pass.
         self.deliver_alert_pushes()
             .await
@@ -384,12 +397,19 @@ impl LeaderWork {
         // (Go runs each on its own timer).
         // Prompting accounts waits on the AI gateway, so it runs on its own
         // timer too.
+        // The owner's subscriptions run their scripts, each up to 30 s, on
+        // their own timers too.
+        #[cfg(feature = "scripts")]
+        let subscriptions = crate::subscriptions::lead(self);
+        #[cfg(not(feature = "scripts"))]
+        let subscriptions = std::future::pending::<()>();
         tokio::join!(
             self.lead_requests(),
             self.lead_scans(),
             self.lead_weekly_activations(),
             crate::fork_kit::lead(&self.client, &self.secrets, &self.now),
             crate::ci_watch::lead(&self.client, &self.secrets, &self.now),
+            subscriptions,
         );
     }
 

@@ -76,7 +76,7 @@ name the workers check an approval's signature under: each device's
 hardware key (the Mac's Secure Enclave key, the phone's StrongBox key) is in
 the workers' config (`devices.<name>.key`, selfhosted-platform
 `manifests/alerting/prism-config.json`). `prism pubkey` prints a Mac's; the
-phone shows its key on the Approvals tab, and `prism-phone-enroll` prints it.
+phone shows its key on the Phone tab, and `prism-phone-enroll` prints it.
 
 There are no device tokens: a device's identity is its replica's
 provisioning. (The workers' `prism_` device tokens, `prism device-token`,
@@ -542,6 +542,35 @@ From the replica, `hosts` are the metrics the leader stored in each
 `machines` row and `time` is when it last stored them; a host without
 metrics is left out.
 
+### Publications
+
+`GET /v1/publications` answers `{"publications": [...]}`, from the replica:
+the services the dev hosts publish (`prism publish`, docs/worker.md
+"Publications"), the live ones first (newest first), then those that ended
+in the last 24 hours (most recently ended first). The apps show them at the
+top of their Machines tab, with each link's QR code.
+
+```json
+{"publicationId": "8f1c…", "machine": "david-mm", "name": "shop", "code": "4821",
+ "url": "https://shop.quickme.at/", "shortUrl": "https://quickme.at/4821",
+ "target": "localhost:5173", "title": "Shop redesign", "authenticated": true,
+ "state": "live", "endReason": "", "createdAt": 1764500000, "expiresAt": 1764501620,
+ "deadline": 0, "verifiedAt": 1764500004, "endedAt": 0}
+```
+
+`url` and `shortUrl` are built from the `publish.links` setting the leader
+writes (`{"domain", "shortHost"}`; `quickme.at` until it has). `state` is
+`live` or `ended`; `endReason` is `closed`, `stopped`, `expired` or
+`deadline`, and `endedAt` is when it ended (for one the leader hasn't marked
+yet, when its lease or deadline passed). `authenticated`: only the owner,
+signed in with QuickMe, gets through. `deadline` 0: none.
+`POST /v1/publications/{id}/stop` ends one (`{"ok": true, "state": "ended"}`).
+
+The apps draw each link's QR code themselves: rocky-prism-ffi's
+`qr_modules(text)` (`QrCode.of` in `shared/`) on Android, CoreImage's
+`CIQRCodeGenerator` on the Mac, which also attaches it to the
+`publication.live` notification.
+
 ## Model and reasoning
 
 `GET /v1/settings/model` returns:
@@ -601,6 +630,91 @@ the T3 host sync endpoint (`POST /v1/placement/sync` on the machine event API).
 Each mutation returns the same object as `GET /v1/placement` and publishes
 `placement.changed`.
 
+## Subscriptions
+
+A subscription is a small JavaScript script the assistant writes for the
+owner ("tell me when Theo updates t3skills", "ring my phone when Alexander's
+email arrives"), which the leading worker runs on a cron schedule in a
+sandbox (`worker/src/subscriptions.rs`). When it finds what the owner waits
+for, it calls `notify()`, and the apps notify with the subscription's
+urgency. Rocky tables: `subscriptions` (what devices write),
+`subscription_state` (what the leader writes after each run),
+`subscription_events` (what they sent) and `subscription_tests` (dry runs).
+
+| Call | What |
+| --- | --- |
+| `GET /v1/subscriptions` | `{"subscriptions": [Subscription], "events": [SubscriptionEvent]}`: every subscription, newest first, and the latest 100 notifications, newest first. |
+| `POST /v1/subscriptions` | Body `{"id"?, "requestId"?, "title", "description", "script", "schedule", "timezone", "urgency", "enabled"}`: creates one when no `id` is given (its id comes from `requestId`, fresh per create; a retry with the same one saves the same subscription), or replaces the one `id` names; its state stays. The schedule and time zone are checked. Answers `{"subscription"}`. |
+| `PUT /v1/subscriptions/{id}/enabled` | `{"enabled": bool}`: pauses or resumes it. `{"subscription"}`. |
+| `POST /v1/subscriptions/{id}/run` | Runs it at the leader's next tick, as its schedule would. `{"subscription"}`. |
+| `DELETE /v1/subscriptions/{id}` | Deletes it. Its sent notifications stay until they are a week old. |
+| `POST /v1/subscriptions/test` | Body `{"script", "requestId", "state"?}`: a dry run on the leader, from `state` (default `{}`). Nothing is sent and no state is kept. Answers `{"test": {"done", "ok", "error", "logs", "notifications", "state", "durationMs"}}` once the leader ran it, or `202` with `"done": false` (call again with the same `requestId`). |
+
+Machines notify the owner the same way, without a subscription: `prism
+notify [--urgency U] [--url URL] <title> [body|-]` and `prism ring <title>
+[body]` on any fleet host (`POST https://prism-events.quickme.at/v1/notify`
+with the machine's token, the event API, not part of this contract). Their
+notifications are SubscriptionEvents with no `subscriptionId` and the
+machine as `source`, pushed as `subscription.fired` with the machine in
+`host`. So any agent can ring the owner's phone.
+
+A Subscription: `id`, `title`, `description`, `script`, `schedule`,
+`timezone`, `urgency`, `enabled`, `createdBy`, `createdAt`, `updatedAt`, and
+from its runs `lastRunAt`, `lastStatus` (`""`, `ok`, `error`), `lastError`,
+`lastLog`, `nextRunAt` (0 while paused), `runs`, `failures` (in a row) and
+`fired`. A SubscriptionEvent: `id`, `subscriptionId`, `title`, `body`, `url`,
+`urgency`, `at`, `source` (the machine that sent it, or `""`).
+
+**Schedule.** Five cron fields, `minute hour day-of-month month day-of-week`
+(`*/15 * * * *`, `0 8 * * 1-5`), in the subscription's IANA time zone. Runs
+are at most once a minute; a run the leader missed (no leader for a while)
+runs once when it is back, not once per missed slot.
+
+**Urgency.** `silent` (in the tab, a notification without sound), `normal`,
+`urgent` (heads-up, with sound) and `ring` (the phone rings like an alarm,
+full screen and through Do Not Disturb, until dismissed; a Mac repeats its
+sound until the notification is clicked). `notify()` may name another
+urgency for one notification.
+
+### The script
+
+Plain JavaScript (QuickJS, ES2023), run top to bottom on each tick. Every
+call is synchronous; there is no `await`, no timers, no modules, no file
+system and no process. What it has:
+
+| Name | What |
+| --- | --- |
+| `state` | An object kept between runs (JSON, at most 64 KB). Starts as `{}`. Change it in place or assign `state = {...}`. A failed run keeps the state from before it. |
+| `fetch(url, {method, headers, body})` | HTTP(S), returns `{status, ok, headers, text, json()}`. At most 20 a run, 2 MB each, 20 s each; `body` a string or an object (sent as JSON). Only public `http(s)` addresses: no cluster-internal or private ones. |
+| `mail.search({from, to, subject, text, since, unseen, account, limit})` | The owner's mail accounts (Phone tab › Mail; IMAP and JMAP), newest first (over IMAP, `text` must be ASCII): `[{id, account, from, to, subject, date, unseen}]`. `since` is seconds since 1970, a `Date` or an ISO date (default: the last 3 days); `account` an account's label or address (default: all); `limit` at most 50 (default 20). `id` is stable per message (its Message-ID), for remembering what was seen in `state`. |
+| `notify({title, body, url, urgency})` or `notify(title, body)` | Sends a notification. At most 5 a run. |
+| `log(...)` / `console.log(...)` | Lines shown with the run (the last 50). |
+| `now` | The run's time, seconds since 1970. |
+| `first` | `true` on the subscription's first run, so it can remember what exists without notifying. A dry run is a first run when it starts from no state (`{}`). |
+
+A run may take 30 seconds. Throwing fails the run: its error shows on the
+subscription, and after 3 failures in a row the leader opens a warning
+alert, `SubscriptionFailing` ("Subscriptions"), with the latest error. The
+next successful run ends it, as does pausing or deleting the subscription.
+
+```js
+// Theo's t3skills: notify on every new commit on the default branch.
+const r = fetch("https://api.github.com/repos/t3dotgg/t3skills/commits?per_page=5");
+if (!r.ok) throw new Error("GitHub answered " + r.status);
+const commits = r.json();
+const latest = commits[0].sha;
+if (!first && state.sha && latest !== state.sha) {
+  const seen = commits.findIndex(c => c.sha === state.sha);
+  const fresh = commits.slice(0, seen > 0 ? seen : 1);
+  notify({
+    title: "Theo updated t3skills",
+    body: fresh.map(c => c.commit.message.split("\n")[0]).join("\n"),
+    url: "https://github.com/t3dotgg/t3skills/commits",
+  });
+}
+state.sha = latest;
+```
+
 ## Push
 
 ### Channel
@@ -637,7 +751,7 @@ The ntfy message's `message` field is a JSON string:
 The server also sets ntfy's `title`, `priority` and `tags`, so a stock ntfy
 client shows something useful. Priority: 5 for a critical `alert.firing`, 4 for
 a warning one and for `agent.question`, 1 for `alert.ended`,
-`agent.started`, `app.release`, `app.settings`, `placement.changed` and `question.closed`, 3 for everything else. The apps build their
+`agent.started`, `app.release`, `app.settings`, `placement.changed`, `publication.ended` and `question.closed`, 3 for everything else. The apps build their
 own notification from the JSON.
 
 | `type` | When | Extra fields | Suggested handling |
@@ -649,10 +763,13 @@ own notification from the JSON.
 | `question.closed` | A question was answered (in the app or in T3) or is no longer pending | `questionId`, `host`, `environmentId`, `threadId` | Remove the notification whose `agent.question` had this `questionId` and refresh the questions. Don't notify. |
 | `agent.finished` | A turn ended | `agentId`, `alertId`, `state` (`finished`/`failed`), `host`, `environmentId`, `threadId` | Notify quietly. `body` is the start of `lastMessage`. Tap opens the thread. |
 | `thread.finished` | A T3 thread Prism did not start finished a turn while the owner was away from their Macs (see "Presence") | `state` (`finished`/`failed`), `host`, `environmentId`, `threadId` | The phone notifies (one notification per thread, the newest turn's); a Mac ignores it. `title` is "Finished: <thread title> · <host>", `body` the turn's final message. Tap opens the thread. |
+| `publication.live` | A dev host publishes a service (`prism publish`) and the edge reaches it | `publicationId`, `url`, `shortUrl`, `host` | Notify. The phone keeps it in the shade while it is live, with Open, Copy link and Stop (`POST /v1/publications/{id}/stop`); tap opens `url`. The Mac's notification carries the link's QR code. |
+| `publication.ended` | That publication ended (its process stopped, Stop, its lease lapsed or its time ran out) | `publicationId`, `url`, `shortUrl`, `host` | Remove its notification; the phone shows a quiet note for ten minutes. |
 | `app.settings` | A phone's settings changed | `device` | The phone with that name applies its settings. Don't notify. No values in the push. |
 | `notice` | Something the owner should do (e.g. a T3 session expires soon) | — | Notify quietly. |
 | `app.release` | A new version of an Android package is published | `package`, `versionCode` | The app with that package checks for its update. Don't notify. |
 | `placement.changed` | Placement profiles or policy changed | — | Reload the Profiles page if it is open. Don't notify. |
+| `subscription.fired` | A subscription's script called `notify()`, or a machine ran `prism notify`/`prism ring` (see "Subscriptions") | `subscriptionId` (empty for a machine's), `urgency` (`silent`/`normal`/`urgent`/`ring`), `url`, `host` (the machine) | Notify by urgency: `silent` without sound, `normal` as usual, `urgent` heads-up with sound, `ring` rings until dismissed (full screen on the phone). Tap opens `url` if any, else the Subscriptions tab. The `key` is the event's id. |
 
 `title` and `body` are plain text, at most 200 and 1,000 characters. For
 `agent.question`, `agent.finished` and `thread.finished` the message carries what the app needs to

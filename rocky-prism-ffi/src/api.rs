@@ -26,7 +26,7 @@ use rocky_prism::{
     ACTION_FIX, ASSISTANT_DELETED, AgentRow, AlertActionRequest, AlertFilter, AlertView,
     AssistantConversationRow, AssistantEntry, PlacementPolicy, PrismClient, PrismError,
     PutPlacementProfileRequest, QuestionRow, RequestOutcome, RequestTable,
-    SetPlacementActionsRequest, sha256_hex,
+    SetPlacementActionsRequest, SubscriptionRow, SubscriptionView, check_subscription, sha256_hex,
 };
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -90,6 +90,11 @@ const MAIL_SETTINGS: &str = "mail.accounts";
 const ANDROID_SETTINGS: &str = "android.settings.";
 /// The `settings` key the leader names the cluster machine with.
 const CLUSTER_MACHINE_SETTING: &str = "cluster_machine";
+/// Ended publications the list still shows for this long.
+const PUBLICATION_RECENT_SECS: i64 = 24 * 60 * 60;
+/// The links' domain and short host while the leader has written none
+/// (`publish.links`, worker/src/publications.rs).
+const PUBLISH_DOMAIN: &str = "quickme.at";
 
 struct Reply {
     status: i32,
@@ -404,6 +409,29 @@ impl Api {
             ("POST", ["v1", "questions", id, "answer"]) => self.answer_question(id, &body).await,
             ("GET", ["v1", "approvals"]) => self.approvals().await,
             ("POST", ["v1", "approvals", id, "answer"]) => self.answer_approval(id, &body).await,
+            ("GET", ["v1", "subscriptions"]) => self.subscriptions().await,
+            ("POST", ["v1", "subscriptions"]) => self.save_subscription(&body).await,
+            ("POST", ["v1", "subscriptions", "test"]) => self.test_subscription(&body).await,
+            ("PUT", ["v1", "subscriptions", id, "enabled"]) => {
+                let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
+                    return Err(ApiError::invalid(
+                        "Say whether the subscription is enabled.",
+                    ));
+                };
+                self.change_subscription(id, |s, _| s.enabled = enabled)
+                    .await
+            }
+            ("POST", ["v1", "subscriptions", id, "run"]) => {
+                self.change_subscription(id, |s, now| s.run_requested_at = now)
+                    .await
+            }
+            ("DELETE", ["v1", "subscriptions", id]) => {
+                let (c, id, now) = (&self.client, id.to_string(), now_unix());
+                if !retrying(|| c.delete_subscription(&id, now)).await? {
+                    return Err(ApiError::not_found());
+                }
+                ok(json!({"ok": true}))
+            }
             ("GET", ["v1", "machines"]) => self.machines().await,
             ("GET", ["v1", "machines", "metrics"]) => self.host_metrics().await,
             ("GET", ["v1", "settings", "model"]) => self.model_settings().await,
@@ -495,10 +523,29 @@ impl Api {
                 ok(json!({"requests": rows}))
             }
             ("POST", ["v1", "calls", request_id, "done"]) => {
-                let err = body.get("error").and_then(Value::as_str).map(str::to_string);
+                let err = body
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let (c, id) = (&self.client, request_id.to_string());
                 retrying(|| c.finish_call_request(&id, now_unix(), err.as_deref())).await?;
                 ok(json!({"ok": true}))
+            }
+            ("GET", ["v1", "publications"]) => self.publications().await,
+            ("POST", ["v1", "publications", id, "stop"]) => {
+                // The owner ends a publication (worker/src/publications.rs);
+                // its `prism publish` sees it at its next renewal and stops.
+                let (c, id) = (&self.client, id.to_string());
+                let by = if self.device.is_empty() {
+                    "device"
+                } else {
+                    self.device.as_str()
+                };
+                let row = retrying(|| {
+                    c.end_publication(&id, None, rocky_prism::END_STOPPED, by, now_unix())
+                })
+                .await?;
+                ok(json!({"ok": true, "state": row.state_at(now_unix())}))
             }
             ("PUT", ["v1", "presence"]) => {
                 // Whether the owner is at this Mac (rocky-prism's presence.rs).
@@ -1331,6 +1378,66 @@ impl Api {
         )))
     }
 
+    // --- Publications ---------------------------------------------------------
+
+    /// `GET /v1/publications`: the live ones, newest first, then those that
+    /// ended within [`PUBLICATION_RECENT_SECS`], most recently ended first.
+    async fn publications(&self) -> Result<Reply, ApiError> {
+        let links = self
+            .client
+            .get_setting(prism_worker::publications::PUBLISH_LINKS_SETTING)
+            .await?
+            .map(|s| parse(&s))
+            .unwrap_or(Value::Null);
+        let host = |key: &str| match links[key].as_str() {
+            Some(h) if !h.is_empty() => h.to_string(),
+            _ => PUBLISH_DOMAIN.to_string(),
+        };
+        let (domain, short_host) = (host("domain"), host("shortHost"));
+        let now = now_unix();
+        let (mut live, mut ended): (Vec<_>, Vec<_>) = self
+            .client
+            .list_publications()
+            .await?
+            .into_iter()
+            .partition(|p| p.live_at(now));
+        // A lapsed one that `prism publish` took back (same machine, name and
+        // code) is that live one, not another entry.
+        ended.retain(|p| {
+            publication_ended_at(p) >= now - PUBLICATION_RECENT_SECS
+                && !live
+                    .iter()
+                    .any(|l| l.machine == p.machine && l.name == p.name && l.code == p.code)
+        });
+        live.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+        ended.sort_by_key(|p| std::cmp::Reverse(publication_ended_at(p)));
+        let out: Vec<Value> = live
+            .iter()
+            .chain(&ended)
+            .map(|p| {
+                json!({
+                    "publicationId": p.publication_id,
+                    "machine": p.machine,
+                    "name": p.name,
+                    "code": p.code,
+                    "url": format!("https://{}.{domain}/", p.name),
+                    "shortUrl": format!("https://{short_host}/{}", p.code),
+                    "target": p.target,
+                    "title": p.title,
+                    "authenticated": p.authenticated(),
+                    "state": p.state_at(now),
+                    "endReason": p.end_reason_at(now),
+                    "createdAt": p.created_at,
+                    "expiresAt": p.expires_at,
+                    "deadline": p.deadline,
+                    "verifiedAt": p.verified_at,
+                    "endedAt": if p.live_at(now) { 0 } else { publication_ended_at(p) },
+                })
+            })
+            .collect();
+        ok(json!({"publications": out}))
+    }
+
     // --- Model and reasoning --------------------------------------------------
 
     async fn default_model(&self) -> Result<Option<Value>, ApiError> {
@@ -1462,7 +1569,9 @@ impl Api {
                 return Err(ApiError::invalid("Each mail account needs an id."));
             }
             if str_field(account, "email").is_empty() {
-                return Err(ApiError::invalid("Each mail account needs an email address."));
+                return Err(ApiError::invalid(
+                    "Each mail account needs an email address.",
+                ));
             }
             let protocol = str_field(account, "protocol");
             if protocol != "imap_smtp" && protocol != "jmap" {
@@ -1604,6 +1713,18 @@ fn pending_detail(reply: Reply, unreachable: &Option<String>) -> Reply {
     }
 }
 
+/// When a publication that is no longer live ended: when it was marked
+/// ended, or, until the leader marks it, when its lease or deadline passed.
+fn publication_ended_at(p: &rocky_prism::PublicationRow) -> i64 {
+    if p.ended_at > 0 {
+        p.ended_at
+    } else if p.deadline > 0 {
+        p.deadline.min(p.expires_at)
+    } else {
+        p.expires_at
+    }
+}
+
 /// A conversation as the API shows it.
 fn conversation_json(c: &AssistantConversationRow) -> Value {
     json!({
@@ -1652,6 +1773,160 @@ fn link_environment(link: &str) -> Option<String> {
         }
     }
     None
+}
+
+// --- Subscriptions ---------------------------------------------------------
+
+/// The most notifications `GET /v1/subscriptions` lists.
+const SUBSCRIPTION_EVENT_LIMIT: usize = 100;
+
+impl Api {
+    async fn subscriptions(&self) -> Result<Reply, ApiError> {
+        let now = now_unix();
+        let states = self.client.subscription_states().await?;
+        let subscriptions: Vec<_> = self
+            .client
+            .list_subscriptions(false)
+            .await?
+            .iter()
+            .map(|s| SubscriptionView::new(s, states.get(&s.id), now))
+            .collect();
+        let events = self
+            .client
+            .subscription_events(now - rocky_prism::EVENT_KEEP_SECS, SUBSCRIPTION_EVENT_LIMIT)
+            .await?;
+        ok(json!({"subscriptions": subscriptions, "events": events}))
+    }
+
+    async fn subscription_view(&self, id: &str) -> Result<Reply, ApiError> {
+        let sub = self
+            .client
+            .get_subscription(id)
+            .await?
+            .filter(|s| !s.deleted)
+            .ok_or_else(ApiError::not_found)?;
+        let states = self.client.subscription_states().await?;
+        ok(json!({"subscription": SubscriptionView::new(&sub, states.get(id), now_unix())}))
+    }
+
+    async fn save_subscription(&self, body: &Value) -> Result<Reply, ApiError> {
+        let now = now_unix();
+        let mut id = str_field(body, "id").trim().to_string();
+        let existing = if id.is_empty() {
+            None
+        } else {
+            Some(
+                self.client
+                    .get_subscription(&id)
+                    .await?
+                    .ok_or_else(ApiError::not_found)?,
+            )
+        };
+        if existing.as_ref().is_some_and(|s| s.deleted) {
+            return Err(ApiError::conflict("This subscription was deleted."));
+        }
+        let script = str_field(body, "script");
+        if id.is_empty() {
+            // A retry of the same save is the same subscription.
+            let key = format!(
+                "subscription:{}:{}",
+                str_field(body, "title"),
+                sha256_hex(&script)
+            );
+            id = self
+                .request_id(body, &key)?
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(20)
+                .collect();
+        }
+        if id.len() > MAX_REQUEST_ID_BYTES || id.contains('/') {
+            return Err(ApiError::invalid("The subscription id is not valid."));
+        }
+        let mut row = SubscriptionRow {
+            id: id.clone(),
+            title: str_field(body, "title"),
+            description: str_field(body, "description"),
+            script,
+            schedule: str_field(body, "schedule"),
+            timezone: str_field(body, "timezone"),
+            urgency: str_field(body, "urgency"),
+            enabled: body.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            created_by: existing
+                .as_ref()
+                .map_or(self.device.clone(), |s| s.created_by.clone()),
+            created_at: existing.as_ref().map_or(now, |s| s.created_at),
+            updated_at: now,
+            run_requested_at: existing.as_ref().map_or(0, |s| s.run_requested_at),
+            deleted: false,
+        };
+        check_subscription(&mut row)?;
+        let c = &self.client;
+        retrying(|| c.put_subscription(&row)).await?;
+        self.subscription_view(&id).await
+    }
+
+    /// Changes one subscription in place with `change` (given the time).
+    async fn change_subscription(
+        &self,
+        id: &str,
+        change: impl Fn(&mut SubscriptionRow, i64),
+    ) -> Result<Reply, ApiError> {
+        let mut row = self
+            .client
+            .get_subscription(id)
+            .await?
+            .filter(|s| !s.deleted)
+            .ok_or_else(ApiError::not_found)?;
+        let now = now_unix();
+        change(&mut row, now);
+        row.updated_at = now;
+        let c = &self.client;
+        retrying(|| c.put_subscription(&row)).await?;
+        self.subscription_view(id).await
+    }
+
+    /// A dry run on the leader: waits for its result, or answers 202 with
+    /// `done: false` for the caller to ask again with the same request ID.
+    async fn test_subscription(&self, body: &Value) -> Result<Reply, ApiError> {
+        let script = str_field(body, "script");
+        if script.trim().is_empty() {
+            return Err(ApiError::invalid("Give the script to test."));
+        }
+        if script.len() > rocky_prism::MAX_SCRIPT_BYTES {
+            return Err(ApiError::invalid("The script is too long."));
+        }
+        let state = match body.get("state") {
+            None | Some(Value::Null) => "{}".to_string(),
+            Some(v @ Value::Object(_)) => v.to_string(),
+            Some(_) => return Err(ApiError::invalid("state must be a JSON object.")),
+        };
+        let request_id =
+            self.request_id(body, &format!("subscription-test:{}", sha256_hex(&script)))?;
+        let (c, now) = (&self.client, now_unix());
+        retrying(|| c.request_subscription_test(&request_id, &script, &state, &self.device, now))
+            .await?;
+        let deadline = tokio::time::Instant::now() + self.wait;
+        loop {
+            if let Some(t) = self.client.get_subscription_test(&request_id).await?
+                && t.done_at.is_some()
+            {
+                let mut result = parse(&t.result_json);
+                if !result.is_object() {
+                    result = json!({"ok": false, "error": t.error});
+                }
+                result["done"] = json!(true);
+                return ok(json!({"test": result}));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(Reply {
+                    status: 202,
+                    body: json!({"pending": true, "requestId": request_id, "test": {"done": false}}),
+                });
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
 }
 
 #[cfg(test)]

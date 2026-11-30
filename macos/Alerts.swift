@@ -23,6 +23,7 @@
 
 import AppKit
 import PrismShared
+import Security
 import UserNotifications
 
 // The server's objects are shared/'s (Api.kt): Alert, Agent, Machine,
@@ -33,6 +34,13 @@ import UserNotifications
 /// shared/'s Alert. SwiftUI has an `Alert` of its own, so files that import
 /// SwiftUI name the server's by this alias.
 typealias PrismAlert = Alert
+
+/// shared/'s Subscription (Subscriptions.kt). Combine, which SwiftUI brings
+/// in, has a `Subscription` of its own.
+typealias PrismSubscription = Subscription
+
+extension Subscription: @retroactive Identifiable {}
+extension SubscriptionEvent: @retroactive Identifiable {}
 
 /// Now in the server's seconds since 1970.
 func epochNow() -> Int64 { Int64(Date().timeIntervalSince1970) }
@@ -143,6 +151,24 @@ final class PrismStore: ObservableObject {
     @Published private(set) var metricsTime: Date?
     @Published private(set) var loadingMetrics = false
     @Published private(set) var metricsError: String?
+    /// What the dev hosts publish (`prism publish`): live first, then those
+    /// that ended in the last day, for the Machines tab.
+    @Published private(set) var publications: [Publication] = []
+    /// The publications a Stop is under way for.
+    @Published private(set) var stoppingPublications: Set<String> = []
+    /// The last Stop that failed, for the Published section.
+    @Published var publicationError: String?
+
+    /// The Subscriptions tab: nil until loaded.
+    @Published private(set) var subscriptions: SubscriptionList?
+    @Published private(set) var subscriptionsError: String?
+    /// Subscriptions with an action on the way.
+    @Published private(set) var subscriptionBusy: Set<String> = []
+    @Published var subscriptionActionError: String?
+    /// A `ring` notification repeats its sound until clicked or the popout opens.
+    @Published private(set) var ringing = false
+    private var ringTimer: Timer?
+    private var ringSound: NSSound?
 
     @Published private(set) var placement: Placement?
     @Published private(set) var savingProfiles = false
@@ -302,6 +328,7 @@ final class PrismStore: ObservableObject {
     /// The replica's tables the popout shows (rocky-prism's schema).
     private static let shownTables = [
         "alerts", "alert_actions", "agents", "approvals", "machines", "settings", "hosts",
+        "subscriptions", "subscription_state", "subscription_events", "publications",
     ]
 
     private func log(_ text: String) {
@@ -368,11 +395,73 @@ final class PrismStore: ObservableObject {
                 if let approvals = try? await client.approvals() {
                     AppDelegate.approver?.syncRemote(approvals, client: client)
                 }
+                // From the replica too; a failure keeps the last list.
+                if let fresh = try? await client.publications() { publications = fresh }
                 updated = Date()
                 connection = .connected
             } catch {
                 connection = .failed(error.text)
             }
+            // Apart: a replica without them yet keeps the alerts.
+            await loadSubscriptions(client)
+        }
+    }
+
+    private func loadSubscriptions(_ client: PrismClient) async {
+        do {
+            subscriptions = try await client.subscriptions()
+            subscriptionsError = nil
+        } catch {
+            subscriptionsError = error.text
+        }
+    }
+
+    // MARK: - Subscriptions
+
+    /// Pauses or resumes a subscription.
+    func setSubscriptionEnabled(_ subscription: PrismSubscription, _ enabled: Bool) {
+        changeSubscription(subscription.id) { client in
+            _ = try await client.setSubscriptionEnabled(id: subscription.id, enabled: enabled)
+        }
+    }
+
+    /// Runs it at the leader's next tick.
+    func runSubscription(_ subscription: PrismSubscription) {
+        changeSubscription(subscription.id) { client in
+            _ = try await client.runSubscription(id: subscription.id)
+        }
+    }
+
+    func deleteSubscription(_ subscription: PrismSubscription) {
+        changeSubscription(subscription.id) { client in
+            try await client.deleteSubscription(id: subscription.id)
+        }
+    }
+
+    /// Saves it again with another urgency (the same id replaces it; its state stays).
+    func setSubscriptionUrgency(_ subscription: PrismSubscription, _ urgency: String) {
+        guard urgency != subscription.urgency else { return }
+        let draft = SubscriptionDraft(
+            id: subscription.id, title: subscription.title, description: subscription.description_,
+            script: subscription.script, schedule: subscription.schedule, timezone: subscription.timezone,
+            urgency: urgency, enabled: subscription.enabled, requestId: "")
+        changeSubscription(subscription.id) { client in
+            _ = try await client.saveSubscription(draft: draft)
+        }
+    }
+
+    private func changeSubscription(_ id: String, _ change: @escaping @MainActor (PrismClient) async throws -> Void) {
+        guard let client, !subscriptionBusy.contains(id) else { return }
+        subscriptionBusy.insert(id)
+        subscriptionActionError = nil
+        Task {
+            defer { subscriptionBusy.remove(id) }
+            do {
+                try await change(client)
+            } catch {
+                subscriptionActionError = error.text
+            }
+            await loadSubscriptions(client)
         }
     }
 
@@ -440,6 +529,24 @@ final class PrismStore: ObservableObject {
             } catch {
                 metricsError = error.text
             }
+        }
+    }
+
+    /// Ends a publication (POST /v1/publications/{id}/stop): the edge stops
+    /// routing it, and its `prism publish` ends at its next renewal.
+    func stopPublication(_ publication: Publication) {
+        let id = publication.publicationId
+        guard let client, !stoppingPublications.contains(id) else { return }
+        stoppingPublications.insert(id)
+        publicationError = nil
+        Task {
+            defer { stoppingPublications.remove(id) }
+            do {
+                try await client.stopPublication(id: id)
+            } catch {
+                publicationError = "Could not stop \(publication.host): \(error.text)"
+            }
+            refresh()
         }
     }
 
@@ -514,14 +621,28 @@ final class PrismStore: ObservableObject {
             }
         case "notice":
             if fresh { notify(id: tag, message, loud: false, link: nil) }
+        case "publication.live":
+            // A dev host publishes a service (`prism publish`); click opens
+            // it, and its QR code shows for a phone to scan.
+            if fresh {
+                notify(id: tag, message, loud: false, link: message.url,
+                       attachments: message.url.isEmpty ? [] : [QR.attachment(message.url, identifier: "qr")].compactMap { $0 })
+            }
+        case "publication.ended":
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [tag])
+        case "subscription.fired":
+            if fresh { notifySubscription(id: tag, message) }
         default:
             break
         }
         refresh()
     }
 
-    private func notify(id: String, _ message: PushMessage, loud: Bool, link: String?) {
+    private func notify(
+        id: String, _ message: PushMessage, loud: Bool, link: String?, attachments: [UNNotificationAttachment] = []
+    ) {
         let content = UNMutableNotificationContent()
+        content.attachments = attachments
         content.title = visible(message.title)
         content.body = visibleShort(message.body, 300)
         content.threadIdentifier = "prism"
@@ -529,6 +650,91 @@ final class PrismStore: ObservableObject {
         if loud { content.sound = .default }
         if let link { content.userInfo = ["link": link] }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+    }
+
+    /// A subscription's notification, by its urgency: silent without sound,
+    /// normal as usual, urgent time-sensitive with sound, ring time-sensitive
+    /// with its sound repeated until the owner clicks it or opens the popout.
+    private func notifySubscription(id: String, _ message: PushMessage) {
+        let urgency = message.urgency.isEmpty ? Urgency.shared.NORMAL : message.urgency
+        let content = UNMutableNotificationContent()
+        content.title = visible(message.title)
+        content.body = visibleShort(message.body, 300)
+        content.threadIdentifier = "prism-subscriptions"
+        if message.subscriptionId.isEmpty && !message.host.isEmpty {
+            content.subtitle = "from \(visible(message.host))" // prism notify / prism ring
+        }
+        content.userInfo = ["subscription": message.subscriptionId, "url": message.url]
+        switch urgency {
+        case Urgency.shared.SILENT:
+            content.interruptionLevel = .passive
+        case Urgency.shared.URGENT, Urgency.shared.RING:
+            content.interruptionLevel = Self.timeSensitive ? .timeSensitive : .active
+            content.sound = .default
+        default:
+            content.interruptionLevel = .active
+            content.sound = .default
+        }
+        if urgency == Urgency.shared.RING {
+            content.categoryIdentifier = Self.ringCategory
+            startRinging()
+        }
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+    }
+
+    /// Time-sensitive notifications need the entitlement; without it (an app
+    /// signed without entitlements, as install.sh does) they go out as active.
+    static let timeSensitive: Bool = {
+        guard let task = SecTaskCreateFromSelf(nil) else { return false }
+        let value = SecTaskCopyValueForEntitlement(
+            task, "com.apple.developer.usernotifications.time-sensitive" as CFString, nil)
+        return (value as? Bool) == true
+    }()
+
+    /// Ringing notifications tell when they are dismissed, so dismissing stops the ringing.
+    static let ringCategory = "prism-subscription-ring"
+
+    static func registerNotificationCategories() {
+        UNUserNotificationCenter.current().setNotificationCategories([
+            UNNotificationCategory(identifier: ringCategory, actions: [], intentIdentifiers: [], options: [.customDismissAction]),
+        ])
+    }
+
+    /// A subscription's link, if it is one to open (http or https).
+    nonisolated static func openableURL(_ text: String) -> URL? {
+        guard let url = URL(string: text), let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http", url.host != nil
+        else { return nil }
+        return url
+    }
+
+    /// Repeats a sound every 4 seconds, for at most 5 minutes.
+    private func startRinging() {
+        stopRinging()
+        let sound = NSSound(named: NSSound.Name("Sosumi")) ?? NSSound(named: NSSound.Name("Glass"))
+        ringSound = sound
+        ringing = true
+        let until = Date().addingTimeInterval(5 * 60)
+        ringTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if Date() >= until {
+                    self.stopRinging()
+                } else {
+                    self.ringSound?.stop()
+                    self.ringSound?.play()
+                }
+            }
+        }
+    }
+
+    func stopRinging() {
+        guard ringing || ringTimer != nil else { return }
+        ringTimer?.invalidate()
+        ringTimer = nil
+        ringSound?.stop()
+        ringSound = nil
+        ringing = false
     }
 
     // MARK: - Preview
@@ -624,9 +830,99 @@ final class PrismStore: ObservableObject {
                 load: [], memory: nil, swap: nil, disk: nil, filesystems: [], network: nil, battery: nil, history: nil),
         ]
         store.metricsTime = Date(epoch: now)
+        store.subscriptions = sampleSubscriptions(now: now)
+        func publication(_ id: String, _ machine: String, _ name: String, _ code: String, _ target: String, _ title: String,
+                         since minutes: Double, authenticated: Bool = false, deadline: Double = 0, endedMinutesAgo: Double = 0,
+                         endReason: String = "") -> Publication {
+            let ended = endedMinutesAgo > 0
+            return Publication(
+                publicationId: id, machine: machine, name: name, code: code, url: "https://\(name).quickme.at/",
+                shortUrl: "https://quickme.at/\(code)", target: target, title: title, authenticated: authenticated,
+                state: ended ? "ended" : "live", endReason: endReason, createdAt: ago(minutes),
+                expiresAt: ended ? ago(endedMinutesAgo) : now + 90, deadline: deadline > 0 ? now + Int64(deadline * 60) : 0,
+                verifiedAt: ago(minutes) + 4, endedAt: ended ? ago(endedMinutesAgo) : 0)
+        }
+        store.publications = [
+            publication("pub-shop", "david-mm", "shop", "4821", "localhost:5173", "Shop redesign, Vite dev server",
+                        since: 25, authenticated: true, deadline: 215),
+            publication("pub-prism", "david-server", "prism-docs", "1907", "localhost:8000", "", since: 51 * 60),
+            publication("pub-demo", "david-mm", "demo", "3362", "127.0.0.1:3000", "Demo for Anna",
+                        since: 300, endedMinutesAgo: 120, endReason: "closed"),
+        ]
         store.connection = .connected
         store.serverHealth = .reachable
         store.updated = Date()
         return store
+    }
+
+    /// Sample subscriptions and their notifications, for `prism preview --subscriptions`.
+    private static func sampleSubscriptions(now: Int64) -> SubscriptionList {
+        func ago(_ minutes: Double) -> Int64 { now - Int64(minutes * 60) }
+        func subscription(
+            _ id: String, _ title: String, _ description: String, _ schedule: String, _ urgency: String,
+            enabled: Bool = true, lastRun: Double, next: Double, status: String = "ok", error: String = "",
+            log: String = "", runs: Int64, failures: Int64 = 0, fired: Int64, script: String
+        ) -> PrismSubscription {
+            PrismSubscription(
+                id: id, title: title, description: description, script: script, schedule: schedule,
+                timezone: "Europe/Vienna", urgency: urgency, enabled: enabled, createdBy: "david-pixel",
+                createdAt: ago(60 * 24 * 9), updatedAt: ago(60 * 24 * 2), lastRunAt: ago(lastRun), lastStatus: status,
+                lastError: error, lastLog: log, nextRunAt: enabled ? now + Int64(next * 60) : 0, runs: runs,
+                failures: failures, fired: fired)
+        }
+        let t3skills = """
+            // Theo's t3skills: notify on every new commit on the default branch.
+            const r = fetch("https://api.github.com/repos/t3dotgg/t3skills/commits?per_page=5");
+            if (!r.ok) throw new Error("GitHub answered " + r.status);
+            const commits = r.json();
+            const latest = commits[0].sha;
+            if (!first && state.sha && latest !== state.sha) {
+              const seen = commits.findIndex(c => c.sha === state.sha);
+              const fresh = commits.slice(0, seen > 0 ? seen : 1);
+              notify({
+                title: "Theo updated t3skills",
+                body: fresh.map(c => c.commit.message.split("\\n")[0]).join("\\n"),
+                url: "https://github.com/t3dotgg/t3skills/commits",
+              });
+            }
+            state.sha = latest;
+            """
+        let mail = """
+            const found = mail.search({from: "alexander", since: now - 3600, limit: 5});
+            const fresh = found.filter(m => !(state.seen || []).includes(m.id));
+            for (const m of fresh) notify({title: "Mail from Alexander", body: m.subject, urgency: "ring"});
+            state.seen = found.map(m => m.id);
+            log(found.length + " found, " + fresh.length + " new");
+            """
+        return SubscriptionList(
+            subscriptions: [
+                subscription(
+                    "s1", "Theo's t3skills", "Tell me when Theo updates t3skills", "*/15 * * * *", Urgency.shared.NORMAL,
+                    lastRun: 6, next: 9, log: "latest 4f1c2e9", runs: 812, fired: 14, script: t3skills),
+                subscription(
+                    "s2", "Mail from Alexander", "Ring my phone when Alexander's email arrives", "*/5 * * * *",
+                    Urgency.shared.RING, lastRun: 2, next: 3, log: "2 found, 0 new", runs: 2410, fired: 3, script: mail),
+                subscription(
+                    "s3", "Train delays", "Tell me if the 7:42 to Linz is late", "0 7 * * 1-5", Urgency.shared.URGENT,
+                    lastRun: 60 * 26, next: 60 * 14, status: "error",
+                    error: "Error: oebb.at answered 503\n    at <eval> (subscription.js:3)", runs: 37, failures: 2, fired: 5,
+                    script: "const r = fetch(\"https://example.org/oebb/departures?from=Wien&to=Linz\");\nif (!r.ok) throw new Error(\"oebb.at answered \" + r.status);"),
+                subscription(
+                    "s4", "Nix weekly", "Summarize nixpkgs-unstable's breaking changes on Mondays", "30 9 * * 1",
+                    Urgency.shared.SILENT, enabled: false, lastRun: 60 * 24 * 6, next: 0, runs: 4, fired: 4,
+                    script: "notify({title: \"nixpkgs this week\", body: \"…\"});"),
+            ],
+            events: [
+                SubscriptionEvent(
+                    id: "e1", subscriptionId: "s1", title: "Theo updated t3skills",
+                    body: "Add the review-loop skill\nFix the council prompt", url: "https://github.com/t3dotgg/t3skills/commits",
+                    urgency: Urgency.shared.NORMAL, at: ago(42), source: ""),
+                SubscriptionEvent(
+                    id: "e2", subscriptionId: "s2", title: "Mail from Alexander", body: "Re: Contract draft for Monday",
+                    url: "", urgency: Urgency.shared.RING, at: ago(60 * 3), source: ""),
+                SubscriptionEvent(
+                    id: "e3", subscriptionId: "s3", title: "The 7:42 to Linz is 12 minutes late", body: "Now leaving 7:54 from track 8.",
+                    url: "", urgency: Urgency.shared.URGENT, at: ago(60 * 26), source: ""),
+            ])
     }
 }
