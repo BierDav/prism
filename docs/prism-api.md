@@ -828,21 +828,30 @@ fleet's `prism-android-publish` on david-mm is the publisher.
 
 Each Android package has its own channel, named by `?package=`
 (`at.quickme.prism` when left out), so a debug build next to the
-release app updates from its own.
+release app updates from its own. The release app has one channel per kind
+of device, each with its own APK cut from the same build
+(`android/variants.py`): `at.quickme.prism.phone` (arm64, the only one with
+Rocky's library), `.tv` (32-bit) and `.watch` (32-bit, without NetBird).
+`at.quickme.prism` has the universal APK, for a Prism from before the
+channels and for a device whose channel has nothing published yet.
 
 - `GET /v1/android/release?package=P` (anyone, no token) returns the
   published version, or `404`:
   `{"package", "versionCode", "versionName", "sha256", "size", "uploadedAt", "uploadedBy"}`.
-- `GET /v1/android/release.apk?package=P` (anyone, no token) returns the
-  APK (`Content-Length`, `X-Version-Code`, `X-Content-SHA256`). The response
-  is cut short if a newer version replaces it meanwhile.
+- `GET /v1/android/release.apk?package=P[&versionCode=N]` (anyone, no
+  token) returns the APK (`Content-Length`, `X-Version-Code`,
+  `X-Content-SHA256`, `ETag`). The response is cut short if a newer version
+  replaces it meanwhile. One byte range (`Range: bytes=a-b`, `a-`, `-n`)
+  gets `206` with just those bytes, which is how a device downloads only
+  what changed since its installed APK (`android/src/…/ApkDelta.kt`). With
+  `versionCode`, another published version answers `409`.
 - `PUT /v1/android/release?package=P&versionCode=N&versionName=V&sha256=H`
   (publisher only) takes the signed APK as the body, with a
   `Content-Length` of at most 200 MB. It returns `201` and the release, or
   `409` unless `versionCode` is higher than the published one, also if a
   newer upload finished first. It pushes `app.release`.
 
-The phone checks the size, the SHA-256, the package, the version code and
+The device checks the size, the SHA-256, the package, the version code and
 that the APK is signed with its own key before it installs it.
 
 ### Settings

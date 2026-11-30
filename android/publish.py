@@ -14,6 +14,9 @@ deploy:
  1. Asks the server for the published version (GET /v1/android/release) with
     this machine's event token; the machine must be in the server's
     android_publishers. If that version is this one or newer, it is done.
+    Each variant (variants.py: the phone's, the TV's, the watch's and the
+    universal APK) has its own channel there and goes through 1-3 on its
+    own; with --apk, or a debug build's --package, it is that one APK.
  2. Signs the APK with the release key (apksigner, from PATH). The phone
     installs only APKs signed with the key it was installed with.
  3. Uploads it with its SHA-256 (PUT /v1/android/release). The server pushes
@@ -71,26 +74,35 @@ def sign(apk, keystore, password_file, out):
     subprocess.run(["apksigner", "verify", out], check=True)
 
 
-def built_apk(args):
-    """--apk; the one CI built, from --release (with its version); or the release APK build.py builds now (with
-    its version, unless given)."""
+def built_apks(args):
+    """[(channel, unsigned APK)]: --apk on --package; the variants CI built, from --release (with their version);
+    or the ones cut from the release APK build.py builds now (with its version, unless given). A debug build's
+    --package gets the universal APK alone."""
     if args.apk:
-        return
+        return [(args.package, args.apk)]
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import variants
+    one = args.package != variants.PACKAGE
     if args.release:
         import atexit
         import shutil
         import release
         directory = tempfile.mkdtemp(prefix="prism-apk-")
         atexit.register(shutil.rmtree, directory, True)
-        args.apk, args.version_code, name = release.fetch(args.release, directory)
-        if hasattr(args, "version_name"):
-            args.version_name = name
-        return
+        out = []
+        for variant in (["universal"] if one else release.variants(args.release)):
+            apk, args.version_code, args.version_name = release.fetch(args.release, directory, variant)
+            out.append((args.package if one else variants.VARIANTS[variant][0], apk))
+        return out
     import build
-    args.apk, args.version_code, name = build.build(args.version_code, getattr(args, "version_name", None))
-    if hasattr(args, "version_name"):
-        args.version_name = name
+    apk, args.version_code, args.version_name = build.build(args.version_code, args.version_name)
+    if one:
+        return [(args.package, apk)]
+    directory = tempfile.mkdtemp(prefix="prism-apk-")
+    import atexit
+    import shutil
+    atexit.register(shutil.rmtree, directory, True)
+    return [(variants.VARIANTS[v][0], path) for v, path in variants.cut_all(apk, directory).items()]
 
 
 def main():
@@ -113,8 +125,9 @@ def main():
         p.error("--setting needs --device")
     if args.apk and (args.version_code is None or args.version_name is None):
         p.error("--apk needs --version-code and --version-name")
-    built_apk(args)
-    status = release(args)
+    status = 0
+    for channel, apk in built_apks(args):
+        status = release(args, channel, apk) or status
     if args.device:
         settings(args)
     return status
@@ -137,34 +150,34 @@ def settings(args):
     log("settings of", args.device, "(%s):" % ", ".join(sorted(values)), "changed" if answer.get("changed") else "unchanged")
 
 
-def release(args):
-
+def release(args, package, apk):
+    """Publishes the unsigned [apk] on the channel [package], unless it has this version or a newer one."""
     base = args.url.rstrip("/")
     token = read(args.token_file)
-    channel = "?" + urllib.parse.urlencode({"package": args.package})
+    channel = "?" + urllib.parse.urlencode({"package": package})
     status, body = call(base + "/v1/android/release" + channel, token)
     if status == 200:
         published = body.get("versionCode", 0)
         if published >= args.version_code:
-            log("version", body.get("versionName"), "(%d) is published; this is %d" % (published, args.version_code))
+            log(package + ":", body.get("versionName"), "(%d) is published; this is %d" % (published, args.version_code))
             return 0
-        log("published:", body.get("versionName"), "(%d)" % published)
+        log(package + ": published:", body.get("versionName"), "(%d)" % published)
     elif status == 404:
-        log("nothing published yet")
+        log(package + ": nothing published yet")
     else:
         raise SystemExit("android-publish: GET /v1/android/release: HTTP %d %s" % (status, body.get("error", "")))
 
     with tempfile.TemporaryDirectory() as tmp:
         signed = os.path.join(tmp, "prism-%d.apk" % args.version_code)
-        sign(args.apk, args.keystore, args.keystore_password_file, signed)
+        sign(apk, args.keystore, args.keystore_password_file, signed)
         digest = hashlib.sha256()
         with open(signed, "rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 digest.update(chunk)
         size = os.path.getsize(signed)
-        query = urllib.parse.urlencode({"package": args.package, "versionCode": args.version_code,
+        query = urllib.parse.urlencode({"package": package, "versionCode": args.version_code,
                                         "versionName": args.version_name, "sha256": digest.hexdigest()})
-        log("uploading", args.version_name, "(%d, %d bytes)" % (args.version_code, size))
+        log(package + ": uploading", args.version_name, "(%d, %d bytes)" % (args.version_code, size))
         # A dropped connection (a broken pipe mid-upload) is tried again: the
         # job runs again only hours later, and until then no phone updates.
         for attempt in range(1, UPLOAD_ATTEMPTS + 1):
@@ -181,16 +194,16 @@ def release(args):
                 log("upload attempt %d failed (%s); trying again" % (attempt, e))
                 time.sleep(30 * attempt)
     if status == 409:
-        log("the server has a newer version:", body.get("error", ""))
+        log(package + ": the server has a newer version:", body.get("error", ""))
         return 0
     if status != 201:
         # A proxy may lose the answer to a long upload that did arrive.
         again, now = call(base + "/v1/android/release" + channel, token)
         if again == 200 and now.get("versionCode") == args.version_code and now.get("sha256") == digest.hexdigest():
-            log("published", now.get("versionName"), "(%d; the upload's answer was HTTP %d)" % (args.version_code, status))
+            log(package + ": published", now.get("versionName"), "(%d; the upload's answer was HTTP %d)" % (args.version_code, status))
             return 0
-        raise SystemExit("android-publish: upload: HTTP %d %s" % (status, body.get("error", "")))
-    log("published", body.get("versionName"), "(%d)" % body.get("versionCode", 0))
+        raise SystemExit("android-publish: %s: upload: HTTP %d %s" % (package, status, body.get("error", "")))
+    log(package + ": published", body.get("versionName"), "(%d)" % body.get("versionCode", 0))
     return 0
 
 

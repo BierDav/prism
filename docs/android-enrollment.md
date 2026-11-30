@@ -11,7 +11,7 @@ Where things come from:
 
 | What | First time | Later |
 | --- | --- | --- |
-| The APK | `prism-phone-enroll` over USB (david-mb) | The Prism workers (`GET /v1/android/release`), published by fleet's `prism-android-publish` on david-mm |
+| The APK (the phone's own, `android/variants.py`) | `prism-phone-enroll` over USB (david-mb) | The Prism workers (`GET /v1/android/release?package=at.quickme.prism.phone`), published by fleet's `prism-android-publish` on david-mm; only what changed is downloaded |
 | Settings and secrets | `prism-phone-enroll` writes them through adb's stdin | The phone's replica (`android.settings.david-pixel`, which the workers keep from `PUT /v1/android/settings`), same publisher; `prism-phone-enroll --settings-only` still works |
 | Prism's data | `rocky_provisioning` and `rocky_peers`, written with the settings | The phone's own Rocky replica, synced with the workers |
 | NetBird setup key, `prism_url`, `rocky_provisioning`, `rocky_peers` | `prism-phone-enroll` only | — |
@@ -121,8 +121,9 @@ holds all of Prism's data, and a TV only updates Prism.
 
 ## Enrolling the watch
 
-The owner's watch (`david-watch`, a Pixel Watch on Wear OS) runs the same APK
-(`android/src/at/quickme/prism/watch/`). It can't have a Device Owner, because
+The owner's watch (`david-watch`, a Pixel Watch on Wear OS) runs Prism's code
+(`android/src/at/quickme/prism/watch/`) in an APK of its own, about 6 MB:
+32-bit, without NetBird's and Rocky's libraries (`android/variants.py`). It can't have a Device Owner, because
 its setup adds accounts. The phone is its hub: the watch gets no Rocky
 replica, no relay connection of its own and no NetBird. It shows the
 phone's approvals and questions, its button opens Prism's assistant, and it
@@ -135,10 +136,9 @@ sends its battery metrics to the phone.
    `--watch`), with no settings: the phone hands the watch its relay
    settings and its name over the Data Layer. This installs Prism as its own
    installer, so its updates need no tap. The watch updates only while it
-   charges, and takes the phone's own APK over the Data Layer whenever the
-   phone runs a newer Prism (`watch/WatchUpdate.kt`; the workers only when
-   the phone has none newer), so after enrollment it needs no Wi-Fi for
-   updates. It also grants what the Device Owner grants on the phone: DUMP,
+   charges, from the workers' `at.quickme.prism.watch` channel (through the
+   phone's Bluetooth when it has no Wi-Fi), and downloads only what changed
+   since its installed version (`ApkDelta.kt`). It also grants what the Device Owner grants on the phone: DUMP,
    WRITE_SECURE_SETTINGS, the microphone and notifications. It also puts Prism
    on the battery allowlist and turns Gemini off for the owner
    (`pm disable-user com.google.android.wearable.assistant`, undone with

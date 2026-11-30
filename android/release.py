@@ -1,12 +1,14 @@
-"""Fetches the unsigned release APK that CI built (.github/workflows/android.yaml)
+"""Fetches an unsigned release APK that CI built (.github/workflows/android.yaml)
 from a GitHub release, for publish.py and enroll.py's --release:
 
-  fetch(base, directory) -> (apk path, version code, version name)
+  fetch(base, directory, variant="universal") -> (apk path, version code, version name)
+  variants(base) -> the variants the release has (variants.py)
 
 `base` is the release's download URL
 (https://github.com/BierDav/prism/releases/download/android-latest). The APK
 must match the SHA-256 published next to it, and version.json gives its
-version and commit.
+version and commit. A release from before the variants has the universal
+APK alone.
 """
 
 import hashlib
@@ -16,7 +18,8 @@ import re
 import sys
 import urllib.request
 
-APK = "prism-release-unsigned.apk"
+import variants as _variants
+
 ATTEMPTS = 3
 
 
@@ -36,21 +39,34 @@ def get(url, timeout=300):
     raise SystemExit("android-release: GET %s: %s" % (url, last))
 
 
-def fetch(base, directory):
-    base = base.rstrip("/")
-    version = json.loads(get(base + "/version.json"))
-    code, name, commit = version.get("versionCode"), version.get("versionName"), version.get("commit", "")
+def version(base):
+    v = json.loads(get(base.rstrip("/") + "/version.json"))
+    code, name = v.get("versionCode"), v.get("versionName")
     if not isinstance(code, int) or code <= 0 or not isinstance(name, str) or not name:
-        raise SystemExit("android-release: %s/version.json has no version: %r" % (base, version))
-    expected = get(base + "/" + APK + ".sha256").decode().split()[0].lower()
+        raise SystemExit("android-release: %s/version.json has no version: %r" % (base, v))
+    return v
+
+
+def variants(base):
+    return [x for x in version(base).get("variants", ["universal"]) if x in _variants.VARIANTS]
+
+
+def fetch(base, directory, variant="universal"):
+    base = base.rstrip("/")
+    v = version(base)
+    code, name, commit = v["versionCode"], v["versionName"], v.get("commit", "")
+    if variant not in v.get("variants", ["universal"]):
+        raise SystemExit("android-release: %s has no %s APK" % (base, variant))
+    apk = _variants.file_name(variant)
+    expected = get(base + "/" + apk + ".sha256").decode().split()[0].lower()
     if not re.fullmatch(r"[0-9a-f]{64}", expected):
-        raise SystemExit("android-release: %s/%s.sha256 is not a SHA-256" % (base, APK))
-    data = get(base + "/" + APK)
+        raise SystemExit("android-release: %s/%s.sha256 is not a SHA-256" % (base, apk))
+    data = get(base + "/" + apk)
     actual = hashlib.sha256(data).hexdigest()
     if actual != expected:
-        raise SystemExit("android-release: %s has SHA-256 %s, not the published %s" % (APK, actual, expected))
-    path = os.path.join(directory, APK)
+        raise SystemExit("android-release: %s has SHA-256 %s, not the published %s" % (apk, actual, expected))
+    path = os.path.join(directory, apk)
     with open(path, "wb") as f:
         f.write(data)
-    log("fetched %s (%d), commit %s" % (name, code, commit[:12] or "?"))
+    log("fetched %s %s (%d), commit %s" % (variant, name, code, commit[:12] or "?"))
     return path, code, name
