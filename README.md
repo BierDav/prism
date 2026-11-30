@@ -234,7 +234,8 @@ OS) runs the same code (`android/src/at/quickme/prism/watch/`, `Watch.kt`) in
 an APK of its own (about 6 MB, `android/variants.py`), and the phone is its hub over Play services' Data Layer, which only apps with
 one package and signature share. On a watch none of the phone's services
 run (no replica, no relay connection, no NetBird). Its own screens are Wear
-Compose: the inbox, one approval, one question, the assistant.
+Compose: the inbox and the agents, one approval, one question, one agent,
+the assistant.
 - **Approvals and questions:** the phone writes its pending approvals and
   open questions to the watch whenever they change (`PhoneHub.kt`), and the
   watch shows each as its own notification and screen (the phone's are
@@ -243,6 +244,14 @@ Compose: the inbox, one approval, one question, the assistant.
   is unlocked, i.e. on the wrist. The phone hands it to the workers as
   `david-watch` (`watch_name`), and they check it against
   `devices.david-watch.key`. An answer to a question goes the same way.
+- **Agents:** the phone writes the server's agents to the watch (the
+  active ones, then those that ended in the last 7 days; at most 12), but only
+  when one starts, ends or begins to wait, so the watch doesn't wake for every
+  step (`WatchAgents.kt`). One agent's screen (`WatchAgentScreen.kt`) asks the
+  phone for its latest steps, every few seconds while it works and the screen
+  is on. From there the owner replies into its thread (spoken and written
+  down by the phone's dictation, as for the assistant, or typed), answers its
+  question or stops it. The phone does each as its own agent screen does.
 - **Assistant:** the watch's button (VOICE_ASSIST, with Gemini off for the
   owner) opens Prism's assistant (`WatchAssist.kt`). It listens on the watch
   while Gemini's watch animation plays (`WatchGlow.kt`) and streams the mic
