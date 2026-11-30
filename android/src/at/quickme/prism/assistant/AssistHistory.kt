@@ -61,6 +61,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -106,6 +107,9 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.findRootCoordinates
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.layout.layout
 import kotlin.math.roundToInt
@@ -276,6 +280,7 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
                     scope.launch { shown.send(request) }
                 }
             },
+            onStop = { shown?.stop() },
             onAction = { entry, action -> shown?.act(entry, action) },
             host = shown?.surfaces,
             onNew = { openConversation(null) },
@@ -507,6 +512,7 @@ private fun ConversationRow(item: HistoryItem, device: String, now: Long, onOpen
  * card; [composer] is the overlay's own card. Opened from the list, Back
  * ([onBack]) returns to the list.
  */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 internal fun HistoryChat(
     transcript: Transcript,
@@ -519,6 +525,8 @@ internal fun HistoryChat(
     text: String,
     onText: (String) -> Unit,
     onSend: () -> Unit,
+    /** Stops the turn that is running (the field's stop, in send's place). */
+    onStop: (() -> Unit)? = null,
     /** What the owner did on a surface (entry, A2UI action): AssistantSession.act; null where the cards only show. */
     onAction: (suspend (String, UiAction) -> String?)?,
     onNew: () -> Unit,
@@ -585,11 +593,20 @@ internal fun HistoryChat(
             }
         }
     }
+    // Coming in from the overlay's card (the transition's length): the field
+    // takes where the keyboard is going, not where it is.
+    var arriving by remember { mutableStateOf(onCollapse != null) }
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(CollapseMs.toLong())
+        arriving = false
+    }
+    val fieldInsets = WindowInsets.navigationBars.union(WindowInsets.ime)
+        .union(if (arriving) WindowInsets.imeAnimationTarget else WindowInsets(0))
+    var aboveBottom by remember { mutableIntStateOf(0) }
     // The overlay's card lies over the chat at its bottom (as in the overlay),
     // and the list keeps clear of it.
     var cardHeight by remember { mutableIntStateOf(0) }
     val cardSpace = with(density) { cardHeight.toDp() }
-    val reach = with(density) { CollapseReach.toPx() }
     // The pull down to the card: by the handle and the top bar, on an empty
     // chat anywhere, and by the list scrolled down past its top.
     val collapse by androidx.compose.runtime.rememberUpdatedState(onCollapse)
@@ -659,8 +676,19 @@ internal fun HistoryChat(
         }
     }
     val content: @Composable () -> Unit = {
-        Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier.fillMaxSize().onGloballyPositioned {
+                // How far its bottom is above the screen's (going into the card).
+                val screen = it.findRootCoordinates().size.height
+                aboveBottom = (screen - it.boundsInRoot().bottom).roundToInt().coerceAtLeast(0)
+            },
+        ) {
+            // What is on the chat fades in and out with the transition
+            // ([contentModifier]); the field below is not under it, as its
+            // own plate zooms in with the expansion from its first frame
+            // and out on its own.
             Scaffold(
+                modifier = contentModifier,
                 containerColor = Color.Transparent,
                 topBar = {
                     Column(
@@ -724,8 +752,16 @@ internal fun HistoryChat(
             }
             Box(
                 // Gemini's app keeps its field 16 dp from the sides and 12 dp above the bottom.
+                // Coming in from the card, the field is where it ends up from
+                // the first frame (above the keyboard that comes up with it),
+                // zooming in there, not riding up on the keyboard.
+                // The bars and the keyboard only as far as they are over the
+                // chat: going into the card, its bottom rises above them and
+                // the field stays where it is on the screen (fading and
+                // growing), not jumping up by the keyboard's height.
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+                    .windowInsetsPadding(fieldInsets.only(WindowInsetsSides.Horizontal))
+                    .padding(bottom = with(density) { (fieldInsets.getBottom(density) - (if (collapsing) aboveBottom else 0)).coerceAtLeast(0).toDp() })
                     .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp)
                     .onSizeChanged { cardHeight = it.height },
                 contentAlignment = Alignment.BottomCenter,
@@ -736,6 +772,7 @@ internal fun HistoryChat(
                     canSend = configured && canSend && !running,
                     sending = running,
                     onSend = onSend,
+                    onStop = onStop,
                     animate = true,
                     flat = true,
                     selectors = {},
@@ -744,12 +781,22 @@ internal fun HistoryChat(
             }
         }
     }
-    // The system bars' room is cut away as soon as a gesture takes the chat
-    // back (and while it shrinks into the card), less and less as it nears
-    // the card's size.
+    // While a gesture takes the chat back, nothing is cut away: its corners
+    // round to the screen's own, so it is the screen, coming down. Once the
+    // gesture goes through, the system bars' room is cut away (less and less
+    // as it nears the card's size), so the handle lands where the card's is,
+    // and the corners go to the card's.
+    val gesture = back.value > 0f || pulled > 0f
     val crop by androidx.compose.animation.core.animateFloatAsState(
-        if (collapsing || back.value > 0f || pulled > 0f) 1f else 0f, tween(150), label = "crop",
+        if (collapsing) 1f else 0f, tween(150), label = "crop",
     )
+    val rounding by androidx.compose.animation.core.animateFloatAsState(
+        if (collapsing || gesture) 1f else 0f, tween(150), label = "rounding",
+    )
+    val toCard by androidx.compose.animation.core.animateFloatAsState(
+        if (collapsing) 1f else 0f, tween(150), label = "toCard",
+    )
+    val screen = at.quickme.prism.ui.rememberScreenCorners()
     val topInset = WindowInsets.statusBars.getTop(density).toFloat()
     val bottomInset = WindowInsets.navigationBars.getBottom(density).toFloat()
     // Where it shows on the screen (its top cut away as it comes down), for the overlay's halo.
@@ -781,19 +828,22 @@ internal fun HistoryChat(
             .graphicsLayer {
                 // Going back to the card: its top edge comes down with the
                 // finger (or Back), the field staying where it is at the
-                // bottom, the corners rounding.
-                val p = maxOf(back.value, (pulled / reach).coerceIn(0f, 1f))
+                // bottom, the corners the screen's, then the card's.
                 val near = if (fullHeight > 0) ((size.height + drop() - 0.2f * fullHeight) / (0.8f * fullHeight)).coerceIn(0f, 1f) else 1f
                 val c = crop * near
-                val radius = CollapseRadius.toPx() * maxOf(p, if (collapsing) 1f else 0f)
-                shape = InsetRoundShape(topInset * c, bottomInset * c, radius)
-                clip = c > 0f || radius > 0f
+                val card = CollapseRadius.toPx()
+                fun r(screenCorner: Float) = (screenCorner + (card - screenCorner) * toCard) * rounding
+                shape = InsetRoundShape(
+                    topInset * c, bottomInset * c,
+                    r(screen.topLeft), r(screen.topRight), r(screen.bottomRight), r(screen.bottomLeft),
+                )
+                clip = c > 0f || rounding > 0f
             }
             .onGloballyPositioned { laidOut = it.boundsInRoot() },
     ) {
         // The chat's background, the container's (its own fade in the transition).
         Box(Modifier.matchParentSize().then(backgroundModifier).background(colors.surface))
-        Box(Modifier.fillMaxSize().then(contentModifier)) {
+        Box(Modifier.fillMaxSize()) {
             if (chats == null) content() else ModalNavigationDrawer(
                 drawerState = drawer,
                 drawerContent = { chats { scope.launch { drawer.close() } } },
@@ -829,8 +879,11 @@ private class TopPartShape(val height: Float) : androidx.compose.ui.graphics.Sha
         androidx.compose.ui.graphics.Outline.Rectangle(androidx.compose.ui.geometry.Rect(0f, 0f, size.width, height.coerceIn(0f, size.height)))
 }
 
-/** A rectangle with [top] and [bottom] cut away and corners of [radius]. */
-private class InsetRoundShape(val top: Float, val bottom: Float, val radius: Float) : androidx.compose.ui.graphics.Shape {
+/** A rectangle with [top] and [bottom] cut away and its corners rounded (px), each its own. */
+private class InsetRoundShape(
+    val top: Float, val bottom: Float,
+    val topLeft: Float, val topRight: Float, val bottomRight: Float, val bottomLeft: Float,
+) : androidx.compose.ui.graphics.Shape {
     override fun createOutline(
         size: Size,
         layoutDirection: androidx.compose.ui.unit.LayoutDirection,
@@ -838,7 +891,10 @@ private class InsetRoundShape(val top: Float, val bottom: Float, val radius: Flo
     ): androidx.compose.ui.graphics.Outline = androidx.compose.ui.graphics.Outline.Rounded(
         androidx.compose.ui.geometry.RoundRect(
             0f, top, size.width, (size.height - bottom).coerceAtLeast(top),
-            androidx.compose.ui.geometry.CornerRadius(radius),
+            androidx.compose.ui.geometry.CornerRadius(topLeft),
+            androidx.compose.ui.geometry.CornerRadius(topRight),
+            androidx.compose.ui.geometry.CornerRadius(bottomRight),
+            androidx.compose.ui.geometry.CornerRadius(bottomLeft),
         ),
     )
 }
@@ -868,10 +924,7 @@ private val CollapseDrag = 96.dp
 /** Or flung down this fast (dp/s). */
 private const val CollapseFlingDpPerS = 1200f
 
-/** How far the drag goes for the whole shrink. */
-private val CollapseReach = 320.dp
-
-/** The corners the chat rounds to on its way back. */
+/** The corners the chat rounds to once it goes back into the card. */
 private val CollapseRadius = 32.dp
 
 /** Material's predictive back: the gesture's progress, decelerated. */

@@ -137,7 +137,14 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
 
         current = this
         fromBuds = args?.getBoolean(FROM_BUDS) == true
+        // Without a window animation, as Gemini starts its overlay (the Google
+        // app's befc.d: NEW_TASK | NO_ANIMATION | NO_USER_ACTION): the window
+        // is there at once and the glow fades in on it. With the default
+        // translucent-activity animation the window slid up from the bottom
+        // and cut the glow off at its top edge; overriding the transition in
+        // onCreate comes too late for an assistant activity.
         val intent = Intent(context, AssistActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION or Intent.FLAG_ACTIVITY_NO_USER_ACTION)
         try {
             startAssistantActivity(intent)
         } catch (e: RuntimeException) {

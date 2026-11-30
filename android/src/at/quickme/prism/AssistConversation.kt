@@ -104,7 +104,7 @@ internal fun AgentConversation(
         shape = shape,
         color = Color.Transparent,
         modifier = modifier.animateContentSize()
-            .geminiChip(if (dark) Color.Black else Color.White, colors.primary, dark, 24.dp),
+            .geminiChip(if (dark) Color.Black else Color.White, geminiPalette(), dark, 24.dp),
     ) {
         Column(Modifier.heightIn(max = maxHeight)) {
             Row(
