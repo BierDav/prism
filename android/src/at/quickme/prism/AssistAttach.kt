@@ -115,7 +115,7 @@ internal fun AttachMenu(actions: AttachActions, modifier: Modifier = Modifier) {
     val dark = scheme.background.luminance() < 0.5f
     Box(
         modifier
-            .geminiChip(colors.card, scheme.primary, dark, MenuRadius)
+            .geminiChip(colors.card, geminiPalette(), dark, MenuRadius)
             .animateContentSize()
             .semantics { contentDescription = "Add to your request" },
     ) {
