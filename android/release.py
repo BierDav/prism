@@ -1,14 +1,17 @@
 """Fetches an unsigned release APK that CI built (.github/workflows/android.yaml)
 from a GitHub release, for publish.py and enroll.py's --release:
 
-  fetch(base, directory, variant="universal") -> (apk path, version code, version name)
-  variants(base) -> the variants the release has (variants.py)
+  version(base) -> version.json: the version and, per variant, its SHA-256
+  variants(base or version.json) -> the variants the release has (variants.py)
+  fetch(base, directory, variant="universal", v=None) -> (apk path, version code, version name)
 
 `base` is the release's download URL
 (https://github.com/BierDav/prism/releases/download/android-latest). The APK
-must match the SHA-256 published next to it, and version.json gives its
-version and commit. A release from before the variants has the universal
-APK alone.
+must match its SHA-256 in version.json, which also gives the version and
+commit; fetch several variants against one version.json (v) and they are
+all of that version, even while CI replaces the release. A release from
+before the variants has the universal APK alone, and its SHA-256 next to
+it.
 """
 
 import hashlib
@@ -47,18 +50,20 @@ def version(base):
     return v
 
 
-def variants(base):
-    return [x for x in version(base).get("variants", ["universal"]) if x in _variants.VARIANTS]
+def variants(release):
+    v = version(release) if isinstance(release, str) else release
+    return [x for x in v.get("variants", ["universal"]) if x in _variants.VARIANTS]
 
 
-def fetch(base, directory, variant="universal"):
+def fetch(base, directory, variant="universal", v=None):
     base = base.rstrip("/")
-    v = version(base)
+    v = v or version(base)
     code, name, commit = v["versionCode"], v["versionName"], v.get("commit", "")
     if variant not in v.get("variants", ["universal"]):
         raise SystemExit("android-release: %s has no %s APK" % (base, variant))
     apk = _variants.file_name(variant)
-    expected = get(base + "/" + apk + ".sha256").decode().split()[0].lower()
+    expected = (v.get("sha256") or {}).get(variant) or get(base + "/" + apk + ".sha256").decode().split()[0]
+    expected = expected.lower()
     if not re.fullmatch(r"[0-9a-f]{64}", expected):
         raise SystemExit("android-release: %s/%s.sha256 is not a SHA-256" % (base, apk))
     data = get(base + "/" + apk)

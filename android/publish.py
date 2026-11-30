@@ -90,8 +90,10 @@ def built_apks(args):
         directory = tempfile.mkdtemp(prefix="prism-apk-")
         atexit.register(shutil.rmtree, directory, True)
         out = []
-        for variant in (["universal"] if one else release.variants(args.release)):
-            apk, args.version_code, args.version_name = release.fetch(args.release, directory, variant)
+        # One version.json for all of them: each APK must match its SHA-256 there.
+        v = release.version(args.release)
+        for variant in (["universal"] if one else release.variants(v)):
+            apk, args.version_code, args.version_name = release.fetch(args.release, directory, variant, v)
             out.append((args.package if one else variants.VARIANTS[variant][0], apk))
         return out
     import build

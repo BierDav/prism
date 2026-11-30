@@ -253,8 +253,9 @@ object PrismPush {
             "alert.ended", "question.closed" -> nm.cancel(tag, 0)
             "notice" -> nm.notify(tag, 0, builder(c, CHANNEL_QUIET, title, text, home).build())
             "app.release" -> {
-                // fleet published a new version of this app: fetch it now, quietly.
-                if (m.packageName.ifEmpty { c.packageName } == c.packageName) Updater.checkSoon(c)
+                // fleet published a new version of this app, on this device's channel or the universal
+                // one (Updater.channel): fetch it now, quietly.
+                if (m.packageName.ifEmpty { c.packageName } in setOf(c.packageName, Updater.channel(c))) Updater.checkSoon(c)
                 return
             }
             "app.settings" -> {

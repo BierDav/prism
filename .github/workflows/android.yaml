@@ -103,11 +103,16 @@ jobs:
           mapfile -t out < <(python3 -I android/build.py --variants dist)
           version_code="${out[1]}"
           version_name="${out[2]}"
+          # Each APK's SHA-256 next to it and, for publishers that fetch
+          # several, all of them in version.json (uploaded last).
           for apk in dist/*.apk; do
             sha256sum "$apk" | cut -d' ' -f1 > "$apk.sha256"
           done
-          printf '{"versionCode":%s,"versionName":"%s","commit":"%s","variants":["phone","tv","watch","universal"]}\n' \
-            "$version_code" "$version_name" "${GITHUB_SHA}" > dist/version.json
+          sha() { cat "dist/$1.sha256"; }
+          printf '{"versionCode":%s,"versionName":"%s","commit":"%s","variants":["phone","tv","watch","universal"],"sha256":{"phone":"%s","tv":"%s","watch":"%s","universal":"%s"}}\n' \
+            "$version_code" "$version_name" "${GITHUB_SHA}" \
+            "$(sha prism-phone-release-unsigned.apk)" "$(sha prism-tv-release-unsigned.apk)" \
+            "$(sha prism-watch-release-unsigned.apk)" "$(sha prism-release-unsigned.apk)" > dist/version.json
           echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
           echo "version_name=$version_name" >> "$GITHUB_OUTPUT"
 

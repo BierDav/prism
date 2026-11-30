@@ -322,7 +322,11 @@ def built_apk(args, variant):
     atexit.register(shutil.rmtree, directory, True)
     if args.release:
         import release
-        args.apk, args.version_code, name = release.fetch(args.release, directory, variant)
+        v = release.version(args.release)
+        if variant not in release.variants(v) and not args.variant:
+            # A release from before the variants: its universal APK.
+            variant = "universal"
+        args.apk, args.version_code, name = release.fetch(args.release, directory, variant, v)
         if hasattr(args, "version_name"):
             args.version_name = name
         return
