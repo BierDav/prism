@@ -34,6 +34,8 @@ adaptive-navigation3 = { module = "androidx.compose.material3.adaptive:adaptive-
 material-icons-core = { module = "androidx.compose.material:material-icons-core", version = "1.7.8" }
 lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version = "2.11.0" }
 androidx-core = { module = "androidx.core:core", version = "1.19.1" }
+# The assistant's browser (assistant/Browser.kt): WebView features newer than the platform's API.
+androidx-webkit = { module = "androidx.webkit:webkit", version = "1.12.1" }
 compose-runtime = { module = "androidx.compose.runtime:runtime", version.ref = "compose" }
 compose-ui = { module = "androidx.compose.ui:ui", version.ref = "compose" }
 compose-foundation = { module = "androidx.compose.foundation:foundation", version.ref = "compose" }

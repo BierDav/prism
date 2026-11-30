@@ -126,7 +126,7 @@ class AssistantSession(
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
             tools = phoneTools(context, capture) + matrixTools(m) + mailTools(app) + t3Tools(app) + webTools(app) +
-                waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app) + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }),
+                waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app) + browserTools(app) { context } + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }),
             systemPrompt = {
                 SystemPrompt.build(
                     SystemPrompt.Context(

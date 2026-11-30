@@ -61,6 +61,20 @@ object Tools {
     const val MOODLE_GRADES = "moodle_grades"
     const val MOODLE_CALL = "moodle_call"
 
+    const val BROWSER_OPEN = "browser_open"
+    const val BROWSER_READ = "browser_read"
+    const val BROWSER_CLICK = "browser_click"
+    const val BROWSER_TYPE = "browser_type"
+    const val BROWSER_SELECT = "browser_select"
+    const val BROWSER_SCROLL = "browser_scroll"
+    const val BROWSER_BACK = "browser_back"
+    const val BROWSER_WAIT = "browser_wait"
+    const val BROWSER_SHOW = "browser_show"
+    const val BROWSER_CLOSE = "browser_close"
+
+    /** Whether [tool] drives the browser (assistant/BrowserTools.kt): a turn that does gets more rounds (Harness). */
+    fun isBrowser(tool: String): Boolean = tool.startsWith("browser_")
+
     /** What the transcript says while [tool] runs with [args]. */
     fun label(tool: String, args: JsonObject = JsonObject(emptyMap())): String {
         val a = Args(args)
@@ -114,6 +128,17 @@ object Tools {
             MOODLE_COURSE_CONTENTS -> s("course")?.let { "Opening $it on Moodle" } ?: "Opening the course"
             MOODLE_GRADES -> s("course")?.let { "Checking grades in $it" } ?: "Checking your grades"
             MOODLE_CALL -> "Asking Moodle"
+            BROWSER_OPEN -> s("url")?.let { u -> BrowserUrls.normalize(u)?.substringAfter("://")?.substringBefore('/')?.let { "Opening $it" } } ?: "Opening the page"
+            BROWSER_READ -> "Reading the page"
+            BROWSER_CLICK -> "Clicking on the page"
+            // Never the text: it may be a password or a code.
+            BROWSER_TYPE -> "Typing on the page"
+            BROWSER_SELECT -> s("option")?.let { "Choosing $it" } ?: "Choosing an option"
+            BROWSER_SCROLL -> "Scrolling the page"
+            BROWSER_BACK -> "Going back"
+            BROWSER_WAIT -> "Waiting for the page"
+            BROWSER_SHOW -> "Showing you the page"
+            BROWSER_CLOSE -> "Closing the browser"
             else -> tool.replace('_', ' ')
         }
     }
