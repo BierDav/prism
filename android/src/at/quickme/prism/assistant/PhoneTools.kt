@@ -6,13 +6,17 @@
 // AssistantSession.toggle).
 // Gemini's overlay does the same through its device utilities; unlike it,
 // nothing here asks for confirmation (the model only asks when the target is
-// ambiguous: SystemPrompt).
+// ambiguous: SystemPrompt), except during a call: then a call, or playback
+// starting, waits for the owner's tap on a confirmation (core/CallGuard.kt,
+// [TurnGuard]).
 //
 // Prism is the Device Owner (Dpc.kt): it grants itself the runtime
 // permissions these need (CALL_PHONE, SEND_SMS, READ_SMS, READ_CONTACTS,
 // READ_CALENDAR, location) at start, and again here if one is missing. Do Not
 // Disturb needs notification policy access, which Prism's shell (uid 2000,
-// shell/Shell.kt) grants it.
+// shell/Shell.kt) grants it; so does the notification listener that lets
+// media_control reach a named app's session and set_volume a cast
+// (MediaSessions.kt).
 
 package at.quickme.prism.assistant
 
@@ -42,17 +46,23 @@ import android.provider.ContactsContract
 import android.provider.Telephony
 import android.telephony.SmsManager
 import android.view.KeyEvent
+import at.quickme.prism.AssistFocus
+import at.quickme.prism.AudioContext
 import at.quickme.prism.Dpc
+import at.quickme.prism.MediaSessions
 import at.quickme.prism.assistant.core.AlarmCard
 import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.assistant.core.CallCard
+import at.quickme.prism.assistant.core.CallGuard
 import at.quickme.prism.assistant.core.ClockTime
 import at.quickme.prism.assistant.core.ContactEntry
 import at.quickme.prism.assistant.core.ContactsCard
 import at.quickme.prism.assistant.core.EventEntry
 import at.quickme.prism.assistant.core.EventsCard
 import at.quickme.prism.assistant.core.Lookup
+import at.quickme.prism.assistant.core.MediaPick
 import at.quickme.prism.assistant.core.MessageCard
+import at.quickme.prism.assistant.core.OwnerTap
 import at.quickme.prism.assistant.core.PhoneNumbers
 import at.quickme.prism.assistant.core.ScreenshotCard
 import at.quickme.prism.assistant.core.SettingCard
@@ -61,9 +71,11 @@ import at.quickme.prism.assistant.core.ThreadListCard
 import at.quickme.prism.assistant.core.ThreadMessage
 import at.quickme.prism.assistant.core.TimerCard
 import at.quickme.prism.assistant.core.ToolArgumentException
+import at.quickme.prism.assistant.core.Volume
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.Weather
 import at.quickme.prism.assistant.core.formatDuration
+import at.quickme.prism.assistant.core.texts
 import at.quickme.prism.shell.Shell
 import java.net.URLEncoder
 import java.text.DateFormat
@@ -99,6 +111,31 @@ internal object Grants {
         if (still.isNotEmpty()) {
             throw IllegalStateException("Prism may not ${still.joinToString(" or ") { it.substringAfterLast('.').lowercase().replace('_', ' ') }} on this phone")
         }
+    }
+}
+
+/**
+ * Who has a tool act: the model in a turn, with the owner's tap on a surface
+ * that started the turn if one did ([turn]), or the owner by hand on a card
+ * ([BY_HAND]). During a call the model's call_phone and media_control's play,
+ * next and previous need that tap (CallGuard); one tap confirms one action.
+ */
+internal class TurnGuard private constructor(private var tap: OwnerTap?, private val byHand: Boolean) {
+    /** Goes ahead, or throws what the model must do first. */
+    @Synchronized
+    fun allow(c: Context, tool: String, args: Map<String, String>) {
+        if (byHand) return
+        when (val v = CallGuard.check(tool, args, AudioContext.now(c), tap)) {
+            CallGuard.Verdict.Free -> Unit
+            CallGuard.Verdict.Confirmed -> tap = null
+            is CallGuard.Verdict.Ask -> throw ToolArgumentException(v.why)
+        }
+    }
+
+    companion object {
+        fun turn(tap: OwnerTap?) = TurnGuard(tap, byHand = false)
+
+        val BY_HAND: TurnGuard get() = TurnGuard(null, byHand = true)
     }
 }
 
@@ -219,8 +256,8 @@ private suspend fun placeName(c: Context, l: Location): String = withContext(Dis
     }.getOrNull() ?: "Here"
 }
 
-/** The tools that act on this phone; [capture] takes screenshots. */
-internal fun phoneTools(c: Context, capture: ScreenCapture): List<AssistantTool> {
+/** The tools that act on this phone; [capture] takes screenshots, [guard] minds the owner's call. */
+internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): List<AssistantTool> {
     val contacts = Contacts(c)
     return listOf(
         object : AssistantTool(
@@ -258,10 +295,11 @@ internal fun phoneTools(c: Context, capture: ScreenCapture): List<AssistantTool>
         },
         object : AssistantTool(
             Tools.CALL,
-            "Place a phone call right away (no confirmation). `to` is a phone number or a contact's name.",
+            "Place a phone call right away (no confirmation; during a call only after the owner's tap on a confirmation, as the tool then says). `to` is a phone number or a contact's name.",
             required = listOf(stringParam("to", "A phone number, or a contact's name")),
         ) {
             override suspend fun run(args: Args): ToolOutput {
+                guard.allow(c, Tools.CALL, args.json.texts())
                 Grants.require(c, Manifest.permission.CALL_PHONE)
                 val (name, number) = withContext(Dispatchers.IO) { contacts.resolve(args.string("to")) }
                 c.launch(Intent(Intent.ACTION_CALL, Uri.fromParts("tel", number, null)))
@@ -381,31 +419,22 @@ internal fun phoneTools(c: Context, capture: ScreenCapture): List<AssistantTool>
         },
         object : AssistantTool(
             Tools.MEDIA,
-            "Control what is playing (music, podcasts, videos).",
-            required = listOf(choiceParam("action", "What to do", "play", "pause", "toggle", "next", "previous", "stop")),
+            "Control what is playing (music, podcasts, videos), in the app that plays now or in the one named; \"status\" says what plays where, " +
+                "cast to another device too. During a call, play, next, previous and toggle need the owner's tap on a confirmation first, as the tool then says.",
+            required = listOf(choiceParam("action", "What to do", *MEDIA_ACTIONS.toTypedArray())),
+            optional = listOf(stringParam("app", "The app to control, by name (\"Spotify\"); left out: what plays now")),
         ) {
-            override suspend fun run(args: Args): ToolOutput {
-                val action = args.choice("action", listOf("play", "pause", "toggle", "next", "previous", "stop"))
-                val key = when (action) {
-                    "play" -> KeyEvent.KEYCODE_MEDIA_PLAY
-                    "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
-                    "toggle" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
-                    "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
-                    "previous" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
-                    else -> KeyEvent.KEYCODE_MEDIA_STOP
-                }
-                val audio = c.getSystemService(AudioManager::class.java)
-                audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key))
-                audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
-                val said = mapOf("play" to "Playing", "pause" to "Paused", "toggle" to "Play/pause", "next" to "Next track", "previous" to "Previous track", "stop" to "Stopped")[action]!!
-                return ToolOutput("$said.", SettingCard("media", "Media", said, on = action == "play"))
-            }
+            override suspend fun run(args: Args): ToolOutput = media(c, args, guard)
         },
         object : AssistantTool(
             Tools.VOLUME,
             "Set a volume: to a level in percent, or one step up or down, or mute or unmute it.",
-            required = listOf(choiceParam("stream", "Which volume", "media", "ring", "notification", "alarm", "call")),
-            optional = listOf(intParam("percent", "The level, 0 to 100"), choiceParam("change", "Instead of a level", "up", "down", "mute", "unmute")),
+            optional = listOf(
+                choiceParam("stream", "Which volume (cast: what an app casts to another device); left out: the call's during a call, the ringer's while one rings, else media", *VOLUME_STREAMS.toTypedArray()),
+                intParam("percent", "The level, 0 to 100"),
+                choiceParam("change", "Instead of a level", "up", "down", "mute", "unmute"),
+                stringParam("app", "For cast: the app that casts, when more than one does"),
+            ),
         ) {
             override suspend fun run(args: Args): ToolOutput = setVolume(c, args)
         },
@@ -555,8 +584,101 @@ private fun launcherApps(c: Context): List<Pair<String, String>> {
         .distinctBy { it.second }
 }
 
-private fun setVolume(c: Context, args: Args): ToolOutput {
-    val stream = args.choice("stream", listOf("media", "ring", "notification", "alarm", "call"))
+private val MEDIA_ACTIONS = listOf("play", "pause", "toggle", "next", "previous", "stop", "status")
+private val VOLUME_STREAMS = listOf("media", "ring", "notification", "alarm", "call", "cast")
+
+/**
+ * media_control: in the app named, through its media session (which Prism
+ * reads with its notification listener: MediaSessions.kt); otherwise with
+ * media keys, which Android hands to the app that played last. What starts
+ * sound waits until the overlay let go of its audio focus (AssistFocus).
+ */
+private fun media(c: Context, args: Args, guard: TurnGuard): ToolOutput {
+    val action = args.choice("action", MEDIA_ACTIONS)
+    val app = args.optString("app")?.takeIf { it.isNotBlank() }
+    if (action == "status") {
+        if (!MediaSessions.readable(c)) throw IllegalStateException("Prism can't see what other apps play: its notification listener isn't allowed yet")
+        val sessions = MediaSessions.list(c).map { it.info }
+        val text = MediaPick.list(if (app == null) sessions else sessions.filter { MediaPick.pick(listOf(it), app) != null })
+        return ToolOutput(text)
+    }
+    guard.allow(c, Tools.MEDIA, args.json.texts())
+    val said = mapOf("play" to "Playing", "pause" to "Paused", "toggle" to "Play/pause", "next" to "Next track", "previous" to "Previous track", "stop" to "Stopped")[action]!!
+    if (app != null) {
+        if (!MediaSessions.readable(c)) throw IllegalStateException("Prism can't reach $app's playback: its notification listener isn't allowed yet")
+        val sessions = MediaSessions.list(c)
+        val info = MediaPick.pick(sessions.map { it.info }, app)
+            ?: throw ToolArgumentException("$app has no media session now. " + MediaPick.list(sessions.map { it.info }))
+        val controls = sessions.first { it.info == info }.controller.transportControls
+        val act: () -> Unit = when (action) {
+            "play" -> controls::play
+            "pause" -> controls::pause
+            "toggle" -> if (info.playing) controls::pause else controls::play
+            "next" -> controls::skipToNext
+            "previous" -> controls::skipToPrevious
+            else -> controls::stop
+        }
+        val starts = action in CallGuard.MEDIA_STARTS && !(action == "toggle" && info.playing)
+        if (starts) AssistFocus.afterRelease(act) else act()
+        val done = if (action == "toggle") (if (info.playing) "Paused" else "Playing") else said
+        return ToolOutput("$done: ${info.app}.", SettingCard("media", info.app, done, on = done == "Playing"))
+    }
+    val key = when (action) {
+        "play" -> KeyEvent.KEYCODE_MEDIA_PLAY
+        "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+        "toggle" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+        "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
+        "previous" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+        else -> KeyEvent.KEYCODE_MEDIA_STOP
+    }
+    val audio = c.getSystemService(AudioManager::class.java)
+    val press = {
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key))
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
+    }
+    if (action in CallGuard.MEDIA_STARTS) AssistFocus.afterRelease(press) else press()
+    return ToolOutput("$said.", SettingCard("media", "Media", said, on = action == "play"))
+}
+
+/**
+ * set_volume for what an app casts (remote playback): the receiver's volume,
+ * through the app's media session. Android applies it asynchronously, so the
+ * level is read back a moment later.
+ */
+private suspend fun setCastVolume(c: Context, args: Args, percent: Int?, change: String?): ToolOutput {
+    if (!MediaSessions.readable(c)) throw IllegalStateException("Prism can't reach a cast: its notification listener isn't allowed yet")
+    val sessions = MediaSessions.list(c)
+    val app = args.optString("app")?.takeIf { it.isNotBlank() }
+    val info = MediaPick.pick(sessions.map { it.info }, app, remote = true)
+        ?: throw ToolArgumentException("Nothing is cast${app?.let { " from $it" }.orEmpty()} now. " + MediaPick.list(sessions.map { it.info }))
+    val controller = sessions.first { it.info == info }.controller
+    val pi = controller.playbackInfo
+    if (pi.volumeControl == android.media.VolumeProvider.VOLUME_CONTROL_FIXED) {
+        throw IllegalStateException("${info.app}'s cast has a fixed volume; set it on the device it plays on")
+    }
+    val max = pi.maxVolume
+    val before = pi.currentVolume
+    val target = percent?.let { Volume.index(it, 0, max) }
+    when {
+        target != null -> controller.setVolumeTo(target, 0)
+        change == "mute" -> controller.adjustVolume(AudioManager.ADJUST_MUTE, 0)
+        change == "unmute" -> controller.adjustVolume(AudioManager.ADJUST_UNMUTE, 0)
+        else -> controller.adjustVolume(if (change == "up") AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER, 0)
+    }
+    kotlinx.coroutines.delay(400)
+    val now = controller.playbackInfo.currentVolume
+    val level = Volume.percent(now, 0, max)
+    val stream = "${info.app} cast"
+    val text = when (change) {
+        "mute" -> if (now == 0) "The $stream volume is off." else "The $stream's receiver didn't mute; it is at $level%."
+        "unmute" -> if (now > 0) "The $stream volume is on, at $level%." else "The $stream volume is still off."
+        else -> Volume.said(stream, before, now, 0, max, target = target, change = change)
+    }
+    return ToolOutput(text, SettingCard("volume", "${info.app} (cast)", if (now == 0) "Off" else "$level%", on = now > 0))
+}
+
+private suspend fun setVolume(c: Context, args: Args): ToolOutput {
+    val stream = CallGuard.volumeStream(args.optChoice("stream", VOLUME_STREAMS), AudioContext.now(c))
     val type = when (stream) {
         "media" -> AudioManager.STREAM_MUSIC
         "ring" -> AudioManager.STREAM_RING
@@ -567,15 +689,16 @@ private fun setVolume(c: Context, args: Args): ToolOutput {
     val percent = args.optInt("percent")
     val change = args.optChoice("change", listOf("up", "down", "mute", "unmute"))
     if (percent == null && change == null) throw ToolArgumentException("give \"percent\" or \"change\"")
+    if (percent != null && percent !in 0..100) throw ToolArgumentException("percent is 0 to 100")
+    if (stream == "cast") return setCastVolume(c, args, percent, change)
     val audio = c.getSystemService(AudioManager::class.java)
     val max = audio.getStreamMaxVolume(type)
     val min = audio.getStreamMinVolume(type)
+    val before = audio.getStreamVolume(type)
+    val target = percent?.let { Volume.index(it, min, max) }
     try {
         when {
-            percent != null -> {
-                if (percent !in 0..100) throw ToolArgumentException("percent is 0 to 100")
-                audio.setStreamVolume(type, (min + (max - min) * percent / 100.0).toInt().coerceIn(min, max), AudioManager.FLAG_SHOW_UI)
-            }
+            target != null -> audio.setStreamVolume(type, target, AudioManager.FLAG_SHOW_UI)
             change == "mute" -> audio.adjustStreamVolume(type, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
             change == "unmute" -> audio.adjustStreamVolume(type, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
             else -> audio.adjustStreamVolume(type, if (change == "up") AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
@@ -583,9 +706,17 @@ private fun setVolume(c: Context, args: Args): ToolOutput {
     } catch (e: SecurityException) {
         throw IllegalStateException("Android doesn't let Prism change the $stream volume now (Do Not Disturb?)")
     }
+    // What Android did, not what was asked: it may ignore the change (Do
+    // Not Disturb, a call, an app in the background since Android 17).
     val now = audio.getStreamVolume(type)
-    val level = if (max > min) (now - min) * 100 / (max - min) else 0
-    return ToolOutput("The $stream volume is at $level%.", SettingCard("volume", "${stream.replaceFirstChar { it.uppercase() }} volume", "$level%", on = now > min))
+    val level = Volume.percent(now, min, max)
+    val muted = audio.isStreamMute(type)
+    val text = when (change) {
+        "mute" -> if (muted) "The $stream volume is muted." else "Android didn't mute the $stream volume; it is at $level%."
+        "unmute" -> if (!muted) "The $stream volume is on, at $level%." else "Android kept the $stream volume muted."
+        else -> Volume.said(stream, before, now, min, max, target = target, change = change)
+    }
+    return ToolOutput(text, SettingCard("volume", "${stream.replaceFirstChar { it.uppercase() }} volume", if (muted) "Muted" else "$level%", on = now > min && !muted))
 }
 
 private suspend fun setDnd(c: Context, on: Boolean) {

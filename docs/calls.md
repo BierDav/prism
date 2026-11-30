@@ -28,9 +28,10 @@ It runs the call bridge as the shell user instead, which holds
 (`READ_PHONE_STATE`, `READ_CALL_LOG`, `READ_CONTACTS`, `ANSWER_PHONE_CALLS`,
 `MODIFY_PHONE_STATE`), like the hotspot tool (docs/hotspot.md).
 
-- **Phone, Prism's process**: `Calls.kt` follows the call state
-  (`TelephonyCallback`, `READ_PHONE_STATE`). When a call starts ringing or
-  is placed, and the setting `call_mac` names a Mac, it starts the bridge
+- **Phone, Prism's process**: `Calls.kt` follows the call state through
+  the `PHONE_STATE` broadcast (`READ_PHONE_STATE`), which comes for a call
+  on any SIM; a `TelephonyCallback` would see only its own subscription's.
+  When a call starts ringing or is placed, and the setting `call_mac` names a Mac, it starts the bridge
   through the shell server and waits for it.
 - **Phone, the bridge** (`shell/CallBridge.kt`, `app_process` as uid 2000):
   lives as long as the call. It connects to the Mac, tells it the call's
@@ -250,3 +251,7 @@ connects again with empty buffers.
 When the call ends the phone sends `"state": "ended"` and leaves the link
 open: closing it could drop what's still on the way. The Mac closes the
 link once it has `ended`, and the phone exits then, or after 3 s.
+
+While the call is on the Mac the bridge sets the audio mode to
+`MODE_CALL_REDIRECT`, which the assistant reads as a call elsewhere: it
+still minds the call (docs/assistant-audio.md).
