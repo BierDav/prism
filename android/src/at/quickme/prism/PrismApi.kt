@@ -249,8 +249,13 @@ object PrismApi {
      * (PrismPush), which would otherwise keep it open while they come.
      */
     suspend fun <T> ifOpen(c: Context, block: suspend PrismClient.() -> T): T? {
-        if (opened == null) return null
-        return withContext(Dispatchers.IO) { client(c.applicationContext, 20).block() }
+        if (Sample.on(c)) return withContext(Dispatchers.IO) { Sample.client.block() }
+        // The replica open now, not one opened again for this.
+        val replica = opened?.second ?: return null
+        val app = c.applicationContext
+        return withContext(Dispatchers.IO) {
+            replica.client(Settings.deviceName(app), waitSeconds = 20, prismUrl = Settings.prismUrl(app)).block()
+        }
     }
 
     /**

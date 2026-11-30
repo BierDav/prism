@@ -237,6 +237,8 @@ class WatchAgentActivity : ComponentActivity() {
             phase = Phase.IDLE
             notice = r.error
             steps(r)
+            // Refused for good: a retry is a new request.
+            if (r.error != null && !r.retry) sent = null
             if (r.error == null) {
                 draft = ""
                 sent = null
@@ -270,7 +272,9 @@ class WatchAgentActivity : ComponentActivity() {
                 delay(at)
                 while (true) {
                     refresh()
-                    if ((fetched ?: listed())?.active != true) break
+                    // A failed fetch doesn't make an agent the list says works look done.
+                    val now = if (problem == null) fetched ?: listed() else listed() ?: fetched
+                    if (now?.active != true) break
                     delay(REFRESH_MS)
                 }
             }
