@@ -36,7 +36,9 @@ object Http {
             headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
             if (body != null) {
                 c.doOutput = true
-                c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                if (headers.keys.none { it.equals("Content-Type", ignoreCase = true) }) {
+                    c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
                 c.outputStream.use { it.write(body.toByteArray()) }
             }
             val status = c.responseCode
@@ -49,6 +51,10 @@ object Http {
     }
 
     suspend fun get(url: String, headers: Map<String, String> = emptyMap()) = request("GET", url, null, headers)
+
+    /** POSTs [form] (application/x-www-form-urlencoded: OAuth's token endpoints, Moodle's web services). */
+    suspend fun postForm(url: String, form: String, headers: Map<String, String> = emptyMap()) =
+        request("POST", url, form, headers + ("Content-Type" to "application/x-www-form-urlencoded"))
 }
 
 /** Open-Meteo's weather (no key) for a named place or coordinates. */

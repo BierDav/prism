@@ -55,6 +55,11 @@ object Tools {
     const val TEST_SUBSCRIPTION = "test_subscription"
     const val CREATE_SUBSCRIPTION = "create_subscription"
     const val DELETE_SUBSCRIPTION = "delete_subscription"
+    const val MOODLE_UPCOMING = "moodle_upcoming"
+    const val MOODLE_COURSES = "moodle_courses"
+    const val MOODLE_COURSE_CONTENTS = "moodle_course_contents"
+    const val MOODLE_GRADES = "moodle_grades"
+    const val MOODLE_CALL = "moodle_call"
 
     /** What the transcript says while [tool] runs with [args]. */
     fun label(tool: String, args: JsonObject = JsonObject(emptyMap())): String {
@@ -104,6 +109,11 @@ object Tools {
             TEST_SUBSCRIPTION -> "Trying the script"
             CREATE_SUBSCRIPTION -> s("title")?.let { "Subscribing: $it" } ?: "Setting up the subscription"
             DELETE_SUBSCRIPTION -> "Deleting the subscription"
+            MOODLE_UPCOMING -> "Checking what's due on Moodle"
+            MOODLE_COURSES -> "Looking at your Moodle courses"
+            MOODLE_COURSE_CONTENTS -> s("course")?.let { "Opening $it on Moodle" } ?: "Opening the course"
+            MOODLE_GRADES -> s("course")?.let { "Checking grades in $it" } ?: "Checking your grades"
+            MOODLE_CALL -> "Asking Moodle"
             else -> tool.replace('_', ' ')
         }
     }
