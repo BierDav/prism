@@ -53,6 +53,7 @@ class PushService : Service() {
         BackgroundPolicy.applyAsync(this)
         Hotspot.apply(this)
         Calls.watch(this)
+        AudioContext.start(this)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -128,6 +129,8 @@ class PushService : Service() {
             Hotspot.apply(this)
             // Calls on the Mac (docs/calls.md).
             Calls.watch(this)
+            // The calls and audio the assistant minds (AudioContext.kt).
+            AudioContext.start(this)
             // The Google Messages bridge's phone side (docs/gmessages-bridge.md).
             Gmessages.start(this)
         }
