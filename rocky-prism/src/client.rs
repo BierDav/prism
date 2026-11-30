@@ -215,7 +215,11 @@ impl PrismClient {
                 database
             }
         };
-        Ok(Self {
+        Ok(Self::from_database(db))
+    }
+
+    fn from_database(db: Database) -> Self {
+        Self {
             db: Arc::new(db),
             alerts_lock: tokio::sync::Mutex::new(()),
             events_lock: tokio::sync::Mutex::new(()),
@@ -224,7 +228,73 @@ impl PrismClient {
             placement_usage_changed: tokio::sync::watch::channel(()).0,
             assistant_lock: tokio::sync::Mutex::new(()),
             publications_lock: tokio::sync::Mutex::new(()),
-        })
+        }
+    }
+
+    /// Starts linking a new device of the owner at `directory` (empty) to the
+    /// owner's existing device at `contact`: the owner's person key is copied
+    /// from `identity` (another device's directory, `prism-identity.key`)
+    /// first, so the new device acts as the owner, with the issuing authority,
+    /// once linked. The existing device approves it ([`PrismClient::approve_link`])
+    /// with the code [`OwnerLink::code`] shows; [`OwnerLink::confirm`] then
+    /// opens it. For moving the owner's worker to a new replica file.
+    pub async fn link_owner(
+        directory: String,
+        identity: &Path,
+        contact: &str,
+        network: Network,
+    ) -> Result<OwnerLink, PrismError> {
+        let dir_path = Path::new(&directory);
+        if !dir_is_empty(&directory) {
+            return Err(PrismError::InvalidInput(format!(
+                "{directory} is not empty; a new owner device links into an empty directory"
+            )));
+        }
+        let key = load_identity(identity)?.ok_or_else(|| {
+            PrismError::InvalidInput(format!("{} holds no person key", identity.display()))
+        })?;
+        save_identity(dir_path, &key)?;
+        let schema = prism_schema()?;
+        let config = Configuration::new(&directory, &schema)
+            .map_err(storage_err)?
+            .network(network)
+            .identity(key);
+        let pending = config.link(contact.trim()).await.map_err(storage_err)?;
+        Ok(OwnerLink { pending })
+    }
+
+    /// The link requests of new devices of this device's person, for
+    /// [`PrismClient::approve_link`].
+    pub async fn link_requests(&self) -> Result<Vec<LinkRequestView>, PrismError> {
+        let requests = self.db.link_requests().await.map_err(storage_err)?;
+        Ok(requests
+            .into_iter()
+            .map(|r| LinkRequestView {
+                device: r.device.to_string(),
+                code: r.code.to_string(),
+                received: r.received.unix_micros().div_euclid(1_000_000),
+                approved: r.approved,
+            })
+            .collect())
+    }
+
+    /// Approves the link request of `device` (hex) whose code is `code`, as
+    /// the new device shows it.
+    pub async fn approve_link(&self, device: &str, code: &str) -> Result<(), PrismError> {
+        let key: rocky_sdk::PublicKey = device
+            .trim()
+            .parse()
+            .map_err(|_| PrismError::InvalidInput(format!("{device:?} is not a node key")))?;
+        let code: rocky_sdk::LinkCode = code
+            .parse()
+            .map_err(|_| PrismError::InvalidInput(format!("{code:?} is not a link code")))?;
+        self.db
+            .approve_link(rocky_sdk::DeviceId::new(key), &code)
+            .await
+            .map_err(|err| match err.kind() {
+                rocky_sdk::ErrorKind::Link(_) => PrismError::InvalidInput(err.to_string()),
+                _ => storage_err(err),
+            })
     }
 
     /// Issues an invitation code that lets a new device join this database
@@ -273,8 +343,10 @@ impl PrismClient {
     }
 
     /// Adds the peers this device syncs with, as peer contacts. A contact
-    /// naming this device is skipped, so every worker can get the same list.
-    /// Returns how many were added.
+    /// naming this device is skipped, so every worker can get the same list,
+    /// and so is one naming a device that was unlinked (a replaced worker's
+    /// old node, still in a list set at enrollment): Rocky refuses it, and it
+    /// must not keep the replica from opening. Returns how many were added.
     pub async fn add_peers(&self, contacts: Vec<String>) -> Result<u32, PrismError> {
         let own = serde_json::to_value(self.own_node().await?).map_err(storage_err)?;
         let mut added = 0;
@@ -284,12 +356,15 @@ impl PrismClient {
                 Ok(_) => {}
                 Err(err) => return Err(err),
             }
-            if let Err(err) = self.db.add_peer(contact.trim()).await {
-                return Err(PrismError::InvalidInput(format!(
-                    "could not add a peer: {err}"
-                )));
+            match self.db.add_peer(contact.trim()).await {
+                Ok(_) => added += 1,
+                Err(err) if err.to_string().contains(REVOKED_CONTACT) => {}
+                Err(err) => {
+                    return Err(PrismError::InvalidInput(format!(
+                        "could not add a peer: {err}"
+                    )));
+                }
             }
-            added += 1;
         }
         Ok(added)
     }
@@ -2676,6 +2751,62 @@ fn same_threads(a: &[StoredThread], b: &[StoredThread]) -> bool {
     b.sort();
     a == b
 }
+
+/// A new owner device waiting for the existing one to approve it
+/// ([`PrismClient::link_owner`]).
+pub struct OwnerLink {
+    pending: rocky_sdk::PendingLink,
+}
+
+impl OwnerLink {
+    /// The new device's node key, hex.
+    pub fn device(&self) -> String {
+        self.pending.device().to_string()
+    }
+
+    /// The code the existing device must see in its link requests.
+    pub fn code(&self) -> String {
+        self.pending.code().to_string()
+    }
+
+    /// Opens the new device once the existing one approved it; waits up to
+    /// `wait` for that, asking again every second.
+    pub async fn confirm(&self, wait: std::time::Duration) -> Result<PrismClient, PrismError> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match self.pending.confirm().await {
+                Ok(db) => {
+                    db.set_sync(SyncMode::Live).await.map_err(storage_err)?;
+                    return Ok(PrismClient::from_database(db));
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        rocky_sdk::ErrorKind::Link(rocky_sdk::LinkError::NotApproved)
+                    ) && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                Err(err) => return Err(storage_err(err)),
+            }
+        }
+    }
+}
+
+/// A link request as [`PrismClient::link_requests`] lists it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct LinkRequestView {
+    /// The new device's node key, hex.
+    pub device: String,
+    pub code: String,
+    /// Unix seconds.
+    pub received: i64,
+    pub approved: bool,
+}
+
+/// How Rocky refuses a peer contact for a device that was unlinked
+/// (`Settings::add_peer`, `Node::add_peer`); it has no error kind of its own.
+const REVOKED_CONTACT: &str = "the contact names a revoked device";
 
 /// Whether Rocky refused the call because this device lacks the right, as
 /// `people` and `unlink` do on a device that is not an admin or the issuer.
