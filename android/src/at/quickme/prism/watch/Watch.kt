@@ -225,11 +225,17 @@ data class AgentStep(
     val failed: Boolean = false,
 )
 
-/** The phone's answer to [AgentRequest] [id]: [error] null when it went; the agent as it is now, and its steps. */
+/**
+ * The phone's answer to [AgentRequest] [id]: [error] null when it went; the
+ * agent as it is now, and its steps. [retry]: with an error, whether it may
+ * have gone all the same, so a retry sends the same [id] (the workers do it
+ * once); without, the workers said no, and a retry is a new request.
+ */
 @Serializable
 data class AgentReply(
     val id: String,
     val error: String? = null,
+    val retry: Boolean = false,
     val agent: WatchAgent? = null,
     val steps: List<AgentStep> = emptyList(),
 )

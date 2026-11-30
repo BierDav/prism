@@ -280,9 +280,9 @@ object WatchSide {
         try {
             val r = AgentRequest(id, agent, action, text)
             if (!send(c, Watch.AGENT, WireJson.encodeToString(AgentRequest.serializer(), r).toByteArray())) {
-                return AgentReply(id, "The phone isn't connected.")
+                return AgentReply(id, "The phone isn't connected.", retry = true)
             }
-            return withTimeoutOrNull(ANSWER_TIMEOUT_MS) { reply.await() } ?: AgentReply(id, "The phone didn't answer in time.")
+            return withTimeoutOrNull(ANSWER_TIMEOUT_MS) { reply.await() } ?: AgentReply(id, "The phone didn't answer in time.", retry = true)
         } finally {
             agentReplies.remove(id, reply)
         }

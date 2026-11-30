@@ -54,8 +54,10 @@ object PhoneHub {
     /** The agents as last read, and as last written for the watch. */
     @Volatile private var agentRows: List<Agent>? = null
     @Volatile private var agents: AgentList? = null
+    /** The write under way, which writes again while requests come; one at a time, never cut short. */
     private var publishingAgents: Job? = null
-    /** How the pending write gets the agents: the most any request since the last write asked for. */
+    /** Whether a request came since the last write began, and how it gets the agents: the most any asked for. */
+    private var agentsWanted = false
     private var agentsRead = Read.NONE
 
     /** Where a write of the agents gets them. */
@@ -139,13 +141,24 @@ object PhoneHub {
     @Synchronized
     private fun publishAgentsSoon(app: Context, read: Read) {
         if (read > agentsRead) agentsRead = read
-        publishingAgents?.cancel()
+        agentsWanted = true
+        // A write under way writes again after it: a Data Layer write cut short would still land, after its successor.
+        if (publishingAgents != null) return
         publishingAgents = scope.launch {
             delay(PUBLISH_AFTER_MS)
-            publishAgents(app, synchronized(this@PhoneHub) { agentsRead })
-            // Not when cancelled: the next write reads as this one would have.
-            synchronized(this@PhoneHub) { agentsRead = Read.NONE }
+            while (true) publishAgents(app, nextAgentsRead() ?: break)
         }
+    }
+
+    /** What the next write reads, or null (and no write under way) when nothing asked since the last. */
+    @Synchronized
+    private fun nextAgentsRead(): Read? {
+        if (!agentsWanted) {
+            publishingAgents = null
+            return null
+        }
+        agentsWanted = false
+        return agentsRead.also { agentsRead = Read.NONE }
     }
 
     /** Writes the agents for the watch when they differ from what it has: waiting while a question of theirs is open. */
@@ -335,7 +348,10 @@ object PhoneHub {
                 else -> return AgentReply(r.id, "The phone doesn't know \"${r.action}\".")
             }
         } catch (e: PrismError) {
-            return AgentReply(r.id, e.message ?: "The workers refused it.")
+            // The replica couldn't take it (busy, failed): it may go again as the same request. Else the
+            // workers' answer, which the same request id would only read again.
+            val uncertain = e.code == "unavailable" || e.code == "busy"
+            return AgentReply(r.id, e.message ?: "The workers refused it.", retry = uncertain)
         }
         if (r.action != "activity") publishAgentsSoon(app, Read.OPEN)
         return try {
