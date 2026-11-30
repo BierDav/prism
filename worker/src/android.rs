@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 pub const MAX_ANDROID_APK_BYTES: u64 = 200 << 20;
 const DEFAULT_ANDROID_PACKAGE: &str = "at.quickme.prism";
@@ -113,8 +113,12 @@ pub async fn open_local_apk(data_dir: &Path, rel: &AndroidReleaseRow) -> Option<
     (len == rel.size as u64).then_some(file)
 }
 
-/// A file as a response body, read in chunks.
-pub fn file_body(file: tokio::fs::File) -> Body {
+/// A file (or a slice of one, see `ranged_response`) as a response body,
+/// read in chunks.
+pub fn file_body<R>(file: R) -> Body
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
     let stream = futures_util::stream::unfold(Some(file), |file| async move {
         let mut file = file?;
         let mut buf = vec![0u8; READ_CHUNK];
@@ -161,7 +165,13 @@ pub async fn get_release(
     }
 }
 
-/// `GET /v1/android/release.apk`: the published APK.
+/// `GET /v1/android/release.apk`: the published APK, whole or a byte range of
+/// it. A device updates incrementally: it reads the new APK's zip central
+/// directory, copies the entries it already has from its installed APK and
+/// fetches only the ranges it lacks, then checks the whole file's SHA-256
+/// against the release row. `?versionCode=N` pins the request to the version
+/// the device expects: if another one is published by now, it answers 409 and
+/// the device starts over.
 pub async fn get_release_apk(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -175,6 +185,19 @@ pub async fn get_release_apk(
         Ok(rel) => rel,
         Err(resp) => return resp,
     };
+    if let Some(raw) = q.get("versionCode") {
+        match raw.parse::<i64>() {
+            Ok(code) if code == rel.version_code => {}
+            Ok(_) => {
+                return error(
+                    StatusCode::CONFLICT,
+                    format!("Version {} is published now.", rel.version_code),
+                    "conflict",
+                );
+            }
+            Err(_) => return invalid("versionCode must be an integer."),
+        }
+    }
     let file = match open_local_apk(&state.data_dir, &rel).await {
         Some(file) => Some(file),
         // Uploaded to another worker: fetch it from there once, unless this
@@ -200,7 +223,103 @@ pub async fn get_release_apk(
             "not_found",
         );
     };
-    apk_response(&rel, file)
+    // A peer fetch copies the whole file; it never asks for a range.
+    if headers.contains_key(PEER_FETCH_HEADER) {
+        return apk_response(&rel, file);
+    }
+    match requested_range(&headers, &rel) {
+        Range::Whole => apk_response(&rel, file),
+        Range::Slice { start, end } => ranged_response(&rel, file, start, end).await,
+        Range::Unsatisfiable => (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [
+                (header::CONTENT_RANGE, format!("bytes */{}", rel.size)),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+            ],
+        )
+            .into_response(),
+    }
+}
+
+/// What a request's `Range` asks of the APK.
+#[derive(Debug, PartialEq)]
+enum Range {
+    /// No range, or one this worker answers with the whole file.
+    Whole,
+    /// Bytes `start..=end`, both within the file.
+    Slice { start: u64, end: u64 },
+    /// A malformed byte range, or one that starts past the end.
+    Unsatisfiable,
+}
+
+/// Parses a single `Range: bytes=a-b`, `bytes=a-` or `bytes=-n` against the
+/// release. The device asks for one range per request, so a request for
+/// several (`bytes=0-1,5-6`) gets the whole file with 200, which RFC 9110
+/// allows a server to do instead of a multipart answer. So does a range in a
+/// unit other than bytes, which the RFC says to ignore, and a range sent with
+/// an `If-Range` that doesn't name this version's ETag (its SHA-256): the
+/// file changed since the device read the rest of it.
+fn requested_range(headers: &HeaderMap, rel: &AndroidReleaseRow) -> Range {
+    let Some(value) = headers.get(header::RANGE) else {
+        return Range::Whole;
+    };
+    if let Some(if_range) = headers.get(header::IF_RANGE)
+        && if_range.as_bytes() != etag(rel).as_bytes()
+    {
+        return Range::Whole;
+    }
+    let Ok(value) = value.to_str() else {
+        return Range::Unsatisfiable;
+    };
+    let Some((unit, spec)) = value.trim().split_once('=') else {
+        return Range::Unsatisfiable;
+    };
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return Range::Whole;
+    }
+    if spec.contains(',') {
+        return Range::Whole;
+    }
+    let Some((first, last)) = spec.trim().split_once('-') else {
+        return Range::Unsatisfiable;
+    };
+    let size = rel.size as u64;
+    let number = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
+    };
+    let (first, last) = (first.trim(), last.trim());
+    let (start, end) = if first.is_empty() {
+        // `bytes=-n`: the last n bytes, all of them if the file is shorter.
+        match number(last) {
+            Some(n) if n > 0 && size > 0 => (size.saturating_sub(n), size - 1),
+            _ => return Range::Unsatisfiable,
+        }
+    } else {
+        let Some(start) = number(first) else {
+            return Range::Unsatisfiable;
+        };
+        let end = if last.is_empty() {
+            u64::MAX
+        } else {
+            match number(last) {
+                Some(end) if end >= start => end,
+                _ => return Range::Unsatisfiable,
+            }
+        };
+        (start, end.min(size.saturating_sub(1)))
+    };
+    if start >= size {
+        return Range::Unsatisfiable;
+    }
+    Range::Slice { start, end }
+}
+
+/// The APK's ETag: its SHA-256, which names the content exactly.
+fn etag(rel: &AndroidReleaseRow) -> String {
+    format!("\"{}\"", rel.sha256)
 }
 
 const PEER_FETCH_HEADER: &str = "x-prism-peer-fetch";
@@ -285,26 +404,57 @@ async fn fetch_from_peer(
         .ok_or_else(|| "stored copy vanished".to_string())
 }
 
+/// The headers every answer with APK bytes carries, whole or a range.
+fn apk_headers(rel: &AndroidReleaseRow, length: u64) -> [(header::HeaderName, String); 7] {
+    [
+        (
+            header::CONTENT_TYPE,
+            "application/vnd.android.package-archive".to_string(),
+        ),
+        (header::CONTENT_LENGTH, length.to_string()),
+        (header::ACCEPT_RANGES, "bytes".to_string()),
+        (header::CACHE_CONTROL, "no-store".to_string()),
+        (header::ETAG, etag(rel)),
+        (
+            header::HeaderName::from_static("x-version-code"),
+            rel.version_code.to_string(),
+        ),
+        (
+            header::HeaderName::from_static("x-content-sha256"),
+            rel.sha256.clone(),
+        ),
+    ]
+}
+
 fn apk_response(rel: &AndroidReleaseRow, file: tokio::fs::File) -> Response {
     (
         StatusCode::OK,
-        [
-            (
-                header::CONTENT_TYPE,
-                "application/vnd.android.package-archive".to_string(),
-            ),
-            (header::CONTENT_LENGTH, rel.size.to_string()),
-            (header::CACHE_CONTROL, "no-store".to_string()),
-            (
-                header::HeaderName::from_static("x-version-code"),
-                rel.version_code.to_string(),
-            ),
-            (
-                header::HeaderName::from_static("x-content-sha256"),
-                rel.sha256.clone(),
-            ),
-        ],
+        apk_headers(rel, rel.size as u64),
         file_body(file),
+    )
+        .into_response()
+}
+
+/// Bytes `start..=end` of the APK with 206, streamed from the file like the
+/// whole of it.
+async fn ranged_response(
+    rel: &AndroidReleaseRow,
+    mut file: tokio::fs::File,
+    start: u64,
+    end: u64,
+) -> Response {
+    if let Err(err) = file.seek(std::io::SeekFrom::Start(start)).await {
+        return unavailable(err);
+    }
+    let length = end - start + 1;
+    (
+        StatusCode::PARTIAL_CONTENT,
+        apk_headers(rel, length),
+        [(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{}", rel.size),
+        )],
+        file_body(file.take(length)),
     )
         .into_response()
 }
@@ -620,6 +770,125 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    async fn get_with(
+        app: &axum::Router,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut req = Request::builder().uri(uri);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let res = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let (status, headers) = (res.status(), res.headers().clone());
+        let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+        (status, headers, body)
+    }
+
+    #[tokio::test]
+    async fn a_device_fetches_byte_ranges_of_the_published_apk() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(
+            PrismClient::open_or_create(dir.path().join("db").display().to_string(), None)
+                .await
+                .unwrap(),
+        );
+        let app = router(state(&client, &dir.path().join("data"), "prism-worker-0").await);
+        let v10 = apk("ten");
+        let size = v10.len();
+        let q = format!("versionCode=10&sha256={}", sha(&v10));
+        assert_eq!(
+            put(&app, "builder", &q, v10.clone(), None).await.0,
+            StatusCode::CREATED
+        );
+        let uri = "/v1/android/release.apk?versionCode=10";
+
+        let (status, headers, body) = get(&app, uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["accept-ranges"], "bytes");
+        assert_eq!(headers["content-length"], size.to_string());
+        assert_eq!(body, v10);
+
+        for (range, start, end) in [
+            ("bytes=100-199", 100, 199),
+            ("bytes=0-0", 0, 0),
+            // An end past the file is cut to it.
+            ("bytes=70000-999999999", 70000, size - 1),
+            ("bytes=70000-", 70000, size - 1),
+            ("bytes=-1000", size - 1000, size - 1),
+            ("bytes=-999999999", 0, size - 1),
+        ] {
+            let (status, headers, body) = get_with(&app, uri, &[("range", range)]).await;
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{range}");
+            assert_eq!(
+                headers["content-range"],
+                format!("bytes {start}-{end}/{size}"),
+                "{range}"
+            );
+            assert_eq!(headers["content-length"], (end - start + 1).to_string());
+            assert_eq!(headers["accept-ranges"], "bytes");
+            assert_eq!(headers["x-version-code"], "10");
+            assert_eq!(headers["x-content-sha256"], sha(&v10));
+            assert_eq!(headers["cache-control"], "no-store");
+            assert_eq!(
+                headers["content-type"],
+                "application/vnd.android.package-archive"
+            );
+            assert_eq!(body, &v10[start..=end], "{range}");
+        }
+
+        for range in [
+            format!("bytes={size}-"),
+            format!("bytes={size}-{}", size + 10),
+            "bytes=-0".to_string(),
+            "bytes=200-100".to_string(),
+            "bytes=abc".to_string(),
+            "bytes=1-x".to_string(),
+            "bytes".to_string(),
+        ] {
+            let (status, headers, _) = get_with(&app, uri, &[("range", &range)]).await;
+            assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE, "{range}");
+            assert_eq!(headers["content-range"], format!("bytes */{size}"));
+        }
+
+        // Several ranges, another unit, or an If-Range naming another
+        // version: the whole file.
+        for headers in [
+            &[("range", "bytes=0-1,5-6")][..],
+            &[("range", "items=0-1")][..],
+            &[("range", "bytes=0-1"), ("if-range", "\"0000\"")][..],
+        ] {
+            let (status, _, body) = get_with(&app, uri, headers).await;
+            assert_eq!(status, StatusCode::OK, "{headers:?}");
+            assert_eq!(body, v10);
+        }
+        let etag = format!("\"{}\"", sha(&v10));
+        let (status, headers, body) =
+            get_with(&app, uri, &[("range", "bytes=4-9"), ("if-range", &etag)]).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(headers["etag"], etag.as_str());
+        assert_eq!(body, &v10[4..=9]);
+
+        // A device that expects another version starts over.
+        for uri in [
+            "/v1/android/release.apk?versionCode=9",
+            "/v1/android/release.apk?versionCode=11",
+        ] {
+            let (status, _, body) = get_with(&app, uri, &[("range", "bytes=0-9")]).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{uri}");
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], "conflict");
+        }
+        let (status, _, _) = get(&app, "/v1/android/release.apk?versionCode=9").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _, _) = get(&app, "/v1/android/release.apk?versionCode=ten").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn a_worker_serves_an_apk_uploaded_to_another_worker() {
         let dir = tempfile::tempdir().unwrap();
@@ -645,6 +914,16 @@ mod tests {
             StatusCode::CREATED
         );
 
+        // The first request for a range fetches the whole APK from a, then
+        // answers the range from b's copy.
+        let (status, _, body) = get_with(
+            &b,
+            "/v1/android/release.apk?versionCode=10",
+            &[("range", "bytes=1000-1999")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body, &v10[1000..2000]);
         let (status, _, body) = get(&b, "/v1/android/release.apk").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, v10);
@@ -654,6 +933,16 @@ mod tests {
                 .join("b/android/at.quickme.prism/10.apk")
                 .exists()
         );
+
+        // A peer fetch always copies the whole file.
+        let (status, _, body) = get_with(
+            &a,
+            "/v1/android/release.apk",
+            &[(PEER_FETCH_HEADER, "1"), ("range", "bytes=0-9")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, v10);
 
         // A peer fetch is never forwarded again.
         std::fs::remove_file(dir.path().join("a/android/at.quickme.prism/10.apk")).unwrap();
