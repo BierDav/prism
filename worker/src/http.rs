@@ -195,6 +195,14 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/rocky/members", get(crate::admin::get_rocky_members))
         .route("/v1/rocky/unlink", post(crate::admin::post_rocky_unlink))
         .route(
+            "/v1/rocky/link-requests",
+            get(crate::admin::get_rocky_link_requests),
+        )
+        .route(
+            "/v1/rocky/approve-link",
+            post(crate::admin::post_rocky_approve_link),
+        )
+        .route(
             "/v1/placement/account-limits/{account}",
             put(crate::admin::put_account_limit).delete(crate::admin::delete_account_limit),
         )
