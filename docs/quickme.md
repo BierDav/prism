@@ -61,8 +61,8 @@ adds a mail account for each linked `gmail` and `microsoft` identity that
 |---|---|
 | `GET /v1/quickme` | `{"signedIn", "username", "email", "name", "identities": [{"target", "email", "name"}], "expiresAt", "error"}`, no tokens |
 | `PUT /v1/quickme/session` | body `{"refreshToken", "accessToken", "expiresIn", "idToken"}`; stores `quickme.session` (claims from the ID token) and a first `quickme.access` from the given access token, so the apps work before the leader's first refresh. Answers like `GET /v1/quickme` |
-| `DELETE /v1/quickme` | removes both settings and the mail accounts with `auth: "quickme"` |
-| `GET /v1/quickme/access-token` | `{"accessToken", "expiresAt"}` from `quickme.access`; 404 when signed out, 409 (`code: "expired"`) when it has expired |
+| `DELETE /v1/quickme` | removes both settings and the mail accounts with `auth: "quickme"`; answers like `GET /v1/quickme` |
+| `GET /v1/quickme/access-token` | `{"accessToken", "expiresAt"}` from `quickme.access`; 404 when signed out (also when QuickMe refused the session: `error` is set), 409 (`code: "expired"`) when it has expired |
 
 ## Mail accounts
 

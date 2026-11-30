@@ -22,6 +22,7 @@
 //! reachable but haven't finished them within [`IDEMPOTENT_WAIT`].
 
 use crate::{ReplicaError, now_unix, retrying};
+use prism_worker::quickme;
 use rocky_prism::{
     ACTION_FIX, ASSISTANT_DELETED, AgentRow, AlertActionRequest, AlertFilter, AlertView,
     AssistantConversationRow, AssistantEntry, PlacementPolicy, PrismClient, PrismError,
@@ -86,6 +87,8 @@ const UNREACHABLE_FOR: Duration = Duration::from_secs(10);
 const MODEL_SETTING: &str = "model";
 /// The `settings` key of the user's configured mail accounts (JSON array).
 const MAIL_SETTINGS: &str = "mail.accounts";
+/// The `settings` key of the Moodle sites and their tokens (JSON array).
+const MOODLE_SETTINGS: &str = "moodle.sites";
 /// The `settings` keys of each phone's published settings, by device name.
 const ANDROID_SETTINGS: &str = "android.settings.";
 /// The `settings` key the leader names the cluster machine with.
@@ -439,6 +442,12 @@ impl Api {
             ("PUT", ["v1", "settings", "reasoning"]) => self.set_reasoning(&body).await,
             ("GET", ["v1", "settings", "mail"]) => self.mail_settings().await,
             ("PUT", ["v1", "settings", "mail"]) => self.set_mail_settings(&body).await,
+            ("GET", ["v1", "settings", "moodle"]) => self.moodle_settings().await,
+            ("PUT", ["v1", "settings", "moodle"]) => self.set_moodle_settings(&body).await,
+            ("GET", ["v1", "quickme"]) => self.quickme().await,
+            ("PUT", ["v1", "quickme", "session"]) => self.quickme_sign_in(&body).await,
+            ("DELETE", ["v1", "quickme"]) => self.quickme_sign_out().await,
+            ("GET", ["v1", "quickme", "access-token"]) => self.quickme_access_token().await,
             ("GET", ["v1", "android", "settings"]) => self.android_settings().await,
             ("GET", ["v1", "assistant", "conversations"]) => {
                 self.assistant_conversations(query(&q, "limit")).await
@@ -1562,28 +1571,167 @@ impl Api {
             return Err(ApiError::invalid("accounts must be a list."));
         };
         for account in accounts {
-            if !account.is_object() {
-                return Err(ApiError::invalid("Each mail account must be an object."));
-            }
-            if str_field(account, "id").is_empty() {
-                return Err(ApiError::invalid("Each mail account needs an id."));
-            }
-            if str_field(account, "email").is_empty() {
-                return Err(ApiError::invalid(
-                    "Each mail account needs an email address.",
-                ));
-            }
-            let protocol = str_field(account, "protocol");
-            if protocol != "imap_smtp" && protocol != "jmap" {
-                return Err(ApiError::invalid(format!(
-                    "Unsupported mail protocol \"{protocol}\" (use imap_smtp or jmap)."
-                )));
-            }
+            check_mail_account(account)?;
         }
         let value = Value::Array(accounts.clone()).to_string();
         let c = &self.client;
         retrying(|| c.set_setting(MAIL_SETTINGS, &value, now_unix())).await?;
         self.mail_settings().await
+    }
+
+    /// `GET /v1/settings/moodle`: the Moodle sites and their tokens.
+    async fn moodle_settings(&self) -> Result<Reply, ApiError> {
+        let sites = self
+            .client
+            .get_setting(MOODLE_SETTINGS)
+            .await?
+            .map(|s| parse(&s))
+            .filter(Value::is_array)
+            .unwrap_or_else(|| json!([]));
+        ok(json!({ "sites": sites }))
+    }
+
+    /// `PUT /v1/settings/moodle`: replaces the Moodle sites.
+    async fn set_moodle_settings(&self, body: &Value) -> Result<Reply, ApiError> {
+        let Some(sites) = body.get("sites").and_then(Value::as_array) else {
+            return Err(ApiError::invalid("sites must be a list."));
+        };
+        for site in sites {
+            if !site.is_object() {
+                return Err(ApiError::invalid("Each Moodle site must be an object."));
+            }
+            let url = str_field(site, "url");
+            if !url.starts_with("https://") && !url.starts_with("http://") {
+                return Err(ApiError::invalid("Each Moodle site needs its URL."));
+            }
+            if str_field(site, "token").trim().is_empty() {
+                return Err(ApiError::invalid("Each Moodle site needs its token."));
+            }
+        }
+        let value = Value::Array(sites.clone()).to_string();
+        let c = &self.client;
+        retrying(|| c.set_setting(MOODLE_SETTINGS, &value, now_unix())).await?;
+        self.moodle_settings().await
+    }
+
+    // --- QuickMe (docs/quickme.md) ----------------------------------------------
+
+    async fn quickme_settings(
+        &self,
+    ) -> Result<(Option<quickme::Session>, Option<quickme::Access>), ApiError> {
+        let session = quickme::parse_setting::<quickme::Session>(
+            self.client.get_setting(quickme::SESSION_SETTING).await?,
+        )
+        .filter(|s| !s.refresh_token.is_empty());
+        let access =
+            quickme::parse_setting(self.client.get_setting(quickme::ACCESS_SETTING).await?);
+        Ok((session, access))
+    }
+
+    /// `GET /v1/quickme`: who is signed in and what the account links.
+    async fn quickme(&self) -> Result<Reply, ApiError> {
+        let (session, access) = self.quickme_settings().await?;
+        ok(quickme::status_json(session.as_ref(), access.as_ref()))
+    }
+
+    /// `PUT /v1/quickme/session`: the app's fresh sign-in, which the leading
+    /// worker refreshes from now on. The first access token is published at
+    /// once, so the apps work before the leader's first refresh.
+    async fn quickme_sign_in(&self, body: &Value) -> Result<Reply, ApiError> {
+        let refresh_token = str_field(body, "refreshToken");
+        let access_token = str_field(body, "accessToken");
+        if refresh_token.is_empty() || access_token.is_empty() {
+            return Err(ApiError::invalid(
+                "refreshToken and accessToken are required.",
+            ));
+        }
+        let Some(expires_in) = body
+            .get("expiresIn")
+            .and_then(Value::as_i64)
+            .filter(|n| *n > 0)
+        else {
+            return Err(ApiError::invalid(
+                "expiresIn must be a positive number of seconds.",
+            ));
+        };
+        let claims =
+            quickme::id_token_claims(&str_field(body, "idToken")).map_err(ApiError::invalid)?;
+        let now = now_unix();
+        let session = quickme::Session {
+            refresh_token,
+            subject: claims.sub.clone(),
+            username: claims.username.clone(),
+            email: claims.email.clone(),
+            name: claims.name.clone(),
+            signed_in_at: now,
+            device: self.device.clone(),
+        };
+        // The linked accounts stay empty until the leader reads them.
+        let access = quickme::Access {
+            access_token,
+            expires_at: now + expires_in,
+            subject: claims.sub,
+            username: claims.username,
+            email: claims.email,
+            name: claims.name,
+            identities: Vec::new(),
+            updated_at: now,
+            error: String::new(),
+        };
+        let (session_json, access_json) = (
+            serde_json::to_string(&session)?,
+            serde_json::to_string(&access)?,
+        );
+        let c = &self.client;
+        retrying(|| c.set_setting(quickme::SESSION_SETTING, &session_json, now)).await?;
+        retrying(|| c.set_setting(quickme::ACCESS_SETTING, &access_json, now)).await?;
+        ok(quickme::status_json(Some(&session), Some(&access)))
+    }
+
+    /// `DELETE /v1/quickme`: forgets the session and removes the mail
+    /// accounts that signed in with it.
+    async fn quickme_sign_out(&self) -> Result<Reply, ApiError> {
+        let c = &self.client;
+        retrying(|| c.delete_setting(quickme::SESSION_SETTING)).await?;
+        retrying(|| c.delete_setting(quickme::ACCESS_SETTING)).await?;
+        let raw = c.get_setting(MAIL_SETTINGS).await?;
+        let accounts = quickme::mail_accounts(raw.as_deref());
+        let kept: Vec<Value> = accounts
+            .iter()
+            .filter(|a| !quickme::is_quickme_account(a))
+            .cloned()
+            .collect();
+        if kept.len() != accounts.len() {
+            let value = Value::Array(kept).to_string();
+            retrying(|| c.set_setting(MAIL_SETTINGS, &value, now_unix())).await?;
+        }
+        ok(quickme::status_json(None, None))
+    }
+
+    /// `GET /v1/quickme/access-token`: the leader's current QuickMe access
+    /// token, for the Account API; 404 signed out, 409 expired.
+    async fn quickme_access_token(&self) -> Result<Reply, ApiError> {
+        let (session, access) = self.quickme_settings().await?;
+        match quickme::token_state(session.as_ref(), access.as_ref(), now_unix()) {
+            quickme::TokenState::Valid(a) => {
+                ok(json!({"accessToken": a.access_token, "expiresAt": a.expires_at}))
+            }
+            quickme::TokenState::SignedOut => Err(ApiError {
+                message: "Prism isn't signed in to QuickMe.".into(),
+                ..ApiError::not_found()
+            }),
+            // The session is gone: like signed out, the app signs in again.
+            quickme::TokenState::Refused(why) => Err(ApiError {
+                message: why.to_string(),
+                ..ApiError::not_found()
+            }),
+            quickme::TokenState::Expired => Err(ApiError {
+                status: 409,
+                code: "expired",
+                message: "The QuickMe access token has expired; the leading worker refreshes it."
+                    .into(),
+            }),
+        }
     }
 
     // --- The phone's settings -------------------------------------------------
@@ -1682,6 +1830,50 @@ impl Api {
     async fn placement(&self) -> Result<Reply, ApiError> {
         ok(self.placement_value().await?)
     }
+}
+
+/// One mail account of `PUT /v1/settings/mail`, checked.
+fn check_mail_account(account: &Value) -> Result<(), ApiError> {
+    if !account.is_object() {
+        return Err(ApiError::invalid("Each mail account must be an object."));
+    }
+    if str_field(account, "id").is_empty() {
+        return Err(ApiError::invalid("Each mail account needs an id."));
+    }
+    if str_field(account, "email").is_empty() {
+        return Err(ApiError::invalid(
+            "Each mail account needs an email address.",
+        ));
+    }
+    let protocol = str_field(account, "protocol");
+    if protocol != "imap_smtp" && protocol != "jmap" {
+        return Err(ApiError::invalid(format!(
+            "Unsupported mail protocol \"{protocol}\" (use imap_smtp or jmap)."
+        )));
+    }
+    match account.get("auth") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(a)) if a == quickme::AUTH_PASSWORD => {}
+        Some(Value::String(a)) if a == quickme::AUTH_QUICKME => {
+            if protocol != "imap_smtp" {
+                return Err(ApiError::invalid(
+                    "A mail account that signs in with QuickMe uses IMAP and SMTP.",
+                ));
+            }
+            let target = str_field(account, "quickmeTarget");
+            if target != quickme::TARGET_GMAIL && target != quickme::TARGET_MICROSOFT {
+                return Err(ApiError::invalid(format!(
+                    "Unsupported QuickMe account \"{target}\" (use gmail or microsoft)."
+                )));
+            }
+        }
+        Some(other) => {
+            return Err(ApiError::invalid(format!(
+                "Unsupported mail sign-in {other} (use password or quickme)."
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn done_or_pending(done: bool) -> Reply {
@@ -1953,6 +2145,32 @@ mod tests {
             Some("env.2")
         );
         assert_eq!(link_environment("https://example.com/x"), None);
+    }
+
+    #[test]
+    fn mail_accounts_sign_in_with_a_password_or_quickme() {
+        let base = json!({"id": "1", "email": "me@gmail.com", "protocol": "imap_smtp"});
+        let with = |extra: Value| {
+            let mut a = base.clone();
+            a.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            check_mail_account(&a)
+        };
+        assert!(with(json!({})).is_ok());
+        assert!(with(json!({"auth": "password", "password": "p"})).is_ok());
+        assert!(with(json!({"auth": "quickme", "quickmeTarget": "gmail"})).is_ok());
+        assert!(with(json!({"auth": "quickme", "quickmeTarget": "microsoft"})).is_ok());
+        for bad in [
+            json!({"auth": "quickme"}),
+            json!({"auth": "quickme", "quickmeTarget": "github"}),
+            json!({"auth": "quickme", "quickmeTarget": "gmail", "protocol": "jmap"}),
+            json!({"auth": "oauth"}),
+            json!({"auth": 3}),
+        ] {
+            let err = with(bad.clone()).unwrap_err();
+            assert_eq!(err.status, 400, "{bad}");
+        }
     }
 
     #[test]
