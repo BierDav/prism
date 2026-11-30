@@ -305,9 +305,12 @@ else is a new service.
      never goes to the recovery gateway. `prism gateway use cluster` requires
      an explicit cluster key file (`FLEET_CLIENT_KEY_FILE`, the same source
      the boot unit uses), validates it the way fleet does, rejects the
-     recovery key, and runs the apply with the installed-key fallback
-     disabled; only after a successful apply does it delete the override.
-     Without a valid key it refuses and keeps the override, because fleet
+     recovery key, and runs fleet's apply in an explicit one-time cluster
+     mode that ignores the override and has the installed-key fallback
+     disabled. That run holds the same lock as ordinary applies, saves the
+     inference files first and restores them if any step fails, so no
+     harness is left split between gateways; only after it succeeds is the
+     override deleted. Without a valid key it refuses and keeps the override, because fleet
      would otherwise reuse the installed key, which is the recovery key at
      that point (`render-secrets.py`). The gateway URL
      becomes a placeholder like the key (today `agents/profiles/lib.nix` hard-codes it), and
@@ -374,14 +377,16 @@ else is a new service.
    - with the block lifted and `prism gateway use cluster`, fresh turns go
      through the cluster.
    The Claude result closes the main drill: delete the Claude recovery
-   sign-in and roll back the drill user on david-tp. The recovery gateway
+   sign-in, lift the block and run `prism gateway use cluster` on david-tp
+   only. The recovery gateway
    and the david-server drill user stay, still blocked, with only the Codex
    sign-in until its refresh, due at the fresh credential's expiry minus
    96 hours (confirm first in `conductor_refresh.go` that CLIProxy refreshes
    without traffic; otherwise one drill turn after that time triggers it).
-   The slice is complete when, after that refresh's successful receipt and a
-   recovery gateway restart, a fresh Codex turn still works with the cluster
-   blocked; then stop it and remove its auth directory with its
+   The slice is complete when, after that refresh's successful receipt, the
+   recovery auth file holds the credential from that receipt (compared by
+   hash, nothing printed), and after a recovery gateway restart a fresh Codex
+   turn still works from david-server with the cluster blocked; then stop it and remove its auth directory with its
    journal, and the drill users and nftables rules on both hosts and the
    gateway user. Deleting files doesn't revoke
    the drill's refresh-token families; sign them out with the provider where
@@ -417,7 +422,7 @@ else is a new service.
 
 ## Process
 
-1. **Architecture design** through the council (rounds 1-8, 2026-11-30/12-01); the
+1. **Architecture design** through the council (rounds 1-9, 2026-11-30/12-01); the
    result is the Architecture section above.
 2. **Development cycles**, one slice at a time from "Development slices":
    implementation, deployment, verification on the live system.
