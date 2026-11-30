@@ -91,7 +91,8 @@ UIs
 Resilience
 22. When a dev host or the whole cluster fails, the owner can keep working and
     repair things from any other dev host or the phone (peer to peer).
-23. Model access survives a cluster outage (standby gateway on dev hosts).
+23. Model access survives a cluster outage of days (recovery gateway on a
+    dev host, started by hand).
 24. A bad change to the gateway can't lock out every agent at once.
 
 ## Decisions so far
@@ -99,10 +100,8 @@ Resilience
 | Question | Decision |
 | --- | --- |
 | Shared state | Rocky (Prism already runs on it). |
-| ~~Rocky voters outside the cluster~~ (superseded below) | The stationary dev hosts: david-tp, david-mm-linz, david-server (needs a membership and recovery plan; `selfhosted-platform/docs/coordinator.md`). |
 | Hosts that provide Spaces | The dev hosts in `fleet`; david-mb is nearly always on; hosts that are down are skipped. |
 | Where builds and Spaces run | Dev hosts, not the cluster: a boundary between development and deployment. |
-| ~~Standby CLIProxy~~ (superseded below) | Unknown. Research first: how CLIProxy stores credentials and whether refresh tokens rotate (two refreshers can log each other out). |
 | Home of the platform | Prism. |
 | The phone | A dev host too: a proot Nix container in the Prism app with T3 headless and Claude Code, Prism's phone tools as `prism-tool` commands (measured in the thread "Lightweight NixOS agent container impact"). A task starts on the device that started it and moves to a proper dev host for builds. |
 | Quick questions ("weather tomorrow") | Must get faster than today's Koog assistant, not slower, without a second agent stack. |
@@ -144,6 +143,11 @@ Resilience
   history pruning work without the cluster still needs checking (replicas
   refuse writes at 512 MiB of retained history). The leading worker is chosen
   by a Kubernetes Lease.
+- Fleet owns the gateway URL and client key in every harness config
+  (`fleet/agents/profiles/lib.nix`, rendered by `apply-config.sh` into
+  `~/.claude/settings.json`, `~/.config/claude-t3/settings.json`,
+  `~/.codex/config.toml` and `~/.config/codex-t3/config.toml`) and re-applies
+  them on activation.
 - NetBird's control plane is netbird.io, so the mesh survives a cluster
   outage, but Prism's sync doesn't use NetBird today.
   Still single points in the cluster: CLIProxy (models), Gitea, ntfy, the Rocky
@@ -226,8 +230,14 @@ else is a new service.
    already skips `device:%` (`rocky-prism/src/phase3.rs`,
    `claimable_agent_requests` and the claim update). An empty or `auto`
    target stays with the leader as today; during an outage the device must
-   pick a machine. Only the current machine hands a thread on, between
-   turns. Risk: a dead machine holds its task until the owner re-targets it.
+   pick a machine. A pre-claimed row sets `claimed_at` too, needs a new
+   insert path (`insert_agent_request` always writes NULL today), and the
+   device fallback (`worker/src/direct.rs`) skips `host:%` like the leader.
+   The leader's change ships before any host writes such rows. Only the
+   current machine hands a thread on, between turns; while it is
+   unreachable, re-targeting waits (a partitioned host still acts on its
+   replica). Risk: a dead machine holds its task until the owner re-targets
+   it.
 2. **Runner.** T3 stays the per-host runner, driven only through its existing
    MCP and WebSocket APIs. No new T3 fork features (P3). No ACP runner. The
    quick-question path talks to the harness directly, not through T3
@@ -237,7 +247,9 @@ else is a new service.
    pinned harness versions. Moving: push the work in progress, copy the
    native session file, resume. Moving to another OS carries Git and the
    session and rebuilds the environment. Cua's `lume` later, only for macOS
-   VMs. Risk: path and toolchain drift between macOS and Linux.
+   VMs. Before the first Space runs, its builds and agents get filesystem
+   and credential isolation (P8); how is decided in slice 4. Risk: path and
+   toolchain drift between macOS and Linux.
 4. **Tunnels.** `publications` becomes `tunnels` with `kind` `http`, `window`
    or `port`. Opening a suspended Space's `http` tunnel serves a holding page
    and writes a wake request to that Space's host. Terminals, logs, files and
@@ -246,7 +258,10 @@ else is a new service.
    over NetBird (control plane api.netbird.io, outside the cluster), so
    threads, approvals and requests keep flowing without the cluster. Rocky
    only syncs with listed peer contacts, so every replica needs every other
-   peer's NetBird contact.
+   peer's NetBird contact. Approvals and questions are found today by the
+   leader's scans of T3 (`worker/src/leader.rs`, `tick_scans`); each
+   `prism host` runs the same scans for its own T3, so new approvals still
+   appear during an outage.
    Cluster-only duties (alert numbering, push through ntfy) pause. Open
    research: how seals and history pruning work in Rocky beta.14 without the
    cluster, since a replica refuses writes at 512 MiB of retained history.
@@ -254,22 +269,26 @@ else is a new service.
 6. **Gateway.** CLIProxy stays unmodified in the cluster. For a long outage,
    recovery by hand on a dev host:
    - **Binary:** the digest-pinned CLIProxy image's binary, extracted with
-     `crane` (Linux only; the fork builds `linux/amd64` and `linux/arm64`).
-     macOS later, built with Nix from the same tag.
-   - **Config:** a credential-free snapshot of the live config (model
-     aliases, client API key), taken regularly while the cluster is up and
-     kept on the dev hosts, because the live config is in the cluster's
-     PostgreSQL. Management API on localhost only, inference on the NetBird
-     address.
-   - **Sign-in:** the owner signs in the Claude and Codex accounts needed. A
-     fresh sign-in is its own refresh-token family, so it never collides with
-     the cluster's; CLIProxy's file store keeps its own refresh journal. The
-     new auth files get the same account prefixes (`claude-david`, ...) so
-     the model IDs placement uses keep working.
+     `crane` (Linux only; the fork builds `linux/amd64` and `linux/arm64`
+     against glibc, which runs on NixOS hosts through nix-ld). macOS later,
+     built with Nix from the same tag. Staged and tested before it's needed.
+   - **Config:** a snapshot with no provider sign-ins: only the model and
+     routing settings (aliases), no plugins, no management secret, so the
+     management API is off. A separate recovery client key, kept readable by
+     the owner only. Taken while the cluster is up and kept on the dev hosts,
+     because the live config is in the cluster's PostgreSQL.
+   - **Listener:** port 8317 on all interfaces, with a host firewall rule
+     allowing it only on loopback and the NetBird interface.
+   - **Sign-in:** the owner signs in the Claude and Codex accounts needed into
+     a private auth directory. A fresh sign-in is its own refresh-token
+     family, so it never collides with the cluster's; the file store keeps
+     its own refresh journal. The new auth files get the same account
+     prefixes (`claude-david`, ...) so the model IDs placement uses keep
+     working.
    - **Clients:** `prism gateway use <host>` and `prism gateway use cluster`
-     switch the gateway URL the harnesses read (`~/.claude/settings.json`,
-     `~/.config/claude-t3/settings.json`, `~/.codex/config.toml`) for new
-     sessions.
+     re-run fleet's `apply-config.sh` with a gateway URL and key override, so
+     fleet stays the one owner of every harness config, T3's included. New
+     sessions use the new gateway.
    Rejected: a standby holding only access tokens (expires in hours), a lease
    in the Rocky mesh (not partition safe), moving refresh into Prism (a
    rewrite), a permanently running standby with its own sign-ins (P7, and
@@ -288,22 +307,31 @@ else is a new service.
 
 ### Development slices
 
-1. **Recovery gateway and a baseline.** On one Linux dev host
-   (david-server): the snapshot, the extracted binary, fresh sign-ins for one
-   Claude and one Codex account with the usual prefixes, and `prism gateway
-   use`. Verified with `ai.quickme.at` blocked on that host and on a second
-   dev host reaching it over NetBird: a Claude Code turn and a Codex turn with
-   model IDs placement really uses. Afterwards `prism gateway use cluster`,
-   and the cluster gateway still serves and refreshes the same accounts. In
-   parallel, record Koog's latency (logcat `PrismLatency`) on 20 questions.
-   Left out: macOS hosts, the phone, CLIProxy plugins, the automatic
-   snapshot.
+1. **Recovery gateway.** On david-server: the snapshot, the extracted
+   binary, fresh sign-ins for one Claude and one Codex account with the usual
+   prefixes, the firewall rule, and `prism gateway use` through fleet. The
+   drill blocks `ai.quickme.at` only for a dedicated test user (nftables by
+   UID), so the agents running it keep their models. Verified:
+   - as the test user on david-server and on a second dev host over NetBird,
+     a fresh T3 turn for Claude and for Codex with model IDs placement
+     really uses, over plain `http://`;
+   - the management API is unreachable from the second host;
+   - each recovery sign-in refreshes at least once while blocked (can take
+     hours; the slice stays open until then), then a restart of the recovery
+     gateway and the same turns again;
+   - after `prism gateway use cluster`, fresh turns go through the cluster,
+     and the cluster's refresh journal
+     (`cliproxy_ha.auth_store_refresh_journal`) shows a new receipt for the
+     same accounts.
+   Ends by stopping the recovery gateway and deleting its sign-ins. Left out:
+   macOS hosts, the phone, CLIProxy plugins, the automatic snapshot.
 2. **`prism host` mesh.** Replica plus NetBird listener on every dev host;
    requests addressed to a host are pre-claimed as `host:<machine>`.
    Verified by blocking `prism.quickme.at` on two hosts: a request written on
    one runs on the other, and nothing runs twice. Starts with the seal and
    history research.
-3. **Quick questions.** Warm Claude Code in the phone's container, started on
+3. **Quick questions.** First Koog's baseline: end of speech to the first
+   audible word on 20 questions. Then warm Claude Code in the phone's container, started on
    the press, streaming into speech, phone tools through `prism-tool`.
    Measured against the baseline; Koog and A2UI go when the target is met.
 4. **Spaces and `http` tunnels**, then PR preview links (stories 1-5).
@@ -326,7 +354,7 @@ else is a new service.
 
 ## Process
 
-1. **Architecture design** through the council (rounds 1-3, 2026-11-30); the
+1. **Architecture design** through the council (rounds 1-5, 2026-11-30); the
    result is the Architecture section above.
 2. **Development cycles**, one slice at a time from "Development slices":
    implementation, deployment, verification on the live system.
