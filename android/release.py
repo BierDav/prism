@@ -62,7 +62,12 @@ def fetch(base, directory, variant="universal", v=None):
     if variant not in v.get("variants", ["universal"]):
         raise SystemExit("android-release: %s has no %s APK" % (base, variant))
     apk = _variants.file_name(variant)
-    expected = (v.get("sha256") or {}).get(variant) or get(base + "/" + apk + ".sha256").decode().split()[0]
+    if "variants" in v:
+        expected = (v.get("sha256") or {}).get(variant)
+        if not isinstance(expected, str):
+            raise SystemExit("android-release: %s/version.json has no SHA-256 for %s" % (base, variant))
+    else:
+        expected = get(base + "/" + apk + ".sha256").decode().split()[0]
     expected = expected.lower()
     if not re.fullmatch(r"[0-9a-f]{64}", expected):
         raise SystemExit("android-release: %s/%s.sha256 is not a SHA-256" % (base, apk))

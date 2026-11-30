@@ -104,7 +104,7 @@ jobs:
           version_code="${out[1]}"
           version_name="${out[2]}"
           # Each APK's SHA-256 next to it and, for publishers that fetch
-          # several, all of them in version.json (uploaded last).
+          # several, all of them in version.json (uploaded after them).
           for apk in dist/*.apk; do
             sha256sum "$apk" | cut -d' ' -f1 > "$apk.sha256"
           done
@@ -129,7 +129,9 @@ jobs:
           set -euo pipefail
           notes="Unsigned release APK for \`${{ steps.apk.outputs.version_name }}\` (versionCode \`${{ steps.apk.outputs.version_code }}\`, commit \`${GITHUB_SHA}\`)."
           if gh release view android-latest >/dev/null 2>&1; then
-            gh release upload android-latest dist/*.apk dist/*.apk.sha256 dist/version.json --clobber
+            # version.json only once every APK is up: gh uploads several at once.
+            gh release upload android-latest dist/*.apk dist/*.apk.sha256 --clobber
+            gh release upload android-latest dist/version.json --clobber
             gh release edit android-latest \
               --target "$GITHUB_SHA" \
               --notes "$notes"
