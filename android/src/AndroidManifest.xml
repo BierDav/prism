@@ -55,6 +55,11 @@
     <!-- Calls on the Mac (Calls.kt, docs/calls.md): when a call starts. The
          bridge itself runs as the shell user, with the shell's permissions. -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- The Google Messages bridge (Gmessages.kt, docs/gmessages-bridge.md):
+         the SIMs' own numbers for its `sims` message. READ_PHONE_STATE above
+         also lists the subscriptions, and READ_SMS reads the provider's
+         message metadata. -->
+    <uses-permission android:name="android.permission.READ_PHONE_NUMBERS" />
     <!-- The Pixel Buds' touch and hold opens the assistant (BudsAssistant.kt,
          docs/pixel-buds.md): their assistant channels over RFCOMM. Granted by
          Prism itself as the Device Owner. -->
@@ -74,6 +79,8 @@
         <package android:name="at.quickme.t3chat" />
         <!-- Gemini's sounds for the assistant's mic, played from the Google app (Earcons.kt). -->
         <package android:name="com.google.android.googlequicksearchbox" />
+        <!-- Google Messages, kept reachable for the Google Messages bridge (Gmessages.kt). -->
+        <package android:name="com.google.android.apps.messaging" />
         <!-- Google's speech recognizer for the assistant's voice input (Voice.kt). -->
         <intent>
             <action android:name="android.speech.RecognitionService" />

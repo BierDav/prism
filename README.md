@@ -15,6 +15,7 @@ workers behind them and the `prism` CLI machines report with.
 | `deploy/` | The Kubernetes manifests Argo CD deploys (`apps/prism.yaml` in selfhosted-platform); CI pins the image here |
 | `docs/prism-api.md` | The contract between the workers and the apps |
 | `docs/placement.md` | Placement profiles: how Prism schedules models across T3 hosts and the phone API |
+| `docs/gmessages-bridge.md` | The contract between the phone and the Google Messages bridge (the owner's fork of mautrix-gmessages): the SIMs, SMS/MMS metadata and Messages' health on the relay, and what Prism does when the bridge loses the phone |
 | `macos/` | **Prism for macOS**: a menu-bar popout with the server's alerts and agents, the hosts' performance and the subscriptions, the approval dialog, Touch ID and the Secure Enclave key; `install.sh` builds it |
 | `shared/` | The code both apps share: Kotlin Multiplatform, a Kotlin Toolchain module the Android app depends on, linked into the Mac app as `PrismShared.framework` (Kotlin/Native, built by Nix); `shared/README.md` |
 | `android/` | **Prism for Android**: the same, a StrongBox key behind a fingerprint; Kotlin and Jetpack Compose (Material 3 Expressive), built with the Kotlin Toolchain (`android/module.yaml`) |
@@ -257,6 +258,17 @@ Compose: the inbox, one approval, one question, the assistant.
   this, and nothing runs while nothing is connected.
 
 Enrolling it: `docs/android-enrollment.md`, "Enrolling the watch".
+
+**The Google Messages bridge.** The owner's SMS and RCS reach Matrix through
+mautrix-gmessages, which talks to the unmodified Google Messages on the
+phone. Prism keeps Messages reachable in the background (Doze allowlist,
+power-restriction exemption and no force stop; `BackgroundPolicy.kt`,
+setting `background_exempt`), reports the SIMs, the metadata of every new
+SMS/MMS (never bodies, other parties' numbers only hashed) and Messages'
+health to the bridge on the relay, and reacts to the bridge's state: it
+wakes Messages when the bridge says the phone doesn't answer and asks the
+owner to pair again when it was unpaired (`Gmessages.kt`,
+`docs/gmessages-bridge.md`).
 
 The calls, their objects and the push stream are `shared/`'s
 (`PrismReplica.client`, `PrismClient`, `Api.kt`, `RelayStream`), as on the

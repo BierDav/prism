@@ -8,7 +8,9 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
 
 /** The API's objects, the client against a fake server, and push: for every
- *  platform's runner. [relayUrl] serves `/prism-events/json` (pushStreamLines). */
+ *  platform's runner. [relayUrl] serves `/prism-events/json` (pushStreamLines),
+ *  `/prism-events,gmessages-phone/json` (multiTopicLines) and refuses
+ *  `/prism-events,refused/json` (403). */
 suspend fun apiTests(relayUrl: String) {
     objectTests()
     clientTests()
@@ -21,6 +23,14 @@ val pushStreamLines = listOf(
     """{"id":"m1","event":"message","topic":"prism-events","message":"{\"v\":1,\"type\":\"alert.firing\",\"key\":\"alert.firing:42\",\"time\":100,\"title\":\"#42 brew-update\",\"severity\":\"warning\",\"alertId\":42}"}""",
     """not json""",
     """{"id":"m2","event":"message","topic":"prism-events","message":"{\"v\":1,\"type\":\"app.release\",\"key\":\"r\",\"package\":\"at.quickme.prism\",\"versionCode\":7}"}""",
+)
+
+/** The same subscription with an extra topic: its message goes to onOther, not to messages. */
+val multiTopicLines = listOf(
+    pushStreamLines[1],
+    """{"id":"g1","event":"message","topic":"gmessages-phone","message":"{\"v\":1,\"type\":\"ping\",\"id\":\"p1\"}"}""",
+    """{"id":"x1","event":"message","topic":"elsewhere","message":"not ours"}""",
+    pushStreamLines[3],
 )
 
 private fun objectTests() {
@@ -285,6 +295,21 @@ private suspend fun pushTests(relayUrl: String) {
     check(got.map { it.type } == listOf("alert.firing", "app.release")) { "pushed: $got" }
     check(got[0].alertId == 42L && got[0].title == "#42 brew-update" && got[1].versionCode == 7L) { "pushed: $got" }
     check(since == "m1" || since == "m2") { "since: $since" }
+
+    // Extra topics in one subscription: their messages go to onOther.
+    val other = ArrayList<Pair<String, String>>()
+    val multi = RelayStream({ relayUrl }, { "relay-token" }, since = "") {}
+    multi.extraTopics = { listOf("gmessages-phone", "prism-events", " ") }
+    multi.onOther = { topic, message -> other.add(topic to message) }
+    val both = withTimeout(10_000) { multi.messages.take(2).toList() }
+    check(both.map { it.type } == listOf("alert.firing", "app.release")) { "multi-topic pushed: $both" }
+    check(other == listOf("gmessages-phone" to """{"v":1,"type":"ping","id":"p1"}""")) { "other topics: $other" }
+
+    // A relay that refuses an extra topic: prism-events alone.
+    val refused = RelayStream({ relayUrl }, { "relay-token" }, since = "") {}
+    refused.extraTopics = { listOf("refused") }
+    val alone = withTimeout(15_000) { refused.messages.take(1).toList() }
+    check(alone.single().type == "alert.firing") { "after a refused extra topic: $alone" }
 
     val unconfigured = RelayStream({ relayUrl }, { null }, since = "1h") {}
     coroutineScope {

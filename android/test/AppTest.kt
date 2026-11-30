@@ -20,6 +20,7 @@ class AppTest {
     @Test fun energyColors() = energyColorsChecks()
     @Test fun gsound() = gsoundChecks()
     @Test fun subscriptions() = subscriptionsChecks()
+    @Test fun gmessages() = gmessagesChecks()
 
     /** The remote-write body, decoded by the reference snappy too (remote_write_decode.py) where python3 has it. */
     @Test

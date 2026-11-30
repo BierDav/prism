@@ -131,6 +131,9 @@ object PrismPush {
             since = prefs.getString("since", "") ?: "",
             onSince = { prefs.edit().putString("since", it).apply() },
         )
+        // The Google Messages bridge's messages to the phone, in the same subscription (Gmessages.kt).
+        relay.extraTopics = { Gmessages.topics(c) }
+        relay.onOther = { topic, text -> Gmessages.received(c, topic, text) }
         stream = relay
         scope.launch {
             // Catch up with whatever happened while away.
