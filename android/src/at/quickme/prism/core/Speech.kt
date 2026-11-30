@@ -6,9 +6,13 @@
 // phone posts Gemini's generateContent to {assistant_url}/v1beta/models/
 // gcp/gemini-3.8-flash-tts:generateContent and gets 24 kHz mono 16-bit WAV.
 //
-// An answer is read in pieces: a short first one (its first sentence), so
-// speech starts after one quick request while the rest is made, then the
-// rest in pieces of a few sentences. The model reads its text word for word,
+// An answer is read in pieces, asked for [AHEAD] at a time and played in
+// order: the first sentence alone, so speech starts after one quick request,
+// then a sentence or two each. Every request takes about two seconds
+// whatever its length, and a long one more (266 characters: 5.6 s), so a
+// first sentence followed by one long piece left 1.6 s of silence between
+// them; short pieces, made together, follow one another without a gap
+// (measured through the gateway). The model reads its text word for word,
 // so Markdown is taken out first. Its audio has a faint noise floor between
 // words (about -65 dBFS); [gate] silences what is quieter than speech.
 
@@ -43,8 +47,11 @@ object Speech {
     /** The first piece ends after its first sentence, if that comes before this many characters. */
     const val FIRST_CHARS = 180
 
-    /** The later pieces, a few sentences each. */
-    const val PIECE_CHARS = 600
+    /** The later pieces: sentences together up to this many characters (a sentence or two). */
+    const val PIECE_CHARS = 250
+
+    /** How many pieces are asked for at once, ahead of the one playing. */
+    const val AHEAD = 3
 
     /** At most this much of an answer is read; a longer one is cut at a sentence. */
     const val MAX_CHARS = 4_000
