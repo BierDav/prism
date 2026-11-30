@@ -5,8 +5,9 @@
 // phone, which writes it down as it does its own speech (WatchVoice.kt:
 // Claude's dictation, German too), then the phone's assistant
 // (Watch.ASSIST) does the work with all of its tools,
-// and shows the answer as it comes (Watch.ASSIST_UPDATE). Tap the mic to go
-// on; a new opening within a minute goes on with the same conversation.
+// and shows the answer as it comes (Watch.ASSIST_UPDATE), reading it aloud
+// as Gemini does (WatchSpeech.kt). Tap the mic to go on; a new opening within
+// a minute goes on with the same conversation.
 //
 // It is an overlay as Gemini's is (its MainActivity; neg.k, neg.l, kfm 18):
 // the window is see-through (Theme.Prism.WatchAssist) and opens and closes
@@ -245,6 +246,8 @@ class WatchAssistActivity : ComponentActivity() {
     override fun onDestroy() {
         voice?.cancel()
         voice = null
+        // Closed: it stops reading the answer aloud (WatchSpeech).
+        if (isFinishing) WatchSpeech.stop()
         lastClosed = SystemClock.elapsedRealtime()
         super.onDestroy()
     }
@@ -258,6 +261,8 @@ class WatchAssistActivity : ComponentActivity() {
     private fun listen() {
         voice?.cancel()
         voice = null
+        // The owner speaks: the answer stops being read aloud.
+        WatchSpeech.stop()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
             notice = "Prism needs the microphone."

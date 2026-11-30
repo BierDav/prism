@@ -227,6 +227,18 @@ object PrismIcons {
         stroke { moveTo(3f, 16f); lineTo(12f, 20.5f); lineTo(21f, 16f) }
     }
 
+    /** Read aloud: Gemini's speaker (volume_up), a speaker with two waves. */
+    val Speaker = icon("Speaker") {
+        stroke { moveTo(4f, 9.5f); lineTo(7.5f, 9.5f); lineTo(12f, 5.5f); lineTo(12f, 18.5f); lineTo(7.5f, 14.5f); lineTo(4f, 14.5f); close() }
+        stroke { moveTo(15.5f, 9.2f); curveTo(16.8f, 10.6f, 16.8f, 13.4f, 15.5f, 14.8f) }
+        stroke { moveTo(18.3f, 6.6f); curveTo(21.2f, 9.6f, 21.2f, 14.4f, 18.3f, 17.4f) }
+    }
+
+    /** Stop reading aloud: a rounded square. */
+    val StopSpeaking = icon("StopSpeaking") {
+        fill { roundRect(7f, 7f, 17f, 17f, 2f) }
+    }
+
     val Clock = icon("Clock") {
         stroke { circle(12f, 12f, 9f) }
         stroke { moveTo(12f, 7f); lineTo(12f, 12f); lineTo(15.2f, 14f) }
