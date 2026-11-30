@@ -4,8 +4,12 @@
 its settings (fleet wraps this as prism-phone-enroll). Without --apk it
 builds the release APK first (build.py, the Kotlin Toolchain).
 
---watch enrolls the owner's watch (Wear OS, over Wireless debugging) with
-the same APK: no Device Owner (a watch has accounts from its setup), and in
+Each kind of device gets its own APK (variants.py): the phone's, a TV's
+(found by its leanback feature) or, with --watch, the watch's; --variant
+picks another. --apk is installed as it is.
+
+--watch enrolls the owner's watch (Wear OS, over Wireless debugging): no
+Device Owner (a watch has accounts from its setup), and in
 place of it what the Device Owner gives the phone, granted once over adb:
 Prism as its own installer (its updates need no tap), the microphone and
 notifications, the battery allowlist (starting the adb bridge's foreground
@@ -296,24 +300,36 @@ def provision(adb, settings):
     return s
 
 
-def built_apk(args):
-    """--apk; the one CI built, from --release (with its version); or the release APK build.py builds now (with
-    its version, unless given)."""
+def variant_of(adb, args):
+    """The APK this device gets (variants.py): --variant, else the watch's, a TV's or the phone's."""
+    if args.variant:
+        return args.variant
+    if args.watch:
+        return "watch"
+    tv = adb.shell("pm", "has-feature", "android.software.leanback", check=False).strip() == "true"
+    return "tv" if tv else "phone"
+
+
+def built_apk(args, variant):
+    """--apk; [variant] of the ones CI built, from --release (with its version); or [variant] cut from the release
+    APK build.py builds now (with its version, unless given)."""
     if args.apk:
         return
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import atexit
+    import shutil
+    directory = tempfile.mkdtemp(prefix="prism-apk-")
+    atexit.register(shutil.rmtree, directory, True)
     if args.release:
-        import atexit
-        import shutil
         import release
-        directory = tempfile.mkdtemp(prefix="prism-apk-")
-        atexit.register(shutil.rmtree, directory, True)
-        args.apk, args.version_code, name = release.fetch(args.release, directory)
+        args.apk, args.version_code, name = release.fetch(args.release, directory, variant)
         if hasattr(args, "version_name"):
             args.version_name = name
         return
     import build
-    args.apk, args.version_code, name = build.build(args.version_code, getattr(args, "version_name", None))
+    import variants
+    apk, args.version_code, name = build.build(args.version_code, getattr(args, "version_name", None))
+    args.apk = variants.cut(apk, variant, os.path.join(directory, variants.file_name(variant)))
     if hasattr(args, "version_name"):
         args.version_name = name
 
@@ -336,6 +352,8 @@ def main():
     p.add_argument("--serial")
     p.add_argument("--settings-only", action="store_true", help="only write the settings (rotation)")
     p.add_argument("--watch", action="store_true", help="the owner's watch (Wear OS): no Device Owner; the watch's grants")
+    p.add_argument("--variant", choices=["phone", "tv", "watch", "universal"],
+                   help="the APK to install (variants.py); by default the one for this kind of device")
     args = p.parse_args()
     if args.watch:
         args.no_owner = True
@@ -346,10 +364,9 @@ def main():
         p.error("a debug build (--package) is never signed with the release key")
     if args.apk and args.version_code is None:
         p.error("--apk needs --version-code")
-    if not args.settings_only:
-        built_apk(args)
-
     adb = Adb(pick_device(args.serial), args.package)
+    if not args.settings_only:
+        built_apk(args, variant_of(adb, args))
     settings = {}
     for item in args.setting:
         name, _, value = item.partition("=")

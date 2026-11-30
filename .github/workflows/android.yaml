@@ -1,8 +1,10 @@
-# Builds the unsigned release APK with the Kotlin Toolchain (`./kotlin`) and,
-# on main, attaches it (and its version metadata) to the `android-latest`
-# GitHub release so Fleet's publish/enroll steps can fetch it without
-# building locally. Only then does it test shared/ and android/: the tests
-# take up to 18 minutes and hold back no release. A failed run on main opens
+# Builds the unsigned release APK with the Kotlin Toolchain (`./kotlin`), cuts
+# the phone's, the TV's, the watch's and the universal APK from it
+# (android/variants.py) and, on main, attaches them (and their version
+# metadata) to the `android-latest` GitHub release so Fleet's publish/enroll
+# steps can fetch them without building locally. Only then does it test
+# shared/ and android/: the tests take up to 18 minutes and hold back no
+# release. A failed run on main opens
 # a CiWorkflowFailed alert in Prism (worker/src/ci_watch.rs) until a later
 # run passes.
 name: Android APK
@@ -53,7 +55,7 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      # rocky-prism-ffi for both Android ABIs (fat LTO, minutes each) and for
+      # rocky-prism-ffi for arm64 (fat LTO, minutes) and for
       # this machine with the bindgen, from a run that built the same Rust:
       # the key covers every crate it links (rocky-prism, worker), the
       # plugins that build it, the toolchain and the NDK. When it hits,
@@ -70,7 +72,7 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
-          rustup target add aarch64-linux-android armv7-linux-androideabi
+          rustup target add aarch64-linux-android
 
       # Rocky's bundled SQLite generates its bindings with bindgen.
       - name: libclang
@@ -97,14 +99,14 @@ jobs:
         id: apk
         run: |
           set -euo pipefail
-          mapfile -t out < <(python3 -I android/build.py)
-          apk="${out[0]}"
+          mkdir -p dist
+          mapfile -t out < <(python3 -I android/build.py --variants dist)
           version_code="${out[1]}"
           version_name="${out[2]}"
-          mkdir -p dist
-          cp "$apk" dist/prism-release-unsigned.apk
-          sha256sum dist/prism-release-unsigned.apk | cut -d' ' -f1 > dist/prism-release-unsigned.apk.sha256
-          printf '{"versionCode":%s,"versionName":"%s","commit":"%s"}\n' \
+          for apk in dist/*.apk; do
+            sha256sum "$apk" | cut -d' ' -f1 > "$apk.sha256"
+          done
+          printf '{"versionCode":%s,"versionName":"%s","commit":"%s","variants":["phone","tv","watch","universal"]}\n' \
             "$version_code" "$version_name" "${GITHUB_SHA}" > dist/version.json
           echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
           echo "version_name=$version_name" >> "$GITHUB_OUTPUT"
@@ -122,19 +124,12 @@ jobs:
           set -euo pipefail
           notes="Unsigned release APK for \`${{ steps.apk.outputs.version_name }}\` (versionCode \`${{ steps.apk.outputs.version_code }}\`, commit \`${GITHUB_SHA}\`)."
           if gh release view android-latest >/dev/null 2>&1; then
-            gh release upload android-latest \
-              dist/prism-release-unsigned.apk \
-              dist/prism-release-unsigned.apk.sha256 \
-              dist/version.json \
-              --clobber
+            gh release upload android-latest dist/*.apk dist/*.apk.sha256 dist/version.json --clobber
             gh release edit android-latest \
               --target "$GITHUB_SHA" \
               --notes "$notes"
           else
-            gh release create android-latest \
-              dist/prism-release-unsigned.apk \
-              dist/prism-release-unsigned.apk.sha256 \
-              dist/version.json \
+            gh release create android-latest dist/*.apk dist/*.apk.sha256 dist/version.json \
               --prerelease \
               --target "$GITHUB_SHA" \
               --title "Android APK (latest)" \

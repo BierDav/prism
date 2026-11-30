@@ -1,0 +1,112 @@
+// The delta download of an update (ApkDelta.kt), on a plain JVM: the new
+// APK, written from the installed one and byte ranges of the published one,
+// is exactly the published one, and what is the same isn't downloaded.
+//
+//   ./kotlin test -m android (AppTest.kt)
+
+import at.quickme.prism.ApkDelta
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.security.MessageDigest
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import kotlin.random.Random
+
+private var failed = 0
+
+private fun check(ok: Boolean, what: String) {
+    println((if (ok) "ok   " else "FAIL ") + what)
+    if (!ok) failed++
+}
+
+/** One entry: stored (with [padding] bytes of extra field, as zipalign pads) or deflated. */
+private class Item(val name: String, val data: ByteArray, val stored: Boolean, val padding: Int = 0)
+
+private fun zip(items: List<Item>): ByteArray {
+    val bytes = ByteArrayOutputStream()
+    ZipOutputStream(bytes).use { z ->
+        for (item in items) {
+            val e = ZipEntry(item.name)
+            e.time = 0
+            if (item.stored) {
+                e.method = ZipEntry.STORED
+                e.size = item.data.size.toLong()
+                e.compressedSize = item.data.size.toLong()
+                e.crc = CRC32().apply { update(item.data) }.value
+            }
+            // An extra field of an unknown id, as zipalign's padding is.
+            if (item.padding > 0) e.extra = byteArrayOf(0x35, 0xD9.toByte(), (item.padding - 4).toByte(), 0) + ByteArray(item.padding - 4)
+            z.putNextEntry(e)
+            z.write(item.data)
+            z.closeEntry()
+        }
+    }
+    return bytes.toByteArray()
+}
+
+private fun sha(b: ByteArray) = MessageDigest.getInstance("SHA-256").digest(b).joinToString("") { "%02x".format(it) }
+
+/** Ranges of [published], counting the requests. */
+private class Server(val published: ByteArray) : ApkDelta.Ranges {
+    var requests = 0
+
+    override fun read(start: Long, end: Long, out: java.io.OutputStream) {
+        requests++
+        require(start in 0..end && end <= published.size) { "range $start-$end of ${published.size}" }
+        out.write(published, start.toInt(), (end - start).toInt())
+    }
+}
+
+internal fun apkDeltaChecks() {
+    val random = Random(7)
+    val lib = random.nextBytes(300_000)
+    val otherLib = random.nextBytes(120_000)
+    val code = ByteArray(200_000) { (it % 251).toByte() }
+    val old = zip(listOf(
+        Item("AndroidManifest.xml", "manifest v1".toByteArray(), stored = false),
+        Item("classes.dex", code, stored = false),
+        Item("lib/arm64-v8a/libbig.so", lib, stored = true, padding = 0),
+        Item("lib/arm64-v8a/libother.so", otherLib, stored = true, padding = 9),
+        Item("resources.arsc", random.nextBytes(80_000), stored = true),
+    ))
+    val newCode = code.copyOf().also { it[1000] = 1; it[150_000] = 2 }
+    val published = zip(listOf(
+        Item("AndroidManifest.xml", "manifest v2".toByteArray(), stored = false),
+        Item("classes.dex", newCode, stored = false),
+        // The same library, now padded differently: copied all the same.
+        Item("lib/arm64-v8a/libbig.so", lib, stored = true, padding = 21),
+        // A library that changed.
+        Item("lib/arm64-v8a/libother.so", random.nextBytes(120_000), stored = true, padding = 9),
+        Item("assets/new.txt", "new".toByteArray(), stored = false),
+        Item("resources.arsc", random.nextBytes(80_000), stored = true),
+    ))
+    val dir = File.createTempFile("apkdelta", "").also { it.delete(); it.mkdirs() }
+    val installed = File(dir, "base.apk").also { it.writeBytes(old) }
+    val out = File(dir, "update.apk")
+
+    val server = Server(published)
+    val r = ApkDelta.build(installed, published.size.toLong(), server, out)
+    check(out.readBytes().contentEquals(published), "the new APK is the published one, byte for byte")
+    check(r.sha256 == sha(published), "its SHA-256 is the published one's")
+    check(r.downloaded <= published.size - lib.size, "the unchanged library isn't downloaded (${r.downloaded} of ${published.size})")
+    check(server.requests <= 5, "a handful of requests (${server.requests})")
+
+    // Nothing in common: all of it downloaded, still right.
+    val stranger = File(dir, "other.apk").also { it.writeBytes(zip(listOf(Item("x", ByteArray(10), stored = true)))) }
+    val all = ApkDelta.build(stranger, published.size.toLong(), Server(published), out)
+    check(out.readBytes().contentEquals(published) && all.downloaded == published.size.toLong(), "without a match, the whole APK")
+
+    // The same APK installed: only the small rest is downloaded.
+    val same = File(dir, "same.apk").also { it.writeBytes(published) }
+    val none = ApkDelta.build(same, published.size.toLong(), Server(published), out)
+    check(out.readBytes().contentEquals(published) && none.downloaded < published.size / 4, "the same version: little to download (${none.downloaded})")
+
+    // A published APK that isn't one.
+    val broken = runCatching { ApkDelta.build(installed, 1000, Server(ByteArray(1000)), out) }
+    check(broken.exceptionOrNull() is java.io.IOException, "no zip: an IOException, so the update downloads it whole")
+
+    dir.deleteRecursively()
+    check(failed == 0, "apkDelta: all checks")
+    if (failed > 0) throw AssertionError("$failed apkDelta checks failed")
+}
