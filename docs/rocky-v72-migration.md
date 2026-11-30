@@ -73,7 +73,8 @@ other two.
   image digest the StatefulSet's live template has, and a marker. A marker
   is a failing host check under a new machine name, written on one pod;
   `marker` returns once another pod lists it, so that pod has everything
-  the first one had. Only a failed report is stored, and it opens a host
+  the first one had. It fails if the report fails or the other pod doesn't
+  list it within 5 minutes: then don't delete the pod; find out why. Only a failed report is stored, and it opens a host
   alert, which `resolve` closes.
 
   ```sh
@@ -83,9 +84,13 @@ other two.
   report() { curl -fsS -H "authorization: Bearer $(mtok "$1")" -H 'content-type: application/json' \
     -d "{\"check\":\"migration\",\"status\":\"$3\",\"summary\":\"Rocky v72 marker\"}" \
     "http://127.0.0.1:1808$2/v1/events" >/dev/null; }
+  has() { w "$1" /v1/machines | python3 -c 'import json,sys
+  sys.exit(0 if sys.argv[1] in [m["name"] for m in json.load(sys.stdin)["machines"]] else 1)' "$2"; }
   marker() { # marker <from> <to>: prints the marker's name once pod <to> has it
-    local m="rocky-v72-$(date +%s)"; report "$m" "$1" failed
-    until w "$2" /v1/machines | grep -q "$m"; do sleep 2; done; echo "$m"; }
+    local m="rocky-v72-$(openssl rand -hex 4)" i
+    report "$m" "$1" failed || return 1
+    for i in $(seq 150); do has "$2" "$m" && { echo "$m"; return 0; }; sleep 2; done
+    echo "pod $2 doesn't list $m after 5 minutes" >&2; return 1; }
   resolve() { report "$1" "$2" ok; }   # resolve <marker> <pod>
   ```
 
@@ -149,7 +154,7 @@ member list the Job waits for is taken now.
 2. Start the Job with the beta.14 image (`$b14`; pod 0 runs the old one):
 
    ```sh
-   sed "s/sha256:REPLACE_WITH_WORKER_DIGEST/${b14#sha256:}/" deploy/jobs/rocky-link-owner.yaml \
+   sed "s/sha256:REPLACE_WITH_WORKER_DIGEST/$b14/" deploy/jobs/rocky-link-owner.yaml \
      | kubectl apply -f -
    kubectl -n monitoring logs -f job/prism-rocky-link-owner
    ```
@@ -218,8 +223,10 @@ hour). Wait for `blockers []` in its log, `resolve "$m2" 0`, back up its
 
 If pod 1 or 2 restarted on its own before pod 0 swapped (an eviction: its
 log shows `joining again` while pod 0 was still v71), it joined through the
-old owner node. After step 3, delete its `/data/prism` on its node and
-delete the pod: it joins again through the new owner device.
+old owner node. After step 3, on its node, move its data directory aside
+(`mv …/prism …/prism-old-$(date +%s)` in the PV's directory) and delete the
+pod right away. It joins again through the new owner device and takes the
+app releases back from that directory.
 
 ## 5. Phone and Macs
 
