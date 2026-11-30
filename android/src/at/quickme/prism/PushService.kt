@@ -84,6 +84,9 @@ class PushService : Service() {
         Hotspot.apply(this)
         Calls.watch(this)
         AudioContext.start(this)
+        // Other apps' media and VoIP calls (PrismNotificationListener.kt); the shell blocks.
+        val c = applicationContext
+        Thread({ PrismNotificationListener.ensureAccess(c) }, "PrismListenerAccess").start()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

@@ -116,10 +116,12 @@ object AudioContext {
         }
     }
 
-    /** A call app's notification about a call was posted ([notice]) or went (null). */
+    /** The notification under [key] is a call app's call notification ([notice]), or isn't (null: not a call, or gone). */
     internal fun notice(c: Context, key: String, notice: CallNotice?) {
-        synchronized(notices) { if (notice == null) notices.remove(key) else notices[key] = notice }
-        refresh(c.applicationContext)
+        val changed = synchronized(notices) {
+            if (notice == null) notices.remove(key) != null else notices.put(key, notice) != notice
+        }
+        if (changed) refresh(c.applicationContext)
     }
 
     /** The notification listener disconnected: what it saw is no longer known. */

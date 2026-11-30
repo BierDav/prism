@@ -26,7 +26,11 @@ object Toggles {
         return when (card.kind) {
             "flashlight" -> Tools.FLASHLIGHT to args("on" to JsonPrimitive(on))
             "dnd" -> Tools.DND to args("on" to JsonPrimitive(on))
-            "media" -> Tools.MEDIA to args("action" to JsonPrimitive(if (on) "play" else "pause"))
+            "media" -> Tools.MEDIA to args(
+                "action" to JsonPrimitive(if (on) "play" else "pause"),
+                // A card for a named app ("Spotify") switches that app's playback.
+                *listOfNotNull(card.title.takeIf { it != "Media" }?.let { "app" to JsonPrimitive(it) }).toTypedArray(),
+            )
             "volume" -> stream(card)?.let { Tools.VOLUME to args("stream" to JsonPrimitive(it), "change" to JsonPrimitive(if (on) "unmute" else "mute")) }
             else -> null
         }
