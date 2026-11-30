@@ -22,28 +22,34 @@ import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
+import androidx.wear.compose.foundation.lazy.ScalingLazyListState
 import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
 import androidx.wear.compose.material3.AppScaffold
-import androidx.wear.compose.material3.FilledTonalButton
 import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
+import androidx.wear.compose.material3.dynamicColorScheme
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -95,67 +101,103 @@ class WatchAssistActivity : ComponentActivity() {
         }
         setContent {
             val state = rememberScalingLazyListState()
-            MaterialTheme {
-                AppScaffold {
-                    ScreenScaffold(scrollState = state) { padding ->
-                        Box(Modifier.fillMaxSize()) {
-                            if (Build.VERSION.SDK_INT >= 33) {
-                                val motion = rememberWatchGlowMotion(glowPhase) { done ->
-                                    if (done == WatchGlowPhase.Invoke && glowPhase == WatchGlowPhase.Invoke) glowPhase = WatchGlowPhase.Idle
-                                }
-                                WatchAssistantGlow(
-                                    phase = glowPhase,
-                                    micState = when (phase) {
-                                        Phase.LISTENING -> WatchMicState.Listening
-                                        Phase.THINKING -> WatchMicState.Processing
-                                        Phase.ANSWERING, Phase.DONE -> WatchMicState.Closed
-                                    },
-                                    level = { level },
-                                    // Waiting for a tap (Speak): Gemini's glow stays open and calm.
-                                    micButtonVisible = phase == Phase.DONE,
-                                    modifier = Modifier.fillMaxSize(),
+            // The watch's own colours, as Gemini themed does (qlp: the
+            // watch's dynamic scheme, the glow's colours from it); Gemini's
+            // blue ones where the watch has none.
+            val scheme = remember { dynamicColorScheme(this) }
+            val glowColors = remember(scheme) { scheme?.let { WatchGlowColors.themed(it) } ?: WatchGlowColors() }
+            MaterialTheme(colorScheme = scheme ?: MaterialTheme.colorScheme) {
+                CompositionLocalProvider(GeminiText.LocalColor provides (scheme?.onSurface ?: GeminiText.LocalColor.current)) {
+                    Box(Modifier.fillMaxSize().background(Color.Black)) {
+                        // Gemini's response screen takes over once words come; the
+                        // listening content fades out under it (WatchGlowPhase.Answer).
+                        val answering = glowPhase == WatchGlowPhase.Answer && lines.any { it.kind == "answer" }
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            val motion = rememberWatchGlowMotion(glowPhase) { done ->
+                                if (done == WatchGlowPhase.Invoke && glowPhase == WatchGlowPhase.Invoke) glowPhase = WatchGlowPhase.Idle
+                            }
+                            WatchAssistantGlow(
+                                phase = glowPhase,
+                                micState = when (phase) {
+                                    Phase.LISTENING -> WatchMicState.Listening
+                                    Phase.THINKING -> WatchMicState.Processing
+                                    Phase.ANSWERING, Phase.DONE -> WatchMicState.Closed
+                                },
+                                level = { level },
+                                // Waiting for a tap: Gemini's glow stays open and calm.
+                                micButtonVisible = phase == Phase.DONE,
+                                modifier = Modifier.fillMaxSize(),
+                                colors = glowColors,
+                                theming = scheme != null,
+                                motion = motion,
+                            )
+                            if (!answering || motion.contentAlpha.value > 0f) {
+                                WatchListeningContent(
                                     motion = motion,
+                                    micButtonVisible = phase == Phase.DONE,
+                                    query = heard.ifEmpty { null }.takeIf { notice == null },
+                                    system = notice,
+                                    detail = lines.lastOrNull { it.kind == "step" && it.running }?.text?.takeIf { phase == Phase.THINKING },
+                                    onMic = { listen() },
                                 )
                             }
-                            ScalingLazyColumn(state = state, contentPadding = padding, modifier = Modifier.fillMaxSize()) {
-                                item {
-                                    Text(
-                                        heard.ifEmpty { if (phase == Phase.LISTENING) "Listening…" else "" },
-                                        style = MaterialTheme.typography.titleSmall,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-                                    )
-                                }
-                                for ((i, l) in lines.withIndex()) item(key = i) {
-                                    Text(
-                                        when (l.kind) {
-                                            "step" -> (if (l.running) "… " else if (l.failed) "✕ " else "✓ ") + l.text
-                                            "card" -> "▢ " + l.text
-                                            else -> l.text
-                                        },
-                                        style = if (l.kind == "answer") MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
-                                        color = if (l.kind == "problem") MaterialTheme.colorScheme.error else Color.Unspecified,
-                                        textAlign = if (l.kind == "answer") TextAlign.Start else TextAlign.Center,
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
-                                    )
-                                }
-                                notice?.let { n ->
-                                    item {
-                                        Text(n, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
-                                    }
-                                }
-                                if (phase == Phase.DONE) item {
-                                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                        FilledTonalButton(onClick = { listen() }, label = { Text("Speak") }, modifier = Modifier.size(width = 120.dp, height = 48.dp))
-                                    }
-                                }
+                            if (answering) {
+                                Answer(state, Modifier.graphicsLayer {
+                                    alpha = motion.answerAlpha.value
+                                    translationY = motion.answerTranslationY.value
+                                })
                             }
+                        } else {
+                            Answer(state, Modifier)
                         }
                     }
                 }
             }
         }
         listen()
+    }
+
+    /** The answer as it comes: the owner's words, the assistant's steps and words, the mic when it's done. */
+    @Composable
+    private fun Answer(state: ScalingLazyListState, modifier: Modifier) {
+        val small = LocalConfiguration.current.screenHeightDp <= 226
+        AppScaffold {
+            ScreenScaffold(scrollState = state) { padding ->
+                ScalingLazyColumn(state = state, contentPadding = padding, modifier = modifier.fillMaxSize()) {
+                    if (heard.isNotEmpty()) item {
+                        Text(
+                            heard,
+                            style = GeminiText.query(small),
+                            color = GeminiText.color.copy(alpha = 0.7f),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                        )
+                    }
+                    for ((i, l) in lines.withIndex()) item(key = i) {
+                        Text(
+                            when (l.kind) {
+                                "step" -> (if (l.running) "… " else if (l.failed) "✕ " else "✓ ") + l.text
+                                "card" -> "▢ " + l.text
+                                else -> l.text
+                            },
+                            style = if (l.kind == "answer") MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
+                            color = if (l.kind == "problem") MaterialTheme.colorScheme.error else GeminiText.color,
+                            textAlign = if (l.kind == "answer") TextAlign.Start else TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+                        )
+                    }
+                    notice?.let { n ->
+                        item {
+                            Text(n, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                    if (phase == Phase.DONE) item {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            MicButton(onClick = { listen() })
+                        }
+                    }
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -185,6 +227,7 @@ class WatchAssistActivity : ComponentActivity() {
         }
         notice = null
         heard = ""
+        lines = emptyList()
         phase = Phase.LISTENING
         meter.reset()
         level = 0

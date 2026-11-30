@@ -17,6 +17,7 @@ class AppTest {
     @Test fun cleanup() = cleanupChecks()
     @Test fun lookup() = lookupChecks()
     @Test fun waits() = waitsChecks()
+    @Test fun energyColors() = energyColorsChecks()
 
     /** The remote-write body, decoded by the reference snappy too (remote_write_decode.py) where python3 has it. */
     @Test
