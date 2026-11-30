@@ -1,5 +1,5 @@
 // The four-finger gesture recognizer behind Trackpad.swift: raw trackpad
-// frames in, volume steps and track skips out. Pure and deterministic (no
+// frames in, playback, volume steps and track skips out. Pure and deterministic (no
 // AppKit, no clock), so the self-test and `trackpad-replay` drive it with
 // synthetic or recorded frames exactly as the app does with live ones.
 //
@@ -79,7 +79,7 @@ struct TouchFrame: Codable {
 }
 
 enum GestureAction: String, Codable, Equatable {
-    case volumeUp, volumeDown, nextTrack, previousTrack
+    case playPause, volumeUp, volumeDown, nextTrack, previousTrack
     /// Haptics only: a crumble tick towards the commit point (its strength
     /// is `skipProgress`), crossing it, and crossing back.
     case skipTick, skipCommit, skipUncommit
@@ -264,6 +264,51 @@ struct IntentDecision {
     var accepted: Bool
 }
 
+/// A tap requires four fingers to land within 80 ms and lift within 240 ms
+/// of the first contact. Measure each finger's travel from where it touched
+/// so that a short pinch or rotation cannot look like a stationary hand.
+private struct FourFingerTap {
+    private var startedAt: Double?
+    private var reachedFour = false
+    private var rejected = false
+    private var anchors: [Int32: TouchContact] = [:]
+
+    mutating func process(at t: Double, fingers: [Int32: TouchContact], touching: Int, eligible: Bool) -> Bool {
+        if touching == 0 {
+            let tapped = eligible && !rejected && reachedFour && t - (startedAt ?? t) <= 0.24
+            self = Self()
+            return tapped
+        }
+        guard !rejected else { return false }
+        let start = startedAt ?? t
+        startedAt = start
+        guard eligible, touching == fingers.count, touching <= 4, t - start <= 0.24 else {
+            rejected = true
+            return false
+        }
+
+        if !reachedFour {
+            guard t - start <= 0.08, anchors.keys.allSatisfy({ fingers[$0] != nil }) else {
+                rejected = true
+                return false
+            }
+            for (id, finger) in fingers where anchors[id] == nil { anchors[id] = finger }
+            reachedFour = fingers.count == 4
+        }
+        for (id, finger) in fingers {
+            guard let anchor = anchors[id], hypot(finger.x - anchor.x, finger.y - anchor.y) <= 3 else {
+                rejected = true
+                return false
+            }
+        }
+        // A finger that lifts cannot rejoin the same tap.
+        if reachedFour, fingers.count < anchors.count {
+            anchors = anchors.filter { fingers[$0.key] != nil }
+        }
+        return false
+    }
+}
+
 final class GestureRecognizer {
     enum Phase: Equatable {
         case idle
@@ -298,6 +343,7 @@ final class GestureRecognizer {
 
     // The contacts of the previous frame (fingers only), by id.
     private var previous: [Int32: TouchContact] = [:]
+    private var tap = FourFingerTap()
     /// When each finger touched down.
     private var landed: [Int32: Double] = [:]
     /// Per gesture: where each finger was when it joined.
@@ -387,6 +433,10 @@ final class GestureRecognizer {
             if touching.isEmpty { phase = .idle }
         }
         if phase != .idle, touching.isEmpty { phase = .idle }
+        if tap.process(at: t, fingers: current, touching: touching.count,
+                       eligible: tuning.enabled && (phase == .idle || phase == .possible)) {
+            actions.append(.playPause)
+        }
         return actions
     }
 
@@ -739,7 +789,17 @@ enum GestureSelfTest {
 
     static func run() -> Bool {
         let up = { (p: Double) in (0.0, 40 * p, 1.0, 0.0) }
+        let still = { (_: Double) in (0.0, 0.0, 1.0, 0.0) }
         let cases: [(String, Hand, (([GestureAction]) -> Bool))] = [
+            ("quick four-finger tap: play/pause once",
+             Hand(duration: 0.06, jitter: 0.3, stagger: 0.01, motion: still), { $0 == [.playPause] }),
+            ("three-finger tap: nothing", Hand(fingers: 3, duration: 0.06, motion: still), { $0.isEmpty }),
+            ("four-finger tap with a thumb: nothing",
+             Hand(thumb: true, duration: 0.06, motion: still), { $0.isEmpty }),
+            ("four-finger tap with slow landing: nothing",
+             Hand(duration: 0.02, stagger: 0.035, motion: still), { $0.isEmpty }),
+            ("small, quick pinch: nothing",
+             Hand(duration: 0.1, motion: { (0, 0, 1 - 0.15 * $0, 0) }), { $0.isEmpty }),
             ("swipe up 40 mm: 5 steps up", Hand(motion: up), { $0 == Array(repeating: .volumeUp, count: 5) }),
             ("swipe down 30 mm: 4 steps down", Hand(motion: { (0, -30 * $0, 1, 0) }),
              { $0 == Array(repeating: .volumeDown, count: 4) }),

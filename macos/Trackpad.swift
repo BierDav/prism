@@ -1,6 +1,6 @@
-// Four-finger trackpad gestures for the media: swipe up or down for the
-// volume, one step per few millimetres of travel; swipe left or right for
-// the next or previous track. Each step and skip clicks the trackpad's
+// Four-finger trackpad gestures for the media: tap to play or pause; swipe
+// up or down for the volume, or left or right for the next or previous
+// track. Each step and skip clicks the trackpad's
 // haptic engine, and the scroll the fingers would cause is swallowed.
 // TrackpadGestures.swift recognizes; this is the Mac around it:
 //
@@ -345,7 +345,7 @@ enum MediaKeys {
         case .volumeDown: press(soundDown)
         case .nextTrack: press(next)
         case .previousTrack: press(previous)
-        case .skipTick, .skipCommit, .skipUncommit: break
+        case .playPause, .skipTick, .skipCommit, .skipUncommit: break
         }
     }
 
@@ -586,6 +586,7 @@ final class TrackpadGestures {
                 case .skipCommit: haptics.play(.commit, deviceID: deviceID)
                 case .skipUncommit: haptics.play(.uncommit, deviceID: deviceID)
                 case .nextTrack, .previousTrack: Self.skip(action)
+                case .playPause: TrackpadPlayback.toggleOrOpen()
                 case .volumeUp, .volumeDown: break
                 }
             }
