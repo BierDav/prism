@@ -20,6 +20,7 @@ import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.ModelPick
 import at.quickme.prism.assistant.core.PhoneNumbers
 import at.quickme.prism.assistant.core.ProfileModel
+import at.quickme.prism.assistant.core.Problems
 import at.quickme.prism.assistant.core.SettingCard
 import at.quickme.prism.assistant.core.Toggles
 import at.quickme.prism.assistant.core.ToolArgumentException
@@ -105,6 +106,21 @@ internal fun assistantChecks() {
     check(formatDuration(3900) == "1 h 5 min" && formatDuration(90) == "1 min 30 s" && formatDuration(0) == "0 s", "durations")
     check(Tools.label(Tools.WEATHER, buildArgs("place" to "Graz")) == "Checking the weather in Graz", "a tool's line with its argument")
     check(Tools.label(Tools.WEATHER) == "Checking the weather here", "a tool's line without")
+
+    // --- Why a turn failed (Problems) ---
+    val cooldown = "Error from client: OpenAILLMClient\nStatus code: 429\nError body: {\"error\":{\"code\":\"model_cooldown\"," +
+        "\"last_upstream_error\":\"Individual quota reached. Resets in 65h7m41s.\",\"message\":\"secret prompt echo\"}}"
+    val spent = Problems.of(cooldown, "agy-pro/gemini-4-neon", connection = false)
+    check(spent == "The assistant's model agy-pro/gemini-4-neon has used up its quota until it resets in 65 h 7 min. " +
+        "Choose another model in the Assistant profile, or set assistant_model.", "a spent quota: $spent")
+    check("secret" !in spent, "never the gateway's body")
+    check(Problems.of("Status code: 429\nError body: slow down", "m", false).startsWith("The gateway is limiting requests to m"), "a plain 429")
+    check(Problems.of("Status code: 401", "m", false).startsWith("The gateway refused the assistant's key"), "a refused key")
+    check(Problems.of("Status code: 404", "m", false).startsWith("The gateway doesn't serve the model m"), "an unknown model")
+    check(Problems.of("Status code: 502", "m", false) == "The model's gateway had a problem (HTTP 502). Try again in a moment.", "a 5xx")
+    check(Problems.of("timeout", "m", connection = true) == "No connection to the model's gateway.", "no connection")
+    check(Problems.resetIn("Resets in 41s") == "41 s" && Problems.resetIn("no reset") == null, "reset times")
+    check(Problems.NO_MODEL.startsWith("The assistant has no model set."), "no model")
 
     // --- Weather ---
     check(Weather.geocodeUrl("Sankt Pölten").endsWith("name=Sankt+P%C3%B6lten"), "the place is encoded")

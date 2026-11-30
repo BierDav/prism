@@ -76,6 +76,7 @@ async fn the_creator_ends_a_replaced_workers_device_and_others_may_not() {
         creator.node().await.expect("node"),
         old.node().await.expect("node"),
     );
+    let old_contact = old.contact().await.expect("contact");
     // The replaced worker's pod is gone.
     old.close().await.expect("close old");
     attach_b.close().await;
@@ -124,6 +125,16 @@ async fn the_creator_ends_a_replaced_workers_device_and_others_may_not() {
     let after = nodes(&listed(creator.members().await.expect("members")));
     assert!(!after.contains(&old_node), "still a member: {after:?}");
     assert!(after.contains(&own), "{after:?}");
+
+    // A peer list set before the unlink still names the old node: it is
+    // skipped, and doesn't keep the list (or the replica's open) from working.
+    assert_eq!(
+        creator
+            .add_peers(vec![old_contact])
+            .await
+            .expect("a revoked contact is skipped"),
+        0
+    );
 
     other.close().await.expect("close other");
     creator.close().await.expect("close creator");
