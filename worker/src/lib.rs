@@ -24,10 +24,13 @@ pub mod pairing;
 pub mod placement_log;
 pub mod placement_stream;
 pub mod provision;
+pub mod publications;
 pub mod push;
 pub mod questions;
 pub mod rocky_route;
 pub mod rocky_status;
+#[cfg(feature = "scripts")]
+pub mod subscriptions;
 pub mod t3;
 pub mod telemetry;
 #[cfg(test)]

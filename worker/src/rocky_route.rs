@@ -149,7 +149,9 @@ async fn forward(io: TokioIo<hyper::upgrade::Upgraded>, address: &str) -> Result
                 if n == 0 {
                     break;
                 }
-                ws_sink.send(Message::Binary(buf[..n].to_vec().into())).await?;
+                ws_sink
+                    .send(Message::Binary(buf[..n].to_vec().into()))
+                    .await?;
             }
             Ok(())
         }

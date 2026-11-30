@@ -93,6 +93,8 @@ pub struct PrismClient {
     placement_usage_changed: tokio::sync::watch::Sender<()>,
     /// Serialises this process's writes of assistant conversations.
     pub(crate) assistant_lock: tokio::sync::Mutex<()>,
+    /// Serialises this process's publication writes (publications.rs).
+    pub(crate) publications_lock: tokio::sync::Mutex<()>,
 }
 
 impl PrismClient {
@@ -115,7 +117,11 @@ impl PrismClient {
         let networked = network.is_some();
         let client = Self::open_with(&directory, network, First::Join(invitation.trim())).await?;
         if networked {
-            client.db.set_sync(SyncMode::Live).await.map_err(storage_err)?;
+            client
+                .db
+                .set_sync(SyncMode::Live)
+                .await
+                .map_err(storage_err)?;
         }
         Ok(client)
     }
@@ -180,9 +186,9 @@ impl PrismClient {
             (false, First::Join(invitation)) => match config.open().await {
                 Ok(db) => db,
                 Err(err) if matches!(err.kind(), rocky_sdk::ErrorKind::JoinUnfinished) => {
-                    let code: InvitationCode = invitation
-                        .parse()
-                        .map_err(|e| PrismError::InvalidInput(format!("invalid invitation code: {e}")))?;
+                    let code: InvitationCode = invitation.parse().map_err(|e| {
+                        PrismError::InvalidInput(format!("invalid invitation code: {e}"))
+                    })?;
                     let database = config.join(&code).await.map_err(storage_err)?;
                     if let Some(hash) = &invitation_hash {
                         save_invitation_hash(dir_path, hash)?;
@@ -199,9 +205,9 @@ impl PrismClient {
                 created.database
             }
             (true, First::Join(invitation)) => {
-                let code: InvitationCode = invitation
-                    .parse()
-                    .map_err(|e| PrismError::InvalidInput(format!("invalid invitation code: {e}")))?;
+                let code: InvitationCode = invitation.parse().map_err(|e| {
+                    PrismError::InvalidInput(format!("invalid invitation code: {e}"))
+                })?;
                 let database = config.join(&code).await.map_err(storage_err)?;
                 if let Some(hash) = &invitation_hash {
                     save_invitation_hash(dir_path, hash)?;
@@ -217,6 +223,7 @@ impl PrismClient {
             host_usage: std::sync::Mutex::default(),
             placement_usage_changed: tokio::sync::watch::channel(()).0,
             assistant_lock: tokio::sync::Mutex::new(()),
+            publications_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -531,7 +538,6 @@ async fn write_report_tx(
 }
 
 impl PrismClient {
-
     /// The rest of a placement sync, after this host's report is stored.
     async fn after_report(
         &self,
@@ -607,14 +613,11 @@ impl PrismClient {
             {
                 option_ids.insert(k.clone(), r.option_id.clone());
             }
-            let shared = shared_host_usage
-                .get(&k)
-                .map(|(_, r)| r)
-                .or_else(|| {
-                    snapshot_fallback
-                        .as_ref()
-                        .and_then(|s| s.models.get(&k.replace('\0', "/")))
-                });
+            let shared = shared_host_usage.get(&k).map(|(_, r)| r).or_else(|| {
+                snapshot_fallback
+                    .as_ref()
+                    .and_then(|s| s.models.get(&k.replace('\0', "/")))
+            });
             let (session, weekly) = usage_readings(m, usage, shared, now_unix);
             host_models.insert(
                 k,
@@ -3415,9 +3418,14 @@ mod retry_tests {
 
     #[test]
     fn incomplete_is_told_apart_from_a_busy_database() {
-        assert!(PrismError::Unavailable("hosts is not available: Incomplete".into()).is_incomplete());
+        assert!(
+            PrismError::Unavailable("hosts is not available: Incomplete".into()).is_incomplete()
+        );
         assert!(PrismError::Storage("hosts is not available: Incomplete".into()).is_incomplete());
-        assert!(!PrismError::Unavailable("transaction was rolled back: Preempted".into()).is_incomplete());
+        assert!(
+            !PrismError::Unavailable("transaction was rolled back: Preempted".into())
+                .is_incomplete()
+        );
         assert!(!PrismError::NotFound.is_incomplete());
     }
 

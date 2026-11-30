@@ -9,13 +9,13 @@ workers behind them and the `prism` CLI machines report with.
 
 | Path | What |
 |---|---|
-| `cli/` | The `prism` CLI (Rust): `prism run`/`report`/`ping` on every fleet host, `register-t3*` on every T3 host, `prism pair`/`machines` in a worker pod (`docs/worker.md`); `packages.<system>.prism` |
+| `cli/` | The `prism` CLI (Rust): `prism run`/`report`/`ping` on every fleet host, `prism publish` on the dev hosts (a local service at `https://<name>.quickme.at/` and `https://quickme.at/<code>` while it runs; `docs/worker.md`, "Publications"), `register-t3*` on every T3 host, `prism pair`/`machines` in a worker pod (`docs/worker.md`); `packages.<system>.prism` |
 | `worker/` | The prism worker (Rust): Prism's server, a StatefulSet in the cluster serving `prism.quickme.at`, each pod a replica of Prism's Rocky database (`docs/worker.md`). `worker/Dockerfile` builds the image `ghcr.io/bierdav/prism-worker`, which also carries `prism` |
 | `rocky-prism/`, `rocky-prism-ffi/`, `uniffi-bindgen/` | Prism's Rocky schema and client API, shared by the worker and the apps, and the apps' bindings to it |
 | `deploy/` | The Kubernetes manifests Argo CD deploys (`apps/prism.yaml` in selfhosted-platform); CI pins the image here |
 | `docs/prism-api.md` | The contract between the workers and the apps |
 | `docs/placement.md` | Placement profiles: how Prism schedules models across T3 hosts and the phone API |
-| `macos/` | **Prism for macOS**: a menu-bar popout with the server's alerts and agents, the hosts' performance and the approvals, the approval dialog, Touch ID and the Secure Enclave key; `install.sh` builds it |
+| `macos/` | **Prism for macOS**: a menu-bar popout with the server's alerts and agents, the hosts' performance and the subscriptions, the approval dialog, Touch ID and the Secure Enclave key; `install.sh` builds it |
 | `shared/` | The code both apps share: Kotlin Multiplatform, a Kotlin Toolchain module the Android app depends on, linked into the Mac app as `PrismShared.framework` (Kotlin/Native, built by Nix); `shared/README.md` |
 | `android/` | **Prism for Android**: the same, a StrongBox key behind a fingerprint; Kotlin and Jetpack Compose (Material 3 Expressive), built with the Kotlin Toolchain (`android/module.yaml`) |
 | `project.yaml`, `kotlin`, `libs.versions.toml`, `build-plugins/` | The Kotlin Toolchain's project (`./kotlin`, its wrapper; no Gradle): the apps' modules, their libraries, and the plugins that build the Rust code the apps need with cargo as part of their builds (`uniffi`: rocky-prism-ffi's bindings and host library for shared/; `android-natives`: the Android libraries) |
@@ -59,8 +59,17 @@ The menu-bar popout's tabs:
 - **Machines**: every fleet host's and cluster node's CPU, memory, disk,
   network, load, uptime and battery, with the last two hours of CPU and
   memory (`GET /v1/machines/metrics`); click a host for its filesystems.
-- **Approvals**: what waits for the owner's decision (a click opens it), the
-  last decisions and this Mac's public key.
+- **Subscriptions**: the small scripts the phone's assistant writes ("Notify
+  me when …"), which the leading worker runs on a cron schedule: each one's
+  schedule in words, urgency, last and next run and last error, and the
+  notifications they sent; click one for its description, time zone, last
+  log and script, to change its urgency, pause or resume it, run it now or
+  delete it. Their notifications come by urgency: `silent` without sound,
+  `normal` with, `urgent` time-sensitive with sound, `ring` repeating its
+  sound until the notification is clicked or the popout opens (at most five
+  minutes); a click opens the notification's link, else this tab.
+  (Time-sensitive needs an entitlement `install.sh` doesn't sign with; without
+  it they come as regular notifications.)
 - **Wi-Fi** (the Wi-Fi icon): the reliable networks the Mac leaves the
   phone's hotspot for, and the phone's hotspot it joins after asking the
   phone; add the current, a nearby, a known or a typed network, or remove one
@@ -68,7 +77,9 @@ The menu-bar popout's tabs:
 
 Approvals are generic (`shared/`: `Approvals.kt`): something asks, with a
 title, its source, a summary, details and optionally the T3 thread that asks,
-and the dialog shows it until it expires. Approve takes one touch of Touch ID
+and the dialog shows it until it expires; the menu-bar glyph is filled while
+one waits. This Mac's public key is in the popout's ⋯ menu (Copy Public Key)
+and `prism pubkey`. Approve takes one touch of Touch ID
 and signs the approval with the Secure Enclave key (SSHSIG, namespace
 `approval@prism.quickme.at`); Deny is Esc. T3 approvals offer one-time or session approval where the provider supports it.
 
@@ -96,7 +107,14 @@ The same alerts and actions, the Machines tab with the hosts' performance,
 approvals signed with a StrongBox key behind a fingerprint, T3's questions
 answered on the phone (approvals and questions each wait as a sticky
 notification until they are decided or answered, here, in T3 or elsewhere;
-it opens them full screen: `ApproveActivity`, `Questions.kt`), the
+it opens them full screen: `ApproveActivity`, `Questions.kt`; the device
+key to copy is on the Phone tab), the Subscriptions tab (what the
+assistant's subscriptions watch, each with its schedule, urgency and last
+run, and the notifications they sent; one opens with its log, error and
+script, to pause, run now, delete or make louder or quieter;
+`SubscriptionsTab.kt`) and their notifications by urgency, where `ring`
+rings like an alarm, full screen over the lock screen and through Do Not
+Disturb, until dismissed, at most five minutes (`RingActivity.kt`), the
 phone's metrics, NetBird (with an exit node to pick on the Phone tab, for
 all of the phone's traffic) and the shell: a server running as the adb
 shell user, which the cluster starts over adb after each reboot (then
@@ -109,7 +127,10 @@ Prism's composer over the live app: on a Pixel the screen squeezes in under
 the press and springs back (SystemUI's invocation effect, which Prism asks
 for as the Google app does), Gemini's edge glow plays once round the
 display (`EdgeGlow.kt`, its shader unchanged), and a swipe up on the
-overlay or Back takes it away. The composer and its chips look like
+overlay or Back takes it away. A touch and hold on Pixel Buds brings it up
+too, in place of Gemini (`BudsAssistant.kt`, `docs/pixel-buds.md`). The mic
+opening and closing and a request going out sound as in Gemini, on the phone
+and on headphones: Gemini's own sounds, played from the Google app (`Earcons.kt`). The composer and its chips look like
 Gemini's input card (Gemini's own colours, its halo round the card); it
 spreads over two rows while typing and spans the screen while the keyboard
 is up or an answer shows. Agents start on the machine and project Prism picks
@@ -127,7 +148,12 @@ its words and steps, from its T3 thread (`AssistConversation.kt`,
 thread (`POST /v1/agents/{id}/messages`); + starts a new request. The
 assistant's conversations are kept in Prism's replica (`assistant_*`
 tables, so on every device and across reinstalls); "New chat" starts another
-and keeps the last. The answer panel above the card is Gemini's (its controls
+and keeps the last. Asked to be told, alerted or rung when something
+happens ("ring my phone when Alexander's email arrives"), the assistant
+finds out what is meant (web search, the contacts and mail), writes a
+subscription's script, tries it on the leader (`test_subscription`) and
+saves it with the phone's time zone (`create_subscription`;
+`assistant/SubscriptionTools.kt`). The answer panel above the card is Gemini's (its controls
 above it, its bubbles and fading edges). Dragging the card up grows it with
 the finger and, past a threshold, into the conversation full screen in the
 same window (a shared transition; Back shrinks it into the card again), and
@@ -213,7 +239,8 @@ standard libraries itself) for the Rust code; the NDK comes from the SDK.
 To look at the UI without a phone, the `@Preview` composables in
 `android/previews/` show every screen with the debug build's sample data
 (`Sample.kt`: shared/'s objects, which sample mode also serves as the
-server's JSON through a `PrismTransport`), light and dark: the tabs, the alert, an approval, shell access and an app's
+server's JSON through a `PrismTransport`), light and dark: the tabs, the alert, an approval, a subscription
+opened and one ringing, shell access and an app's
 request for it, the assistant composer and a T3 question full screen. `nix build .#android-previews -o previews`
 renders them headless with layoutlib (through Paparazzi's renderer,
 `android/previews/render/Render.kt`), one PNG each at the Pixel 9 Pro's size,
@@ -233,7 +260,7 @@ nix flake check                    # the CLI and the worker
 prism self-test                    # SSHSIG approvals and enrollment messages against ssh-keygen -Y verify, and shared/
 prism preview --dark --expand 40   # the Mac's popout with sample alerts, in a window for screencapture
 prism preview --machines --snapshot m.png   # the Machines tab with sample hosts, drawn into a PNG
-prism preview --approvals --snapshot a.png  # the Approvals tab with sample pending approvals and decisions
+prism preview --subscriptions --snapshot s.png  # the Subscriptions tab with sample subscriptions and notifications
 prism preview --approval --snapshot d.png   # the approval dialog with a sample approval
 ```
 
@@ -319,6 +346,26 @@ seconds it lists the waiting and running threads on every T3 Prism reaches
 pushes `agent.question` once and `question.closed` when it is no longer
 pending. For Prism's own agents it also records that they wait for an answer.
 The owner answers in the app or in T3, and follows up in T3.
+
+#### Subscriptions
+
+Ask the phone's assistant to keep watch ("notify me when Theo updates his
+t3skills repo", "I'm expecting an email from Alexander, ring my phone when
+it arrives"). It works out what you mean (it looks the repository up, or
+finds every Alexander in your contacts and mail and asks which one), writes
+a small JavaScript script for it, tests it on the workers, and saves it as a
+subscription with a cron schedule and an urgency: `silent`, `normal`,
+`urgent`, or `ring` (the phone rings like an alarm, through Do Not Disturb,
+until you dismiss it). The leading worker runs each script on its schedule in
+a sandbox (QuickJS, with only `fetch` to the public internet, your mail
+accounts read-only, a `state` kept between runs, and `notify`), and the apps
+notify you when it finds what you wait for. The Subscriptions tab on the Mac
+and the phone lists them with their last run, their errors and what they
+sent, and pauses, runs or deletes them. A script that fails three runs in a
+row raises a warning alert (`SubscriptionFailing`, in the Alerts tab's
+"Subscriptions" group, with the error), which its next good run ends
+(docs/prism-api.md, "Subscriptions";
+docs/worker.md, "Subscriptions").
 
 ### Machines
 
@@ -406,7 +453,16 @@ Machines report check results to the workers at
 prism run brew-update -- /path/to/brew-update   # what scheduled jobs use
 prism report --output - brew-update failed < log
 prism ping                                      # check the token
+prism notify "Backup done" "412 GB in 3 h"      # notify the owner's phone and Macs
+prism ring "Deploy failed" "nixos-cluster-deploy exited 1"   # ring the phone
 ```
+
+`prism notify [--urgency silent|normal|urgent|ring] [--url URL] <title>
+[body|-]` notifies the owner from this machine, and `prism ring` is
+`--urgency ring`: the phone rings like an alarm until dismissed. Any agent on
+a fleet host can use it ("ring me when the build is done"); a retry sends
+nothing twice, and a machine may send 30 an hour. The notification names the
+machine and shows on the Subscriptions tab's recent notifications.
 
 - `prism run` passes the command's output through and exits with its code.
   A failure reports `failed` with the last 4,000 characters of output, the

@@ -1,5 +1,5 @@
 // The screens beside the main one: an alert (AlertScreen), the approval
-// screen (ApproveActivity), NetBird (NetbirdActivity),
+// screen (ApproveActivity), a ringing subscription (RingActivity), NetBird (NetbirdActivity),
 // shell access (ShellActivity) and an app's request for it (PermissionActivity).
 
 package at.quickme.prism.previews
@@ -69,6 +69,16 @@ private fun ApproveLongPreview() = Themed {
         remember { Sample.approval(long = true) }, position = 1, count = 1,
         notice = "No fingerprint is available (11).",
         onDeny = {}, onApprove = {}, onOpenThread = {}, canOpenThread = true,
+    )
+}
+
+/** A subscription that rings, full screen over the lock screen (RingActivity). */
+@ScreenPreviews
+@Composable
+private fun RingPreview() = Themed {
+    at.quickme.prism.RingScreen(
+        "Alexander's offer arrived", "Angebot Dachsanierung, Haus Kellergasse 12", hasLink = true, ringing = true,
+        onDismiss = {}, onOpen = {}, animate = false,
     )
 }
 

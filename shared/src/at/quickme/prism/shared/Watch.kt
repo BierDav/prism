@@ -13,12 +13,12 @@ import kotlinx.coroutines.launch
 /**
  * A [Flow] for Swift, which can't collect one: [watch] collects it on a
  * background dispatcher and calls back per value and once at the end (with
- * the error, or nil when it completed); [Subscription.cancel] stops it.
+ * the error, or nil when it completed); [Watching.cancel] stops it.
  * Swift wraps it in an AsyncThrowingStream (macos/Shared.swift). Kotlin
  * callers use [flow] directly.
  */
 class Watchable<T : Any>(val flow: Flow<T>) {
-    fun watch(onEach: (T) -> Unit, onComplete: (Throwable?) -> Unit): Subscription {
+    fun watch(onEach: (T) -> Unit, onComplete: (Throwable?) -> Unit): Watching {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         scope.launch {
             try {
@@ -31,11 +31,12 @@ class Watchable<T : Any>(val flow: Flow<T>) {
                 onComplete(e)
             }
         }
-        return Subscription(scope.coroutineContext[Job]!!)
+        return Watching(scope.coroutineContext[Job]!!)
     }
 }
 
-class Subscription internal constructor(private val job: Job) {
+/** A running [Watchable.watch]; [cancel] stops it. (Not `Subscription`: that is Subscriptions.kt's.) */
+class Watching internal constructor(private val job: Job) {
     fun cancel() = job.cancel()
 }
 

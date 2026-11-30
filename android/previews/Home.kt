@@ -27,8 +27,6 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import at.quickme.prism.AlertsState
 import at.quickme.prism.AlertsTab
-import at.quickme.prism.ApprovalsContent
-import at.quickme.prism.ApprovalsStatus
 import at.quickme.prism.AssistComposer
 import at.quickme.prism.AttachActions
 import at.quickme.prism.assistant.AssistAttachment
@@ -41,6 +39,8 @@ import at.quickme.prism.PhoneContent
 import at.quickme.prism.PlacementSection
 import at.quickme.prism.QuestionsState
 import at.quickme.prism.Sample
+import at.quickme.prism.SubscriptionsContent
+import at.quickme.prism.SubscriptionsState
 import at.quickme.prism.Tab
 import at.quickme.prism.shared.Approval
 import at.quickme.prism.ui.Appearance
@@ -55,14 +55,15 @@ internal fun SampleHome(
     pending: List<Approval> = emptyList(),
     questions: QuestionsState = remember { QuestionsState() },
     enrolled: Boolean = true,
-    approvals: ApprovalsStatus = remember { sampleApprovals() },
+    subscriptions: SubscriptionsState = remember { sampleSubscriptions() },
 ) {
     val machines = remember { sampleMachines() }
     val nav = remember { HomeNav(HomeNav.start(tab)).apply { alert?.let(::openAlert) } }
     HomeScaffold(
         nav, alerts, pending, questions,
+        subscriptions = subscriptions,
         snackbar = remember { SnackbarHostState() },
-        tabContent = { t, padding -> SampleTab(t, padding, alerts, machines, approvals, enrolled, nav.alert) },
+        tabContent = { t, padding -> SampleTab(t, padding, alerts, machines, subscriptions, enrolled, nav.alert) },
         alertContent = { id -> SampleAlert(id) },
     )
 }
@@ -73,17 +74,20 @@ private fun SampleTab(
     padding: PaddingValues,
     alerts: AlertsState,
     machines: MachinesState,
-    approvals: ApprovalsStatus,
+    subscriptions: SubscriptionsState,
     enrolled: Boolean,
     alert: Long?,
 ) {
     when (t) {
         Tab.Alerts -> AlertsTab(alerts, padding, show = {}, onOpen = {}, selected = alert, enrolled = enrolled)
         Tab.Machines -> MachinesTab(machines, padding, enrolled = enrolled)
-        Tab.Approvals -> ApprovalsContent(padding, approvals, onOpen = {}, onRaiseSample = {})
+        Tab.Subscriptions -> SubscriptionsContent(
+            subscriptions.list, subscriptions.error, subscriptions.loading, enrolled, padding, onOpen = {}, onOpenEvent = {},
+        )
         Tab.Phone -> PhoneContent(
             padding, remember { Sample.phoneStatus("vps-falkenstein") }, "1.0 (1)",
             onNetbird = {}, onCheckUpdates = {}, onRelease = {},
+            deviceKey = remember { sampleDeviceKey() },
             placementSettings = {
                 androidx.compose.foundation.layout.Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
                     at.quickme.prism.ui.SectionHeader("Placement", Modifier.padding(start = 4.dp, top = 8.dp))
@@ -119,12 +123,31 @@ private fun MachinesTabPreview() = Themed { SampleHome(Tab.Machines) }
 @ScreenPreviews
 @WholePreview
 @Composable
-private fun ApprovalsTabPreview() = Themed { SampleHome(Tab.Approvals) }
+private fun SubscriptionsTabPreview() = Themed { SampleHome(Tab.Subscriptions) }
 
-/** Nothing waits, nothing decided yet. */
+/** Nothing watched yet: how subscriptions come about. */
 @Preview(name = "empty", device = PHONE)
 @Composable
-private fun ApprovalsEmptyPreview() = Themed { SampleHome(Tab.Approvals, approvals = remember { sampleApprovals(empty = true) }) }
+private fun SubscriptionsEmptyPreview() = Themed {
+    SampleHome(Tab.Subscriptions, subscriptions = remember { SubscriptionsState().apply { list = at.quickme.prism.shared.SubscriptionList() } })
+}
+
+/** One subscription opened (the tab's sheet): a failing one, with its error and script. */
+@PartPreviews
+@Preview(name = "whole", widthDp = 412, heightDp = 1500)
+@Composable
+private fun SubscriptionDetailPreview() = Part {
+    val s = remember { Sample.subscriptionList().subscriptions.first { it.failing } }
+    at.quickme.prism.SubscriptionDetail(s, busy = false, onEnabled = {}, onRun = {}, onDelete = {}, onUrgency = {})
+}
+
+/** A ringing subscription opened. */
+@PartPreviews
+@Composable
+private fun SubscriptionRingDetailPreview() = Part {
+    val s = remember { Sample.subscriptionList().subscriptions.first { it.urgency == at.quickme.prism.shared.Urgency.RING } }
+    at.quickme.prism.SubscriptionDetail(s, busy = true, onEnabled = {}, onRun = {}, onDelete = {}, onUrgency = {})
+}
 
 @ScreenPreviews
 @WholePreview

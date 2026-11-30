@@ -36,6 +36,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let http_bind: SocketAddr = std::env::var("PRISM_WORKER_HTTP_BIND")
         .unwrap_or_else(|_| "0.0.0.0:8080".into())
         .parse()?;
+    // The internal port edge Traefik polls for the publications' routes;
+    // the cluster's Service exposes it, no Ingress routes it.
+    let edge_bind: SocketAddr = std::env::var("PRISM_WORKER_EDGE_BIND")
+        .unwrap_or_else(|_| "0.0.0.0:8081".into())
+        .parse()?;
     let data_dir = std::env::var("PRISM_WORKER_DATA").unwrap_or_else(|_| "./local/prism".into());
     let event_key = auth::secret("PRISM_EVENT_KEY").map(String::into_bytes);
 
@@ -115,6 +120,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let usage_task = state.usage.as_ref().map(|source| {
         let source = Arc::clone(source);
         tokio::spawn(async move { source.observe().await })
+    });
+    let edge_listener = TcpListener::bind(edge_bind).await?;
+    let edge = prism_worker::publications::edge_router(state.clone());
+    tokio::spawn(async move {
+        if let Err(err) = axum::serve(edge_listener, edge).await {
+            eprintln!("prism-worker: the edge port stopped: {err}");
+        }
     });
     let app = router(state.with_eligibility(leader.eligible.clone()));
     // Kubernetes stops the pod with SIGTERM; as PID 1 the worker gets no

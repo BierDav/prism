@@ -160,17 +160,20 @@ private struct OverlayScrollbars: NSViewRepresentable {
     func updateNSView(_ probe: Probe, context: Context) { probe.applyOverlayStyle() }
 }
 
-// MARK: - Window Bridge (screen height + mouse Back/Forward buttons)
+// MARK: - Window Bridge (screen height, mouse Back/Forward buttons, opening)
 
 struct PopoutWindowBridge: NSViewRepresentable {
     let onScreenHeight: (CGFloat) -> Void
     let onBack: () -> Void
     let onForward: () -> Void
+    /// The popout's window became key: the owner opened it.
+    var onOpen: () -> Void = {}
 
     final class Probe: NSView {
         var onScreenHeight: ((CGFloat) -> Void)?
         var onBack: (() -> Void)?
         var onForward: (() -> Void)?
+        var onOpen: (() -> Void)?
         private var observers: [NSObjectProtocol] = []
         private var mouseMonitor: Any?
 
@@ -191,7 +194,10 @@ struct PopoutWindowBridge: NSViewRepresentable {
             ) { [weak self] _ in self?.reportScreenHeight() })
             observers.append(center.addObserver(
                 forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main
-            ) { [weak self] _ in self?.reportScreenHeight() })
+            ) { [weak self] _ in
+                self?.reportScreenHeight()
+                self?.onOpen?()
+            })
             observers.append(center.addObserver(
                 forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
             ) { [weak self] _ in self?.reportScreenHeight() })
@@ -240,6 +246,7 @@ struct PopoutWindowBridge: NSViewRepresentable {
         probe.onScreenHeight = onScreenHeight
         probe.onBack = onBack
         probe.onForward = onForward
+        probe.onOpen = onOpen
         return probe
     }
 
@@ -247,6 +254,7 @@ struct PopoutWindowBridge: NSViewRepresentable {
         probe.onScreenHeight = onScreenHeight
         probe.onBack = onBack
         probe.onForward = onForward
+        probe.onOpen = onOpen
     }
 
     static func dismantleNSView(_ probe: Probe, coordinator: ()) {

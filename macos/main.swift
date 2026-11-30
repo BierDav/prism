@@ -44,7 +44,7 @@ func usage() -> Never {
                prism hotspot-uuid [--release] [KEYHEX WINDOW]
                prism wifi-status
                prism presence-status
-               prism preview [--menu-bar] [--dark|--light] [--approval|--approvals|--machines|--profiles|--wifi] [--expand N] [--live --config FILE] [--snapshot PNG]
+               prism preview [--menu-bar] [--dark|--light] [--approval|--machines|--profiles|--subscriptions|--wifi] [--expand N] [--live --config FILE] [--snapshot PNG]
 
         """.utf8))
     exit(2)

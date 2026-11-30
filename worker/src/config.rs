@@ -26,6 +26,54 @@ pub struct TextGenerationConfig {
     pub model: String,
 }
 
+/// Publications (`prism publish`, worker/src/publications.rs).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct PublishConfig {
+    /// The machines that may publish, each with the NetBird address edge
+    /// Traefik reaches it at. A machine not named here can't publish.
+    #[serde(default)]
+    pub machines: BTreeMap<String, String>,
+    /// Publications are `https://<name>.<domain>/` (default quickme.at).
+    #[serde(default)]
+    pub domain: String,
+    /// Short links are `https://<short_host>/<code>` (default: the domain).
+    #[serde(default)]
+    pub short_host: String,
+    /// The ports a machine may publish from (default 47000-47099), which
+    /// fleet opens on the dev hosts' NetBird interface.
+    #[serde(default)]
+    pub port_min: u16,
+    #[serde(default)]
+    pub port_max: u16,
+    /// The longest a publication lives, however its process renews it
+    /// (default 7 days).
+    #[serde(default)]
+    pub max_seconds: i64,
+    /// Names a publication may never take (the cluster's own hosts).
+    #[serde(default)]
+    pub reserved: Vec<String>,
+    /// The oauth2-proxy that signs the owner in with QuickMe for
+    /// `prism publish --authenticated` (its origin, as edge Traefik reaches
+    /// it); empty: such publications are refused.
+    #[serde(default)]
+    pub auth_url: String,
+    /// Where that proxy sends a visitor who is not signed in (default
+    /// https://auth.quickme.at/): `prism publish` checks an anonymous request
+    /// goes there before it says the publication is up.
+    #[serde(default)]
+    pub sign_in_url: String,
+}
+
+impl PublishConfig {
+    pub fn url(&self, name: &str) -> String {
+        format!("https://{name}.{}/", self.domain)
+    }
+
+    pub fn short_url(&self, code: &str) -> String {
+        format!("https://{}/{code}", self.short_host)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct DeviceConfig {
     #[serde(default)]
@@ -131,6 +179,8 @@ pub struct Config {
     pub android_publishers: Vec<String>,
     #[serde(default)]
     pub devices: BTreeMap<String, DeviceConfig>,
+    #[serde(default)]
+    pub publish: PublishConfig,
 }
 
 impl Config {
@@ -187,6 +237,22 @@ impl Config {
         if self.telemetry_user.is_empty() {
             self.telemetry_user = "prism_phone".into();
         }
+        let p = &mut self.publish;
+        if p.domain.is_empty() {
+            p.domain = "quickme.at".into();
+        }
+        if p.short_host.is_empty() {
+            p.short_host = p.domain.clone();
+        }
+        if p.port_min == 0 && p.port_max == 0 {
+            (p.port_min, p.port_max) = (47000, 47099);
+        }
+        if p.sign_in_url.is_empty() {
+            p.sign_in_url = "https://auth.quickme.at/".into();
+        }
+        if p.max_seconds == 0 {
+            p.max_seconds = 7 * 24 * 60 * 60;
+        }
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -217,6 +283,21 @@ impl Config {
                     return Err(format!("machine name {n:?} is used by {other} too"));
                 }
             }
+        }
+        for (name, address) in &self.publish.machines {
+            if !is_valid_machine_name(name) {
+                return Err(format!("publish: invalid machine name {name:?}"));
+            }
+            // Only NetBird's addresses: a publication must never route into
+            // the cluster or the nodes' own networks.
+            if !crate::publications::netbird_address(address) {
+                return Err(format!(
+                    "publish: {name}'s address {address:?} is not a NetBird IPv4 address (100.64.0.0/10)"
+                ));
+            }
+        }
+        if self.publish.port_min == 0 || self.publish.port_min > self.publish.port_max {
+            return Err("publish: port_min must be at least 1 and at most port_max".into());
         }
         if !self.cluster_machine.is_empty()
             && !self

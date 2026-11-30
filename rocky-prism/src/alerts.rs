@@ -46,6 +46,9 @@ const FORK_SYNC_SOURCE: &str = "prism-fork-kit";
 /// A watched GitHub Actions workflow failed on its branch (`ci_watch`).
 pub const CI_ALERT_NAME: &str = "CiWorkflowFailed";
 const CI_SOURCE: &str = "prism-ci";
+/// A subscription's script failed several runs in a row (`subscriptions`).
+pub const SUBSCRIPTION_ALERT_NAME: &str = "SubscriptionFailing";
+const SUBSCRIPTION_SOURCE: &str = "prism-subscriptions";
 
 /// The longest instruction a fix request carries.
 pub const MAX_INSTRUCTION_CHARS: usize = 10_000;
@@ -117,6 +120,8 @@ impl AmAlert {
     fn is_worker_episode(&self) -> bool {
         (self.label("source") == FORK_SYNC_SOURCE && self.name() == FORK_SYNC_ALERT_NAME)
             || (self.label("source") == CI_SOURCE && self.name() == CI_ALERT_NAME)
+            || (self.label("source") == SUBSCRIPTION_SOURCE
+                && self.name() == SUBSCRIPTION_ALERT_NAME)
     }
 
     fn parse(payload: &str) -> Self {
@@ -239,6 +244,7 @@ pub const CATEGORY_ORDER: &[&str] = &[
     "Public websites",
     "Monitoring",
     "CI and updates",
+    "Subscriptions",
     "Other",
 ];
 
@@ -448,6 +454,11 @@ const CATALOG: &[(&str, &str, &str)] = &[
         CI_ALERT_NAME,
         "CI and updates",
         "A CI workflow failed on main",
+    ),
+    (
+        SUBSCRIPTION_ALERT_NAME,
+        "Subscriptions",
+        "A subscription's script keeps failing",
     ),
     (
         "ForkSyncStale",
@@ -737,6 +748,20 @@ pub struct Notification {
     /// app.settings: the device whose settings changed.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub device: String,
+    /// publication.*: the publication, its address and its short link;
+    /// subscription.fired: `url` is the link to open.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub publication_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub short_url: String,
+    /// subscription.fired: the subscription and the notification's urgency
+    /// (`url` is the link to open, `host` the machine that sent it).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subscription_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub urgency: String,
 }
 
 fn is_zero(v: &i64) -> bool {
@@ -760,10 +785,16 @@ impl Notification {
     pub fn priority(&self) -> i64 {
         match (self.kind.as_str(), self.severity.as_str()) {
             ("alert.firing", "critical") => 5,
+            ("subscription.fired", _) => match self.urgency.as_str() {
+                "ring" => 5,
+                "urgent" => 4,
+                "silent" => 2,
+                _ => 3,
+            },
             ("alert.firing", "warning") | ("agent.question", _) => 4,
             (
                 "alert.ended" | "agent.started" | "app.release" | "app.settings"
-                | "question.closed" | "placement.changed",
+                | "question.closed" | "placement.changed" | "publication.ended",
                 _,
             ) => 1,
             _ => 3,
@@ -966,6 +997,46 @@ impl PrismClient {
             ])
         });
         self.record_worker_episode(labels, annotations, now).await
+    }
+
+    /// Keeps one warning episode per subscription open while its script
+    /// keeps failing (`failure`: the subscription's title and the latest
+    /// error, which a further failure updates), until a run succeeds or it is
+    /// paused or deleted (`None`).
+    pub async fn record_subscription_failure(
+        &self,
+        subscription_id: &str,
+        failure: Option<(&str, &str)>,
+        now: i64,
+    ) -> Result<(), PrismError> {
+        let labels = BTreeMap::from([
+            ("alertname".into(), SUBSCRIPTION_ALERT_NAME.into()),
+            ("source".into(), SUBSCRIPTION_SOURCE.into()),
+            ("subscription".into(), subscription_id.into()),
+            ("severity".into(), "warning".into()),
+        ]);
+        let annotations = failure.map(|(title, description)| {
+            BTreeMap::from([
+                ("summary".into(), format!("Subscription failing: {title}")),
+                ("description".into(), description.into()),
+            ])
+        });
+        self.record_worker_episode(labels, annotations, now).await
+    }
+
+    /// The subscriptions with an open `SubscriptionFailing` episode.
+    pub async fn failing_subscription_alerts(&self) -> Result<Vec<String>, PrismError> {
+        Ok(self
+            .alert_rows()
+            .await?
+            .into_iter()
+            .filter(|row| row.is_open())
+            .map(|row| row.alert())
+            .filter(|a| {
+                a.label("source") == SUBSCRIPTION_SOURCE && a.name() == SUBSCRIPTION_ALERT_NAME
+            })
+            .map(|a| a.label("subscription").to_string())
+            .collect())
     }
 
     /// Fires an episode the worker owns with these annotations, or ends the
@@ -1478,7 +1549,13 @@ impl PrismClient {
                      WHERE request_id = ? AND done_at IS NULL \
                      AND (claimed_by IS NULL OR claimed_by = ? \
                      OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%'))",
-                    params![worker_owned.clone(), now, request_id_owned, worker_owned, stale_before],
+                    params![
+                        worker_owned.clone(),
+                        now,
+                        request_id_owned,
+                        worker_owned,
+                        stale_before
+                    ],
                 )
                 .await
             })

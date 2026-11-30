@@ -241,7 +241,7 @@ object Approver {
         )
     }
 
-    /** The debug build's sample approval, answered into the log (the Approvals tab's button). */
+    /** The debug build's sample approval, answered into the log (the Phone tab's button, in sample mode). */
     fun raiseSample(c: Context) {
         queue(c).offer(Sample.approval(), object : ApprovalChannel {
             override suspend fun answer(approval: Approval, outcome: Outcome, signature: String?) {
