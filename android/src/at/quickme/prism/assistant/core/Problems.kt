@@ -36,7 +36,9 @@ object Problems {
             status != null && status in 500..599 -> "The model's gateway had a problem (HTTP $status). Try again in a moment."
             status != null && status in 400..499 -> "The gateway refused the request to $model (HTTP $status)."
             connection -> "No connection to the model's gateway."
-            else -> "The assistant failed: ${message.lineSequence().firstOrNull().orEmpty().take(200)}"
+            // Only what the error says it is, never what follows its colon:
+            // a decoding error goes on with the text it couldn't read.
+            else -> "The assistant failed: ${message.lineSequence().firstOrNull().orEmpty().substringBefore(':').trim().take(120)}."
         }
     }
 

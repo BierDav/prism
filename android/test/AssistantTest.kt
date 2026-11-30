@@ -119,6 +119,8 @@ internal fun assistantChecks() {
     check(Problems.of("Status code: 404", "m", false).startsWith("The gateway doesn't serve the model m"), "an unknown model")
     check(Problems.of("Status code: 502", "m", false) == "The model's gateway had a problem (HTTP 502). Try again in a moment.", "a 5xx")
     check(Problems.of("timeout", "m", connection = true) == "No connection to the model's gateway.", "no connection")
+    val malformed = Problems.of("Unexpected JSON token at offset 0: Expected '{' but had 'secret prompt echo'", "m", false)
+    check(malformed == "The assistant failed: Unexpected JSON token at offset 0.", "a malformed answer: $malformed")
     check(Problems.resetIn("Resets in 41s") == "41 s" && Problems.resetIn("no reset") == null, "reset times")
     check(Problems.NO_MODEL.startsWith("The assistant has no model set."), "no model")
 
