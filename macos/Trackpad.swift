@@ -102,6 +102,8 @@ final class TrackpadDevices: @unchecked Sendable {
     /// object started keeps a thread of its own (MTDeviceStop would end it,
     /// but after it no frames came again, macOS 27).
     private var known: [UInt64: (device: Multitouch.Device, list: CFArray)] = [:]
+    /// Lists of forgotten objects, kept until their callbacks are gone.
+    private var retired: [CFArray] = []
     /// Gets every frame, with the device's entry (the lock held).
     var onFrame: ((Multitouch.Device, inout Entry, TouchFrame) -> Void)?
 
@@ -124,6 +126,7 @@ final class TrackpadDevices: @unchecked Sendable {
     @discardableResult
     func open(recognizer: () -> GestureRecognizer?) -> Int {
         close()
+        retired = []
         guard Multitouch.available, let list = Multitouch.createList?()?.takeRetainedValue() else { return 0 }
         var opened: [Multitouch.Device: Entry] = [:]
         var present = Set<UInt64>()
@@ -132,10 +135,12 @@ final class TrackpadDevices: @unchecked Sendable {
             var device = UnsafeMutableRawPointer(mutating: raw)
             var id: UInt64 = 0
             _ = Multitouch.deviceID?(device, &id)
-            if let old = known[id] {
+            if id != 0, let old = known[id] {
                 device = old.device
-            } else {
+            } else if id != 0 {
                 known[id] = (device, list)
+            } else {
+                retired.append(list)
             }
             present.insert(id)
             var width: Int32 = 0
@@ -157,6 +162,14 @@ final class TrackpadDevices: @unchecked Sendable {
             _ = Multitouch.start?(device, 0)
         }
         return opened.count
+    }
+
+    /// A trackpad came or went: the next open starts new objects, as a
+    /// trackpad back under the same ID may be a new service whose old
+    /// object stays silent. (A wake alone reuses them.)
+    func forget() {
+        retired += known.values.map(\.list)
+        known = [:]
     }
 
     func close() {
@@ -682,6 +695,7 @@ final class TrackpadGestures {
             while case let service = IOIteratorNext(iterator), service != 0 { IOObjectRelease(service) }
             guard let context else { return }
             let gestures = Unmanaged<TrackpadGestures>.fromOpaque(context).takeUnretainedValue()
+            TrackpadDevices.shared.forget()
             MainActor.assumeIsolated { gestures.scheduleOpen(after: 1) }
         }
         for type in [kIOFirstMatchNotification, kIOTerminatedNotification] {
