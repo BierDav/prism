@@ -15,8 +15,11 @@ const USAGE: &str = "usage: prism-worker [link-owner <owner contact> [peer conta
 
 /// The marker `link-owner` leaves in [`next_dir`] once the owner approved the link.
 const LINKED: &str = "prism-linked";
-/// How long `link-owner` waits for the owner's approval.
-const LINK_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
+/// How long `link-owner` waits for the owner's approval: Rocky drops a link
+/// request after 5 minutes.
+const APPROVAL_WAIT: Duration = Duration::from_secs(5 * 60);
+/// How long `link-owner` waits for the new device to import the members.
+const IMPORT_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Runs the subcommand in `args` (as from `std::env::args`), if there is one.
 pub async fn command(args: &[String]) -> Option<Result<(), Failure>> {
@@ -41,10 +44,25 @@ pub fn next_dir(data_dir: &str) -> PathBuf {
 /// `PRISM_WORKER_DATA`, kept in [`next_dir`] until pod 0's next start swaps
 /// it in ([`open`]). Runs beside pod 0 (a Job on its volume) while the old
 /// replica still serves: it prints the code that `POST /v1/rocky/approve-link`
-/// on pod 0 approves, then waits for that approval. The `peers` are added to
-/// the new replica, so it finds the other workers after the swap.
+/// on pod 0 approves, then waits for that approval and for the members
+/// (`PRISM_LINK_PEOPLE`, see [`link_owner`]). The `peers` are added to the
+/// new replica, so it finds the other workers after the swap.
 async fn link_owner_command(owner: &str, peers: &[&str]) -> Result<(), Failure> {
     let data_dir = std::env::var("PRISM_WORKER_DATA").unwrap_or_else(|_| "./local/prism".into());
+    let people: Vec<String> = std::env::var("PRISM_LINK_PEOPLE")
+        .unwrap_or_default()
+        .split([',', ' ', '\n'])
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if people.is_empty() {
+        return Err("PRISM_LINK_PEOPLE must list every person pod 0's \
+                    GET /v1/rocky/members lists"
+            .into());
+    }
+    if peers.is_empty() || peers.iter().any(|p| p.trim().is_empty()) {
+        return Err("link-owner needs the other workers' contacts, none of them empty".into());
+    }
     let next = next_dir(&data_dir);
     if next.join(LINKED).exists() {
         return print(format!(
@@ -69,6 +87,7 @@ async fn link_owner_command(owner: &str, peers: &[&str]) -> Result<(), Failure> 
         &next,
         Path::new(&data_dir),
         owner,
+        &people,
         peers,
         Network::Borrowed(attachment.transport()),
     )
@@ -82,26 +101,35 @@ async fn link_owner_command(owner: &str, peers: &[&str]) -> Result<(), Failure> 
     ))
 }
 
+/// Links the new owner device and keeps it until it holds what pod 0's old
+/// replica alone holds: the members (Rocky's admin-only registry, written by
+/// the admin that answered each invitation). It waits until the device has
+/// no blockers and lists every person in `people`, before it learns the
+/// other workers: they can't read the registry, and Rocky beta.14 takes
+/// their empty answer for a complete one.
 async fn link_owner(
     next: &Path,
     identity: &Path,
     owner: &str,
+    people: &[String],
     peers: &[&str],
     network: Network,
 ) -> Result<(), Failure> {
     let link =
         PrismClient::link_owner(next.display().to_string(), identity, owner, network).await?;
     print(format!(
-        "new owner device {}, code {}: approve it on pod 0 with\n  \
+        "new owner device {}, code {}: approve it on pod 0 within 5 minutes with\n  \
          POST /v1/rocky/approve-link {{\"device\": \"{}\", \"code\": \"{}\"}}",
         link.device(),
         link.code(),
         link.device(),
         link.code(),
     ))?;
-    let client = link.confirm(LINK_WAIT).await?;
-    let added =
-        add_configured_peers(&client, peers.iter().map(|p| (*p).to_owned()).collect()).await;
+    let client = link.confirm(APPROVAL_WAIT).await?;
+    wait_for_members(&client, people).await?;
+    let added = client
+        .add_peers(peers.iter().map(|p| (*p).to_owned()).collect())
+        .await?;
     eprintln!(
         "prism-worker: linked as node {}, {added} peer(s)",
         client.node().await?
@@ -109,6 +137,44 @@ async fn link_owner(
     client.close().await?;
     std::fs::write(next.join(LINKED), "")?;
     Ok(())
+}
+
+async fn wait_for_members(client: &PrismClient, people: &[String]) -> Result<(), Failure> {
+    let deadline = tokio::time::Instant::now() + IMPORT_WAIT;
+    let mut said = tokio::time::Instant::now();
+    loop {
+        client.approve_member_checkpoints().await?;
+        let blockers = client.rocky_status().await?.blockers().len();
+        let missing: Vec<&String> = match client.members().await? {
+            rocky_prism::Members::Listed(members) => people
+                .iter()
+                .filter(|p| !members.iter().any(|m| m.person.eq_ignore_ascii_case(p)))
+                .collect(),
+            rocky_prism::Members::NotAdmin => people.iter().collect(),
+        };
+        if blockers == 0 && missing.is_empty() {
+            eprintln!(
+                "prism-worker: the new owner device holds all {} members",
+                people.len()
+            );
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "the new owner device still has {blockers} blocker(s) and misses \
+                 members {missing:?}; pod 0 keeps its old replica"
+            )
+            .into());
+        }
+        if said.elapsed() >= Duration::from_secs(60) {
+            eprintln!(
+                "prism-worker: importing: {blockers} blocker(s), {} member(s) missing",
+                missing.len()
+            );
+            said = tokio::time::Instant::now();
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
 }
 
 fn print(text: String) -> Result<(), Failure> {
@@ -129,14 +195,31 @@ fn print(text: String) -> Result<(), Failure> {
 /// is set aside next to the data directory, never deleted: pod 0 then swaps
 /// in the owner device `link-owner` prepared, any other pod joins again from
 /// pod 0. Pod 0 without a prepared replica stops with the error; it never
-/// creates a new database in place of the old one.
+/// creates a new database in place of the old one. A swap cut short is
+/// finished first, and the app releases move back once a replica opens.
 pub async fn open(data_dir: String, network: Network) -> Result<PrismClient, Failure> {
-    match open_existing(data_dir.clone(), network.clone()).await {
+    finish_swap(Path::new(&data_dir))?;
+    let client = match open_existing(data_dir.clone(), network.clone()).await {
         Err(err) if is_old_replica(&err) => {
-            recover(data_dir, network, err, auto_join_config().is_some()).await
+            recover(data_dir.clone(), network, err, auto_join_config().is_some()).await
         }
         opened => opened,
+    }?;
+    restore_android(Path::new(&data_dir))?;
+    Ok(client)
+}
+
+/// Finishes a swap a stop cut short: the old replica already set aside but
+/// the linked one not yet in its place, or its marker still there.
+fn finish_swap(data_dir: &Path) -> Result<(), Failure> {
+    let next = next_dir(&data_dir.display().to_string());
+    if !data_dir.exists() && next.join(LINKED).exists() {
+        std::fs::rename(&next, data_dir)?;
     }
+    if data_dir.join(LINKED).exists() {
+        std::fs::remove_file(data_dir.join(LINKED))?;
+    }
+    Ok(())
 }
 
 fn is_old_replica(err: &Failure) -> bool {
@@ -154,10 +237,10 @@ async fn recover(
 ) -> Result<PrismClient, Failure> {
     let next = next_dir(&data_dir);
     if next.join(LINKED).exists() {
+        // The marker moves along, so a stop in between resumes (finish_swap).
         let aside = set_aside(Path::new(&data_dir))?;
-        std::fs::remove_file(next.join(LINKED))?;
         std::fs::rename(&next, &data_dir)?;
-        keep_android(&aside, Path::new(&data_dir))?;
+        std::fs::remove_file(Path::new(&data_dir).join(LINKED))?;
         eprintln!(
             "prism-worker: {err}; set it aside in {} and opened the linked owner replica",
             aside.display()
@@ -178,9 +261,7 @@ async fn recover(
         "prism-worker: {err}; set it aside in {} and joining again",
         aside.display()
     );
-    let client = open_existing(data_dir.clone(), network).await?;
-    keep_android(&aside, Path::new(&data_dir))?;
-    Ok(client)
+    open_existing(data_dir, network).await
 }
 
 /// Moves the data directory to `<data_dir>-old-<unix seconds>` and returns it.
@@ -196,11 +277,34 @@ fn set_aside(data_dir: &Path) -> Result<PathBuf, Failure> {
     Ok(aside)
 }
 
-/// The app releases (`android/`) aren't part of the replica: they move back.
-fn keep_android(aside: &Path, data_dir: &Path) -> Result<(), Failure> {
-    let (from, to) = (aside.join("android"), data_dir.join("android"));
-    if from.exists() && !to.exists() {
-        std::fs::rename(from, to)?;
+/// The app releases (`android/`) aren't part of the replica: without them,
+/// they move back from the newest replica set aside that has them.
+fn restore_android(data_dir: &Path) -> Result<(), Failure> {
+    let to = data_dir.join("android");
+    let (Some(parent), Some(name)) = (data_dir.parent(), data_dir.file_name()) else {
+        return Ok(());
+    };
+    if to.exists() || !parent.exists() {
+        return Ok(());
+    }
+    let prefix = format!("{}-old-", name.to_string_lossy());
+    let newest = std::fs::read_dir(parent)?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let since: u64 = e
+                .file_name()
+                .to_str()?
+                .strip_prefix(&prefix)?
+                .parse()
+                .ok()?;
+            e.path()
+                .join("android")
+                .is_dir()
+                .then_some((since, e.path()))
+        })
+        .max();
+    if let Some((_, aside)) = newest {
+        std::fs::rename(aside.join("android"), to)?;
     }
     Ok(())
 }
@@ -451,6 +555,27 @@ mod tests {
         .await
         .expect("owner");
         let contact = owner.contact().await.expect("contact");
+        // A worker that joined through the owner: only the owner's replica
+        // holds its member row.
+        let invitation = owner.invite(Some("prism-worker-1")).await.expect("invite");
+        let (worker, _) = PrismClient::open_invited_with_peers(
+            dir.path().join("worker").display().to_string(),
+            invitation,
+            Some(loopback().await),
+            vec![contact.clone()],
+        )
+        .await
+        .expect("worker joins");
+        let people = |members| match members {
+            rocky_prism::Members::Listed(members) => {
+                let mut people: Vec<String> = members.into_iter().map(|m| m.person).collect();
+                people.sort();
+                people
+            }
+            rocky_prism::Members::NotAdmin => panic!("not an admin"),
+        };
+        let expected = people(owner.members().await.expect("members"));
+        assert_eq!(expected.len(), 2);
         // Pod 0's old replica, with the app releases beside it.
         let data = dir.path().join("prism");
         std::fs::create_dir_all(data.join("android")).expect("mkdir");
@@ -461,8 +586,9 @@ mod tests {
         std::fs::create_dir_all(&next).expect("mkdir");
         let linking = {
             let (next, owner_dir, network) = (next.clone(), owner_dir.clone(), loopback().await);
+            let expected = expected.clone();
             tokio::spawn(async move {
-                link_owner(&next, &owner_dir, &contact, &[], network)
+                link_owner(&next, &owner_dir, &contact, &expected, &[], network)
                     .await
                     .map_err(|e| e.to_string())
             })
@@ -482,6 +608,9 @@ mod tests {
             .expect("approve");
         linking.await.expect("join").expect("linked");
         assert!(next.join(LINKED).exists());
+        // The old owner device is gone before pod 0 starts again.
+        worker.close().await.expect("close");
+        owner.close().await.expect("close");
 
         let pod0 = recover(
             data.display().to_string(),
@@ -491,7 +620,9 @@ mod tests {
         )
         .await
         .expect("swapped in");
+        restore_android(&data).expect("android back");
         assert_eq!(pod0.node().await.expect("node"), request.device);
+        assert_eq!(people(pod0.members().await.expect("members")), expected);
         assert!(!next.exists());
         assert!(!data.join(LINKED).exists());
         assert_eq!(
@@ -509,7 +640,55 @@ mod tests {
             b"old"
         );
         pod0.close().await.expect("close");
-        owner.close().await.expect("close");
+    }
+
+    #[test]
+    fn a_swap_cut_short_is_finished_on_the_next_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        let next = next_dir(&data.display().to_string());
+        // Stopped after the old replica was set aside, before the rename.
+        std::fs::create_dir_all(dir.path().join("prism-old-5").join("android")).expect("mkdir");
+        std::fs::create_dir_all(&next).expect("mkdir");
+        std::fs::write(next.join("rocky.sqlite"), "linked").expect("write");
+        std::fs::write(next.join(LINKED), "").expect("write");
+        finish_swap(&data).expect("finished");
+        assert_eq!(
+            std::fs::read(data.join("rocky.sqlite")).expect("read"),
+            b"linked"
+        );
+        assert!(!data.join(LINKED).exists());
+        assert!(!next.exists());
+        // Stopped after the rename, before the marker went.
+        std::fs::write(data.join(LINKED), "").expect("write");
+        finish_swap(&data).expect("finished");
+        assert!(!data.join(LINKED).exists());
+        restore_android(&data).expect("android back");
+        assert!(data.join("android").is_dir());
+    }
+
+    #[test]
+    fn the_app_releases_come_back_from_the_newest_replica_set_aside() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        for (since, apk) in [(5, "older"), (12, "newer")] {
+            let android = dir
+                .path()
+                .join(format!("prism-old-{since}"))
+                .join("android");
+            std::fs::create_dir_all(&android).expect("mkdir");
+            std::fs::write(android.join("1.apk"), apk).expect("write");
+        }
+        // A join that failed after the set-aside leaves the directory empty;
+        // the next start's join fills it, then the releases move back.
+        std::fs::create_dir_all(&data).expect("mkdir");
+        restore_android(&data).expect("android back");
+        assert_eq!(
+            std::fs::read(data.join("android").join("1.apk")).expect("read"),
+            b"newer"
+        );
+        restore_android(&data).expect("nothing to do");
+        assert!(dir.path().join("prism-old-5").join("android").is_dir());
     }
 
     #[test]
