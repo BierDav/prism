@@ -225,8 +225,7 @@ enum Due {
 
 fn due(sub: &SubscriptionRow, state: Option<&SubscriptionStateRow>, now: i64) -> Due {
     // Run now comes first: also for a new subscription, or one whose
-    // schedule just changed (a run asked for while paused is dropped when
-    // it is rescheduled).
+    // schedule just changed. A run asked for while paused runs on resume.
     if sub.enabled && sub.run_requested_at > state.map_or(0, |s| s.handled_run_request) {
         return Due::Run;
     }
