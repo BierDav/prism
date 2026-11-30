@@ -84,6 +84,7 @@ export CLANG_MODULE_CACHE_PATH="$BUILD_DIR/module-cache"
 "$BUILT/Contents/MacOS/Prism" self-test
 
 ditto "$MEDIA_CONTROL" "$BUILT/Contents/Resources/media-control"
+chmod -R u+w "$BUILT/Contents/Resources/media-control"
 
 cat > "$BUILT/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
