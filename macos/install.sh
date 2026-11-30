@@ -47,7 +47,16 @@ if [[ ! -d "$SHARED_FRAMEWORK" ]]; then
 fi
 SHARED_FRAMEWORK="$(cd -P -- "$SHARED_FRAMEWORK" && pwd)"
 
-SOURCE_HASH="$({ cat "${SOURCES[@]}" "$0"; echo "shared:$SHARED_FRAMEWORK"; echo "signer:${CODESIGN:+fleet}"; } | shasum -a 256 | cut -d' ' -f1)"
+# Bundle the Now Playing query tool with the app so launchd and manual
+# installs use the same version without relying on PATH or a Nix GC root.
+MEDIA_CONTROL="$SCRIPT_DIR/media-control"
+if [[ ! -x "$MEDIA_CONTROL/bin/media-control" ]]; then
+  MEDIA_CONTROL="$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths \
+    "path:$SCRIPT_DIR/..#macos-media-control")"
+fi
+MEDIA_CONTROL="$(cd -P -- "$MEDIA_CONTROL" && pwd)"
+
+SOURCE_HASH="$({ cat "${SOURCES[@]}" "$0"; echo "shared:$SHARED_FRAMEWORK"; echo "media-control:$MEDIA_CONTROL"; echo "signer:${CODESIGN:+fleet}"; } | shasum -a 256 | cut -d' ' -f1)"
 if [[ -d "$APP" ]] && [[ "$(/usr/libexec/PlistBuddy -c 'Print :FleetSourceHash' "$APP/Contents/Info.plist" 2>/dev/null)" == "$SOURCE_HASH" ]]; then
   echo "$APP is up to date."
   exit 0
@@ -73,6 +82,9 @@ export CLANG_MODULE_CACHE_PATH="$BUILD_DIR/module-cache"
 # A build whose signatures ssh-keygen rejects, or whose shared module fails,
 # never replaces a working app.
 "$BUILT/Contents/MacOS/Prism" self-test
+
+ditto "$MEDIA_CONTROL" "$BUILT/Contents/Resources/media-control"
+chmod -R u+w "$BUILT/Contents/Resources/media-control"
 
 cat > "$BUILT/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
