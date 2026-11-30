@@ -98,6 +98,10 @@ hour). Check `rocky status: … blockers []` in its log before you continue.
 
 ## 2. Link pod 0's new owner device
 
+From here until pod 0 has swapped (step 3), don't invite, link or unlink
+anything on pod 0. Only its v71 replica would hold that change, and the
+member list the Job waits for is taken now.
+
 1. Get the contacts: pod 0's (the owner) and the new ones of pods 1 and 2:
 
    ```sh
@@ -130,7 +134,8 @@ hour). Check `rocky status: … blockers []` in its log before you continue.
 
    It prints `new owner device <device>, code <code>`. Approve it within 5
    minutes: Rocky drops a link request after that, and the Job fails. In
-   that case delete the Job and apply it again.
+   that case delete the Job and apply it again. Every run starts over with
+   a new device: one prepared earlier could miss members who joined since.
 
 3. Approve it on pod 0, after `w 0 /v1/rocky/link-requests` shows the same
    device and code:
@@ -144,7 +149,18 @@ hour). Check `rocky status: … blockers []` in its log before you continue.
 
 ## 3. Pod 0 swaps
 
-Remove the `updateStrategy` block from `deploy/worker.yaml` and merge. Pod 0
+Pod 0's v71 replica takes writes until it stops, and pods 1 and 2 replicate
+them from it. Right before the swap, check that they keep up: write a
+marker event on pod 0 and wait until pod 1 lists it.
+
+```sh
+mtok="migration-check.$(printf 'prism-machine:migration-check' | openssl dgst -sha256 -hmac "$key" | sed 's/.* //')"
+curl -fsS -H "authorization: Bearer $mtok" -H 'content-type: application/json' \
+  -d '{"check":"migration","status":"ok","summary":"before the swap"}' http://127.0.0.1:18080/v1/events
+w 1 /v1/machines | grep -c migration-check   # 1 once pod 1 has it
+```
+
+Then remove the `updateStrategy` block from `deploy/worker.yaml` and merge. Pod 0
 restarts on beta.14 and logs:
 
 ```
@@ -164,9 +180,6 @@ Put the partition back and merge. Then delete pod 0
 the old image; the crash-looping pod would otherwise stay. Check its image,
 run step 2 again, then repeat this step.
 
-Between the Job and this step, pod 0's v71 replica still takes writes, and
-pods 1 and 2 replicate them from it. Keep that time short. Don't invite or
-unlink anything on pod 0 then: only its replica would hold the change.
 
 ## 4. Phone and Macs
 
