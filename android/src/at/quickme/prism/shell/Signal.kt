@@ -73,6 +73,9 @@ internal object Signal {
     private const val ADB_SERVICE = "_adb-tls-connect._tcp"
     private const val FIRST_CHECK_MS = 20_000L
     private const val KEEPALIVE_MS = 5 * 60_000L
+
+    /** On the watch (watch/Watch.kt): its battery is a tenth of the phone's, and the cluster reaches it only through the phone anyway. */
+    private const val WATCH_KEEPALIVE_MS = 30 * 60_000L
     private const val FRONT_MIN_MS = 2 * 60_000L
     private var lastAsked = 0L // handler thread only
     private const val DISCOVERY_MS = 2 * 60_000L
@@ -279,7 +282,11 @@ internal object Signal {
     private fun scheduleKeepalive() {
         val pi = keepalive ?: return
         app.getSystemService(AlarmManager::class.java)
-            .setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + KEEPALIVE_MS, pi)
+            .setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + if (at.quickme.prism.watch.Watch.on(app)) WATCH_KEEPALIVE_MS else KEEPALIVE_MS,
+                pi,
+            )
     }
 
     // --- Wireless debugging ---
@@ -493,6 +500,9 @@ internal object Signal {
 
     /** The port adbd listens on for wireless debugging, if we know it. */
     private fun currentPort(): Int? = portFromProperty() ?: adbPort
+
+    /** The same, for the watch's adb bridge (watch/WatchAdb.kt). */
+    internal fun tlsPort(): Int? = currentPort()
 
     /** service.adb.tls.port, if readable (property). */
     private fun portFromProperty(): Int? {

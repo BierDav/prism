@@ -17,6 +17,7 @@ class AppTest {
     @Test fun cleanup() = cleanupChecks()
     @Test fun lookup() = lookupChecks()
     @Test fun waits() = waitsChecks()
+    @Test fun energyColors() = energyColorsChecks()
     @Test fun gsound() = gsoundChecks()
     @Test fun subscriptions() = subscriptionsChecks()
 

@@ -298,11 +298,16 @@ object Metrics {
         return since in 0 until IDLE_PUSH_MS - 5 * 60_000L
     }
 
-    /** Collects and pushes; true when the endpoint accepted it (MetricsJob). */
+    /**
+     * Collects and pushes; true when the endpoint accepted it (MetricsJob).
+     * On the watch (watch/Watch.kt) the same readings go to the phone, which
+     * pushes them with its credentials (instance: the watch's name).
+     */
     @JvmStatic
     fun push(c: Context): Boolean {
+        val watch = at.quickme.prism.watch.Watch.on(c)
         val password = Settings.telemetryPassword(c)
-        if (password.isEmpty()) {
+        if (!watch && password.isEmpty()) {
             status = "not configured: enrollment sets telemetry_password"
             return true // nothing to retry
         }
@@ -324,7 +329,8 @@ object Metrics {
         // Plugged in since the last push: a reset (full charge) may have saved the old period.
         val charged = gauges.any { it.plugged == 1 }
         val checkin = batterystats(c, charged)
-        val background = try {
+        // The phone's own background policy and hotspot; not the watch's.
+        val background = if (watch) emptyMap() else try {
             BackgroundPolicy.apply(c)
         } catch (e: RuntimeException) {
             emptyMap()
@@ -355,9 +361,49 @@ object Metrics {
         val now = System.currentTimeMillis()
         val series = PhoneMetrics.build(
             Settings.deviceName(c), gauges, checkin, now, TOP_APPS, self,
-            PhoneMetrics.Extra(processCpu, threadCpu, info, background, Hotspot.metrics(c)),
+            PhoneMetrics.Extra(processCpu, threadCpu, info, background, if (watch) null else Hotspot.metrics(c)),
         )
         val body = RemoteWrite.snappy(RemoteWrite.encode(series))
+        val code = if (watch) at.quickme.prism.watch.WatchSide.pushMetrics(c, body) else send(c, body)
+        if (code / 100 == 2) {
+            // Readings taken while this push ran stay for the next one.
+            synchronized(this) {
+                val sent = gauges.lastOrNull()?.timeMs ?: 0
+                val keep = buffered(c).filter { it.timeMs > sent }.map { it.encode() }
+                buffer(c).writeText(if (keep.isEmpty()) "" else keep.joinToString("\n", postfix = "\n"), Charsets.UTF_8)
+            }
+            prefs.edit().putLong("pushed_at", now).apply()
+            status = "pushed ${series.size} series at " + android.text.format.DateFormat.format("HH:mm", now) +
+                (if (watch) " through the phone" else "") +
+                when {
+                    checkin == null -> " (no batterystats: DUMP is not granted)"
+                    checkin.statLines == 0 -> " (batterystats: no stats in ${checkin.lines} lines)"
+                    else -> " (batterystats $batterystatsMode)"
+                }
+            return true
+        }
+        prefs.edit().putLong("failures", prefs.getLong("failures", 0) + 1).apply()
+        if (code < 0) return false
+        // 4xx other than 429: the request itself is wrong; retrying won't help.
+        status = "push refused: HTTP $code"
+        return code / 100 == 4 && code != 429
+    }
+
+    /**
+     * POSTs a remote-write body (snappy) to the telemetry endpoint with this
+     * phone's credentials: the HTTP status, or -1 when it didn't get there
+     * ([statusText] says why).
+     */
+    @JvmStatic
+    fun send(c: Context, body: ByteArray): Int = send(c, body) { status = it }
+
+    /** [send], with why it didn't get there to [failed] instead of this phone's [statusText]. */
+    private fun send(c: Context, body: ByteArray, failed: (String) -> Unit): Int {
+        val password = Settings.telemetryPassword(c)
+        if (password.isEmpty()) {
+            failed("not configured: enrollment sets telemetry_password")
+            return -1
+        }
         return try {
             val http = URL(Settings.telemetryUrl(c)).openConnection() as HttpURLConnection
             http.connectTimeout = 20_000
@@ -373,31 +419,26 @@ object Metrics {
             http.outputStream.use { it.write(body) }
             val code = http.responseCode
             http.disconnect()
-            if (code / 100 == 2) {
-                // Readings taken while this push ran stay for the next one.
-                synchronized(this) {
-                    val sent = gauges.lastOrNull()?.timeMs ?: 0
-                    val keep = buffered(c).filter { it.timeMs > sent }.map { it.encode() }
-                    buffer(c).writeText(if (keep.isEmpty()) "" else keep.joinToString("\n", postfix = "\n"), Charsets.UTF_8)
-                }
-                prefs.edit().putLong("pushed_at", now).apply()
-                status = "pushed ${series.size} series at " + android.text.format.DateFormat.format("HH:mm", now) +
-                    when {
-                        checkin == null -> " (no batterystats: DUMP is not granted)"
-                        checkin.statLines == 0 -> " (batterystats: no stats in ${checkin.lines} lines)"
-                        else -> " (batterystats $batterystatsMode)"
-                    }
-                true
-            } else {
-                // 4xx other than 429: the request itself is wrong; retrying won't help.
-                status = "push refused: HTTP $code"
-                prefs.edit().putLong("failures", prefs.getLong("failures", 0) + 1).apply()
-                code / 100 == 4 && code != 429
-            }
+            code
         } catch (e: IOException) {
-            status = "push failed: ${e.message}"
-            prefs.edit().putLong("failures", prefs.getLong("failures", 0) + 1).apply()
-            false
+            failed("push failed: ${e.message}")
+            -1
+        }
+    }
+
+    /**
+     * The watch's metrics, pushed for it (watch/PhoneHub.kt): the HTTP status
+     * (-1 when it didn't get there) and, unless the endpoint took them, why
+     * not. This phone's own [statusText] stays as it is.
+     */
+    @JvmStatic
+    fun post(c: Context, body: ByteArray): Pair<Int, String?> {
+        var why: String? = null
+        val code = send(c, body) { why = it }
+        return code to when {
+            code / 100 == 2 -> null
+            code < 0 -> why ?: "push failed"
+            else -> "HTTP $code"
         }
     }
 }

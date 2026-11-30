@@ -183,6 +183,37 @@ existing Prism assistant selection to the new service if it has secure
 settings access. If needed, choose **None**, then **Prism** under
 **Settings → Apps → Default apps → Digital assistant app** to switch manually.
 
+**On the watch.** The owner's watch (`david-watch`, a Pixel Watch on Wear
+OS) runs the same APK (`android/src/at/quickme/prism/watch/`, `Watch.kt`), and
+the phone is its hub over Play services' Data Layer, which only apps with
+one package and signature share. On a watch none of the phone's services
+run (no replica, no relay connection, no NetBird). Its own screens are Wear
+Compose: the inbox, one approval, one question, the assistant.
+- **Approvals and questions:** the phone writes its pending approvals and
+  open questions to the watch whenever they change (`PhoneHub.kt`), and the
+  watch shows each as its own notification and screen (the phone's are
+  ongoing, which Wear OS never mirrors). An approval approved on the watch is
+  signed with the watch's own StrongBox key, which signs only while the watch
+  is unlocked, i.e. on the wrist. The phone hands it to the workers as
+  `david-watch` (`watch_name`), and they check it against
+  `devices.david-watch.key`. An answer to a question goes the same way.
+- **Assistant:** the watch's button (VOICE_ASSIST, with Gemini off for the
+  owner) opens Prism's assistant (`WatchAssist.kt`). It listens on the watch
+  while Gemini's watch animation plays (`WatchGlow.kt`) and streams the mic
+  to the phone, which writes it down as it does its own speech (Claude's
+  dictation in `dictation_language`, German by default; `WatchVoice.kt`).
+  The phone's assistant does the turn with all its tools, and the watch
+  shows the answer as it comes.
+- **Battery:** the watch's battery readings and batterystats (through its
+  own shell server), taken as the phone's Metrics takes them, go to the
+  phone, which pushes them (`instance="david-watch"`).
+- **adb:** the cluster reaches the watch through the phone: the phone's
+  NetBird ports 5556-5558 go over a Data Layer channel to the watch's adbd
+  on loopback (`AdbBridge.kt`). The watch needs neither NetBird nor Wi-Fi for
+  this, and nothing runs while nothing is connected.
+
+Enrolling it: `docs/android-enrollment.md`, "Enrolling the watch".
+
 The calls, their objects and the push stream are `shared/`'s
 (`PrismReplica.client`, `PrismClient`, `Api.kt`, `RelayStream`), as on the
 Mac: every call is answered by the phone's own Rocky replica, enrolled from
