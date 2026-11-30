@@ -1019,6 +1019,8 @@ private fun Assist(
 
     /** Listens, and meanwhile opens the connection to the gateway, so what is heard goes out at once. */
     fun startListening(onNothing: (() -> Unit)? = null) {
+        // The owner speaks: the assistant stops reading aloud.
+        Speaker.stop()
         session.warm()
         voice.start(::heard, onNothing, chimed = onNothing != null)
     }
@@ -1051,6 +1053,21 @@ private fun Assist(
     // if nothing is said, the overlay goes, as Gemini does on headphones.
     LaunchedEffect(Unit) {
         if (text.isEmpty() && voice.permitted()) startListening(if (fromBuds) ::close else null)
+    }
+
+    // Opened by a hold on Pixel Buds: the answers are read aloud as they
+    // come (Speaker.kt), an opening sentence and then the answer after the
+    // tools. Never when the power button opened it; there the speaker button
+    // under an answer reads it.
+    if (fromBuds) {
+        val read = remember(session) {
+            session.transcript.entries.filterIsInstance<at.quickme.prism.assistant.core.Entry.Answer>().mapTo(HashSet()) { it.id }
+        }
+        LaunchedEffect(session, session.transcript) {
+            for (e in session.transcript.entries) {
+                if (e is at.quickme.prism.assistant.core.Entry.Answer && read.add(e.id)) Speaker.enqueue(context, e.id, e.text)
+            }
+        }
     }
 
     fun openThread() {

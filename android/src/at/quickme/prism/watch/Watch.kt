@@ -18,7 +18,8 @@
 //    which streams the watch's mic to the phone (VOICE), whose dictation writes
 //    it down as it does the phone's own speech (Claude's, German included;
 //    WatchVoice.kt), and has the phone's assistant answer (ASSIST,
-//    ASSIST_UPDATE).
+//    ASSIST_UPDATE); the phone reads the answers aloud on the watch (SPEECH,
+//    WatchSpeech.kt).
 //  - Metrics: the watch's battery readings and batterystats, as the phone's
 //    Metrics takes them, go to the phone (METRICS), which pushes them with
 //    its own credentials, instance david-watch.
@@ -80,6 +81,14 @@ object Watch {
 
     /** Phone → watch: [AssistUpdate], while the turn runs and once it ended. */
     const val ASSIST_UPDATE = "/prism/assist/update"
+
+    /**
+     * Channels phone → watch, one per answer of an [ASSIST] turn as it comes:
+     * the answer read aloud (core/Speech.kt) as 24 kHz mono 16-bit PCM, which
+     * the watch plays in the order they open (WatchSpeech). The suffix is the
+     * request's id and the answer's number.
+     */
+    const val SPEECH = "/prism/speech/"
 
     /** Watch → phone: a Prometheus remote-write body (snappy), as Metrics builds it. */
     const val METRICS = "/prism/metrics"

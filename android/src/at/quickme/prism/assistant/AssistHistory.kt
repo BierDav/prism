@@ -562,6 +562,7 @@ internal fun HistoryChat(
     val scope = rememberCoroutineScope()
     val entries = transcript.entries
     val surfaces = rememberSurfaceHost(entries, onAction, host)
+    val spoken = remember(transcript, running) { transcript.spokenAnswers(running) }
     LaunchedEffect(entries.size, (entries.lastOrNull() as? Entry.Answer)?.text?.length, running) {
         if (entries.isNotEmpty()) list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
     }
@@ -745,7 +746,12 @@ internal fun HistoryChat(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxSize().nestedScroll(overscrollPull).fadeUnderBar(list, padding.calculateTopPadding()),
                     ) {
-                        items(entries, key = { it.id }) { e -> TranscriptEntry(e, surfaces, agent?.takeIf { e.id == handoff }, now) }
+                        items(entries, key = { it.id }) { e ->
+                            Column {
+                                TranscriptEntry(e, surfaces, agent?.takeIf { e.id == handoff }, now)
+                                spoken[e.id]?.let { AnswerSpeaker(e.id, it) }
+                            }
+                        }
                         if (thinking(transcript, running)) item(key = "thinking") { Thinking() }
                     }
                 }
