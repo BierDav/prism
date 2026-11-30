@@ -60,6 +60,7 @@ class PushService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // The watch's adb through this phone (watch/AdbBridge.kt): as long as Prism's process runs.
         at.quickme.prism.watch.AdbBridge.start(this)
+        at.quickme.prism.watch.PhoneHub.start(this)
         val channel = NotificationChannel(CHANNEL, "Connection", NotificationManager.IMPORTANCE_MIN)
         channel.description = "Keeps the connection that brings Prism's alerts to this phone"
         channel.setShowBadge(false)

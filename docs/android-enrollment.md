@@ -134,8 +134,11 @@ sends its battery metrics to the phone.
 2. Run `prism-phone-enroll --watch --serial <ip>:<port>` (enroll.py
    `--watch`), with no settings: the phone hands the watch its relay
    settings and its name over the Data Layer. This installs Prism as its own
-   installer, so its updates need no tap (the watch updates only while it
-   charges), and grants what the Device Owner grants on the phone: DUMP,
+   installer, so its updates need no tap. The watch updates only while it
+   charges, and takes the phone's own APK over the Data Layer whenever the
+   phone runs a newer Prism (`watch/WatchUpdate.kt`; the workers only when
+   the phone has none newer), so after enrollment it needs no Wi-Fi for
+   updates. It also grants what the Device Owner grants on the phone: DUMP,
    WRITE_SECURE_SETTINGS, the microphone and notifications. It also puts Prism
    on the battery allowlist and turns Gemini off for the owner
    (`pm disable-user com.google.android.wearable.assistant`, undone with

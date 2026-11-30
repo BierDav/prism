@@ -13,7 +13,9 @@
 // It checks every 6 hours (UpdateJob), after boot, when the relay pushes
 // app.release (PrismPush), and on "Check for updates" on the main screen. On
 // the watch (watch/Watch.kt) only while it charges: the APK is the phone's,
-// over a hundred megabytes, which a watch on its battery shouldn't fetch.
+// over a hundred megabytes, which a watch on its battery shouldn't fetch. The
+// watch asks the phone for its installed APK first (watch/WatchUpdate.kt,
+// over the Data Layer), and the workers only when the phone has none newer.
 // Android refuses an APK signed with another key anyway; the checks here make
 // a bad download fail early and say why.
 
@@ -162,6 +164,7 @@ object Updater {
         val app = c.applicationContext
         try {
             val own = ownVersion(app)
+            if (at.quickme.prism.watch.Watch.on(app) && fromPhone(app, own)) return true
             val release = getJson(app, "/v1/android/release?package=" + app.packageName)
             if (release == null) {
                 note(app, "no version published on the Prism server")
@@ -192,6 +195,21 @@ object Updater {
             note(app, "update refused: " + e.message)
             return true
         }
+    }
+
+    /**
+     * The watch: the phone's APK when it is newer (WatchUpdate), checked and
+     * installed; false when the phone has none newer or can't be reached, so
+     * the workers are asked. A transfer that breaks throws (IOException): it
+     * goes on from there at the next check.
+     */
+    private fun fromPhone(app: Context, own: Long): Boolean {
+        note(app, "asking the phone")
+        val got = at.quickme.prism.watch.WatchUpdate.fetch(app, own, apkFile(app), MAX_APK) ?: return false
+        verify(app, got.file, got.code)
+        install(app, got.file, got.name)
+        note(app, "installing ${got.name} from the phone")
+        return true
     }
 
     private fun ownVersion(c: Context): Long = try {
