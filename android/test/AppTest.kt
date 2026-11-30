@@ -26,6 +26,7 @@ class AppTest {
     @Test fun browser() = browserChecks()
     @Test fun speech() = speechChecks()
     @Test fun apkDelta() = apkDeltaChecks()
+    @Test fun watchAgents() = watchAgentsChecks()
 
     /** The remote-write body, decoded by the reference snappy too (remote_write_decode.py) where python3 has it. */
     @Test
