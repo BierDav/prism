@@ -113,6 +113,12 @@ data class RelayStatus(val connected: Boolean, val text: String)
  * it reconnects with backoff and resumes [since] the last message seen
  * ([onSince] keeps it), or `1h` on first start. [reconnect] drops the
  * current connection at once (new network, wake, new settings).
+ *
+ * [extraTopics] are read in the same subscription (ntfy's
+ * `prism-events,a,b/json`, one connection, one `since`); their messages go
+ * to [onOther], not to [messages]. If the relay refuses the subscription
+ * (403) while it has extra topics, it reads prism-events alone for 15
+ * minutes, so a missing ACL entry for an extra topic never costs Prism's push.
  */
 class RelayStream(
     private val base: () -> String,
@@ -126,6 +132,15 @@ class RelayStream(
 
     private var since = since.ifEmpty { "1h" }
     private var current: Job? = null
+
+    /** More topics to read with prism-events (Android: the Google Messages bridge's); asked at every connect. */
+    var extraTopics: () -> List<String> = { emptyList() }
+
+    /** A message of one of [extraTopics]: its topic and the ntfy message's text. Runs on the stream's coroutine: keep it short. */
+    var onOther: (topic: String, message: String) -> Unit = { _, _ -> }
+
+    /** Until when (Unix seconds) the extra topics are left out after the relay refused them. */
+    private var extrasRefusedUntil = 0L
 
     fun reconnect() {
         current?.cancel()
@@ -150,12 +165,25 @@ class RelayStream(
             }
             val started = epochSeconds()
             var wait: Long? = null
+            val extras = if (started < extrasRefusedUntil) {
+                emptyList()
+            } else {
+                extraTopics().map { it.trim() }.filter { it.isNotEmpty() && it != TOPIC && it.none { c -> c == ',' || c == '/' } }.distinct()
+            }
+            val topics = (listOf(TOPIC) + extras).joinToString(",")
             val job = launch {
                 try {
-                    client.prepareGet("$url/$TOPIC/json?since=${T3Links.encode(this@RelayStream.since)}") {
+                    client.prepareGet("$url/$topics/json?since=${T3Links.encode(this@RelayStream.since)}") {
                         bearerAuth(token)
                     }.execute { response ->
                         val code = response.status.value
+                        if (code == 403 && extras.isNotEmpty()) {
+                            // An extra topic's ACL, most likely: prism-events alone, at once.
+                            extrasRefusedUntil = epochSeconds() + 15 * 60
+                            _status.value = RelayStatus(false, "not allowed to read $topics (relay ACL); reading $TOPIC alone")
+                            wait = 0L
+                            return@execute
+                        }
                         if (code == 403) {
                             _status.value = RelayStatus(false, "not allowed to read $TOPIC (relay ACL)")
                             wait = 15 * 60_000L
@@ -172,8 +200,19 @@ class RelayStream(
                                 continue
                             }
                             if (event["event"]?.jsonPrimitive?.contentOrNull != "message") continue
-                            val message = event["message"]?.jsonPrimitive?.contentOrNull?.let(PushMessage::parse)
-                            if (message != null) send(message)
+                            val topic = event["topic"]?.jsonPrimitive?.contentOrNull ?: TOPIC
+                            val text = event["message"]?.jsonPrimitive?.contentOrNull
+                            if (topic == TOPIC) {
+                                text?.let(PushMessage::parse)?.let { send(it) }
+                            } else if (text != null && topic in extras) {
+                                try {
+                                    onOther(topic, text)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    // The handler's own problem: the stream goes on.
+                                }
+                            }
                             event["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }?.let {
                                 this@RelayStream.since = it
                                 onSince(it)

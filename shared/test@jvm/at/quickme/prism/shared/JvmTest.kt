@@ -36,6 +36,17 @@ private fun runChecks(sshKeygen: String) {
         exchange.sendResponseHeaders(if (ok) 200 else 403, if (ok) stream.size.toLong() else -1)
         if (ok) exchange.responseBody.use { it.write(stream) } else exchange.close()
     }
+    server.createContext("/prism-events,gmessages-phone/json") { exchange ->
+        val ok = exchange.requestHeaders.getFirst("Authorization") == "Bearer relay-token" &&
+            exchange.requestURI.rawPath == "/prism-events,gmessages-phone/json" && exchange.requestURI.query == "since=1h"
+        val stream = multiTopicLines.joinToString("\n", postfix = "\n").toByteArray()
+        exchange.sendResponseHeaders(if (ok) 200 else 400, if (ok) stream.size.toLong() else -1)
+        if (ok) exchange.responseBody.use { it.write(stream) } else exchange.close()
+    }
+    server.createContext("/prism-events,refused/json") { exchange ->
+        exchange.sendResponseHeaders(403, -1)
+        exchange.close()
+    }
     server.start()
     try {
         runBlocking {

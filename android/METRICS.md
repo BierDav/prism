@@ -145,7 +145,7 @@ restarts keeps counting. Only the top ones by total go out, without an
 
 | Metric | Labels | Meaning |
 |---|---|---|
-| `phone_app_background_allowed` | `package` | 1 while the app may run in the background, 0 while restricted (`BackgroundPolicy.kt`, settings `background_restricted` and `background_charging_only`) |
+| `phone_app_background_allowed` | `package` | 1 while the app may run in the background, 0 while restricted (`BackgroundPolicy.kt`, settings `background_restricted` and `background_charging_only`; always 1 for `background_exempt`'s) |
 
 ## Hotspot
 

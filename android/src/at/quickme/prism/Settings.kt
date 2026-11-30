@@ -29,7 +29,7 @@ object Settings {
     val KEYS: List<String> = listOf(
         "relay_url", "relay_token", "t3_url", "prism_url", "rocky_provisioning", "rocky_peers", "device_name",
         "telemetry_url", "telemetry_user", "telemetry_password", "netbird_setup_key", "netbird_management_url",
-        "background_restricted", "background_charging_only", "activity_recognition_denied", "hotspot_key",
+        "background_restricted", "background_charging_only", "activity_recognition_denied", "background_exempt", "hotspot_key",
         "assistant_url", "assistant_api_key", "assistant_model", "dictation_model", "dictation_language", "matrix_homeserver", "matrix_access_token",
         "call_mac", "watch_name",
     )

@@ -24,6 +24,8 @@
     <string name="background_charging_only_about">Package names (comma or line separated) that run in the background only while plugged in; unset: com.whatsapp</string>
     <string name="activity_recognition_denied">Apps denied activity recognition</string>
     <string name="activity_recognition_denied_about">Package names (comma or line separated) that may not use activity recognition; unset: com.google.android.apps.wellbeing</string>
+    <string name="background_exempt">Apps kept running in the background</string>
+    <string name="background_exempt_about">Package names (comma or line separated) kept reachable in the background: Doze allowlist, power-restriction exemption, standby bucket active, no force stop; unset: com.google.android.apps.messaging (the Google Messages bridge)</string>
     <string name="telemetry_user">Telemetry user</string>
     <string name="telemetry_user_about">Basic auth user for the telemetry endpoint (default prism_phone)</string>
     <string name="telemetry_password">Telemetry password</string>
