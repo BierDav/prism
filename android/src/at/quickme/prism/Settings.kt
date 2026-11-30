@@ -205,9 +205,13 @@ object Settings {
     @JvmStatic
     fun exaApiKey(c: Context): String = get(c, "exa_api_key")
 
-    /** The assistant's model on the gateway. */
+    /**
+     * The assistant's model on the gateway when no Assistant profile picks
+     * one; "" when unset. There is no default: without a model the assistant
+     * says so instead of asking one nobody chose (AssistantModel).
+     */
     @JvmStatic
-    fun assistantModel(c: Context): String = get(c, "assistant_model").ifEmpty { "agy-pro/gemini-4-neon" }
+    fun assistantModel(c: Context): String = get(c, "assistant_model")
 
     /**
      * The model that cleans up what is said to the assistant (Dictation.kt),

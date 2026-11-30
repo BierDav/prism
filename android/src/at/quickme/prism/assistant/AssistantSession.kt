@@ -43,6 +43,7 @@ import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Event
 import at.quickme.prism.assistant.core.HandNotes
 import at.quickme.prism.assistant.core.HandoffCard
+import at.quickme.prism.assistant.core.Problems
 import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.SettingCard
 import at.quickme.prism.assistant.core.SystemPrompt
@@ -165,6 +166,19 @@ class AssistantSession(
             turn = null
             throw e
         }
+        if (model == null) {
+            // No model set: the assistant doesn't run, and says why.
+            Log.w(TAG, "assistant turn refused: no model set")
+            if (conversationId == mine) {
+                transcript = transcript.settled()
+                    .after(Event.Said(shown ?: text, attachments.map { it.name }))
+                    .after(Event.Failed(Problems.NO_MODEL))
+                save()
+            }
+            running = false
+            turn = null
+            return
+        }
         val note = notes.take()
         val harness = harness(model, background)
         try {
@@ -184,8 +198,13 @@ class AssistantSession(
             throw e
         } catch (e: Exception) {
             // Never the exception itself: a gateway's error body can echo what it was sent.
-            val problem = problem(e)
-            Log.w(TAG, "assistant turn failed (${e.javaClass.simpleName})")
+            val problem = Problems.of(
+                e.message.orEmpty(), model,
+                connection = e is java.io.IOException || e.cause is java.io.IOException,
+            )
+            // The sentence the owner reads, never the error's body: logcat
+            // keeps what went wrong for later.
+            Log.w(TAG, "assistant turn failed (${e.javaClass.simpleName}): $problem")
             if (conversationId == mine) transcript = transcript.settled().after(Event.Failed(problem))
         } finally {
             timing.done()
@@ -293,7 +312,12 @@ class AssistantSession(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            problem(e)
+            Log.w(TAG, "editing a Matrix message failed (${e.javaClass.simpleName})")
+            if (e is java.io.IOException || e.cause is java.io.IOException) {
+                "No connection to the Matrix homeserver."
+            } else {
+                "The message couldn't be edited: ${e.message.orEmpty().lineSequence().firstOrNull().orEmpty().take(200)}"
+            }
         }
     }
 
@@ -541,16 +565,6 @@ class AssistantSession(
         entries = Conversations.entryRows(transcript).map { (id, body) -> StoredEntry(id, body) },
         history = Conversations.historyRows(Harness.encodeEach(history)),
     )
-
-    private fun problem(e: Exception): String {
-        val m = e.message.orEmpty()
-        return when {
-            "401" in m || "403" in m -> "The gateway refused the assistant's key (assistant_api_key)."
-            "Status code: 5" in m -> "The model's gateway had a problem. Try again in a moment."
-            e is java.io.IOException || e.cause is java.io.IOException -> "No connection to the model's gateway."
-            else -> "The assistant failed: ${m.lineSequence().firstOrNull().orEmpty().take(200)}"
-        }
-    }
 
     companion object {
         private const val TAG = "PrismAssistant"

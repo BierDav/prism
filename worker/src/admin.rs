@@ -11,6 +11,9 @@
 //! - `GET /v1/rocky/members` → `{members}`, every Rocky member's devices
 //! - `POST /v1/rocky/unlink` `{nodes}` → `{unlinked, unknown}`, ends the
 //!   devices of replaced or deleted pods
+//! - `GET /v1/rocky/link-requests` and `POST /v1/rocky/approve-link`
+//!   `{device, code}`: a new device of this worker's person (the owner's
+//!   worker moving to a new replica file)
 //!
 //! The `prism_` device tokens (`prism device-token`) are gone: the apps read
 //! everything from their own replica and never used them.
@@ -320,6 +323,72 @@ pub async fn get_rocky_members(State(state): State<AppState>, headers: HeaderMap
     }
 }
 
+/// `GET /v1/rocky/link-requests` → `{requests: [{device, code, received,
+/// approved}]}`: new devices asking to link to this worker's person. Moving
+/// the owner's worker to a new replica file links a new owner device
+/// (`prism-worker link-owner`) to pod 0, whose person is the owner.
+pub async fn get_rocky_link_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    match state.client.link_requests().await {
+        Ok(requests) => (StatusCode::OK, Json(json!({ "requests": requests }))).into_response(),
+        Err(err) => unavailable("rocky link requests", err),
+    }
+}
+
+#[derive(Deserialize)]
+struct ApproveLinkBody {
+    device: String,
+    code: String,
+}
+
+/// `POST /v1/rocky/approve-link` `{device, code}`: approves a new device of
+/// this worker's person, once its code matches the one the new device shows.
+pub async fn post_rocky_approve_link(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    if body.len() > MAX_ADMIN_BODY {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "The request body is too large.",
+            "invalid",
+        );
+    }
+    let Ok(req) = serde_json::from_slice::<ApproveLinkBody>(&body) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "The request body must be {\"device\": node key, \"code\": link code}.",
+            "invalid",
+        );
+    };
+    match state.client.approve_link(&req.device, &req.code).await {
+        Ok(()) => {
+            println!(
+                "prism-worker: rocky: approved the link of device {}",
+                req.device.trim()
+            );
+            (
+                StatusCode::OK,
+                Json(json!({ "approved": req.device.trim() })),
+            )
+                .into_response()
+        }
+        Err(rocky_prism::PrismError::InvalidInput(message)) => {
+            error(StatusCode::BAD_REQUEST, message, "invalid")
+        }
+        Err(err) => unavailable("rocky approve link", err),
+    }
+}
+
 /// The most nodes one `POST /v1/rocky/unlink` ends.
 const MAX_UNLINK_NODES: usize = 64;
 
@@ -386,48 +455,126 @@ pub async fn post_rocky_unlink(
         Ok(_) => {}
         Err(err) => return unavailable("rocky node", err),
     }
+    // Rocky signs and replicates each revocation while the replay saturates
+    // its database thread, so a call can outlast the caller's connection.
+    // The run finishes and logs every node either way.
+    let client = std::sync::Arc::clone(&state.client);
+    let run = tokio::spawn(async move { unlink_nodes(&client, nodes).await });
+    let outcome = match run.await {
+        Ok(outcome) => outcome,
+        Err(err) => return unavailable("rocky unlink", err),
+    };
+    match outcome {
+        UnlinkRun::Done { unlinked, unknown } => (
+            StatusCode::OK,
+            Json(json!({ "unlinked": unlinked, "unknown": unknown })),
+        )
+            .into_response(),
+        UnlinkRun::NotIssuer => {
+            let body = json!({ "nodes": req.nodes });
+            match proxy_to_bootstrap(
+                &state,
+                reqwest::Method::POST,
+                "/v1/rocky/unlink",
+                Some(body),
+            )
+            .await
+            {
+                Some(proxied) => proxied,
+                None => error(
+                    StatusCode::FORBIDDEN,
+                    "This worker's device can't end other members' devices; only the one that created the database can.",
+                    "not_issuer",
+                ),
+            }
+        }
+        UnlinkRun::Invalid(message) => error(StatusCode::BAD_REQUEST, message, "invalid"),
+        UnlinkRun::Failed {
+            unlinked,
+            unknown,
+            failed,
+            error: message,
+        } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": format!("Ending {failed} failed: {message}"),
+                "code": "unavailable",
+                "unlinked": unlinked,
+                "unknown": unknown,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// How a run of `unlink_nodes` ended.
+enum UnlinkRun {
+    Done {
+        unlinked: Vec<String>,
+        unknown: Vec<String>,
+    },
+    /// This device is not the issuer; nothing was ended.
+    NotIssuer,
+    /// The first node was refused as input; nothing was ended.
+    Invalid(String),
+    /// Ending `failed` failed; the nodes before it were handled, the rest
+    /// were not tried.
+    Failed {
+        unlinked: Vec<String>,
+        unknown: Vec<String>,
+        failed: String,
+        error: String,
+    },
+}
+
+/// Ends `nodes` in order, logging each outcome and the run's end.
+async fn unlink_nodes(client: &rocky_prism::PrismClient, nodes: Vec<String>) -> UnlinkRun {
     let (mut unlinked, mut unknown) = (Vec::new(), Vec::new());
     for node in nodes {
-        match state.client.unlink_node(&node).await {
+        let fail = |unlinked: Vec<String>, unknown: Vec<String>, error: String| {
+            eprintln!("prism-worker: rocky: unlinking node {node} failed: {error}");
+            UnlinkRun::Failed {
+                unlinked,
+                unknown,
+                failed: node.clone(),
+                error,
+            }
+        };
+        match client.unlink_node(&node).await {
             Ok(rocky_prism::Unlink::Unlinked) => {
                 println!("prism-worker: rocky: unlinked node {node}");
                 unlinked.push(node);
             }
-            Ok(rocky_prism::Unlink::UnknownDevice) => unknown.push(node),
+            Ok(rocky_prism::Unlink::UnknownDevice) => {
+                println!("prism-worker: rocky: no member has node {node}");
+                unknown.push(node);
+            }
             // Being the issuer is this device's, not the node's, so the
             // first node tells: nothing is ended yet when it refuses.
             Ok(rocky_prism::Unlink::NotIssuer) if unlinked.is_empty() && unknown.is_empty() => {
-                let body = json!({ "nodes": req.nodes });
-                return match proxy_to_bootstrap(
-                    &state,
-                    reqwest::Method::POST,
-                    "/v1/rocky/unlink",
-                    Some(body),
-                )
-                .await
-                {
-                    Some(proxied) => proxied,
-                    None => error(
-                        StatusCode::FORBIDDEN,
-                        "This worker's device can't end other members' devices; only the one that created the database can.",
-                        "not_issuer",
-                    ),
-                };
+                return UnlinkRun::NotIssuer;
             }
             Ok(rocky_prism::Unlink::NotIssuer) => {
-                return unavailable("rocky unlink", "the issuing authority changed mid-request");
+                return fail(
+                    unlinked,
+                    unknown,
+                    "this device lost the issuing authority".into(),
+                );
             }
-            Err(rocky_prism::PrismError::InvalidInput(message)) => {
-                return error(StatusCode::BAD_REQUEST, message, "invalid");
+            Err(rocky_prism::PrismError::InvalidInput(message))
+                if unlinked.is_empty() && unknown.is_empty() =>
+            {
+                return UnlinkRun::Invalid(message);
             }
-            Err(err) => return unavailable("rocky unlink", err),
+            Err(err) => return fail(unlinked, unknown, err.to_string()),
         }
     }
-    (
-        StatusCode::OK,
-        Json(json!({ "unlinked": unlinked, "unknown": unknown })),
-    )
-        .into_response()
+    println!(
+        "prism-worker: rocky: unlink finished: {} unlinked, {} unknown",
+        unlinked.len(),
+        unknown.len()
+    );
+    UnlinkRun::Done { unlinked, unknown }
 }
 
 /// `GET /v1/machines`: how the worker reaches each machine.
@@ -636,6 +783,47 @@ mod tests {
 
         let (status, _) = call(&app, "POST", "/v1/rocky/unlink", "", json!({"nodes": []})).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn approve_link_checks_its_input() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (app, _) = app(dir.path(), "{}").await;
+        let admin = admin_token(KEY).expect("token");
+        let (status, body) =
+            call(&app, "GET", "/v1/rocky/link-requests", &admin, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"requests": []}));
+        for bad in [
+            json!({}),
+            json!({"device": "abc", "code": "1234"}),
+            json!({"device": "0".repeat(63), "code": "1234"}),
+        ] {
+            let (status, body) =
+                call(&app, "POST", "/v1/rocky/approve-link", &admin, bad.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        }
+        use rocky_sdk::IdentityProvider;
+        let stranger = rocky_sdk::IdentityKey::generate()
+            .public_key()
+            .expect("key")
+            .to_hex();
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/v1/rocky/approve-link",
+            &admin,
+            json!({"device": stranger, "code": "ABC-123"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "no such request: {body}");
+        for (method, uri) in [
+            ("GET", "/v1/rocky/link-requests"),
+            ("POST", "/v1/rocky/approve-link"),
+        ] {
+            let (status, _) = call(&app, method, uri, "", json!({})).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
     }
 
     #[tokio::test]

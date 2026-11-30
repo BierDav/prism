@@ -2,6 +2,8 @@
 // one of the Assistant profile (Phone › Profiles › Actions › Assistant,
 // AssistantProfile), as placement ranks it right now (ModelPick). Without a
 // profile, or when its models can't be read, the published assistant_model.
+// With neither there is no model, and the assistant doesn't run: it says so
+// (Problems.NO_MODEL) instead of asking a model nobody chose.
 //
 // Placement comes from the phone's replica, which needs no network; the pick
 // is kept a minute, and the overlay refreshes it while the owner speaks
@@ -32,9 +34,9 @@ object AssistantModel {
     @Volatile
     private var last: Picked? = null
 
-    /** The model for a turn now. */
-    suspend fun forTurn(c: Context): String {
-        val profile = AssistantProfile.get(c) ?: return Settings.assistantModel(c)
+    /** The model for a turn now, or null when none is set (no profile pick and no assistant_model). */
+    suspend fun forTurn(c: Context): String? {
+        val profile = AssistantProfile.get(c) ?: return configured(c)
         last?.takeIf { it.profile == profile && SystemClock.elapsedRealtime() - it.at < FRESH_MS }?.let { return it.model }
         return refresh(c, profile)
     }
@@ -44,7 +46,9 @@ object AssistantModel {
         AssistantProfile.get(c)?.let { refresh(c, it) }
     }
 
-    private suspend fun refresh(c: Context, profile: String): String {
+    private fun configured(c: Context): String? = Settings.assistantModel(c).ifEmpty { null }
+
+    private suspend fun refresh(c: Context, profile: String): String? {
         val placement = try {
             withTimeoutOrNull(READ_MS) { PrismApi.call(c) { placement() } }
         } catch (e: CancellationException) {
@@ -53,11 +57,12 @@ object AssistantModel {
             Log.w(TAG, "placement for the assistant's model: ${e.javaClass.simpleName}")
             null
         }
+        if (placement == null) Log.w(TAG, "placement unreadable for profile $profile")
         val stale = last?.takeIf { it.profile == profile }?.model
         val model = placement?.let { pick(it, profile) }
         if (model == null) {
-            val fallback = stale ?: Settings.assistantModel(c)
-            if (placement != null) Log.w(TAG, "profile $profile has no model the gateway can serve; asking $fallback")
+            val fallback = stale ?: configured(c)
+            if (placement != null) Log.w(TAG, "profile $profile has no model the gateway can serve; asking ${fallback ?: "none"}")
             return fallback
         }
         if (model != stale) Log.i(TAG, "assistant model $model (profile $profile)")
