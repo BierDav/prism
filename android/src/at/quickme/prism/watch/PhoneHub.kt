@@ -60,6 +60,7 @@ object PhoneHub {
 
     /** The open questions are [open] (a load of the list, QuestionNotifications.sync). */
     @JvmStatic
+    @Synchronized
     fun questions(c: Context, open: List<Question>) {
         if (Watch.on(c)) return
         questions = open
@@ -68,6 +69,7 @@ object PhoneHub {
 
     /** A question was answered or closed here. */
     @JvmStatic
+    @Synchronized
     fun questionGone(c: Context, id: String) {
         if (Watch.on(c)) return
         val known = questions ?: return
@@ -175,8 +177,8 @@ object PhoneHub {
                 if (assistId == String(data)) assistJob?.cancel()
             }
             Watch.METRICS -> scope.launch(Dispatchers.IO) {
-                val error = Metrics.post(app, data)
-                reply(app, node, Watch.METRICS_RESULT, WireJson.encodeToString(MetricsResult.serializer(), MetricsResult(error)).toByteArray())
+                val (code, error) = Metrics.post(app, data)
+                reply(app, node, Watch.METRICS_RESULT, WireJson.encodeToString(MetricsResult.serializer(), MetricsResult(error, code)).toByteArray())
             }
         }
     }

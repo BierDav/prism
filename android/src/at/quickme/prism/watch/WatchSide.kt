@@ -271,7 +271,8 @@ object WatchSide {
         try {
             if (!send(c, Watch.METRICS, body)) return@runBlocking -1
             val r = withTimeoutOrNull(90_000) { reply.await() } ?: return@runBlocking -1
-            if (r.error == null) 200 else -1
+            // The endpoint's status, so a 4xx isn't retried for ever (Metrics.push).
+            if (r.error == null) 200 else r.code
         } finally {
             metricsReply = null
         }
