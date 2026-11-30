@@ -64,6 +64,7 @@ internal fun waitsChecks() {
     val base = SystemPrompt.Context(now = "Sunday", timeZone = "Europe/Vienna", device = "pixel")
     check("wait_for" in SystemPrompt.build(base) && "web_search" in SystemPrompt.build(base), "the prompt teaches waits and the web")
     check("runs in the background" !in SystemPrompt.build(base) && "runs in the background" in SystemPrompt.build(base.copy(background = true)), "background turns are told so")
+    check("Always answer the owner in English" in SystemPrompt.build(base), "replies are in English whatever the owner speaks")
 
     // --- Transcript times (the worker's export to ClickHouse reads them) ---
     val t = Transcript().after(Event.Said("hi")).after(Event.Answer("hello"))
