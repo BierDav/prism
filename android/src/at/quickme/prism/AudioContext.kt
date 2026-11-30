@@ -176,6 +176,13 @@ object AudioContext {
         false
     }
 
+    /** Where Prism's own sound goes now (the earcons': Earcons.kt). Any thread. */
+    @JvmStatic
+    fun assistantOut(c: Context): AudioOut {
+        val a = c.applicationContext
+        return assistantOut(a, a.getSystemService(AudioManager::class.java))
+    }
+
     /** Where Prism's own sound goes now: the first device Android routes the assistant's usage to. */
     private fun assistantOut(a: Context, audio: AudioManager): AudioOut {
         val devices = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
