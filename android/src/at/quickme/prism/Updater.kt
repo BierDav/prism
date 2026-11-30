@@ -274,7 +274,7 @@ object Updater {
         val out = apkFile(c)
         try {
             val installed = File(c.applicationInfo.sourceDir)
-            val r = ApkDelta.build(installed, size, { start, end, to -> range(c, path, start, end, to) }, out)
+            val r = ApkDelta.build(installed, size, ApkDelta.http { open(c, path) }, out)
             if (r.sha256 == sha256) {
                 Log.i(TAG, "downloaded ${r.downloaded} of $size bytes, the rest from the installed APK")
                 return out
@@ -288,29 +288,6 @@ object Updater {
         return download(open(c, path), out, size, sha256)
     }
 
-    /** Bytes [start, end) of the published APK at [path] into [to]: an IOException unless the worker sends just those. */
-    private fun range(c: Context, path: String, start: Long, end: Long, to: java.io.OutputStream) {
-        val http = open(c, path)
-        try {
-            http.setRequestProperty("Range", "bytes=$start-${end - 1}")
-            val status = http.responseCode
-            if (status != 206) throw IOException("a range of the APK: HTTP $status")
-            val from = http.getHeaderField("Content-Range")?.removePrefix("bytes ")?.substringBefore('-')?.toLongOrNull()
-            if (from != start) throw IOException("a range of the APK from $from, not $start")
-            var left = end - start
-            http.inputStream.use { input ->
-                val buf = ByteArray(1 shl 16)
-                while (left > 0) {
-                    val n = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
-                    if (n < 0) throw IOException("a range of the APK ended early")
-                    to.write(buf, 0, n)
-                    left -= n
-                }
-            }
-        } finally {
-            http.disconnect()
-        }
-    }
 
     internal fun download(http: HttpURLConnection, out: File, size: Long, sha256: String): File {
         try {
