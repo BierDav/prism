@@ -47,6 +47,7 @@ fun sampleMachines() = MachinesState().apply {
     val metrics = Sample.hostMetrics()
     hosts = metrics.hosts
     time = metrics.time
+    publications = Sample.publications()
 }
 
 fun sampleQuestions() = QuestionsState().apply {

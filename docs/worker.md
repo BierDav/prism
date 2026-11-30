@@ -707,7 +707,8 @@ process is the forwarder the edge reaches.
 1. The process listens on the machine's NetBird address, on a port in
    `publish.port_min..=port_max` (default 47000-47099, which fleet opens on
    the dev hosts' NetBird interface), and forwards each connection to the
-   service. It answers `/.well-known/prism-publish/<nonce>` itself.
+   service. It answers everything under `/.well-known/prism-publish/` itself
+   (its nonce, or 404) and closes the connection, never forwarding it.
 2. It asks for the publication (`POST /v1/publications`, machine token).
    Only the machines in `publish.machines` may publish, each from the
    NetBird address configured there (100.64.0.0/10 only, so a publication
@@ -731,10 +732,12 @@ process is the forwarder the edge reaches.
    The answer is never empty (a placeholder router), because Traefik keeps a
    provider's last configuration when the next one is empty.
 4. The process fetches its probe through the public URL until its forwarder
-   answers (90 seconds at most; otherwise it ends the publication and says
-   so), then renews with `verified`: only then does the leader push
+   answers (a name that belongs to a cluster service never does; the process
+   keeps waiting and says so), then renews with `verified`: only then does the leader push
    `publication.live`, which the phone keeps in the shade with Open, Copy
-   link and Stop.
+   link and Stop. Both apps list the live ones, and those that ended in the
+   last day, at the top of their Machines tab with each link's QR code
+   (`GET /v1/publications` in the replica, docs/prism-api.md).
 5. It renews the lease (120 seconds) every 30 seconds
    (`PUT /v1/publications/{id}`). Ctrl-C, SIGTERM or SIGHUP end it
    (`DELETE`, reason `closed`). Stop on the phone or `POST
@@ -742,6 +745,32 @@ process is the forwarder the edge reaches.
    renewal answers `state: ended` and the process exits (code 3). A process
    that is killed outright stops renewing: the route lapses with the lease
    and the leader marks it `expired`. Every end pushes `publication.ended`.
+6. The process never gives up on its own. Without the service, NetBird, the
+   network or the workers it waits and keeps trying (backing off to 30
+   seconds, one line per change of state). A renewal that answers `expired`
+   (offline for longer than the lease, a laptop that slept) makes it ask
+   again with `resumes`: the worker gives a publication of the same machine
+   whose lease lapsed its name, code and deadline back, never one that was
+   stopped, closed or ran out of time, and the phone is told it is live
+   again. Only Ctrl-C/SIGTERM/SIGHUP, Stop, the deadline or a refusal that
+   trying again can't change (403, 400) end it.
+
+`--authenticated` lets only the owner through, signed in with QuickMe. The
+row's flags say so (`PUBLICATION_AUTHENTICATED`, in the `keep_host` column),
+written with the publication itself, so no worker ever sees the route
+without it. A worker routes it only when `publish.auth_url` names the
+sign-in, selfhosted-platform's `publish-auth` oauth2-proxy
+(`manifests/auth-pilot/publish-auth.yaml`, Logto client `quickmepublish`,
+whose redirect URI is `https://*.quickme.at/oauth2/callback`): its main
+router gets the proxy as forwardAuth, `/oauth2/` on that host goes to the
+proxy, and the probe gets a router and a service of its own without the
+sign-in. That service's connections carry only probes, which the forwarder
+answers and closes, so nothing on them reaches the service. The session is a
+`__Host-` cookie of that one host. The process checks, before it reports the
+publication and with every check after, that an anonymous request is sent to
+`publish.sign_in_url` (or refused); if one ever reaches the service, it ends
+the publication and exits. A worker that doesn't know the flag answers
+without `authenticated`, and the process ends what it got at once.
 
 `publications(publication_id, machine, name, code, address, port, target, title, keep_host, created_at, renewed_at, expires_at, deadline, verified_at, ended_at, end_reason, ended_by, updated_at)`
 holds one row per publication, replaced on every write; reads merge the rows

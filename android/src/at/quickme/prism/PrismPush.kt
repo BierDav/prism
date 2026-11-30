@@ -36,7 +36,7 @@ object PrismPush {
     private val REFRESH_TABLES = listOf(
         "alerts", "alert_actions", "agents", "agent_activity", "questions", "approvals", "machines", "projects",
         "profiles", "profile_entries", "actions", "policy", "settings", "call_requests",
-        "subscriptions", "subscription_state", "subscription_events",
+        "subscriptions", "subscription_state", "subscription_events", "publications",
     )
 
     const val CHANNEL_CRITICAL = "alerts-critical"
