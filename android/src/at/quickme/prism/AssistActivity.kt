@@ -6,8 +6,9 @@
 // a long press on the power button first squeezes the whole screen in and
 // lets it spring back (SystemUI's invocation effect, which
 // PrismAssistantService asks for). The overlay then plays Gemini's edge glow
-// once (EdgeGlow.kt): waves of colour rise from the edges, sparks cross them,
-// a pulsing rim runs round the display, and after four seconds it is gone.
+// once, quick as Gemini plays it on a Pixel 2026 (EdgeGlow.kt): waves of
+// colour rise from the edges, a rim in the palette's energy colour runs round
+// the display, and after a second it is gone.
 //
 // After a send the overlay stays and follows the agent (AssistConversation.kt);
 // the composer then sends follow-ups into its thread, by text or by voice
@@ -161,9 +162,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
@@ -171,10 +170,12 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.approachLayout
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
@@ -273,7 +274,8 @@ class AssistActivity : ComponentActivity(), OverlayWindow {
                 GeminiColors {
                 Assist(
                     reducedMotion = !ValueAnimator.areAnimatorsEnabled(),
-                    onClose = ::close,
+                    onClose = { close() },
+                    onDismiss = { close(slide = true) },
                     unlock = ::unlock,
                     capture = capture,
                     onExternal = { awaitingResult = it },
@@ -325,11 +327,19 @@ class AssistActivity : ComponentActivity(), OverlayWindow {
         android.view.Choreographer.getInstance().postFrameCallback { done.resume(Unit) }
     }
 
-    /** Gone, after the overlay has taken itself back. */
-    internal fun close() {
+    /**
+     * Gone. Dismissed ([slide]), as Gemini's overlay goes: Android's own
+     * close for a translucent window, the whole window (card, chips, halo
+     * and glow as one) sliding down off the screen, faster and faster, with
+     * nothing scaled or faded (the owner's recording of Gemini: about 155 ms,
+     * M3's emphasized accelerate, the window's height); on from wherever Back
+     * had drawn it down. Otherwise (another app opened, the overlay left) at
+     * once.
+     */
+    internal fun close(slide: Boolean = false) {
         if (isFinishing) return
         finishAndRemoveTask()
-        noWindowAnimation(open = false)
+        if (!slide) noWindowAnimation(open = false)
     }
 
     /** Keep the draft on the lock screen if Android cancels the unlock. */
@@ -394,25 +404,51 @@ private val Accelerate = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f)
  */
 private fun sideMargin(screenWidthDp: Int) = ((screenWidthDp - 310) / 2).coerceIn(16, 40).dp
 
+/**
+ * Gemini's overlay in a window 600 dp wide or more (a phone on its side, a
+ * tablet, a foldable open): the card and what is above it in a box at the
+ * bottom end, the card in it at its usual margins. The box is as wide as the
+ * Google app makes it for the window's width class (cbpt.a, cedm: 394, 424,
+ * 480 or 560 dp, and 32 for the screen context's margin; bsyf's breakpoints
+ * 600, 840, 1200 and 1600 dp). On a phone on its side (Expanded) the card is
+ * 456 - 2 * 40 = 376 dp wide, 40 dp from the right, as in the owner's
+ * recording. Null below 600 dp: the card spans the screen.
+ */
+private fun wideBox(windowWidthDp: Int): androidx.compose.ui.unit.Dp? = when {
+    windowWidthDp < 600 -> null
+    windowWidthDp < 840 -> (394 + 32).dp
+    windowWidthDp < 1200 -> (424 + 32).dp
+    windowWidthDp < 1600 -> (480 + 32).dp
+    else -> (560 + 32).dp
+}
+
 /** Milliseconds since the overlay opened, for the chips' entrance; elsewhere long past it. */
 internal val LocalOverlayAge = staticCompositionLocalOf<() -> Float> { { Float.MAX_VALUE } }
 
-/** The overlay closing (ms): all of it as one, on from where Back took it. */
-private const val EXIT_MS = 250
+/**
+ * How far the card has grown into the full-screen chat (0 the card, 1 the
+ * chat), as its bounds go; null outside the overlay (the field's style is
+ * then the card's or the chat's as it is).
+ */
+internal val LocalFieldMorph = staticCompositionLocalOf<(() -> Float)?> { null }
+
+/** How far Back draws the overlay's window down before it goes (AssistActivity.close). */
+private val BackSlide = 48.dp
 
 private val ChipEnterEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
 
 /**
  * Gemini's chips come in after its card (the Google app's suggestion item
- * animator): each slides 75 dp up and 20 dp in from the left, and fades in,
- * over 433 ms, from 200 ms after opening plus 83 ms per chip before it.
- * [order] counts from the first in (0): the bottom row first, right to left.
+ * animator, cayt, quick as its glow): each slides 75 dp up and 20 dp in from
+ * the left, and fades in, over 150 ms, from 133 ms after opening plus 17 ms
+ * per chip before it. [order] counts from the first in (0): the bottom row
+ * first, right to left.
  */
 @Composable
 internal fun Modifier.chipEnter(order: Int): Modifier {
     val age = LocalOverlayAge.current
     return graphicsLayer {
-        val p = ((age() - 200f - 83f * order) / 433f).coerceIn(0f, 1f)
+        val p = ((age() - 133f - 17f * order) / 150f).coerceIn(0f, 1f)
         if (p < 1f) {
             val e = 1f - ChipEnterEasing.transform(p)
             alpha = p
@@ -439,6 +475,8 @@ private fun phase(t: Float, start: Float, length: Float) = ((t - start) / length
 private fun Assist(
     reducedMotion: Boolean,
     onClose: () -> Unit,
+    /** Closed by the owner (Back, a tap beside it): Android slides the window away. */
+    onDismiss: () -> Unit,
     unlock: suspend () -> Boolean,
     capture: PhoneScreenCapture,
     /** A picker or the camera is about to cover the overlay (true), or couldn't (false). */
@@ -448,7 +486,8 @@ private fun Assist(
 ) {
     // Milliseconds since the overlay appeared, to the glow's end.
     val clock = remember { Animatable(if (reducedMotion) GLOW_MS else 0f) }
-    val leave = remember { Animatable(0f) }
+    // Dismissed: the window is on its way out.
+    var leaving by remember { mutableStateOf(false) }
     // Back, as far as the finger has gone (0..1).
     val back = remember { Animatable(0f) }
     val context = LocalContext.current
@@ -504,6 +543,20 @@ private fun Assist(
     // The card dragged up (or the panel's open button): the conversation full
     // screen, in this window, the card growing into it (a shared transition).
     var full by remember { mutableStateOf(false) }
+    // How far the card has grown into the chat, timed as its bounds are
+    // (FULL_MS, emphasized): the field's text morphs from the card's font
+    // into the chat's along with it.
+    val fullness = remember { Animatable(if (full) 1f else 0f) }
+    LaunchedEffect(full) {
+        fullness.animateTo(if (full) 1f else 0f, if (reducedMotion) snap() else tween(FULL_MS, easing = EmphasizedEasing))
+    }
+    // The fonts in between, loaded before they are needed.
+    val fontResolver = androidx.compose.ui.platform.LocalFontFamilyResolver.current
+    LaunchedEffect(Unit) {
+        for (step in 1 until at.quickme.prism.ui.FIELD_MORPH_STEPS) {
+            runCatching { fontResolver.preload(at.quickme.prism.ui.fieldFamily(step.toFloat() / at.quickme.prism.ui.FIELD_MORPH_STEPS)) }
+        }
+    }
     // Whether the card that appears next takes the focus (and the keyboard).
     var focusCard by remember { mutableStateOf(false) }
     // What the mic hears goes into the field (it was started with the keyboard up).
@@ -832,15 +885,12 @@ private fun Assist(
             resetDismissal()
             return
         }
-        if (leave.isRunning || leave.value > 0f) return
+        if (leaving) return
+        leaving = true
         keyboard?.hide()
         voice.cancel()
-        scope.launch {
-            // All of it as one: on from where Back left it, smaller towards
-            // the bottom and gone (the halo and the glow with it).
-            if (!reducedMotion) leave.animateTo(1f, tween(EXIT_MS, easing = Accelerate))
-            onClose()
-        }
+        // As Gemini: the window slides down and away (AssistActivity.close).
+        if (reducedMotion) onClose() else onDismiss()
     }
 
     /** A follow-up into the agent's thread, with [files] attached. */
@@ -887,7 +937,7 @@ private fun Assist(
         val files = attached.map { it.attachment }
         if (request.isEmpty() && files.isEmpty()) return
         if (session.configured) {
-            if (session.running || reading > 0 || leave.isRunning || leave.value > 0f) return
+            if (session.running || reading > 0 || leaving) return
             menuOpen = false
             sendError = null
             keyboard?.hide()
@@ -906,7 +956,7 @@ private fun Assist(
             }
             return
         }
-        if (sending || reading > 0 || starting != null || leave.isRunning || leave.value > 0f) return
+        if (sending || reading > 0 || starting != null || leaving) return
         menuOpen = false
         if (spoken != null) voice.earcons.thinking()
         agentId?.let { return reply(it, request, files) }
@@ -1022,7 +1072,17 @@ private fun Assist(
             }
         }
     }
-    // Predictive back: the overlay follows the gesture and goes on release.
+    // Predictive back: the start of Gemini's way out. The whole window (the
+    // card and chips, the halo and the glow, as one) follows the finger down,
+    // [BackSlide] at most, nothing scaled or faded; on release Android's
+    // slide takes it on down and away (AssistActivity.close), cancelled it
+    // springs back. Moved as a view, outside Compose: what the halo goes
+    // round is measured in the window and moves with it.
+    val backSlide = with(LocalDensity.current) { BackSlide.toPx() }
+    LaunchedEffect(view, backSlide) {
+        val slide = backSlide
+        snapshotFlow { progress() }.collect { view.translationY = slide * it }
+    }
     PredictiveBackHandler { progress ->
         try {
             progress.collect { back.snapTo(Decelerate.transform(it.progress)) }
@@ -1037,14 +1097,17 @@ private fun Assist(
     BackHandler(enabled = menuOpen) { menuOpen = false }
 
     val corners = rememberScreenCorners()
-    // The glow in Gemini's energy colour: on a near-grey palette the primary
-    // alone turned its rim and waves into a grey vignette round the screen.
-    val primary = energyColor(MaterialTheme.colorScheme.primary)
+    // The glow in Gemini's colours: the primary's energy colour round the
+    // rim, the primary for the waves as they settle.
+    val palette = geminiPalette()
     val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     // What the halo goes round: one component, the composer as a whole (the
     // card, and the panel and chips above it, as they are laid out frame by
     // frame, also as they morph), or the full-screen chat while that shows.
     var plate by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+    // What it will go round once a gesture has taken the chat back (the
+    // composer behind the chat, where it will be), while the gesture shows it.
+    var peekPlate by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
     var haloTick by remember { mutableLongStateOf(0L) }
     val haloRoundFrom = remember { arrayOfNulls<androidx.compose.ui.geometry.Rect>(1) }
     val haloRoundLast = remember { arrayOfNulls<androidx.compose.ui.geometry.Rect>(1) }
@@ -1052,6 +1115,11 @@ private fun Assist(
     // starts the blend in the very frame [full] changes).
     val haloRoundStart = remember { LongArray(1) }
     val haloDrawnFull = remember { arrayOfNulls<Boolean>(1) }
+    // Whether one of the overlay's fields has the focus, and whether the
+    // keyboard came up for one (followed down to the end): the keyboard is
+    // then the overlay's own, not the app's beneath it.
+    var fieldFocused by remember { mutableStateOf(false) }
+    val imeOurs = remember { BooleanArray(1) }
     LaunchedEffect(full) {
         val start = android.os.SystemClock.uptimeMillis()
         // Into the full screen, until the chat has grown past where the halo was.
@@ -1063,22 +1131,32 @@ private fun Assist(
     Box(
         Modifier
             .fillMaxSize()
+            .onFocusChanged { fieldFocused = it.hasFocus }
             .drawWithCache {
                 val glow = if (reducedMotion) null else edgeGlow()
                 // Gemini stacks two halos round its card: the page's and the background's.
                 val halos = listOfNotNull(haloScrim(), haloScrim())
-                // Gemini rounds the rim 24 dp; here it follows the display's own corners.
-                val radius = maxOf(corners.topLeft, corners.topRight, corners.bottomRight, corners.bottomLeft)
+                // Gemini rounds the rim as the display's top left corner, 12 px more (cehb).
+                val radius = corners.topLeft + 12f
                 onDrawWithContent {
                     val t = clock.value
-                    val gone = (1f - leave.value) * (1f - 0.7f * progress())
                     // Gemini fades its scrim in linearly over 450 ms.
-                    val shown = phase(t, 0f, 450f) * gone
+                    val shown = phase(t, 0f, 450f)
                     // Gemini's layers, back to front: the background page's halo,
                     // the glow, the input page's halo, then the card and chips.
                     // Round the composer: the card, and the panel and chips above it.
                     haloTick
-                    val live = plate
+                    // Taken back by a gesture, the chat shows the composer
+                    // behind it (an answer above the card): the halo goes round
+                    // both, so nothing behind the answer lightens before the
+                    // card takes over.
+                    val behind = peekPlate
+                    val live = if (full && peeking && !plate.isEmpty && !behind.isEmpty) {
+                        androidx.compose.ui.geometry.Rect(
+                            minOf(plate.left, behind.left), minOf(plate.top, behind.top),
+                            maxOf(plate.right, behind.right), maxOf(plate.bottom, behind.bottom),
+                        )
+                    } else plate
                     // Into or out of the full screen, what the halo goes round
                     // changes hands (the chat, the card): blended, not swapped.
                     if (haloDrawnFull[0] != full) {
@@ -1111,11 +1189,16 @@ private fun Assist(
                             PlateRadius.toPx(), density, dark, shown,
                         )
                     }
-                    if (halos.isEmpty()) drawVeil(t, gone)
+                    if (halos.isEmpty()) drawVeil(t, 1f)
                     else if (!plate.isEmpty) halo(halos[0])
-                    val fade = glowFade(t) * gone
+                    val fade = glowFade(t)
+                    // Twice: on the phone Gemini's glow is composited twice
+                    // over. The owner's recording shows its rim at 0.88,
+                    // 0.58 and 0.50 coverage 1, 4 and 10 px in, the shader's
+                    // 0.65, 0.35 and 0.29 laid on itself (once, as Prism drew
+                    // it, the rim and waves came out at two thirds).
                     if (glow != null && fade > 0f) drawIntoCanvas {
-                        glow.draw(it.nativeCanvas, size.width, size.height, t / GLOW_MS, fade, radius, primary)
+                        repeat(2) { _ -> glow.draw(it.nativeCanvas, size.width, size.height, t / GLOW_MS, fade, radius, palette) }
                     }
                     if (halos.size > 1 && !plate.isEmpty) halo(halos[1])
                     drawContent()
@@ -1140,13 +1223,24 @@ private fun Assist(
         // its margins otherwise.
         val answering = following || chatting
         val side = sideMargin(LocalConfiguration.current.screenWidthDp)
+        val box = wideBox(LocalConfiguration.current.screenWidthDp)
         val marginSpec: FiniteAnimationSpec<androidx.compose.ui.unit.Dp> =
             if (reducedMotion) snap() else tween(350, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f))
         // How far the keyboard is up (0..1), frame by frame with its own
         // animation: the card widens as it rises and narrows as it goes.
         val density = LocalDensity.current
-        val imeNow = WindowInsets.ime.getBottom(density)
-        val imeFull = maxOf(WindowInsets.imeAnimationSource.getBottom(density), WindowInsets.imeAnimationTarget.getBottom(density))
+        // Only the overlay's own keyboard, up for one of its fields. Opened
+        // over an app with its keyboard up, the window has that keyboard's
+        // insets until it goes (a frame, or more while that app lets it go):
+        // Gemini lays nothing out round it, its card at the bottom in its
+        // margins from the first frame, and nor does this (it had the card
+        // spanning the screen above that keyboard, then jump down and in).
+        // (Not state: the insets recompose this every frame they move.)
+        val imeAny = WindowInsets.ime.getBottom(density)
+        if (fieldFocused && imeAny > 0) imeOurs[0] = true else if (imeAny == 0) imeOurs[0] = false
+        val ownIme = fieldFocused || imeOurs[0]
+        val imeNow = if (ownIme) imeAny else 0
+        val imeFull = if (!ownIme) 0 else maxOf(WindowInsets.imeAnimationSource.getBottom(density), WindowInsets.imeAnimationTarget.getBottom(density))
         val keyboardUp = if (reducedMotion || imeFull <= 0) (if (imeNow > 0) 1f else 0f) else (imeNow.toFloat() / imeFull).coerceIn(0f, 1f)
         val restMargin by androidx.compose.animation.core.animateDpAsState(
             // Not for the attach menu: it takes the card's width.
@@ -1189,6 +1283,7 @@ private fun Assist(
             canSend = (if (session.configured) !session.running else starting == null) && reading == 0,
             sending = sending || session.running,
             onSend = { send() },
+            onStop = if (session.running && !sending) ({ session.stop() }) else null,
             animate = !reducedMotion,
             flat = flat,
             error = if (showError) error else null,
@@ -1203,10 +1298,13 @@ private fun Assist(
             attach = if (session.configured && !ghost) attachActions else null,
             menuOpen = menuOpen,
             onMenu = { menuOpen = it },
-            // The halo goes round the composer as a whole while it is (or
-            // becomes) what shows, and the full-screen chat while that is: one
-            // writer at a time.
-            onBounds = { if (!flat && !ghost && !full) plate = it },
+            // The halo goes round the card alone, as Gemini's (its input
+            // page's halo tracks the plate, ccrj: INVOCATION, not the chips
+            // above it); round the composer as a whole while an answer shows;
+            // and round the full-screen chat while that does: one writer at a
+            // time.
+            onCard = { if (!flat && !ghost && !full && !answering) plate = it else if (ghost && !answering) peekPlate = it },
+            onBounds = { if (!flat && !ghost && !full && answering) plate = it else if (ghost && answering) peekPlate = it },
             plateModifier = plateModifier,
             contentModifier = contentModifier,
             parts = parts,
@@ -1347,28 +1445,8 @@ private fun Assist(
         val transition: FiniteAnimationSpec<androidx.compose.ui.geometry.Rect> =
             if (reducedMotion) snap() else tween(FULL_MS, easing = EmphasizedEasing)
         val chatShape = androidx.compose.foundation.shape.RoundedCornerShape(CardRadius)
-        CompositionLocalProvider(LocalOverlayAge provides { clock.value }) { Box(
-            Modifier.fillMaxSize().graphicsLayer {
-                // All of it as one (the card, the panel and the chips, and what
-                // a transition draws over them): Back draws it back towards
-                // the bottom, closing takes it on from there and fades it.
-                // Faded per drawing, not through an offscreen layer, which
-                // would cut the card's shader (48 dp round it) where it ends.
-                // Round the shared layout, not on it: its lookahead root is
-                // its parent, so on it this layer lay between the two, and
-                // what is placed by its lookahead (the panel and the chips,
-                // [placedAtRest], [pinned]) undid the scale's move towards
-                // the bottom, shrinking where it was instead of with the card.
-                compositingStrategy = CompositingStrategy.ModulateAlpha
-                val l = leave.value
-                val b = progress()
-                val s = (1f - 0.1f * b) * (1f - 0.1f * l)
-                scaleX = s
-                scaleY = s
-                transformOrigin = TransformOrigin(0.5f, 1f)
-                translationY = 24.dp.toPx() * l
-                alpha = (1f - 0.35f * b) * (1f - l)
-            },
+        CompositionLocalProvider(LocalOverlayAge provides { clock.value }, LocalFieldMorph provides { fullness.value }) { Box(
+            Modifier.fillMaxSize(),
         ) { SharedTransitionLayout(Modifier.fillMaxSize()) {
             // The card and the full-screen chat are one element (shared
             // bounds): up, the card grows to fill the screen, its contents
@@ -1409,6 +1487,19 @@ private fun Assist(
                     if (!fullScreen || reducedMotion) stay else fadeOut(tween(FULL_MS, easing = Accelerate)),
                 )
                 val content = Modifier.animateEnterExit(fade(FULL_MS * 2 / 5, FULL_MS * 3 / 5), out(FULL_MS / 5, 0))
+                // The full-screen field's own plate (Gemini's app's flat
+                // field) comes with the expansion, from larger down to its
+                // size in step with the chat growing (the same timing and
+                // easing), fading in over its first part; going back to the
+                // card it grows again as it fades out.
+                val fieldPlate = Modifier.animateEnterExit(
+                    if (reducedMotion) EnterTransition.None
+                    else scaleIn(tween(FULL_MS, 0, EmphasizedEasing), initialScale = 1.2f) +
+                        fadeIn(tween(FULL_MS * 2 / 5, 0, LinearEasing)),
+                    if (reducedMotion) ExitTransition.None
+                    else scaleOut(tween(FULL_MS * 2 / 5, 0, EmphasizedEasing), targetScale = 1.2f) +
+                        fadeOut(tween(FULL_MS * 2 / 5, 0, LinearEasing)),
+                )
                 // The handle, the +, the text and the buttons are one element
                 // each too: from the card to the chat's field (the handle to
                 // the chat's top) and back, above the containers.
@@ -1454,8 +1545,14 @@ private fun Assist(
                     ghost = ghost,
                     modifier = Modifier
                         .fillMaxSize()
-                        .wrapContentSize(Alignment.BottomCenter)
-                        .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime).union(WindowInsets.statusBars))
+                        .wrapContentSize(if (box != null) Alignment.BottomEnd else Alignment.BottomCenter)
+                        .windowInsetsPadding(
+                            WindowInsets.navigationBars
+                                .union(if (ownIme) WindowInsets.ime else WindowInsets(0, 0, 0, 0))
+                                .union(WindowInsets.statusBars),
+                        )
+                        // A wide window: in Gemini's box at the bottom end.
+                        .then(if (box != null) Modifier.widthIn(max = box) else Modifier)
                         .padding(top = 8.dp)
                         // Gemini's card: 40 dp from the sides (less on a narrow phone), 8 dp from the bottom, at most 696 dp wide.
                         .padding(horizontal = margin)
@@ -1495,7 +1592,7 @@ private fun Assist(
                         agent = followed,
                         handoff = handoffEntry,
                         composer = {
-                            InputCard(Modifier, null, {}, Modifier.fillMaxWidth().widthIn(max = 696.dp), flat = true, showError = true, parts = parts)
+                            InputCard(Modifier, null, {}, Modifier.fillMaxWidth().widthIn(max = 696.dp), flat = true, showError = true, plateModifier = fieldPlate, parts = parts)
                         },
                         modifier = container,
                         backgroundModifier = background,
@@ -1776,6 +1873,8 @@ internal fun AssistComposer(
     sending: Boolean,
     onSend: () -> Unit,
     animate: Boolean,
+    /** While [sending]: stops the turn that is running (send's place shows stop); without it, the progress shows. */
+    onStop: (() -> Unit)? = null,
     /** Gemini's app's field (the full-screen chat): flat, no glow, no handle; else Gemini's overlay plate. */
     flat: Boolean = false,
     /** Shown above the card as Gemini's snackbar until [onDismissError]. */
@@ -1849,6 +1948,7 @@ internal fun AssistComposer(
             canSend = canSend,
             sending = sending,
             onSend = onSend,
+            onStop = onStop,
             onFocus = {
                 onMenu(false)
                 focus.requestFocus()
@@ -1913,6 +2013,7 @@ private fun Composer(
     canSend: Boolean,
     sending: Boolean,
     onSend: () -> Unit,
+    onStop: (() -> Unit)?,
     onFocus: () -> Unit,
     focus: FocusRequester,
     animate: Boolean,
@@ -1964,9 +2065,18 @@ private fun Composer(
     else if (!animate) (if (imeNow > 0) 1f else 0f)
     else if (imeFull > 0) (imeNow.toFloat() / imeFull).coerceIn(0f, 1f) else 0f
     val rows = maxOf(filled, keyboard)
-    // The keyboard is up for this field: send shows (off while there is
-    // nothing to send) and the mic stays, adding what it hears.
-    val typing = (focused || ours[0]) && imeNow > 0
+    // Send shows once there is something to send, and with the keyboard
+    // for this field (off while there is nothing to send), the mic staying
+    // and adding what it hears. With nothing typed it comes and goes with
+    // the keyboard, frame by frame as [rows] does: the field narrows for it
+    // as the keyboard rises, not after.
+    val something = text.isNotBlank() || attachments.isNotEmpty()
+    val sendWanted by animateFloatAsState(
+        if (!listening && (something || sending)) 1f else 0f,
+        if (animate) tween(350, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)) else snap(),
+        label = "send",
+    )
+    val sendShown = maxOf(sendWanted, keyboard)
     // No caret without the keyboard: the field lets go of the focus as it goes.
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val imeInsets = WindowInsets.ime
@@ -1994,7 +2104,18 @@ private fun Composer(
         }
     }
     val processing by animateFloatAsState(if (sending) 1f else 0f, tween(300), label = "processing")
-    val textStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = if (flat) 17.sp else 20.sp, lineHeight = if (flat) 24.sp else 28.sp)
+    // In the card, Gemini's 20 sp without letter spacing (its text styles
+    // have none); in the full-screen chat, the body's 17 sp. As the card
+    // grows into the chat and back, from one to the other: size, line height,
+    // spacing and the font's optical size (the card's and the chat's field
+    // both, so whichever shows has it).
+    val morph = LocalFieldMorph.current?.invoke() ?: if (flat) 1f else 0f
+    val body = MaterialTheme.typography.bodyLarge
+    val textStyle = androidx.compose.ui.text.lerp(
+        body.copy(fontSize = 20.sp, lineHeight = 28.sp, letterSpacing = 0.sp),
+        body.copy(fontSize = 17.sp, lineHeight = 24.sp),
+        morph,
+    ).copy(fontFamily = at.quickme.prism.ui.fieldFamily(morph))
     // Gemini's app's field appears as it is: nothing to settle.
     val age = if (flat) ({ Float.MAX_VALUE }) else ({ (now - opened).toFloat() })
     // Its corners: a pill at one row, 28 dp once taller (Gemini's ccix: 95 dp).
@@ -2032,9 +2153,24 @@ private fun Composer(
             )
         }
     }
+    // Appearing, the card rises the last of the way to its place: from 20 dp
+    // above the screen's bottom (Gemini's quick entrance, PlateAppear.lift).
+    var rise by remember { mutableFloatStateOf(-1f) }
+    val riseGap = with(LocalDensity.current) { 20.dp.toPx() }
     Box(
         modifier
             .then(cardModifier)
+            .then(
+                if (flat || settled || !animate) Modifier
+                else Modifier
+                    .onGloballyPositioned {
+                        if (rise < 0f) {
+                            val root = it.findRootCoordinates().size.height
+                            rise = (root - (it.boundsInRoot().bottom + riseGap)).coerceAtLeast(0f)
+                        }
+                    }
+                    .graphicsLayer { translationY = if (rise > 0f) PlateAppear.lift(age(), rise) else 0f },
+            )
             .onGloballyPositioned { onCard(it.boundsInRoot()) }
             .draggable(
                 drag,
@@ -2146,7 +2282,7 @@ private fun Composer(
                     decorationBox = { inner ->
                         Box(contentAlignment = Alignment.CenterStart) {
                             if (text.isEmpty()) {
-                                Text(placeholder, style = textStyle, color = if (flat) colors.onSurfaceVariant else colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(placeholder, style = textStyle, color = androidx.compose.ui.graphics.lerp(colors.onSurface, colors.onSurfaceVariant, morph), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             inner()
                         }
@@ -2162,10 +2298,9 @@ private fun Composer(
                         if (listening) ListeningStop(onClick = mic, animate = animate)
                         else MicButton(onClick = mic, pulsing = waiting, animate = animate)
                     }
-                    val something = text.isNotBlank() || attachments.isNotEmpty()
                     SendSlot(
-                        visible = (something || sending || typing) && !listening,
-                        sending = sending, canSend = canSend && something, onSend = onSend, animate = animate,
+                        shown = sendShown,
+                        sending = sending, canSend = canSend && something, onSend = onSend, onStop = onStop,
                         modifier = parts.send,
                     )
                 }
@@ -2231,15 +2366,34 @@ private fun Composer(
 
 /** Gemini's combined button's slot (Live there): send, or the progress while sending; empty with nothing to send. */
 @Composable
-private fun SendSlot(visible: Boolean, sending: Boolean, canSend: Boolean, onSend: () -> Unit, animate: Boolean, modifier: Modifier = Modifier) {
+private fun SendSlot(shown: Float, sending: Boolean, canSend: Boolean, onSend: () -> Unit, onStop: (() -> Unit)?, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
-    // Takes no room while hidden, so the mic is at the card's end.
-    AnimatedVisibility(
-        visible = visible,
-        enter = if (animate) androidx.compose.animation.expandHorizontally(expandFrom = Alignment.Start) + scaleIn(initialScale = 0.6f) + fadeIn() else EnterTransition.None,
-        exit = if (animate) androidx.compose.animation.shrinkHorizontally(shrinkTowards = Alignment.Start) + scaleOut(targetScale = 0.6f) + fadeOut() else ExitTransition.None,
-    ) { Box(modifier.size(48.dp), contentAlignment = Alignment.Center) {
+    // [shown] of the way in (0..1): as wide, from its start, grown from 0.6
+    // and faded in; none of it, and no room, while hidden, so the mic is at
+    // the card's end.
+    if (shown <= 0f) return
+    Layout(
+        modifier = Modifier.clipToBounds(),
+        content = { Box(
+            modifier.size(48.dp).graphicsLayer {
+                val s = 0.6f + 0.4f * shown
+                scaleX = s
+                scaleY = s
+                alpha = shown
+            },
+            contentAlignment = Alignment.Center,
+        ) {
         when {
+            // Prism at work: stop, in send's place and look (Gemini's stop while it answers).
+            sending && onStop != null -> Surface(
+                onClick = onStop,
+                shape = CircleShape,
+                color = sendFill(),
+                contentColor = colors.onPrimaryContainer,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) { Icon(GeminiIcons.Stop, "Stop Prism", Modifier.size(24.dp)) }
+            }
             sending -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(
                     Modifier.size(24.dp).semantics { contentDescription = "Sending" },
@@ -2257,7 +2411,11 @@ private fun SendSlot(visible: Boolean, sending: Boolean, canSend: Boolean, onSen
                 Box(contentAlignment = Alignment.Center) { Icon(GeminiIcons.Up, "Send to Prism", Modifier.size(28.dp)) }
             }
         }
-    } }
+    } },
+    ) { measurables, _ ->
+        val button = measurables[0].measure(Constraints())
+        layout((button.width * shown.coerceAtMost(1f)).roundToInt(), button.height) { button.placeRelative(0, 0) }
+    }
 }
 
 /**
@@ -2296,7 +2454,7 @@ internal fun ErrorSnackbar(error: String?, onDismiss: () -> Unit, modifier: Modi
         Row(
             Modifier
                 .fillMaxWidth()
-                .geminiChip(if (dark) Color.Black else Color.White, colors.primary, dark, 24.dp)
+                .geminiChip(if (dark) Color.Black else Color.White, geminiPalette(), dark, 24.dp)
                 .semantics { liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite }
                 .heightIn(min = 56.dp)
                 .padding(start = 20.dp, end = 4.dp),

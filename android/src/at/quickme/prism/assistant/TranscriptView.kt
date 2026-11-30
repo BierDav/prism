@@ -136,6 +136,7 @@ import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.assistant.core.Weather
 import at.quickme.prism.assistant.core.WeatherCard
 import at.quickme.prism.geminiChip
+import at.quickme.prism.geminiPalette
 import at.quickme.prism.shared.AgentActivity
 import at.quickme.prism.ui.PrismIcons
 import java.text.DateFormat
@@ -226,7 +227,7 @@ fun AssistantTranscript(
                 .then(panelModifier)
                 .clip(RoundedCornerShape(PanelRadius)),
         ) {
-            Box(Modifier.matchParentSize().then(panelMorph.background).geminiChip(if (dark) Color.Black else Color.White, colors.primary, dark, PanelRadius))
+            Box(Modifier.matchParentSize().then(panelMorph.background).geminiChip(if (dark) Color.Black else Color.White, geminiPalette(), dark, PanelRadius))
             // Android's stretch overscroll, also on an answer that fits the
             // panel: Compose only stretches a list that can scroll, so a drag
             // on one that can't goes to the same effect here.
@@ -357,7 +358,7 @@ private fun ControlChip(
             // Fully round: the shader takes the smaller of its radius and half the height.
             Box(
                 Modifier.matchParentSize().then(morph.background)
-                    .geminiChip(if (dark) Color.Black else Color.White, colors.primary, dark, PanelRadius)
+                    .geminiChip(if (dark) Color.Black else Color.White, geminiPalette(), dark, PanelRadius)
                     .indication(interactions, androidx.compose.material3.ripple()),
             )
             Row(

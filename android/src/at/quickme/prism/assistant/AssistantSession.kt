@@ -200,6 +200,15 @@ class AssistantSession(
     }
 
     /**
+     * Stops the turn that is running (the owner's stop): what it did so far
+     * stays, the transcript settles where it got to, and the next turn
+     * goes on from there.
+     */
+    fun stop() {
+        turn?.cancel()
+    }
+
+    /**
      * Opens the connection to the gateway while the owner speaks
      * (Harness.warm) and picks the Assistant profile's model
      * (AssistantModel), so the turn's first request needn't. Off the main
