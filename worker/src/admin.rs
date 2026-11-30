@@ -8,6 +8,9 @@
 //! - `GET /v1/machines` → the machines view (`machines.rs`)
 //! - `PUT /v1/placement/account-limits/{account}` `{sessionPercent?,
 //!   weeklyPercent?, until?}` → the account's limits; `DELETE` removes it
+//! - `GET /v1/rocky/members` → `{members}`, every Rocky member's devices
+//! - `POST /v1/rocky/unlink` `{nodes}` → `{unlinked, unknown}`, ends the
+//!   devices of replaced or deleted pods
 //!
 //! The `prism_` device tokens (`prism device-token`) are gone: the apps read
 //! everything from their own replica and never used them.
@@ -195,7 +198,15 @@ pub async fn post_rocky_invite(
     {
         Ok(inv) => inv,
         Err(err) if err.to_string().contains("only an admin does this") => {
-            if let Some(proxied) = proxy_invite_to_bootstrap(&state, &req).await {
+            let body = json!({ "name": req.name, "validForSeconds": req.valid_for_seconds });
+            if let Some(proxied) = proxy_to_bootstrap(
+                &state,
+                reqwest::Method::POST,
+                "/v1/rocky/invite",
+                Some(body),
+            )
+            .await
+            {
                 return proxied;
             }
             return unavailable("rocky invite", err);
@@ -213,7 +224,15 @@ pub async fn post_rocky_invite(
         .into_response()
 }
 
-async fn proxy_invite_to_bootstrap(state: &AppState, req: &InviteBody) -> Option<Response> {
+/// Sends an admin call this worker may not make to pod 0, which created the
+/// database and so is its admin and issuer. `None` on pod 0 itself, or when
+/// the pod's name or peer domain is unknown.
+async fn proxy_to_bootstrap(
+    state: &AppState,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Option<Response> {
     let node = std::env::var("PRISM_WORKER_NODE").ok()?;
     let peer_domain = std::env::var("PRISM_WORKER_PEER_DOMAIN").ok()?;
     let (prefix, ordinal) = node.rsplit_once('-')?;
@@ -222,20 +241,18 @@ async fn proxy_invite_to_bootstrap(state: &AppState, req: &InviteBody) -> Option
     }
     let key = state.event_key.as_deref()?;
     let token = crate::auth::admin_token(key)?;
-    let url = format!("http://{prefix}-0.{peer_domain}:8080/v1/rocky/invite");
+    let url = format!("http://{prefix}-0.{peer_domain}:8080{path}");
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .ok()?;
-    let resp = match http
-        .post(&url)
-        .bearer_auth(token)
-        .json(&json!({ "name": req.name, "validForSeconds": req.valid_for_seconds }))
-        .send()
-        .await
-    {
+    let mut request = http.request(method, &url).bearer_auth(token);
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let resp = match request.send().await {
         Ok(r) => r,
-        Err(err) => return Some(unavailable("rocky invite proxy", err)),
+        Err(err) => return Some(unavailable(&format!("proxy of {path} to pod 0"), err)),
     };
     let status =
         StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
@@ -275,6 +292,142 @@ pub async fn post_rocky_peers(
         Ok(added) => (StatusCode::OK, Json(json!({ "added": added }))).into_response(),
         Err(err) => unavailable("rocky add_peers", err),
     }
+}
+
+/// `GET /v1/rocky/members`: every Rocky member and their devices, to find the
+/// nodes of replaced or deleted pods. Only an admin lists them, so another
+/// worker asks pod 0.
+pub async fn get_rocky_members(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    match state.client.members().await {
+        Ok(rocky_prism::Members::Listed(members)) => {
+            (StatusCode::OK, Json(json!({ "members": members }))).into_response()
+        }
+        Ok(rocky_prism::Members::NotAdmin) => {
+            match proxy_to_bootstrap(&state, reqwest::Method::GET, "/v1/rocky/members", None).await
+            {
+                Some(proxied) => proxied,
+                None => error(
+                    StatusCode::FORBIDDEN,
+                    "This worker's device is not a Rocky admin; ask the worker that created the database.",
+                    "not_admin",
+                ),
+            }
+        }
+        Err(err) => unavailable("rocky members", err),
+    }
+}
+
+/// The most nodes one `POST /v1/rocky/unlink` ends.
+const MAX_UNLINK_NODES: usize = 64;
+
+#[derive(Deserialize)]
+struct UnlinkBody {
+    nodes: Vec<String>,
+}
+
+/// `POST /v1/rocky/unlink` `{nodes: [hex]}` → `{unlinked, unknown}`: ends the
+/// member devices of replaced or deleted pods, so no peer keeps dialing them.
+/// Only the database's issuer (the device that created it) ends another
+/// person's device, so another worker passes the whole request to pod 0.
+pub async fn post_rocky_unlink(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    if body.len() > MAX_ADMIN_BODY {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "The request body is too large.",
+            "invalid",
+        );
+    }
+    let Ok(req) = serde_json::from_slice::<UnlinkBody>(&body) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "The request body must be {\"nodes\": [node key, ...]}.",
+            "invalid",
+        );
+    };
+    let mut nodes: Vec<String> = Vec::new();
+    for node in &req.nodes {
+        let node = node.trim().to_ascii_lowercase();
+        if node.len() != 64 || !node.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("{node:?} is not a node key (64 hex digits)."),
+                "invalid",
+            );
+        }
+        if !nodes.contains(&node) {
+            nodes.push(node);
+        }
+    }
+    if nodes.is_empty() || nodes.len() > MAX_UNLINK_NODES {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("Name between 1 and {MAX_UNLINK_NODES} nodes."),
+            "invalid",
+        );
+    }
+    match state.client.node().await {
+        Ok(own) if nodes.contains(&own) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "That is this worker's own node; unlink it from another device.",
+                "invalid",
+            );
+        }
+        Ok(_) => {}
+        Err(err) => return unavailable("rocky node", err),
+    }
+    let (mut unlinked, mut unknown) = (Vec::new(), Vec::new());
+    for node in nodes {
+        match state.client.unlink_node(&node).await {
+            Ok(rocky_prism::Unlink::Unlinked) => {
+                println!("prism-worker: rocky: unlinked node {node}");
+                unlinked.push(node);
+            }
+            Ok(rocky_prism::Unlink::UnknownDevice) => unknown.push(node),
+            // Being the issuer is this device's, not the node's, so the
+            // first node tells: nothing is ended yet when it refuses.
+            Ok(rocky_prism::Unlink::NotIssuer) if unlinked.is_empty() && unknown.is_empty() => {
+                let body = json!({ "nodes": req.nodes });
+                return match proxy_to_bootstrap(
+                    &state,
+                    reqwest::Method::POST,
+                    "/v1/rocky/unlink",
+                    Some(body),
+                )
+                .await
+                {
+                    Some(proxied) => proxied,
+                    None => error(
+                        StatusCode::FORBIDDEN,
+                        "This worker's device can't end other members' devices; only the one that created the database can.",
+                        "not_issuer",
+                    ),
+                };
+            }
+            Ok(rocky_prism::Unlink::NotIssuer) => {
+                return unavailable("rocky unlink", "the issuing authority changed mid-request");
+            }
+            Err(rocky_prism::PrismError::InvalidInput(message)) => {
+                return error(StatusCode::BAD_REQUEST, message, "invalid");
+            }
+            Err(err) => return unavailable("rocky unlink", err),
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "unlinked": unlinked, "unknown": unknown })),
+    )
+        .into_response()
 }
 
 /// `GET /v1/machines`: how the worker reaches each machine.
@@ -436,6 +589,53 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{secs} s");
             assert_eq!(body["code"], "invalid");
         }
+    }
+
+    #[tokio::test]
+    async fn members_lists_the_creator_and_unlink_checks_its_nodes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (app, client) = app(dir.path(), "{}").await;
+        let admin = admin_token(KEY).expect("token");
+        let own = client.node().await.expect("node");
+
+        let (status, body) = call(&app, "GET", "/v1/rocky/members", &admin, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let members = body["members"].as_array().expect("members");
+        assert_eq!(members.len(), 1, "{body}");
+        assert_eq!(members[0]["owner"], true);
+        assert_eq!(members[0]["devices"][0]["node"], own);
+        assert_eq!(members[0]["devices"][0]["thisDevice"], true);
+
+        for bad in [
+            json!({}),
+            json!({"nodes": []}),
+            json!({"nodes": ["abc"]}),
+            json!({"nodes": [own.clone()]}),
+            json!({"nodes": [own.to_uppercase()]}),
+        ] {
+            let (status, body) = call(&app, "POST", "/v1/rocky/unlink", &admin, bad.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+            assert_eq!(body["code"], "invalid");
+        }
+
+        use rocky_sdk::IdentityProvider;
+        let stranger = rocky_sdk::IdentityKey::generate()
+            .public_key()
+            .expect("key")
+            .to_hex();
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/v1/rocky/unlink",
+            &admin,
+            json!({"nodes": [stranger.clone(), stranger.clone()]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"unlinked": [], "unknown": [stranger]}));
+
+        let (status, _) = call(&app, "POST", "/v1/rocky/unlink", "", json!({"nodes": []})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

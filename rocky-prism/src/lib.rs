@@ -14,7 +14,7 @@ pub mod weekly;
 
 pub use alerts::*;
 pub use assistant::*;
-pub use client::{PrismClient, retry_unavailable};
+pub use client::{Members, PrismClient, RockyMember, RockyMemberDevice, Unlink, retry_unavailable};
 pub use enroll::is_valid_device_name;
 pub use events::*;
 pub use phase3::*;
