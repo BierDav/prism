@@ -35,6 +35,8 @@
         android:title="@string/background_charging_only" android:description="@string/background_charging_only_about" />
     <restriction android:key="activity_recognition_denied" android:restrictionType="string"
         android:title="@string/activity_recognition_denied" android:description="@string/activity_recognition_denied_about" />
+    <restriction android:key="background_exempt" android:restrictionType="string"
+        android:title="@string/background_exempt" android:description="@string/background_exempt_about" />
     <restriction android:key="hotspot_key" android:restrictionType="string"
         android:title="@string/hotspot_key" android:description="@string/hotspot_key_about" />
     <restriction android:key="assistant_url" android:restrictionType="string"

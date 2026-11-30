@@ -29,7 +29,7 @@ const MAX_BODY: usize = 64 << 10;
 /// The settings the server may hand a phone: every key of the app's
 /// res/xml/app_restrictions.xml except how the phone reaches this server and
 /// NetBird's enrollment, which only enrollment over USB sets.
-const SETTING_KEYS: [&str; 18] = [
+const SETTING_KEYS: [&str; 19] = [
     "relay_url",
     "relay_token",
     "t3_url",
@@ -40,6 +40,7 @@ const SETTING_KEYS: [&str; 18] = [
     "background_restricted",
     "background_charging_only",
     "activity_recognition_denied",
+    "background_exempt",
     "hotspot_key",
     // The assistant overlay's harness (android/src/at/quickme/prism/assistant).
     "assistant_url",
