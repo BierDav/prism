@@ -125,12 +125,10 @@ logistic-regression model decides from the motion's shape whether it was a
 deliberate swipe and not a pinch, a rotation, or three fingers beside a
 resting thumb. Volume steps go through a detent quantizer with hysteresis.
 The scroll stops as soon as three fingertips touch, before the fourth lands,
-so two fingers landing first can't start a page swipe; the system's swipe,
-magnify and rotate events stop during a gesture too, and the capture holds
-250 ms after the lift, as the scroll runs behind the frames and still sends
-the gesture's late fling. Scroll capture and the media keys need
-Accessibility. 4-finger swipes must be off in System Settings (Spaces on
-three fingers).
+so two fingers landing first can't start a page swipe, and holds 250 ms
+after the lift, as the scroll runs behind the frames and still sends the
+gesture's late fling. Scroll capture and the media keys need Accessibility.
+4-finger swipes must be off in System Settings (Spaces on three fingers).
 
 `~/Library/Application Support/Prism/trackpad.json` overrides the tuning
 (`GestureTuning`: `stepMM`, `volumeStep`, `accelMax`, `trackMM`,

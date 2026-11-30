@@ -131,7 +131,7 @@ struct GestureTuning: Codable, Equatable {
     /// Swipe up raises the volume; false swaps it.
     var upIsLouder = true
     var enabled = true
-    /// Logs every scroll and gesture event the tap sees and every change
+    /// Logs every scroll event the tap sees and every change
     /// of the fingertip count (`log show --predicate 'category ==
     /// "trackpad"'`), to find what still scrolls or navigates.
     var logEvents = false
@@ -143,22 +143,24 @@ struct GestureTuning: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = GestureTuning()
         func v<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T { (try? c.decodeIfPresent(T.self, forKey: key)) ?? fallback }
-        stepMM = v(.stepMM, d.stepMM)
-        volumeStep = v(.volumeStep, d.volumeStep)
+        // A step or interval of 0 would loop forever on the frames' thread.
+        func positive(_ key: CodingKeys, _ fallback: Double) -> Double { v(key, fallback) > 0 ? v(key, fallback) : fallback }
+        stepMM = positive(.stepMM, d.stepMM)
+        volumeStep = positive(.volumeStep, d.volumeStep)
         accelMax = v(.accelMax, d.accelMax)
         accelFromSpeed = v(.accelFromSpeed, d.accelFromSpeed)
         accelToSpeed = v(.accelToSpeed, d.accelToSpeed)
         lockMM = v(.lockMM, d.lockMM)
         decideByMM = v(.decideByMM, d.decideByMM)
         axisRatio = v(.axisRatio, d.axisRatio)
-        trackMM = v(.trackMM, d.trackMM)
+        trackMM = positive(.trackMM, d.trackMM)
         flickMM = v(.flickMM, d.flickMM)
         flickSpeed = v(.flickSpeed, d.flickSpeed)
         endGrace = v(.endGrace, d.endGrace)
         palmMajorMM = v(.palmMajorMM, d.palmMajorMM)
         leftIsNext = v(.leftIsNext, d.leftIsNext)
         uncommitMM = v(.uncommitMM, d.uncommitMM)
-        crumbleInterval = v(.crumbleInterval, d.crumbleInterval)
+        crumbleInterval = positive(.crumbleInterval, d.crumbleInterval)
         upIsLouder = v(.upIsLouder, d.upIsLouder)
         enabled = v(.enabled, d.enabled)
         logEvents = v(.logEvents, d.logEvents)
@@ -292,7 +294,7 @@ final class GestureRecognizer {
     /// swipe (swipe between pages with two fingers), which follows the
     /// fingers on its own once begun. Nobody scrolls with three fingertips;
     /// two and a resting thumb still scroll.
-    var blocksScroll: Bool { capturing || fingerCount >= 3 }
+    var blocksScroll: Bool { tuning.enabled && (capturing || fingerCount >= 3) }
 
     // The contacts of the previous frame (fingers only), by id.
     private var previous: [Int32: TouchContact] = [:]
@@ -839,8 +841,16 @@ enum GestureSelfTest {
             _ = three.process(frame)
             threeBlocked = threeBlocked || three.blocksScroll
         }
-        if !during || twoCaptured || !threeBlocked {
-            print("trackpad gestures: FAIL capture (four fingers: \(during), two and a thumb: \(twoCaptured), three: \(threeBlocked))")
+        var off = GestureTuning()
+        off.enabled = false
+        let disabled = GestureRecognizer(tuning: off)
+        var disabledBlocked = false
+        for frame in frames(Hand(motion: up)) {
+            _ = disabled.process(frame)
+            disabledBlocked = disabledBlocked || disabled.blocksScroll
+        }
+        if !during || twoCaptured || !threeBlocked || disabledBlocked {
+            print("trackpad gestures: FAIL capture (four fingers: \(during), two and a thumb: \(twoCaptured), three: \(threeBlocked), disabled: \(disabledBlocked))")
             passed = false
         }
         // Training separates swipes from pinches and thumb-assisted motions.
