@@ -135,6 +135,26 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
         },
     )
 
+    /**
+     * The turns' answers, for the speaker button: by the ID of each turn's
+     * last answer (where the button goes), the turn's answers together, as
+     * they are read aloud. A turn still [running] has none yet.
+     */
+    fun spokenAnswers(running: Boolean): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        val turn = ArrayList<Entry.Answer>()
+        fun end() {
+            if (turn.isNotEmpty()) out[turn.last().id] = turn.joinToString("\n\n") { it.text }
+            turn.clear()
+        }
+        for (e in entries) {
+            if (e is Entry.User) end()
+            if (e is Entry.Answer) turn.add(e)
+        }
+        if (!running) end()
+        return out
+    }
+
     /** The card a tool made that entry [id] shows, if it shows one (never a card the model composed). */
     fun card(id: String): Card? = (entries.firstOrNull { it.id == id } as? Entry.Ui)?.takeIf { it.trusted }?.let { CardSurfaces.card(it.surface) }
 

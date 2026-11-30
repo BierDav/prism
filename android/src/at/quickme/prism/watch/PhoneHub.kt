@@ -182,7 +182,10 @@ object PhoneHub {
                 scope.launch(Dispatchers.Main) { assist(app, node, r) }
             }
             Watch.ASSIST_STOP -> scope.launch(Dispatchers.Main) {
-                if (assistId == String(data)) assistJob?.cancel()
+                if (assistId == String(data)) {
+                    assistJob?.cancel()
+                    speech?.cancel()
+                }
             }
             Watch.METRICS -> scope.launch(Dispatchers.IO) {
                 val (code, error) = Metrics.post(app, data)
@@ -247,24 +250,32 @@ object PhoneHub {
     private var assistJob: Job? = null // main thread
     private var assistId: String? = null // main thread
     private var session: AssistantSession? = null // main thread
+    /** The running turn's answers, read aloud on the watch (WatchSpeech.kt). */
+    private var speech: PhoneSpeech? = null // main thread
 
     /** Runs one turn of the phone's assistant for the watch, telling it how the turn goes. */
     private fun assist(app: Context, node: String, r: AssistRequest) {
         assistJob?.cancel()
+        speech?.cancel()
         val s = session.takeIf { !r.fresh && it != null } ?: AssistantSession(app, resume = !r.fresh).also { session = it }
         assistId = r.id
+        val spoken = PhoneSpeech(app, node, r.id).also { speech = it }
         assistJob = scope.launch(Dispatchers.Main) {
             if (!s.configured) {
                 send(app, node, AssistUpdate(r.id, listOf(AssistLine("problem", "The assistant isn't set up on the phone (assistant_api_key).")), false))
+                spoken.finish()
                 return@launch
             }
             val from = s.transcript.entries.size
+            // Each answer is read on the watch as it comes, in order.
+            fun read() = s.transcript.entries.drop(from).forEach { e -> if (e is Entry.Answer) spoken.answer(e.id, e.text) }
             val ticker = launch {
                 var last: AssistUpdate? = null
                 while (isActive) {
                     val now = AssistUpdate(r.id, lines(s.transcript.entries.drop(from)), true)
                     if (now != last) send(app, node, now)
                     last = now
+                    read()
                     delay(ASSIST_EVERY_MS)
                 }
             }
@@ -272,6 +283,8 @@ object PhoneHub {
                 s.send(r.text)
             } finally {
                 ticker.cancel()
+                read()
+                spoken.finish()
                 withContext(kotlinx.coroutines.NonCancellable) {
                     send(app, node, AssistUpdate(r.id, lines(s.transcript.entries.drop(from)), false))
                 }

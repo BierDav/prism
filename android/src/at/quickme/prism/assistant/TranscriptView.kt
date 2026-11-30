@@ -201,6 +201,7 @@ fun AssistantTranscript(
     val list = rememberLazyListState(entries.size, 100_000)
     val handoff = transcript.latestHandoff()?.first
     val surfaces = rememberSurfaceHost(entries, onAction, host)
+    val spoken = remember(transcript, running) { transcript.spokenAnswers(running) }
     LaunchedEffect(entries.size, (entries.lastOrNull() as? Entry.Answer)?.text?.length, running) {
         if (entries.isEmpty()) return@LaunchedEffect
         // To the end of the last item, also once the panel has grown to fit
@@ -251,7 +252,10 @@ fun AssistantTranscript(
                 ),
             ) {
                 items(entries, key = { it.id }) { e ->
-                    TranscriptEntry(e, surfaces, agent?.takeIf { e.id == handoff }, now)
+                    Column {
+                        TranscriptEntry(e, surfaces, agent?.takeIf { e.id == handoff }, now)
+                        spoken[e.id]?.let { AnswerSpeaker(e.id, it) }
+                    }
                 }
                 if (thinking(transcript, running)) {
                     item(key = "thinking") { Thinking() }
@@ -415,6 +419,31 @@ fun TranscriptEntry(
         // Transcripts are migrated when read (Transcript.migrated); a stray old card still shows.
         is Entry.Shown -> CompositionLocalProvider(LocalFollowedAgent provides agent, LocalNow provides now, LocalCardsAct provides false) {
             CardView(e.card) { _, _ -> }
+        }
+    }
+}
+
+/**
+ * Gemini's speaker under a turn's answer, at its end: reads [text] (the
+ * turn's answers, Transcript.spokenAnswers) aloud, or stops it while it
+ * plays; a spinner while its first sentence is made.
+ */
+@Composable
+fun AnswerSpeaker(key: String, text: String) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val colors = MaterialTheme.colorScheme
+    val playing = at.quickme.prism.Speaker.current == key
+    Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End) {
+        androidx.compose.material3.IconButton(
+            onClick = { at.quickme.prism.Speaker.toggle(context, key, text) },
+            modifier = Modifier.size(40.dp).semantics { contentDescription = if (playing) "Stop reading aloud" else "Read aloud" },
+        ) {
+            when {
+                playing && at.quickme.prism.Speaker.preparing ->
+                    androidx.compose.material3.CircularProgressIndicator(Modifier.size(18.dp), color = colors.onSurfaceVariant, strokeWidth = 2.dp)
+                playing -> Icon(PrismIcons.StopSpeaking, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+                else -> Icon(PrismIcons.Speaker, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+            }
         }
     }
 }
