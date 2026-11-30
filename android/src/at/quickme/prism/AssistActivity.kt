@@ -216,6 +216,7 @@ import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.Attached
 import at.quickme.prism.assistant.AttachmentReader
 import at.quickme.prism.assistant.Grants
+import at.quickme.prism.assistant.Browser
 import at.quickme.prism.assistant.OverlayWindow
 import at.quickme.prism.assistant.PhoneScreenCapture
 import at.quickme.prism.assistant.Read
@@ -301,7 +302,8 @@ class AssistActivity : ComponentActivity(), OverlayWindow {
     override fun onStop() {
         super.onStop()
         val interactive = getSystemService(android.os.PowerManager::class.java)?.isInteractive != false
-        if (!awaitingResult && !isChangingConfigurations && interactive) close()
+        // The assistant's browser in front (browser_show): the overlay waits under it, its turn going on.
+        if (!awaitingResult && !Browser.shown && !isChangingConfigurations && interactive) close()
     }
 
     override fun onDestroy() {
