@@ -273,9 +273,11 @@ else is a new service.
      against glibc, which runs on NixOS hosts through nix-ld). macOS later,
      built with Nix from the same tag. Staged and tested before it's needed.
    - **Config:** a snapshot with no provider sign-ins: only the model and
-     routing settings (aliases), no plugins, no management secret, so the
-     management API is off. A separate recovery client key, kept readable by
-     the owner only. Taken while the cluster is up and kept on the dev hosts,
+     routing settings (aliases), plus the non-secret prefix and alias
+     metadata of the accounts to recover (it lives on their auth records),
+     no plugins, no management secret, so the management API is off. A
+     separate recovery client key; the gateway user and each drill user get
+     their own copy, mode 0400. Taken while the cluster is up and kept on the dev hosts,
      because the live config is in the cluster's PostgreSQL.
    - **Listener:** port 8317 on all interfaces, with a host firewall rule
      allowing it only on loopback and the NetBird interface.
@@ -288,24 +290,26 @@ else is a new service.
      a private auth directory. A fresh sign-in is its own refresh-token
      family, so it never collides with the cluster's; the file store keeps
      its own refresh journal. The new auth files get the same account
-     prefixes (`claude-david`, ...) and the account-pin alias metadata of the
-     live auth files (no credentials), because aliases apply before the
-     prefix: with prefixes alone a model shows up as
+     prefixes (`claude-david`, ...) and the account-pin alias metadata from
+     the staged snapshot (never fetched from the cluster during recovery),
+     because aliases apply before the prefix: with prefixes alone a model shows up as
      `claude-david/claude/claude-opus-5-5`, not the `claude-david/claude-opus-5-5`
      fleet selects.
    - **Clients:** `prism gateway use <host>` writes a private override file
      (recovery URL and a reference to the recovery key file) that fleet's
      apply reads on every run, the boot and activation unit
      (`fleet/agents/modules/nixos.nix`, `fleet-config-<user>`) included, and
-     re-applies. The override changes only the inference settings (URL and
-     client key); the usage source (`usageLimitSources`, built from the same
+     re-applies. The override changes only the inference settings (`base_url`,
+     `baseURL`, `ANTHROPIC_BASE_URL` and the client key); the usage source (`usageLimitSources`, built from the same
      URL today) keeps the cluster URL and its management key, so that key
      never goes to the recovery gateway. `prism gateway use cluster` requires
      an explicit cluster key file (`FLEET_CLIENT_KEY_FILE`, the same source
-     the boot unit uses), checks that it is non-empty and differs from the
-     recovery key, then deletes the override and re-applies; without one it
-     refuses, because fleet would otherwise reuse the installed key, which is
-     the recovery key at that point (`render-secrets.py`). The gateway URL
+     the boot unit uses), validates it the way fleet does, rejects the
+     recovery key, and runs the apply with the installed-key fallback
+     disabled; only after a successful apply does it delete the override.
+     Without a valid key it refuses and keeps the override, because fleet
+     would otherwise reuse the installed key, which is the recovery key at
+     that point (`render-secrets.py`). The gateway URL
      becomes a placeholder like the key (today `agents/profiles/lib.nix` hard-codes it), and
      `apply-config.sh` reads the overlay from its file instead of a `jq`
      argument and creates its outputs with mode 0600 before writing, so no
@@ -359,20 +363,25 @@ else is a new service.
    - the Claude recovery sign-in refreshes successfully while blocked (a
      successful receipt for that credential, recorded redacted), then a
      restart of the recovery gateway and the same turns again;
-   - after that, while both sign-ins are active, record the head of the
-     cluster's chain for the same Claude account in
-     `cliproxy_ha.auth_store_refresh_journal`: the newest completed key and
-     the next key derived from its refresh token (computed without printing
-     the token), and confirm the next key has no receipt yet. That key, or
-     one further down the chain, later gets a successful receipt from the
-     cluster's normal rotation, so both sign-ins coexist;
+   - after that, while both sign-ins are active, take the exact live
+     `auth_store` record that the fleet model ID selects (a Claude account
+     that isn't alone in its pool), derive its current journal key without
+     printing the token, and confirm that key has no receipt yet. That key,
+     or one further down its chain, later gets a successful receipt from the
+     cluster's normal rotation, so both sign-ins coexist. Wait for it before
+     deleting the Claude recovery sign-in; a `rejected` receipt means that
+     cluster account needs a new sign-in through the dashboard;
    - with the block lifted and `prism gateway use cluster`, fresh turns go
      through the cluster.
-   The Claude result closes the slice: delete the Claude recovery sign-in
-   and roll the drill users back. The recovery gateway stays up, still
-   blocked, with only the Codex sign-in until its refresh is recorded, due
-   at the fresh credential's expiry minus 96 hours (confirm first in
-   `conductor_refresh.go` that CLIProxy refreshes without traffic); then stop it and remove its auth directory with its
+   The Claude result closes the main drill: delete the Claude recovery
+   sign-in and roll back the drill user on david-tp. The recovery gateway
+   and the david-server drill user stay, still blocked, with only the Codex
+   sign-in until its refresh, due at the fresh credential's expiry minus
+   96 hours (confirm first in `conductor_refresh.go` that CLIProxy refreshes
+   without traffic; otherwise one drill turn after that time triggers it).
+   The slice is complete when, after that refresh's successful receipt and a
+   recovery gateway restart, a fresh Codex turn still works with the cluster
+   blocked; then stop it and remove its auth directory with its
    journal, and the drill users and nftables rules on both hosts and the
    gateway user. Deleting files doesn't revoke
    the drill's refresh-token families; sign them out with the provider where
