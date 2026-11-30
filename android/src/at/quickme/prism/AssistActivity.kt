@@ -511,7 +511,10 @@ private fun Assist(
     val voice = remember { VoiceInput(context) }
     var editVoice by remember { mutableStateOf(false) }
     DisposableEffect(voice) { onDispose { voice.cancel() } }
-    var sendError by remember { mutableStateOf<String?>(null) }
+    // On a call, or while one rings, the overlay doesn't listen as it opens
+    // (AudioContext.kt): it opens for typing and says why.
+    val callLine = remember { AudioContext.now(context).voiceOff() }
+    var sendError by remember { mutableStateOf(callLine) }
     var previous by remember { mutableStateOf<AssistantRequest?>(null) }
     // The on-device assistant (assistant/): it answers and acts on the phone,
     // and hands computer work to a T3 agent, which the overlay then follows.
@@ -558,7 +561,7 @@ private fun Assist(
         }
     }
     // Whether the card that appears next takes the focus (and the keyboard).
-    var focusCard by remember { mutableStateOf(false) }
+    var focusCard by remember { mutableStateOf(callLine != null) }
     // What the mic hears goes into the field (it was started with the keyboard up).
     var voiceInline by remember { mutableStateOf(false) }
     // The card came back from the full screen (it doesn't appear again).
@@ -1048,7 +1051,7 @@ private fun Assist(
     // Opened by a hold on Pixel Buds, which chimed for the mic themselves:
     // if nothing is said, the overlay goes, as Gemini does on headphones.
     LaunchedEffect(Unit) {
-        if (text.isEmpty() && voice.permitted()) startListening(if (fromBuds) ::close else null)
+        if (callLine == null && text.isEmpty() && voice.permitted()) startListening(if (fromBuds) ::close else null)
     }
 
     fun openThread() {
