@@ -69,7 +69,25 @@ other two.
   }
   ```
 
-  Restart a port-forward after its pod restarts.
+  Restart a port-forward after its pod restarts. Two more helpers: the
+  image digest the StatefulSet's live template has, and a marker. A marker
+  is a failing host check under a new machine name, written on one pod;
+  `marker` returns once another pod lists it, so that pod has everything
+  the first one had. Only a failed report is stored, and it opens a host
+  alert, which `resolve` closes.
+
+  ```sh
+  template() { kubectl -n monitoring get sts prism-worker \
+    -o jsonpath='{.spec.template.spec.containers[0].image}' | sed 's/.*@//'; }
+  mtok() { echo "$1.$(printf "prism-machine:$1" | openssl dgst -sha256 -hmac "$key" | sed 's/.* //')"; }
+  report() { curl -fsS -H "authorization: Bearer $(mtok "$1")" -H 'content-type: application/json' \
+    -d "{\"check\":\"migration\",\"status\":\"$3\",\"summary\":\"Rocky v72 marker\"}" \
+    "http://127.0.0.1:1808$2/v1/events" >/dev/null; }
+  marker() { # marker <from> <to>: prints the marker's name once pod <to> has it
+    local m="rocky-v72-$(date +%s)"; report "$m" "$1" failed
+    until w "$2" /v1/machines | grep -q "$m"; do sleep 2; done; echo "$m"; }
+  resolve() { report "$1" "$2" ok; }   # resolve <marker> <pod>
+  ```
 
 - **Backups.** A copy of a running worker's PV can catch the SQLite file
   and its WAL at different moments. The consistent copies are the
@@ -83,7 +101,7 @@ other two.
   new one (pod 0 also has `prism-next` for a while).
 - **Hold the clients.** The phone and the Macs can't open their v71
   replicas once they run this release. They need the new invitations from
-  step 4. So, until step 4:
+  step 5. So, until step 5:
   - stop the APK publisher on david-mm
     (`sudo launchctl bootout system/org.nixos.prism-android-publish`; it
     runs every 6 hours and would publish this release's APK);
@@ -93,10 +111,14 @@ other two.
 
 ## 1. Merge
 
+Before merging, save the digest the pods run now: `v71=$(template)`.
+
 Merge this release. It pins the beta.14 image, and the StatefulSet's
 `updateStrategy: OnDelete` (`deploy/worker.yaml`) means no pod restarts:
-each takes the new image only when you delete it. Check that the template
-has the new image and that all three pods still run the old one.
+each takes the new image only when you delete it. Wait until Argo CD has
+applied it: `template` shows the new digest. Save it, `b14=$(template)`, and
+check that all three pods still run `$v71`. Before every pod you delete
+below, check that `template` still prints `$b14`.
 
 ## 2. Link pod 0's new owner device
 
@@ -124,13 +146,10 @@ member list the Job waits for is taken now.
    one. Without this wait, the rehearsal's new owner device listed no
    members at all.
 
-2. Start the Job with the beta.14 image (the StatefulSet's template has it;
-   pod 0 runs the old one):
+2. Start the Job with the beta.14 image (`$b14`; pod 0 runs the old one):
 
    ```sh
-   digest=$(kubectl -n monitoring get sts prism-worker \
-     -o jsonpath='{.spec.template.spec.containers[0].image}' | sed 's/.*@//')
-   sed "s/sha256:REPLACE_WITH_WORKER_DIGEST/$digest/" deploy/jobs/rocky-link-owner.yaml \
+   sed "s/sha256:REPLACE_WITH_WORKER_DIGEST/${b14#sha256:}/" deploy/jobs/rocky-link-owner.yaml \
      | kubectl apply -f -
    kubectl -n monitoring logs -f job/prism-rocky-link-owner
    ```
@@ -153,18 +172,8 @@ member list the Job waits for is taken now.
 ## 3. Pod 0 swaps
 
 Pod 0's v71 replica takes writes until it stops, and pods 1 and 2 replicate
-them from it. Right before the swap, check that they keep up: report a
-failing marker check on pod 0 and wait until pod 1 lists it. Only a failed
-report is stored (an `ok` one for an unknown check is dropped). It opens a
-host alert, which you resolve after the swap.
-
-```sh
-mtok="rocky-v72.$(printf 'prism-machine:rocky-v72' | openssl dgst -sha256 -hmac "$key" | sed 's/.* //')"
-mark() { curl -fsS -H "authorization: Bearer $mtok" -H 'content-type: application/json' \
-  -d "{\"check\":\"swap\",\"status\":\"$2\",\"summary\":\"Rocky v72 swap marker\"}" "http://127.0.0.1:1808$1/v1/events"; }
-mark 0 failed
-w 1 /v1/machines | grep -c rocky-v72   # 1 once pod 1 has it
-```
+them from it. Right before the swap, check that they keep up:
+`m0=$(marker 0 1)`.
 
 When stopping, pod 0 first finishes its HTTP requests and hands over the
 leader lease, then closes its replica. So writes after the marker can only
@@ -179,19 +188,24 @@ prism-worker: This device's replica is from an older Rocky version (…); set it
 ```
 
 Its node is now the linked device (`GET /v1/rocky/contact`). Resolve the
-marker with `mark 1 ok`. Wait for `blockers []` in pod 0's log and for
-`/ready`, check that `w 0 /v1/rocky/members` lists everyone from your list,
-and back up pod 0's `prism-old-*`.
+marker with `resolve "$m0" 1`. Wait for `blockers []` in pod 0's log and for
+`/ready`, check that `w 0 /v1/rocky/members` lists every person in
+`$people`, and back up pod 0's `prism-old-*`.
 
 If pod 0 refuses to start ("…prepare its new replica in /data/prism-next
 with `prism-worker link-owner`"), `/data/prism-next/prism-linked` is missing.
-Pin the previous image again in `deploy/kustomization.yaml` and merge (no
-pod restarts under OnDelete). Then delete pod 0 so it comes back on v71, run
-step 2 again, pin the beta.14 image again, and repeat this step.
+Pin `$v71` again in `deploy/kustomization.yaml` and merge (no pod restarts
+under OnDelete). Once `template` prints `$v71`, delete pod 0 so that it
+comes back on v71. Run step 2 again; the Job takes `$b14` from your saved
+variable, not from the template. Then pin `$b14` again, wait until
+`template` prints it, and repeat this step.
 
 ## 4. Workers 2 and 1 rejoin
 
-One at a time: `kubectl -n monitoring delete pod prism-worker-2`. It logs
+One at a time. Pod 2 still takes writes on its v71 replica, and pod 0
+replicates them. Right before deleting it, check that pod 0 keeps up:
+`m2=$(marker 2 0)`. Then `kubectl -n monitoring delete pod prism-worker-2`.
+It logs
 
 ```
 prism-worker: This device's replica is from an older Rocky version (…); set it aside in /data/prism-old-<unix> and joining again
@@ -199,8 +213,13 @@ prism-worker: auto-joined http://prism-worker-0.…:8080 as node <new node>, 1 p
 ```
 
 and is ready once its import finishes (`/ready`; the startup probe allows an
-hour). Wait for `blockers []` in its log, back up its `prism-old-*`, then do
-the same with pod 1.
+hour). Wait for `blockers []` in its log, `resolve "$m2" 0`, back up its
+`prism-old-*`, then do the same with pod 1 (`m1=$(marker 1 0)`).
+
+If pod 1 or 2 restarted on its own before pod 0 swapped (an eviction: its
+log shows `joining again` while pod 0 was still v71), it joined through the
+old owner node. After step 3, delete its `/data/prism` on its node and
+delete the pod: it joins again through the new owner device.
 
 ## 5. Phone and Macs
 
