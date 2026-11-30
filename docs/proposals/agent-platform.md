@@ -1,0 +1,180 @@
+# Proposal: Prism as the agent platform
+
+Status: requirements settled with the owner (2026-11-30). Next: architecture
+design through the council, then development cycles. Nothing here is
+implemented yet unless "Today" says so.
+
+In one sentence: agents that live in Prism, work in Spaces on any machine or
+OS, expose typed tunnels to apps that render on whatever device the owner is
+using, and keep working when a dev host or the whole cluster is down. Roughly
+"Kubernetes for agents and their workspaces", so scope must stay small per step.
+
+## Principles
+
+- **P1 Free for commercial use.** Everything reused must be free for the
+  owner's commercial products (this ruled out StackBlitz/WebContainers).
+- **P2 Few components, monolithic.** Prism is the monolith: workers in the
+  cluster, the `prism` CLI on every host, the apps. Add libraries and tools,
+  not services. No patchwork ("Fleckenteppich") of small services.
+- **P3 Reuse, then rewrite, then fork.** Reuse existing projects as they are.
+  If they don't fit, write new code (cheap with agents). Fork only as the last
+  resort: forks are the most expensive to maintain (see `forks.md`,
+  `fork-kit.md`). New features go into Prism rather than into the T3 fork
+  where both are possible.
+- **P4 Model-native harnesses.** Claude Code, Codex, opencode, unmodified. No
+  custom harness.
+- **P5 Configuration in Git.** Opted-in repositories are an allowlist; each
+  repository carries its own config (dev container / Score-like files).
+- **P6 Rolls out to every project**, nothing Heller-specific in the platform.
+- **P7 Nothing runs that nobody uses.** Build on demand, suspend when idle.
+- **P8 Owner-only and safe by default.** Everything behind the owner's
+  sign-in; builds and agents sandboxed; secrets injected, never baked into
+  images; debug bridges bound to localhost.
+
+## User stories
+
+Reviewing changes
+1. Every PR, branch and commit has a link that opens a demonstration of
+   exactly that state, on any device.
+2. Nothing is built until the link is opened; then it builds fast from shared
+   caches (e.g. a warm `main` checkpoint per repository).
+3. While the owner looks, the preview stays alive and reloads on each push;
+   when nobody looks, it is suspended.
+4. Previews use the same data the owner works with, without harming it. For
+   Heller (local-first, data in the browser per origin): one fixed preview
+   origin, a Reviewer identity holding a review copy of the books.
+5. Previews of server apps with a database get a copy (per branch or a shared
+   review copy).
+
+Agents
+6. **One entry** for every task: development, server maintenance, status,
+   research and personal things ("call mum", "weather tomorrow"). No
+   Work/Personal switch: each task gets only the scopes it needs, and each
+   thread carries a visible label.
+7. Agents start **homeless in the lobby** and choose the Spaces they need. The
+   same entry covers local work ("move into my MacBook").
+8. Agents act like people: they **create** Spaces, **invite** each other,
+   **visit** other Spaces through tunnels, **move** to another machine or OS,
+   and **queue** for scarce resources (macOS slots, the phone's NFC).
+9. Agents keep working when a laptop sleeps, and never prefix their commands
+   for remote work (the harness runs inside its current Space).
+10. Risky actions wait for the owner's approval in Prism (`kubectl` changes,
+    payments, messages to people, root).
+
+Spaces
+11. Linux Spaces from the repository's config are the default.
+12. macOS Spaces from a leased pool (Xcode, iOS Simulator, macOS Tauri build,
+    signing). Apple allows two macOS VMs per Mac; no SIP workarounds.
+13. Windows only if ever needed.
+14. Moving to another machine keeps state (checkpoint); moving to another OS
+    carries the work (Git, the native harness session) and rebuilds the
+    environment.
+15. Spaces start fast from prebuilt checkpoints.
+
+Apps, tunnels, devices
+16. Every Space offers **typed tunnels**: `http`, `tauri-ui`,
+    `window`/`desktop`, `android`, `terminal`, and `tauri-mcp` for agents only.
+17. Each tunnel renders natively where the owner looks: phone, Mac, watch, T3.
+18. A Tauri app's Rust core runs on Linux while its UI renders on the
+    owner's device ("Tauri puppet").
+19. Agents test Android apps without blocking each other or the owner's
+    phone: virtual phones by default; the real phone through per-agent virtual
+    displays with side-by-side debug builds (`applicationIdSuffix`).
+
+UIs
+20. Several UIs on one system: the full T3 UI (desktop, web, Android/Expo),
+    Prism on Android and macOS, a basic Wear OS app.
+21. Every UI sees every thread on every machine, live.
+
+Resilience
+22. When a dev host or the whole cluster fails, the owner can keep working and
+    repair things from any other dev host or the phone (peer to peer).
+23. Model access survives a cluster outage (standby gateway on dev hosts).
+24. A bad change to the gateway can't lock out every agent at once.
+
+## Decisions so far
+
+| Question | Decision |
+| --- | --- |
+| Shared state | Rocky (Prism already runs on it). |
+| Rocky voters outside the cluster | The stationary dev hosts: david-tp, david-mm-linz, david-server (needs a membership and recovery plan; `selfhosted-platform/docs/coordinator.md`). |
+| Hosts that provide Spaces | The dev hosts in `fleet`; david-mb is nearly always on; hosts that are down are skipped. |
+| Where builds and Spaces run | Dev hosts, not the cluster: a boundary between development and deployment. |
+| Standby CLIProxy | Unknown. Research first: how CLIProxy stores credentials and whether refresh tokens rotate (two refreshers can log each other out). |
+| Home of the platform | Prism. |
+
+## Today (Prism `main` at 3c08968) and what that already covers
+
+- Every Prism device (the workers, the phone, the Macs) holds a full Rocky
+  replica, synced peer to peer over NetBird; no central database
+  (`docs/worker.md`). Kotlin/Swift bindings exist (`rocky-prism-ffi`).
+- Placement profiles schedule models across all T3 hosts; the workers see
+  every host's running threads (`docs/placement.md`; T3 side is the
+  `placement-profiles` fork).
+- Every fleet T3 host registers Prism's sessions hourly, so nobody pairs by
+  hand; devices fall back to T3 directly over NetBird when the workers are
+  unreachable (`docs/direct-fix.md`).
+- Approvals queue on both apps; the assistant (power button, Pixel Buds) with
+  conversations, subscriptions and A2UI cards; `prism publish` tunnels;
+  watching agents (questions, finished).
+- NetBird's control plane is netbird.io, so the mesh survives a cluster outage.
+  Still single points in the cluster: CLIProxy (models), Gitea, ntfy, the Rocky
+  coordinator voters and relay, the leading worker.
+
+## Evidence collected
+
+- macOS need, last 30 days, from T3's command history: david-mb 519 tasks,
+  81.7% no macOS, 8.5% host admin on that Mac, 7.1% macOS build only, 2.7%
+  macOS screen; david-mm-linz 140 tasks, 91.4% no macOS. Peak concurrency of
+  macOS work: 3 for moments, 2 for about 3 hours, 1 for about 30 hours.
+  A leased pool of 2-3 macOS slots covers it.
+- Hosts: david-mb M5 Pro 18 cores 48 GB; david-mm-linz M4 10 cores 16 GB
+  (38 GB free disk); david-server x86_64 12 cores 11 GB, KVM; david-tp x86_64
+  6 cores 6 GB, KVM.
+- Heller web build on david-mb with a warm cargo cache: database wasm 23 s
+  (3 s unchanged), report wasm 8 s, `vite build` 2-3 s, `tsc` 2.4 s. Output
+  about 10 MB JS plus 145 MB wasm (content-hashed, reusable across PRs).
+- unkernel (Linux in wasm): JS workload 31x slower than native; not a build
+  host and not a cheaper lobby.
+- Native harness sessions are path-bound: Claude Code under
+  `~/.claude/projects/<cwd>/`, Codex records `cwd` and account, opencode uses
+  SQLite. Moving needs identical paths (`/work/<repo>`) and the same pinned
+  harness version; resume natively between turns.
+- Security finding: Heller's debug desktop builds bind
+  `tauri-plugin-mcp-bridge` 0.13.0 to 0.0.0.0:9223 without authentication
+  (`src-tauri/src/main.rs`); fix with `bind_address("127.0.0.1")`. Not yet
+  changed.
+
+## Reuse candidates
+
+| Need | Candidate | Notes |
+| --- | --- | --- |
+| Spaces, macOS VMs, checkpoints, streaming | Cua (MIT; Spaces app, daemon, streaming client FSL-1.1-MIT) | Direct mode over NetBird avoids the relay and plan limits. Checkpoint, then create from it elsewhere, is a move; "durable" Spaces restart fresh. Repo cache is public repos only. |
+| Harness protocol | ACP (`claude-agent-acp`, opencode, Gemini CLI) | Remote and multi-client sessions are not in the protocol; Prism fills that. |
+| Tauri puppet | `tauri-remote-ui` (no auth: tunnel only) | Plus the MCP bridge agents already use. |
+| Android | Emulator, Cuttlefish (WebRTC), redroid; scrcpy virtual displays | Android 17 on the Pixel 11 Pro has a reported virtual-display launch issue: test first. |
+| Ideas only | OpenClaw (device nodes, channels), Paseo (idempotent agent creation, cross-host delegation) | Adopting either would replace Prism and T3. |
+
+## Open questions for the council
+
+1. Lobby: a Prism role that runs native harness turns per message on any
+   healthy runner, or something else? How do turns claim work without a
+   coordinator during a cluster outage?
+2. Harness runner: keep T3 as the per-host runner (today), or let `prism` run
+   native harnesses over ACP directly? How much belongs in the T3 fork (P3)?
+3. Spaces: Cua as is, or a smaller own layer? Same paths and pinned versions
+   for moving sessions.
+4. Tunnels: one registry in Rocky, rendered by the Prism apps; how the
+   `http` tunnel wakes a suspended Space.
+5. Resilience: which roles each dev host takes when the cluster is gone
+   (runner, lobby, push, standby gateway); Rocky voters on dev hosts.
+6. Standby CLIProxy: safe with token refresh at all?
+
+## Process
+
+1. **Architecture design** through the council (the `council` skill), so the
+   direction is checked before building.
+2. **Development cycles**, one small slice at a time: implementation,
+   deployment, verification on the live system. Candidate first slice: the
+   lobby as a Prism role reached from the assistant, plus the CLIProxy
+   credential research for the standby gateway.
