@@ -14,6 +14,11 @@
 // that version, signed with this app's key; Prism is its own installer, so
 // no tap).
 //
+// A phone that doesn't answer (a Prism that doesn't serve updates, Play
+// services stuck) counts as no phone, so the watch asks the workers; one
+// that goes quiet in the middle of the APK breaks the transfer, which goes
+// on next time. Neither end waits for the other for good.
+//
 // Updater.check asks the phone first, on the watch only while it charges.
 // The phone names its version in the watch's settings (WatchSettings), so a
 // phone that updated has the watch check at its next charge.
@@ -21,6 +26,11 @@
 package at.quickme.prism.watch
 
 import android.content.Context
+import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import android.util.Log
 import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.Wearable
@@ -33,12 +43,23 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.net.SocketTimeoutException
 
 object WatchUpdate {
     private const val TAG = "PrismWatchUpdate"
 
     /** The phone's answer when it has no single APK to give (split APKs). */
     private const val NONE = 0L
+
+    /** How long the watch waits for the phone's header before asking the workers. */
+    private const val HEADER_MS = 30_000
+
+    /** How long either end waits for the next bytes in the middle of a transfer. */
+    private const val STALL_MS = 120_000
+
+    /** How long the phone waits for the watch to say it has all of it: Play services may still carry minutes of it. */
+    private const val ACK_MS = 15 * 60_000
 
     /** The phone's version, as it would hand it to the watch. */
     @JvmStatic
@@ -71,7 +92,8 @@ object WatchUpdate {
             out.writeUTF(info.versionName ?: info.longVersionCode.toString())
             out.writeLong(if (single) apk.length() else 0L)
             out.flush()
-            val answers = DataInputStream(input)
+            val timed = Timed(input, STALL_MS)
+            val answers = DataInputStream(timed)
             val from = answers.readLong()
             if (!single || from < 0) return
             if (from > apk.length()) throw IOException("the watch has more than the APK ($from bytes)")
@@ -88,6 +110,7 @@ object WatchUpdate {
             out.flush()
             // Closing the channel now would drop what Play services still
             // carries: the watch says when it has it all (or goes away).
+            timed.ms = ACK_MS
             val got = answers.read()
             Log.i(TAG, if (got == 1) "to the watch: done" else "to the watch: it went before saying it has it all")
         } catch (e: Exception) {
@@ -121,11 +144,21 @@ object WatchUpdate {
             val (input, output) = runBlocking {
                 channels.getInputStream(channel).await() to channels.getOutputStream(channel).await()
             }
-            val read = DataInputStream(input.buffered(1 shl 16))
+            val timed = Timed(input, HEADER_MS)
+            val read = DataInputStream(timed.buffered(1 shl 16))
             val write = DataOutputStream(output)
-            val code = read.readLong()
-            val name = read.readUTF()
-            val size = read.readLong()
+            val code: Long
+            val name: String
+            val size: Long
+            try {
+                code = read.readLong()
+                name = read.readUTF()
+                size = read.readLong()
+            } catch (e: SocketTimeoutException) {
+                Log.w(TAG, "the phone doesn't answer: asking the workers")
+                return null
+            }
+            timed.ms = STALL_MS
             if (code <= own || code == NONE) {
                 write.writeLong(-1)
                 write.flush()
@@ -170,6 +203,49 @@ object WatchUpdate {
         } finally {
             runCatching { runBlocking { channels.close(channel).await() } }
         }
+    }
+
+    /**
+     * [input], whose reads give up (SocketTimeoutException) after [ms]
+     * without a byte. A Data Layer channel's stream is a pipe (a
+     * FileInputStream); anything else is read without a limit.
+     */
+    private class Timed(private val input: InputStream, @Volatile var ms: Int) : InputStream() {
+        private val fd = (input as? FileInputStream)?.fd
+
+        private fun await() {
+            val fd = fd ?: return
+            val poll = StructPollfd().apply {
+                this.fd = fd
+                events = OsConstants.POLLIN.toShort()
+            }
+            val deadline = SystemClock.elapsedRealtime() + ms
+            while (true) {
+                val left = deadline - SystemClock.elapsedRealtime()
+                if (left <= 0) throw SocketTimeoutException("nothing from the other end for ${ms / 1000} s")
+                try {
+                    // Readable, closed (POLLHUP) or broken: read says which.
+                    if (Os.poll(arrayOf(poll), left.toInt()) > 0) return
+                } catch (e: ErrnoException) {
+                    if (e.errno != OsConstants.EINTR) throw IOException(e)
+                }
+            }
+        }
+
+        override fun read(): Int {
+            await()
+            return input.read()
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            await()
+            return input.read(b, off, len)
+        }
+
+        override fun available() = input.available()
+
+        override fun close() = input.close()
     }
 
     private fun partOf(file: File) = File(file.path + ".part")
