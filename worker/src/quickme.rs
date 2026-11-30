@@ -527,11 +527,15 @@ pub fn next_step(session: &Session, access: Option<&Access>, memory: &Memory, no
         // QuickMe gave for this very token (`memory` names it) does. A fresh
         // access token is taken over as it is: refreshing at once would
         // spend the refresh token on every change of leader, and with a
-        // replica that hasn't synced the last rotation, a spent one.
+        // replica that hasn't synced the last rotation, a spent one. Only
+        // one of this sign-in, though: the session and its first access
+        // token are written one after the other and may sync apart.
         return match access {
             Some(a) if !a.error.is_empty() && memory.refresh_token.is_none() => Step::Nothing,
             Some(a)
                 if a.error.is_empty()
+                    && a.subject == session.subject
+                    && a.updated_at >= session.signed_in_at
                     && !a.access_token.is_empty()
                     && a.expires_at - now >= REFRESH_BEFORE_SECS =>
             {
@@ -1030,6 +1034,7 @@ mod tests {
         Access {
             access_token: token.into(),
             expires_at,
+            subject: "u1".into(),
             updated_at: 1,
             ..Default::default()
         }
@@ -1082,6 +1087,24 @@ mod tests {
             Step::Refresh
         );
         assert_eq!(next_step(&s, None, &Memory::default(), now), Step::Refresh);
+        // ... and only a token of this sign-in: not another account's, not
+        // one older than the sign-in (the settings may sync apart).
+        let other = Access {
+            subject: "u2".into(),
+            ..access("a1", now + 3600)
+        };
+        assert_eq!(
+            next_step(&s, Some(&other), &Memory::default(), now),
+            Step::Refresh
+        );
+        let later = Session {
+            signed_in_at: 2,
+            ..session("r2")
+        };
+        assert_eq!(
+            next_step(&later, Some(&access("a1", now + 3600)), &seen, now),
+            Step::Refresh
+        );
         // Refused: waits for a new sign-in instead of asking again.
         let refused = Access {
             error: REFUSED.into(),
