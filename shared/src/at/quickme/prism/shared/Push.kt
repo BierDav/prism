@@ -117,8 +117,13 @@ data class RelayStatus(val connected: Boolean, val text: String)
  * [extraTopics] are read in the same subscription (ntfy's
  * `prism-events,a,b/json`, one connection, one `since`); their messages go
  * to [onOther], not to [messages]. If the relay refuses the subscription
- * (403) while it has extra topics, it reads prism-events alone for 15
- * minutes, so a missing ACL entry for an extra topic never costs Prism's push.
+ * (403) while it has extra topics, it reads prism-events alone for
+ * [extrasRetrySeconds] (15 minutes), so a missing ACL entry for an extra
+ * topic never costs Prism's push; then it reconnects with them, even if
+ * prism-events' connection is still up. A reconnect resumes [since] the last
+ * message seen, whatever its topic (ntfy looks the id up across topics), so
+ * no message of prism-events is lost and those of the extra topics sent
+ * meanwhile come then.
  */
 class RelayStream(
     private val base: () -> String,
@@ -141,6 +146,9 @@ class RelayStream(
 
     /** Until when (Unix seconds) the extra topics are left out after the relay refused them. */
     private var extrasRefusedUntil = 0L
+
+    /** How long the extra topics are left out after the relay refused them. */
+    var extrasRetrySeconds = 15 * 60L
 
     fun reconnect() {
         current?.cancel()
@@ -165,11 +173,9 @@ class RelayStream(
             }
             val started = epochSeconds()
             var wait: Long? = null
-            val extras = if (started < extrasRefusedUntil) {
-                emptyList()
-            } else {
-                extraTopics().map { it.trim() }.filter { it.isNotEmpty() && it != TOPIC && it.none { c -> c == ',' || c == '/' } }.distinct()
-            }
+            val wanted = extraTopics().map { it.trim() }.filter { it.isNotEmpty() && it != TOPIC && it.none { c -> c == ',' || c == '/' } }.distinct()
+            val suppressed = wanted.isNotEmpty() && started < extrasRefusedUntil
+            val extras = if (suppressed) emptyList() else wanted
             val topics = (listOf(TOPIC) + extras).joinToString(",")
             val job = launch {
                 try {
@@ -179,7 +185,7 @@ class RelayStream(
                         val code = response.status.value
                         if (code == 403 && extras.isNotEmpty()) {
                             // An extra topic's ACL, most likely: prism-events alone, at once.
-                            extrasRefusedUntil = epochSeconds() + 15 * 60
+                            extrasRefusedUntil = epochSeconds() + extrasRetrySeconds
                             _status.value = RelayStatus(false, "not allowed to read $topics (relay ACL); reading $TOPIC alone")
                             wait = 0L
                             return@execute
@@ -228,8 +234,17 @@ class RelayStream(
                 }
             }
             current = job
+            // Reading prism-events alone: the extra topics again once their time is up.
+            var retryExtras = false
+            val timer = if (!suppressed) null else launch {
+                delay(maxOf(0L, extrasRefusedUntil - epochSeconds()) * 1000)
+                retryExtras = true
+                job.cancel()
+            }
             job.join()
+            timer?.cancel()
             current = null
+            if (retryExtras) wait = 0L
             wait?.let {
                 pause(it)
                 continue
