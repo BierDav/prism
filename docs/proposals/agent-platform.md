@@ -133,9 +133,14 @@ Resilience
   subscriptions, A2UI cards) is its own harness: a Koog tool loop on the
   phone (`android/.../assistant/Harness.kt`, about 12.5k lines in
   `assistant/`). That conflicts with P4.
-- Rocky's coordinator only makes seals final (history pruning); a database
-  names its coordinator for good (`docs/worker.md`, "Sealing"). The leading
-  worker is chosen by a Kubernetes Lease.
+- Prism pins Rocky `v0.1.0-beta.14`, which already contains upstream
+  `27dfd00ce` ("remove coordinator finality from the core"), and no Prism
+  code uses the coordinator any more. The "Sealing" section of
+  `docs/worker.md` still describes the old coordinated sealing and is out of
+  date. So Prism itself doesn't depend on where the voters run; how seals and
+  history pruning work without the cluster still needs checking (replicas
+  refuse writes at 512 MiB of retained history). The leading worker is chosen
+  by a Kubernetes Lease.
 - NetBird's control plane is netbird.io, so the mesh survives a cluster
   outage, but Prism's sync doesn't use NetBird today.
   Still single points in the cluster: CLIProxy (models), Gitea, ntfy, the Rocky
