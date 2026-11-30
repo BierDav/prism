@@ -334,7 +334,12 @@
             android:taskAffinity=""
             android:excludeFromRecents="true"
             android:launchMode="singleTask">
+            <!-- The button (press and hold) goes to the assistant role's
+                 holder, whose session (PrismAssistantService) opens this. On
+                 a watch only an app with an ASSIST activity keeps that role;
+                 VOICE_ASSIST for what asks for a voice assistant directly. -->
             <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
                 <action android:name="android.intent.action.VOICE_ASSIST" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>

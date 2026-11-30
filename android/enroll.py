@@ -247,8 +247,13 @@ def grant(adb):
 
 # The watch's, on top of GRANTS (src/at/quickme/prism/watch/).
 WATCH_GRANTS = ["android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS"]
-# Gemini on the watch: off for the owner (pm disable-user; `pm enable` brings it back).
+# Gemini on the watch: off for the owner (pm disable-user; `pm enable` and
+# the role back to it bring it back).
 WATCH_GEMINI = "com.google.android.wearable.assistant"
+# The button's press and hold opens the assistant role's holder (its voice
+# interaction session), not whatever answers VOICE_ASSIST: Prism takes the
+# role, and its session opens the watch's assistant.
+ASSISTANT_ROLE = "android.app.role.ASSISTANT"
 
 
 def watch_setup(adb):
@@ -263,6 +268,10 @@ def watch_setup(adb):
     adb.shell("pm", "disable", adb.package + "/" + RELEASE_PACKAGE + ".MainActivity", check=False)
     out = adb.shell("pm", "disable-user", "--user", "0", WATCH_GEMINI, check=False).strip()
     log("granted", ", ".join(p.rsplit(".", 1)[1] for p in WATCH_GRANTS) + "; on the battery allowlist; Gemini: " + (out or "?"))
+    out = adb.shell("cmd", "role", "add-role-holder", "--user", "0", ASSISTANT_ROLE, adb.package, check=False).strip()
+    if out:
+        fail("the assistant role: " + out)
+    log("assistant", "the button opens Prism (" + ASSISTANT_ROLE + ")")
 
 
 def provision(adb, settings):
