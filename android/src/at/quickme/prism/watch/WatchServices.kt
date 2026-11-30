@@ -44,7 +44,11 @@ class HubService : WearableListenerService() {
     }
 
     override fun onChannelOpened(channel: ChannelClient.Channel) {
-        if (Watch.on(this) && channel.path.startsWith(Watch.ADB)) WatchAdb.onChannel(this, channel)
+        if (Watch.on(this)) {
+            if (channel.path.startsWith(Watch.ADB)) WatchAdb.onChannel(this, channel)
+        } else if (channel.path.startsWith(Watch.VOICE)) {
+            PhoneVoice.onChannel(this, channel)
+        }
     }
 }
 
