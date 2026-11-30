@@ -234,9 +234,9 @@ else is a new service.
    insert path (`insert_agent_request` always writes NULL today), and the
    device fallback (`worker/src/direct.rs`) skips `host:%` like the leader.
    The leader's change ships before any host writes such rows. Only the
-   current machine hands a thread on, between turns; while it is
-   unreachable, re-targeting waits (a partitioned host still acts on its
-   replica). Risk: a dead machine holds its task until the owner re-targets
+   current machine hands a thread on, between turns. The owner re-targets
+   only when the old machine acknowledges or is confirmed unable to run it
+   (a partitioned host still acts on its replica). Risk: a dead machine holds its task until the owner re-targets
    it.
 2. **Runner.** T3 stays the per-host runner, driven only through its existing
    MCP and WebSocket APIs. No new T3 fork features (P3). No ACP runner. The
@@ -279,16 +279,25 @@ else is a new service.
      because the live config is in the cluster's PostgreSQL.
    - **Listener:** port 8317 on all interfaces, with a host firewall rule
      allowing it only on loopback and the NetBird interface.
+   - **Refresh timing:** Claude access tokens last hours, so a Claude
+     recovery sign-in must refresh during an outage. A Codex sign-in is
+     valid for about ten days and CLIProxy refreshes it 96 hours before
+     expiry (`sdk/cliproxy/auth/types.go`), so a fresh Codex sign-in covers
+     about six days without any refresh.
    - **Sign-in:** the owner signs in the Claude and Codex accounts needed into
      a private auth directory. A fresh sign-in is its own refresh-token
      family, so it never collides with the cluster's; the file store keeps
      its own refresh journal. The new auth files get the same account
      prefixes (`claude-david`, ...) so the model IDs placement uses keep
      working.
-   - **Clients:** `prism gateway use <host>` and `prism gateway use cluster`
-     re-run fleet's `apply-config.sh` with a gateway URL and key override, so
-     fleet stays the one owner of every harness config, T3's included. New
-     sessions use the new gateway.
+   - **Clients:** `prism gateway use <host>` writes a private override file
+     (recovery URL and a reference to the recovery key file) that fleet's
+     apply reads on every run, the boot and activation unit
+     (`fleet/agents/modules/nixos.nix`, `fleet-config-<user>`) included, and
+     re-applies. `prism gateway use cluster` deletes the file and re-applies,
+     which reloads the original key from its configured source. Fleet stays
+     the one owner of every harness config, T3's included. New sessions use
+     the new gateway.
    Rejected: a standby holding only access tokens (expires in hours), a lease
    in the Rocky mesh (not partition safe), moving refresh into Prism (a
    rewrite), a permanently running standby with its own sign-ins (P7, and
@@ -309,22 +318,31 @@ else is a new service.
 
 1. **Recovery gateway.** On david-server: the snapshot, the extracted
    binary, fresh sign-ins for one Claude and one Codex account with the usual
-   prefixes, the firewall rule, and `prism gateway use` through fleet. The
-   drill blocks `ai.quickme.at` only for a dedicated test user (nftables by
-   UID), so the agents running it keep their models. Verified:
+   prefixes, the firewall rule, and `prism gateway use` with fleet's
+   override file. The drill runs as a dedicated test user with its own home,
+   its own loopback-only T3 instance and its own copy of the recovery client
+   key; the recovery gateway runs as that user too. An nftables rule drops
+   that user's traffic to every cluster address (`ai`, `prism`, `gitea`,
+   `ntfy`, `ai-admin`), so the owner's agents are untouched and placement
+   can't quietly reach the cluster. Verified:
+   - cluster requests from the test user fail before the drill starts;
    - as the test user on david-server and on a second dev host over NetBird,
      a fresh T3 turn for Claude and for Codex with model IDs placement
      really uses, over plain `http://`;
+   - a plain `fleet-apply` run keeps the test user on the recovery gateway;
    - the management API is unreachable from the second host;
-   - each recovery sign-in refreshes at least once while blocked (can take
-     hours; the slice stays open until then), then a restart of the recovery
-     gateway and the same turns again;
-   - after `prism gateway use cluster`, fresh turns go through the cluster,
-     and the cluster's refresh journal
-     (`cliproxy_ha.auth_store_refresh_journal`) shows a new receipt for the
-     same accounts.
-   Ends by stopping the recovery gateway and deleting its sign-ins. Left out:
-   macOS hosts, the phone, CLIProxy plugins, the automatic snapshot.
+   - the Claude recovery sign-in refreshes successfully while blocked (a
+     successful receipt for that credential, recorded redacted), then a
+     restart of the recovery gateway and the same turns again;
+   - with the block lifted and `prism gateway use cluster`, fresh turns go
+     through the cluster, and the cluster's refresh journal
+     (`cliproxy_ha.auth_store_refresh_journal`) shows a successful receipt
+     for the same Claude account.
+   The Codex refresh comes after about six days; that check runs on in the
+   background and is reported when it happens. Ends by stopping the recovery
+   gateway and deleting its sign-ins. Left out: macOS hosts, the phone,
+   CLIProxy plugins, the automatic snapshot. Later: stage the gateway on
+   david-tp too, since david-server shares a site with `ccs-kematen-1`.
 2. **`prism host` mesh.** Replica plus NetBird listener on every dev host;
    requests addressed to a host are pre-claimed as `host:<machine>`.
    Verified by blocking `prism.quickme.at` on two hosts: a request written on
@@ -354,7 +372,7 @@ else is a new service.
 
 ## Process
 
-1. **Architecture design** through the council (rounds 1-5, 2026-11-30); the
+1. **Architecture design** through the council (rounds 1-6, 2026-11-30); the
    result is the Architecture section above.
 2. **Development cycles**, one slice at a time from "Development slices":
    implementation, deployment, verification on the live system.
