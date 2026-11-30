@@ -150,6 +150,10 @@ spec:
           hostnames: ["david-tp.netbird.cloud"]
         - ip: "100.123.184.163"
           hostnames: ["david-mm-linz.netbird.cloud"]
+        # QuickMe (docs/quickme.md) through edge-https-internal: the public
+        # address doesn't hairpin back into the cluster.
+        - ip: "10.43.250.250"
+          hostnames: ["auth.quickme.at"]
       # One worker per cluster node, ccs-kematen-1 included: alerting must
       # keep working, with two of three replicas, whichever Oracle node goes
       # away. The cluster has no dev boxes among its nodes any more.

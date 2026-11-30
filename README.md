@@ -15,6 +15,7 @@ workers behind them and the `prism` CLI machines report with.
 | `deploy/` | The Kubernetes manifests Argo CD deploys (`apps/prism.yaml` in selfhosted-platform); CI pins the image here |
 | `docs/prism-api.md` | The contract between the workers and the apps |
 | `docs/placement.md` | Placement profiles: how Prism schedules models across T3 hosts and the phone API |
+| `docs/quickme.md` | Signing in to Prism with QuickMe (auth.quickme.at): the session the leading worker keeps, Gmail and Microsoft mail over XOAUTH2 with tokens from QuickMe's Secret Vault, Matrix through MAS, FH OÖ Moodle |
 | `docs/gmessages-bridge.md` | The contract between the phone and the Google Messages bridge (the owner's fork of mautrix-gmessages): the SIMs, SMS/MMS metadata and Messages' health on the relay, and what Prism does when the bridge loses the phone |
 | `macos/` | **Prism for macOS**: a menu-bar popout with the server's alerts and agents, the hosts' performance and the subscriptions, the approval dialog, Touch ID and the Secure Enclave key; `install.sh` builds it |
 | `shared/` | The code both apps share: Kotlin Multiplatform, a Kotlin Toolchain module the Android app depends on, linked into the Mac app as `PrismShared.framework` (Kotlin/Native, built by Nix); `shared/README.md` |
