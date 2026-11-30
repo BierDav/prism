@@ -494,6 +494,10 @@ mints one provisioning per device. A device opens from its provisioning on
 its first start, without contacting anyone, and reuses its data directory
 after that. There are no QR codes and no pairing.
 
+A Rocky release with a new replica format makes every device join again
+with a fresh file. For Rocky beta.14 (format v72), that is
+[rocky-v72-migration.md](rocky-v72-migration.md).
+
 Every device gets Rocky's `Issuer` profile: it can read and write every
 table and renew other devices' credentials. That matches "no permissions
 inside the database". It also keeps credentials alive without the root.

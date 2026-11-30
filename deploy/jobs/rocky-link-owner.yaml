@@ -1,0 +1,97 @@
+# One-shot, for the Rocky v72 migration (docs/rocky-v72-migration.md): a
+# new owner device for prism-worker-0, prepared beside it on its volume.
+# Not part of deploy/kustomization.yaml, so Argo CD never runs it; apply it
+# by hand while pod 0 still runs its v71 image (the StatefulSet's OnDelete
+# update keeps it), and delete it and its ConfigMap afterwards.
+#
+# `prism-worker link-owner` links a new device to pod 0's person (the owner)
+# with the person key in /data/prism and keeps the new replica in
+# /data/prism-next. Its log prints the device and code to approve on pod 0
+# (`POST /v1/rocky/approve-link`) within 5 minutes (Rocky drops the request
+# then: apply the Job again). It then waits up to 2 hours until the new
+# device lists every member pod 0 lists (only pod 0's replica holds them). Then it adds the other workers' contacts
+# and leaves the marker prism-linked. Pod 0 swaps the new replica in when
+# it next starts on beta.14.
+#
+# The ConfigMap prism-link-owner (not secret): owner is pod 0's contact
+# (GET /v1/rocky/contact on pod 0), peer1 and peer2 pods 1's and 2's,
+# people the persons with a device in pod 0's GET /v1/rocky/members.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: prism-rocky-link-owner
+  namespace: monitoring
+  labels:
+    app: prism-rocky-link-owner
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 9000
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app: prism-rocky-link-owner
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: link-owner
+          # The beta.14 image (deploy/kustomization.yaml's digest), not the
+          # one pod 0 still runs.
+          image: ghcr.io/bierdav/prism-worker@sha256:REPLACE_WITH_WORKER_DIGEST
+          args: [link-owner, $(OWNER), $(PEER1), $(PEER2)]
+          env:
+            - name: PRISM_WORKER_DATA
+              value: /data/prism
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: PRISM_WORKER_ADVERTISE
+              value: tcp://$(POD_IP):7411
+            - name: TMPDIR
+              value: /tmp
+            - name: SQLITE_TMPDIR
+              value: /tmp
+            - name: PRISM_LINK_PEOPLE
+              valueFrom:
+                configMapKeyRef: {name: prism-link-owner, key: people}
+            - name: OWNER
+              valueFrom:
+                configMapKeyRef: {name: prism-link-owner, key: owner}
+            - name: PEER1
+              valueFrom:
+                configMapKeyRef: {name: prism-link-owner, key: peer1}
+            - name: PEER2
+              valueFrom:
+                configMapKeyRef: {name: prism-link-owner, key: peer2}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        # pod 0's local-path volume: the Job lands on its node.
+        - name: data
+          persistentVolumeClaim:
+            claimName: data-prism-worker-0
+        - name: tmp
+          emptyDir: {}

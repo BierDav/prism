@@ -43,7 +43,7 @@ default = ["scripts"]
 scripts = ["dep:rquickjs", "dep:tokio-rustls", "dep:webpki-roots"]
 
 [dev-dependencies]
-rocky-core = { git = "https://github.com/BierDav/rocky", rev = "f8e57c9137dd588d8bdc74d8378821966ce2e4d1" }
+rocky-core = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.14" }
 axum = { version = "0.8", features = ["ws"] }
 http-body-util = "0.1"
 p256 = { version = "0.13", features = ["ecdsa"] }

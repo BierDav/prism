@@ -404,6 +404,49 @@ impl PrismClient {
         ))
     }
 
+    /// Approves the checkpoints Rocky holds back as `UnlistedCheckpoint`
+    /// whose signer is a device of a current member: after the Rocky v72
+    /// migration a rejoined worker's checkpoints are not yet in the list this
+    /// replica follows, and Rocky leaves that call to the application. A
+    /// signer that is no member's device stays blocked. Only an admin lists
+    /// the members; any other device approves none. Returns the approved
+    /// checkpoints, hex.
+    pub async fn approve_member_checkpoints(&self) -> Result<Vec<String>, PrismError> {
+        let status = self.db.status().await.map_err(storage_err)?;
+        let unlisted: Vec<(rocky_sdk::CheckpointId, String)> = status
+            .blockers()
+            .into_iter()
+            .filter(|blocker| matches!(blocker.clears_by, rocky_sdk::ClearsBy::Application))
+            .filter_map(|blocker| match blocker.kind {
+                rocky_sdk::BlockerKind::UnlistedCheckpoint {
+                    checkpoint, signer, ..
+                } => Some((checkpoint, signer)),
+                _ => None,
+            })
+            .collect();
+        if unlisted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Members::Listed(members) = self.members().await? else {
+            return Ok(Vec::new());
+        };
+        let nodes: std::collections::BTreeSet<String> = members
+            .iter()
+            .flat_map(|m| m.devices.iter().map(|d| d.node.to_ascii_lowercase()))
+            .collect();
+        let mut approved = Vec::new();
+        for (checkpoint, signer) in unlisted {
+            if nodes.contains(&signer.to_ascii_lowercase()) {
+                self.db
+                    .approve_checkpoint(checkpoint)
+                    .await
+                    .map_err(storage_err)?;
+                approved.push(checkpoint.to_string());
+            }
+        }
+        Ok(approved)
+    }
+
     /// Ends the member device `node` (hex): Rocky signs a node revocation
     /// that replicates to every peer, so they stop syncing with it and
     /// dialing it. For a re-seeded worker's old node, or a pod that is gone.
@@ -2862,6 +2905,9 @@ pub enum Unlink {
 pub(crate) fn storage_err<E: std::fmt::Display + 'static>(err: E) -> PrismError {
     let any: &dyn std::any::Any = &err;
     if let Some(error) = any.downcast_ref::<rocky_sdk::Error>() {
+        if matches!(error.kind(), rocky_sdk::ErrorKind::UnsupportedGeneration) {
+            return crate::types::old_replica(error);
+        }
         if matches!(error.kind(), rocky_sdk::ErrorKind::SchemaMismatch { .. }) {
             return PrismError::SchemaMismatch(error.to_string());
         }
