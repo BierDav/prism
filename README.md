@@ -230,8 +230,8 @@ settings access. If needed, choose **None**, then **Prism** under
 **Settings → Apps → Default apps → Digital assistant app** to switch manually.
 
 **On the watch.** The owner's watch (`david-watch`, a Pixel Watch on Wear
-OS) runs the same APK (`android/src/at/quickme/prism/watch/`, `Watch.kt`), and
-the phone is its hub over Play services' Data Layer, which only apps with
+OS) runs the same code (`android/src/at/quickme/prism/watch/`, `Watch.kt`) in
+an APK of its own (about 6 MB, `android/variants.py`), and the phone is its hub over Play services' Data Layer, which only apps with
 one package and signature share. On a watch none of the phone's services
 run (no replica, no relay connection, no NetBird). Its own screens are Wear
 Compose: the inbox, one approval, one question, the assistant.

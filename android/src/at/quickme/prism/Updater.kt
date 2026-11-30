@@ -1,23 +1,28 @@
 // Prism updates itself from the Prism workers (docs/prism-api.md, "The
 // Android app"), at prism_url (https://prism.quickme.at), without a token:
 //
-//  1. GET /v1/android/release?package=<this app's>: the newest version fleet
-//     published (a debug build has a package, and a channel, of its own).
-//  2. When its versionCode is higher than this app's, GET
-//     /v1/android/release.apk?package=… into the app's private no-backup files, check its
-//     size and SHA-256 against (1), and that it is this package, that version,
+//  1. GET /v1/android/release?package=<channel>: the newest version fleet
+//     published for this kind of device. The phone, a TV and the watch each
+//     have an APK and a channel of their own (android/variants.py:
+//     at.quickme.prism.phone, .tv, .watch); a Prism from before the
+//     channels asks for at.quickme.prism and gets the universal APK, and so
+//     does this one while its own channel has none. A debug build has a
+//     package, and a channel, of its own.
+//  2. When its versionCode is higher than this app's, the new APK into the
+//     app's private no-backup files: what the installed APK has too is
+//     copied from it, the rest downloaded as byte ranges of
+//     /v1/android/release.apk (ApkDelta.kt); a worker without ranges, or a
+//     result that doesn't match, and it is downloaded whole. Its size and
+//     SHA-256 must be (1)'s, and it must be this package, that version,
 //     signed with the same certificate as this app.
 //  3. Install it with PackageInstaller. As the Device Owner (Dpc.kt) that
 //     needs no tap; otherwise the owner gets a notification to confirm.
 //
 // It checks every 6 hours (UpdateJob), after boot, when the relay pushes
 // app.release (PrismPush), and on "Check for updates" on the main screen. On
-// the watch (watch/Watch.kt) only while it charges: the APK is the phone's,
-// over a hundred megabytes, which a watch on its battery shouldn't fetch. The
-// watch asks the phone for its installed APK first (watch/WatchUpdate.kt,
-// over the Data Layer), and the workers only when the phone has none newer.
-// Android refuses an APK signed with another key anyway; the checks here make
-// a bad download fail early and say why.
+// the watch (watch/Watch.kt) only while it charges. Android refuses an APK
+// signed with another key anyway; the checks here make a bad download fail
+// early and say why.
 
 package at.quickme.prism
 
@@ -55,6 +60,7 @@ object Updater {
     const val JOB_PERIODIC = 4202
     const val JOB_NOW = 4203
     private const val MAX_APK = 200L shl 20
+    private const val RELEASE_PACKAGE = "at.quickme.prism"
 
     // --- Scheduling ---
 
@@ -164,8 +170,13 @@ object Updater {
         val app = c.applicationContext
         try {
             val own = ownVersion(app)
-            if (at.quickme.prism.watch.Watch.on(app) && fromPhone(app, own)) return true
-            val release = getJson(app, "/v1/android/release?package=" + app.packageName)
+            var channel = channel(app)
+            var release = getJson(app, "/v1/android/release?package=$channel")
+            if (release == null && channel != app.packageName) {
+                // Not published on this device's own channel (yet): the universal APK.
+                channel = app.packageName
+                release = getJson(app, "/v1/android/release?package=$channel")
+            }
             if (release == null) {
                 note(app, "no version published on the Prism server")
                 return true
@@ -177,7 +188,7 @@ object Updater {
                 return true
             }
             note(app, "downloading $name")
-            val apk = download(app, release.getLong("size"), release.getString("sha256"))
+            val apk = download(app, channel, code, release.getLong("size"), release.getString("sha256"))
             verify(app, apk, code)
             install(app, apk, name)
             note(app, "installing $name")
@@ -198,18 +209,16 @@ object Updater {
     }
 
     /**
-     * The watch: the phone's APK when it is newer (WatchUpdate), checked and
-     * installed; false when the phone has none newer or can't be reached, so
-     * the workers are asked. A transfer that breaks throws (IOException): it
-     * goes on from there at the next check.
+     * The release channel this device updates from: the release app's own
+     * APK for this kind of device (android/variants.py); a debug build's
+     * package is its channel.
      */
-    private fun fromPhone(app: Context, own: Long): Boolean {
-        note(app, "asking the phone")
-        val got = at.quickme.prism.watch.WatchUpdate.fetch(app, own, apkFile(app), MAX_APK) ?: return false
-        verify(app, got.file, got.code)
-        install(app, got.file, got.name)
-        note(app, "installing ${got.name} from the phone")
-        return true
+    @JvmStatic
+    fun channel(c: Context): String = when {
+        c.packageName != RELEASE_PACKAGE -> c.packageName
+        at.quickme.prism.watch.Watch.on(c) -> "$RELEASE_PACKAGE.watch"
+        DeviceKey.tv(c) -> "$RELEASE_PACKAGE.tv"
+        else -> "$RELEASE_PACKAGE.phone"
     }
 
     private fun ownVersion(c: Context): Long = try {
@@ -255,9 +264,30 @@ object Updater {
     @JvmStatic
     fun apkFile(c: Context) = File(c.noBackupFilesDir, "update.apk")
 
-    private fun download(c: Context, size: Long, sha256: String): File {
-        return download(open(c, "/v1/android/release.apk?package=" + c.packageName), apkFile(c), size, sha256)
+    /**
+     * Version [code] of [channel] into [apkFile]: what changed since the
+     * installed APK (ApkDelta), else all of it.
+     */
+    private fun download(c: Context, channel: String, code: Long, size: Long, sha256: String): File {
+        check(size in 1..MAX_APK) { "the published APK has an implausible size $size" }
+        val path = "/v1/android/release.apk?package=$channel&versionCode=$code"
+        val out = apkFile(c)
+        try {
+            val installed = File(c.applicationInfo.sourceDir)
+            val r = ApkDelta.build(installed, size, ApkDelta.http { open(c, path) }, out)
+            if (r.sha256 == sha256) {
+                Log.i(TAG, "downloaded ${r.downloaded} of $size bytes, the rest from the installed APK")
+                return out
+            }
+            Log.w(TAG, "the APK from the installed one doesn't match; downloading it whole")
+        } catch (e: Exception) {
+            // IOException: no ranges (an older worker), a broken transfer; anything else: an APK it can't read.
+            Log.w(TAG, "no delta download (${e.message}); downloading it whole")
+        }
+        out.delete()
+        return download(open(c, path), out, size, sha256)
     }
+
 
     internal fun download(http: HttpURLConnection, out: File, size: Long, sha256: String): File {
         try {
