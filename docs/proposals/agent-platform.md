@@ -99,10 +99,10 @@ Resilience
 | Question | Decision |
 | --- | --- |
 | Shared state | Rocky (Prism already runs on it). |
-| Rocky voters outside the cluster | The stationary dev hosts: david-tp, david-mm-linz, david-server (needs a membership and recovery plan; `selfhosted-platform/docs/coordinator.md`). |
+| ~~Rocky voters outside the cluster~~ (superseded below) | The stationary dev hosts: david-tp, david-mm-linz, david-server (needs a membership and recovery plan; `selfhosted-platform/docs/coordinator.md`). |
 | Hosts that provide Spaces | The dev hosts in `fleet`; david-mb is nearly always on; hosts that are down are skipped. |
 | Where builds and Spaces run | Dev hosts, not the cluster: a boundary between development and deployment. |
-| Standby CLIProxy | Unknown. Research first: how CLIProxy stores credentials and whether refresh tokens rotate (two refreshers can log each other out). |
+| ~~Standby CLIProxy~~ (superseded below) | Unknown. Research first: how CLIProxy stores credentials and whether refresh tokens rotate (two refreshers can log each other out). |
 | Home of the platform | Prism. |
 | The phone | A dev host too: a proot Nix container in the Prism app with T3 headless and Claude Code, Prism's phone tools as `prism-tool` commands (measured in the thread "Lightweight NixOS agent container impact"). A task starts on the device that started it and moves to a proper dev host for builds. |
 | Quick questions ("weather tomorrow") | Must get faster than today's Koog assistant, not slower, without a second agent stack. |
@@ -219,12 +219,15 @@ else is a new service.
 ### Decisions
 
 1. **Lobby and claiming.** A task starts on the device that started it.
-   Whoever writes `agent_requests` names the machine in the existing
-   `machine` column; that machine's `prism host` claims it itself, as devices
-   already do (`device:<name>`, `docs/direct-fix.md`). Only the current
-   machine hands a thread on, between turns. No global claiming, so nothing
-   double-runs during a partition. Risk: a dead machine holds its task until
-   the owner re-targets it.
+   Whoever writes `agent_requests` names a concrete machine in `target`
+   (`rocky-prism/src/schema.rs`) and, when that machine runs `prism host`,
+   writes the row already claimed as `host:<machine>`. The leader skips
+   `host:%` rows both when claiming and when reclaiming stale claims, as it
+   already skips `device:%` (`rocky-prism/src/phase3.rs`,
+   `claimable_agent_requests` and the claim update). An empty or `auto`
+   target stays with the leader as today; during an outage the device must
+   pick a machine. Only the current machine hands a thread on, between
+   turns. Risk: a dead machine holds its task until the owner re-targets it.
 2. **Runner.** T3 stays the per-host runner, driven only through its existing
    MCP and WebSocket APIs. No new T3 fork features (P3). No ACP runner. The
    quick-question path talks to the harness directly, not through T3
@@ -241,20 +244,36 @@ else is a new service.
    device screens stay with T3.
 5. **Resilience.** Every dev host runs `prism host`; the replicas form a mesh
    over NetBird (control plane api.netbird.io, outside the cluster), so
-   threads, approvals and requests keep flowing without the cluster.
+   threads, approvals and requests keep flowing without the cluster. Rocky
+   only syncs with listed peer contacts, so every replica needs every other
+   peer's NetBird contact.
    Cluster-only duties (alert numbering, push through ntfy) pause. Open
    research: how seals and history pruning work in Rocky beta.14 without the
    cluster, since a replica refuses writes at 512 MiB of retained history.
+   A bad result stops slice 2 until it is solved.
 6. **Gateway.** CLIProxy stays unmodified in the cluster. For a long outage,
-   recovery by hand: `prism` starts the pinned CLIProxy binary locally on a
-   dev host with a copy of the live config (model aliases, no credentials)
-   and the owner signs in the Claude and Codex accounts needed. A fresh
-   sign-in is its own refresh-token family, so it never collides with the
-   cluster's. Agents on that host, the other hosts and the phone use it over
-   NetBird until the cluster is back. Rejected: a standby holding only access
-   tokens (expires in hours), a lease in the Rocky mesh (not partition safe),
-   moving refresh into Prism (a rewrite), a permanently running standby with
-   its own sign-ins (P7, and extra sign-ins to keep alive).
+   recovery by hand on a dev host:
+   - **Binary:** the digest-pinned CLIProxy image's binary, extracted with
+     `crane` (Linux only; the fork builds `linux/amd64` and `linux/arm64`).
+     macOS later, built with Nix from the same tag.
+   - **Config:** a credential-free snapshot of the live config (model
+     aliases, client API key), taken regularly while the cluster is up and
+     kept on the dev hosts, because the live config is in the cluster's
+     PostgreSQL. Management API on localhost only, inference on the NetBird
+     address.
+   - **Sign-in:** the owner signs in the Claude and Codex accounts needed. A
+     fresh sign-in is its own refresh-token family, so it never collides with
+     the cluster's; CLIProxy's file store keeps its own refresh journal. The
+     new auth files get the same account prefixes (`claude-david`, ...) so
+     the model IDs placement uses keep working.
+   - **Clients:** `prism gateway use <host>` and `prism gateway use cluster`
+     switch the gateway URL the harnesses read (`~/.claude/settings.json`,
+     `~/.config/claude-t3/settings.json`, `~/.codex/config.toml`) for new
+     sessions.
+   Rejected: a standby holding only access tokens (expires in hours), a lease
+   in the Rocky mesh (not partition safe), moving refresh into Prism (a
+   rewrite), a permanently running standby with its own sign-ins (P7, and
+   extra sign-ins to keep alive).
 
 ### Features changed or removed
 
@@ -269,16 +288,21 @@ else is a new service.
 
 ### Development slices
 
-1. **Recovery gateway and a baseline.** `prism` can start a local CLIProxy
-   from the pinned binary and a config copy, and the owner signs in.
-   Verified on a dev host with `ai.quickme.at` blocked: a Claude Code turn
-   and a Codex turn go through it, and the cluster gateway's sign-ins stay
-   valid. In parallel, record Koog's latency (logcat `PrismLatency`) on 20
-   questions.
+1. **Recovery gateway and a baseline.** On one Linux dev host
+   (david-server): the snapshot, the extracted binary, fresh sign-ins for one
+   Claude and one Codex account with the usual prefixes, and `prism gateway
+   use`. Verified with `ai.quickme.at` blocked on that host and on a second
+   dev host reaching it over NetBird: a Claude Code turn and a Codex turn with
+   model IDs placement really uses. Afterwards `prism gateway use cluster`,
+   and the cluster gateway still serves and refreshes the same accounts. In
+   parallel, record Koog's latency (logcat `PrismLatency`) on 20 questions.
+   Left out: macOS hosts, the phone, CLIProxy plugins, the automatic
+   snapshot.
 2. **`prism host` mesh.** Replica plus NetBird listener on every dev host;
-   requests addressed to a machine are claimed by that machine. Verified by
-   blocking `prism.quickme.at` on two hosts: a request written on one runs on
-   the other. Includes the seal and history research.
+   requests addressed to a host are pre-claimed as `host:<machine>`.
+   Verified by blocking `prism.quickme.at` on two hosts: a request written on
+   one runs on the other, and nothing runs twice. Starts with the seal and
+   history research.
 3. **Quick questions.** Warm Claude Code in the phone's container, started on
    the press, streaming into speech, phone tools through `prism-tool`.
    Measured against the baseline; Koog and A2UI go when the target is met.
@@ -302,9 +326,7 @@ else is a new service.
 
 ## Process
 
-1. **Architecture design** through the council (the `council` skill), so the
-   direction is checked before building.
-2. **Development cycles**, one small slice at a time: implementation,
-   deployment, verification on the live system. Candidate first slice: the
-   lobby as a Prism role reached from the assistant, plus the CLIProxy
-   credential research for the standby gateway.
+1. **Architecture design** through the council (rounds 1-3, 2026-11-30); the
+   result is the Architecture section above.
+2. **Development cycles**, one slice at a time from "Development slices":
+   implementation, deployment, verification on the live system.
