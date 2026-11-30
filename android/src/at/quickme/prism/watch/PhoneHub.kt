@@ -50,7 +50,7 @@ object PhoneHub {
     @Volatile private var questions: List<Question>? = null
     private var publishing: Job? = null
 
-    /** The phone's Prism started (PushService): the watch hears of its version, among the rest. */
+    /** The phone's Prism started (PushService): the watch hears of its settings. */
     @JvmStatic
     fun start(c: Context) {
         if (Watch.on(c) || at.quickme.prism.DeviceKey.tv(c)) return
@@ -132,7 +132,6 @@ object PhoneHub {
             relayToken = Settings.relayToken(app),
             prismUrl = Settings.prismUrl(app),
             deviceName = Settings.watchName(app),
-            appVersion = WatchUpdate.ownVersion(app),
         )
         put(app, Watch.SETTINGS, WireJson.encodeToString(WatchSettings.serializer(), settings).toByteArray())
     }

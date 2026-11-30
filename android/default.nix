@@ -31,13 +31,14 @@ let
     }).androidsdk;
   tools = "${sdk}/libexec/android-sdk/build-tools/${buildTools}";
   jdk = pkgs.jdk21_headless;
-  # publish.py and enroll.py import release.py (and build.py) from their
-  # own directory.
+  # publish.py and enroll.py import release.py, variants.py (and build.py)
+  # from their own directory.
   scripts = pkgs.runCommand "prism-android-scripts" { } ''
     mkdir $out
     cp ${./publish.py} $out/publish.py
     cp ${./enroll.py} $out/enroll.py
     cp ${./release.py} $out/release.py
+    cp ${./variants.py} $out/variants.py
     cp ${./build.py} $out/build.py
   '';
   shellStarter = import ./shizuku { inherit pkgs; };

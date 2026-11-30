@@ -11,14 +11,17 @@ apply:
   - version.module-template.yaml
 
 plugins:
-  # rocky-prism-ffi for every ABI, and NetBird's client library and the
-  # shell starter, prebuilt (../build-plugins/android-natives). jniLibs/ is
-  # its output.
+  # rocky-prism-ffi, and NetBird's client library and the shell starter,
+  # prebuilt (../build-plugins/android-natives). jniLibs/ is its output.
+  # rocky-prism-ffi only for arm64-v8a: only the phone opens a replica, and
+  # the 32-bit devices (TVs, the watch) get APKs without it (variants.py).
+  # Each ABI is minutes of fat-LTO build.
   android-natives:
     enabled: true
     crate: rocky-prism-ffi
     library: rocky_prism_ffi
     abis: [arm64-v8a, armeabi-v7a]
+    rustAbis: [arm64-v8a]
     minSdk: 31
     prebuilts:
       # `<sha256> <url>`: android/netbird and android/shizuku, built by

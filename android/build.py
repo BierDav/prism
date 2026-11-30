@@ -3,9 +3,11 @@
 Toolchain, for publish.py and enroll.py, which import it when they get no
 --apk:
 
-  python3 -I android/build.py [--version-code N] [--version-name NAME]
+  python3 -I android/build.py [--version-code N] [--version-name NAME] [--variants DIR]
 
 prints the APK's path, its version code and its version name, one per line.
+With --variants it also cuts the phone's, the TV's, the watch's and the
+universal APK from it into DIR (variants.py), by CI's file names.
 
 The version code must grow with every build the phone installs: by default
 it is the commit's time (seconds, fits Android's int until 2038), the name
@@ -82,8 +84,14 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--version-code", type=int)
     p.add_argument("--version-name")
+    p.add_argument("--variants", metavar="DIR", help="also write every variant's unsigned APK into DIR")
     args = p.parse_args()
-    for line in build(args.version_code, args.version_name):
+    out = build(args.version_code, args.version_name)
+    if args.variants:
+        sys.path.insert(0, ANDROID)
+        import variants
+        variants.cut_all(out[0], args.variants)
+    for line in out:
         print(line)
 
 
