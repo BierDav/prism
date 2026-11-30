@@ -178,23 +178,61 @@ class Harness(
                 saved(progress)
             }
             appendPrompt { user { userParts(turn) } }
-            var response = llm.writeSession { requestLLM() }
+            var response = try {
+                llm.writeSession { requestLLM() }
+            } catch (e: CancellationException) {
+                // Stopped before any answer: the request stays in the
+                // conversation, as the transcript shows it, for what follows.
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { remember() }
+                throw e
+            }
             remember()
             var rounds = 0
             while (true) {
                 getTextParts(response).joinToString("") { it.text }.takeIf { it.isNotBlank() }?.let { emit(Event.Answer(it)) }
                 val calls = getToolCalls(response)
                 if (calls.isEmpty()) break
-                val results = calls.mapIndexed { i, call ->
-                    val callId = (call.id ?: "call").ifEmpty { "call" } + "#" + progress.size + "." + i
-                    val args = runCatching { call.argsJson }.getOrDefault(JsonObject(emptyMap()))
-                    emit(Event.ToolStarted(callId, call.tool, Tools.label(call.tool, args)))
-                    last = null
-                    why = null
-                    val result = executeTool(call)
-                    val output = last?.takeIf { result.resultKind is ToolResultKind.Success }
-                    emit(Event.ToolFinished(callId, call.tool, output?.text ?: why ?: result.output, output?.card, failed = output == null, ui = output?.ui))
-                    result to output?.image
+                val results = ArrayList<Pair<ai.koog.agents.core.environment.ReceivedToolResult, AssistAttachment?>>()
+                // The call that is running (its index), if one is.
+                var running = -1
+                try {
+                    calls.forEachIndexed { i, call ->
+                        val callId = (call.id ?: "call").ifEmpty { "call" } + "#" + progress.size + "." + i
+                        val args = runCatching { call.argsJson }.getOrDefault(JsonObject(emptyMap()))
+                        emit(Event.ToolStarted(callId, call.tool, Tools.label(call.tool, args)))
+                        last = null
+                        why = null
+                        running = i
+                        val result = executeTool(call)
+                        val output = last?.takeIf { result.resultKind is ToolResultKind.Success }
+                        results += result to output?.image
+                        running = -1
+                        emit(Event.ToolFinished(callId, call.tool, output?.text ?: why ?: result.output, output?.card, failed = output == null, ui = output?.ui))
+                    }
+                } catch (e: CancellationException) {
+                    // Stopped (the owner's stop, the overlay gone) amid the
+                    // calls: what ran is kept, the one running marked as of
+                    // unknown outcome (an SMS may be out already), the rest as
+                    // never run, so the next turn knows (an SMS sent stays sent);
+                    // without answers to every call the history would end
+                    // before them (sanitize).
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        llm.writeSession {
+                            appendPrompt {
+                                user {
+                                    results.forEach { (result, _) -> toolResult(result.toMessagePart()) }
+                                    calls.forEachIndexed { i, call ->
+                                        if (i < results.size) return@forEachIndexed
+                                        val why = if (i == running) "Stopped by the owner while it ran: whether it took effect is unknown."
+                                        else "Not run: the owner stopped the turn."
+                                        toolResult(MessagePart.Tool.Result(call.id, call.tool, why))
+                                    }
+                                }
+                            }
+                        }
+                        remember()
+                    }
+                    throw e
                 }
                 val images = results.mapNotNull { it.second }.map(prepareImage)
                 rounds++

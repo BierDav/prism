@@ -1,23 +1,23 @@
 // Gemini's input card and chips as the Google app draws them on a Pixel with
-// Android 13+ (17.76.14): not shapes but shaders.
+// Android 13+ (17.78.14): not shapes but shaders.
 //
-// The card ("SamsyPlate", ccjw): one AGSL shader over the card and 48 dp
+// The card ("SamsyPlate", cehq): one AGSL shader over the card and 48 dp
 // round it. A pill with a near-black (dark) or white (light) elliptical
-// gradient lit from the top, a soft glow of the primary colour along its
-// inside edge and a thin primary rim at its bottom. It appears as a circle
-// that widens into the pill as it fades in (816 ms). While the edge glow
-// plays, its top edge is soft and a field of drifting dots sits in and round
-// it; as the glow fades it settles sharp and the dots go (583 ms). While
-// something loads, a shimmer of the primary colour runs through it.
+// gradient lit from the top, a soft glow of the primary's energy colour
+// along its inside edge and a thin primary rim at its bottom. It appears as
+// a circle that widens into the pill as it fades in and rises (283 ms, quick
+// as the glow). While the edge glow plays, its top edge is soft and a field
+// of drifting dots sits in and round it; as the glow fades it settles sharp
+// and the dots go (333 ms). While something loads, a shimmer of the energy
+// colours runs through it.
 //
-// Chips (ccki): a rounded rectangle in the same black or white with three
-// inner shadows: the primary colour softly along the edge and a thin rim at
-// the bottom.
+// Chips (ceid): a rounded rectangle in the same black or white with three
+// inner shadows: the energy colour softly along the edge and a thin primary
+// rim at the bottom.
 //
-// The shaders are Gemini's, unchanged; the colours Gemini derives from the
-// wallpaper's palette with its own algorithm are taken from Material's
-// dynamic scheme here (primary, surface variant). Below Android 13 both are
-// plain rounded shapes.
+// The shaders are Gemini's, unchanged, and so are the colours: Gemini's
+// energy colours of the overlay's dynamic scheme (GeminiEnergy.kt). Below
+// Android 13 both are plain rounded shapes.
 
 package at.quickme.prism
 
@@ -34,7 +34,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.Dp
@@ -61,30 +60,38 @@ internal val EmphasizedEasing = PathEasing(
 )
 
 /**
- * How Gemini's card appears (the Google app's Floaty bubble transition on
- * Pixel 2026, 816 ms), each a function of the milliseconds since the overlay
- * opened. The shader draws the pill growing from a circle in the middle to
- * its full width, so the card widens as it fades in; what is in it grows from
- * a seventh of its size and fades in just after.
+ * How Gemini's card appears (the Google app's Floaty bubble transition,
+ * quick as its glow on a Pixel 2026: 283 ms), each a function of the
+ * milliseconds since the overlay opened. The shader draws the pill growing
+ * from a circle in the middle to its full width, so the card widens as it
+ * fades in; what is in it grows from a tenth of its size and fades in just
+ * after; the whole card rises the last of the way to its place.
  */
 internal object PlateAppear {
-    const val MS = 816f
+    const val MS = 283f
     private fun span(t: Float, from: Float, to: Float) = ((t - from) / (to - from)).coerceIn(0f, 1f)
 
-    /** The card's opacity: to half over 222 ms, then whole by 289 ms. */
-    fun opacity(t: Float) = if (t < 222f) 0.5f * span(t, 0f, 222f) else 0.5f + 0.5f * span(t, 222f, 289f)
+    /** The card's opacity: whole, linearly, by 83 ms (FloatyBubbleAppearFadeInGi). */
+    fun opacity(t: Float) = span(t, 0f, 83f)
 
-    /** Its scale: from half, linearly, over 300 ms. */
-    fun scale(t: Float) = 0.5f + 0.5f * span(t, 0f, 300f)
+    /** Its scale: from 0.62 over 233 ms (SamsyPlateScaleAppear). */
+    fun scale(t: Float) = 0.6166667f + 0.3833333f * EmphasizedEasing.transform(span(t, 0f, 233f))
 
-    /** Circle (0) to full pill (1), from 116 ms to the end. The dots come in alike. */
-    fun shape(t: Float) = EmphasizedEasing.transform(span(t, 116f, MS))
+    /** Circle (0) to full pill (1), from 50 ms to the end. The dots come in alike. */
+    fun shape(t: Float) = EmphasizedEasing.transform(span(t, 50f, MS))
 
-    /** What is in the card: its scale, from 0.14 alike. */
-    fun contentScale(t: Float) = 0.14f + 0.86f * EmphasizedEasing.transform(span(t, 116f, MS))
+    /** What is in the card: its scale, from 0.09 alike (FloatyBubbleContentScaleGi). */
+    fun contentScale(t: Float) = 0.09f + 0.91f * EmphasizedEasing.transform(span(t, 50f, MS))
 
-    /** And its opacity, from 183 ms to 300 ms. */
-    fun contentAlpha(t: Float) = span(t, 183f, 300f)
+    /** And its opacity, from 67 ms to 117 ms (FloatyBubbleContentFadeInGi). */
+    fun contentAlpha(t: Float) = span(t, 67f, 117f)
+
+    /**
+     * How far of [rise] (pixels: from the card's place down to 20 dp above
+     * the screen's bottom) the card still is below its place: all of it at
+     * first, none by 233 ms (FloatyBubbleAppearTranslationYGi).
+     */
+    fun lift(t: Float, rise: Float) = rise * (1f - EmphasizedEasing.transform(span(t, 0f, 233f)))
 }
 
 /** The band round the card the shader draws in, for its soft edge and dots. */
@@ -94,37 +101,25 @@ private const val PLATE_OVERFLOW_DP = 48f
 private const val PLATE_TIMER_LOOP = 13.736f
 
 /**
- * Gemini's "energy" colour for [primary]: the colour its glow, its card's
- * edge glow and dots are drawn in. Gemini derives it from the palette with
- * its own algorithm, and it is never grey: on the owner's near-grey palette
- * its card's rim still reads blue. Here: the primary, its saturation raised
- * to at least 0.3 (Google blue's hue where it has none), its brightness kept.
+ * The card's colours, from the overlay's scheme, as Gemini's factory (cehv.a)
+ * sets them on a Pixel 2026 with Android 14+: the surface container under a
+ * black (white) gradient whose edge is black mixed with the container's
+ * energy mid, the dots, shimmer and ambient edge glow in the primary's energy
+ * colours, the bottom rim in the primary.
  */
-internal fun energyColor(primary: Color): Color {
-    val hsv = FloatArray(3)
-    android.graphics.Color.colorToHSV(primary.toArgb(), hsv)
-    if (hsv[1] >= ENERGY_MIN_SATURATION) return primary
-    if (hsv[1] < 0.04f) hsv[0] = GOOGLE_BLUE_HUE
-    hsv[1] = ENERGY_MIN_SATURATION
-    return Color(android.graphics.Color.HSVToColor((primary.alpha * 255).toInt(), hsv))
-}
-
-private const val ENERGY_MIN_SATURATION = 0.3f
-private const val GOOGLE_BLUE_HUE = 217f
-
-/** The card's colours, from the overlay's scheme. */
 internal class PlateColors(scheme: ColorScheme, val dark: Boolean) {
+    private val palette = GeminiPalette(scheme)
     val center = if (dark) Color.Black else Color.White
-    val base = scheme.surfaceContainer
-    val surfaceMid = scheme.surfaceVariant
-    val primary = scheme.primary
-    val energy = energyColor(scheme.primary)
-    // Gemini's edge in the dark: black towards its surface energy colour
-    // (0.4), which is lighter than any Material surface; matched to the
-    // owner's screenshot with the outline (tone 60) at 0.35. Light as before.
-    val edge = if (dark) lerp(center, scheme.outline, 0.35f) else lerp(center, surfaceMid, 0.6f)
+    val base = palette.surfaceContainer
+    val dodge = palette.surfaceEnd
+    val primary = palette.primary
+    val energy = palette.primaryEnd
+    val energyMid = palette.primaryMid
+    val edge = if (Build.VERSION.SDK_INT >= 34) geminiMix(center, palette.surfaceMid, if (dark) 0.4f else 0.6f)
+        else geminiMix(center, primary, 0.15f)
     val midStop = if (dark) 0.3846f else 0.5547f
     val rimAlpha = if (dark) 0.12f else 0.06f
+    val insideDots = 0.5f
     val outsideDots = if (dark) 0.48f else 0.58f
 }
 
@@ -155,12 +150,12 @@ internal fun Modifier.geminiPlate(
 }
 
 /** A chip or card in Gemini's chip look, filled [fill], with corners of [radius]. */
-internal fun Modifier.geminiChip(fill: Color, primary: Color, dark: Boolean, radius: Dp): Modifier = drawWithCache {
+internal fun Modifier.geminiChip(fill: Color, palette: GeminiPalette, dark: Boolean, radius: Dp): Modifier = drawWithCache {
     val chip = if (Build.VERSION.SDK_INT >= 33) runCatching { ChipShader() }.getOrNull() else null
     val r = radius.toPx()
     onDrawBehind {
         var drawn = false
-        if (chip != null) drawIntoCanvas { drawn = chip.draw(it.nativeCanvas, size.width, size.height, r, density, fill, primary, dark) }
+        if (chip != null) drawIntoCanvas { drawn = chip.draw(it.nativeCanvas, size.width, size.height, r, density, fill, palette, dark) }
         if (!drawn) drawRoundRect(fill, cornerRadius = CornerRadius(minOf(r, size.height / 2)))
     }
 }
@@ -172,16 +167,14 @@ private class SamsyPlate(private val colors: PlateColors, private val density: F
 
     init {
         shader.setFloatUniform("u_uInsidePadding", PLATE_OVERFLOW_DP)
-        shader.setFloatUniform("u_insideParticlesVisibility", 0.5f)
+        shader.setFloatUniform("u_insideParticlesVisibility", colors.insideDots)
         shader.setFloatUniform("u_outsideParticlesVisibility", colors.outsideDots)
         shader.setFloatUniform("u_dotSpacing", 0.52f)
         shader.setColorUniform("u_baseColor", colors.base.toArgb())
-        shader.setColorUniform("u_dodgeColor", colors.surfaceMid.toArgb())
-        // As Gemini's factory (cckb) sets them: the dots, the shimmer and the
-        // ambient edge glow in the energy colour, the bottom rim in the primary.
+        shader.setColorUniform("u_dodgeColor", colors.dodge.toArgb())
         shader.setColorUniform("u_particleColor", colors.energy.toArgb())
         shader.setColorUniform("u_outsideParticleColor", colors.energy.toArgb())
-        shader.setColorUniform("u_processingColor1", lerp(colors.center, colors.energy, 0.5f).toArgb())
+        shader.setColorUniform("u_processingColor1", colors.energyMid.toArgb())
         shader.setColorUniform("u_processingColor2", colors.energy.toArgb())
         shader.setColorUniform("u_bgCenterColor", colors.center.toArgb())
         shader.setColorUniform("u_bgEdgeColor", colors.edge.toArgb())
@@ -236,7 +229,7 @@ private class ChipShader {
 
     fun draw(
         canvas: android.graphics.Canvas, w: Float, h: Float, radius: Float, density: Float,
-        fill: Color, primary: Color, dark: Boolean,
+        fill: Color, palette: GeminiPalette, dark: Boolean,
     ): Boolean {
         if (!canvas.isHardwareAccelerated) return false
         if (w <= 0f || h <= 0f) return true
@@ -247,10 +240,12 @@ private class ChipShader {
         shader.setColorUniform("u_shadow1Color", fill.toArgb())
         shader.setFloatUniform("u_shadow1Blur", 12f * density)
         shader.setFloatUniform("u_shadow1OffsetY", -3f * density)
-        shader.setColorUniform("u_shadow2Color", primary.copy(alpha = 0.22f).toArgb())
+        // As Gemini's chip factory (ceib.a) on a Pixel 2026: the primary's
+        // energy colour softly along the edge, the primary in a thin rim.
+        shader.setColorUniform("u_shadow2Color", palette.primaryEnd.copy(alpha = 0.22f).toArgb())
         shader.setFloatUniform("u_shadow2Blur", 18f * density)
         shader.setFloatUniform("u_shadow2OffsetY", 0f)
-        shader.setColorUniform("u_shadow3Color", primary.copy(alpha = if (dark) 0.12f else 0.06f).toArgb())
+        shader.setColorUniform("u_shadow3Color", palette.primary.copy(alpha = if (dark) 0.12f else 0.06f).toArgb())
         shader.setFloatUniform("u_shadow3Blur", 3f * density)
         shader.setFloatUniform("u_shadow3OffsetY", -3f * density)
         canvas.drawRect(0f, 0f, w, h, paint)

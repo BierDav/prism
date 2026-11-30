@@ -23,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import at.quickme.prism.R
 import java.io.File
+import kotlin.math.roundToInt
 
 private val WEIGHTS = listOf(300, 400, 500, 600, 700, 800)
 
@@ -75,6 +76,33 @@ private fun googleSans(opsz: Float): FontFamily? {
 
 /** Text: Google Sans Text, else Google Sans Flex, else the platform sans. */
 val TextFamily: FontFamily by lazy { googleSans(17f) ?: flex(rounded = false) ?: FontFamily.SansSerif }
+
+/**
+ * Gemini's card's field: Google Sans at the optical size of its 20 sp, as
+ * the owner's recording of Gemini draws it (glyphs a little lower and wider
+ * than at 17), else [TextFamily].
+ */
+val FieldFamily: FontFamily by lazy { googleSans(20f) ?: TextFamily }
+
+/** Steps of optical size between [TextFamily]'s 17 and [FieldFamily]'s 20: quarters. */
+const val FIELD_MORPH_STEPS = 12
+
+private val fieldMorphFamilies = HashMap<Int, FontFamily>()
+
+/**
+ * Google Sans [f] of the way from the card's field ([FieldFamily], 0) to
+ * the full-screen chat's ([TextFamily], 1): the optical size from 20 to 17,
+ * in [FIELD_MORPH_STEPS] steps (each its own font, made once). As the card
+ * grows into the chat its text morphs from one to the other.
+ */
+fun fieldFamily(f: Float): FontFamily {
+    val step = (f.coerceIn(0f, 1f) * FIELD_MORPH_STEPS).roundToInt()
+    if (step == 0) return FieldFamily
+    if (step == FIELD_MORPH_STEPS) return TextFamily
+    return synchronized(fieldMorphFamilies) {
+        fieldMorphFamilies.getOrPut(step) { googleSans(20f - 3f * step / FIELD_MORPH_STEPS) ?: TextFamily }
+    }
+}
 
 /** Headlines and numbers: Google Sans, else Google Sans Flex rounded, else the platform sans. */
 val BrandFamily: FontFamily by lazy { googleSans(18f) ?: flex(rounded = true) ?: FontFamily.SansSerif }

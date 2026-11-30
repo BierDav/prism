@@ -1,14 +1,19 @@
 // The assistant's edge glow, as Gemini draws it on a Pixel (the Google app's
-// LrScreenEdgeGlowDrawable, 17.76.14): one AGSL shader over the whole screen.
-// Waves of Google's four colours rise from the left, right and bottom edges,
-// a field of sparks crosses them early on, and a pulsing rim in the theme's
-// primary colour runs along the display's outline. The four colours blend
-// into the primary as the waves settle, and the whole effect plays once over
-// four seconds and is gone (it fades itself out from 95 %).
+// LrScreenEdgeGlowDrawable, cein in 17.78.14): one AGSL shader over the whole
+// screen. Waves of Google's four colours rise from the left, right and bottom
+// edges and a rim in the theme's colour runs along the display's outline; the
+// four colours blend into the primary as the waves settle.
+//
+// On a Pixel of 2026 Gemini plays it quick (its flag 45876530, on the
+// owner's phone: the recording shows the glow gone a second after it came):
+// a run of 1.5 s, held 667 ms, then faded out over 333 ms. As on any Pixel
+// 2026 (apyi: PIXEL_2026_EXPERIENCE), there are no sparks in the waves
+// (ceio.b) and the rim is the primary's energy colour (ceio.c), which is
+// what turns a muted palette's glow a saturated orange or blue.
 //
 // The shader below is Gemini's, unchanged; EdgeGlow sets its uniforms the way
-// the drawable's draw() and its animation callback do. RuntimeShader needs
-// Android 13; below that there is no glow.
+// the drawable's draw() and its animation callback (ceil) do. RuntimeShader
+// needs Android 13; below that there is no glow.
 
 package at.quickme.prism
 
@@ -18,22 +23,18 @@ import android.graphics.RuntimeShader
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
-import kotlin.math.PI
-import kotlin.math.sin
 
-/** The glow's run, start to finish, in milliseconds. */
-internal const val GLOW_MS = 4000f
+/** The glow's run, start to finish, in milliseconds (cehf.d). */
+internal const val GLOW_MS = 1500f
 
 /**
- * When the glow starts to fade, as Gemini times it (the Google app's
- * SingleLineFloatyGlow): two thirds of its run less the fade, so it is gone
- * at two thirds. The fade is linear and lasts [GLOW_FADE_MS]; the input card
- * settles over the same span.
+ * When the glow starts to fade, as Gemini times it quick (cehf.f): 667 ms
+ * after it appears. The fade is linear and lasts [GLOW_FADE_MS] (cehf.t);
+ * the input card settles over the same span.
  */
-internal const val GLOW_FADE_START_MS = GLOW_MS * 2f / 3f - 583f
-internal const val GLOW_FADE_MS = 583f
+internal const val GLOW_FADE_START_MS = 667f
+internal const val GLOW_FADE_MS = 333f
 
 /** How far the glow has faded out by [t] ms after it started: 1 shown, 0 gone. */
 internal fun glowFade(t: Float) = 1f - ((t - GLOW_FADE_START_MS) / GLOW_FADE_MS).coerceIn(0f, 1f)
@@ -56,37 +57,30 @@ internal class EdgeGlow {
 
     /**
      * Draws the glow [fraction] (0..1) of the way through its run, at
-     * [fade] (1 shown, 0 gone), its rim rounded by [cornerRadius] (pixels)
-     * and tinted [primary].
+     * [fade] (1 shown, 0 gone), its rim rounded by [cornerRadius] (pixels),
+     * in [palette]'s colours.
      */
-    fun draw(canvas: Canvas, width: Float, height: Float, fraction: Float, fade: Float, cornerRadius: Float, primary: Color) {
+    fun draw(canvas: Canvas, width: Float, height: Float, fraction: Float, fade: Float, cornerRadius: Float, palette: GeminiPalette) {
         if (width <= 0f || height <= 0f || fade <= 0f || fraction >= 1f || !canvas.isHardwareAccelerated) return
         val t = fraction.coerceIn(0f, 1f)
-        // The rim breathes twice, then holds at full strength.
-        val pulse = (sin((6f * minOf(t, 2f / 3f) - 0.5f) * PI.toFloat()) + 1f) / 2f * 0.6f + 0.4f
-        // From 30 % the colours turn to the primary, all of it by 42.5 %.
-        val settle = ((t - 0.3f) / 0.125f).coerceIn(0f, 1f)
-        fun color(c: Color) = (if (settle > 0f) lerp(c, primary, settle) else c).toArgb()
-        // The sparks: in from 13 %, at half strength from 18 %, out by 50 %.
-        val dots = when {
-            t < 0.133f -> 0f
-            t < 0.183f -> (t - 0.133f) / 0.05f * 0.5f
-            t < 0.283f -> 0.5f
-            t < 0.5f -> (1f - (t - 0.283f) / 0.217f) * 0.5f
-            else -> 0f
-        }
+        val ms = t * GLOW_MS
+        // The rim swells to full over 250 ms, then eases back to 0.8 by 667 ms.
+        val pulse = if (ms <= 250f) 0.8f + 0.2f * (ms / 250f) else 1f - 0.2f * ((ms - 250f) / 417f).coerceIn(0f, 1f)
+        // From 417 ms the four colours turn to the primary, all of it by 667 ms.
+        val settle = ((ms - 417f) / 250f).coerceIn(0f, 1f)
+        fun color(c: Color) = (if (settle > 0f) geminiMix(c, palette.primary, settle) else c).toArgb()
         shader.setFloatUniform("randomOffset", randomOffset)
         shader.setFloatUniform("fadeFraction", fade.coerceIn(0f, 1f))
         shader.setFloatUniform("pulseFraction", pulse)
         shader.setFloatUniform("animationFraction", t)
         shader.setFloatUniform("cornerRadius", cornerRadius)
         shader.setFloatUniform("resolution", width, height)
-        shader.setColorUniform("colorBlue", primary.toArgb())
+        shader.setColorUniform("colorBlue", palette.primaryEnd.toArgb())
         shader.setColorUniform("colorGreen", color(GlowGreen))
         shader.setColorUniform("colorYellow", color(GlowYellow))
         shader.setColorUniform("colorRed", color(GlowRed))
         shader.setColorUniform("colorAuroraBlue", color(GlowBlue))
-        shader.setFloatUniform("dotsTimingOpacity", dots)
+        shader.setFloatUniform("dotsTimingOpacity", 0f)
         canvas.drawRect(0f, 0f, width, height, paint)
     }
 }
@@ -95,13 +89,15 @@ internal class EdgeGlow {
  * Gemini's scrim behind its input card (the Google app's halo drawable): the
  * screen darkens round the card, fully at its edge and 75 dp inside it, fading
  * out over 150 dp outside along a ten-step ease-out curve. Black, at up to
- * 77 % in dark mode and 14 % in light.
+ * 196/255 (77 %) in dark mode and 35/255 (14 %) in light.
  *
- * The Google app sets its strength at run time (cclg); the flags 35 and 61
- * it carries for it are never read. The 77 % is fitted to the owner's
- * screenshot of Gemini in the dark (two halos round its card darken the page
- * to 30 % at the card's side); 24 % left Prism's halo a third as deep. Light
- * mode keeps 14 %: there is no light screenshot to fit.
+ * The Google app reads the strength from its flags 45779917 (dark) and
+ * 45779916 (light), StaticScrimViewPeer.a, by default 61 and 35; the owner's
+ * phone has other values from Google's servers. Round the card alone (its
+ * halo tracks only the plate), the owner's recordings of Gemini fit 0.7 to
+ * 0.87 per halo, landscape and portrait alike (75 % darker beside the card
+ * in landscape, 48 % 60 dp above it): 196. Light mode keeps the default 35;
+ * there is no light recording to fit.
  */
 @RequiresApi(33)
 internal class HaloScrim {
