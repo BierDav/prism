@@ -7,6 +7,11 @@
 // while it is down, it is a foreground service with one ("Connected to
 // Prism"), so pushes keep arriving. The same stream reads the Google
 // Messages bridge's topic (Gmessages.kt), which this service also starts.
+//
+// It is in the foreground, too, while the assistant answers with no screen
+// (the watch's turns, a met wait's: [inForeground]): from Android 17, an app
+// neither visible nor running a foreground service may have its audio calls
+// (a volume, audio focus) ignored without a word.
 
 package at.quickme.prism
 
@@ -38,6 +43,31 @@ class PushService : Service() {
         fun start(c: Context) {
             c.startForegroundService(Intent(c, PushService::class.java))
         }
+
+        /** The assistant's turns running with no screen now. */
+        private val turns = java.util.concurrent.atomic.AtomicInteger()
+
+        @Volatile private var instance: PushService? = null
+
+        /**
+         * Runs [block], an assistant turn with no screen (the watch's, a met
+         * wait's), with this service in the foreground until the last such
+         * turn ends.
+         */
+        suspend fun <T> inForeground(c: Context, block: suspend () -> T): T {
+            val app = c.applicationContext
+            turns.incrementAndGet()
+            try {
+                app.startForegroundService(Intent(app, PushService::class.java))
+            } catch (e: RuntimeException) {
+                android.util.Log.w("PushService", "no foreground service for the turn: $e")
+            }
+            try {
+                return block()
+            } finally {
+                if (turns.decrementAndGet() == 0) android.os.Handler(android.os.Looper.getMainLooper()).post { instance?.settle() }
+            }
+        }
     }
 
     @Volatile private var running = false
@@ -66,10 +96,11 @@ class PushService : Service() {
         channel.description = "Keeps the connection that brings Prism's alerts to this phone"
         channel.setShowBadge(false)
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        instance = this
         // Started as a foreground service, it must call startForeground; with
-        // the tunnel up it lets go of it at once.
+        // the tunnel up it lets go of it at once, unless a turn runs.
         promote()
-        if (Netbird.tunnelUp()) stopForeground(STOP_FOREGROUND_REMOVE)
+        if (Netbird.tunnelUp() && turns.get() == 0) stopForeground(STOP_FOREGROUND_REMOVE)
         if (!running) {
             running = true
             Netbird.listen(tunnelChanged)
@@ -137,9 +168,15 @@ class PushService : Service() {
         return START_STICKY
     }
 
-    /** Foreground with the notification only while NetBird's tunnel is down. */
+    /** Foreground with the notification only while NetBird's tunnel is down, or a turn runs. */
     private val tunnelChanged = Runnable {
         if (!running) return@Runnable
+        if (Netbird.tunnelUp() && turns.get() == 0) stopForeground(STOP_FOREGROUND_REMOVE) else promote()
+    }
+
+    /** The last turn with no screen ended: back to what the tunnel asks for. Main thread. */
+    private fun settle() {
+        if (!running || turns.get() > 0) return
         if (Netbird.tunnelUp()) stopForeground(STOP_FOREGROUND_REMOVE) else promote()
     }
 
@@ -147,7 +184,7 @@ class PushService : Service() {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val ongoing = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_prism)
-            .setContentTitle("Connected to Prism")
+            .setContentTitle(if (turns.get() > 0) "Prism is answering" else "Connected to Prism")
             .setContentIntent(open)
             .setOngoing(true)
             .build()
@@ -161,6 +198,7 @@ class PushService : Service() {
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         Netbird.unlisten(tunnelChanged)
         running = false
         networkCallback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }

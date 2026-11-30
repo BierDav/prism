@@ -67,6 +67,7 @@ import at.quickme.prism.assistant.core.ThreadListCard
 import at.quickme.prism.assistant.core.ThreadMessage
 import at.quickme.prism.assistant.core.TimerCard
 import at.quickme.prism.assistant.core.ToolArgumentException
+import at.quickme.prism.assistant.core.Volume
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.Weather
 import at.quickme.prism.assistant.core.formatDuration
@@ -612,12 +613,12 @@ private fun setVolume(c: Context, args: Args): ToolOutput {
     val audio = c.getSystemService(AudioManager::class.java)
     val max = audio.getStreamMaxVolume(type)
     val min = audio.getStreamMinVolume(type)
+    val before = audio.getStreamVolume(type)
+    if (percent != null && percent !in 0..100) throw ToolArgumentException("percent is 0 to 100")
+    val target = percent?.let { Volume.index(it, min, max) }
     try {
         when {
-            percent != null -> {
-                if (percent !in 0..100) throw ToolArgumentException("percent is 0 to 100")
-                audio.setStreamVolume(type, (min + (max - min) * percent / 100.0).toInt().coerceIn(min, max), AudioManager.FLAG_SHOW_UI)
-            }
+            target != null -> audio.setStreamVolume(type, target, AudioManager.FLAG_SHOW_UI)
             change == "mute" -> audio.adjustStreamVolume(type, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
             change == "unmute" -> audio.adjustStreamVolume(type, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
             else -> audio.adjustStreamVolume(type, if (change == "up") AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
@@ -625,9 +626,17 @@ private fun setVolume(c: Context, args: Args): ToolOutput {
     } catch (e: SecurityException) {
         throw IllegalStateException("Android doesn't let Prism change the $stream volume now (Do Not Disturb?)")
     }
+    // What Android did, not what was asked: it may ignore the change (Do
+    // Not Disturb, a call, an app in the background since Android 17).
     val now = audio.getStreamVolume(type)
-    val level = if (max > min) (now - min) * 100 / (max - min) else 0
-    return ToolOutput("The $stream volume is at $level%.", SettingCard("volume", "${stream.replaceFirstChar { it.uppercase() }} volume", "$level%", on = now > min))
+    val level = Volume.percent(now, min, max)
+    val muted = audio.isStreamMute(type)
+    val text = when (change) {
+        "mute" -> if (muted) "The $stream volume is muted." else "Android didn't mute the $stream volume; it is at $level%."
+        "unmute" -> if (!muted) "The $stream volume is on, at $level%." else "Android kept the $stream volume muted."
+        else -> Volume.said(stream, before, now, min, max, target = target, change = change)
+    }
+    return ToolOutput(text, SettingCard("volume", "${stream.replaceFirstChar { it.uppercase() }} volume", if (muted) "Muted" else "$level%", on = now > min && !muted))
 }
 
 private suspend fun setDnd(c: Context, on: Boolean) {

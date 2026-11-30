@@ -31,6 +31,7 @@ import android.os.BatteryManager
 import android.os.PowerManager
 import android.util.Log
 import at.quickme.prism.PrismApi
+import at.quickme.prism.PushService
 import at.quickme.prism.R
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Wait
@@ -239,7 +240,8 @@ object Waiter {
         if (!session.configured) return notify(app, w, "${Waits.what(w).replaceFirstChar { it.uppercase() }} came; the assistant isn't set up on this phone.")
         // The owner may be in a turn of it right now: after that one.
         withTimeoutOrNull(BUSY_MS) { while (session.running) delay(2000) }
-        session.send(Waits.prompt(w, event), shown = Waits.shown(w), background = true)
+        // No screen: in the foreground, so Android lets its audio calls through.
+        PushService.inForeground(app) { session.send(Waits.prompt(w, event), shown = Waits.shown(w), background = true) }
         val said = session.transcript.entries.lastOrNull { it is Entry.Answer || it is Entry.Problem }
         val text = when (said) {
             is Entry.Answer -> said.text
