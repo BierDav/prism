@@ -49,6 +49,8 @@ class HubService : WearableListenerService() {
             if (channel.path.startsWith(Watch.ADB)) WatchAdb.onChannel(this, channel)
         } else if (channel.path.startsWith(Watch.VOICE)) {
             PhoneVoice.onChannel(this, channel)
+        } else if (channel.path == Watch.APK) {
+            WatchUpdate.serve(this, channel)
         }
     }
 }

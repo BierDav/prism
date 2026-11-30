@@ -87,6 +87,9 @@ object Watch {
     /** Phone → watch: [MetricsResult] of a [METRICS] push. */
     const val METRICS_RESULT = "/prism/metrics/result"
 
+    /** A channel watch → phone: the phone's installed APK, for the watch's update (WatchUpdate). */
+    const val APK = "/prism/apk"
+
     /** Channels phone → watch, one per connection to the watch's adbd: the suffix is AdbBridge's target. */
     const val ADB = "/prism/adb/"
 }
@@ -103,13 +106,18 @@ data class Inbox(
     val questions: List<Question> = emptyList(),
 )
 
-/** The phone's settings the watch needs itself: the relay, for the shell server's signal (shell/Signal.kt). */
+/**
+ * The phone's settings the watch needs itself: the relay, for the shell
+ * server's signal (shell/Signal.kt); and the phone's Prism version, which the
+ * watch updates to from the phone (WatchUpdate) when it is newer.
+ */
 @Serializable
 data class WatchSettings(
     val relayUrl: String = "",
     val relayToken: String = "",
     val prismUrl: String = "",
     val deviceName: String = "",
+    val appVersion: Long = 0,
 )
 
 /**

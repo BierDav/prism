@@ -171,6 +171,8 @@ object WatchSide {
         } catch (e: RuntimeException) {
             Log.w(TAG, "the phone's settings: ${e.message}")
         }
+        // The phone runs a newer Prism: the watch takes it at its next charge (WatchUpdate).
+        if (s.appVersion > WatchUpdate.ownVersion(app)) Updater.checkSoon(app)
     }
 
     /** A message from the phone (HubService). */
