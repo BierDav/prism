@@ -26,6 +26,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.net.HttpURLConnection
 import java.security.MessageDigest
 
 internal object ApkDelta {
@@ -52,6 +53,34 @@ internal object ApkDelta {
     ) {
         fun same(o: Entry) =
             name == o.name && crc == o.crc && method == o.method && compressedSize == o.compressedSize && size == o.size
+    }
+
+    /**
+     * [Ranges] over HTTP, one request each on a connection from [open]: an
+     * IOException unless it answers 206 with exactly those bytes (a worker
+     * without ranges answers 200 with all of them).
+     */
+    fun http(open: () -> HttpURLConnection) = Ranges { start, end, out ->
+        val http = open()
+        try {
+            http.setRequestProperty("Range", "bytes=$start-${end - 1}")
+            val status = http.responseCode
+            if (status != 206) throw IOException("a range of the APK: HTTP $status")
+            val from = http.getHeaderField("Content-Range")?.removePrefix("bytes ")?.substringBefore('-')?.toLongOrNull()
+            if (from != start) throw IOException("a range of the APK from $from, not $start")
+            var left = end - start
+            http.inputStream.use { input ->
+                val buf = ByteArray(1 shl 16)
+                while (left > 0) {
+                    val n = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                    if (n < 0) throw IOException("a range of the APK ended early")
+                    out.write(buf, 0, n)
+                    left -= n
+                }
+            }
+        } finally {
+            http.disconnect()
+        }
     }
 
     /** What [build] wrote: the SHA-256 (hex) of the new APK and the bytes it downloaded for it. */
