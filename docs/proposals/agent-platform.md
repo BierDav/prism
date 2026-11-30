@@ -30,6 +30,8 @@ using, and keep working when a dev host or the whole cluster is down. Roughly
 - **P8 Owner-only and safe by default.** Everything behind the owner's
   sign-in; builds and agents sandboxed; secrets injected, never baked into
   images; debug bridges bound to localhost.
+- **P9 Existing features are not sacred.** If a Prism feature (for example
+  the A2UI cards) stands in the way of a simpler design, rework or remove it.
 
 ## User stories
 
@@ -105,19 +107,31 @@ Resilience
 
 ## Today (Prism `main` at 3c08968) and what that already covers
 
-- Every Prism device (the workers, the phone, the Macs) holds a full Rocky
-  replica, synced peer to peer over NetBird; no central database
-  (`docs/worker.md`). Kotlin/Swift bindings exist (`rocky-prism-ffi`).
+- The workers, the phone and the Mac app each hold a full Rocky replica, but
+  devices sync only with the workers: they dial `wss://prism.quickme.at`
+  and list the workers as their peers (`docs/worker.md`, "Network";
+  `rocky-prism/src/client.rs`, `add_peers`). A device can't be a Rocky node
+  without a listening transport. So in a cluster outage the replicas are cut
+  off from each other. The `prism` CLI on the dev hosts is an HTTP client
+  with no replica (`cli/Cargo.toml`). Kotlin/Swift bindings exist
+  (`rocky-prism-ffi`).
 - Placement profiles schedule models across all T3 hosts; the workers see
   every host's running threads (`docs/placement.md`; T3 side is the
   `placement-profiles` fork).
 - Every fleet T3 host registers Prism's sessions hourly, so nobody pairs by
   hand; devices fall back to T3 directly over NetBird when the workers are
   unreachable (`docs/direct-fix.md`).
-- Approvals queue on both apps; the assistant (power button, Pixel Buds) with
-  conversations, subscriptions and A2UI cards; `prism publish` tunnels;
-  watching agents (questions, finished).
-- NetBird's control plane is netbird.io, so the mesh survives a cluster outage.
+- Approvals queue on both apps; `prism publish` tunnels; watching agents
+  (questions, finished).
+- The phone assistant (power button, Pixel Buds; conversations,
+  subscriptions, A2UI cards) is its own harness: a Koog tool loop on the
+  phone (`android/.../assistant/Harness.kt`, about 12.5k lines in
+  `assistant/`). That conflicts with P4.
+- Rocky's coordinator only makes seals final (history pruning); a database
+  names its coordinator for good (`docs/worker.md`, "Sealing"). The leading
+  worker is chosen by a Kubernetes Lease.
+- NetBird's control plane is netbird.io, so the mesh survives a cluster
+  outage, but Prism's sync doesn't use NetBird today.
   Still single points in the cluster: CLIProxy (models), Gitea, ntfy, the Rocky
   coordinator voters and relay, the leading worker.
 
