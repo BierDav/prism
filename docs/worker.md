@@ -112,6 +112,17 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   /v1/presence`, docs/prism-api.md "Presence").
 - `thread_finishes(thread_id, environment_id, host, client, via, title, run_id, state, status, body, finished_at, updated_at)`:
   the T3 threads the leader may tell the phone about ("Finished threads").
+- `subscriptions(subscription_id, title, description, script, schedule, timezone, urgency, enabled, created_by, created_at, updated_at, run_requested_at, deleted)`:
+  the owner's subscriptions, which devices write (a save replaces the row;
+  a delete leaves a tombstone for 30 days, so a late save from another
+  replica can't bring it back). `subscription_state(subscription_id,
+  state_json, last_run_at, last_status, last_error, last_log, next_run_at,
+  schedule_key, handled_run_request, runs, failures, fired, updated_at)`:
+  what the leader keeps of their runs. `subscription_events(event_id,
+  subscription_id, title, body, url, urgency, at)`: the notifications they
+  sent (a week). `subscription_tests(request_id, script, state_json, …,
+  result_json, error)`: dry runs devices ask for (a day). See
+  "Subscriptions".
 - `agent_activity(agent_id, state, steps_json, updated_at)`: latest steps and
   run state of each agent, refreshed by the leader's agent watcher (which also
   posts `agent.finished` when an agent completes).
@@ -305,6 +316,33 @@ the run link. A later failure updates the description, and a run that passes
 ends the alert. The repositories are public; the worker sends the Fork Kit
 token when it has one, which only lifts GitHub's anonymous rate limit.
 
+### Subscriptions
+
+The leader runs the owner's subscriptions (`worker/src/subscriptions/`,
+docs/prism-api.md "Subscriptions"). Every 15 seconds it computes the next
+run of each new or changed one from its cron schedule and time zone, and
+runs those that are due or that a device asked to run now (four at a time).
+A script runs in QuickJS on a blocking thread, with a 30-second deadline
+(the interrupt handler stops it), 64 MB of memory and 1 MB of stack, and only
+what the host gives it: `fetch` resolves each host itself and refuses
+anything but public addresses (no cluster, pod, NetBird or LAN addresses,
+also not through a redirect), and `mail.search` reads the accounts in the
+`mail.accounts` setting read-only (IMAP `EXAMINE` and `BODY.PEEK`, or JMAP).
+A successful run keeps the script's `state`; the notifications it sent
+become `subscription_events` rows, which the leader posts as
+`subscription.fired` (a push outbox over the last hour, keyed by event, so
+a failed post goes again on the next tick). A failed run keeps the state
+from before it and sends nothing. Three failures in a row open a warning
+alert, `SubscriptionFailing` (category "Subscriptions", labelled with the
+subscription's id), which the worker owns as it does `CiWorkflowFailed`:
+each further failure updates its description with the latest error, and the
+next successful run ends it, as does pausing or deleting the subscription. Every second it also claims and runs the dry runs
+in `subscription_tests`, which keep and send nothing.
+
+The script engine is the worker's default `scripts` feature. The apps'
+library (rocky-prism-ffi) builds the worker without it: a device never runs
+a subscription, even while it can't reach the workers.
+
 On its own, when an alert fires, the Go server did nothing but notify, and
 so does the worker: the leader numbers the episode and posts its
 `alert.firing` push; when it ends, `alert.ended`. Fixes start only on a
@@ -325,6 +363,10 @@ The worker keeps the paths that outside callers use:
 - `POST /v1/placement/sync`: T3 hosts (machine token)
 - `POST /v1/events`, `GET /v1/ping`: `prism run` host check events and its
   token check (machine token; 202 and plain-text errors, as in Go)
+- `POST /v1/notify`: `prism notify` and `prism ring` (machine token;
+  `{id, title, body, url, urgency}`, 202 with the event's id, plain-text
+  errors, 429 past 30 an hour per machine): a `subscription_events` row with
+  the machine as `source`, which the leader posts within a second
 - `PUT /v1/t3/client-session`: T3 hosts registering their client API session
   for approvals (machine token)
 - `GET /v1/t3/device-sessions`, `PUT /v1/t3/device-session`: T3 hosts

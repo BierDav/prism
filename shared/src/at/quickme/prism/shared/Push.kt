@@ -31,7 +31,7 @@ data class PushMessage(
     val v: Int = 0,
     /** `alert.firing`, `alert.ended`, `agent.started`, `agent.question`, `question.closed`,
      *  `agent.finished`, `thread.finished`, `publication.live`, `publication.ended`, `notice`,
-     *  `app.release`, `app.settings`, `placement.changed`,
+     *  `app.release`, `app.settings`, `placement.changed`, `subscription.fired`,
      *  or something newer. */
     val type: String = "",
     /** Drop a message whose key was handled ([SeenKeys]). */
@@ -51,10 +51,14 @@ data class PushMessage(
     @SerialName("package") val packageName: String = "",
     val versionCode: Long = 0,
     val device: String = "",
-    /** publication.live and publication.ended: the publication and its links. */
+    /** publication.live and publication.ended: the publication and its links;
+     *  subscription.fired: the link to open. */
     val publicationId: String = "",
     val url: String = "",
     val shortUrl: String = "",
+    /** subscription.fired: the subscription and the notification's [Urgency]. */
+    val subscriptionId: String = "",
+    val urgency: String = "",
 ) {
     /** Recent enough to notify: old news from a catch-up only refreshes. */
     fun fresh(now: Long): Boolean = time == 0L || now - time < 15 * 60
@@ -69,6 +73,8 @@ data class PushMessage(
             "thread.finished" -> "thread-" + threadId.ifEmpty { key }
             // One per publication: ended removes what live showed.
             "publication.live", "publication.ended" -> "publication-" + publicationId.ifEmpty { key }
+            // One per notification, the event's id.
+            "subscription.fired" -> "subscription-$key"
             else -> key
         }
 

@@ -59,8 +59,9 @@ pub(crate) fn load_identity(directory: &Path) -> Result<Option<Arc<IdentityKey>>
     let Some(phrase) = read_secret_file(&path)? else {
         return Ok(None);
     };
-    let key = IdentityKey::from_phrase(phrase.trim())
-        .map_err(|err| PrismError::Storage(format!("invalid identity key in {}: {err}", path.display())))?;
+    let key = IdentityKey::from_phrase(phrase.trim()).map_err(|err| {
+        PrismError::Storage(format!("invalid identity key in {}: {err}", path.display()))
+    })?;
     Ok(Some(Arc::new(key)))
 }
 

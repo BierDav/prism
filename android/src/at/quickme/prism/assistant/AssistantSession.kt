@@ -126,7 +126,7 @@ class AssistantSession(
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
             tools = phoneTools(context, capture) + matrixTools(m) + mailTools(app) + t3Tools(app) + webTools(app) +
-                waitTools(app) { conversationId } + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }),
+                waitTools(app) { conversationId } + subscriptionTools(app) + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }),
             systemPrompt = {
                 SystemPrompt.build(
                     SystemPrompt.Context(
@@ -401,6 +401,11 @@ class AssistantSession(
                     val intent = T3Activity.intent(app, agent) ?: return "That agent has no thread to open yet."
                     context.launch(intent)
                     did(Tools.START_T3, "Opened ${text("title") ?: agent.title} in T3")
+                    null
+                }
+                UiActions.OPEN_SUBSCRIPTIONS -> {
+                    context.launch(at.quickme.prism.MainActivity.intent(app, at.quickme.prism.MainActivity.TAB_SUBSCRIPTIONS))
+                    did(Tools.CREATE_SUBSCRIPTION, "Opened ${text("title") ?: "the subscription"} in Prism")
                     null
                 }
                 else -> "This button does nothing here."
