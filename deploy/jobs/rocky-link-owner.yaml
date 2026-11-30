@@ -1,8 +1,8 @@
 # One-shot, for the Rocky v72 migration (docs/rocky-v72-migration.md): a
 # new owner device for prism-worker-0, prepared beside it on its volume.
 # Not part of deploy/kustomization.yaml, so Argo CD never runs it; apply it
-# by hand while pod 0 still runs its v71 image (the StatefulSet's partition
-# holds it), and delete it and its ConfigMap afterwards.
+# by hand while pod 0 still runs its v71 image (the StatefulSet's OnDelete
+# update keeps it), and delete it and its ConfigMap afterwards.
 #
 # `prism-worker link-owner` links a new device to pod 0's person (the owner)
 # with the person key in /data/prism and keeps the new replica in
@@ -14,8 +14,8 @@
 # it next starts on beta.14.
 #
 # The ConfigMap prism-link-owner (not secret): owner is pod 0's contact
-# (GET /v1/rocky/contact on pod 0), peer1 and peer2 the rejoined workers',
-# people the persons pod 0's GET /v1/rocky/members lists.
+# (GET /v1/rocky/contact on pod 0), peer1 and peer2 pods 1's and 2's,
+# people the persons with a device in pod 0's GET /v1/rocky/members.
 apiVersion: batch/v1
 kind: Job
 metadata:

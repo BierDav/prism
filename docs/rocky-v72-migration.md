@@ -1,47 +1,57 @@
 # Rollout: Rocky beta.14 (replica format v72)
 
-Rocky beta.14 writes replica files in format v72 and can't open a v71 file:
-opening one fails with `UnsupportedGeneration` ("unsupported encrypted
+Rocky beta.14 writes replica files in format v72 and can't open a v71 file.
+Opening one fails with `UnsupportedGeneration` ("unsupported encrypted
 replica format") and leaves the file alone. The wire protocol is unchanged,
-so a v71 device and a beta.14 device sync with each other. Every Prism
-replica therefore joins again with a fresh file, one device at a time,
-while the others keep serving:
+so a v71 device and a beta.14 device sync with each other. So every Prism
+replica joins again with a fresh file, one device at a time, while the
+others keep serving.
 
-- **Workers 1 and 2** do it themselves (`worker/src/provision.rs`, `open`).
-  On `OldReplica` they set the old directory aside as
-  `/data/prism-old-<unix>` and auto-join pod 0 again as new nodes.
+Pod 0 goes first. The others join through its new owner device: a member
+renews its credential, and fetches new reader keys, only at the node that
+issued it. A worker that joined through the old owner node (`71ab52f0…`)
+would stop renewing once that node is gone. It would also block on every
+key rotation, and an unlink rotates the keys (Rocky, until its fix #87
+ships in a beta).
+
 - **Pod 0** holds the owner's person, the database's only admin. It can't
   join through an invitation without losing that. Instead
   `prism-worker link-owner` links a new device to the owner's person while
   the v71 pod 0 still runs, and keeps it in `/data/prism-next`. On its next
-  start on beta.14, pod 0 sets its old replica aside and swaps the linked
-  one in. Without a linked replica, pod 0 refuses to start rather than
-  create a new database.
+  start on beta.14, pod 0 sets its old replica aside as
+  `/data/prism-old-<unix>` and swaps the linked one in. Without a linked
+  replica, pod 0 refuses to start rather than create a new database. A
+  swap that a stop cut short finishes on the next start.
+- **Workers 1 and 2** do it themselves (`worker/src/provision.rs`, `open`).
+  On `OldReplica` they set the old directory aside and auto-join pod 0, now
+  the new owner device, as new nodes.
 - **The phone and the Macs** show "This device's replica is from an older
   Rocky version …" until they get a new invitation. A new
   `rocky_provisioning` wipes the old directory and joins.
-- **Checkpoints**: after the migration, a rejoined worker's checkpoints are
-  not yet in the list a replica follows. Rocky reports them as
-  `UnlistedCheckpoint` and leaves the decision to the application. Pod 0
-  (the admin) approves those signed by a current member's device on every
-  status tick (`approve_member_checkpoints`, logged as
+- **App releases** (`/data/prism/android`) move back from the set-aside
+  directory once the new replica opens.
+- **Checkpoints**: Rocky reports a rejoined worker's checkpoints that the
+  replica's list doesn't hold yet as `UnlistedCheckpoint`, and leaves the
+  decision to the application. Pod 0 (the admin) approves those signed by
+  a current member's device on every status tick (logged as
   `approved members' checkpoints […]`). An unknown signer stays blocked.
 
-The old owner node (pod 0's v71 device) is never unlinked: after a new owner
-device unlinks the old owner node, Rocky beta.14 makes non-admin workers
-reject data (a Rocky bug, being fixed). It stays a dead device of the
-owner's person.
+Until Rocky #87 ships in a beta, nothing is unlinked: not the old owner
+node, not the dead workers. An unlink from the new owner device rotates the
+reader keys, and members whose issuer is gone can't fetch them.
 
-Rehearsed locally with real v71 and beta.14 workers, in the order below.
-Pod 1 rejoined, `link-owner` was approved on the v71 pod 0, pod 0 swapped
-(Importing blockers cleared within a minute, the Android files kept), and a
-fresh pod 2 joined. Host events written on any worker reached the other two.
+Rehearsed locally with real v71 and beta.14 workers in this order. Three v71
+workers ran first. `link-owner` was approved on the v71 pod 0, and the
+marker reached pod 1. Pod 0 swapped and kept its app releases. Then pods 2
+and 1 rejoined through the new owner device. Every member was kept, no
+replica had blockers, and host events written on each worker reached the
+other two.
 
 ## Before
 
 - Rocky's beta.14 chaos run passed.
-- The image with the members, unlink, link-requests and approve-link routes
-  (the release before this one) runs on all three workers. Pod 0 needs
+- The release before this one (#51, with the link-requests and
+  approve-link routes) runs on all three workers. Pod 0 needs
   `POST /v1/rocky/approve-link` while it is still on v71.
 - Tools for the steps below. From a host with `kubectl` access:
 
@@ -78,23 +88,15 @@ fresh pod 2 joined. Host events written on any worker reached the other two.
     (`sudo launchctl bootout system/org.nixos.prism-android-publish`; it
     runs every 6 hours and would publish this release's APK);
   - don't bump fleet's prism pin for the Macs.
-- Write down the current nodes (`GET /v1/rocky/members` on pod 0), so you
-  can tell which ones the migration replaces.
+- Write down the current members (`w 0 /v1/rocky/members`), so you can tell
+  which nodes the migration replaces.
 
-## 1. Workers 2 and 1 rejoin
+## 1. Merge
 
 Merge this release. It pins the beta.14 image, and the StatefulSet's
-`partition: 1` (`deploy/worker.yaml`) keeps pod 0 on its current image.
-The rolling update replaces pod 2, waits until it is ready, then pod 1.
-Each one logs:
-
-```
-prism-worker: This device's replica is from an older Rocky version (…); set it aside in /data/prism-old-<unix> and joining again
-prism-worker: auto-joined http://prism-worker-0.…:8080 as node <new node>, 1 peer(s)
-```
-
-It is ready once its import finishes (`/ready`, the startup probe allows an
-hour). Check `rocky status: … blockers []` in its log before you continue.
+`updateStrategy: OnDelete` (`deploy/worker.yaml`) means no pod restarts:
+each takes the new image only when you delete it. Check that the template
+has the new image and that all three pods still run the old one.
 
 ## 2. Link pod 0's new owner device
 
@@ -102,27 +104,28 @@ From here until pod 0 has swapped (step 3), don't invite, link or unlink
 anything on pod 0. Only its v71 replica would hold that change, and the
 member list the Job waits for is taken now.
 
-1. Get the contacts: pod 0's (the owner) and the new ones of pods 1 and 2:
+1. Get the contacts and the members: pod 0's contact (the owner), pods 1's
+   and 2's, and every person with a device:
 
    ```sh
    contact() { w "$1" /v1/rocky/contact | python3 -c 'import json,sys;print(json.load(sys.stdin)["contact"])'; }
-   people=$(w 0 /v1/rocky/members | python3 -c 'import json,sys;print(" ".join(m["person"] for m in json.load(sys.stdin)["members"]))')
+   people=$(w 0 /v1/rocky/members | python3 -c 'import json,sys;print(" ".join(m["person"] for m in json.load(sys.stdin)["members"] if m["devices"]))')
    kubectl -n monitoring create configmap prism-link-owner \
      --from-literal=owner="$(contact 0)" --from-literal=people="$people" \
      --from-literal=peer1="$(contact 1)" --from-literal=peer2="$(contact 2)"
    ```
 
-   `people` matters. Rocky keeps the members in a registry only admins
+   `people` matters. Rocky keeps the members in a registry that only admins
    read, and each member's row exists only on the admin that answered its
-   invitation. For the workers that rejoined in step 1, that is pod 0's
-   v71 replica, which the swap retires. So the Job keeps the new device
-   until it lists every one of these persons and has no blockers. Only then
-   does it add the other workers: they can't read the registry, and Rocky
-   beta.14 takes their empty answer for a complete one. Without this wait,
-   the rehearsal's new owner device listed no members at all.
+   invitation, here pod 0's v71 replica, which the swap retires. So the Job
+   keeps the new device until it lists every one of these persons and has
+   no blockers. Only then does it add the other workers: they can't read
+   the registry, and Rocky beta.14 takes their empty answer for a complete
+   one. Without this wait, the rehearsal's new owner device listed no
+   members at all.
 
-2. Start the Job with the beta.14 image (the StatefulSet's template already
-   has it; pod 0 runs the old one):
+2. Start the Job with the beta.14 image (the StatefulSet's template has it;
+   pod 0 runs the old one):
 
    ```sh
    digest=$(kubectl -n monitoring get sts prism-worker \
@@ -168,27 +171,38 @@ leader lease, then closes its replica. So writes after the marker can only
 come from pod 0's last moments. Rocky syncs them live, and anything it
 missed stays in the backup of pod 0's set-aside replica.
 
-Then remove the `updateStrategy` block from `deploy/worker.yaml` and merge. Pod 0
-restarts on beta.14 and logs:
+Then `kubectl -n monitoring delete pod prism-worker-0`. Pod 0 restarts on
+beta.14 and logs:
 
 ```
 prism-worker: This device's replica is from an older Rocky version (…); set it aside in /data/prism-old-<unix> and opened the linked owner replica
 ```
 
 Its node is now the linked device (`GET /v1/rocky/contact`). Resolve the
-marker with `mark 1 ok`. Pod 0 imports from pods 1 and 2: wait for `blockers []` and `/ready`. Then check that pod 0's
-`/v1/machines` shows recent host events, and that a worker answers the apps.
-Watch pod 0's log for `approved members' checkpoints` and for `UnlistedCheckpoint`
-blockers that stay.
+marker with `mark 1 ok`. Wait for `blockers []` in pod 0's log and for
+`/ready`, check that `w 0 /v1/rocky/members` lists everyone from your list,
+and back up pod 0's `prism-old-*`.
 
 If pod 0 refuses to start ("…prepare its new replica in /data/prism-next
 with `prism-worker link-owner`"), `/data/prism-next/prism-linked` is missing.
-Put the partition back and merge. Then delete pod 0
-(`kubectl -n monitoring delete pod prism-worker-0`), so that it comes back on
-the old image; the crash-looping pod would otherwise stay. Check its image,
-run step 2 again, then repeat this step.
+Pin the previous image again in `deploy/kustomization.yaml` and merge (no
+pod restarts under OnDelete). Then delete pod 0 so it comes back on v71, run
+step 2 again, pin the beta.14 image again, and repeat this step.
 
-## 4. Phone and Macs
+## 4. Workers 2 and 1 rejoin
+
+One at a time: `kubectl -n monitoring delete pod prism-worker-2`. It logs
+
+```
+prism-worker: This device's replica is from an older Rocky version (…); set it aside in /data/prism-old-<unix> and joining again
+prism-worker: auto-joined http://prism-worker-0.…:8080 as node <new node>, 1 peer(s)
+```
+
+and is ready once its import finishes (`/ready`; the startup probe allows an
+hour). Wait for `blockers []` in its log, back up its `prism-old-*`, then do
+the same with pod 1.
+
+## 5. Phone and Macs
 
 All three workers have new nodes, so every contact changed:
 
@@ -196,7 +210,8 @@ All three workers have new nodes, so every contact changed:
   `manifests/secrets`): the three new worker contacts.
 - fleet's `traits/prism/rocky-peers.nix` (Macs) and the phone's
   `rocky_peers`: the same contacts.
-- A new invitation per device from pod 0:
+- A new invitation per device from pod 0 (the new owner device; never from
+  the old one):
   `POST /v1/rocky/invite {"name": "<device>", "validForSeconds": 2592000}`.
   Store it in place of the device's provisioning in sops
   (`sops/prism-rocky.yaml` for the phone, `sops/prism/<host>.yaml`
@@ -210,19 +225,21 @@ All three workers have new nodes, so every contact changed:
 
 An invitation not redeemed within its validity has to be issued again.
 
-## 5. Afterwards
+## 6. Afterwards
 
+- Remove the `updateStrategy` block from `deploy/worker.yaml` and merge.
+  All pods run the template already, so nothing restarts.
 - Check that every worker's `SealRebootstrap` blockers clear (pods 1
   and 2 on their own, pod 0 after it approved the checkpoints), and how
   much CPU the `rocky-sdk` thread uses afterwards. Rocky asked for both.
-- Unlink the dead worker nodes (`POST /v1/rocky/unlink {"nodes": […]}` on
-  pod 0): those replaced before this migration (`a9eb0673…`,
-  `d9bd7b5b…`) and the v71 nodes of pods 1 and 2 (as of 2026-11-30:
-  `263b59e3…`, `2738f3c5…`; take the full IDs from the list you wrote down).
-  Never unlink the old owner node (`71ab52f0…`) until Rocky's owner-unlink
-  fix ships. Until then it is a dead device of the owner that still holds
-  every key on its volume: the set-aside `prism-old-*` directory on pod 0's
-  node and the backup. Keep those to root.
+- Once Rocky #87 is in a beta and Prism runs it, unlink the dead nodes
+  (`POST /v1/rocky/unlink {"nodes": […]}` on pod 0): the old owner node
+  (`71ab52f0…`), `a9eb0673…` and the v71 nodes of pods 1 and 2 (as of
+  2026-11-30: `263b59e3…`, `2738f3c5…`; take the full IDs from your list).
+  Not before: see the top of this page. Until then the old owner node is a
+  dead device that still holds every key on its volume: the set-aside
+  `prism-old-*` directory on pod 0's node and the backup. Keep those to
+  root.
 - Once everything has run for a few days, delete the `prism-old-*` and
   backup directories.
 

@@ -134,13 +134,11 @@ spec:
   serviceName: prism-worker
   replicas: 3
   podManagementPolicy: Parallel
-  # The Rocky v72 migration (docs/rocky-v72-migration.md): pods 2 and 1
-  # rejoin on the new image while pod 0 keeps the old one, until its new
-  # owner device is linked. Remove this once pod 0 may follow.
+  # The Rocky v72 migration (docs/rocky-v72-migration.md): a pod takes the
+  # new image only when it is deleted, pod 0 first, once its new owner
+  # device is linked, then pods 2 and 1. Remove this once all three run it.
   updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      partition: 1
+    type: OnDelete
   selector:
     matchLabels:
       app: prism-worker
