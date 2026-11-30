@@ -296,14 +296,32 @@ struct ProfilesView: View {
         .padding(.vertical, 10)
     }
 
-    private func entryKey(_ entry: PlacementEntry) -> String {
-        "\(entry.instanceId)|\(entry.model)"
+    /// Each entry's identity in the editor: its model (or profile) and which
+    /// occurrence of it this is. A row keeps it while it moves, so the drag
+    /// stays with the dragged entry rather than with its old position.
+    private func entryKeys(_ entries: [PlacementEntry]) -> [String] {
+        var seen: [String: Int] = [:]
+        return entries.map { entry in
+            let base = "\(entry.instanceId)|\(entry.model)"
+            let occurrence = seen[base, default: 0]
+            seen[base] = occurrence + 1
+            return "\(base)#\(occurrence)"
+        }
+    }
+
+    private struct VisibleEntry {
+        let position: Int
+        let index: Int
+        let key: String
     }
 
     private func editor(_ placement: Placement) -> some View {
-        let indices = (draft?.entries ?? []).enumerated().compactMap { index, entry in
+        let entries = draft?.entries ?? []
+        let keys = entryKeys(entries)
+        let indices = entries.enumerated().compactMap { index, entry in
             isVisible(entry, in: placement.models) ? index : nil
         }
+        let rows = indices.enumerated().map { VisibleEntry(position: $0.offset, index: $0.element, key: keys[$0.element]) }
         let headerTitle = draft?.original.map { "Edit \($0.displayLabel)" } ?? "New Profile"
         return PopoutScrollView {
             VStack(alignment: .leading, spacing: 0) {
@@ -327,19 +345,17 @@ struct ProfilesView: View {
                             .padding(.vertical, 6)
                     } else {
                         VStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(indices.enumerated()), id: \.element) { position, index in
-                                if let entries = draft?.entries, entries.indices.contains(index) {
-                                    let key = entryKey(entries[index])
-                                    let dragging = draggedEntryKey == key
-                                    entryRow(position, indices: indices, placement: placement, dragging: dragging, key: key)
-                                        .background {
-                                            Color.clear.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
-                                                if h > 0 { entryRowHeights[key] = h }
-                                            }
+                            ForEach(rows, id: \.key) { row in
+                                let key = row.key
+                                let dragging = draggedEntryKey == key
+                                entryRow(row.position, indices: indices, placement: placement, dragging: dragging, key: key)
+                                    .background {
+                                        Color.clear.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                                            if h > 0 { entryRowHeights[key] = h }
                                         }
-                                        .offset(y: dragging ? entryDragOffset : 0)
-                                        .zIndex(dragging ? 1 : 0)
-                                }
+                                    }
+                                    .offset(y: dragging ? entryDragOffset : 0)
+                                    .zIndex(dragging ? 1 : 0)
                             }
                         }
                         .coordinateSpace(name: "profileEntries")
@@ -428,17 +444,18 @@ struct ProfilesView: View {
                     entryDragBaseY = value.startLocation.y
                 }
                 guard draggedEntryKey == key, let entries = draft?.entries else { return }
+                var keys = entryKeys(entries)
                 let visibleIndices = entries.enumerated().compactMap { idx, entry in
                     isVisible(entry, in: placement.models) ? idx : nil
                 }
-                guard var pos = visibleIndices.firstIndex(where: { entryKey(entries[$0]) == key }) else { return }
+                guard var pos = visibleIndices.firstIndex(where: { keys[$0] == key }) else { return }
                 var offset = value.location.y - entryDragBaseY
                 while pos < visibleIndices.count - 1 {
-                    let nextEntry = entries[visibleIndices[pos + 1]]
-                    let nextHeight = entryRowHeights[entryKey(nextEntry)] ?? 46
+                    let nextHeight = entryRowHeights[keys[visibleIndices[pos + 1]]] ?? 46
                     guard offset > nextHeight * 0.55 else { break }
                     let from = visibleIndices[pos]
                     let to = visibleIndices[pos + 1]
+                    keys.swapAt(from, to)
                     withAnimation(.snappy(duration: 0.18, extraBounce: 0)) {
                         self.draft?.entries.swapAt(from, to)
                     }
@@ -447,11 +464,11 @@ struct ProfilesView: View {
                     pos += 1
                 }
                 while pos > 0 {
-                    let prevEntry = entries[visibleIndices[pos - 1]]
-                    let prevHeight = entryRowHeights[entryKey(prevEntry)] ?? 46
+                    let prevHeight = entryRowHeights[keys[visibleIndices[pos - 1]]] ?? 46
                     guard offset < -prevHeight * 0.55 else { break }
                     let from = visibleIndices[pos]
                     let to = visibleIndices[pos - 1]
+                    keys.swapAt(from, to)
                     withAnimation(.snappy(duration: 0.18, extraBounce: 0)) {
                         self.draft?.entries.swapAt(from, to)
                     }
@@ -478,63 +495,68 @@ struct ProfilesView: View {
             let levels = entry.isProfileReference ? [] : placement.models.first {
                 $0.instanceId == entry.instanceId && $0.model == entry.model
             }?.reasoning?.levels ?? []
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 8) {
-                    DragHandle(dragging: dragging)
-                        .gesture(entryDragGesture(for: key, placement: placement))
-                        .accessibilityLabel("Reorder \(entry.displayLabel)")
-                        .help("Drag to reorder")
-                    Toggle(isOn: Binding(get: { entry.enabled }, set: { enabled in
-                        update(index, enabled: enabled)
-                    })) {
-                        if entry.isProfileReference {
-                            // Another profile, used whole: its enabled models rank here, in its order.
-                            Label {
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text("Profile · \(placement.profiles.first { $0.id == entry.model }?.displayLabel ?? entry.displayLabel)")
-                                        .font(.callout.weight(.medium))
-                                    if !entry.reason.isEmpty {
-                                        Text(entry.reason).font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        DragHandle(dragging: dragging)
+                            .gesture(entryDragGesture(for: key, placement: placement))
+                            .accessibilityLabel("Reorder \(entry.displayLabel)")
+                            .help("Drag to reorder")
+                        Toggle(isOn: Binding(get: { entry.enabled }, set: { enabled in
+                            update(index, enabled: enabled)
+                        })) {
+                            if entry.isProfileReference {
+                                // Another profile, used whole: its enabled models rank here, in its order.
+                                Label {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text("Profile · \(placement.profiles.first { $0.id == entry.model }?.displayLabel ?? entry.displayLabel)")
+                                            .font(.callout.weight(.medium))
+                                        if !entry.reason.isEmpty {
+                                            Text(entry.reason).font(.caption).foregroundStyle(.secondary)
+                                        }
                                     }
+                                } icon: {
+                                    Image(systemName: "square.stack.3d.up").foregroundStyle(.tint)
                                 }
-                            } icon: {
-                                Image(systemName: "square.stack.3d.up").foregroundStyle(.tint)
-                            }
-                        } else {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(entry.displayLabel).font(.callout.weight(.medium))
-                                Text(entry.displayProvider).font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(entry.displayLabel).font(.callout.weight(.medium))
+                                    Text(entry.displayProvider).font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                         }
-                    }
-                    .toggleStyle(.checkbox)
-                    Spacer(minLength: 4)
-                    Button(entry.isProfileReference ? "Remove profile" : "Remove model", systemImage: "minus.circle") {
-                        self.draft?.entries.remove(at: index)
-                        saveDraft()
-                    }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.borderless)
-                    .help(entry.isProfileReference ? "Remove profile" : "Remove model")
-                }
-                if !entry.isProfileReference && (!levels.isEmpty || !entry.reasoning.isEmpty) {
-                    Picker("Reasoning", selection: Binding(get: { entry.reasoning }, set: { update(index, reasoning: $0) })) {
-                        Text("Default").tag("")
-                        if !entry.reasoning.isEmpty && !levels.contains(entry.reasoning) {
-                            Text(entry.reasoning).tag(entry.reasoning)
+                        .toggleStyle(.checkbox)
+                        Spacer(minLength: 4)
+                        Button(entry.isProfileReference ? "Remove profile" : "Remove model", systemImage: "minus.circle") {
+                            self.draft?.entries.remove(at: index)
+                            saveDraft()
                         }
-                        ForEach(levels.filter { !$0.isEmpty }, id: \.self) { Text($0).tag($0) }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                        .help(entry.isProfileReference ? "Remove profile" : "Remove model")
                     }
-                    .padding(.leading, 22)
+                    if !entry.isProfileReference && (!levels.isEmpty || !entry.reasoning.isEmpty) {
+                        Picker("Reasoning", selection: Binding(get: { entry.reasoning }, set: { update(index, reasoning: $0) })) {
+                            Text("Default").tag("")
+                            if !entry.reasoning.isEmpty && !levels.contains(entry.reasoning) {
+                                Text(entry.reasoning).tag(entry.reasoning)
+                            }
+                            ForEach(levels.filter { !$0.isEmpty }, id: \.self) { Text($0).tag($0) }
+                        }
+                        .padding(.leading, 22)
+                    }
                 }
+                .padding(.vertical, 8)
+                // The lifted row hides its separator but keeps its space.
                 Divider()
-                    .padding(.top, 3)
+                    .opacity(dragging ? 0 : 1)
             }
-            .padding(.vertical, 4)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                // The lifted row spans the popout, past the editor's 14 pt padding.
+                Rectangle()
                     .fill(dragging ? Color(nsColor: .controlBackgroundColor).opacity(0.95) : .clear)
                     .shadow(color: dragging ? Color.black.opacity(0.18) : .clear, radius: 4, y: 2)
+                    .padding(.horizontal, -14)
             )
             .contextMenu {
                 Button("Move Up") {
