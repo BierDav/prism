@@ -104,6 +104,11 @@ Resilience
 | Where builds and Spaces run | Dev hosts, not the cluster: a boundary between development and deployment. |
 | Standby CLIProxy | Unknown. Research first: how CLIProxy stores credentials and whether refresh tokens rotate (two refreshers can log each other out). |
 | Home of the platform | Prism. |
+| The phone | A dev host too: a proot Nix container in the Prism app with T3 headless and Claude Code, Prism's phone tools as `prism-tool` commands (measured in the thread "Lightweight NixOS agent container impact"). A task starts on the device that started it and moves to a proper dev host for builds. |
+| Quick questions ("weather tomorrow") | Must get faster than today's Koog assistant, not slower, without a second agent stack. |
+| Model access during a cluster outage | Must last days, so token refresh has to work without the cluster. |
+| Sync during a cluster outage | Rocky as a mesh over NetBird between all devices is fine. |
+| Every dev host holds a full replica, including all T3 tokens | Acceptable. |
 
 ## Today (Prism `main` at 3c08968) and what that already covers
 
