@@ -143,7 +143,10 @@ object PrismPush {
             relay.status.collect {
                 if (it.connected) {
                     changed()
-                    launch(Dispatchers.IO) { Ringer.ensureAccess(c) }
+                    launch(Dispatchers.IO) {
+                        Ringer.ensureAccess(c)
+                        PrismNotificationListener.ensureAccess(c)
+                    }
                     if (PrismApi.wanted(c)) {
                         Approver.load(c)
                         syncQuestions(c)

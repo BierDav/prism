@@ -237,7 +237,23 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Keeps a connection to a self-hosted push server (ntfy) for Prism's alerts and agent questions" />
+                android:value="Keeps a connection to a self-hosted push server (ntfy) for Prism's alerts and agent questions, and keeps Prism's assistant running while it answers the owner's watch or a follow-up with no screen" />
+        </service>
+
+        <!-- Other apps' media sessions and VoIP call notifications, nothing else
+             (PrismNotificationListener.kt). Prism's shell allows it:
+             `cmd notification allow_listener`. -->
+        <service
+            android:name=".PrismNotificationListener"
+            android:exported="true"
+            android:label="Prism calls and media"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.notification.default_filter_types"
+                android:value="ongoing|alerting" />
         </service>
 
         <service

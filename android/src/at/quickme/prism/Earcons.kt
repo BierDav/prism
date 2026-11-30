@@ -9,6 +9,10 @@
 //   mic (#playA11yMicCloseEarcon picks _mic_off on a headphone route). A hold
 //   on Pixel Buds opens the mic with the buds' own chime, and the phone plays
 //   nothing over it (VoiceInput's chimed, BudsAssistant.kt).
+// - Headphones are what sits on the owner's ears (AudioOut.onEars). A
+//   Bluetooth speaker or a car plays A2DP too, but is heard like the phone,
+//   so it gets the phone's sounds; AudioContext tells them apart by their
+//   Bluetooth class.
 //
 // Without the Google app (or with sounds it no longer has) Prism stays silent.
 
@@ -17,15 +21,13 @@ package at.quickme.prism
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
-import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaPlayer
-import android.os.Build
 import android.util.Log
 
 private const val GOOGLE = "com.google.android.googlequicksearchbox"
 
-internal class Earcons(context: Context) {
+internal class Earcons(private val context: Context) {
     private val audio = context.getSystemService(AudioManager::class.java)
     private val google: Context? = try {
         context.createPackageContext(GOOGLE, 0)
@@ -44,15 +46,8 @@ internal class Earcons(context: Context) {
 
     fun thinking() = play("thinking")
 
-    /** Where the assistant's sound goes now: headphones (Bluetooth, wired, USB) or the phone. */
-    private fun headphones(): Boolean {
-        val devices = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            audio.getAudioDevicesForAttributes(attributes).map { it.type }
-        } else {
-            audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }
-        }
-        return devices.any { it in HEADPHONES }
-    }
+    /** Whether the assistant's sound goes to something on the owner's ears (not a speaker, a car or the phone). */
+    private fun headphones(): Boolean = AudioContext.assistantOut(context).onEars
 
     private fun play(name: String) {
         val google = google ?: return
@@ -81,14 +76,5 @@ internal class Earcons(context: Context) {
     private companion object {
         /** Process-wide: the mic's closing sound often outlives the overlay that played it. Main thread only. */
         val playing = mutableSetOf<MediaPlayer>()
-
-        val HEADPHONES = setOf(
-            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-            AudioDeviceInfo.TYPE_BLE_HEADSET,
-            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-            AudioDeviceInfo.TYPE_WIRED_HEADSET,
-            AudioDeviceInfo.TYPE_USB_HEADSET,
-        )
     }
 }

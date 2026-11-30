@@ -1,0 +1,226 @@
+// The phone's calls and audio as the assistant needs to know them, kept
+// current for the whole process: whether the owner is on a call and where
+// they hear it, whether one rings, whether the call is on the Mac, and where
+// Prism's own sound goes. It follows
+//
+// - the call state: the PHONE_STATE broadcast (every SIM; a TelephonyCallback
+//   sees one), and TelecomManager.isInCall, which knows VoIP apps' own
+//   (self-managed) calls too;
+// - the audio mode (addOnModeChangedListener): in call, in communication,
+//   ringtone, call screening, call redirect (the Mac's bridge, Calls.kt);
+// - the communication device (its listener): earpiece, speaker, a headset, a
+//   watch or a car, told apart by their Bluetooth class;
+// - whether some app plays or records a voice-communication stream, which is
+//   what tells a VoIP call from a mode an app forgot to reset;
+// - VoIP apps' call notifications (PrismNotificationListener), for their names;
+// - Prism's own output (USAGE_ASSISTANT's devices, the device callback, and
+//   ACTION_AUDIO_BECOMING_NOISY).
+//
+// What it all means is core/AudioState.kt's, tested on a JVM. The call state
+// takes READ_PHONE_STATE and the Bluetooth class BLUETOOTH_CONNECT, both of
+// which the Device Owner grants itself (Dpc.setUp); without them the state
+// knows less, never more.
+
+package at.quickme.prism
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
+import android.media.AudioRecordingConfiguration
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.telecom.TelecomManager
+import android.telephony.TelephonyManager
+import android.util.Log
+import at.quickme.prism.core.AudioInputs
+import at.quickme.prism.core.AudioOut
+import at.quickme.prism.core.AudioState
+import at.quickme.prism.core.CallNotice
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+object AudioContext {
+    private const val TAG = "PrismAudio"
+
+    /** What Prism's own sound is: the assistant's earcons, and the attributes it takes audio focus with. */
+    val ASSISTANT: AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+
+    private val current = MutableStateFlow(AudioState())
+
+    /** The state as last seen; [now] reads it fresh. */
+    val state: StateFlow<AudioState> = current.asStateFlow()
+
+    private var app: Context? = null // guarded by this
+    private var phoneStateFollowed = false // guarded by this
+    private val main = Handler(Looper.getMainLooper())
+
+    /** VoIP apps' call notifications by their key, from PrismNotificationListener. */
+    private val notices = LinkedHashMap<String, CallNotice>() // guarded by notices
+
+    /** The state now, read fresh from Android (and kept for [state]). Any thread. */
+    @JvmStatic
+    fun now(c: Context): AudioState {
+        start(c)
+        return refresh(c.applicationContext)
+    }
+
+    /**
+     * Starts following the calls and the audio; once per process, again for
+     * the call state once READ_PHONE_STATE is granted.
+     */
+    @JvmStatic
+    @Synchronized
+    fun start(c: Context) {
+        val a = c.applicationContext
+        if (app == null) {
+            app = a
+            val audio = a.getSystemService(AudioManager::class.java)
+            val executor = a.mainExecutor
+            audio.addOnModeChangedListener(executor) { refresh(a) }
+            audio.addOnCommunicationDeviceChangedListener(executor) { refresh(a) }
+            audio.registerAudioDeviceCallback(object : AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) { refresh(a) }
+                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) { refresh(a) }
+            }, main)
+            audio.registerAudioPlaybackCallback(object : AudioManager.AudioPlaybackCallback() {
+                override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) { refresh(a) }
+            }, main)
+            audio.registerAudioRecordingCallback(object : AudioManager.AudioRecordingCallback() {
+                override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) { refresh(a) }
+            }, main)
+            a.registerReceiver(object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) { refresh(a) }
+            }, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), Context.RECEIVER_EXPORTED)
+        }
+        if (!phoneStateFollowed && a.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED) {
+            phoneStateFollowed = true
+            a.registerReceiver(object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) { refresh(a) }
+            }, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED), Context.RECEIVER_EXPORTED)
+        }
+    }
+
+    /** The notification under [key] is a call app's call notification ([notice]), or isn't (null: not a call, or gone). */
+    internal fun notice(c: Context, key: String, notice: CallNotice?) {
+        val changed = synchronized(notices) {
+            if (notice == null) notices.remove(key) != null else notices.put(key, notice) != notice
+        }
+        if (changed) refresh(c.applicationContext)
+    }
+
+    /** The notification listener disconnected: what it saw is no longer known. */
+    internal fun forgetNotices(c: Context) {
+        synchronized(notices) { notices.clear() }
+        refresh(c.applicationContext)
+    }
+
+    private fun refresh(a: Context): AudioState {
+        val next = try {
+            AudioState.of(inputs(a))
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "reading the audio state: $e")
+            current.value
+        }
+        val was = current.value
+        current.value = next
+        if (next.call != was.call || next.where != was.where) Log.i(TAG, "call: ${next.call} ${next.where ?: ""} ${next.app ?: ""}".trim())
+        return next
+    }
+
+    private fun inputs(a: Context): AudioInputs {
+        val audio = a.getSystemService(AudioManager::class.java)
+        val voice = audio.activePlaybackConfigurations.any { it.audioAttributes.usage == AudioAttributes.USAGE_VOICE_COMMUNICATION } ||
+            audio.activeRecordingConfigurations.any { it.clientAudioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION }
+        val notice = synchronized(notices) { notices.values.lastOrNull { it.incoming } ?: notices.values.lastOrNull() }
+        return AudioInputs(
+            callState = callState(a),
+            telecomInCall = telecomInCall(a),
+            mode = audio.mode,
+            communicationDevice = audio.communicationDevice?.let { kind(a, it) },
+            voiceStreamActive = voice,
+            callNotification = notice,
+            assistantOut = assistantOut(a, audio),
+        )
+    }
+
+    @Suppress("DEPRECATION") // getCallState covers every SIM; the per-subscription one only its own
+    private fun callState(a: Context): Int {
+        if (a.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) return AudioState.CALL_STATE_IDLE
+        return try {
+            a.getSystemService(TelephonyManager::class.java)?.callState ?: AudioState.CALL_STATE_IDLE
+        } catch (e: SecurityException) {
+            AudioState.CALL_STATE_IDLE
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun telecomInCall(a: Context): Boolean = try {
+        a.getSystemService(TelecomManager::class.java)?.isInCall == true
+    } catch (e: SecurityException) {
+        false
+    }
+
+    /** Where Prism's own sound goes now (the earcons': Earcons.kt). Any thread. */
+    @JvmStatic
+    fun assistantOut(c: Context): AudioOut {
+        val a = c.applicationContext
+        return assistantOut(a, a.getSystemService(AudioManager::class.java))
+    }
+
+    /** Where Prism's own sound goes now: the first device Android routes the assistant's usage to. */
+    private fun assistantOut(a: Context, audio: AudioManager): AudioOut {
+        val devices = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            audio.getAudioDevicesForAttributes(ASSISTANT)
+        } else {
+            audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
+        }
+        return devices.map { kind(a, it) }.let { kinds ->
+            kinds.firstOrNull { it != AudioOut.SPEAKER && it != AudioOut.EARPIECE && it != AudioOut.OTHER } ?: kinds.firstOrNull() ?: AudioOut.SPEAKER
+        }
+    }
+
+    /** What kind of device [d] is; a Bluetooth one by its class (a car, a watch, a speaker, or a headset). */
+    @JvmStatic
+    fun kind(a: Context, d: AudioDeviceInfo): AudioOut = when (d.type) {
+        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> AudioOut.EARPIECE
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE -> AudioOut.SPEAKER
+        AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET,
+        AudioDeviceInfo.TYPE_HEARING_AID -> AudioOut.HEADSET
+        AudioDeviceInfo.TYPE_BLE_SPEAKER -> AudioOut.BT_SPEAKER
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET ->
+            AudioOut.bluetooth(bluetoothClass(a, d))
+        AudioDeviceInfo.TYPE_BUS -> AudioOut.CAR
+        else -> AudioOut.OTHER
+    }
+
+    /** The Bluetooth class of the bonded device behind [d], by its address (or, anonymized, its name); null when unknown. */
+    @SuppressLint("MissingPermission")
+    private fun bluetoothClass(a: Context, d: AudioDeviceInfo): Int? {
+        if (a.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) return null
+        return try {
+            val bonded = a.getSystemService(BluetoothManager::class.java)?.adapter?.bondedDevices ?: return null
+            val name = d.productName?.toString()
+            val device = bonded.firstOrNull { it.address.equals(d.address, ignoreCase = true) }
+                ?: bonded.firstOrNull { name != null && it.name == name }
+            device?.bluetoothClass?.deviceClass
+        } catch (e: SecurityException) {
+            null
+        }
+    }
+}

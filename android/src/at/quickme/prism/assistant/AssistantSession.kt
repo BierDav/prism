@@ -26,10 +26,12 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import at.quickme.prism.AudioContext
 import at.quickme.prism.PrismApi
 import at.quickme.prism.Settings
 import at.quickme.prism.T3Activity
 import at.quickme.prism.assistant.a2ui.SurfaceHost
+import at.quickme.prism.assistant.core.OwnerTap
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.UiAction
 import at.quickme.prism.assistant.core.UiActions
@@ -126,12 +128,17 @@ class AssistantSession(
     private val matrix get() = PhoneIndex.matrixClient(app)
     private var matrixClient: MatrixClient? = null
 
-    /** The harness for a turn, asking [model] (AssistantModel); [background]: a met wait's turn (Waiter), no one looking. */
-    private fun harness(model: String, background: Boolean = false): Harness {
+    /**
+     * The harness for a turn, asking [model] (AssistantModel); [background]: a
+     * met wait's turn (Waiter), no one looking; [tap]: the owner's tap on a
+     * surface that started the turn, which may confirm one action during a
+     * call (CallGuard).
+     */
+    private fun harness(model: String, background: Boolean = false, tap: OwnerTap? = null): Harness {
         val m = matrix.also { matrixClient = it }
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
-            tools = phoneTools(context, capture) + matrixTools(m) + mailTools(app) + t3Tools(app) + webTools(app) +
+            tools = phoneTools(context, capture, TurnGuard.turn(tap)) + matrixTools(m) + mailTools(app) + t3Tools(app) + webTools(app) +
                 waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app) + browserTools(app) { context } + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null }),
             systemPrompt = {
                 SystemPrompt.build(
@@ -143,6 +150,7 @@ class AssistantSession(
                         matrix = m.configured,
                         followedAgent = followed(),
                         background = background,
+                        call = AudioContext.now(app).describe(),
                     ),
                 )
             },
@@ -156,7 +164,15 @@ class AssistantSession(
      * transcript says why). [background]: a met wait continues the
      * conversation (Waiter), with no screen.
      */
-    suspend fun send(text: String, attachments: List<AssistAttachment> = emptyList(), shown: String? = null, background: Boolean = false) {
+    suspend fun send(text: String, attachments: List<AssistAttachment> = emptyList(), shown: String? = null, background: Boolean = false) =
+        send(text, attachments, shown, background, tap = null)
+
+    /**
+     * [send], for a turn the owner's [tap] on a surface started ([act]): only
+     * here does a turn carry one, so nothing typed, spoken or said by a tool
+     * stands in for it.
+     */
+    private suspend fun send(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?) {
         if (running) return
         running = true
         turn = currentCoroutineContext()[Job]
@@ -185,7 +201,7 @@ class AssistantSession(
             return
         }
         val note = notes.take()
-        val harness = harness(model, background)
+        val harness = harness(model, background, tap)
         try {
             // An action on a surface names nothing new; the owner's own words may.
             val found = if (shown == null) runCatching { PhoneIndex.found(app, text) }.getOrNull() else null
@@ -340,7 +356,8 @@ class AssistantSession(
         val card = transcript.card(entryId) as? SettingCard ?: return "That card is gone."
         if (card.on == on) return null
         val (name, args) = Toggles.call(card, on) ?: return "This switch can't be changed from here."
-        val tool = phoneTools(context, capture).firstOrNull { it.name == name } ?: return "This switch can't be changed from here."
+        // The owner's own hand: nothing to confirm.
+        val tool = phoneTools(context, capture, TurnGuard.BY_HAND).firstOrNull { it.name == name } ?: return "This switch can't be changed from here."
         val mine = conversationId
         return try {
             val output = tool.run(Args(args))
@@ -376,7 +393,7 @@ class AssistantSession(
             is UiActions.Route.Turn -> {
                 if (running) return "Prism is still answering; try again in a moment."
                 if (!configured) return "The assistant isn't set up on this phone."
-                actionScope.launch { send(r.prompt, shown = r.shown) }
+                actionScope.launch { send(r.prompt, emptyList(), r.shown, background = false, tap = OwnerTap.of(action)) }
                 null
             }
             is UiActions.Route.Local -> local(entryId, r)
@@ -400,7 +417,8 @@ class AssistantSession(
                 UiActions.EDIT -> edit(entryId, text("text") ?: return "The message is empty.")
                 UiActions.CALL -> {
                     val number = text("number") ?: return "No number to call."
-                    val tool = phoneTools(context, capture).first { it.name == Tools.CALL }
+                    // The owner tapped the card's call button: their own hand, during a call too.
+                    val tool = phoneTools(context, capture, TurnGuard.BY_HAND).first { it.name == Tools.CALL }
                     val out = tool.run(Args(JsonObject(mapOf("to" to JsonPrimitive(number)))))
                     did(Tools.CALL, "Calling ${text("name") ?: number}", out.text)
                     null

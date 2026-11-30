@@ -306,9 +306,12 @@ class AssistActivity : ComponentActivity(), OverlayWindow {
         val interactive = getSystemService(android.os.PowerManager::class.java)?.isInteractive != false
         // The assistant's browser in front (browser_show): the overlay waits under it, its turn going on.
         if (!awaitingResult && !Browser.shown && !isChangingConfigurations && interactive) close()
+        // Out of sight, Prism neither listens nor keeps the owner's music paused.
+        AssistFocus.release()
     }
 
     override fun onDestroy() {
+        AssistFocus.release()
         session?.detach(this)
         super.onDestroy()
     }
@@ -515,7 +518,18 @@ private fun Assist(
     val voice = remember { VoiceInput(context) }
     var editVoice by remember { mutableStateOf(false) }
     DisposableEffect(voice) { onDispose { voice.cancel() } }
-    var sendError by remember { mutableStateOf<String?>(null) }
+    // On a call, or while one rings, the overlay doesn't listen as it opens
+    // (AudioContext.kt): it opens for typing and says why.
+    val callLine = remember { AudioContext.now(context).voiceOff() }
+    var sendError by remember { mutableStateOf(callLine) }
+    // Audio focus from the mic opening to the end of the turn the voice
+    // started (AssistFocus.kt): let go once neither listens nor runs, and as
+    // the overlay goes.
+    var voiceTurn by remember { mutableStateOf(false) }
+    LaunchedEffect(voice) {
+        androidx.compose.runtime.snapshotFlow { voice.active || voiceTurn }.collect { if (!it) AssistFocus.release() }
+    }
+    DisposableEffect(voice) { onDispose { AssistFocus.release() } }
     var previous by remember { mutableStateOf<AssistantRequest?>(null) }
     // The on-device assistant (assistant/): it answers and acts on the phone,
     // and hands computer work to a T3 agent, which the overlay then follows.
@@ -562,7 +576,7 @@ private fun Assist(
         }
     }
     // Whether the card that appears next takes the focus (and the keyboard).
-    var focusCard by remember { mutableStateOf(false) }
+    var focusCard by remember { mutableStateOf(callLine != null) }
     // What the mic hears goes into the field (it was started with the keyboard up).
     var voiceInline by remember { mutableStateOf(false) }
     // The card came back from the full screen (it doesn't appear again).
@@ -988,15 +1002,21 @@ private fun Assist(
             view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
             // Gemini's sound as a spoken request goes out.
             if (spoken != null) voice.earcons.thinking()
+            val spokenTurn = spoken != null
+            if (spokenTurn) voiceTurn = true
             scope.launch {
-                if (!unlock()) {
-                    sendError = "Unlock the phone to send."
-                    return@launch
+                try {
+                    if (!unlock()) {
+                        sendError = "Unlock the phone to send."
+                        return@launch
+                    }
+                    memory.clearDraft()
+                    text = ""
+                    attached.removeAll { it.attachment in files }
+                    session.send(request, files)
+                } finally {
+                    if (spokenTurn) voiceTurn = false
                 }
-                memory.clearDraft()
-                text = ""
-                attached.removeAll { it.attachment in files }
-                session.send(request, files)
             }
             return
         }
@@ -1064,7 +1084,10 @@ private fun Assist(
         // The owner speaks: the assistant stops reading aloud.
         Speaker.stop()
         session.warm()
+        // Music pauses while the owner speaks; another app taking focus stops the listening.
+        AssistFocus.take(context) { voice.cancel() }
         voice.start(::heard, onNothing, chimed = onNothing != null)
+        if (!voice.active) AssistFocus.release()
     }
 
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -1094,14 +1117,15 @@ private fun Assist(
     // Opened by a hold on Pixel Buds, which chimed for the mic themselves:
     // if nothing is said, the overlay goes, as Gemini does on headphones.
     LaunchedEffect(Unit) {
-        if (text.isEmpty() && voice.permitted()) startListening(if (fromBuds) ::close else null)
+        if (callLine == null && text.isEmpty() && voice.permitted()) startListening(if (fromBuds) ::close else null)
     }
 
     // Opened by a hold on Pixel Buds: the answers are read aloud as they
     // come (Speaker.kt), an opening sentence and then the answer after the
     // tools. Never when the power button opened it; there the speaker button
-    // under an answer reads it.
-    if (fromBuds) {
+    // under an answer reads it. Nor during a call (CallGuard.kt): it would
+    // sound into the call.
+    if (fromBuds && callLine == null) {
         val read = remember(session) {
             session.transcript.entries.filterIsInstance<at.quickme.prism.assistant.core.Entry.Answer>().mapTo(HashSet()) { it.id }
         }
