@@ -48,6 +48,7 @@ object WatchSide {
     private const val TAG = "PrismWatch"
     private const val PREFS = "watch"
     private const val INBOX_KEY = "inbox"
+    private const val AGENTS_KEY = "agents"
 
     const val CHANNEL_APPROVALS = "watch-approvals"
     const val CHANNEL_QUESTIONS = "watch-questions"
@@ -62,6 +63,11 @@ object WatchSide {
     /** What waits on the phone, as it last told the watch. */
     val inbox: StateFlow<Inbox> get() = inboxState
 
+    private val agentsState = MutableStateFlow(AgentList())
+
+    /** The server's agents, as the phone last told the watch. */
+    val agents: StateFlow<AgentList> get() = agentsState
+
     private val assist = MutableSharedFlow<AssistUpdate>(extraBufferCapacity = 16)
 
     /** The phone's assistant at work for the watch (WatchAssistActivity). */
@@ -73,6 +79,7 @@ object WatchSide {
     val voiceEvents: SharedFlow<VoiceEvent> get() = voice
 
     private val waiting = ConcurrentHashMap<String, CompletableDeferred<Result>>()
+    private val agentReplies = ConcurrentHashMap<String, CompletableDeferred<AgentReply>>()
     @Volatile private var metricsReply: CompletableDeferred<MetricsResult>? = null
     @Volatile private var started = false
 
@@ -116,11 +123,12 @@ object WatchSide {
     private fun prefs(c: Context) = c.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     private fun load(c: Context) {
-        val json = prefs(c).getString(INBOX_KEY, null) ?: return
+        val prefs = prefs(c)
         try {
-            inboxState.value = WireJson.decodeFromString(Inbox.serializer(), json)
+            prefs.getString(INBOX_KEY, null)?.let { inboxState.value = WireJson.decodeFromString(Inbox.serializer(), it) }
+            prefs.getString(AGENTS_KEY, null)?.let { agentsState.value = WireJson.decodeFromString(AgentList.serializer(), it) }
         } catch (e: IllegalArgumentException) {
-            Log.w(TAG, "the stored inbox doesn't parse: ${e.message}")
+            Log.w(TAG, "what the phone told before doesn't parse: ${e.message}")
         }
     }
 
@@ -137,6 +145,7 @@ object WatchSide {
             when (item.uri.path) {
                 Watch.INBOX -> received(app, String(data))
                 Watch.SETTINGS -> settings(app, String(data))
+                Watch.AGENTS -> agentsReceived(app, String(data))
             }
         }
     }
@@ -152,6 +161,17 @@ object WatchSide {
         val before = inboxState.value
         inboxState.value = inbox
         notifications(app, before, inbox)
+    }
+
+    private fun agentsReceived(app: Context, json: String) {
+        val list = try {
+            WireJson.decodeFromString(AgentList.serializer(), json)
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "the phone's agents don't parse: ${e.message}")
+            return
+        }
+        prefs(app).edit().putString(AGENTS_KEY, json).apply()
+        agentsState.value = list
     }
 
     private fun settings(app: Context, json: String) {
@@ -183,6 +203,10 @@ object WatchSide {
                     val r = WireJson.decodeFromString(Result.serializer(), text)
                     waiting.remove(r.id)?.complete(r)
                 }
+                Watch.AGENT_RESULT -> {
+                    val r = WireJson.decodeFromString(AgentReply.serializer(), text)
+                    agentReplies.remove(r.id)?.complete(r)
+                }
                 Watch.ASSIST_UPDATE -> assist.tryEmit(WireJson.decodeFromString(AssistUpdate.serializer(), text))
                 Watch.VOICE_EVENT -> voice.tryEmit(WireJson.decodeFromString(VoiceEvent.serializer(), text))
                 Watch.METRICS_RESULT -> metricsReply?.complete(WireJson.decodeFromString(MetricsResult.serializer(), text))
@@ -193,6 +217,12 @@ object WatchSide {
     }
 
     // --- To the phone ---
+
+    /** Asks the phone to write the inbox and the agents again (a screen of them opened). */
+    fun sync(c: Context) {
+        val app = c.applicationContext
+        scope.launch { send(app, Watch.SYNC, ByteArray(0)) }
+    }
 
     /** The phone this watch is paired with, when it is connected (Bluetooth, or Wi-Fi through the cloud). */
     suspend fun phone(c: Context): String? = try {
@@ -229,6 +259,32 @@ object WatchSide {
             return r.error
         } finally {
             waiting.remove(id, reply)
+        }
+    }
+
+    /**
+     * Asks the phone about agent [agent]: [action] `activity`, `send` ([text])
+     * or `stop`. The reply's error says what went wrong, the phone's or the
+     * workers'.
+     */
+    suspend fun agent(c: Context, agent: String, action: String, text: String = ""): AgentReply {
+        val id = java.util.UUID.randomUUID().toString()
+        val reply = CompletableDeferred<AgentReply>()
+        agentReplies[id] = reply
+        try {
+            val r = AgentRequest(id, agent, action, text)
+            if (!send(c, Watch.AGENT, WireJson.encodeToString(AgentRequest.serializer(), r).toByteArray())) {
+                return AgentReply(id, "The phone isn't connected.")
+            }
+            val answer = withTimeoutOrNull(ANSWER_TIMEOUT_MS) { reply.await() } ?: return AgentReply(id, "The phone didn't answer in time.")
+            // What it did shows on the list at once, before the phone's next write.
+            answer.agent?.let { now ->
+                val list = agentsState.value
+                if (list.agents.any { it.id == now.id }) agentsState.value = AgentList(list.agents.map { if (it.id == now.id) now else it })
+            }
+            return answer
+        } finally {
+            agentReplies.remove(id, reply)
         }
     }
 

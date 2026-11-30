@@ -14,6 +14,10 @@
 //    unlocked, which it is only on the wrist), and the phone hands it to the
 //    workers as the watch's device (Settings.watchName, default david-watch),
 //    whose key they check it against (devices.david-watch.key).
+//  - Agents: the server's agents (AGENTS, a DataItem the phone rewrites when
+//    one starts, ends or begins to wait), and for one of them its latest
+//    steps, a reply or a stop (AGENT, AGENT_RESULT), done by the phone as
+//    its own agent screen does them (WatchAgentActivity).
 //  - The assistant: the watch's button (VOICE_ASSIST) opens WatchAssistActivity,
 //    which streams the watch's mic to the phone (VOICE), whose dictation writes
 //    it down as it does the phone's own speech (Claude's, German included;
@@ -96,6 +100,15 @@ object Watch {
     /** Phone → watch: [MetricsResult] of a [METRICS] push. */
     const val METRICS_RESULT = "/prism/metrics/result"
 
+    /** Phone → watch, a DataItem: [AgentList]. */
+    const val AGENTS = "/prism/agents"
+
+    /** Watch → phone: [AgentRequest]; the phone replies [AGENT_RESULT]. */
+    const val AGENT = "/prism/agent"
+
+    /** Phone → watch: [AgentReply] to an [AGENT] request. */
+    const val AGENT_RESULT = "/prism/agent/result"
+
     /** Channels phone → watch, one per connection to the watch's adbd: the suffix is AdbBridge's target. */
     const val ADB = "/prism/adb/"
 }
@@ -174,3 +187,49 @@ data class AssistUpdate(val id: String, val lines: List<AssistLine>, val running
  */
 @Serializable
 data class MetricsResult(val error: String? = null, val code: Int = -1)
+
+/**
+ * An agent as the watch lists it. Only what changes when it starts, ends or
+ * begins to wait, so the DataItem (and the watch's wakeup) changes only then:
+ * [since] is when it started while it is active, else when it ended.
+ */
+@Serializable
+data class WatchAgent(
+    val id: String,
+    val title: String,
+    /** `running`, `waiting` (a question is pending), `finished`, `failed` or `stale`. */
+    val status: String,
+    /** The machine its thread runs on, or its target. */
+    val place: String = "",
+    /** Epoch seconds. */
+    val since: Long = 0,
+) {
+    val active: Boolean get() = status == "running" || status == "waiting"
+}
+
+/** The agents the phone knows: the active ones first, then the latest that ended. */
+@Serializable
+data class AgentList(val agents: List<WatchAgent> = emptyList())
+
+/** For agent [agent]: [action] `activity` (its latest steps), `send` ([text] into its thread) or `stop`. */
+@Serializable
+data class AgentRequest(val id: String, val agent: String, val action: String, val text: String = "")
+
+/** One step of an agent's thread, as the watch shows it (ActivityItem, cut short). */
+@Serializable
+data class AgentStep(
+    /** "user", "answer" or "step" (a command, a file change, a tool call…). */
+    val kind: String,
+    val text: String,
+    val running: Boolean = false,
+    val failed: Boolean = false,
+)
+
+/** The phone's answer to [AgentRequest] [id]: [error] null when it went; the agent as it is now, and its steps. */
+@Serializable
+data class AgentReply(
+    val id: String,
+    val error: String? = null,
+    val agent: WatchAgent? = null,
+    val steps: List<AgentStep> = emptyList(),
+)

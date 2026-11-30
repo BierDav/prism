@@ -1,7 +1,8 @@
-// The watch's screens (Wear Compose, Material 3): the inbox and status
-// (WatchActivity, Prism's launcher entry on the watch), one approval
+// The watch's screens (Wear Compose, Material 3): the inbox, the agents and
+// status (WatchActivity, Prism's launcher entry on the watch), one approval
 // (WatchApproveActivity) and one question (WatchQuestionActivity), each
-// opened from its notification (WatchSide) or the inbox.
+// opened from its notification (WatchSide) or the inbox, and one agent
+// (WatchAgentActivity, WatchAgentScreen.kt).
 
 package at.quickme.prism.watch
 
@@ -55,7 +56,7 @@ import kotlinx.coroutines.withContext
 
 /** A scrolling screen of the watch's: a header and [content], under the time. */
 @Composable
-private fun WatchScreen(title: String, content: ScalingLazyListScope.() -> Unit) {
+internal fun WatchScreen(title: String, content: ScalingLazyListScope.() -> Unit) {
     val state = rememberScalingLazyListState()
     MaterialTheme {
         AppScaffold {
@@ -70,7 +71,7 @@ private fun WatchScreen(title: String, content: ScalingLazyListScope.() -> Unit)
 }
 
 @Composable
-private fun Line(text: String, small: Boolean = false) {
+internal fun Line(text: String, small: Boolean = false) {
     Text(
         text,
         style = if (small) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
@@ -86,6 +87,7 @@ class WatchActivity : ComponentActivity() {
         WatchSide.start(this)
         setContent {
             val inbox by WatchSide.inbox.collectAsState()
+            val agents by WatchSide.agents.collectAsState()
             var status by remember { mutableStateOf(Status()) }
             LaunchedEffect(Unit) { status = Status.read(this@WatchActivity) }
             WatchScreen("Prism") {
@@ -115,6 +117,20 @@ class WatchActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
+                if (agents.agents.isNotEmpty()) item { ListHeader { Text("Agents") } }
+                val now = System.currentTimeMillis() / 1000
+                for (a in agents.agents) item(key = "g:" + a.id) {
+                    val label: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit =
+                        { Text(a.title, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                    val secondary: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit =
+                        { Text(WatchAgents.label(a, now), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    val open = { startActivity(WatchAgentActivity.intent(this@WatchActivity, a.id)) }
+                    if (a.active) {
+                        FilledTonalButton(onClick = open, label = label, secondaryLabel = secondary, modifier = Modifier.fillMaxWidth())
+                    } else {
+                        OutlinedButton(onClick = open, label = label, secondaryLabel = secondary, modifier = Modifier.fillMaxWidth())
+                    }
+                }
                 item { ListHeader { Text("This watch") } }
                 item { Line("Phone: " + if (status.phone) "connected" else "not connected", small = true) }
                 item { Line("Shell: " + status.shell, small = true) }
@@ -130,6 +146,12 @@ class WatchActivity : ComponentActivity() {
                 item { Line("Key: " + status.key, small = true) }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // The phone writes the inbox and the agents again if they changed while its replica slept.
+        WatchSide.sync(this)
     }
 
     private data class Status(

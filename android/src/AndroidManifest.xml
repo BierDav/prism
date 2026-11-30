@@ -392,6 +392,13 @@
             android:excludeFromRecents="true"
             android:launchMode="singleTop" />
         <activity
+            android:name=".watch.WatchAgentActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.DeviceDefault"
+            android:taskAffinity="at.quickme.prism.watch"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop" />
+        <activity
             android:name=".watch.WatchAssistActivity"
             android:exported="true"
             android:enabled="false"
