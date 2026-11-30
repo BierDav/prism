@@ -64,13 +64,8 @@ async fn link_owner_command(owner: &str, peers: &[&str]) -> Result<(), Failure> 
         return Err("link-owner needs the other workers' contacts, none of them empty".into());
     }
     let next = next_dir(&data_dir);
-    if next.join(LINKED).exists() {
-        return print(format!(
-            "{} already holds a linked owner replica",
-            next.display()
-        ));
-    }
-    // A link cut short can't be resumed (its code is gone): start over.
+    // A link cut short can't be resumed (its code is gone), and one prepared
+    // earlier may miss members who joined since: always start over.
     if next.exists() {
         std::fs::remove_dir_all(&next)?;
     }
@@ -130,6 +125,14 @@ async fn link_owner(
     let added = client
         .add_peers(peers.iter().map(|p| (*p).to_owned()).collect())
         .await?;
+    if added as usize != peers.len() {
+        return Err(format!(
+            "only {added} of the {} worker contacts were accepted (a revoked or own \
+             device?); pod 0 keeps its old replica",
+            peers.len()
+        )
+        .into());
+    }
     eprintln!(
         "prism-worker: linked as node {}, {added} peer(s)",
         client.node().await?
@@ -143,14 +146,18 @@ async fn wait_for_members(client: &PrismClient, people: &[String]) -> Result<(),
     let deadline = tokio::time::Instant::now() + IMPORT_WAIT;
     let mut said = tokio::time::Instant::now();
     loop {
-        client.approve_member_checkpoints().await?;
+        // Rocky may refuse these reads while the registry still imports:
+        // that counts as not there yet, until the deadline.
+        if let Err(err) = client.approve_member_checkpoints().await {
+            eprintln!("prism-worker: approving members' checkpoints: {err}");
+        }
         let blockers = client.rocky_status().await?.blockers().len();
-        let missing: Vec<&String> = match client.members().await? {
-            rocky_prism::Members::Listed(members) => people
+        let missing: Vec<&String> = match client.members().await {
+            Ok(rocky_prism::Members::Listed(members)) => people
                 .iter()
                 .filter(|p| !members.iter().any(|m| m.person.eq_ignore_ascii_case(p)))
                 .collect(),
-            rocky_prism::Members::NotAdmin => people.iter().collect(),
+            Ok(rocky_prism::Members::NotAdmin) | Err(_) => people.iter().collect(),
         };
         if blockers == 0 && missing.is_empty() {
             eprintln!(
@@ -283,6 +290,11 @@ fn restore_android(data_dir: &Path) -> Result<(), Failure> {
     let to = data_dir.join("android");
     let (Some(parent), Some(name)) = (data_dir.parent(), data_dir.file_name()) else {
         return Ok(());
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
     };
     if to.exists() || !parent.exists() {
         return Ok(());
