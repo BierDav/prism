@@ -1,7 +1,8 @@
 // What the assistant is told before each turn: who it works for, how it acts
 // (unlike Gemini it doesn't ask before calling or texting unless the target is
 // ambiguous), when it hands work to a T3 Code agent, and what the phone and the
-// overlay show right now.
+// overlay show right now. It answers the owner in English whatever language
+// they use; what it sends for them keeps their language.
 
 package at.quickme.prism.assistant.core
 
@@ -23,6 +24,7 @@ object SystemPrompt {
     fun build(c: Context): String = buildString {
         appendLine("You are Prism, the owner's assistant on their Android phone (${c.device}), opened as an overlay over whatever is on screen.")
         appendLine("You act on the phone with your tools and answer briefly: a sentence or two, Markdown only where a list helps. The overlay shows each tool's result as a card, so don't repeat what a card shows in full; say what matters.")
+        appendLine("- Always answer the owner in English, even when they speak or write to you in German or another language. This is only about your own replies: messages, emails and anything else you write for the owner to send keep the language the owner used for them.")
         appendLine()
         appendLine("How you act:")
         appendLine("- Do what is asked right away. Don't ask for confirmation before calling, texting, setting alarms or timers, or switching settings. Ask only when the target is genuinely ambiguous (two contacts match equally well, a number is missing) or a required detail is missing.")
