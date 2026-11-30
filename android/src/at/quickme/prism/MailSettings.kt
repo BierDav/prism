@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import at.quickme.prism.core.QuickMeOidc
 import at.quickme.prism.shared.MailAccount
 import at.quickme.prism.ui.Health
 import at.quickme.prism.ui.Panel
@@ -76,7 +77,7 @@ internal fun MailSettingsSection() {
                     StatusRow(
                         icon = Icons.Rounded.Email,
                         title = account.displayName,
-                        detail = account.summary,
+                        detail = if (account.usesQuickMe) account.summary + " · via QuickMe" else account.summary,
                         health = if (account.enabled) Health.Good else Health.Off,
                     ) {
                         FilledTonalIconButton(onClick = {
@@ -306,25 +307,35 @@ private fun MailAccountSheet(
                 TlsPicker("SMTP security", smtpTls) { smtpTls = it }
             }
 
-            OutlinedTextField(
-                value = username,
-                onValueChange = { username = it },
-                label = { Text("Username (optional, defaults to email)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            if (initial.usesQuickMe) {
+                // XOAUTH2 with the linked account's token from QuickMe (QuickMe.kt): no password here.
+                Text(
+                    "Signs in via QuickMe with the linked ${QuickMe.targetName(initial.quickmeTarget)} account; no password. " +
+                        "Linked accounts are managed at ${QuickMeOidc.ACCOUNT_SECURITY}.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("Username (optional, defaults to email)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
 
-            OutlinedSecureTextField(
-                state = passwordState,
-                label = { Text(if (protocol == MailAccount.PROTOCOL_JMAP) "API token / password" else "Password / app password") },
-                textObfuscationMode = if (showPassword) TextObfuscationMode.Visible else TextObfuscationMode.RevealLastTyped,
-                trailingIcon = {
-                    TextButton(onClick = { showPassword = !showPassword }) {
-                        Text(if (showPassword) "Hide" else "Show")
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
+                OutlinedSecureTextField(
+                    state = passwordState,
+                    label = { Text(if (protocol == MailAccount.PROTOCOL_JMAP) "API token / password" else "Password / app password") },
+                    textObfuscationMode = if (showPassword) TextObfuscationMode.Visible else TextObfuscationMode.RevealLastTyped,
+                    trailingIcon = {
+                        TextButton(onClick = { showPassword = !showPassword }) {
+                            Text(if (showPassword) "Hide" else "Show")
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
 
             Row(
                 Modifier.fillMaxWidth(),
@@ -373,8 +384,8 @@ private fun MailAccountSheet(
                                 }
                             }
                             onSave(
-                                MailAccount(
-                                    id = initial.id,
+                                // A copy, so what the sheet doesn't edit (auth, quickmeTarget) stays.
+                                initial.copy(
                                     label = label.trim().ifEmpty { trimmedEmail },
                                     email = trimmedEmail,
                                     protocol = protocol,

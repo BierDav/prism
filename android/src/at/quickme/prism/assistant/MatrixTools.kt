@@ -1,5 +1,6 @@
-// The owner's Matrix account for the assistant (settings matrix_homeserver
-// and matrix_access_token): find a room, read it, send into it at once, and
+// The owner's Matrix account for the assistant (signed in through MAS,
+// MatrixAuth, else the settings matrix_homeserver and matrix_access_token):
+// find a room, read it, send into it at once, and
 // edit what was sent (m.replace), from the model or by hand on the message's
 // card (AssistantSession.edit). No Android here.
 
@@ -17,6 +18,24 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.UUID
 
+/** Where [MatrixClient] gets its access token. */
+interface MatrixToken {
+    /** Whether there is one at all. */
+    val available: Boolean
+
+    /** The token to send now. */
+    suspend fun current(): String
+
+    /** The homeserver refused [stale]: a fresh token, or null when there is none. */
+    suspend fun refreshed(stale: String): String? = null
+}
+
+/** A fixed token (the setting matrix_access_token). */
+class FixedMatrixToken(private val token: String) : MatrixToken {
+    override val available: Boolean get() = token.isNotBlank()
+    override suspend fun current(): String = token
+}
+
 /**
  * The client-server API as the owner ([token]) on [homeserver]. [known]: the
  * rooms as last read, earlier (PhoneIndex), which find a room without
@@ -26,25 +45,39 @@ import java.util.UUID
  */
 class MatrixClient(
     private val homeserver: String,
-    private val token: String,
+    private val token: MatrixToken,
     private val known: () -> List<Matrix.Room>? = { null },
     private val read: (List<Matrix.Room>) -> Unit = {},
     private val chatsOf: (String) -> List<Matrix.Room> = { emptyList() },
 ) {
-    val configured: Boolean get() = homeserver.isNotBlank() && token.isNotBlank()
+    constructor(homeserver: String, token: String) : this(homeserver, FixedMatrixToken(token))
+
+    val configured: Boolean get() = homeserver.isNotBlank() && token.available
 
     private var me: String? = null
     private var rooms: List<Matrix.Room>? = null
     /** How many of the most recent rooms [rooms] covers (all, after a full /sync). */
     private var roomsCover = 0
 
-    private fun headers() = mapOf("Authorization" to "Bearer $token")
+    private fun headers(token: String) = mapOf("Authorization" to "Bearer $token")
 
-    private fun requireSetUp() {
-        if (!configured) throw IllegalStateException("Matrix isn't set up on this phone (settings matrix_homeserver and matrix_access_token)")
+    /** [method] on [url] as the owner; a refused token is refreshed once (MAS's last minutes). */
+    private suspend fun request(method: String, url: String, body: String? = null): String {
+        val t = token.current()
+        return try {
+            Http.request(method, url, body, headers(t))
+        } catch (e: HttpException) {
+            if (e.status != 401) throw e
+            val fresh = token.refreshed(t) ?: throw e
+            Http.request(method, url, body, headers(fresh))
+        }
     }
 
-    private suspend fun get(path: String) = Http.get(Matrix.base(homeserver) + path, headers())
+    private fun requireSetUp() {
+        if (!configured) throw IllegalStateException("Matrix isn't set up on this phone: connect it on Prism's Phone tab (QuickMe), or set matrix_homeserver and matrix_access_token")
+    }
+
+    private suspend fun get(path: String) = request("GET", Matrix.base(homeserver) + path)
 
     suspend fun me(): String = me ?: Matrix.userId(get(Matrix.whoamiPath())).also { me = it }
 
@@ -58,7 +91,7 @@ class MatrixClient(
         if (!fresh && roomsCover >= limit) rooms?.let { all -> return all.take(limit) }
         val (found, cover) = try {
             Matrix.decodeSlidingRooms(
-                Http.request("POST", Matrix.root(homeserver) + Matrix.slidingSyncPath(), Matrix.slidingSyncBody(limit).toString(), headers()),
+                request("POST", Matrix.root(homeserver) + Matrix.slidingSyncPath(), Matrix.slidingSyncBody(limit).toString()),
             ) to limit
         } catch (e: HttpException) {
             // A homeserver without sliding sync: the (slow) full /sync.
@@ -127,7 +160,7 @@ class MatrixClient(
         requireSetUp()
         requirePlain(roomId)
         return Matrix.eventId(
-            Http.request("PUT", Matrix.base(homeserver) + Matrix.sendPath(roomId, "prism-" + UUID.randomUUID()), Matrix.text(text).toString(), headers()),
+            request("PUT", Matrix.base(homeserver) + Matrix.sendPath(roomId, "prism-" + UUID.randomUUID()), Matrix.text(text).toString()),
         )
     }
 
@@ -136,7 +169,7 @@ class MatrixClient(
         requireSetUp()
         requirePlain(roomId)
         return Matrix.eventId(
-            Http.request("PUT", Matrix.base(homeserver) + Matrix.sendPath(roomId, "prism-" + UUID.randomUUID()), Matrix.edit(eventId, text).toString(), headers()),
+            request("PUT", Matrix.base(homeserver) + Matrix.sendPath(roomId, "prism-" + UUID.randomUUID()), Matrix.edit(eventId, text).toString()),
         )
     }
 
