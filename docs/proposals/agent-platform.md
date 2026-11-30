@@ -110,6 +110,9 @@ Resilience
 | Sync during a cluster outage | Rocky as a mesh over NetBird between all devices is fine. |
 | Every dev host holds a full replica, including all T3 tokens | Acceptable. |
 | Tunnel types | Only `http`, `window` and `port`. Terminals, logs, files and device screens are already covered by T3 (its terminal, file viewer and device panel). |
+| Rocky coordinator voters | Stay in the cluster (revised). Prism no longer uses the coordinator, and every voter move so far reset the stores. Revisit only if a feature needs agreement between hosts. |
+| Model access during a multi-day outage | Claude and Codex must keep working. Recovery by hand: the owner starts a local CLIProxy (or bypass) on a dev host and signs in the accounts needed. |
+| Quick-question target | At most 2.5 s from the end of speech to the first spoken word; a warm assistant may use at most 1% battery per hour. |
 
 ## Today (Prism `main` at 3c08968) and what that already covers
 
@@ -179,6 +182,108 @@ Resilience
 | Tauri puppet | `tauri-remote-ui` (no auth: tunnel only) | Plus the MCP bridge agents already use. |
 | Android | Emulator, Cuttlefish (WebRTC), redroid; scrcpy virtual displays | Android 17 on the Pixel 11 Pro has a reported virtual-display launch issue: test first. |
 | Ideas only | OpenClaw (device nodes, channels), Paseo (idempotent agent creation, cross-host delegation) | Adopting either would replace Prism and T3. |
+
+## Architecture (council rounds 1 and 2, owner decisions of 2026-11-30)
+
+The open questions below are settled here; the list stays for history.
+
+### What runs where
+
+```text
+Cluster (normal path; may be gone for days)
+  prism-worker x N   Rocky replicas, ingress prism.quickme.at, push, webhooks,
+                     alerts; leader by Kubernetes Lease
+  CLIProxy (HA)      the gateway, its PostgreSQL and refresh journal
+  Gitea, ntfy, Rocky coordinator (not used by Prism)
+
+Each dev host (david-mb, david-mm-linz, david-server, david-tp)
+  prism host         the `prism` binary as a resident service: Rocky replica,
+                     NetBird listener, syncs with workers and other hosts, runs
+                     requests addressed to this machine through local T3,
+                     owns this host's scarce slots, Spaces and tunnels
+  T3                 runner and UI server for native harnesses (fork frozen)
+  Spaces             /work/<space> worktrees with a pinned Nix devshell
+  [on demand]        recovery CLIProxy with local sign-ins
+
+Phone (a dev host too)
+  Prism app          Rocky replica (mesh over NetBird), voice, phone tools
+  proot Nix          warm Claude Code for quick questions (started on press),
+                     T3 headless only for real tasks; builds move to a dev host
+
+Watch                mic and speech; relays through the phone, no own state
+```
+
+New moving parts: `prism host` (an existing binary in a new mode). Nothing
+else is a new service.
+
+### Decisions
+
+1. **Lobby and claiming.** A task starts on the device that started it.
+   Whoever writes `agent_requests` names the machine in the existing
+   `machine` column; that machine's `prism host` claims it itself, as devices
+   already do (`device:<name>`, `docs/direct-fix.md`). Only the current
+   machine hands a thread on, between turns. No global claiming, so nothing
+   double-runs during a partition. Risk: a dead machine holds its task until
+   the owner re-targets it.
+2. **Runner.** T3 stays the per-host runner, driven only through its existing
+   MCP and WebSocket APIs. No new T3 fork features (P3). No ACP runner. The
+   quick-question path talks to the harness directly, not through T3
+   (T3 headless costs 416 MB and about 11 CPU-s to start on the phone).
+3. **Spaces.** Prism's own small layer: a Space is a row plus a worktree at
+   the same `/work/<space>` path on every host, a pinned Nix devshell and
+   pinned harness versions. Moving: push the work in progress, copy the
+   native session file, resume. Moving to another OS carries Git and the
+   session and rebuilds the environment. Cua's `lume` later, only for macOS
+   VMs. Risk: path and toolchain drift between macOS and Linux.
+4. **Tunnels.** `publications` becomes `tunnels` with `kind` `http`, `window`
+   or `port`. Opening a suspended Space's `http` tunnel serves a holding page
+   and writes a wake request to that Space's host. Terminals, logs, files and
+   device screens stay with T3.
+5. **Resilience.** Every dev host runs `prism host`; the replicas form a mesh
+   over NetBird (control plane api.netbird.io, outside the cluster), so
+   threads, approvals and requests keep flowing without the cluster.
+   Cluster-only duties (alert numbering, push through ntfy) pause. Open
+   research: how seals and history pruning work in Rocky beta.14 without the
+   cluster, since a replica refuses writes at 512 MiB of retained history.
+6. **Gateway.** CLIProxy stays unmodified in the cluster. For a long outage,
+   recovery by hand: `prism` starts the pinned CLIProxy binary locally on a
+   dev host with a copy of the live config (model aliases, no credentials)
+   and the owner signs in the Claude and Codex accounts needed. A fresh
+   sign-in is its own refresh-token family, so it never collides with the
+   cluster's. Agents on that host, the other hosts and the phone use it over
+   NetBird until the cluster is back. Rejected: a standby holding only access
+   tokens (expires in hours), a lease in the Rocky mesh (not partition safe),
+   moving refresh into Prism (a rewrite), a permanently running standby with
+   its own sign-ins (P7, and extra sign-ins to keep alive).
+
+### Features changed or removed
+
+- **Koog assistant:** replaced by a warm native harness once that meets the
+  quick-question target (2.5 s to the first spoken word, at most 1% battery
+  per hour while warm) on the same 20 questions. Today Koog doesn't stream
+  (`Harness.kt`, `requestLLM`), which costs most of its latency.
+- **A2UI cards:** removed with Koog. Answers are Markdown, plus native views
+  for what Prism already stores (approvals, questions, agent status).
+- **Deferred:** Windows (13), the Tauri puppet (18), agents on the real
+  phone's virtual displays (19).
+
+### Development slices
+
+1. **Recovery gateway and a baseline.** `prism` can start a local CLIProxy
+   from the pinned binary and a config copy, and the owner signs in.
+   Verified on a dev host with `ai.quickme.at` blocked: a Claude Code turn
+   and a Codex turn go through it, and the cluster gateway's sign-ins stay
+   valid. In parallel, record Koog's latency (logcat `PrismLatency`) on 20
+   questions.
+2. **`prism host` mesh.** Replica plus NetBird listener on every dev host;
+   requests addressed to a machine are claimed by that machine. Verified by
+   blocking `prism.quickme.at` on two hosts: a request written on one runs on
+   the other. Includes the seal and history research.
+3. **Quick questions.** Warm Claude Code in the phone's container, started on
+   the press, streaming into speech, phone tools through `prism-tool`.
+   Measured against the baseline; Koog and A2UI go when the target is met.
+4. **Spaces and `http` tunnels**, then PR preview links (stories 1-5).
+5. **macOS slots and `window` tunnels.**
 
 ## Open questions for the council
 
