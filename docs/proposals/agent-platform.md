@@ -109,6 +109,7 @@ Resilience
 | Model access during a cluster outage | Must last days, so token refresh has to work without the cluster. |
 | Sync during a cluster outage | Rocky as a mesh over NetBird between all devices is fine. |
 | Every dev host holds a full replica, including all T3 tokens | Acceptable. |
+| Tunnel types | Only `http`, `window` and `port`. Terminals, logs, files and device screens are already covered by T3 (its terminal, file viewer and device panel). |
 
 ## Today (Prism `main` at 3c08968) and what that already covers
 
