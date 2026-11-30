@@ -14,9 +14,13 @@
 // named next to it. Obfuscated names refer to the jadx output of base.apk
 // (package defpackage). RuntimeShader needs Android 13; the watch runs 16+.
 //
-// What is not here: the drifting dots (mwz.bf, Google's "EnergyShader"
-// library). Gemini shows them only behind a server flag or the debug pref
-// "debug-enable-dots-key", so the watch normally doesn't draw them.
+// What is not here:
+// - The drifting dots (mwz.bf, Google's "EnergyShader" library). Gemini
+//   shows them only behind a server flag (45788878) or the debug pref
+//   "debug-enable-dots-key", so the watch normally doesn't draw them.
+// - The black scrim under the glow (pur.p): transparent at the top, black
+//   from 70 % down. Gemini's window is black (voiceplate_background), so it
+//   never shows.
 
 package at.quickme.prism.watch
 
@@ -63,6 +67,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import androidx.wear.compose.material3.ColorScheme
 import kotlin.math.roundToInt
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -83,9 +88,10 @@ enum class WatchMicState {
 private val WatchMicState.open get() = this == WatchMicState.Listening || this == WatchMicState.Processing
 
 /**
- * Gemini's glow colours ("GlowColors", qnq; the defaults are qnq.a). With
- * dynamic theming on, Gemini builds them from the watch's Material scheme
- * instead (qnp.d; see NOTES.md) and sets the shader's isTheming.
+ * Gemini's glow colours ("GlowColors", qnq). The defaults are its blue ones
+ * (qnq.a); [themed] its set from the watch's own colours, which Gemini
+ * shows behind a server flag (phenotype 45821387, or the debug pref
+ * "debug-enable-theming-key") and Prism always when the watch has them.
  */
 @Immutable
 data class WatchGlowColors(
@@ -99,7 +105,34 @@ data class WatchGlowColors(
     val staticLayer3: Color = Color(0xFF4C8DF6),
     val listeningTop: Color = Color(0xFF0842A0),
     val listeningBottom: Color = Color(0xFF7CACF8),
-)
+) {
+    companion object {
+        /**
+         * The glow in [scheme]'s colours (qnp.d's theming branch):
+         * primaryContainer and primaryDim, and their EnergyColors' "mid"
+         * and "end" in between. Draw it with WatchGlow's theming on.
+         */
+        fun themed(scheme: ColorScheme): WatchGlowColors {
+            val container = scheme.primaryContainer
+            val dim = scheme.primaryDim
+            fun energy(c: Color) = EnergyColors.of(c.toArgb(), scheme.primary.toArgb(), scheme.tertiary.toArgb(), scheme.surfaceContainer.toArgb())
+            val (_, containerEnd) = energy(container)
+            val (dimMid, dimEnd) = energy(dim)
+            return WatchGlowColors(
+                backgroundTop = container,
+                backgroundBottom = Color(containerEnd),
+                backgroundWhite = dim,
+                backgroundDim = Color(dimMid),
+                staticLayer1Top = Color(dimEnd),
+                staticLayer1Bottom = dim,
+                staticLayer2 = dim,
+                staticLayer3 = Color(dimMid),
+                listeningTop = container,
+                listeningBottom = dim,
+            )
+        }
+    }
+}
 
 // Gemini's easings (qlq, amb). Emphasized is Material 3's, as a path.
 internal val Emphasized: Easing = PathEasing(

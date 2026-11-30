@@ -16,7 +16,7 @@
 // - Dismiss (EXITING, qlp.z + qln, 250 ms): the glow sinks by half the
 //   screen's height and fades out; the mic closes without its transition.
 //
-// The specs are copied from those classes; NOTES.md maps each value to them.
+// The specs are copied from those classes.
 
 package at.quickme.prism.watch
 
@@ -188,6 +188,7 @@ fun rememberWatchGlowMotion(phase: WatchGlowPhase, onPhaseFinished: (WatchGlowPh
  *   With it hidden, listening reacts to [level] and the glow takes its
  *   closed shape; with it visible the glow stays open and calm.
  * - [level]: the mic level 0..100 ([WatchSpeechLevel]).
+ * - [colors], [theming]: WatchGlowColors.themed and true for the watch's own colours.
  * - Use [motion]'s content values for the screen's own text and buttons.
  */
 @RequiresApi(33)
@@ -199,6 +200,7 @@ fun WatchAssistantGlow(
     modifier: Modifier = Modifier,
     micButtonVisible: Boolean = false,
     colors: WatchGlowColors = WatchGlowColors(),
+    theming: Boolean = false,
     motion: WatchGlowMotion = rememberWatchGlowMotion(phase),
 ) {
     val mic = if (phase == WatchGlowPhase.Dismiss) WatchMicState.ClosedNoTransition else micState
@@ -233,6 +235,7 @@ fun WatchAssistantGlow(
             baseGlowFillProgress = { motion.fill.value },
             fullScreenTransition = { motion.fullScreen.value },
             colors = colors,
+            theming = theming,
         )
     }
 }
