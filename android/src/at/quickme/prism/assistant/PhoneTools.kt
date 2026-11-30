@@ -44,6 +44,7 @@ import android.provider.ContactsContract
 import android.provider.Telephony
 import android.telephony.SmsManager
 import android.view.KeyEvent
+import at.quickme.prism.AssistFocus
 import at.quickme.prism.AudioContext
 import at.quickme.prism.Dpc
 import at.quickme.prism.assistant.core.AlarmCard
@@ -428,8 +429,12 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
                     else -> KeyEvent.KEYCODE_MEDIA_STOP
                 }
                 val audio = c.getSystemService(AudioManager::class.java)
-                audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key))
-                audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
+                val press = {
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key))
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
+                }
+                // What starts sound waits until the overlay let go of its audio focus (AssistFocus).
+                if (action in CallGuard.MEDIA_STARTS) AssistFocus.afterRelease(press) else press()
                 val said = mapOf("play" to "Playing", "pause" to "Paused", "toggle" to "Play/pause", "next" to "Next track", "previous" to "Previous track", "stop" to "Stopped")[action]!!
                 return ToolOutput("$said.", SettingCard("media", "Media", said, on = action == "play"))
             }

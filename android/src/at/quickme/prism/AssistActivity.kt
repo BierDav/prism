@@ -302,9 +302,12 @@ class AssistActivity : ComponentActivity(), OverlayWindow {
         super.onStop()
         val interactive = getSystemService(android.os.PowerManager::class.java)?.isInteractive != false
         if (!awaitingResult && !isChangingConfigurations && interactive) close()
+        // Out of sight, Prism neither listens nor keeps the owner's music paused.
+        AssistFocus.release()
     }
 
     override fun onDestroy() {
+        AssistFocus.release()
         session?.detach(this)
         super.onDestroy()
     }
@@ -515,6 +518,14 @@ private fun Assist(
     // (AudioContext.kt): it opens for typing and says why.
     val callLine = remember { AudioContext.now(context).voiceOff() }
     var sendError by remember { mutableStateOf(callLine) }
+    // Audio focus from the mic opening to the end of the turn the voice
+    // started (AssistFocus.kt): let go once neither listens nor runs, and as
+    // the overlay goes.
+    var voiceTurn by remember { mutableStateOf(false) }
+    LaunchedEffect(voice) {
+        androidx.compose.runtime.snapshotFlow { voice.active || voiceTurn }.collect { if (!it) AssistFocus.release() }
+    }
+    DisposableEffect(voice) { onDispose { AssistFocus.release() } }
     var previous by remember { mutableStateOf<AssistantRequest?>(null) }
     // The on-device assistant (assistant/): it answers and acts on the phone,
     // and hands computer work to a T3 agent, which the overlay then follows.
@@ -947,15 +958,21 @@ private fun Assist(
             view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
             // Gemini's sound as a spoken request goes out.
             if (spoken != null) voice.earcons.thinking()
+            val spokenTurn = spoken != null
+            if (spokenTurn) voiceTurn = true
             scope.launch {
-                if (!unlock()) {
-                    sendError = "Unlock the phone to send."
-                    return@launch
+                try {
+                    if (!unlock()) {
+                        sendError = "Unlock the phone to send."
+                        return@launch
+                    }
+                    memory.clearDraft()
+                    text = ""
+                    attached.removeAll { it.attachment in files }
+                    session.send(request, files)
+                } finally {
+                    if (spokenTurn) voiceTurn = false
                 }
-                memory.clearDraft()
-                text = ""
-                attached.removeAll { it.attachment in files }
-                session.send(request, files)
             }
             return
         }
@@ -1021,7 +1038,10 @@ private fun Assist(
     /** Listens, and meanwhile opens the connection to the gateway, so what is heard goes out at once. */
     fun startListening(onNothing: (() -> Unit)? = null) {
         session.warm()
+        // Music pauses while the owner speaks; another app taking focus stops the listening.
+        AssistFocus.take(context) { voice.cancel() }
         voice.start(::heard, onNothing, chimed = onNothing != null)
+        if (!voice.active) AssistFocus.release()
     }
 
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
