@@ -17,8 +17,11 @@
 // cluster's adb key: these ports give no more than the phone's own 5555.
 //
 // Nothing runs while nobody connects: the phone's listeners block in accept,
-// the watch sleeps until a channel opens. While one is open, the watch holds
-// a foreground service (WatchAdbService) so Android doesn't freeze the copy.
+// and the watch sleeps until a channel opens, which the phone does only once
+// the client has sent something (adb's host speaks first), so a bare probe
+// (bootstrap.py's tcp_probe) never wakes the watch. While a connection to
+// adbd is open, the watch holds a foreground service (WatchAdbService) so
+// Android doesn't freeze the copy.
 
 package at.quickme.prism.watch
 
@@ -84,17 +87,31 @@ object AdbBridge {
         }
     }
 
-    /** Whether the connection came in on the phone's NetBird address (100.64.0.0/10). */
+    /**
+     * Whether the connection came in on the phone's own NetBird address, not
+     * another 100.64.0.0/10 one (a carrier's CGNAT, a Wi-Fi's).
+     */
     private fun netbird(s: Socket): Boolean {
         val a = s.localAddress
-        val b = a.address
-        return a is Inet4Address && (b[0].toInt() and 0xff) == 100 && (b[1].toInt() and 0xc0) == 64
+        val ip = at.quickme.prism.netbird.Netbird.ip()
+        return a is Inet4Address && ip.isNotEmpty() && a.hostAddress == ip
     }
 
     private fun forward(app: Context, s: Socket, target: String) {
         val channels = Wearable.getChannelClient(app)
         var channel: ChannelClient.Channel? = null
         try {
+            // The client's first bytes before the watch is woken: a probe that
+            // only connects (or a client that never speaks) costs the watch nothing.
+            val first = ByteArray(16 * 1024)
+            s.soTimeout = 30_000
+            val n = try {
+                s.getInputStream().read(first)
+            } catch (e: java.net.SocketTimeoutException) {
+                -1
+            }
+            if (n <= 0) return
+            s.soTimeout = 0
             val (input, output) = runBlocking {
                 val node = phoneSideWatch(app) ?: throw IOException("no watch is connected")
                 val ch = channels.openChannel(node, Watch.ADB + target).await()
@@ -103,6 +120,8 @@ object AdbBridge {
             }
             s.tcpNoDelay = true
             Log.i(TAG, "${s.remoteSocketAddress} → the watch's $target")
+            output.write(first, 0, n)
+            output.flush()
             splice(s.getInputStream(), s.getOutputStream(), input, output, s, input, output)
         } catch (e: Exception) {
             Log.w(TAG, "to the watch's $target: ${e.message}")
@@ -153,7 +172,7 @@ object WatchAdb {
 
     private fun serve(app: Context, channel: ChannelClient.Channel, target: String) {
         val channels = Wearable.getChannelClient(app)
-        WatchAdbService.opened(app)
+        var held = false
         try {
             val port = port(target) ?: throw IOException("adbd has no $target port now")
             val (input, output) = runBlocking {
@@ -161,6 +180,9 @@ object WatchAdb {
             }
             Socket().use { s ->
                 s.connect(InetSocketAddress("127.0.0.1", port), 5_000)
+                // adbd took it: kept from freezing while it lasts.
+                WatchAdbService.opened(app)
+                held = true
                 s.tcpNoDelay = true
                 Log.i(TAG, "the phone → adbd's $target ($port)")
                 splice(input, output, s.getInputStream(), s.getOutputStream(), s, input, output)
@@ -169,7 +191,7 @@ object WatchAdb {
             Log.w(TAG, "the phone → $target: ${e.message}")
         } finally {
             runCatching { runBlocking { channels.close(channel).await() } }
-            WatchAdbService.closed(app)
+            if (held) WatchAdbService.closed(app)
         }
     }
 }

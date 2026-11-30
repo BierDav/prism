@@ -217,6 +217,8 @@ object QuestionNotifications {
             // ongoing notifications can't be swiped away (Android 14+ lets users
             // dismiss other apps' ones).
             .setOngoing(true)
+            // The watch shows its own (watch/WatchSide.kt), answered as the watch.
+            .setLocalOnly(true)
             .setAutoCancel(false)
             .setOnlyAlertOnce(true)
             .addExtras(Bundle().apply { putString(EXTRA_QUESTION, id) })

@@ -24,6 +24,7 @@ import android.net.NetworkRequest
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import at.quickme.prism.R
 import at.quickme.prism.shell.Shell
@@ -63,13 +64,18 @@ class WatchAdbService : Service() {
         private const val CHANNEL = "watch-adb"
         private const val NOTIFICATION = 4310
         private var open = 0
+        /** Asked to start, and not yet in the foreground: it stops itself once it is (onStartCommand). */
+        private var starting = false
+        /** In the foreground (onStartCommand ran), so stopService is safe. */
+        private var foreground = false
 
         @Synchronized
         fun opened(c: Context) {
             open++
-            if (open == 1) {
+            if (open == 1 && !starting) {
                 try {
                     c.startForegroundService(Intent(c, WatchAdbService::class.java))
+                    starting = true
                 } catch (e: RuntimeException) {
                     // Not allowed from the background (Prism isn't on the
                     // battery allowlist): the copy runs as long as Android lets it.
@@ -81,7 +87,22 @@ class WatchAdbService : Service() {
         @Synchronized
         fun closed(c: Context) {
             open = maxOf(0, open - 1)
-            if (open == 0) c.stopService(Intent(c, WatchAdbService::class.java))
+            // Stopping one that hasn't called startForeground yet crashes the
+            // process; a starting one stops itself once it has (onStartCommand).
+            if (open == 0 && foreground) c.stopService(Intent(c, WatchAdbService::class.java))
+        }
+
+        /** onStartCommand put it in the foreground: whether it is still wanted. */
+        @Synchronized
+        private fun started(): Boolean {
+            starting = false
+            foreground = true
+            return open > 0
+        }
+
+        @Synchronized
+        private fun stopped() {
+            foreground = false
         }
     }
 
@@ -97,7 +118,14 @@ class WatchAdbService : Service() {
             .setOngoing(true)
             .build()
         startForeground(NOTIFICATION, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        // Every connection already closed while it started.
+        if (!started()) stopSelf()
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        stopped()
+        super.onDestroy()
     }
 }
 
@@ -107,12 +135,14 @@ class WatchAdbService : Service() {
  * needs Wi-Fi, and Signal turns on once there is Wi-Fi), and the watch keeps
  * Wi-Fi off while the phone is near. So Prism asks for Wi-Fi then, for at
  * most [HOLD_MS], until the cluster started the shell server (and with it
- * `adb tcpip 5555`): at the process's start, and while the watch charges
+ * `adb tcpip 5555`): at the process's start in the first [AFTER_BOOT_MS] after a boot, and while the watch charges
  * (WatchWifiJob, every few hours). Without a known network nothing happens.
  */
 object WatchWifi {
     private const val TAG = "PrismWatchWifi"
     private const val HOLD_MS = 10 * 60_000L
+    /** How long after a boot a process start still asks for Wi-Fi. */
+    private const val AFTER_BOOT_MS = 15 * 60_000L
     private const val JOB = 4311
 
     private val main = Handler(Looper.getMainLooper())
@@ -134,8 +164,13 @@ object WatchWifi {
                 )
             }
         }
-        // Give a server that is coming up (after an update) its moment first.
-        main.postDelayed({ Thread { requestIfNeeded("start") }.start() }, 30_000)
+        // Only just after a reboot (adbd on neither port since): a process
+        // that Play services woke later finds the shell server's state as it
+        // was, and the charging job covers the rest. A server that is coming
+        // up gets its moment first.
+        if (SystemClock.elapsedRealtime() < AFTER_BOOT_MS) {
+            main.postDelayed({ Thread { requestIfNeeded("boot") }.start() }, 30_000)
+        }
     }
 
     /** Off the main thread: asks for Wi-Fi if the cluster can't reach adbd. */

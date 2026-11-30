@@ -395,10 +395,13 @@ object Metrics {
      * ([statusText] says why).
      */
     @JvmStatic
-    fun send(c: Context, body: ByteArray): Int {
+    fun send(c: Context, body: ByteArray): Int = send(c, body) { status = it }
+
+    /** [send], with why it didn't get there to [failed] instead of this phone's [statusText]. */
+    private fun send(c: Context, body: ByteArray, failed: (String) -> Unit): Int {
         val password = Settings.telemetryPassword(c)
         if (password.isEmpty()) {
-            status = "not configured: enrollment sets telemetry_password"
+            failed("not configured: enrollment sets telemetry_password")
             return -1
         }
         return try {
@@ -418,18 +421,23 @@ object Metrics {
             http.disconnect()
             code
         } catch (e: IOException) {
-            status = "push failed: ${e.message}"
+            failed("push failed: ${e.message}")
             -1
         }
     }
 
-    /** The watch's metrics, pushed for it (watch/PhoneHub.kt): null once the endpoint took them, else why not. */
+    /**
+     * The watch's metrics, pushed for it (watch/PhoneHub.kt): the HTTP status
+     * (-1 when it didn't get there) and, unless the endpoint took them, why
+     * not. This phone's own [statusText] stays as it is.
+     */
     @JvmStatic
-    fun post(c: Context, body: ByteArray): String? {
-        val code = send(c, body)
-        return when {
+    fun post(c: Context, body: ByteArray): Pair<Int, String?> {
+        var why: String? = null
+        val code = send(c, body) { why = it }
+        return code to when {
             code / 100 == 2 -> null
-            code < 0 -> status
+            code < 0 -> why ?: "push failed"
             else -> "HTTP $code"
         }
     }

@@ -156,6 +156,9 @@ data class AssistLine(
 @Serializable
 data class AssistUpdate(val id: String, val lines: List<AssistLine>, val running: Boolean)
 
-/** The phone's push of the watch's metrics: [error] null once the endpoint took them. */
+/**
+ * The phone's push of the watch's metrics: [error] null once the endpoint
+ * took them; [code] the endpoint's HTTP status, -1 when it didn't get there.
+ */
 @Serializable
-data class MetricsResult(val error: String? = null)
+data class MetricsResult(val error: String? = null, val code: Int = -1)
