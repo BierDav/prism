@@ -188,10 +188,13 @@ class Harness(
             }
             remember()
             var rounds = 0
+            // A task in the browser takes an action a round: it gets more of them.
+            var browsing = false
             while (true) {
                 getTextParts(response).joinToString("") { it.text }.takeIf { it.isNotBlank() }?.let { emit(Event.Answer(it)) }
                 val calls = getToolCalls(response)
                 if (calls.isEmpty()) break
+                if (calls.any { Tools.isBrowser(it.tool) }) browsing = true
                 val results = ArrayList<Pair<ai.koog.agents.core.environment.ReceivedToolResult, AssistAttachment?>>()
                 // The call that is running (its index), if one is.
                 var running = -1
@@ -252,7 +255,7 @@ class Harness(
                 remember()
                 response = llm.writeSession {
                     // Enough rounds: the model answers with what it has.
-                    if (rounds >= MAX_ROUNDS) requestLLMWithoutTools() else requestLLM()
+                    if (rounds >= (if (browsing) BROWSER_ROUNDS else MAX_ROUNDS)) requestLLMWithoutTools() else requestLLM()
                 }
                 remember()
             }
@@ -330,6 +333,8 @@ class Harness(
     companion object {
         /** Tool rounds in one turn before the model must answer. */
         const val MAX_ROUNDS = 12
+        /** … and in a turn that uses the browser, which takes one action a round (Tools.isBrowser). */
+        const val BROWSER_ROUNDS = 40
         private const val MAX_TEXT_ATTACHMENT = 60_000
         /** Messages kept between runs: the newest, from a turn's start. */
         private const val KEEP_MESSAGES = 60
@@ -404,10 +409,14 @@ class Harness(
             }
             if (out.size <= KEEP_MESSAGES) return out
             // Start at a turn: a user message that isn't tool results.
-            val from = (out.size - KEEP_MESSAGES until out.size).firstOrNull { idx ->
+            fun turnStart(idx: Int): Boolean {
                 val m = out[idx]
-                m is Message.User && m.parts.none { it is MessagePart.Tool.Result }
-            } ?: return emptyList()
+                return m is Message.User && m.parts.none { it is MessagePart.Tool.Result }
+            }
+            // A turn longer than that alone (a task in the browser) is kept whole.
+            val from = (out.size - KEEP_MESSAGES until out.size).firstOrNull(::turnStart)
+                ?: (out.size - KEEP_MESSAGES - 1 downTo 0).firstOrNull(::turnStart)
+                ?: return emptyList()
             return out.subList(from, out.size).toList()
         }
 

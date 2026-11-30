@@ -22,6 +22,8 @@ class AppTest {
     @Test fun gsound() = gsoundChecks()
     @Test fun subscriptions() = subscriptionsChecks()
     @Test fun gmessages() = gmessagesChecks()
+    @Test fun quickMe() = quickMeChecks()
+    @Test fun browser() = browserChecks()
 
     /** The remote-write body, decoded by the reference snappy too (remote_write_decode.py) where python3 has it. */
     @Test

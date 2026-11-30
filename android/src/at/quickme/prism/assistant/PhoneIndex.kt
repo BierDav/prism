@@ -16,6 +16,8 @@ import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.provider.ContactsContract
 import android.util.Log
+import at.quickme.prism.MasMatrixToken
+import at.quickme.prism.MatrixAuth
 import at.quickme.prism.PrismApi
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.core.Lookup
@@ -93,7 +95,7 @@ internal object PhoneIndex {
 
     /** The owner's Matrix rooms as last read (from the file after a restart), or null. */
     fun rooms(c: Context): List<Matrix.Room>? {
-        val homeserver = Settings.matrixHomeserver(c)
+        val homeserver = MatrixAuth.homeserver(c)
         if (homeserver.isBlank()) return null
         rooms?.takeIf { it.first == homeserver }?.let { return it.second.first }
         val file = roomsFile(c).takeIf { it.exists() } ?: return null
@@ -128,9 +130,11 @@ internal object PhoneIndex {
     /** The owner's Matrix account, keeping what it reads of the rooms here. */
     fun matrixClient(c: Context): MatrixClient {
         val app = c.applicationContext
-        val homeserver = Settings.matrixHomeserver(app)
+        // Signed in through MAS (MatrixAuth), else the settings.
+        val homeserver = MatrixAuth.homeserver(app)
+        val token = if (MatrixAuth.signedIn(app)) MasMatrixToken(app) else FixedMatrixToken(Settings.matrixAccessToken(app))
         return MatrixClient(
-            homeserver, Settings.matrixAccessToken(app),
+            homeserver, token,
             known = { rooms(app) },
             read = { roomsRead(app, homeserver, it) },
             chatsOf = { name -> chatsOf(app, name) },

@@ -27,6 +27,7 @@ pub mod provision;
 pub mod publications;
 pub mod push;
 pub mod questions;
+pub mod quickme;
 pub mod rocky_route;
 pub mod rocky_status;
 #[cfg(feature = "scripts")]

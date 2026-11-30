@@ -1734,6 +1734,23 @@ impl PrismClient {
         Ok(())
     }
 
+    /// Removes setting `key`; true when there was one.
+    pub async fn delete_setting(&self, key: &str) -> Result<bool, PrismError> {
+        let _guard = self.alerts_lock.lock().await;
+        if self.get_setting(key).await?.is_none() {
+            return Ok(false);
+        }
+        let key = key.to_owned();
+        self.db
+            .write(async move |tx| {
+                tx.execute("DELETE FROM settings WHERE key = ?", params![key])
+                    .await
+            })
+            .await
+            .map_err(storage_err)?;
+        Ok(true)
+    }
+
     pub async fn get_setting(&self, key: &str) -> Result<Option<String>, PrismError> {
         let mut rows = self
             .db

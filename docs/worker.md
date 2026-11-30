@@ -138,7 +138,9 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   phone reads from its replica as `GET /v1/android/settings`),
   `t3.device.<device>.<machine>.<client|mcp>` (a device's own T3 sessions,
   which the T3 hosts register) and `t3.config` (what the devices run their
-  own requests with; both in docs/direct-fix.md).
+  own requests with; both in docs/direct-fix.md), `mail.accounts` and
+  `moodle.sites` (what the apps set up), `quickme.session` and
+  `quickme.access` (the owner's QuickMe session, "QuickMe session" below).
 - `publications(...)`: services the dev hosts publish while `prism publish`
   runs ("Publications").
 - `android_releases(package, version_code, version_name, sha256, size, uploaded_at, uploaded_by, stored_on)`:
@@ -316,6 +318,29 @@ the run link. A later failure updates the description, and a run that passes
 ends the alert. The repositories are public; the worker sends the Fork Kit
 token when it has one, which only lifts GitHub's anonymous rate limit.
 
+### QuickMe session
+
+The leader keeps the owner's QuickMe session (`worker/src/quickme.rs`,
+docs/quickme.md): only it refreshes, because every refresh rotates the
+refresh token. Every minute, when `quickme.session` exists, it refreshes
+(`POST /oidc/token`, `grant_type=refresh_token`, `client_id=quickmeprism`,
+no secret) if `quickme.access` has less than 20 minutes left, is missing or
+empty, or the session's refresh token isn't the one this leader last saw (a
+new sign-in, or a new leader). It writes the rotated refresh token back into
+`quickme.session` first, unless the owner signed out or in again meanwhile,
+then the new access token into `quickme.access`, with the profile and the
+linked accounts from `/oidc/me` (the `identities` claim; Microsoft's address
+may only be in `rawData`). When the linked accounts change (or the leader
+reads them for a sign-in's first token), it adds a mail account for each
+linked Gmail and Microsoft address `mail.accounts` doesn't have, ignoring
+case: `auth: "quickme"`, the hosts docs/quickme.md lists, a new UUID. It
+never removes one. When QuickMe answers `invalid_grant`, `quickme.access`
+gets the `error` and loses its token, and the leader asks no more until the
+app signs in again. Other failures are logged and tried again a minute
+later; tokens never are. `PRISM_QUICKME_URL` replaces
+`https://auth.quickme.at` (tests); the pods reach it through a `hostAliases`
+entry (`deploy/worker.yaml`).
+
 ### Subscriptions
 
 The leader runs the owner's subscriptions (`worker/src/subscriptions/`,
@@ -327,7 +352,10 @@ A script runs in QuickJS on a blocking thread, with a 30-second deadline
 what the host gives it: `fetch` resolves each host itself and refuses
 anything but public addresses (no cluster, pod, NetBird or LAN addresses,
 also not through a redirect), and `mail.search` reads the accounts in the
-`mail.accounts` setting read-only (IMAP `EXAMINE` and `BODY.PEEK`, or JMAP).
+`mail.accounts` setting read-only (IMAP `EXAMINE` and `BODY.PEEK`, or JMAP;
+an account with `auth: "quickme"` signs in with `AUTHENTICATE XOAUTH2` and
+the token QuickMe's Account API gives for its `quickmeTarget`, asked for
+right before it connects).
 A successful run keeps the script's `state`; the notifications it sent
 become `subscription_events` rows, which the leader posts as
 `subscription.fired` (a push outbox over the last hour, keyed by event, so

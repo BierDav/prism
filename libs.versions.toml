@@ -34,6 +34,8 @@ adaptive-navigation3 = { module = "androidx.compose.material3.adaptive:adaptive-
 material-icons-core = { module = "androidx.compose.material:material-icons-core", version = "1.7.8" }
 lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version = "2.11.0" }
 androidx-core = { module = "androidx.core:core", version = "1.19.1" }
+# The assistant's browser (assistant/Browser.kt): WebView features newer than the platform's API.
+androidx-webkit = { module = "androidx.webkit:webkit", version = "1.12.1" }
 compose-runtime = { module = "androidx.compose.runtime:runtime", version.ref = "compose" }
 compose-ui = { module = "androidx.compose.ui:ui", version.ref = "compose" }
 compose-foundation = { module = "androidx.compose.foundation:foundation", version.ref = "compose" }
@@ -56,6 +58,8 @@ camera-compose = { module = "androidx.camera:camera-compose", version.ref = "cam
 guava = { module = "com.google.guava:guava", version = "33.7.1-jre" }
 a2ui-compose-ui = { module = "androidx.a2ui.compose:compose-ui", version.ref = "a2ui" }
 a2ui-compose-runtime = { module = "androidx.a2ui.compose:compose-runtime", version.ref = "a2ui" }
+# Custom Tabs for the sign-ins (QuickMe, Matrix through MAS, Moodle).
+browser = { module = "androidx.browser:browser", version = "1.10.0" }
 kotlinmailer-core = { module = "at.quickme.kotlinmailer:core", version.ref = "kotlinmailer" }
 kotlinmailer-smtp = { module = "at.quickme.kotlinmailer:smtp", version.ref = "kotlinmailer" }
 kotlinmailer-jmap = { module = "at.quickme.kotlinmailer:jmap", version.ref = "kotlinmailer" }
