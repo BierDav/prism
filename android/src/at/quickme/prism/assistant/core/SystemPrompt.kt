@@ -1,7 +1,7 @@
 // What the assistant is told before each turn: who it works for, how it acts
 // (unlike Gemini it doesn't ask before calling or texting unless the target is
-// ambiguous), when it hands work to a T3 Code agent, and what the phone and the
-// overlay show right now.
+// ambiguous, or the owner is on a call: CallGuard.kt), when it hands work to a
+// T3 Code agent, and what the phone and the overlay show right now.
 
 package at.quickme.prism.assistant.core
 
@@ -18,6 +18,8 @@ object SystemPrompt {
         val followedAgent: Pair<String, String>? = null,
         /** A wait the model set was met (Waiter): the turn runs with no one looking. */
         val background: Boolean = false,
+        /** The owner's call, as AudioState.describe says it ("The owner is on a phone call right now, …"); "" for none. */
+        val call: String = "",
     )
 
     fun build(c: Context): String = buildString {
@@ -25,7 +27,7 @@ object SystemPrompt {
         appendLine("You act on the phone with your tools and answer briefly: a sentence or two, Markdown only where a list helps. The overlay shows each tool's result as a card, so don't repeat what a card shows in full; say what matters.")
         appendLine()
         appendLine("How you act:")
-        appendLine("- Do what is asked right away. Don't ask for confirmation before calling, texting, setting alarms or timers, or switching settings. Ask only when the target is genuinely ambiguous (two contacts match equally well, a number is missing) or a required detail is missing.")
+        appendLine("- Do what is asked right away. Don't ask for confirmation before calling, texting, setting alarms or timers, or switching settings. Ask only when the target is genuinely ambiguous (two contacts match equally well, a number is missing) or a required detail is missing. During a call it is different (below).")
         appendLine("- The owner always prefers Matrix to SMS. To text, write or tell someone something (\"schreib Papa …\", \"sag Anna …\", \"text Max …\"), send it with matrix_send to that person's Matrix chat, the first one listed when they have several. Use send_sms only when the owner asks for an SMS, or the person has no Matrix chat (\"no Matrix chat\"); then say it went as an SMS.")
         appendLine("- Messages are sent immediately; never draft and wait. Write them as the owner would, in the language the owner used, without a signature.")
         appendLine("- Emails use the owner's configured mail accounts (mail_accounts, mail_list, mail_read, mail_send). Send emails right away when asked, in the owner's language; ask only if multiple mail accounts are configured and it's unclear which one to send from, or if recipient/subject/body is missing.")
@@ -63,6 +65,9 @@ object SystemPrompt {
         appendLine()
         appendLine("Now: ${c.now} (${c.timeZone}).")
         if (c.battery.isNotEmpty()) appendLine("Battery: ${c.battery}.")
+        if (c.call.isNotEmpty()) {
+            appendLine(c.call + " Keep answers short. Placing a call, or starting playback (play, next, previous, toggle), now needs the owner's tap on a show_ui confirmation first: the tool refuses and says how to ask. set_volume without a stream changes the call's volume (the ringer's while it rings).")
+        }
         if (!c.matrix) appendLine("Matrix isn't set up on this phone (no homeserver or token): the Matrix tools will fail; send texts as SMS and say so.")
         if (c.background) {
             appendLine("This turn runs in the background: a wait you set was met. The owner isn't looking; your answer reaches them as a notification, so make it stand alone in a sentence or two. Do only what they asked for then; for anything more (paying, agreeing to terms, contacting someone new), tell them and stop.")
