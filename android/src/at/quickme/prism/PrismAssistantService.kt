@@ -12,6 +12,8 @@ import android.service.voice.VoiceInteractionSessionService
 import android.speech.RecognitionService
 import android.speech.SpeechRecognizer
 import android.util.Log
+import at.quickme.prism.watch.Watch
+import at.quickme.prism.watch.WatchAssistActivity
 
 /** In showSession's args: a hold on Pixel Buds asks (BudsAssistant.kt). */
 private const val FROM_BUDS = "at.quickme.prism.FROM_BUDS"
@@ -113,6 +115,17 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     }
 
     override fun onShow(args: Bundle?, showFlags: Int) {
+        // On the watch, holding the button opens the watch's assistant
+        // (Prism holds the assistant role there, enroll.py --watch).
+        if (Watch.on(context)) {
+            try {
+                startAssistantActivity(Intent(context, WatchAssistActivity::class.java))
+            } catch (e: RuntimeException) {
+                Log.w("PrismAssistant", "Could not open the watch's assistant", e)
+                hide()
+            }
+            return
+        }
         // A new invocation can arrive before the previous overlay reaches onDestroy.
         if (overlay?.isFinishing == true) overlay = null
         val invocation = args?.getInt("invocation_type", 0)

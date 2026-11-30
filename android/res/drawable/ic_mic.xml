@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Material Symbols "mic" (outlined, Apache 2.0): the watch assistant's mic button. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="28dp" android:height="28dp" android:viewportWidth="960" android:viewportHeight="960">
+    <group android:translateY="960">
+        <path android:fillColor="#FFFFFFFF" android:pathData="M480,-400Q430,-400 395,-435Q360,-470 360,-520L360,-760Q360,-810 395,-845Q430,-880 480,-880Q530,-880 565,-845Q600,-810 600,-760L600,-520Q600,-470 565,-435Q530,-400 480,-400ZM480,-640ZM440,-120L440,-243Q336,-257 268,-336Q200,-415 200,-520L280,-520Q280,-437 338.5,-378.5Q397,-320 480,-320Q563,-320 621.5,-378.5Q680,-437 680,-520L760,-520Q760,-415 692,-336Q624,-257 520,-243L520,-120L440,-120ZM480,-480Q497,-480 508.5,-491.5Q520,-503 520,-520L520,-760Q520,-777 508.5,-788.5Q497,-800 480,-800Q463,-800 451.5,-788.5Q440,-777 440,-760L440,-520Q440,-503 451.5,-491.5Q463,-480 480,-480Z" />
+    </group>
+</vector>

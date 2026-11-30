@@ -101,6 +101,8 @@ object Approver {
                 for (a in list) if (a.id !in shown) notify(c, a)
                 shown.clear()
                 shown.addAll(ids)
+                // And on the watch (watch/PhoneHub.kt).
+                at.quickme.prism.watch.PhoneHub.approvals(c, list)
             }
         }
         scope.launch {
@@ -159,6 +161,8 @@ object Approver {
             .setCategory(Notification.CATEGORY_CALL)
             .setContentIntent(pi)
             .setOngoing(true)
+            // The watch shows its own (watch/WatchSide.kt), answered as the watch.
+            .setLocalOnly(true)
             .setAutoCancel(false)
         if (a.expiresAt != 0L) builder.setTimeoutAfter(maxOf(1000, a.expiresAt * 1000 - System.currentTimeMillis()))
         if (inFront) {

@@ -150,6 +150,10 @@ object Netbird {
             setStatus("off in this build: only the release app runs NetBird")
             return
         }
+        if (at.quickme.prism.watch.Watch.on(app)) {
+            setStatus("not on the watch: the cluster reaches it through the phone (watch/AdbBridge.kt)")
+            return
+        }
         if (VpnService.prepare(app) != null) {
             setStatus("needs the owner's VPN consent")
             return
@@ -197,7 +201,8 @@ object Netbird {
     @JvmStatic
     fun needsConsent(c: Context): Intent? {
         val app = c.applicationContext
-        if (app.packageName != RELEASE_PACKAGE) return null
+        // The watch has no VPN service at all (VpnService.prepare throws there), and no NetBird.
+        if (app.packageName != RELEASE_PACKAGE || at.quickme.prism.watch.Watch.on(app)) return null
         return VpnService.prepare(app)
     }
 

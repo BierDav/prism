@@ -11,6 +11,9 @@
 //
 // The recognizer is told the names the owner is likely to say: the contacts,
 // starred and frequent ones first (Contacts.names).
+//
+// The audio is the phone's own mic, or another's: the watch streams its mic
+// to the phone (watch/WatchVoice.kt), which writes it down here the same way.
 
 package at.quickme.prism
 
@@ -41,7 +44,42 @@ import java.util.concurrent.atomic.AtomicInteger
  * callback is on the main thread, and [Events.closed] comes after the
  * utterance.
  */
-internal class ClaudeVoice(private val context: Context, private val events: Events) {
+internal class ClaudeVoice(
+    private val context: Context,
+    private val events: Events,
+    /** Where the audio comes from (16 kHz mono 16-bit PCM): the phone's mic unless given. */
+    private val audio: (() -> Audio?)? = null,
+) {
+    /** 16 kHz mono 16-bit PCM as it is said; [read] returns -1 once there is no more. */
+    interface Audio : java.io.Closeable {
+        fun read(buf: ByteArray, off: Int, len: Int): Int
+    }
+
+    /** The phone's mic. */
+    private class Mic(private val rec: AudioRecord) : Audio {
+        override fun read(buf: ByteArray, off: Int, len: Int): Int = rec.read(buf, off, len).let { if (it < 0) -1 else it }
+        override fun close() {
+            try {
+                rec.stop()
+            } catch (_: IllegalStateException) {
+            }
+            rec.release()
+        }
+    }
+
+    /** Another device's mic as a stream (the watch's, over the Data Layer). */
+    class Stream(private val input: java.io.InputStream) : Audio {
+        override fun read(buf: ByteArray, off: Int, len: Int): Int = try {
+            input.read(buf, off, len)
+        } catch (_: IOException) {
+            -1
+        }
+        override fun close() = try {
+            input.close()
+        } catch (_: IOException) {
+        }
+    }
+
     interface Events {
         fun ready()
         fun level(level: Float)
@@ -88,24 +126,38 @@ internal class ClaudeVoice(private val context: Context, private val events: Eve
         main.post { if (!cancelled) block() }
     }
 
+    /** The phone's mic, recording; null (and failed) when Prism may not or it isn't there. */
     @SuppressLint("MissingPermission")
-    private fun record(language: String) {
+    private fun mic(): Audio? {
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             post { events.failed("Prism may not use the microphone.") }
-            micEnded()
-            return
+            return null
         }
-        val frame = ClaudeSpeech.FRAME_BYTES
         val min = AudioRecord.getMinBufferSize(ClaudeSpeech.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val rec = try {
             AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, ClaudeSpeech.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT, maxOf(min, frame * 4))
+                AudioFormat.ENCODING_PCM_16BIT, maxOf(min, ClaudeSpeech.FRAME_BYTES * 4))
         } catch (_: RuntimeException) {
             null
         }
         if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
             rec?.release()
             post { events.failed("The microphone is not available.") }
+            return null
+        }
+        try {
+            rec.startRecording()
+        } catch (e: IllegalStateException) {
+            rec.release()
+            post { events.failed("The microphone is not available.") }
+            return null
+        }
+        return Mic(rec)
+    }
+
+    private fun record(language: String) {
+        val frame = ClaudeSpeech.FRAME_BYTES
+        val rec = (audio ?: ::mic)() ?: run {
             micEnded()
             return
         }
@@ -120,7 +172,6 @@ internal class ClaudeVoice(private val context: Context, private val events: Eve
             }
         }
         try {
-            rec.startRecording()
             post { events.ready() }
             val endpointer = ClaudeSpeech.Endpointer(silenceMs = silenceMs)
             // A little audio from before speech was detected, so its first sound isn't cut.
@@ -136,6 +187,8 @@ internal class ClaudeVoice(private val context: Context, private val events: Eve
                 var n = 0
                 while (n < frame) {
                     val r = rec.read(buf, n, (if (n < half) half else frame) - n)
+                    // No more audio (the other device stopped, the mic failed): what was said still counts.
+                    if (r < 0) recording = false
                     if (r <= 0) break
                     val was = n
                     n += r
@@ -177,11 +230,7 @@ internal class ClaudeVoice(private val context: Context, private val events: Eve
             if (!cancelled && endpointer.speaking && utterance.size() > frame * 3) end(live, utterance.toByteArray(), language, keyterms)
             else live?.abandon()
         } finally {
-            try {
-                rec.stop()
-            } catch (_: IllegalStateException) {
-            }
-            rec.release()
+            rec.close()
             micEnded()
         }
     }
