@@ -38,6 +38,9 @@ dependencies:
   - $libs.material.icons.core
   - $libs.lifecycle.runtime.compose
   - $libs.androidx.core
+  # The assistant's browser (assistant/Browser.kt): no X-Requested-With
+  # header, as Chrome sends none.
+  - $libs.androidx.webkit
   # shared/'s engine for Ktor here, and its replica's JNA, for Android.
   - $libs.ktor.client.okhttp
   - $libs.serialization.json
