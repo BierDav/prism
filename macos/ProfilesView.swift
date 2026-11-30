@@ -311,7 +311,6 @@ struct ProfilesView: View {
 
     private struct VisibleEntry {
         let position: Int
-        let index: Int
         let key: String
     }
 
@@ -321,7 +320,7 @@ struct ProfilesView: View {
         let indices = entries.enumerated().compactMap { index, entry in
             isVisible(entry, in: placement.models) ? index : nil
         }
-        let rows = indices.enumerated().map { VisibleEntry(position: $0.offset, index: $0.element, key: keys[$0.element]) }
+        let rows = indices.enumerated().map { VisibleEntry(position: $0.offset, key: keys[$0.element]) }
         let headerTitle = draft?.original.map { "Edit \($0.displayLabel)" } ?? "New Profile"
         return PopoutScrollView {
             VStack(alignment: .leading, spacing: 0) {
