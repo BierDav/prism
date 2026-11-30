@@ -152,17 +152,30 @@ internal object Browser {
             try {
                 block(ensure(app.applicationContext))
             } finally {
-                idle = scope.launch {
-                    delay(IDLE_MS)
-                    lock.withLock { if (showing == null) closeNow() }
-                }
+                closeWhenIdle()
             }
         }
     }
 
     /** Runs [block] with the open browser, or returns null when it is closed (nothing to act on). */
     suspend fun <T> ifOpen(block: suspend (WebView) -> T): T? = lock.withLock {
-        withContext(Dispatchers.Main) { view?.let { block(it) } }
+        withContext(Dispatchers.Main) {
+            val v = view ?: return@withContext null
+            idle?.cancel()
+            try {
+                block(v)
+            } finally {
+                closeWhenIdle()
+            }
+        }
+    }
+
+    /** Closes the browser [IDLE_MS] after the last action (every action, browser_show's wait included, starts it over). */
+    private fun closeWhenIdle() {
+        idle = scope.launch {
+            delay(IDLE_MS)
+            lock.withLock { if (showing == null) closeNow() }
+        }
     }
 
     private fun ensure(app: Context): WebView {

@@ -12,6 +12,7 @@ use crate::leader::Clock;
 use rocky_prism::PrismClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The `settings` key of the session the app hands over (and the leader
@@ -523,9 +524,19 @@ pub fn next_step(session: &Session, access: Option<&Access>, memory: &Memory, no
     if memory.refresh_token.as_deref() != Some(session.refresh_token.as_str()) {
         // A new sign-in, or a leader that hasn't refreshed this one yet. An
         // error from the session it replaced doesn't hold it back; one
-        // QuickMe gave for this very token (`memory` names it) does.
+        // QuickMe gave for this very token (`memory` names it) does. A fresh
+        // access token is taken over as it is: refreshing at once would
+        // spend the refresh token on every change of leader, and with a
+        // replica that hasn't synced the last rotation, a spent one.
         return match access {
             Some(a) if !a.error.is_empty() && memory.refresh_token.is_none() => Step::Nothing,
+            Some(a)
+                if a.error.is_empty()
+                    && !a.access_token.is_empty()
+                    && a.expires_at - now >= REFRESH_BEFORE_SECS =>
+            {
+                Step::Identities
+            }
             _ => Step::Refresh,
         };
     }
@@ -544,7 +555,7 @@ pub fn next_step(session: &Session, access: Option<&Access>, memory: &Memory, no
 }
 
 /// Runs the session's check every [`CHECK_EVERY`] while this worker leads.
-pub(crate) async fn lead(client: &PrismClient, now: &Clock) {
+pub(crate) async fn lead(client: &Arc<PrismClient>, now: &Clock) {
     let quickme = QuickMe::from_env();
     let mut memory = Memory::default();
     let mut ticker = tokio::time::interval(CHECK_EVERY);
@@ -560,7 +571,7 @@ pub(crate) async fn lead(client: &PrismClient, now: &Clock) {
 /// One check of the session: refreshes it when due, reads the linked
 /// accounts, and adds mail accounts for new Gmail and Microsoft ones.
 pub async fn check(
-    client: &PrismClient,
+    client: &Arc<PrismClient>,
     quickme: &QuickMe,
     memory: &mut Memory,
     now: i64,
@@ -575,6 +586,7 @@ pub async fn check(
         Step::Refresh => refresh(client, quickme, memory, session, access, now).await,
         Step::Identities => {
             let access = access.expect("Identities needs a token");
+            memory.refresh_token = Some(session.refresh_token.clone());
             match quickme.userinfo(&access.access_token).await {
                 Ok(info) => {
                     let token = access.access_token.clone();
@@ -582,19 +594,24 @@ pub async fn check(
                     memory.identities_token = Some(token);
                     Ok(())
                 }
-                Err(None) => {
-                    // The token stopped working: refresh at the next check.
-                    memory.refresh_token = None;
-                    Err("QuickMe refused the access token; refreshing at the next check".into())
-                }
+                // The token stopped working: refresh now.
+                Err(None) => refresh(client, quickme, memory, session, Some(access), now).await,
                 Err(Some(why)) => Err(why),
             }
         }
     }
 }
 
+/// How a refresh ended, once the rotated refresh token is safe.
+enum Rotation {
+    Refused(String),
+    /// The owner signed out or in again meanwhile: the new token is dropped.
+    Dropped,
+    Stored(Box<(Tokens, Session)>),
+}
+
 async fn refresh(
-    client: &PrismClient,
+    client: &Arc<PrismClient>,
     quickme: &QuickMe,
     memory: &mut Memory,
     session: Session,
@@ -602,9 +619,22 @@ async fn refresh(
     now: i64,
 ) -> Result<(), String> {
     let before = access.clone().unwrap_or_default();
-    let tokens = match quickme.refresh(&session.refresh_token).await {
-        Ok(tokens) => tokens,
-        Err(RefreshError::Refused(why)) => {
+    // Refreshing spends the refresh token, so this runs on its own until the
+    // rotated one is stored: losing the lead mid-way drops `lead()`, and
+    // with it a token no one else has.
+    let rotation = {
+        let (client, quickme, session) = (client.clone(), quickme.clone(), session.clone());
+        tokio::spawn(async move { rotate(&client, &quickme, session, now).await })
+            .await
+            .map_err(|e| format!("the QuickMe refresh stopped: {e}"))??
+    };
+    let (tokens, rotated) = match rotation {
+        Rotation::Stored(stored) => *stored,
+        Rotation::Dropped => {
+            *memory = Memory::default();
+            return Ok(());
+        }
+        Rotation::Refused(why) => {
             memory.refresh_token = Some(session.refresh_token.clone());
             // Still this session? A new sign-in may have come meanwhile.
             if read_session(client).await?.map(|s| s.refresh_token) != Some(session.refresh_token) {
@@ -620,17 +650,52 @@ async fn refresh(
             write_access(client, &refused, now).await?;
             return Err(why);
         }
+    };
+    memory.refresh_token = Some(rotated.refresh_token.clone());
+
+    let mut fresh = Access {
+        access_token: tokens.access_token.clone(),
+        expires_at: now + tokens.expires_in.max(0),
+        subject: rotated.subject.clone(),
+        username: rotated.username.clone(),
+        email: rotated.email.clone(),
+        name: rotated.name.clone(),
+        identities: before.identities.clone(),
+        updated_at: now,
+        error: String::new(),
+    };
+    let userinfo = quickme.userinfo(&tokens.access_token).await;
+    if let Ok(info) = &userinfo {
+        fresh = with_userinfo(fresh, info);
+        memory.identities_token = Some(tokens.access_token.clone());
+    }
+    publish(client, &before, fresh, now).await?;
+    match userinfo {
+        Ok(_) => Ok(()),
+        Err(why) => Err(format!(
+            "refreshed, but reading the linked accounts failed: {}",
+            why.unwrap_or_else(|| "QuickMe refused the new token".into())
+        )),
+    }
+}
+
+/// Refreshes the session and stores the rotated refresh token before
+/// anything else can fail, unless the owner signed out or signed in again
+/// meanwhile (then the new one is dropped).
+async fn rotate(
+    client: &PrismClient,
+    quickme: &QuickMe,
+    session: Session,
+    now: i64,
+) -> Result<Rotation, String> {
+    let tokens = match quickme.refresh(&session.refresh_token).await {
+        Ok(tokens) => tokens,
+        Err(RefreshError::Refused(why)) => return Ok(Rotation::Refused(why)),
         Err(RefreshError::Failed(why)) => return Err(why),
     };
-    // The old refresh token is spent: the new one goes back into the session
-    // before anything else can fail, unless the owner signed out or signed
-    // in again meanwhile (then this one is dropped).
     match read_session(client).await? {
         Some(s) if s.refresh_token == session.refresh_token => {}
-        _ => {
-            *memory = Memory::default();
-            return Ok(());
-        }
+        _ => return Ok(Rotation::Dropped),
     }
     let claims = id_token_claims(&tokens.id_token).ok();
     let rotated = Session {
@@ -659,32 +724,7 @@ async fn refresh(
             Err(err) => return Err(format!("storing the rotated session failed: {err}")),
         }
     }
-    memory.refresh_token = Some(rotated.refresh_token.clone());
-
-    let mut fresh = Access {
-        access_token: tokens.access_token.clone(),
-        expires_at: now + tokens.expires_in.max(0),
-        subject: rotated.subject.clone(),
-        username: rotated.username.clone(),
-        email: rotated.email.clone(),
-        name: rotated.name.clone(),
-        identities: before.identities.clone(),
-        updated_at: now,
-        error: String::new(),
-    };
-    let userinfo = quickme.userinfo(&tokens.access_token).await;
-    if let Ok(info) = &userinfo {
-        fresh = with_userinfo(fresh, info);
-        memory.identities_token = Some(tokens.access_token.clone());
-    }
-    publish(client, &before, fresh, now).await?;
-    match userinfo {
-        Ok(_) => Ok(()),
-        Err(why) => Err(format!(
-            "refreshed, but reading the linked accounts failed: {}",
-            why.unwrap_or_else(|| "QuickMe refused the new token".into())
-        )),
-    }
+    Ok(Rotation::Stored(Box::new((tokens, rotated))))
 }
 
 /// A claim from a newer token, unless it has none.
@@ -1027,15 +1067,21 @@ mod tests {
             next_step(&s, Some(&access("a0", now + 3600)), &seen, now),
             Step::Identities
         );
-        // A new sign-in, or a leader that just took over: refresh.
+        // A new sign-in, or a leader that just took over: a fresh token is
+        // taken over (the refresh token isn't spent), one that is due isn't.
         assert_eq!(
             next_step(&session("r2"), Some(&access("a1", now + 3600)), &seen, now),
-            Step::Refresh
+            Step::Identities
         );
         assert_eq!(
             next_step(&s, Some(&access("a1", now + 3600)), &Memory::default(), now),
+            Step::Identities
+        );
+        assert_eq!(
+            next_step(&s, Some(&access("a1", now + 1199)), &Memory::default(), now),
             Step::Refresh
         );
+        assert_eq!(next_step(&s, None, &Memory::default(), now), Step::Refresh);
         // Refused: waits for a new sign-in instead of asking again.
         let refused = Access {
             error: REFUSED.into(),
@@ -1172,9 +1218,11 @@ mod tests {
     #[tokio::test]
     async fn the_leader_keeps_the_session_and_adds_its_mail_accounts() {
         let dir = tempfile::tempdir().unwrap();
-        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
-            .await
-            .unwrap();
+        let client = Arc::new(
+            PrismClient::open_or_create(dir.path().display().to_string(), None)
+                .await
+                .unwrap(),
+        );
         let (fake, quickme) = fake().await;
         let now = 1_800_000_000;
         // What PUT /v1/quickme/session stored, and a mail account of the owner's.
@@ -1207,9 +1255,22 @@ mod tests {
             .await
             .unwrap();
 
-        // A leader that hasn't refreshed this session yet does at once.
+        // A leader new to the session takes the app's fresh token over: it
+        // reads the linked accounts and adds their mail accounts, but
+        // doesn't spend the refresh token.
         let mut memory = Memory::default();
         check(&client, &quickme, &mut memory, now).await.unwrap();
+        assert_eq!(*fake.refreshes.lock().unwrap(), 0);
+        let s: Session = setting(&client, SESSION_SETTING).await.unwrap();
+        assert_eq!(s.refresh_token, "r1");
+        let mail = mail_accounts(client.get_setting(MAIL_SETTING).await.unwrap().as_deref());
+        assert_eq!(mail.len(), 2);
+        // Due: it refreshes.
+        check(&client, &quickme, &mut memory, now + 2500)
+            .await
+            .unwrap();
+        assert_eq!(*fake.refreshes.lock().unwrap(), 1);
+        let now = now + 2500;
         let s: Session = setting(&client, SESSION_SETTING).await.unwrap();
         assert_eq!(
             (s.refresh_token.as_str(), s.email.as_str()),
