@@ -97,6 +97,52 @@ The Mac uses its replica as the phone does, through `shared/`:
 what is the Mac's own: the popout, the notifications and the Secure Enclave
 key.
 
+**Trackpad media gestures** (`macos/Trackpad.swift`,
+`macos/TrackpadGestures.swift`): swipe up or down with four fingers for the
+volume, and right or left for the next or previous track. A track skip has a
+commit point 16 mm out, with the haptics of Android's expressive
+notification swipe: short of it a low tick every 60 ms, also while the
+fingers rest, swelling from nothing as they near the point; crossing it an
+approving da-dum that releases like a spring (one softer bounce), and after
+that nothing more. Going back under it with the fingers down plays it
+backwards (DUM-da), cancels, and the ticks resume. The direction is the one
+the swipe started in: turning back fades the ticks out, and past the start
+there are none and no skip the other way. The skip happens when the fingers
+lift (or after a quick flick). Each volume step is 1/32 every 3 mm of slow
+travel, with a haptic tick on each that follows the volume, faint near 0 %
+and stronger towards 100 %, and the commit's spring once as it arrives at
+either end. Faster swipes are accelerated like the pointer, up to 8×, so a
+quick 25 mm flick sweeps the whole range. The volume is set through
+CoreAudio, finer than the volume keys' 1/16, without a HUD: the haptics say
+it. Once a gesture has started it goes on until the last finger lifts, and
+the page doesn't scroll meanwhile.
+
+The contacts come raw from MultitouchSupport. Motion is the median of the
+per-finger deltas, so a finger landing or lifting moves nothing. Thumbs and
+palms (ellipses over 13.5 mm; fingertips are about 8) never count as
+fingers, and any fifth contact rejects the gesture. A small
+logistic-regression model decides from the motion's shape whether it was a
+deliberate swipe and not a pinch, a rotation, or three fingers beside a
+resting thumb. Volume steps go through a detent quantizer with hysteresis.
+The scroll stops as soon as three fingertips touch, before the fourth lands,
+so two fingers landing first can't start a page swipe; the system's swipe,
+magnify and rotate events stop during a gesture too, and the capture holds
+250 ms after the lift, as the scroll runs behind the frames and still sends
+the gesture's late fling. Scroll capture and the media keys need
+Accessibility. 4-finger swipes must be off in System Settings (Spaces on
+three fingers).
+
+`~/Library/Application Support/Prism/trackpad.json` overrides the tuning
+(`GestureTuning`: `stepMM`, `volumeStep`, `accelMax`, `trackMM`,
+`crumbleInterval`, `leftIsNext`, `enabled`, `logEvents` for diagnostics, …)
+and is read again live. The model's weights are hand-set until
+`trackpad-train` fits them to recordings of the owner's hands: record with
+`trackpad-record swipe-1.jsonl` (deliberate swipes) and `trackpad-record
+other-1.jsonl` (scrolling, pinches, resting hands), check with
+`trackpad-replay`, then train with `trackpad-train swipe-*.jsonl
+other-*.jsonl`. These and `trackpad-status` and `trackpad-haptic` are
+subcommands of `/Applications/Prism.app/Contents/MacOS/Prism`.
+
 On a Mac, `prism pubkey | self-test | sign -n NAMESPACE FILE | preview` run
 the app (the CLI hands these subcommands to
 `/Applications/Prism.app/Contents/MacOS/Prism`).
