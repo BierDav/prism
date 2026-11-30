@@ -1,8 +1,10 @@
 // The overlay's transcript: what the owner said, what the assistant answered,
-// a line per tool while it runs and its card once it ran, as an A2UI surface
-// (A2ui.kt: a card is a surface with the card's component at its root; the
-// model composes others with show_ui). The harness reports its progress as
-// Events; Transcript.after folds each into the entries the UI shows.
+// a line per tool while it runs, and the surfaces the model shows with show_ui
+// (A2ui.kt). A tool's card is kept as a surface too (a surface with the card's
+// component at its root) but hidden: the owner sees it only where the model
+// puts it in a surface of its own (show_ui's ToolResult, by its cardRef).
+// The harness reports its progress as Events; Transcript.after folds each
+// into the entries the UI shows (TranscriptRows folds a turn's tool lines).
 // Serializable for the resume window (AssistantMemory); entries stored as
 // typed cards before A2UI become surfaces when read (migrated).
 
@@ -74,7 +76,9 @@ sealed interface Entry {
     /**
      * A tool's card or the model's composition: an A2UI surface, kept as its
      * createSurface. Only a card a tool made is [trusted]: its buttons act on
-     * the phone; what the model composed (show_ui) only ever makes turns.
+     * the phone; what the model composed (show_ui) only ever makes turns. A
+     * tool's card is [hidden] (drawn only inside a model's surface, as a
+     * ToolResult), its line saying [label]; those stored before were shown.
      */
     @Serializable
     @SerialName("ui")
@@ -86,6 +90,9 @@ sealed interface Entry {
         val trusted: Boolean = false,
         /** Rows after this one that hold the surface (Conversations.uiRows); 0 when this row has it all. */
         val parts: Int = 0,
+        val hidden: Boolean = false,
+        /** What the tool's line said while it ran (a hidden card is a line of the folded turn). */
+        val label: String = "",
     ) : Entry
 
     @Serializable
@@ -107,12 +114,15 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
             val id = stepId(event.callId)
             val ui = event.ui?.takeIf { !event.failed }
             val changed = ui?.let { changed(it) } ?: this
+            val started = entries.firstOrNull { it.id == id } as? Entry.Step
             val done: Entry = when {
-                event.card != null && !event.failed -> Entry.Ui(id, event.tool, CardSurfaces.surface(event.card, id), trusted = true)
+                event.card != null && !event.failed -> Entry.Ui(
+                    id, event.tool, CardSurfaces.surface(event.card, id), trusted = true, hidden = true,
+                    label = started?.label ?: Tools.label(event.tool),
+                )
                 ui?.created != null -> Entry.Ui(id, event.tool, ui.created)
                 ui != null -> Entry.Step(id, event.tool, ui.summary().substringBefore(';').trimEnd('.'), running = false)
                 else -> {
-                    val started = entries.firstOrNull { it.id == id } as? Entry.Step
                     Entry.Step(
                         id, event.tool, started?.label ?: Tools.label(event.tool),
                         running = false, failed = event.failed, detail = event.text.take(DETAIL_CHARS),
@@ -164,6 +174,10 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
     /** Surface [surfaceId] if the model made it (show_ui may change it); null for none or a tool's card. */
     fun modelSurface(surfaceId: String): Surface? = surface(surfaceId)?.takeIf { !it.trusted }?.surface
 
+    /** The tool's card that [ref] names (show_ui's ToolResult): the newest with that [cardRef]. */
+    fun cardEntry(ref: String): Entry.Ui? =
+        entries.lastOrNull { it is Entry.Ui && it.trusted && cardRef(it.id) == ref.trim() } as Entry.Ui?
+
     /** The card of entry [id] replaced by [card] (an edited message, an agent that now has its ID). */
     fun withCard(id: String, card: Card): Transcript =
         copy(entries = entries.map { if (it.id == id && it is Entry.Ui) it.copy(surface = CardSurfaces.withCard(it.surface, card)) else it })
@@ -196,6 +210,18 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
     companion object {
         /** How a tool's card's surfaceId starts (its tool call's): never one show_ui may use. */
         const val TOOL_SURFACE = "tool:"
+
+        /**
+         * The short name of the card of entry [entryId] ("tool:" and its call),
+         * which the model gets with the tool's result and puts in show_ui
+         * (ToolResult's "call") to show the card: "c" and its hash, base 36.
+         */
+        fun cardRef(entryId: String): String = "c" + Integer.toUnsignedString(entryId.hashCode(), 36)
+
+        /** What the model is told about a tool's card, after the tool's result. */
+        fun cardNote(entryId: String): String =
+            "[Its card \"${cardRef(entryId)}\" is ready but not shown. To show it, put {\"id\": \"…\", \"component\": \"ToolResult\", " +
+                "\"call\": \"${cardRef(entryId)}\"} in a show_ui surface.]"
     }
 }
 

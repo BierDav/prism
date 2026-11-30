@@ -193,8 +193,24 @@ its words and steps, from its T3 thread (`AssistConversation.kt`,
 `GET /v1/agents/{id}/activity`), and what you send next goes to the same
 thread (`POST /v1/agents/{id}/messages`); + starts a new request. The
 assistant's conversations are kept in Prism's replica (`assistant_*`
-tables, so on every device and across reinstalls); "New chat" starts another
-and keeps the last. Asked to be told, alerted or rung when something
+tables, so on every device and across reinstalls). Above the panel (or
+the card) a strip shows every chat of the last 15 minutes as one Material
+Symbols icon and one word, the newest at the right, where the right thumb
+is (`assistant/RecentChats.kt`): the text generation
+profile's model (Phone › Profiles › Actions, else the assistant's) picks the
+label once the owner said what a chat is about, from every icon name there
+is and the labels already in the strip (`assistant/ChatLabeler.kt`,
+`assistant/core/ChatLabels.kt`; kept on the phone by conversation). A tap
+opens a chat, also while it or another still answers: each runs on in its
+own session, and its chip shimmers meanwhile. The chat shown has a squarer
+chip; tapped again it closes, and the field starts a new chat. A chat
+opening rises out of the composer and closing sinks back into it; from one
+chat to another the panel takes the next one's size as they cross-fade. A
+chat waits for its label as a skeleton, which a soft edge then wipes into
+the label. The icons are drawn
+from Material Symbols Rounded (Apache-2.0, notice in
+`android/assets/licenses/NOTICE.MaterialSymbols`), one static instance in
+`android/res/font/`. Asked to be told, alerted or rung when something
 happens ("ring my phone when Alexander's email arrives"), the assistant
 finds out what is meant (web search, the contacts and mail), writes a
 subscription's script, tries it on the leader (`test_subscription`) and

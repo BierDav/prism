@@ -142,6 +142,61 @@ object Tools {
             else -> tool.replace('_', ' ')
         }
     }
+
+    /** What [tool] is about in a word or two, for a folded turn's summary ("Flashlight, Weather"). */
+    fun noun(tool: String): String = when (tool) {
+        WEATHER -> "Weather"
+        FIND_CONTACTS -> "Contacts"
+        CALL -> "Call"
+        SEND_SMS, READ_SMS -> "SMS"
+        MATRIX_ROOMS, MATRIX_READ, MATRIX_SEND, MATRIX_EDIT -> "Matrix"
+        MAIL_ACCOUNTS, MAIL_LIST, MAIL_READ, MAIL_SEND -> "Mail"
+        ALARM -> "Alarm"
+        TIMER -> "Timer"
+        OPEN_APP -> "App"
+        OPEN_URL -> "Link"
+        NAVIGATE -> "Directions"
+        MEDIA -> "Media"
+        VOLUME -> "Volume"
+        FLASHLIGHT -> "Flashlight"
+        DND -> "Do Not Disturb"
+        CALENDAR -> "Calendar"
+        SCREENSHOT -> "Screen"
+        START_T3, LIST_T3, SEND_T3, T3_PROJECTS, T3_PROFILES -> "T3"
+        SHOW_UI -> "Surface"
+        WEB_SEARCH, WEB_FETCH -> "Web"
+        WAIT_FOR, LIST_WAITS, CANCEL_WAIT -> "Wait"
+        LIST_SUBSCRIPTIONS, TEST_SUBSCRIPTION, CREATE_SUBSCRIPTION, DELETE_SUBSCRIPTION -> "Subscription"
+        else -> tool.replace('_', ' ').replaceFirstChar { it.uppercaseChar() }
+    }
+
+    /** [tool]'s Material Symbols (Rounded) icon, as the transcript's tool lines draw it. */
+    fun symbol(tool: String): String = when (tool) {
+        WEATHER -> "partly_cloudy_day"
+        FIND_CONTACTS -> "person_search"
+        CALL -> "call"
+        SEND_SMS, READ_SMS -> "sms"
+        MATRIX_ROOMS, MATRIX_READ, MATRIX_SEND, MATRIX_EDIT -> "forum"
+        MAIL_ACCOUNTS, MAIL_LIST, MAIL_READ, MAIL_SEND -> "mail"
+        ALARM -> "alarm"
+        TIMER -> "timer"
+        OPEN_APP -> "apps"
+        OPEN_URL -> "link"
+        NAVIGATE -> "directions"
+        MEDIA -> "play_circle"
+        VOLUME -> "volume_up"
+        FLASHLIGHT -> "flashlight_on"
+        DND -> "do_not_disturb_on"
+        CALENDAR -> "calendar_month"
+        SCREENSHOT -> "screenshot_monitor"
+        START_T3, LIST_T3, SEND_T3, T3_PROJECTS, T3_PROFILES -> "terminal"
+        SHOW_UI -> "dashboard"
+        WEB_SEARCH -> "travel_explore"
+        WEB_FETCH -> "article"
+        WAIT_FOR, LIST_WAITS, CANCEL_WAIT -> "hourglass_top"
+        LIST_SUBSCRIPTIONS, TEST_SUBSCRIPTION, CREATE_SUBSCRIPTION, DELETE_SUBSCRIPTION -> "notifications_active"
+        else -> "build"
+    }
 }
 
 /** A tool's arguments were unusable: [message] goes back to the model, which can correct them. */

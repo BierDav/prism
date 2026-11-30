@@ -167,6 +167,9 @@ fun rememberSurfaceHost(entries: List<Entry>, onAction: (suspend (String, UiActi
     return host
 }
 
+/** The renderer drawing the surface around, for a tool's card inside it (ToolResult). */
+internal val LocalSurfaceHost = androidx.compose.runtime.compositionLocalOf<SurfaceHost?> { null }
+
 /** Surface [surfaceId] as the renderer draws it; nothing while it isn't ready. */
 @Composable
 fun A2uiSurface(host: SurfaceHost, surfaceId: String, modifier: Modifier = Modifier) {
@@ -175,6 +178,7 @@ fun A2uiSurface(host: SurfaceHost, surfaceId: String, modifier: Modifier = Modif
     CompositionLocalProvider(
         LocalA2uiReadinessEvaluator provides host.readiness,
         LocalSurfaceStatus provides (host.status[surfaceId] ?: SurfaceStatus()),
+        LocalSurfaceHost provides host,
     ) {
         when (val root = observeA2uiComponentState(surface)) {
             is A2uiComponentState.Success -> A2uiComponent(root.component, modifier.fillMaxWidth())

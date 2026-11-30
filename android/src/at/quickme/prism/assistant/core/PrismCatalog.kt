@@ -141,7 +141,19 @@ object PrismCatalog {
         return Spec(name, description, (0 until d.elementsCount).map { i -> Prop(d.getElementName(i), Kind.DYN_ANY, !d.isElementOptional(i)) }, s)
     }
 
-    val all: Map<String, Spec> = (basic + cards).associateBy { it.name }
+    /**
+     * A tool's own card from this chat, by the name its result gave the model
+     * (Transcript.cardRef): drawn as the tool made it, its buttons acting on
+     * the phone, where the model's own components only ever make turns.
+     */
+    const val TOOL_RESULT = "ToolResult"
+    val toolResult = Spec(
+        TOOL_RESULT,
+        "A tool's own card from this chat, by the name its result gave (\"c…\"); its buttons act on the phone.",
+        listOf(p("call", Kind.STRING, true)),
+    )
+
+    val all: Map<String, Spec> = (basic + cards + toolResult).associateBy { it.name }
 
     /** The component that shows [card]. */
     fun specOf(card: Card): Spec = cards.first { it.card!!.descriptor.serialName == cardSerializer(card).descriptor.serialName }
@@ -170,6 +182,7 @@ object PrismCatalog {
         append(basic.joinToString("; ") { s -> s.name + "(" + s.props.filter { it.name != "weight" && !it.name.startsWith("@") }.joinToString(", ") { pr -> describe(pr) } + ")" })
         append(". Prism cards (properties are the card's fields): ")
         append(cards.joinToString("; ") { s -> s.name + "(" + s.props.filter { it.name != "weight" && !it.name.startsWith("@") }.joinToString(", ") { pr -> pr.name + if (pr.required) "*" else "" } + ")" })
+        append(". ToolResult(call*): a tool's own card from this chat, by the name its result gave (\"c…\"); its buttons act on the phone (prefer it to a card component of your own for what a tool did).")
         append(". * = required. All components also take weight (in a Row or Column).")
     }
 

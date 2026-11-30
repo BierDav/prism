@@ -52,6 +52,7 @@ import at.quickme.prism.assistant.core.Card
 import at.quickme.prism.assistant.core.Event
 import at.quickme.prism.assistant.core.HandNotes
 import at.quickme.prism.assistant.core.Tools
+import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.assistant.core.UiChange
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
@@ -168,8 +169,10 @@ class Harness(
         // Why the last tool call failed, as the tool said it (Koog wraps it
         // in "Tool with name … failed to execute due to the error: …").
         var why: String? = null
+        // The entry the running call's card will have, which the model names to show it (Transcript.cardNote).
+        var cardEntry = ""
         val registry = ToolRegistry {
-            for (t in tools) tool(KoogTool(t, { last = it }, { why = it }))
+            for (t in tools) tool(KoogTool(t, { last = it }, { why = it }, { cardEntry }))
         }
         var progress = sanitize(history)
         val strategy = functionalStrategy<Turn, List<Message>>("prism-assistant") { turn ->
@@ -205,6 +208,7 @@ class Harness(
                         emit(Event.ToolStarted(callId, call.tool, Tools.label(call.tool, args)))
                         last = null
                         why = null
+                        cardEntry = Transcript.TOOL_SURFACE + callId
                         running = i
                         val result = executeTool(call)
                         val output = last?.takeIf { result.resultKind is ToolResultKind.Success }
@@ -309,6 +313,8 @@ class Harness(
         val tool: AssistantTool,
         val ran: (ToolOutput) -> Unit,
         val failed: (String) -> Unit,
+        /** The entry the call's card becomes. */
+        val cardEntry: () -> String,
     ) : Tool<JsonObject, ToolOutput>(
         argsType = typeToken<JsonObject>(),
         resultType = typeToken<String>(),
@@ -325,9 +331,13 @@ class Harness(
             throw e
         }
 
-        override fun encodeResult(result: ToolOutput, serializer: JSONSerializer): JSONElement = JSONPrimitive(result.text)
+        override fun encodeResult(result: ToolOutput, serializer: JSONSerializer): JSONElement = JSONPrimitive(forModel(result))
 
-        override fun encodeResultToString(result: ToolOutput, serializer: JSONSerializer): String = result.text
+        override fun encodeResultToString(result: ToolOutput, serializer: JSONSerializer): String = forModel(result)
+
+        /** The result's text, and how to show its card: the owner sees a tool's card only where the model puts it. */
+        private fun forModel(result: ToolOutput): String =
+            if (result.card == null) result.text else result.text + "\n\n" + Transcript.cardNote(cardEntry())
     }
 
     companion object {

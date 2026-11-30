@@ -62,7 +62,6 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -133,6 +132,7 @@ import at.quickme.prism.assistant.core.TimerCard
 import at.quickme.prism.assistant.core.Toggles
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.Transcript
+import at.quickme.prism.assistant.core.TranscriptRows
 import at.quickme.prism.assistant.core.Weather
 import at.quickme.prism.assistant.core.WeatherCard
 import at.quickme.prism.geminiChip
@@ -192,6 +192,8 @@ fun AssistantTranscript(
     panelModifier: Modifier = Modifier,
     /** The conversation's renderer (AssistantSession.surfaces), shared with its other screens; one of its own without. */
     host: SurfaceHost? = null,
+    /** In place of the last chat's chip and New chat: the overlay's recent-chats strip. */
+    controls: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < 0.5f
@@ -199,9 +201,8 @@ fun AssistantTranscript(
     // At its end from the first frame (a panel that appears at once shows
     // no jump from its top): a list scrolled past its end stops at it.
     val list = rememberLazyListState(entries.size, 100_000)
-    val handoff = transcript.latestHandoff()?.first
     val surfaces = rememberSurfaceHost(entries, onAction, host)
-    val spoken = remember(transcript, running) { transcript.spokenAnswers(running) }
+    val seen = rememberSeenRows(transcript, running)
     LaunchedEffect(entries.size, (entries.lastOrNull() as? Entry.Answer)?.text?.length, running) {
         if (entries.isEmpty()) return@LaunchedEffect
         // To the end of the last item, also once the panel has grown to fit
@@ -213,7 +214,7 @@ fun AssistantTranscript(
         }
     }
     Column(modifier) {
-        AssistControls(
+        if (controls != null) controls() else AssistControls(
             lastChat = lastChat, onLastChat = onLastChat, onNew = onNew, newEnabled = !running,
             lastChatMorph = lastChatMorph, newChatModifier = newChatModifier,
         )
@@ -251,15 +252,7 @@ fun AssistantTranscript(
                     },
                 ),
             ) {
-                items(entries, key = { it.id }) { e ->
-                    Column {
-                        TranscriptEntry(e, surfaces, agent?.takeIf { e.id == handoff }, now)
-                        spoken[e.id]?.let { AnswerSpeaker(e.id, it) }
-                    }
-                }
-                if (thinking(transcript, running)) {
-                    item(key = "thinking") { Thinking() }
-                }
+                transcriptItems(transcript, running, surfaces, agent, now, seen)
             }
         }
     }
@@ -397,9 +390,56 @@ class Morph(val container: Modifier = Modifier, val background: Modifier = Modif
 }
 
 /**
+ * [transcript] as the overlay and the history screen show it
+ * (TranscriptRows): each entry, and a turn's tools folded into one row,
+ * live while [running]. Surfaces are drawn by [host]; [agent] is the
+ * followed hand-off's agent, live in its card wherever that shows.
+ */
+fun androidx.compose.foundation.lazy.LazyListScope.transcriptItems(
+    transcript: Transcript,
+    running: Boolean,
+    host: SurfaceHost,
+    agent: FollowedAgent?,
+    now: (() -> Long)? = null,
+    /** The rows already shown ([rememberSeenRows]): those not in it yet arrive animated (Entrances.kt). */
+    seen: MutableSet<String>? = null,
+) {
+    val rows = TranscriptRows.of(transcript.entries, running)
+    // The speaker under each turn's last answer, once the turn is done.
+    val spoken = transcript.spokenAnswers(running)
+    items(rows, key = { it.key }) { row ->
+        val fresh = remember(row.key) { seen?.add(row.key) == true }
+        val arrives = Modifier.animateItem().entrance(fresh, entranceOf(row))
+        when (row) {
+            is TranscriptRows.One -> Column(arrives) {
+                TranscriptEntry(row.entry, host, agent, now)
+                spoken[row.entry.id]?.let { AnswerSpeaker(row.entry.id, it) }
+            }
+            is TranscriptRows.Work -> WorkRow(row, arrives)
+        }
+    }
+}
+
+/** The rows [transcript] shows now, which are there at once; later ones arrive animated. */
+@Composable
+fun rememberSeenRows(transcript: Transcript, running: Boolean): MutableSet<String> =
+    remember { TranscriptRows.of(transcript.entries, running).map { it.key }.toHashSet() }
+
+private fun entranceOf(row: TranscriptRows.Row): Entrance = when (row) {
+    is TranscriptRows.Work -> Entrance.RISE
+    is TranscriptRows.One -> when (val e = row.entry) {
+        is Entry.User -> Entrance.BUBBLE
+        is Entry.Ui, is Entry.Shown -> Entrance.CARD
+        is Entry.Problem -> Entrance.SHAKE
+        is Entry.Step -> if (e.failed) Entrance.SHAKE else Entrance.RISE
+        is Entry.Answer -> Entrance.RISE
+    }
+}
+
+/**
  * One entry of a transcript, as the overlay and the history screen show it,
  * its surface drawn by [host]; [agent] for the hand-off whose agent is
- * followed.
+ * followed. A tool's hidden card shows only where the model put it.
  */
 @Composable
 fun TranscriptEntry(
@@ -413,7 +453,7 @@ fun TranscriptEntry(
         is Entry.Answer -> MarkdownText(e.text)
         is Entry.Step -> StepLine(e)
         is Entry.Problem -> ProblemLine(e.text)
-        is Entry.Ui -> CompositionLocalProvider(LocalFollowedAgent provides agent, LocalNow provides now) {
+        is Entry.Ui -> if (!e.hidden) CompositionLocalProvider(LocalFollowedAgent provides agent, LocalNow provides now) {
             A2uiSurface(host, e.surface.surfaceId)
         }
         // Transcripts are migrated when read (Transcript.migrated); a stray old card still shows.
@@ -447,9 +487,6 @@ fun AnswerSpeaker(key: String, text: String) {
         }
     }
 }
-
-/** Whether "Thinking…" shows below [t]: a turn runs and no tool line says what it does. */
-fun thinking(t: Transcript, running: Boolean): Boolean = running && (t.entries.lastOrNull() as? Entry.Step)?.running != true
 
 /**
  * What the owner said, at the right, with what they attached: Gemini's user
@@ -486,14 +523,20 @@ private fun StepLine(e: Entry.Step) {
     val colors = MaterialTheme.colorScheme
     val tint = if (e.failed) colors.error else colors.onSurfaceVariant
     Column(Modifier.fillMaxWidth().semantics { contentDescription = e.label }) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        // At work, its icon and label shimmer as one, as an answering chat's chip does.
+        if (e.running) Row(Modifier.runningShimmer(), verticalAlignment = Alignment.CenterVertically) {
+            Icon(toolIcon(e.tool), null, Modifier.size(16.dp), tint = tint)
+            Text(
+                e.label, style = MaterialTheme.typography.labelLarge, color = tint,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 10.dp),
+            )
+        } else Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(if (e.failed) Icons.Rounded.Warning else toolIcon(e.tool), null, Modifier.size(16.dp), tint = tint)
             Text(
                 e.label, style = MaterialTheme.typography.labelLarge, color = tint,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 10.dp),
             )
-            if (e.running) LoadingIndicator(Modifier.padding(start = 8.dp).size(18.dp))
-            else if (!e.failed) Icon(Icons.Rounded.Check, null, Modifier.size(16.dp), tint = colors.primary)
+            if (!e.failed) Icon(Icons.Rounded.Check, null, Modifier.size(16.dp), tint = colors.primary)
         }
         if (e.failed && e.detail.isNotBlank()) {
             Text(e.detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 26.dp, top = 2.dp))
@@ -509,13 +552,6 @@ private fun ProblemLine(text: String) {
     }
 }
 
-@Composable
-fun Thinking() {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        LoadingIndicator(Modifier.size(20.dp))
-        Text("Thinking…", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 10.dp))
-    }
-}
 
 // --- Markdown ---
 

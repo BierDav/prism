@@ -421,7 +421,9 @@ object PhoneHub {
             is Entry.Answer -> AssistLine("answer", e.text)
             is Entry.Step -> AssistLine("step", e.label, running = e.running, failed = e.failed)
             is Entry.Problem -> AssistLine("problem", e.text)
-            is Entry.Ui -> AssistLine("card", at.quickme.prism.assistant.core.Tools.label(e.tool))
+            // A tool's hidden card is one of the turn's steps; what the model showed is a card.
+            is Entry.Ui -> if (e.hidden) AssistLine("step", e.label.ifEmpty { at.quickme.prism.assistant.core.Tools.label(e.tool) }, running = false, failed = false)
+            else AssistLine("card", at.quickme.prism.assistant.core.Tools.label(e.tool))
             is Entry.Shown -> AssistLine("card", at.quickme.prism.assistant.core.Tools.label(e.tool))
         }
     }
