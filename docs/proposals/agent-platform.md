@@ -398,7 +398,7 @@ run only by hand.
 | 16 | On loopback only, on every host, for the same admin token. `prism pair`, `machines` and `account-limit` run on a dev host. | Works. |
 | 17 | **The owner's device moves to david-server's `prism host`**, by `prism-worker link-owner` (approved on pod 0) and the swap pod 0 did in the v72 migration. The root phrase moves to fleet's `sops/prism-rocky.yaml` as `root-phrase`, readable by the owner's admin keys only; it replaces the obsolete v71 `root` there. The owner's person phrase (derived from the root, enough to sign invitations and links, not to make admins) goes to `sops/prism/owner.yaml`, readable by david-server and the admins. Any admin host issues invitations (fleet asks david-server's, which is always on); a joiner needs the issuer online only while it redeems. | Works. |
 | 18 | Every host logs its status and reports `prism-host-replica` (PR #56); admins approve checkpoints. | Works. |
-| 19 | Every host seals and prunes itself (below). | Works. |
+| 19 | Every host seals, and prunes itself under retention pressure (below). | Works. |
 | 20 | Each host writes its own placement decisions through `clickhouse.quickme.at`; the phone writes its metrics itself. | Lost while away; they are a log. |
 | 21 | Each host's data directory, fetched from another host when missing (the existing peer fetch, with host URLs). | Works. |
 
@@ -469,9 +469,13 @@ which already sends their traffic to the publishing host over NetBird.
   tip, the one with higher authority wins, Owner over Trusted over Issuer,
   then the lowest seal ID (`TipAuthority`, `rocky-credentials/src/tips.rs`).
   After step 11 of slice 2b the Owner is david-server's host; the other
-  hosts are Trusted admins. Every admin seals routinely and prunes itself,
-  so no replica needs another to stay under 64 MiB and 65,536 handles of
-  history.
+  hosts are Trusted admins. Every admin seals routinely. A host compacts
+  (prunes) only under retention pressure (PR #56: never on beta.15, which
+  cannot compact from Prism; once Rocky exposes compaction behind finalized
+  seals and `set_retention_limits`, above a configurable share of the limit),
+  so a host normally keeps the history a winning seal from another admin can
+  merge, and still never needs another replica to stay under 64 MiB and
+  65,536 handles of history.
 - **After a partition** a host whose compaction followed the losing seal
   reports `LostCompaction` or `SealRebootstrap` and refuses reads until it
   syncs with an admin; `prism-host-replica` fails meanwhile and resolves
