@@ -241,6 +241,11 @@ projects of one name are told apart by the repository's owner
 It answers `201 {"agent": Agent}`. A target that is offline or has no route
 answers `503` with an `error` that says so. No agent is started.
 
+A target that runs `prism host` (a dev host; docs/worker.md, "prism host")
+runs the request itself: unless `projectId` is `"auto"`, the request row is
+written claimed as `host:<machine>`, and so are the agent's follow-ups and
+stops. Only that host runs them, also while the workers are down.
+
 ### The Agent object
 
 ```json
@@ -954,6 +959,27 @@ after 15 minutes it is sent anyway (docs/worker.md, "Finished threads").
 ## Health
 
 `GET /v1/health` returns `200 {"ok": true}` from the device's replica.
+
+## Admin routes
+
+The apps never call these. The workers serve them to the admin token only
+(derived from `PRISM_EVENT_KEY`; docs/worker.md, "HTTP on
+prism.quickme.at"), for the root holder:
+
+- `GET /v1/rocky/admins` → `{self: {person, node, admin, owner}, pending}`:
+  whether this worker is a Rocky admin, and the persons (hex) of the worker
+  pods (`prism-worker-*`) and `prism host`s (`prism-host-*`) that aren't
+  admins yet. `pending` is `null` on a worker that can't list the members.
+- `POST /v1/rocky/admins` `{root, people?}` → `{promotions: [{person,
+  outcome, error?}]}`: makes `people`, or without them every pending member,
+  Rocky admins, signed with the database's root key phrase `root`. `outcome`
+  is `promoted`, `alreadyAdmin`, `unknownPerson` or `refused` (with Rocky's
+  `error`). `400 invalid` when `root` is not a root key phrase; `403
+  not_admin` on a worker that isn't an admin. The root key is used for this
+  one call and never stored, logged or returned.
+
+`prism-worker make-admins` and `deploy/jobs/rocky-make-admins.yaml` call the
+`POST` route (docs/worker.md, "Admin promotion").
 
 ## Sources and rollout
 
