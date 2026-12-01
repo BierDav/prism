@@ -162,6 +162,16 @@ pub fn router(state: AppState) -> Router {
             "/v1/notify",
             post(post_notify).layer(DefaultBodyLimit::max(MAX_NOTIFY_BODY_BYTES + 1)),
         )
+        .route(
+            "/v1/contacts",
+            get(crate::contacts::list_contacts).post(crate::contacts::create_contact),
+        )
+        .route(
+            "/v1/contacts/{id}",
+            get(crate::contacts::get_contact)
+                .patch(crate::contacts::update_contact)
+                .delete(crate::contacts::delete_contact),
+        )
         .route("/v1/t3/client-session", put(put_t3_client_session))
         .route("/v1/t3/device-session", put(put_t3_device_session))
         .route("/v1/t3/device-sessions", get(get_t3_device_sessions))
