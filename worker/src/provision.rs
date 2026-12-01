@@ -11,7 +11,7 @@ use std::time::Duration;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
-const USAGE: &str = "usage: prism-worker [link-owner <owner contact> [peer contact...] | host | make-admins <worker url> [person...]]";
+const USAGE: &str = "usage: prism-worker [link-owner <owner contact> [peer contact...] | host [check] | make-admins <worker url> [person...]]";
 
 /// The marker `link-owner` leaves in [`next_dir`] once the owner approved the link.
 const LINKED: &str = "prism-linked";
@@ -29,6 +29,16 @@ pub async fn command(args: &[String]) -> Option<Result<(), Failure>> {
         ["help" | "-h" | "--help"] => print(USAGE.into()),
         ["link-owner", owner, peers @ ..] => link_owner_command(owner, peers).await,
         ["host"] => crate::host::main().await,
+        ["host", "check"] => std::process::exit(crate::host::check_command(
+            Path::new(
+                &std::env::var("PRISM_HOST_DATA")
+                    .ok()
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or_else(|| crate::host::DEFAULT_DATA_DIR.into()),
+            ),
+            chrono::Utc::now().timestamp(),
+            &mut std::io::stdout(),
+        )),
         ["make-admins", worker, people @ ..] => {
             crate::admin::make_admins_command(worker, people).await
         }

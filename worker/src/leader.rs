@@ -81,6 +81,17 @@ impl LeaderWork {
             eprintln!("prism-worker: numbering alerts failed; retrying: {err}");
         }
         self.publish_device_config(now).await;
+        // The hosts' mesh: say this worker leads (a host hands the T3 scans
+        // back only then), take back what stale hosts hold, and raise each
+        // host's check while requests wait for it.
+        if let Err(err) = self.client.beat_leader(&self.worker, now).await {
+            eprintln!("prism-worker: the leader's heartbeat failed: {err}");
+        }
+        crate::host::lead_hosts(&self.client, now).await;
+        // What hosts left for the leader to push (`Pusher::deferred`).
+        if let Err(err) = self.pusher.deliver_pending(&self.client, now).await {
+            eprintln!("prism-worker: hosts' pending pushes failed; retrying: {err}");
+        }
         self.deliver_alert_pushes()
             .await
             .map_err(|err| format!("push delivery: {err}"))?;
@@ -1321,5 +1332,409 @@ mod tests {
             .await
             .expect("request");
         assert!(direct.agent_request("a2").await.expect("agent"));
+    }
+
+    // --- The `prism host` mesh --------------------------------------------
+
+    /// david-server runs `prism host` with the rig's T3 (the same T3 the
+    /// leader reaches): registered with a heartbeat at `seen`.
+    async fn register_host(rig: &Rig, seen: i64) {
+        // The rig's replica has no network, so no contact of its own: the
+        // entry as a host's registration leaves it.
+        let entry = rocky_prism::HostEntry {
+            machine: "david-server".into(),
+            contact: "rocky://peer/test".into(),
+            runs_requests: true,
+            registered_at: NOW,
+            seen_at: seen,
+            ..Default::default()
+        };
+        rig.client
+            .set_setting(
+                &format!("{}david-server", rocky_prism::HOST_SETTING_PREFIX),
+                &serde_json::to_string(&entry).expect("json"),
+                seen,
+            )
+            .await
+            .expect("register");
+    }
+
+    fn host_work(rig: &Rig) -> crate::host::HostWork {
+        let mut work = crate::host::HostWork::new(
+            Arc::clone(&rig.client),
+            "david-server",
+            crate::host::HostT3 {
+                origin: rig.cfg.machines["david-server"].t3_url.clone(),
+                mcp_token: Some("t3-token".into()),
+                ..Default::default()
+            },
+        );
+        let clock = Arc::clone(&rig.clock);
+        work.now = Arc::new(move || clock.load(Ordering::SeqCst));
+        work
+    }
+
+    async fn phone(rig: &Rig, grace: Duration) -> crate::direct::Direct {
+        use crate::direct::{DeviceSession, Direct, KIND_MCP, session_key};
+        let session = DeviceSession {
+            origin: rig.cfg.machines["david-server"].t3_url.clone(),
+            token: "t3-token".into(),
+            environment_id: "env".into(),
+            expires_at: NOW + 30 * 86_400,
+        };
+        rig.client
+            .set_setting(
+                &session_key("david-phone", "david-server", KIND_MCP),
+                &serde_json::to_string(&session).expect("json"),
+                NOW,
+            )
+            .await
+            .expect("session");
+        let clock = Arc::clone(&rig.clock);
+        let now: Clock = Arc::new(move || clock.load(Ordering::SeqCst));
+        Direct::open(Arc::clone(&rig.client), "david-phone", now)
+            .await
+            .expect("open")
+            .with_host_grace(grace)
+    }
+
+    fn outcome(
+        rig: &Rig,
+        id: &str,
+    ) -> impl std::future::Future<Output = rocky_prism::RequestOutcome> {
+        let client = Arc::clone(&rig.client);
+        let id = id.to_string();
+        async move {
+            client
+                .request_outcome(rocky_prism::RequestTable::AgentRequests, &id)
+                .await
+                .expect("get")
+                .expect("written")
+        }
+    }
+
+    /// During an outage the phone reaches neither the workers nor the hosts
+    /// (it syncs with the cluster only). A request it writes for a host
+    /// machine is claimed `host:<machine>`; the phone runs it itself once
+    /// the host didn't acknowledge it within the grace, at once when the
+    /// host is down, and never when the host picked it up. Each runs once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_runs_a_hosts_request_during_an_outage_with_the_host_up_or_down() {
+        let rig = rig().await;
+        // The leader published its config, then the cluster went away.
+        rig.work("prism-worker-0").tick().await.expect("tick");
+        register_host(&rig, NOW).await;
+        let host = host_work(&rig);
+        let request = |id: &'static str| {
+            let client = Arc::clone(&rig.client);
+            let at = rig.clock.load(Ordering::SeqCst);
+            async move {
+                client
+                    .request_agent(
+                        id,
+                        "do",
+                        "david-server",
+                        "build it",
+                        "",
+                        "",
+                        "david-phone",
+                        at,
+                    )
+                    .await
+                    .expect("request");
+            }
+        };
+
+        // The host is up but never sees the row: the phone waits out the
+        // grace, then runs it.
+        let direct = phone(&rig, Duration::from_millis(600)).await;
+        request("h1").await;
+        assert_eq!(
+            outcome(&rig, "h1").await.claimed_by.as_deref(),
+            Some("host:david-server")
+        );
+        let started = std::time::Instant::now();
+        assert!(direct.agent_request("h1").await.expect("taken over"));
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "it waited for the host"
+        );
+        let h1 = outcome(&rig, "h1").await;
+        assert_eq!(h1.claimed_by.as_deref(), Some("device:david-phone"));
+        assert!(h1.done_at.is_some() && h1.error.is_empty(), "{}", h1.error);
+        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 1);
+        // The host sees it later: nothing left to run.
+        assert_eq!(host.run_held().await.expect("host"), 0);
+
+        // The host is up and picks it up within the grace: the phone leaves
+        // it alone.
+        let direct = phone(&rig, Duration::from_secs(20)).await;
+        request("h2").await;
+        let racing = tokio::spawn({
+            let client = Arc::clone(&rig.client);
+            let at = rig.clock.load(Ordering::SeqCst);
+            async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                client
+                    .acknowledge_held(
+                        rocky_prism::RequestTable::AgentRequests,
+                        "h2",
+                        "host:david-server",
+                        at,
+                    )
+                    .await
+                    .expect("ack")
+            }
+        });
+        assert!(!direct.agent_request("h2").await.expect("left to the host"));
+        assert!(racing.await.expect("ack"));
+        assert_eq!(host.run_held().await.expect("host"), 1);
+        let h2 = outcome(&rig, "h2").await;
+        assert_eq!(h2.claimed_by.as_deref(), Some("host:david-server"));
+        assert!(h2.done_at.is_some());
+        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 2);
+
+        // The host acknowledged h3, then went down before it finished; its
+        // heartbeat goes stale and the phone runs it without waiting.
+        request("h3").await;
+        assert!(
+            rig.client
+                .acknowledge_held(
+                    rocky_prism::RequestTable::AgentRequests,
+                    "h3",
+                    "host:david-server",
+                    NOW
+                )
+                .await
+                .expect("ack")
+        );
+        let direct = phone(&rig, Duration::from_secs(3600)).await;
+        rig.clock
+            .fetch_add(rocky_prism::HOST_STALE_SECS + 1, Ordering::SeqCst);
+        assert!(direct.agent_request("h3").await.expect("taken over"));
+        let h3 = outcome(&rig, "h3").await;
+        assert_eq!(h3.claimed_by.as_deref(), Some("device:david-phone"));
+        assert!(h3.done_at.is_some());
+        // One thread per request, three in all.
+        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 3);
+        assert_eq!(rig.t3.distinct_threads(), 3);
+
+        // A phone without a session with that machine leaves it waiting.
+        register_host(&rig, rig.clock.load(Ordering::SeqCst)).await;
+        request("h4").await;
+        rig.client
+            .delete_setting(&crate::direct::session_key(
+                "david-phone",
+                "david-server",
+                crate::direct::KIND_MCP,
+            ))
+            .await
+            .expect("forget the session");
+        rig.client
+            .set_setting(
+                &crate::direct::session_key("david-phone", "david-mm", crate::direct::KIND_MCP),
+                &serde_json::to_string(&crate::direct::DeviceSession {
+                    origin: "http://127.0.0.1:9".into(),
+                    token: "t".into(),
+                    environment_id: String::new(),
+                    expires_at: NOW + 30 * 86_400,
+                })
+                .expect("json"),
+                NOW,
+            )
+            .await
+            .expect("session");
+        let clock = Arc::clone(&rig.clock);
+        let direct = crate::direct::Direct::open(
+            Arc::clone(&rig.client),
+            "david-phone",
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+        )
+        .await
+        .expect("open")
+        .with_host_grace(Duration::ZERO);
+        let why = direct.agent_request("h4").await.expect_err("waits");
+        assert!(why.contains("no T3 session with david-server"), "{why}");
+        assert_eq!(
+            outcome(&rig, "h4").await.claimed_by.as_deref(),
+            Some("host:david-server")
+        );
+    }
+
+    fn pushed_kinds(rig: &Rig) -> Vec<String> {
+        rig.posts()
+            .iter()
+            .filter_map(|(_, body)| {
+                let message: Value = serde_json::from_str(body["message"].as_str()?).ok()?;
+                Some(format!(
+                    "{}:{}",
+                    message["type"].as_str()?,
+                    message["agentId"].as_str().unwrap_or("")
+                ))
+            })
+            .collect()
+    }
+
+    /// A host's pushes (here "Agent started" for its launches) reach the
+    /// phone through the leader: with the cluster healthy at its next tick,
+    /// and after an outage once it is back. Each goes out once; one whose
+    /// condition ended doesn't go out at all.
+    #[tokio::test]
+    async fn a_hosts_pushes_go_out_through_the_leader_during_and_after_an_outage() {
+        let rig = rig().await;
+        let work = rig.work("prism-worker-0");
+        work.tick().await.expect("tick");
+        register_host(&rig, NOW).await;
+        let host = host_work(&rig);
+
+        // The cluster is healthy: the host runs a request of its own (as it
+        // always does) and leaves the push for the leader.
+        rig.client
+            .request_agent("p1", "do", "david-server", "x", "", "", "david-phone", NOW)
+            .await
+            .expect("request");
+        assert_eq!(host.run_held().await.expect("host"), 1);
+        let p1 = outcome(&rig, "p1").await;
+        assert!(rig.client.pushed_keys().await.expect("keys").is_empty());
+        assert_eq!(rig.client.pending_pushes().await.expect("pending").len(), 1);
+        let before = rig.posts().len();
+        work.tick().await.expect("tick");
+        assert_eq!(rig.posts().len(), before + 1);
+        assert_eq!(
+            pushed_kinds(&rig).last().map(String::as_str),
+            Some(format!("agent.started:{}", p1.thread_id).as_str())
+        );
+        assert!(
+            rig.client
+                .pending_pushes()
+                .await
+                .expect("pending")
+                .is_empty()
+        );
+        work.tick().await.expect("tick");
+        assert_eq!(rig.posts().len(), before + 1, "posted once");
+
+        // An outage: the host runs another; no leader ticks for two hours.
+        rig.client
+            .request_agent(
+                "p2",
+                "do",
+                "david-server",
+                "y",
+                "",
+                "",
+                "david-phone",
+                NOW + 60,
+            )
+            .await
+            .expect("request");
+        rig.clock.fetch_add(60, Ordering::SeqCst);
+        assert_eq!(host.run_held().await.expect("host"), 1);
+        let p2 = outcome(&rig, "p2").await;
+        // Meanwhile the host found an approval that closed again before the
+        // leader was back: that push no longer holds.
+        host.client
+            .queue_push(
+                &rocky_prism::Notification {
+                    kind: "approval.pending".into(),
+                    key: "approval.pending:gone".into(),
+                    time: NOW + 60,
+                    title: "Approval".into(),
+                    ..Default::default()
+                },
+                NOW + 60,
+            )
+            .await
+            .expect("queue");
+        rig.clock.fetch_add(2 * 3600, Ordering::SeqCst);
+        work.tick().await.expect("tick");
+        assert_eq!(rig.posts().len(), before + 2, "{:?}", pushed_kinds(&rig));
+        assert_eq!(
+            pushed_kinds(&rig).last().map(String::as_str),
+            Some(format!("agent.started:{}", p2.thread_id).as_str())
+        );
+        let keys = rig.client.pushed_keys().await.expect("keys");
+        assert!(keys.contains("approval.pending:gone"), "recorded unposted");
+        assert!(
+            rig.client
+                .pending_pushes()
+                .await
+                .expect("pending")
+                .is_empty()
+        );
+    }
+
+    /// A host that stops: requests that wait for it raise its
+    /// `prism-host-requests` check (a condition, not an event); once its
+    /// heartbeat is stale the leader takes them back and runs them, and the
+    /// check resolves by itself. A host gone for a week is forgotten.
+    #[tokio::test]
+    async fn the_leader_takes_back_a_stopped_hosts_requests_and_alerts_while_they_wait() {
+        let rig = rig().await;
+        let work = rig.work("prism-worker-0");
+        let at = |secs: i64| {
+            rig.clock.store(NOW + secs, Ordering::SeqCst);
+        };
+        register_host(&rig, NOW).await;
+        rig.client
+            .request_agent("w1", "do", "david-server", "x", "", "", "david-phone", NOW)
+            .await
+            .expect("request");
+        let open = || async {
+            rig.client
+                .list_alerts(AlertFilter::Open)
+                .await
+                .expect("alerts")
+                .into_iter()
+                .filter(|a| a.check == crate::host::REQUESTS_CHECK)
+                .collect::<Vec<_>>()
+        };
+        work.tick().await.expect("tick");
+        assert!(open().await.is_empty());
+        assert_eq!(
+            outcome(&rig, "w1").await.claimed_by.as_deref(),
+            Some("host:david-server")
+        );
+
+        // Ten minutes on, the host is alive but hasn't run it: a warning.
+        at(rocky_prism::HOST_WAIT_ALERT_SECS);
+        register_host(&rig, NOW + rocky_prism::HOST_WAIT_ALERT_SECS).await;
+        work.tick().await.expect("tick");
+        let alerts = open().await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].host, "david-server");
+        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 0);
+
+        // It stopped: once its heartbeat is stale the leader takes the
+        // request back and runs it through its own config, and the check
+        // ends by itself.
+        at(rocky_prism::HOST_WAIT_ALERT_SECS + rocky_prism::HOST_STALE_SECS + 1);
+        work.tick().await.expect("tick");
+        let w1 = outcome(&rig, "w1").await;
+        assert_eq!(w1.claimed_by.as_deref(), Some("prism-worker-0"));
+        assert!(w1.done_at.is_some());
+        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 1);
+        work.tick().await.expect("tick");
+        assert!(open().await.is_empty(), "resolved");
+        // New requests for it are the leader's from the start.
+        rig.client
+            .request_agent(
+                "w2",
+                "do",
+                "david-server",
+                "x",
+                "",
+                "",
+                "david-phone",
+                NOW + 2000,
+            )
+            .await
+            .expect("request");
+        assert_eq!(outcome(&rig, "w2").await.claimed_by, None);
+
+        // Retired for a week: forgotten, no longer a mesh peer.
+        at(crate::host::HOST_FORGET_SECS + 3600);
+        work.tick().await.expect("tick");
+        assert!(rig.client.hosts().await.expect("hosts").is_empty());
     }
 }

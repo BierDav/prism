@@ -1,17 +1,33 @@
-# One-shot: makes every prism worker pod and every `prism host` a Rocky
-# admin (owner decision of 2026-12-01), so each replica seals and compacts
-# its own history and none fills up while the cluster or a host is away.
-# Not part of deploy/kustomization.yaml, so Argo CD never runs it; apply it
-# by hand after a pod or a dev host joins, and delete it and its Secret
-# afterwards. Running it again changes nothing for those already promoted.
+# One-shot: makes every live prism worker pod and every `prism host` a
+# Rocky admin (owner decision of 2026-12-01), and ends the admin standing of
+# pods and hosts that are gone (no live device left), so pod rebuilds don't
+# fill Rocky's 32 admin places. Not part of deploy/kustomization.yaml, so
+# Argo CD never runs it; apply it by hand after a pod or a dev host joins.
+# Running it again changes nothing for those already promoted.
 #
 # It reads the database's root key phrase (pod 0's prism-root.key, from the
 # replica that created the database) from the short-lived Secret
-# prism-rocky-root and passes it, inside the cluster only, to pod 0 for one
-# call: POST /v1/rocky/admins, which promotes every member whose invitation
-# is labelled prism-worker-* or prism-host-* and isn't an admin yet. Pod 0
-# lends the key to Rocky for that call and never stores, logs or answers it.
-# The Job's log lists each person and its outcome, never the root.
+# prism-rocky-root and passes it, inside the cluster only, to pod 0's
+# internal port 8081 (no ingress reaches it) for one call:
+# POST /v1/rocky/admins. Pod 0 lends the key to Rocky for that call and
+# never stores, logs or answers it. The Job's log lists each person and its
+# outcome, never the root.
+#
+# The Secret is owned by the Job, so Kubernetes deletes both
+# ttlSecondsAfterFinished after the Job ends, whether it succeeded or not.
+# The image digest is filled in at rollout (the workers' digest from
+# deploy/kustomization.yaml):
+#
+#   digest=$(yq '.images[0].digest' deploy/kustomization.yaml)
+#   sed "s/sha256:REPLACE_WITH_WORKER_DIGEST/$digest/" deploy/jobs/rocky-make-admins.yaml \
+#     | kubectl apply -f -
+#   uid=$(kubectl -n monitoring get job prism-rocky-make-admins -o jsonpath='{.metadata.uid}')
+#   kubectl -n monitoring create secret generic prism-rocky-root \
+#     --from-file=root=/path/to/prism-root.key --dry-run=client -o json \
+#     | jq --arg uid "$uid" '.metadata.ownerReferences = [{"apiVersion": "batch/v1",
+#         "kind": "Job", "name": "prism-rocky-make-admins", "uid": $uid}]' \
+#     | kubectl apply -f -
+#   kubectl -n monitoring logs -f job/prism-rocky-make-admins
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -22,7 +38,7 @@ metadata:
 spec:
   backoffLimit: 0
   activeDeadlineSeconds: 600
-  ttlSecondsAfterFinished: 86400
+  ttlSecondsAfterFinished: 600
   template:
     metadata:
       labels:
@@ -45,7 +61,7 @@ spec:
           image: ghcr.io/bierdav/prism-worker@sha256:REPLACE_WITH_WORKER_DIGEST
           args:
             - make-admins
-            - http://prism-worker-0.prism-worker.monitoring.svc.cluster.local.:8080
+            - http://prism-worker-0.prism-worker.monitoring.svc.cluster.local.:8081
           env:
             - name: PRISM_ROOT_FILE
               value: /secrets/root/root

@@ -523,11 +523,13 @@ async fn get_traefik(State(state): State<AppState>) -> Response {
 }
 
 /// The workers' internal port (`PRISM_WORKER_EDGE_BIND`), which only the
-/// cluster reaches: what edge Traefik polls.
+/// cluster reaches: what edge Traefik polls, and the root holder's admin
+/// promotion ([`crate::admin::internal_router`]).
 pub fn edge_router(state: AppState) -> Router {
     Router::new()
         .route("/traefik", get(get_traefik))
-        .with_state(state)
+        .with_state(state.clone())
+        .merge(crate::admin::internal_router(state))
 }
 
 /// The pushes for `rows`: live once verified, ended once it ended.

@@ -56,7 +56,8 @@ where
 #[tokio::test(flavor = "multi_thread")]
 async fn the_root_holder_makes_every_pod_and_host_an_admin() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (a, b, c, d) = (
+    let (a, b, c, d, e) = (
+        loopback().await,
         loopback().await,
         loopback().await,
         loopback().await,
@@ -179,10 +180,53 @@ async fn the_root_holder_makes_every_pod_and_host_an_admin() {
     })
     .await;
 
-    for client in [next, host, pod1, pod0] {
+    // Demotion, with the same root key: the owner and the asking device
+    // stay, a member who isn't an admin is left alone, an admin is demoted.
+    wait_until("pod 0 lists the next host as an admin", || async {
+        matches!(pod0.members().await, Ok(Members::Listed(m))
+            if m.iter().any(|m| m.person == next_person && m.admin))
+    })
+    .await;
+    let other_root = rocky_sdk::RootKey::generate().phrase();
+    let refused = pod0
+        .revoke_admins(std::slice::from_ref(&next_person), &other_root)
+        .await
+        .expect("asked");
+    assert!(
+        matches!(refused[0].outcome, PromotionOutcome::Refused(_)),
+        "{refused:?}"
+    );
+    let stranger_member = join(&dir.path().join("phone"), &pod0, "david-pixel", &e).await;
+    let phone_person = stranger_member.admin_status().await.expect("status").person;
+    wait_until("pod 0 lists the phone", || async {
+        matches!(pod0.members().await, Ok(Members::Listed(m)) if m.iter().any(|m| m.person == phone_person))
+    })
+    .await;
+    let demoted = pod0
+        .revoke_admins(
+            &[creator.person.clone(), phone_person, next_person.clone()],
+            &root,
+        )
+        .await
+        .expect("demote");
+    let outcomes: Vec<_> = demoted.iter().map(|p| p.outcome.clone()).collect();
+    assert!(
+        matches!(outcomes[0], PromotionOutcome::Refused(_)),
+        "{outcomes:?}"
+    );
+    assert_eq!(
+        outcomes[1..],
+        [PromotionOutcome::NotAdmin, PromotionOutcome::Demoted]
+    );
+    assert!(
+        matches!(pod0.members().await.expect("members"), Members::Listed(m)
+        if !m.iter().any(|m| m.person == next_person && m.admin))
+    );
+
+    for client in [stranger_member, next, host, pod1, pod0] {
         client.close().await.expect("close");
     }
-    for attachment in [a, b, c, d] {
+    for attachment in [a, b, c, d, e] {
         attachment.close().await;
     }
 }
@@ -218,36 +262,48 @@ async fn requests_for_a_registered_host_are_written_claimed_by_it() {
         contact: contact.clone(),
         node: node.clone(),
         registered_at: NOW,
+        seen_at: NOW,
+        runs_requests: true,
     };
-    client.register_host(&entry, NOW).await.expect("register");
+    assert!(client.register_host(&entry, NOW).await.expect("register"));
     let bad = HostEntry {
         machine: "David MB".into(),
         ..entry.clone()
     };
     assert!(client.register_host(&bad, NOW).await.is_err());
-    // A restart with the same contact writes nothing.
+    // A restart within the minute writes nothing; its heartbeat is written
+    // about once a minute, and the first registration time stays.
     let before = client.list_settings().await.expect("settings");
-    client
-        .register_host(
-            &HostEntry {
-                registered_at: NOW + 60,
-                ..entry.clone()
-            },
-            NOW + 60,
-        )
-        .await
-        .expect("again");
+    let again = |at: i64| HostEntry {
+        registered_at: at,
+        seen_at: at,
+        ..entry.clone()
+    };
+    assert!(
+        !client
+            .register_host(&again(NOW + 30), NOW + 30)
+            .await
+            .expect("again")
+    );
     assert_eq!(client.list_settings().await.expect("settings"), before);
     assert_eq!(
         client.hosts().await.expect("hosts"),
         std::slice::from_ref(&entry)
     );
+    assert!(
+        client
+            .register_host(&again(NOW + 60), NOW + 60)
+            .await
+            .expect("beat")
+    );
+    let beat = client.hosts().await.expect("hosts");
+    assert_eq!((beat[0].registered_at, beat[0].seen_at), (NOW, NOW + 60));
     // Its own contact is no peer of its own.
     assert!(client.mesh_contacts().await.expect("mesh").is_empty());
 
     for (id, target) in [("r1", "@David-MB"), ("r2", "mb")] {
         client
-            .request_agent(id, "do", target, "x", "", "", "david-pixel", NOW)
+            .request_agent(id, "do", target, "x", "", "", "david-pixel", NOW + 60)
             .await
             .expect("request");
         let row = client
@@ -265,7 +321,7 @@ async fn requests_for_a_registered_host_are_written_claimed_by_it() {
         ("r6", "david-mb", "auto"),
     ] {
         client
-            .request_agent(id, "do", target, "x", "", project, "david-pixel", NOW)
+            .request_agent(id, "do", target, "x", "", project, "david-pixel", NOW + 60)
             .await
             .expect("request");
     }
@@ -321,15 +377,15 @@ async fn requests_for_a_registered_host_are_written_claimed_by_it() {
         .await
         .expect("agent");
     client
-        .request_agent_message("m1", "t-mb", "go on", "david-pixel", NOW)
+        .request_agent_message("m1", "t-mb", "go on", "david-pixel", NOW + 60)
         .await
         .expect("message");
     client
-        .request_agent_stop("m2", "t-mb", "david-pixel", NOW)
+        .request_agent_stop("m2", "t-mb", "david-pixel", NOW + 60)
         .await
         .expect("stop");
     client
-        .request_agent_message("m3", "t-cluster", "go on", "david-pixel", NOW)
+        .request_agent_message("m3", "t-cluster", "go on", "david-pixel", NOW + 60)
         .await
         .expect("message");
     let held: Vec<String> = client
@@ -364,4 +420,183 @@ async fn requests_for_a_registered_host_are_written_claimed_by_it() {
 
     client.close().await.expect("close");
     attachment.close().await;
+}
+
+/// A host that stops (retired, crashed, its data directory replaced) stops
+/// getting requests once its heartbeat is stale; what it holds is taken
+/// back for the leader, and a device takes over only what the host hasn't
+/// acknowledged within the grace, or what a stale host holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
+    use rocky_prism::{HOST_ACK_GRACE_SECS, HOST_STALE_SECS};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let attachment = loopback().await;
+    let client = PrismClient::open_or_create(
+        dir.path().display().to_string(),
+        Some(Network::Borrowed(attachment.transport())),
+    )
+    .await
+    .expect("open");
+    let entry = HostEntry {
+        machine: "david-tp".into(),
+        contact: client.contact().await.expect("contact"),
+        node: client.node().await.expect("node"),
+        runs_requests: true,
+        ..HostEntry::default()
+    };
+    client.register_host(&entry, NOW).await.expect("register");
+    let claim = host_claim("david-tp");
+    let held = |table| {
+        let client = &client;
+        let claim = claim.clone();
+        async move {
+            client
+                .held_requests(table, &claim)
+                .await
+                .expect("held")
+                .into_iter()
+                .map(|h| (h.request_id.clone(), h.acknowledged()))
+                .collect::<Vec<_>>()
+        }
+    };
+    for id in ["r1", "r2", "r3"] {
+        client
+            .request_agent(id, "do", "david-tp", "x", "", "", "david-pixel", NOW)
+            .await
+            .expect("request");
+    }
+    // The host acknowledges r1 as it picks it up; nobody takes that over
+    // while its heartbeat is fresh, however late.
+    assert!(
+        client
+            .acknowledge_held(RequestTable::AgentRequests, "r1", &claim, NOW + 1)
+            .await
+            .expect("ack")
+    );
+    assert_eq!(
+        held(RequestTable::AgentRequests).await,
+        [
+            ("r1".to_string(), true),
+            ("r2".to_string(), false),
+            ("r3".to_string(), false)
+        ]
+    );
+    let device = "device:david-pixel";
+    let take = |id: &'static str, now: i64, stale: bool| {
+        let client = &client;
+        async move {
+            client
+                .take_over_host_claim(
+                    RequestTable::AgentRequests,
+                    id,
+                    device,
+                    now,
+                    now - HOST_ACK_GRACE_SECS,
+                    stale,
+                )
+                .await
+                .expect("take over")
+        }
+    };
+    // Within the grace: the host may yet pick r2 up.
+    assert!(!take("r2", NOW + 10, false).await);
+    // After it: an unacknowledged request is the device's; an acknowledged
+    // one stays the host's.
+    assert!(take("r2", NOW + HOST_ACK_GRACE_SECS + 1, false).await);
+    assert!(!take("r1", NOW + 9_999, false).await);
+    assert_eq!(
+        held(RequestTable::AgentRequests).await,
+        [("r1".to_string(), true), ("r3".to_string(), false)]
+    );
+    // Nothing waits long yet.
+    let waits = client.host_waits().await.expect("waits");
+    assert_eq!(waits.len(), 1);
+    assert_eq!((waits[0].requests, waits[0].oldest), (2, NOW));
+
+    // The host stops: past HOST_STALE_SECS, nothing new is claimed for it.
+    let later = NOW + HOST_STALE_SECS + 1;
+    assert!(!client.hosts().await.expect("hosts")[0].alive(later));
+    client
+        .request_agent("r4", "do", "david-tp", "x", "", "", "david-pixel", later)
+        .await
+        .expect("request");
+    assert_eq!(
+        client
+            .request_outcome(RequestTable::AgentRequests, "r4")
+            .await
+            .expect("read")
+            .expect("r4")
+            .claimed_by,
+        None
+    );
+    // A device may take over even an acknowledged claim of a stale host.
+    assert!(take("r1", later, true).await);
+    // The leader takes back the rest; the leader's ordinary pass runs them.
+    assert_eq!(
+        client
+            .release_host_claims("david-tp")
+            .await
+            .expect("release"),
+        1
+    );
+    assert_eq!(
+        client.release_host_claims("david-tp").await.expect("again"),
+        0
+    );
+    assert!(client.host_waits().await.expect("waits").is_empty());
+    let claimable: Vec<String> = client
+        .claimable_agent_requests(later)
+        .await
+        .expect("claimable")
+        .into_iter()
+        .map(|r| r.request_id)
+        .collect();
+    assert_eq!(claimable, ["r3", "r4"]);
+
+    // Back up: its heartbeat makes it alive again.
+    assert!(client.register_host(&entry, later).await.expect("beat"));
+    assert!(client.hosts().await.expect("hosts")[0].alive(later));
+    // A host with no T3 MCP session is a mesh member only.
+    let mesh_only = HostEntry {
+        runs_requests: false,
+        ..entry.clone()
+    };
+    client
+        .register_host(&mesh_only, later + 1)
+        .await
+        .expect("register");
+    client
+        .request_agent(
+            "r5",
+            "do",
+            "david-tp",
+            "x",
+            "",
+            "",
+            "david-pixel",
+            later + 1,
+        )
+        .await
+        .expect("request");
+    assert_eq!(
+        client
+            .request_outcome(RequestTable::AgentRequests, "r5")
+            .await
+            .expect("read")
+            .expect("r5")
+            .claimed_by,
+        None
+    );
+
+    client.close().await.expect("close");
+    attachment.close().await;
+}
+
+#[test]
+fn aliases_must_be_the_configs_and_never_the_workers_targets() {
+    let known = vec!["tp".to_string(), "thinkpad".to_string()];
+    assert_eq!(rocky_prism::alias_refusal("TP", &known), None);
+    for bad in ["cluster", "auto", "david-mb", "not a label"] {
+        assert!(rocky_prism::alias_refusal(bad, &known).is_some(), "{bad}");
+    }
 }
