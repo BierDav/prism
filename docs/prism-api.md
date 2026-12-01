@@ -233,8 +233,8 @@ projects of one name are told apart by the repository's owner
 
 | Field | Meaning |
 | --- | --- |
-| `task` | `fix` (investigate and fix a problem), `do` (anything), `alert` (implement, test and deploy monitoring), `deploy` (research, plan with the owner, then deploy a service) or `retire` (retire a service with its grace period). |
-| `target` | A machine name or alias from `GET /v1/machines`, or `"cluster"` / omitted for the cluster, or `"auto"`: a folder's own machine, else among the machines with T3 that answer, the strongest tier (cores × GiB of memory, by powers of two) with one under 60 % CPU and 85 % memory, and in it the least used one. `alert`, `deploy` and `retire` work on the cluster only. `"via/machine"` picks the machine whose T3 link to use, or the SSH runner. |
+| `task` | `"do"`. Kept for the apps that send it; the request alone says what the agent does. |
+| `target` | A machine name or alias from `GET /v1/machines`, or `"cluster"` / omitted for the cluster, or `"auto"`: a folder's own machine, else among the machines with T3 that answer, the strongest tier (cores × GiB of memory, by powers of two) with one under 60 % CPU and 85 % memory, and in it the least used one. `"via/machine"` picks the machine whose T3 link to use, or the SSH runner. |
 | `request` | What to do, at most 10,000 characters. Required. |
 | `model` | Optional `{instanceId, model}` from the target's options, or a placement profile as `{"instanceId": "placement", "model": "<profile id>"}`. Used only for this launch, with the model's default reasoning. When omitted, use the saved model and reasoning. |
 | `projectId` | Optional project ID from the target's options, or `"auto"`: the server's text generation model (`text_generation` in its config: an OpenAI-compatible `url` and a `model`, with the key PRISM_TEXT_GENERATION_KEY) reads the request and picks one of `GET /v1/projects`, or a scratch folder for none. An empty string starts in scratch; omitting it uses the configured workspace. Picking another project on the cluster host targets the machine rather than the cluster. |
