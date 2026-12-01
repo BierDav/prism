@@ -39,7 +39,7 @@ impl FakeHealth {
         let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let scans: Arc<Mutex<Vec<String>>> = Arc::default();
         let runs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(
-            ["fixes", "questions", "approvals"]
+            ["launches", "fixes", "questions", "approvals"]
                 .map(String::from)
                 .to_vec(),
         ));
@@ -275,6 +275,9 @@ pub struct FakeT3 {
     pub hidden: Arc<Mutex<Vec<String>>>,
     /// `t3_thread_list` answers 503, as a T3 that doesn't answer.
     pub list_down: Arc<std::sync::atomic::AtomicBool>,
+    /// Tools that fail with T3's coded failure (`code`, message) instead,
+    /// as T3 answers them (`OrchestratorMcpFailure`).
+    pub failing_tools: Arc<Mutex<BTreeMap<String, (String, String)>>>,
 }
 
 impl FakeT3 {
@@ -323,7 +326,11 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
     }
     let args = &req["params"]["arguments"];
-    let result = match req["params"]["name"].as_str().unwrap_or("") {
+    let tool = req["params"]["name"].as_str().unwrap_or("");
+    if let Some((code, message)) = f.failing_tools.lock().expect("failing").get(tool).cloned() {
+        return tool_failure(&code, &message);
+    }
+    let result = match tool {
         "orchestrator_capabilities" => {
             let profiles: Vec<Value> = f
                 .profiles
@@ -404,7 +411,7 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
                     "thread": {"status": "running", "title": title},
                     "items": [{"type": "user_message", "text": message}]
                 }),
-                _ => return tool_error("Thread not found."),
+                _ => return tool_failure("thread_not_found", "Thread not found."),
             }
         }
         "t3_pending_request" => {
@@ -477,7 +484,9 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
                     thread
                 }
             };
-            if f.lose_launch_reply.load(std::sync::atomic::Ordering::SeqCst) {
+            if f.lose_launch_reply
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return StatusCode::BAD_GATEWAY.into_response();
             }
             json!({"threadId": thread, "link": format!("t3-thread://v2/env/{thread}")})
@@ -491,6 +500,12 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
         format!("event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"progress\"}}\n\ndata: {reply}\n\n"),
     )
         .into_response()
+}
+
+/// A tool error as T3 answers one: its `OrchestratorMcpFailure` as text.
+fn tool_failure(code: &str, message: &str) -> Response {
+    let text = json!({"_tag": "OrchestratorMcpFailure", "code": code, "message": message});
+    tool_error(&text.to_string())
 }
 
 fn tool_error(text: &str) -> Response {

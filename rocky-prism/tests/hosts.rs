@@ -622,7 +622,9 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
         .into_iter()
         .map(|r| r.request_id)
         .collect();
-    assert_eq!(claimable, ["r3", "r4"]);
+    // r2, which an older app's device took over, is claimed again once its
+    // claim is stale: devices no longer run requests.
+    assert_eq!(claimable, ["r2", "r3", "r4"]);
 
     // Back up: it answers its probe, so it is live again, with no write.
     let settings = client.list_settings().await.expect("settings");
