@@ -231,8 +231,8 @@ else is a new service.
 **Superseded in part by P10:** the `prism-worker` pods above go away. Their
 duties move to the `prism host` mesh; the cluster keeps only services Prism
 consumes. The design is "Prism leaves the cluster (P10)" below; the
-`prism host` there also serves Prism's HTTP API, holds the mesh leader's
-lease and, on david-server, the owner's device.
+`prism host` there also serves Prism's HTTP API, can be the mesh leader
+and, on david-server, holds the owner's device.
 
 ### Decisions
 
@@ -381,7 +381,7 @@ run only by hand.
 
 | # | P10 home | While the cluster is gone |
 | --- | --- | --- |
-| 1 | The mesh leader, chosen inside Rocky (below). | Works. |
+| 1 | The mesh leader, chosen by probes and precedence, with a mark in Rocky written only when the leader changes (below). | Works. |
 | 2 | The mesh leader. | Works, for host checks. |
 | 3, 4 | **Pull.** The leader reads `GET /api/v2/alerts?active=true&silenced=false&inhibited=false` every 15 s from `alertmanager.quickme.at` (NetBird only), starts an episode for each new label set and ends the ones that are gone, with the guards `reconcile` has today (Alertmanager's uptime, the grace period). The webhook receiver goes; Alertmanager keeps one receiver without configs. | No cluster alerts: Alertmanager is gone. |
 | 5 | The leader posts to `https://ntfy.quickme.at` (already public) with the `prism-server` token from fleet. | Paused. The outbox posts what is less than an hour old once ntfy is back. |
@@ -433,35 +433,69 @@ which already sends their traffic to the publishing host over NetBird.
 
 #### The mesh leader
 
+Nothing about leading is written on a timer. Every replicated write stays in
+the history of every replica, the phones included, and Rocky beta.16 keeps
+at most 64 MiB and 65,536 handles of it; routine seals don't compact, and
+past the limit a replica refuses commits and sync. A lease row renewed every
+20 s would be about 4,300 writes a day on every replica (PR #56's second
+review measured about 2 KB of history per settings write), so the leader is
+chosen without one.
+
 - **Candidates:** the `prism host`s whose replica reads (the eligibility
   check of `health.rs`). The phone and the Mac app never lead.
 - **Precedence:** a list in the config, david-server, david-mb,
   david-mm-linz, david-tp. david-server is a server that doesn't sleep;
   david-mb is nearly always on.
-- **Lease row:** the setting `mesh.leader`, `{holder, since, expiresAt}`. The
-  holder renews every 20 s for 60 s. A host takes the lease when it has
-  expired in its replica, or when it outranks the holder and has been
-  eligible for 2 minutes, so a flapping host doesn't take it back and forth.
-  A host leads while its replica names it and the lease hasn't run out, and
-  stops 45 s after its own last renewal by its own clock, as the Kubernetes
-  Lease does today. Renewals are about 4,300 small transactions a day.
+- **Liveness by probes, in memory:** every host probes every registered
+  host's `GET /health` (NetBird address, port 7412) every 30 s and keeps the
+  answers in memory, as PR #56 does. To a host, another is live when it
+  answered within 2 minutes, and down once it hasn't answered for 2 minutes
+  of probing and Rocky heard nothing from its node in that time; a probe
+  that couldn't even try (no DNS, no route) says nothing either way.
+  `/health` also says whether that host leads.
+- **Who leads:** an eligible host leads when every candidate ahead of it in
+  the precedence is down to it. A host that outranks the leader takes over
+  only once it has been eligible and live to itself for 2 minutes, and the
+  leader steps down as soon as it sees a higher candidate live and leading,
+  so a flapping host doesn't take the role back and forth. A host that
+  can't read its replica stops leading at once.
+- **The mark:** the setting `mesh.leader`, `{holder, node, since}`, written
+  by a host as it starts leading, and only when the mark names another host.
+  It is never renewed: one write per change of leader. Devices read "who
+  leads" from it, and a host that scanned during an outage hands back once
+  it has proof of data from the holder's node since the outage ended (a
+  newer mark, or Rocky's last exchange with that node, as PR #56 does with
+  the workers' mark); without it, it keeps scanning.
 - **Not partition safe, by choice.** Both sides of a partition can lead.
-  When they meet again Rocky's order leaves one row, and the eligible host
-  with the highest precedence leads within a minute. Every leader duty
-  stays correct when it runs twice, or only duplicates:
+  When they meet again each sees the other within 30 s, the lower one steps
+  down, and Rocky's order leaves one mark; the leader rewrites it only if
+  the merged mark names another host. Every leader duty stays correct when
+  it runs twice, or only duplicates:
   - alert numbers: two episodes can get one number; it belongs to the
     earlier row, as in a handover today (`alert_numbers` in the schema);
-  - pushes: a notification can be posted twice, the outbox syncs later;
+  - pushes: the leader records a push's key before it posts, so a crash or
+    a failover loses a push rather than posting it twice; two leaders apart
+    can each post one, and the outbox syncs later;
   - `auto` requests: both leaders can hand one request to different hosts,
     so two agents start; rare, and visible to the owner;
   - subscriptions: a due one runs on both sides and can notify twice;
   - Fork Kit: a sync workflow is dispatched twice and runs twice.
   The one duty that must not run twice, QuickMe's refresh, isn't the
   leader's.
-- **Rejected:** the Kubernetes Lease (P10); the Rocky coordinator (voters in
-  the cluster, and every move so far reset the stores); a consensus
-  protocol between the hosts (a new component, P2); choosing by probes
-  without a row (devices would see no single answer to "who leads").
+- **Until step 5 the leader is a cluster pod.** PR #56's host duties
+  (posting the hosts' pending pushes, taking back what a down host holds,
+  forgetting retired hosts, the `prism-host-requests` check) run in the
+  leader's tick, which today only a pod holding the Kubernetes Lease runs.
+  While the cluster is down they wait; devices and hosts keep running
+  requests meanwhile. The code is written against "the leader", so step 5
+  moves it unchanged.
+- **Rejected:** the Kubernetes Lease (P10); a lease row in Rocky renewed
+  every 20 s (its renewals fill every replica's history, the phone's
+  included, within days on beta.16); the Rocky coordinator (voters in the
+  cluster, and every move so far reset the stores); a consensus protocol
+  between the hosts (a new component, P2); choosing by probes with no row at
+  all (devices would see no single answer to "who leads"; the mark written
+  on change gives them one).
 
 #### Failure and sealing
 
@@ -469,13 +503,14 @@ which already sends their traffic to the publishing host over NetBird.
   tip, the one with higher authority wins, Owner over Trusted over Issuer,
   then the lowest seal ID (`TipAuthority`, `rocky-credentials/src/tips.rs`).
   After step 11 of slice 2b the Owner is david-server's host; the other
-  hosts are Trusted admins. Every admin seals routinely. A host compacts
-  (prunes) only under retention pressure (PR #56: never on beta.15, which
-  cannot compact from Prism; once Rocky exposes compaction behind finalized
-  seals and `set_retention_limits`, above a configurable share of the limit),
-  so a host normally keeps the history a winning seal from another admin can
-  merge, and still never needs another replica to stay under 64 MiB and
-  65,536 handles of history.
+  hosts are Trusted admins. Every admin seals routinely; routine seals
+  don't compact. Prism never asks a host to compact (beta.16 offers no
+  production call for it), but Rocky compacts on every admin after member
+  changes such as a promotion or demotion. Once Rocky exposes compaction
+  behind finalized seals and `set_retention_limits`, a host compacts above a
+  configurable share of the limit. Until then the mesh stays under 64 MiB
+  and 65,536 handles of history by writing little: nothing on a timer (an
+  idle mesh adds no history; PR #56 measures it).
 - **After a partition** a host whose compaction followed the losing seal
   reports `LostCompaction` or `SealRebootstrap` and refuses reads until it
   syncs with an admin; `prism-host-replica` fails meanwhile and resolves
@@ -487,8 +522,9 @@ which already sends their traffic to the publishing host over NetBird.
   admin host. Lost for good: an admin unlinks it and invites the owner's
   person again (`Invite::for_identity`); the new device joins on another
   host with the person phrase from sops.
-- **The leading host down:** its lease runs out after 60 s and the next
-  eligible host leads. Pushes less than an hour old still go out.
+- **The leading host down:** once it has missed its probes for 2 minutes,
+  the next eligible host in the precedence leads and writes the mark.
+  Pushes less than an hour old still go out.
 - **The cluster down:** hosts run requests and scans and number host
   checks; pushes, cluster alerts, publications, QuickMe, ClickHouse and the
   gateway's duties pause. Models through the bypass (decision 6).
@@ -577,13 +613,18 @@ which already sends their traffic to the publishing host over NetBird.
       Verified: each host logs its T3's placement syncs; `prism run` on
       ccs-oracle-1 still reports with david-server's host stopped; `prism
       publish` on david-tp still gets its link.
-   5. **The mesh leader.** The lease row and precedence in workers and
-      hosts alike; the Kubernetes Lease goes. The workers come first in the
-      precedence at first, then the hosts. QuickMe's refresh moves to
-      david-server. Verified: `mesh.leader` names david-server; a new alert is
-      numbered and pushed; an `auto` agent starts; with david-server's host
-      stopped, david-mb leads within 90 s; only david-server logs QuickMe
-      refreshes.
+   5. **The mesh leader.** Precedence over live candidates, decided from
+      each host's in-memory probes of the others' `/health`, and the
+      `mesh.leader` mark written only when the leader changes, in workers and
+      hosts alike; no row is renewed, and the Kubernetes Lease goes. The
+      workers come first in the precedence at first, then the hosts.
+      QuickMe's refresh moves to david-server. Verified: `mesh.leader` names
+      david-server; a new alert is numbered and pushed; an `auto` agent
+      starts; with david-server's host stopped, david-mb leads within 3
+      minutes and writes the mark once; started again, david-server takes it
+      back after its 2-minute hold; only david-server logs QuickMe refreshes;
+      over an idle day every replica's retained history (`secure_retained`)
+      stays flat.
    6. **Each host scans its own T3.** Always, and the leader no longer scans
       other hosts; approval and question answers and alert fixes are
       pre-claimed for their host. Verified: an approval on david-tp reaches

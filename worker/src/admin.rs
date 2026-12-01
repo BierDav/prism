@@ -11,6 +11,13 @@
 //! - `GET /v1/rocky/members` → `{members}`, every Rocky member's devices
 //! - `POST /v1/rocky/unlink` `{nodes}` → `{unlinked, unknown}`, ends the
 //!   devices of replaced or deleted pods
+//! - `GET /v1/rocky/admins` → this device's standing, the members who
+//!   should be admins and aren't, and the gone ones who still are;
+//!   `POST /v1/rocky/admins` `{root, people?}` → `{promotions, demotions}`:
+//!   the root holder makes every live worker pod and `prism host` a Rocky
+//!   admin and ends the standing of those gone (`prism-worker
+//!   make-admins`). Served on the internal edge port only
+//!   ([`internal_router`]), never through the public ingress.
 //! - `GET /v1/rocky/link-requests` and `POST /v1/rocky/approve-link`
 //!   `{device, code}`: a new device of this worker's person (the owner's
 //!   worker moving to a new replica file)
@@ -338,6 +345,337 @@ pub async fn get_rocky_link_requests(
         Ok(requests) => (StatusCode::OK, Json(json!({ "requests": requests }))).into_response(),
         Err(err) => unavailable("rocky link requests", err),
     }
+}
+
+/// The invitation labels of the devices that should be Rocky admins: every
+/// worker pod (`prism-worker-<n>`, as pods ask `POST /v1/rocky/invite`) and
+/// every dev host's `prism host` (`prism-host-<machine>`). Owner decision of
+/// 2026-12-01: they all seal and compact, so no replica fills up while
+/// another is away. The phone and the Macs stay ordinary members.
+pub const ADMIN_LABEL_PREFIXES: [&str; 2] = ["prism-worker-", "prism-host-"];
+
+fn should_be_admin(member: &rocky_prism::RockyMember) -> bool {
+    let labelled = |label: &Option<String>| {
+        label
+            .as_deref()
+            .is_some_and(|l| ADMIN_LABEL_PREFIXES.iter().any(|p| l.starts_with(p)))
+    };
+    labelled(&member.label) || member.devices.iter().any(|d| labelled(&d.label))
+}
+
+/// The members [`ADMIN_LABEL_PREFIXES`] names that aren't admins yet and
+/// have a live (linked) device: a pod or host replaced since (its PVC or
+/// data directory rebuilt) has none left, and would only take one of
+/// Rocky's 32 admin places.
+pub fn admin_candidates(members: &[rocky_prism::RockyMember]) -> Vec<String> {
+    members
+        .iter()
+        .filter(|m| !m.admin && !m.owner && should_be_admin(m) && !m.devices.is_empty())
+        .map(|m| m.person.clone())
+        .collect()
+}
+
+/// The admins [`ADMIN_LABEL_PREFIXES`] names that have no live device left
+/// (replaced pods, retired hosts): their admin standing ends, so pod
+/// rebuilds don't fill Rocky's 32 admin places. Never the owner or this
+/// device's own person.
+pub fn stale_admins(members: &[rocky_prism::RockyMember]) -> Vec<String> {
+    members
+        .iter()
+        .filter(|m| m.admin && !m.owner && should_be_admin(m) && m.devices.is_empty())
+        .map(|m| m.person.clone())
+        .collect()
+}
+
+/// The admins among `members` with a device whose node is in `retired`
+/// (hex): hosts the leader forgot (`rocky_prism::PrismClient::retire_host`).
+/// They are demoted first, since Rocky lets nobody unlink an admin's device,
+/// and then unlinked. Never the owner.
+pub fn retired_admins(members: &[rocky_prism::RockyMember], retired: &[String]) -> Vec<String> {
+    members
+        .iter()
+        .filter(|m| {
+            m.admin
+                && !m.owner
+                && m.devices
+                    .iter()
+                    .any(|d| retired.iter().any(|r| r.eq_ignore_ascii_case(&d.node)))
+        })
+        .map(|m| m.person.clone())
+        .collect()
+}
+
+/// Finishes the hosts the leader forgot (`PrismClient::retire_host`) once
+/// they are demoted: a device no member holds any more is gone (ending an
+/// admin ends its identity, devices and all), and one a non-admin still
+/// holds is unlinked here. Either way it stops being a peer everywhere and
+/// its retired mark is cleared. One still an admin (the demotion hasn't
+/// landed yet) waits for the next run. Returns the machines it finished.
+pub async fn finish_retired_hosts(client: &rocky_prism::PrismClient) -> Vec<String> {
+    let retired = match client.retired_hosts().await {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("prism-worker: reading retired hosts failed: {err}");
+            return Vec::new();
+        }
+    };
+    let members = match client.members().await {
+        Ok(rocky_prism::Members::Listed(m)) => m,
+        _ => return Vec::new(),
+    };
+    let mut done = Vec::new();
+    for (machine, node) in retired {
+        let holder = members
+            .iter()
+            .find(|m| m.devices.iter().any(|d| d.node.eq_ignore_ascii_case(&node)));
+        let gone = match holder {
+            None => true,
+            Some(m) if m.admin => false,
+            Some(_) => matches!(
+                client.unlink_node(&node).await,
+                Ok(rocky_prism::Unlink::Unlinked | rocky_prism::Unlink::UnknownDevice)
+            ),
+        };
+        if !gone {
+            eprintln!(
+                "prism-worker: rocky: retired host {machine} is still an admin; the next run finishes it"
+            );
+            continue;
+        }
+        if let Err(err) = client.clear_retired(&machine).await {
+            eprintln!("prism-worker: clearing retired host {machine} failed: {err}");
+            continue;
+        }
+        println!("prism-worker: rocky: retired host {machine} ({node}) is gone from the mesh");
+        done.push(machine);
+    }
+    done
+}
+
+/// [`admin_candidates`] less the retired hosts' persons, and [`stale_admins`]
+/// plus [`retired_admins`]: whom `make-admins` promotes and whom it demotes.
+pub(crate) fn promotions_and_demotions(
+    members: &[rocky_prism::RockyMember],
+    retired: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let gone_by_retirement = retired_admins(members, retired);
+    let retired_people: Vec<&str> = members
+        .iter()
+        .filter(|m| {
+            m.devices
+                .iter()
+                .any(|d| retired.iter().any(|r| r.eq_ignore_ascii_case(&d.node)))
+        })
+        .map(|m| m.person.as_str())
+        .collect();
+    let promote = admin_candidates(members)
+        .into_iter()
+        .filter(|p| !retired_people.contains(&p.as_str()))
+        .collect();
+    let mut demote = stale_admins(members);
+    for p in gone_by_retirement {
+        if !demote.contains(&p) {
+            demote.push(p);
+        }
+    }
+    (promote, demote)
+}
+
+/// `GET /v1/rocky/admins` → `{self: {person, node, admin, owner}, pending:
+/// [person], stale: [person]}`: whether this worker is an admin, and (on an
+/// admin) the pods and hosts that still wait for the root holder, and the
+/// gone ones that are still admins.
+pub async fn get_rocky_admins(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    let me = match state.client.admin_status().await {
+        Ok(me) => me,
+        Err(err) => return unavailable("rocky admin status", err),
+    };
+    let retired: Vec<String> = match state.client.retired_hosts().await {
+        Ok(r) => r.into_iter().map(|(_, node)| node).collect(),
+        Err(err) => return unavailable("retired hosts", err),
+    };
+    let (pending, stale) = match state.client.members().await {
+        Ok(rocky_prism::Members::Listed(members)) => {
+            let (promote, demote) = promotions_and_demotions(&members, &retired);
+            (json!(promote), json!(demote))
+        }
+        Ok(rocky_prism::Members::NotAdmin) => (serde_json::Value::Null, serde_json::Value::Null),
+        Err(err) => return unavailable("rocky members", err),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({ "self": me, "pending": pending, "stale": stale })),
+    )
+        .into_response()
+}
+
+/// The routes served on the workers' internal edge port (8081), which no
+/// ingress exposes: the root holder's admin promotion, so the root key
+/// never travels through prism.quickme.at.
+pub fn internal_router(state: AppState) -> axum::Router {
+    axum::Router::new()
+        .route(
+            "/v1/rocky/admins",
+            axum::routing::get(get_rocky_admins).post(post_rocky_admins),
+        )
+        .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct AdminsBody {
+    /// The database's root key phrase. Lent to Rocky for this call only:
+    /// never stored, logged or answered.
+    root: String,
+    /// Persons (hex) to promote; none: every [`admin_candidates`] member,
+    /// and every [`stale_admins`] member is demoted.
+    #[serde(default)]
+    people: Vec<String>,
+}
+
+/// `POST /v1/rocky/admins` `{root, people?}` → `{promotions: [{person,
+/// outcome, error?}], demotions: [...]}`: makes live worker pods and
+/// `prism host`s Rocky admins with the root key, and (without `people`)
+/// ends the admin standing of those gone. Only an admin replica can (the
+/// one that created the database, or any pod or host already promoted);
+/// another answers 403 `not_admin`
+/// rather than pass the root key on. The admin token (from
+/// `PRISM_EVENT_KEY`) lets a caller ask; the root key is the real gate.
+pub async fn post_rocky_admins(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    if body.len() > MAX_ADMIN_BODY {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "The request body is too large.",
+            "invalid",
+        );
+    }
+    let Ok(req) = serde_json::from_slice::<AdminsBody>(&body) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "The request body must be {\"root\": root key phrase, \"people\"?: [person]}.",
+            "invalid",
+        );
+    };
+    let retired = match state.client.retired_hosts().await {
+        Ok(r) => r,
+        Err(err) => return unavailable("retired hosts", err),
+    };
+    let retired_nodes: Vec<String> = retired.iter().map(|(_, node)| node.clone()).collect();
+    let everyone = req.people.is_empty();
+    let (people, gone) = if everyone {
+        match state.client.members().await {
+            Ok(rocky_prism::Members::Listed(members)) => {
+                promotions_and_demotions(&members, &retired_nodes)
+            }
+            Ok(rocky_prism::Members::NotAdmin) => {
+                return error(
+                    StatusCode::FORBIDDEN,
+                    "This worker is not a Rocky admin; promote on an admin replica.",
+                    "not_admin",
+                );
+            }
+            Err(err) => return unavailable("rocky members", err),
+        }
+    } else {
+        (req.people, Vec::new())
+    };
+    let promotions = match state.client.make_admins(&people, &req.root).await {
+        Ok(promotions) => promotions,
+        Err(err) => return promotion_error(err),
+    };
+    let demotions = if gone.is_empty() {
+        Vec::new()
+    } else {
+        match state.client.revoke_admins(&gone, &req.root).await {
+            Ok(demotions) => demotions,
+            Err(err) => return promotion_error(err),
+        }
+    };
+    for p in promotions.iter().chain(&demotions) {
+        println!(
+            "prism-worker: rocky: admin standing of {}: {:?}",
+            p.person, p.outcome
+        );
+    }
+    // The hosts the leader forgot: demoted above (which ends an admin's
+    // identity and its devices with it), or unlinked now.
+    let unlinked = if everyone {
+        finish_retired_hosts(&state.client).await
+    } else {
+        Vec::new()
+    };
+    (
+        StatusCode::OK,
+        Json(json!({ "promotions": promotions, "demotions": demotions, "unlinked": unlinked })),
+    )
+        .into_response()
+}
+
+fn promotion_error(err: rocky_prism::PrismError) -> Response {
+    match err {
+        rocky_prism::PrismError::InvalidInput(message) if message.contains("not a Rocky admin") => {
+            error(StatusCode::FORBIDDEN, message, "not_admin")
+        }
+        rocky_prism::PrismError::InvalidInput(message) => {
+            error(StatusCode::BAD_REQUEST, message, "invalid")
+        }
+        err => unavailable("rocky admin promotion", err),
+    }
+}
+
+/// `prism-worker make-admins <worker url> [person...]`: the root holder's
+/// one-shot (a Job like `deploy/jobs/rocky-make-admins.yaml`, or a shell
+/// with the root from sops). Reads the root key phrase from
+/// `PRISM_ROOT_FILE` and the admin token from `PRISM_EVENT_KEY(_FILE)`,
+/// asks the worker (an admin replica, on its internal port 8081) to promote
+/// `people`, or every live pod and host that isn't an admin yet (and to
+/// demote the gone ones), and prints the outcome. The root key is sent to
+/// that worker for the one call and never printed.
+pub async fn make_admins_command(
+    worker: &str,
+    people: &[&str],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let root = crate::auth::secret("PRISM_ROOT")
+        .ok_or("PRISM_ROOT_FILE must name the file with the root key phrase (prism-root.key)")?;
+    rocky_prism::parse_root_key(&root)?;
+    let key = crate::auth::secret("PRISM_EVENT_KEY")
+        .ok_or("PRISM_EVENT_KEY(_FILE) is needed for the admin token")?;
+    let token = crate::auth::admin_token(key.as_bytes()).ok_or("PRISM_EVENT_KEY is too short")?;
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()?;
+    let url = format!("{}/v1/rocky/admins", worker.trim_end_matches('/'));
+    let resp = http
+        .post(&url)
+        .bearer_auth(token)
+        .json(&json!({ "root": root, "people": people }))
+        .send()
+        .await?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    println!("{}", serde_json::to_string_pretty(&body)?);
+    if !status.is_success() {
+        return Err(format!("{url} answered HTTP {}", status.as_u16()).into());
+    }
+    let refused = ["promotions", "demotions"]
+        .iter()
+        .filter_map(|k| body[*k].as_array())
+        .flatten()
+        .filter(|p| p["outcome"] == "refused")
+        .count();
+    if refused > 0 {
+        return Err(format!("{refused} promotion(s) refused").into());
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -669,6 +1007,15 @@ mod tests {
     const NOW: i64 = 1_800_000_000;
 
     async fn app(dir: &std::path::Path, cfg: &str) -> (axum::Router, Arc<PrismClient>) {
+        let (public, _, client) = apps(dir, cfg).await;
+        (public, client)
+    }
+
+    /// The public router and the internal edge port's, on one state.
+    async fn apps(
+        dir: &std::path::Path,
+        cfg: &str,
+    ) -> (axum::Router, axum::Router, Arc<PrismClient>) {
         let client = Arc::new(
             PrismClient::open_or_create(dir.join("db").display().to_string(), None)
                 .await
@@ -681,7 +1028,11 @@ mod tests {
             now_fn: Arc::new(|| NOW),
             ..state
         };
-        (router(state), client)
+        (
+            router(state.clone()),
+            crate::publications::edge_router(state),
+            client,
+        )
     }
 
     async fn call(
@@ -1062,5 +1413,119 @@ mod tests {
         );
         assert!(p.message().contains(r#""device":"pixel""#));
         assert!(crate::android_settings::settings_pushes(&rows, NOW + 86_400).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_root_holder_promotes_through_the_admin_api() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (public, app, client) = apps(dir.path(), "{}").await;
+        let root = std::fs::read_to_string(dir.path().join("db").join("prism-root.key"))
+            .expect("root key");
+        let token = admin_token(KEY).expect("token");
+        let me = client.admin_status().await.expect("status");
+
+        // Never through the public ingress: only the internal edge port
+        // serves it, even with the admin token.
+        for method in ["GET", "POST"] {
+            let (status, _) = call(
+                &public,
+                method,
+                "/v1/rocky/admins",
+                &token,
+                json!({"root": root}),
+            )
+            .await;
+            assert!(
+                matches!(
+                    status,
+                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                ),
+                "{method}: {status}"
+            );
+        }
+
+        // Only the admin token, and never a machine's.
+        let body = json!({"root": root});
+        let (status, _) = call(&app, "POST", "/v1/rocky/admins", "", body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let machine = machine_token(KEY, "david-mb").expect("token");
+        let (status, _) = call(&app, "POST", "/v1/rocky/admins", &machine, body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Standing: pod 0 is the owner, nobody waits.
+        let (status, view) = call(&app, "GET", "/v1/rocky/admins", &token, json!(null)).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert_eq!(view["self"]["admin"], true);
+        assert_eq!(view["pending"], json!([]));
+        assert_eq!(view["stale"], json!([]));
+
+        // A text that is no root key is refused and never echoed.
+        let (status, err) = call(
+            &app,
+            "POST",
+            "/v1/rocky/admins",
+            &token,
+            json!({"root": "secret words that are no key", "people": [me.person]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!err.to_string().contains("secret words"), "{err}");
+
+        // With the root key: the owner is an admin already, a stranger no member.
+        let (status, done) = call(
+            &app,
+            "POST",
+            "/v1/rocky/admins",
+            &token,
+            json!({"root": root, "people": [me.person, "00".repeat(32)]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(done["promotions"][0]["outcome"], "alreadyAdmin");
+        assert_eq!(done["promotions"][1]["outcome"], "unknownPerson");
+        assert!(
+            !done.to_string().contains(root.trim()),
+            "the root key is never answered"
+        );
+    }
+
+    #[test]
+    fn live_pods_and_hosts_are_the_admin_candidates_and_gone_ones_are_demoted() {
+        let device = || rocky_prism::RockyMemberDevice {
+            node: "n".into(),
+            label: None,
+            linked: 0,
+            last_seen: None,
+            this_device: false,
+        };
+        let member =
+            |person: &str, label: &str, admin: bool, live: bool| rocky_prism::RockyMember {
+                person: person.into(),
+                label: Some(label.into()),
+                admin,
+                owner: false,
+                joined: 0,
+                devices: if live { vec![device()] } else { Vec::new() },
+            };
+        let members = [
+            member("a", "prism-worker-1", false, true),
+            member("b", "prism-host-david-mb", false, true),
+            member("c", "prism-worker-2", true, true),
+            member("d", "david-pixel", false, true),
+            member("e", "david-mb", false, true),
+            // A replaced pod's old person: no device left.
+            member("f", "prism-worker-1", false, false),
+            member("g", "prism-worker-0", true, false),
+            member("h", "prism-host-david-old", true, false),
+            // The phone loses its devices too, but was never an admin.
+            member("i", "david-pixel", true, false),
+        ];
+        assert_eq!(super::admin_candidates(&members), ["a", "b"]);
+        assert_eq!(super::stale_admins(&members), ["g", "h"]);
+        let owner = rocky_prism::RockyMember {
+            owner: true,
+            ..member("o", "prism-worker-0", true, false)
+        };
+        assert!(super::stale_admins(&[owner]).is_empty());
     }
 }

@@ -183,6 +183,17 @@ impl PrismClient {
                 .to_rfc3339_opts(SecondsFormat::Secs, true);
             let (summary, payload) = build_event_payload(machine, &report, &starts_at);
             let _guard = self.alerts_lock.lock().await;
+            // The same report again (a check that keeps failing the same
+            // way, or the leader's every tick): nothing to write. Checked
+            // here, not left to Rocky, which records every UPDATE it runs.
+            // The payload carries the severity and the summary too.
+            if self
+                .alert_by_key(&current.key)
+                .await?
+                .is_some_and(|row| row.payload == payload)
+            {
+                return Ok("firing".into());
+            }
             let key = current.key.clone();
             let severity = report.severity.clone();
             self.db

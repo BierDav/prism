@@ -47,7 +47,7 @@ field needs a new version (`/v2`).
 | API | On the device: `PrismReplica.client(device)` (`shared/`), no network call per request |
 | Sync | The replica dials the workers, `wss://prism.quickme.at/rocky/<pod>` (docs/worker.md) |
 | Push | ntfy topic `prism-events` on `https://ntfy.quickme.at`, read with your existing relay token; it wakes the app |
-| Identity | The device's Rocky provisioning (`prism-worker provision <device>`), set by fleet |
+| Identity | The device's Rocky invitation from pod 0 (`POST /v1/rocky/invite`, labelled with the device name), set by fleet |
 | Updates (Android) | `GET https://prism.quickme.at/v1/android/release(.apk)` from the workers, no token |
 | Phone metrics | `POST https://prism.quickme.at/v1/telemetry/write`, Prometheus remote write with the phone's telemetry basic auth |
 | Open a thread on the Mac | `t3code://threads/<environmentId>/<threadId>` |
@@ -55,21 +55,21 @@ field needs a new version (`/v2`).
 
 ## Identity and enrollment
 
-There are no tokens and no sign-in. A device joins Prism with its **Rocky
-provisioning**: `prism-worker provision <device>` mints a
-`prism-device-v1:…` string for the device name (the Mac's fleet host name,
-or `david-pixel` for the phone), which installs the device's own Rocky
-identity on the replica's first open. With it go the workers' contacts
-(`prism-worker peer`), which the replica dials. Every device holds the whole
-database; there are no permissions inside it.
+There are no tokens and no sign-in. A device joins Prism with a **Rocky
+invitation** from pod 0 (`POST /v1/rocky/invite`), labelled with the device
+name (the Mac's fleet host name, or `david-pixel` for the phone). The replica
+redeems it on its first open and reuses its directory after that. With it go
+the workers' `wss://` contacts, which the replica dials. Every device holds
+the whole database; there are no permissions inside it (docs/worker.md,
+"Enrollment from fleet").
 
-| Device | Provisioning | Peers | Where from |
+| Device | Invitation | Peers | Where from |
 | --- | --- | --- | --- |
 | Phone | setting `rocky_provisioning` | setting `rocky_peers` (one per line) | `prism-phone-enroll` over USB (`--settings-only` to rotate) |
 | Mac | `rocky.provisioningFile` in the app's config (a file only the owner reads) | `rocky.peers` | fleet's Prism config (`--config FILE`) |
 
-Each worker lists every device in its `PEERS` with the placeholder route
-`127.0.0.1:9` (the devices dial; nobody dials them).
+Each worker lists every phone and Mac in `PRISM_WORKER_PEERS` as a dial-only
+contact (the devices dial; nobody dials them).
 
 The device name is also who requested an action (`requestedBy`), and the
 name the workers check an approval's signature under: each device's
@@ -240,6 +240,11 @@ projects of one name are told apart by the repository's owner
 
 It answers `201 {"agent": Agent}`. A target that is offline or has no route
 answers `503` with an `error` that says so. No agent is started.
+
+A target that runs `prism host` (a dev host; docs/worker.md, "prism host")
+runs the request itself: unless `projectId` is `"auto"`, the request row is
+written claimed as `host:<machine>`, and so are the agent's follow-ups and
+stops. Only that host runs them, also while the workers are down.
 
 ### The Agent object
 
@@ -954,6 +959,30 @@ after 15 minutes it is sent anyway (docs/worker.md, "Finished threads").
 ## Health
 
 `GET /v1/health` returns `200 {"ok": true}` from the device's replica.
+
+## Admin routes
+
+The apps never call these. The workers serve them on their internal edge
+port (8081) only, never through prism.quickme.at, to the admin token
+(derived from `PRISM_EVENT_KEY`; docs/worker.md, "HTTP on
+prism.quickme.at"). The root key in the body is the real gate:
+
+- `GET /v1/rocky/admins` → `{self: {person, node, admin, owner}, pending,
+  stale}`: whether this worker is a Rocky admin, the persons (hex) of the
+  live worker pods (`prism-worker-*`) and `prism host`s (`prism-host-*`)
+  that aren't admins yet, and of the gone ones (no live device) that still
+  are. Both are `null` on a worker that can't list the members.
+- `POST /v1/rocky/admins` `{root, people?}` → `{promotions, demotions}`,
+  each `[{person, outcome, error?}]`: makes `people`, or without them every
+  pending member, Rocky admins, and then demotes every stale one, signed
+  with the database's root key phrase `root`. `outcome` is `promoted`,
+  `alreadyAdmin`, `demoted`, `notAdmin`, `unknownPerson` or `refused` (with
+  Rocky's `error`). `400 invalid` when `root` is not a root key phrase; `403
+  not_admin` on a worker that isn't an admin. The root key is used for this
+  one call and never stored, logged or returned.
+
+`prism-worker make-admins` and `deploy/jobs/rocky-make-admins.yaml` call the
+`POST` route (docs/worker.md, "Admin promotion").
 
 ## Sources and rollout
 

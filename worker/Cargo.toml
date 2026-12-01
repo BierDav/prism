@@ -18,6 +18,8 @@ hex = "0.4"
 hmac = "0.12"
 hyper = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
+# Finds the host's NetBird address (getifaddrs).
+libc = "0.2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rocky-prism = { path = "../rocky-prism" }
@@ -43,10 +45,14 @@ default = ["scripts"]
 scripts = ["dep:rquickjs", "dep:tokio-rustls", "dep:webpki-roots"]
 
 [dev-dependencies]
+rocky-prism = { path = "../rocky-prism", features = ["test-support"] }
 rocky-core = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.18" }
 axum = { version = "0.8", features = ["ws"] }
 http-body-util = "0.1"
 p256 = { version = "0.13", features = ["ecdsa"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 tempfile = "3"
+# Reads a replica's retained-history counter in the idle-mesh test (the
+# version Rocky's own SQLite pulls in).
+rusqlite = { version = "=0.40.2", default-features = false }
 tower = { version = "0.5", features = ["util"] }

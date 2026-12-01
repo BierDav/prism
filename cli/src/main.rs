@@ -46,6 +46,14 @@ const USAGE: &str = r#"Usage:
       forwarder's address. --authenticated lets only the owner through,
       signed in with QuickMe. It keeps trying without the network and takes
       a lapsed publication back. Only the dev hosts may publish.
+  prism host [check]
+      Run this dev host's part of the Prism mesh until stopped: a replica of
+      Prism's database with a listener on NetBird, which runs the requests
+      addressed to this machine through its T3 and scans its T3 while the
+      cluster is unreachable. It is prism-worker host (PRISM_WORKER, default
+      prism-worker on PATH); settings are its PRISM_HOST_* variables. With
+      check, print the host's replica check and fail while it is bad, for
+      prism run prism-host-replica -- prism host check.
   prism token <machine>
       Print a machine's token (needs PRISM_EVENT_KEY or PRISM_EVENT_KEY_FILE).
   prism register-t3 <origin> < session.json
@@ -111,6 +119,7 @@ fn dispatch(argv: &[String], env: Env) -> i32 {
     let command = argv[1].as_str();
     match command {
         "run" => run_command(args, env),
+        "host" => host_command(args, env),
         "report" => report_command(args, env),
         "notify" => notify_command(args, env, None),
         "ring" => notify_command(args, env, Some("ring")),
@@ -226,6 +235,27 @@ fn t3_command(env: Env) -> devices::T3Command {
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| "t3".into()),
     )
+}
+
+/// `prism host [check]`: becomes `prism-worker host [check]`, which holds
+/// the replica (the CLI itself has no Rocky in it, so every fleet host keeps
+/// a small `prism`).
+fn host_command(args: &[String], env: Env) -> i32 {
+    if !matches!(args, [] | [_]) || args.first().is_some_and(|a| a != "check") {
+        return fail("usage: prism host [check] (settings come from PRISM_HOST_* variables)");
+    }
+    let worker = env("PRISM_WORKER")
+        .filter(|w| !w.is_empty())
+        .unwrap_or_else(|| "prism-worker".into());
+    use std::os::unix::process::CommandExt;
+    let err = std::process::Command::new(&worker)
+        .arg("host")
+        .args(args)
+        .exec();
+    fail(format!(
+        "cannot run {worker} host: {}",
+        client::errno_text(&err)
+    ))
 }
 
 /// Replaces this process with the Prism app for one of its subcommands on a

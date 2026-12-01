@@ -101,6 +101,10 @@ pub struct PrismClient {
     pub(crate) assistant_lock: tokio::sync::Mutex<()>,
     /// Serialises this process's publication writes (publications.rs).
     pub(crate) publications_lock: tokio::sync::Mutex<()>,
+    /// What this process's probes of the hosts' `/health` found
+    /// ([`crate::hosts::HostLiveness`]): kept in memory only, since every
+    /// replicated write costs every replica, phones included.
+    pub(crate) liveness: std::sync::Mutex<crate::hosts::HostLiveness>,
 }
 
 impl PrismClient {
@@ -234,6 +238,7 @@ impl PrismClient {
             placement_usage_changed: tokio::sync::watch::channel(()).0,
             assistant_lock: tokio::sync::Mutex::new(()),
             publications_lock: tokio::sync::Mutex::new(()),
+            liveness: std::sync::Mutex::default(),
         }
     }
 
@@ -408,6 +413,183 @@ impl PrismClient {
                 })
                 .collect(),
         ))
+    }
+
+    /// This device's person and whether Rocky counts it an admin (every
+    /// worker pod and every `prism host` should be: [`PrismClient::make_admins`]).
+    pub async fn admin_status(&self) -> Result<AdminStatus, PrismError> {
+        let me = self.db.me().await.map_err(storage_err)?;
+        Ok(AdminStatus {
+            person: me.person.to_string(),
+            node: me.device.to_string(),
+            admin: me.admin,
+            owner: me.owner,
+        })
+    }
+
+    /// Makes each person in `people` (hex person keys, as
+    /// [`PrismClient::members`] lists them) a Rocky admin, signed with the
+    /// database's root key `root` (its 24-word phrase, as `prism-root.key`
+    /// holds it). Rocky lets only an admin device ask, with the root key
+    /// lent for that one call: Prism never stores it. A person who already
+    /// is an admin is left alone. Returns what happened to each person, in
+    /// order; one refusal doesn't stop the others.
+    pub async fn make_admins(
+        &self,
+        people: &[String],
+        root: &str,
+    ) -> Result<Vec<Promotion>, PrismError> {
+        let root: Arc<dyn rocky_sdk::IdentityProvider> = Arc::new(parse_root_key(root)?);
+        let me = self.db.me().await.map_err(storage_err)?;
+        if !me.admin {
+            return Err(PrismError::InvalidInput(
+                "this device is not a Rocky admin; promote on an admin replica".into(),
+            ));
+        }
+        let listed = match self.members().await? {
+            Members::Listed(members) => members,
+            Members::NotAdmin => {
+                return Err(PrismError::InvalidInput(
+                    "this device can't list the members".into(),
+                ));
+            }
+        };
+        let mut out = Vec::with_capacity(people.len());
+        for person in people {
+            let person = person.trim().to_ascii_lowercase();
+            let outcome = match listed
+                .iter()
+                .find(|m| m.person.eq_ignore_ascii_case(&person))
+            {
+                None => PromotionOutcome::UnknownPerson,
+                Some(member) if member.admin || member.owner => PromotionOutcome::AlreadyAdmin,
+                Some(_) => {
+                    let key: Result<rocky_sdk::PublicKey, _> = person.parse();
+                    match key {
+                        Err(_) => PromotionOutcome::UnknownPerson,
+                        Ok(key) => match self
+                            .db
+                            .make_admin(rocky_sdk::PersonId::new(key), Arc::clone(&root))
+                            .await
+                        {
+                            Ok(()) => PromotionOutcome::Promoted,
+                            Err(err) => PromotionOutcome::Refused(err.to_string()),
+                        },
+                    }
+                }
+            };
+            out.push(Promotion { person, outcome });
+        }
+        Ok(out)
+    }
+
+    /// Ends the admin standing of each person in `people` (hex person
+    /// keys), signed with the root key `root` like [`PrismClient::make_admins`]:
+    /// for worker pods and hosts that are gone (no live device), so they
+    /// don't fill Rocky's admin limit. Rocky removes them as departed: what
+    /// they wrote stays valid. The owner and this device's own person are
+    /// never demoted.
+    pub async fn revoke_admins(
+        &self,
+        people: &[String],
+        root: &str,
+    ) -> Result<Vec<Promotion>, PrismError> {
+        let root: Arc<dyn rocky_sdk::IdentityProvider> = Arc::new(parse_root_key(root)?);
+        let me = self.db.me().await.map_err(storage_err)?;
+        if !me.admin {
+            return Err(PrismError::InvalidInput(
+                "this device is not a Rocky admin; demote on an admin replica".into(),
+            ));
+        }
+        let listed = match self.members().await? {
+            Members::Listed(members) => members,
+            Members::NotAdmin => {
+                return Err(PrismError::InvalidInput(
+                    "this device can't list the members".into(),
+                ));
+            }
+        };
+        let own = me.person.to_string();
+        let mut out = Vec::with_capacity(people.len());
+        for person in people {
+            let person = person.trim().to_ascii_lowercase();
+            let outcome = match listed
+                .iter()
+                .find(|m| m.person.eq_ignore_ascii_case(&person))
+            {
+                None => PromotionOutcome::UnknownPerson,
+                Some(member) if member.owner || member.person.eq_ignore_ascii_case(&own) => {
+                    PromotionOutcome::Refused("the owner and this device stay admins".into())
+                }
+                Some(member) if !member.admin => PromotionOutcome::NotAdmin,
+                Some(_) => match person.parse::<rocky_sdk::PublicKey>() {
+                    Err(_) => PromotionOutcome::UnknownPerson,
+                    Ok(key) => match self
+                        .db
+                        .revoke_admin(
+                            rocky_sdk::PersonId::new(key),
+                            rocky_sdk::Removal::Departed,
+                            Arc::clone(&root),
+                        )
+                        .await
+                    {
+                        Ok(()) => PromotionOutcome::Demoted,
+                        Err(err) => PromotionOutcome::Refused(err.to_string()),
+                    },
+                },
+            };
+            out.push(Promotion { person, outcome });
+        }
+        Ok(out)
+    }
+
+    /// This device's Rocky identity, as status alerts name nodes.
+    pub async fn device_id(&self) -> Result<rocky_sdk::DeviceId, PrismError> {
+        Ok(self.db.me().await.map_err(storage_err)?.device)
+    }
+
+    /// Clears the `WriteDropped` alert of transaction `token` once Prism
+    /// reported it, so the alert doesn't stay forever.
+    pub async fn acknowledge_drop(
+        &self,
+        token: rocky_sdk::TransactionToken,
+    ) -> Result<(), PrismError> {
+        self.db.acknowledge_drop(token).await.map_err(storage_err)
+    }
+
+    /// How close this replica's releasable history is to Rocky's retention
+    /// limits ([`RetentionPressure`]), from Rocky's tip status (beta.16:
+    /// `test-support` only; a host measures its files instead).
+    #[cfg(feature = "test-support")]
+    pub async fn retention_pressure(&self) -> Result<RetentionPressure, PrismError> {
+        let limits = self.db.retention_limits().await.map_err(storage_err)?;
+        let tips = self.db.tip_status().await.map_err(storage_err)?;
+        let evidence = tips.evidence_releasable.unwrap_or(rocky_sdk::TipEvidence {
+            operations: 0,
+            bytes: 0,
+        });
+        Ok(RetentionPressure {
+            bytes: evidence.bytes,
+            hard_bytes: limits.hard_bytes as u64,
+            operations: evidence.operations,
+            handles: limits.handles as u64,
+        })
+    }
+
+    /// Seals the followed tip now (an admin device). Rocky seals on its own
+    /// as history grows; tests seal at a chosen moment. Rocky beta.16 offers
+    /// it with its `test-support` feature only.
+    #[cfg(feature = "test-support")]
+    pub async fn seal_now(&self) -> Result<(), PrismError> {
+        self.db.seal().await.map(drop).map_err(storage_err)
+    }
+
+    /// Compacts this replica's history behind its seals (an admin device).
+    /// Rocky beta.16 offers it with its `test-support` feature only, so no
+    /// production replica asks for it; tests use it for the worst case.
+    #[cfg(feature = "test-support")]
+    pub async fn compact_history(&self) -> Result<(), PrismError> {
+        self.db.compact(0).await.map(drop).map_err(storage_err)
     }
 
     /// Approves the checkpoints Rocky holds back as `UnlistedCheckpoint`
@@ -2903,6 +3085,72 @@ const REVOKED_CONTACT: &str = "the contact names a revoked device";
 /// `people` and `unlink` do on a device that is not an admin or the issuer.
 fn denied(err: &rocky_sdk::Error) -> bool {
     matches!(err.kind(), rocky_sdk::ErrorKind::Denied { .. })
+}
+
+/// This device's standing in Rocky ([`PrismClient::admin_status`]).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct AdminStatus {
+    /// Its person key, hex.
+    pub person: String,
+    /// Its node key, hex.
+    pub node: String,
+    pub admin: bool,
+    pub owner: bool,
+}
+
+/// What [`PrismClient::make_admins`] did for one person.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Promotion {
+    pub person: String,
+    #[serde(flatten)]
+    pub outcome: PromotionOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase", tag = "outcome", content = "error")]
+pub enum PromotionOutcome {
+    Promoted,
+    /// An admin or the owner already.
+    AlreadyAdmin,
+    /// No member is this person.
+    UnknownPerson,
+    /// Rocky refused (a wrong root key, the admin limit, a revoked person).
+    Refused(String),
+    /// [`PrismClient::revoke_admins`]: no longer an admin.
+    Demoted,
+    /// [`PrismClient::revoke_admins`]: not an admin, nothing to end.
+    NotAdmin,
+}
+
+/// A replica's releasable history against Rocky's retention limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RetentionPressure {
+    pub bytes: u64,
+    pub hard_bytes: u64,
+    pub operations: u64,
+    pub handles: u64,
+}
+
+impl RetentionPressure {
+    /// Whether either measure is at `percent` of its limit or above.
+    pub fn above(&self, percent: u64) -> bool {
+        let over = |used: u64, limit: u64| {
+            limit > 0 && used.saturating_mul(100) >= limit.saturating_mul(percent)
+        };
+        over(self.bytes, self.hard_bytes) || over(self.operations, self.handles)
+    }
+}
+
+/// The database's root key from its 24-word phrase, as `prism-root.key`
+/// holds it (surrounding whitespace and a trailing newline are fine).
+/// The error never repeats the text.
+pub fn parse_root_key(text: &str) -> Result<rocky_sdk::RootKey, PrismError> {
+    let phrase = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    rocky_sdk::RootKey::from_phrase(&phrase).map_err(|_| {
+        PrismError::InvalidInput(
+            "the root key is not a 24-word root key phrase (prism-root.key)".into(),
+        )
+    })
 }
 
 /// What [`PrismClient::members`] found.

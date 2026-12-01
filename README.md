@@ -9,7 +9,7 @@ workers behind them and the `prism` CLI machines report with.
 
 | Path | What |
 |---|---|
-| `cli/` | The `prism` CLI (Rust): `prism run`/`report`/`ping` on every fleet host, `prism publish` on the dev hosts (a local service at `https://<name>.quickme.at/` and `https://quickme.at/<code>` while it runs; `docs/worker.md`, "Publications"), `register-t3*` on every T3 host, `prism pair`/`machines` in a worker pod (`docs/worker.md`); `packages.<system>.prism` |
+| `cli/` | The `prism` CLI (Rust): `prism run`/`report`/`ping` on every fleet host, `prism publish` on the dev hosts (a local service at `https://<name>.quickme.at/` and `https://quickme.at/<code>` while it runs; `docs/worker.md`, "Publications"), `prism host [check]` on the dev hosts (the host's replica of Prism's database, which runs the requests addressed to it through its own T3, with or without the cluster; `docs/worker.md`, "prism host"), `register-t3*` on every T3 host, `prism pair`/`machines` in a worker pod (`docs/worker.md`); `packages.<system>.prism` |
 | `worker/` | The prism worker (Rust): Prism's server, a StatefulSet in the cluster serving `prism.quickme.at`, each pod a replica of Prism's Rocky database (`docs/worker.md`). `worker/Dockerfile` builds the image `ghcr.io/bierdav/prism-worker`, which also carries `prism` |
 | `rocky-prism/`, `rocky-prism-ffi/`, `uniffi-bindgen/` | Prism's Rocky schema and client API, shared by the worker and the apps, and the apps' bindings to it |
 | `deploy/` | The Kubernetes manifests Argo CD deploys (`apps/prism.yaml` in selfhosted-platform); CI pins the image here |
@@ -36,6 +36,13 @@ When a device can't reach the workers, it sends its fixes, agents,
 follow-ups, stops and answers to T3 itself, over NetBird, with T3 sessions
 each fleet T3 host registers for it; nobody pairs by hand
 (`docs/direct-fix.md`).
+
+The dev hosts form a mesh (`prism host`; `docs/worker.md`, "prism host"), a
+decentralized version of xAI's Grok Bot: each dev host's T3 with its agents
+is one bot, on the owner's own machines rather than in one vendor's cloud,
+and the host you address from any device answers in place. Prism's
+replicated threads and requests carry the messages, so the hosts keep
+working while the cluster is down, with no central service in between.
 
 [fleet](https://gitea.quickme.at/david-cluster-1/fleet) deploys the CLI
 (trait `prism-client`) and the Mac app (trait `prism`) from this repository,

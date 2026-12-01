@@ -427,6 +427,12 @@ fn usage_and_exit_codes() {
     assert!(!USAGE.contains("device-token"));
     assert!(USAGE.contains("prism pair <machine> [access] < link"));
     assert!(!USAGE.contains("prism serve"));
+    // `prism host [check]` becomes `prism-worker host [check]`.
+    assert!(USAGE.contains("prism host [check]"));
+    assert_eq!(dispatch(&s(&["prism", "host", "now"]), &e), 1);
+    assert_eq!(dispatch(&s(&["prism", "host", "check", "now"]), &e), 1);
+    let e = env(vec![("PRISM_WORKER", "/nonexistent/prism-worker".into())]);
+    assert_eq!(dispatch(&s(&["prism", "host"]), &e), 1);
 }
 
 #[derive(Default)]

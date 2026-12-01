@@ -223,7 +223,7 @@ pub enum RequestTable {
 }
 
 impl RequestTable {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::ApprovalAnswers => "approval_answers",
             Self::QuestionAnswers => "question_answers",
@@ -347,7 +347,7 @@ impl PrismClient {
             &format!(
                 "UPDATE {table} SET claimed_by = ?, claimed_at = ? \
                  WHERE request_id = ? AND done_at IS NULL \
-                 AND (claimed_by IS NULL OR claimed_by = ? OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%'))"
+                 AND (claimed_by IS NULL OR claimed_by = ? OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%'))"
             ),
             params![worker, now, request_id, worker, stale_before],
         )
@@ -770,13 +770,25 @@ impl PrismClient {
         &self,
         stale_before: i64,
     ) -> Result<Vec<ApprovalAnswerRow>, PrismError> {
+        self.claimable_approval_answers_for(stale_before, "").await
+    }
+
+    /// [`PrismClient::claimable_approval_answers`], plus the rows `own` (a `host:` or `device:`
+    /// claim) claimed before `stale_before` and never finished: a runner
+    /// that crashed mid-answer retries its own claims after the claim
+    /// timeout. Others' `host:` and `device:` claims stay theirs.
+    pub async fn claimable_approval_answers_for(
+        &self,
+        stale_before: i64,
+        own: &str,
+    ) -> Result<Vec<ApprovalAnswerRow>, PrismError> {
         let mut rows = self
             .db
             .query(
                 "SELECT request_id, approval_id, message, signature, requested_by, requested_at, claimed_by, claimed_at, done_at, error
-                 FROM approval_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%'))
+                 FROM approval_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%') OR (claimed_at < ? AND claimed_by = ?))
                  ORDER BY requested_at ASC",
-                params![stale_before],
+                params![stale_before, stale_before, own],
             )
             .await
             .map_err(storage_err)?;
@@ -999,13 +1011,25 @@ impl PrismClient {
         &self,
         stale_before: i64,
     ) -> Result<Vec<QuestionAnswerRow>, PrismError> {
+        self.claimable_question_answers_for(stale_before, "").await
+    }
+
+    /// [`PrismClient::claimable_question_answers`], plus the rows `own` (a `host:` or `device:`
+    /// claim) claimed before `stale_before` and never finished: a runner
+    /// that crashed mid-answer retries its own claims after the claim
+    /// timeout. Others' `host:` and `device:` claims stay theirs.
+    pub async fn claimable_question_answers_for(
+        &self,
+        stale_before: i64,
+        own: &str,
+    ) -> Result<Vec<QuestionAnswerRow>, PrismError> {
         let mut rows = self
             .db
             .query(
                 "SELECT request_id, question_id, answers_json, requested_by, requested_at, claimed_by, claimed_at, done_at, error
-                 FROM question_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%'))
+                 FROM question_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%') OR (claimed_at < ? AND claimed_by = ?))
                  ORDER BY requested_at ASC",
-                params![stale_before],
+                params![stale_before, stale_before, own],
             )
             .await
             .map_err(storage_err)?;
@@ -1207,11 +1231,21 @@ impl PrismClient {
         requested_by: &str,
         now: i64,
     ) -> Result<(), PrismError> {
+        // A machine running `prism host` gets its requests already claimed
+        // (`crate::hosts`), so only it runs them, with or without the cluster.
+        // Not one whose project is still to be picked ("auto"): that takes
+        // the workers' text generation, so it stays the leader's.
+        let claim = if project_id == crate::hosts::AUTO_PROJECT {
+            None
+        } else {
+            self.claim_for_target(target, now).await?
+        };
         let _guard = self.alerts_lock.lock().await;
         // The same request ID (a device retrying) is written once.
         if self.request_exists("agent_requests", request_id).await? {
             return Ok(());
         }
+        let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
         self.insert_one(
             "agent_requests",
             "INSERT INTO agent_requests (id, request_id, task, target, request_text, model_json, project_id, requested_by, requested_at, claimed_by, claimed_at, done_at, thread_id, link, error)
@@ -1225,8 +1259,8 @@ impl PrismClient {
                 project_id,
                 requested_by,
                 now,
-                SqlValue::Null,
-                SqlValue::Null,
+                claimed_by,
+                claimed_at,
                 SqlValue::Null,
             ],
         )
@@ -1237,13 +1271,47 @@ impl PrismClient {
         &self,
         stale_before: i64,
     ) -> Result<Vec<AgentRequestRow>, PrismError> {
+        self.agent_requests_where(
+            "done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%'))",
+            params![stale_before],
+        )
+        .await
+    }
+
+    /// The unfinished agent request `request_id`, whoever holds it.
+    pub async fn unfinished_agent_request(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<AgentRequestRow>, PrismError> {
+        Ok(self
+            .agent_requests_where("done_at IS NULL AND request_id = ?", params![request_id])
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    /// The unfinished agent requests `claim` holds (a host's, `crate::hosts`).
+    pub async fn held_agent_requests(
+        &self,
+        claim: &str,
+    ) -> Result<Vec<AgentRequestRow>, PrismError> {
+        self.agent_requests_where("done_at IS NULL AND claimed_by = ?", params![claim])
+            .await
+    }
+
+    async fn agent_requests_where(
+        &self,
+        filter: &str,
+        args: Vec<SqlValue>,
+    ) -> Result<Vec<AgentRequestRow>, PrismError> {
         let mut rows = self
             .db
             .query(
-                "SELECT request_id, task, target, request_text, model_json, project_id, requested_by, requested_at, claimed_by, claimed_at, done_at, thread_id, link, error
-                 FROM agent_requests WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%'))
-                 ORDER BY requested_at ASC",
-                params![stale_before],
+                &format!(
+                    "SELECT request_id, task, target, request_text, model_json, project_id, requested_by, requested_at, claimed_by, claimed_at, done_at, thread_id, link, error
+                     FROM agent_requests WHERE {filter} ORDER BY requested_at ASC"
+                ),
+                args,
             )
             .await
             .map_err(storage_err)?;
@@ -1339,11 +1407,15 @@ impl PrismClient {
         requested_by: &str,
         now: i64,
     ) -> Result<(), PrismError> {
+        // An agent on a `prism host` machine gets its follow-ups and stops
+        // from that host only (`crate::hosts`).
+        let claim = self.claim_for_agent(agent_id, now).await?;
         let _guard = self.alerts_lock.lock().await;
         // The same request ID (a device retrying) is written once.
         if self.request_exists("agent_messages", request_id).await? {
             return Ok(());
         }
+        let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
         self.insert_one(
             "agent_messages",
             "INSERT INTO agent_messages (id, request_id, agent_id, kind, text, requested_by, requested_at, claimed_by, claimed_at, done_at, error)
@@ -1355,8 +1427,8 @@ impl PrismClient {
                 text,
                 requested_by,
                 now,
-                SqlValue::Null,
-                SqlValue::Null,
+                claimed_by,
+                claimed_at,
                 SqlValue::Null,
             ],
         )
@@ -1367,13 +1439,47 @@ impl PrismClient {
         &self,
         stale_before: i64,
     ) -> Result<Vec<AgentMessageRow>, PrismError> {
+        self.agent_messages_where(
+            "done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%'))",
+            params![stale_before],
+        )
+        .await
+    }
+
+    /// The unfinished follow-up or stop `request_id`, whoever holds it.
+    pub async fn unfinished_agent_message(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<AgentMessageRow>, PrismError> {
+        Ok(self
+            .agent_messages_where("done_at IS NULL AND request_id = ?", params![request_id])
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    /// The unfinished follow-ups and stops `claim` holds (a host's).
+    pub async fn held_agent_messages(
+        &self,
+        claim: &str,
+    ) -> Result<Vec<AgentMessageRow>, PrismError> {
+        self.agent_messages_where("done_at IS NULL AND claimed_by = ?", params![claim])
+            .await
+    }
+
+    async fn agent_messages_where(
+        &self,
+        filter: &str,
+        args: Vec<SqlValue>,
+    ) -> Result<Vec<AgentMessageRow>, PrismError> {
         let mut rows = self
             .db
             .query(
-                "SELECT request_id, agent_id, kind, text, requested_by, requested_at, claimed_by, claimed_at, done_at, error
-                 FROM agent_messages WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%'))
-                 ORDER BY requested_at ASC",
-                params![stale_before],
+                &format!(
+                    "SELECT request_id, agent_id, kind, text, requested_by, requested_at, claimed_by, claimed_at, done_at, error
+                     FROM agent_messages WHERE {filter} ORDER BY requested_at ASC"
+                ),
+                args,
             )
             .await
             .map_err(storage_err)?;
