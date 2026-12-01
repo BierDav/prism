@@ -191,29 +191,6 @@ fn start_leader(
         Arc::clone(&state.secrets),
     );
     work.usage = state.usage.clone();
-    if !work.cfg.mesh_leader {
-        let lease_cfg = lease::LeaseConfig::from_env(&state.node);
-        return Ok(leader::Leader::start_lease(work, lease_cfg)?);
-    }
-    // A standalone worker without an explicit mesh roster keeps serving
-    // local work without waiting for the production deployment's peers.
-    if work.cfg.mesh_precedence.is_empty()
-        && state
-            .peer_http
-            .as_ref()
-            .and_then(|peer| peer(&state.node))
-            .is_none()
-        && !config::WORKER_NAMES.contains(&state.node.as_str())
-    {
-        Arc::make_mut(&mut work.cfg).mesh_precedence = vec![state.node.clone()];
-    }
-    let peer = state.peer_http.clone();
-    Ok(leader::Leader::start(
-        work,
-        Arc::new(move |node| {
-            peer.as_ref()
-                .and_then(|peer| peer(node))
-                .map(|url| format!("{url}/health"))
-        }),
-    ))
+    let lease_cfg = lease::LeaseConfig::from_env(&state.node);
+    Ok(leader::Leader::start_lease(work, lease_cfg)?)
 }

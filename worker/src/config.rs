@@ -143,16 +143,15 @@ pub struct Config {
     pub t3_workspace: String,
     #[serde(default)]
     pub alertmanager_url: String,
-    /// Per-replica Alertmanager base URLs. When set, every replica is polled
-    /// and its `/api/v2/alerts` is paired with its own `/api/v2/status` uptime.
-    /// Falls back to `alertmanager_url` when empty.
+    /// Per-replica Alertmanager base URLs. When at least two per-replica URLs
+    /// are listed, every replica is polled and its `/api/v2/alerts` is paired
+    /// with its own `/api/v2/status` uptime; pull may end episodes only with
+    /// verified coverage across all replicas. Falls back to `alertmanager_url`
+    /// when empty (start-only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alertmanager_urls: Vec<String>,
-    /// Switches workers and hosts from the Kubernetes Lease to precedence-based
-    /// mesh leadership (and enables `quickme_refresher` handoff).
-    #[serde(default)]
-    pub mesh_leader: bool,
-    /// Highest precedence first. An empty list uses the deployment order.
+    /// Highest precedence first for registered hosts in mesh mode. An empty
+    /// list uses the default host order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mesh_precedence: Vec<String>,
     /// Overrides the health endpoint for a named worker (e.g. in tests).
@@ -314,7 +313,7 @@ impl Config {
 
     pub fn mesh_precedence(&self) -> Vec<&str> {
         if self.mesh_precedence.is_empty() {
-            WORKER_NAMES.into_iter().chain(HOST_NAMES).collect()
+            HOST_NAMES.to_vec()
         } else {
             self.mesh_precedence.iter().map(String::as_str).collect()
         }
@@ -336,7 +335,9 @@ impl Config {
                     && url.username().is_empty()
                     && url.password().is_none()
             }) {
-                return Err("alertmanager_urls must contain HTTP(S) URLs without credentials".into());
+                return Err(
+                    "alertmanager_urls must contain HTTP(S) URLs without credentials".into(),
+                );
             }
         }
         let mut candidates = std::collections::BTreeSet::new();

@@ -22,6 +22,10 @@ pub(crate) struct Timing {
     pub stale: Duration,
     /// How long consecutive failed probes + Rocky silence confirm a peer down.
     pub down: Duration,
+    /// How long a candidate may stay Unknown while this node has a working
+    /// NetBird route (proven by another answer or Rocky traffic) before it is
+    /// treated as down.
+    pub unknown_down: Duration,
     pub preempt_after: Duration,
 }
 
@@ -31,6 +35,7 @@ impl Default for Timing {
             every: Duration::from_secs(10),
             stale: Duration::from_secs(60),
             down: Duration::from_secs(120),
+            unknown_down: Duration::from_secs(10 * 60),
             preempt_after: Duration::from_secs(120),
         }
     }
@@ -93,6 +98,7 @@ impl Health {
 struct PeerState {
     last_answer: Option<(Answer, Instant)>,
     failed_since: Option<Instant>,
+    unknown_since: Option<Instant>,
     confirmed_down: bool,
 }
 
@@ -210,9 +216,12 @@ fn decide(
                 }
             }
         } else if !local.leading {
-            // Orderly preemption: wait for a lower-ranked incumbent with fresh
-            // evidence of leading to see us and step down.
-            if fresh.is_some_and(|ans| ans.leading && ans.eligible_for_seconds.is_some()) {
+            // Orderly preemption: a returning higher-ranked challenger starts
+            // duties only after observing the lower-ranked candidate's /health
+            // say `leading: false`, or confirming it down.
+            let explicitly_not_leading = fresh.is_some_and(|ans| !ans.leading);
+            let confirmed_down = state.is_some_and(|s| s.confirmed_down);
+            if !explicitly_not_leading && !confirmed_down {
                 return false;
             }
         }
@@ -284,19 +293,41 @@ impl Election {
                     ticker.reset_immediately();
                 }
                 _ = ticker.tick(), if ready => {
-                    let deps_ok = tokio::select! {
+                    let enabled = tokio::select! {
                         biased;
                         _ = stop.wait_for(|s| *s) => break,
                         _ = eligible.changed() => {
                             ticker.reset_immediately();
                             continue;
                         }
-                        ok = self.observe(&roster, &http, &mut hosts, &mut peers) => ok,
+                        res = tokio::time::timeout(PROBE_TIMEOUT, self.client.mesh_leader_enabled()) => {
+                            res.ok().and_then(Result::ok)
+                        }
+                    };
+                    let Some(true) = enabled else {
+                        if local.leading || local.since.is_some() {
+                            if local.leading {
+                                eprintln!("prism-worker: {} stopped leading (mesh leadership disabled)", self.own);
+                            }
+                            local = Candidacy::default();
+                            health.send_replace(local);
+                        }
+                        continue;
+                    };
+                    let active_roster = tokio::select! {
+                        biased;
+                        _ = stop.wait_for(|s| *s) => break,
+                        _ = eligible.changed() => {
+                            ticker.reset_immediately();
+                            continue;
+                        }
+                        res = self.observe(&roster, &http, &mut hosts, &mut peers) => res,
                     };
                     let still_ready = *eligible.borrow_and_update() == Eligibility::Ready && participates;
                     let leading = still_ready
-                        && deps_ok
-                        && decide(&roster, &self.own, local, &peers, self.timing);
+                        && active_roster.as_ref().is_some_and(|active| {
+                            decide(active, &self.own, local, &peers, self.timing)
+                        });
                     if leading != local.leading {
                         eprintln!(
                             "prism-worker: {} {} the mesh",
@@ -312,16 +343,18 @@ impl Election {
         health.send_replace(Candidacy::default());
     }
 
-    /// Probes every peer in `roster` and updates `peers`. Returns `false` if
-    /// this node cannot reach its own required dependencies (e.g. replica
-    /// unreadable or NetBird interface down when probing NetBird peers).
-    async fn observe(
+    /// Probes every currently registered candidate in `roster` and updates
+    /// `peers`. Returns `None` if this node cannot reach its own required
+    /// dependencies (e.g. replica unreadable or NetBird interface down when
+    /// probing NetBird peers). Unregistered/retired hosts are excluded from
+    /// the returned active roster.
+    async fn observe<'a>(
         &self,
-        roster: &[&str],
+        roster: &[&'a str],
         http: &reqwest::Client,
         hosts: &mut BTreeMap<String, HostEntry>,
         peers: &mut BTreeMap<String, PeerState>,
-    ) -> bool {
+    ) -> Option<Vec<&'a str>> {
         match tokio::time::timeout(PROBE_TIMEOUT, self.client.hosts()).await {
             Ok(Ok(entries)) => {
                 *hosts = entries
@@ -329,12 +362,24 @@ impl Election {
                     .map(|h| (h.machine.clone(), h))
                     .collect();
             }
-            _ => return false,
+            _ => return None,
         }
-        if roster.len() <= 1 {
-            return true;
+        // Only registered hosts (or explicit test health overrides) and self
+        // participate in mesh leadership; retired/forgotten hosts are excluded.
+        let active_roster: Vec<&'a str> = roster
+            .iter()
+            .copied()
+            .filter(|&name| {
+                name == self.own
+                    || hosts.contains_key(name)
+                    || self.cfg.mesh_worker_health.contains_key(name)
+            })
+            .collect();
+        peers.retain(|name, _| active_roster.contains(&name.as_str()));
+        if active_roster.len() <= 1 {
+            return Some(active_roster);
         }
-        let probes = roster
+        let probes = active_roster
             .iter()
             .filter(|&&name| name != self.own)
             .map(|&name| {
@@ -360,14 +405,17 @@ impl Election {
                 PeerReach::Answered(answer) => {
                     state.last_answer = Some((answer.clone(), now_instant));
                     state.failed_since = None;
+                    state.unknown_since = None;
                     state.confirmed_down = false;
                     others_answered += 1;
                 }
                 PeerReach::Failed => {
                     state.failed_since.get_or_insert(now_instant);
+                    state.unknown_since = None;
                 }
                 PeerReach::Unknown => {
                     state.failed_since = None;
+                    state.unknown_since.get_or_insert(now_instant);
                     state.confirmed_down = false;
                 }
                 PeerReach::NoRoute { netbird } => {
@@ -385,9 +433,11 @@ impl Election {
                 match judge_no_route(*netbird, route_up, others_answered > 0) {
                     Probe::Failed => {
                         state.failed_since.get_or_insert(now_instant);
+                        state.unknown_since = None;
                     }
                     Probe::Unknown | Probe::Answered => {
                         state.failed_since = None;
+                        state.unknown_since.get_or_insert(now_instant);
                         state.confirmed_down = false;
                     }
                 }
@@ -397,21 +447,34 @@ impl Election {
         // If a host's own NetBird interface is down while it has NetBird peers
         // it cannot route to, it cannot reach its mesh dependencies.
         if any_netbird_no_route && !route_up && others_answered == 0 {
-            return false;
+            return None;
         }
 
-        // Confirm down only when consecutive Failed probes have lasted at least
-        // `timing.down` AND Rocky has heard nothing from that peer's node in
-        // that window.
-        let candidates_for_down: Vec<&str> = roster
+        // Confirm down when:
+        // 1. Consecutive Failed probes have lasted at least `timing.down`, OR
+        // 2. A candidate has stayed Unknown for at least `timing.unknown_down`
+        //    while this node has a working NetBird route (proven by another
+        //    answer or recent Rocky traffic),
+        // AND Rocky has heard nothing from that peer's node in the window.
+        let candidates_for_down: Vec<(&str, bool)> = active_roster
             .iter()
             .copied()
-            .filter(|&name| {
-                name != self.own
-                    && peers.get(name).is_some_and(|s| {
-                        s.failed_since
-                            .is_some_and(|since| since.elapsed() >= self.timing.down)
-                    })
+            .filter_map(|name| {
+                if name == self.own {
+                    return None;
+                }
+                let s = peers.get(name)?;
+                let failed_long = s
+                    .failed_since
+                    .is_some_and(|since| since.elapsed() >= self.timing.down);
+                let unknown_long = s
+                    .unknown_since
+                    .is_some_and(|since| since.elapsed() >= self.timing.unknown_down);
+                if failed_long || unknown_long {
+                    Some((name, unknown_long && !failed_long))
+                } else {
+                    None
+                }
             })
             .collect();
 
@@ -428,7 +491,11 @@ impl Election {
             .flatten();
 
             if let Some((view, mark)) = evidence {
-                for name in candidates_for_down {
+                let route_proven = others_answered > 0 || view.any_heard_since(cutoff);
+                for (name, needs_route_proof) in candidates_for_down {
+                    if needs_route_proof && !route_proven {
+                        continue;
+                    }
                     let node = hosts.get(name).map(|h| h.node.as_str()).or_else(|| {
                         mark.as_ref()
                             .filter(|m| m.worker == name)
@@ -442,7 +509,7 @@ impl Election {
             }
         }
 
-        true
+        Some(active_roster)
     }
 }
 
@@ -455,40 +522,42 @@ mod tests {
             every: Duration::from_secs(10),
             stale: Duration::from_secs(60),
             down: Duration::from_secs(120),
+            unknown_down: Duration::from_secs(600),
             preempt_after: Duration::from_secs(120),
         }
     }
 
     #[test]
     fn unknown_higher_candidate_blocks_claim_until_confirmed_down() {
-        let roster = ["prism-worker-0", "david-server"];
+        let roster = ["david-server", "david-mb"];
         let local = Candidacy {
             since: Some(Instant::now() - Duration::from_secs(30)),
             leading: false,
         };
         // Higher candidate has never been seen (Unknown): must NOT claim.
         let mut peers = BTreeMap::new();
-        assert!(!decide(&roster, "david-server", local, &peers, timing()));
+        assert!(!decide(&roster, "david-mb", local, &peers, timing()));
 
         // Higher candidate failed probes, but not yet confirmed down: must NOT claim.
         peers.insert(
-            "prism-worker-0".into(),
+            "david-server".into(),
             PeerState {
                 last_answer: None,
                 failed_since: Some(Instant::now() - Duration::from_secs(30)),
+                unknown_since: None,
                 confirmed_down: false,
             },
         );
-        assert!(!decide(&roster, "david-server", local, &peers, timing()));
+        assert!(!decide(&roster, "david-mb", local, &peers, timing()));
 
         // Once confirmed down (failed probes + Rocky silence), lower node claims.
-        peers.get_mut("prism-worker-0").unwrap().confirmed_down = true;
-        assert!(decide(&roster, "david-server", local, &peers, timing()));
+        peers.get_mut("david-server").unwrap().confirmed_down = true;
+        assert!(decide(&roster, "david-mb", local, &peers, timing()));
     }
 
     #[test]
     fn leader_only_yields_to_fresh_positive_evidence() {
-        let roster = ["prism-worker-0", "david-server"];
+        let roster = ["david-server", "david-mb"];
         let local = Candidacy {
             since: Some(Instant::now() - Duration::from_secs(300)),
             leading: true,
@@ -496,31 +565,74 @@ mod tests {
         // Stale cached leading=true from higher candidate must NOT force a yield.
         let mut peers = BTreeMap::new();
         peers.insert(
-            "prism-worker-0".into(),
+            "david-server".into(),
             PeerState {
                 last_answer: Some((
                     Answer {
-                        machine: "prism-worker-0".into(),
+                        machine: "david-server".into(),
                         leading: true,
                         eligible_for_seconds: Some(300),
                     },
                     Instant::now() - Duration::from_secs(90),
                 )),
                 failed_since: None,
+                unknown_since: None,
                 confirmed_down: false,
             },
         );
-        assert!(decide(&roster, "david-server", local, &peers, timing()));
+        assert!(decide(&roster, "david-mb", local, &peers, timing()));
 
         // Fresh positive evidence of a higher-ranked eligible challenger >= preempt_after forces yield.
-        peers.get_mut("prism-worker-0").unwrap().last_answer = Some((
+        peers.get_mut("david-server").unwrap().last_answer = Some((
             Answer {
-                machine: "prism-worker-0".into(),
+                machine: "david-server".into(),
                 leading: false,
                 eligible_for_seconds: Some(125),
             },
             Instant::now(),
         ));
+        assert!(!decide(&roster, "david-mb", local, &peers, timing()));
+    }
+
+    #[test]
+    fn returning_higher_challenger_waits_for_incumbent_to_step_down() {
+        let roster = ["david-server", "david-mb"];
+        let local = Candidacy {
+            since: Some(Instant::now() - Duration::from_secs(180)),
+            leading: false,
+        };
+        // Lower-ranked peer has not been observed yet (Unknown): challenger must wait.
+        let mut peers = BTreeMap::new();
         assert!(!decide(&roster, "david-server", local, &peers, timing()));
+
+        // Lower-ranked incumbent still reports leading=true: challenger must wait.
+        peers.insert(
+            "david-mb".into(),
+            PeerState {
+                last_answer: Some((
+                    Answer {
+                        machine: "david-mb".into(),
+                        leading: true,
+                        eligible_for_seconds: Some(300),
+                    },
+                    Instant::now(),
+                )),
+                failed_since: None,
+                unknown_since: None,
+                confirmed_down: false,
+            },
+        );
+        assert!(!decide(&roster, "david-server", local, &peers, timing()));
+
+        // Once incumbent steps down (fresh leading=false), challenger takes over.
+        peers.get_mut("david-mb").unwrap().last_answer = Some((
+            Answer {
+                machine: "david-mb".into(),
+                leading: false,
+                eligible_for_seconds: Some(300),
+            },
+            Instant::now(),
+        ));
+        assert!(decide(&roster, "david-server", local, &peers, timing()));
     }
 }

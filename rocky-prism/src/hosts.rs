@@ -103,6 +103,9 @@ pub const RESERVED_TARGETS: [&str; 2] = ["cluster", AUTO_PROJECT];
 /// The `settings` key of the leader's mark ([`LeaderMark`]): which replica
 /// took the leader role, written only when that changes.
 pub const LEADER_SETTING: &str = "mesh.leader";
+/// The replicated switch that turns mesh leadership on for registered hosts
+/// and off for Kubernetes Lease workers (`"true"` / `"false"`).
+pub const MESH_LEADER_SETTING: &str = "mesh.enabled";
 const LEGACY_LEADER_SETTING: &str = "prism.leader";
 
 /// Which worker leads, and since when: written by a replica as it takes the
@@ -348,6 +351,11 @@ impl RockyView {
     /// When this replica last heard from `node`, if ever.
     pub fn heard(&self, node: &str) -> Option<i64> {
         self.heard.get(&node.to_lowercase()).copied()
+    }
+
+    /// Whether this replica heard from any peer at or after `since`.
+    pub fn any_heard_since(&self, since: i64) -> bool {
+        self.heard.values().any(|&at| at >= since)
     }
 
     /// Whether it heard from `node` at or after `since`: an exchange, not
@@ -642,6 +650,24 @@ impl PrismClient {
             return Ok(Some(mark));
         }
         self.read_leader_mark(LEGACY_LEADER_SETTING).await
+    }
+
+    /// Whether mesh leadership is enabled in the replicated settings.
+    pub async fn mesh_leader_enabled(&self) -> Result<bool, PrismError> {
+        Ok(self
+            .get_setting(MESH_LEADER_SETTING)
+            .await?
+            .is_some_and(|v| v.trim() == "true"))
+    }
+
+    /// Switches mesh leadership on or off in the replicated settings.
+    pub async fn set_mesh_leader_enabled(&self, enabled: bool, now: i64) -> Result<(), PrismError> {
+        self.set_setting(
+            MESH_LEADER_SETTING,
+            if enabled { "true" } else { "false" },
+            now,
+        )
+        .await
     }
 
     async fn read_leader_mark(&self, key: &str) -> Result<Option<LeaderMark>, PrismError> {

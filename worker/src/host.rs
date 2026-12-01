@@ -1947,9 +1947,7 @@ pub async fn main() -> Result<(), Failure> {
              as running no requests, so the workers keep running this machine's"
         );
     }
-    let leader = Config::load_host()?
-        .filter(|cfg| cfg.mesh_leader)
-        .map(|mut cfg| {
+    let leader = Config::load_host()?.map(|mut cfg| {
         if settings.t3.mcp_token.is_some() {
             let own = cfg.machines.entry(settings.machine.clone()).or_default();
             if own.has_t3() {
@@ -1965,11 +1963,7 @@ pub async fn main() -> Result<(), Failure> {
             settings.machine.clone(),
             secrets,
         );
-        let cluster_url = settings.cluster_url.clone();
-        crate::leader::Leader::start(
-            work,
-            Arc::new(move |node| Some(format!("{cluster_url}/rocky/health/{node}"))),
-        )
+        crate::leader::Leader::start(work, Arc::new(|_| None))
     });
     let health = serve_health(
         &settings.health_binds,
@@ -4037,11 +4031,13 @@ mod tests {
         )
         .await;
         let worker_health = FakeHealth::start("prism-worker-0").await;
+        pod0.set_mesh_leader_enabled(true, now())
+            .await
+            .expect("mesh leader enabled");
         let cfg = Arc::new(
             crate::config::Config::parse(
                 &serde_json::json!({
                     "push": {"url": ntfy_url, "topic": "prism-test"},
-                    "mesh_leader": true,
                     "mesh_precedence": ["prism-worker-0", "david-mb", "david-tp"],
                     "mesh_worker_health": {"prism-worker-0": worker_health.url},
                     "alertmanager_url": alertmanager_url,

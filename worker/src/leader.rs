@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::health::Eligibility;
 use crate::host::NetbirdRoute;
 use crate::http::PeerHttp;
-use crate::lease::{LeaseClient, LeaseConfig, campaign};
+use crate::lease::{LeaseClient, LeaseConfig};
 use crate::mesh::{Election, Health, Timing};
 use crate::push::Pusher;
 use crate::t3::{Secrets, T3Hub};
@@ -189,6 +189,13 @@ impl LeaderWork {
 
     async fn maybe_mark_leader(&self, now: i64) {
         const MARK_COOLDOWN: Duration = Duration::from_secs(60);
+        let own_node = match self.client.node().await {
+            Ok(node) => node,
+            Err(err) => {
+                eprintln!("prism-worker: reading own Rocky node failed: {err}");
+                return;
+            }
+        };
         let current = match self.client.leader_mark().await {
             Ok(mark) => mark,
             Err(err) => {
@@ -196,7 +203,10 @@ impl LeaderWork {
                 return;
             }
         };
-        if current.as_ref().is_some_and(|m| m.worker == self.worker) {
+        if current
+            .as_ref()
+            .is_some_and(|m| m.worker == self.worker && m.node.eq_ignore_ascii_case(&own_node))
+        {
             return;
         }
         let recently_wrote = self
@@ -468,7 +478,11 @@ impl LeaderWork {
             return Err(last_err);
         }
         let alerts: Vec<AmAlert> = union.into_values().collect();
-        let trusted = all_answered && all_trusted;
+        // Pull may end episodes only when at least two per-replica URLs are
+        // configured and every listed replica answered with trusted uptime in
+        // this same round (verified coverage). With a single/load-balanced URL,
+        // pull starts episodes only and the webhook ends them.
+        let trusted = urls.len() >= 2 && all_answered && all_trusted;
         let ended = self
             .client
             .record_alert_snapshot(&alerts, trusted, self.cfg.reconcile_grace_seconds, now)
@@ -539,25 +553,10 @@ impl LeaderWork {
         }
     }
 
-    async fn lead_quickme(&self) {
-        if self.cfg.mesh_leader {
-            return;
-        }
-        let quickme = crate::quickme::QuickMe::from_config(&self.cfg);
-        let mut memory = crate::quickme::Memory::default();
-        let mut ticker = tokio::time::interval(crate::quickme::CHECK_EVERY);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            if let Err(err) =
-                crate::quickme::check(&self.client, &quickme, &mut memory, (self.now)()).await
-            {
-                eprintln!("prism-worker: QuickMe session: {err}");
-            }
-        }
-    }
-
     async fn lead(&self) {
+        // Bypass the 60 s anti-oscillation cooldown on a genuine leadership
+        // acquisition so the new leader publishes its mark immediately.
+        *self.last_mark_write.lock().expect("last_mark_write") = None;
         // The scans call every T3 and may wait on an offline one for
         // minutes; they run beside the requests and pushes, never before them
         // (Go runs each on its own timer).
@@ -575,7 +574,6 @@ impl LeaderWork {
             self.lead_reconciliation(),
             self.lead_scans(),
             self.lead_weekly_activations(),
-            self.lead_quickme(),
             async {
                 if self.host
                     && let Some(source) = &self.usage
@@ -790,8 +788,9 @@ impl Leader {
             Some(cfg) => {
                 let client = LeaseClient::new(cfg)?;
                 let (leading_tx, leading_rx) = watch::channel(false);
-                tasks.push(tokio::spawn(campaign(
+                tasks.push(tokio::spawn(crate::lease::campaign_with_mesh_switch(
                     client,
+                    Some(Arc::clone(&work.client)),
                     leading_tx,
                     eligible.clone(),
                     stop_rx.clone(),
@@ -800,15 +799,44 @@ impl Leader {
             }
             None => {
                 eprintln!("prism-worker: not in a cluster; leading without a lease");
-                let (leading_tx, leading_rx) = watch::channel(true);
+                let (leading_tx, leading_rx) = watch::channel(false);
                 let mut stop_rx = stop_rx.clone();
+                let prism = Arc::clone(&work.client);
                 tasks.push(tokio::spawn(async move {
-                    let _ = stop_rx.wait_for(|s| *s).await;
-                    leading_tx.send_replace(false);
+                    let mut ticker = tokio::time::interval(Duration::from_secs(5));
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tokio::select! {
+                            _ = async { let _ = stop_rx.wait_for(|s| *s).await; } => {
+                                leading_tx.send_replace(false);
+                                break;
+                            }
+                            _ = ticker.tick() => {
+                                if let Ok(mesh_on) = prism.mesh_leader_enabled().await {
+                                    let want = !mesh_on;
+                                    if *leading_tx.borrow() != want {
+                                        leading_tx.send_replace(want);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }));
                 leading_rx
             }
         };
+        if work.cfg.refreshes_quickme(&work.worker) {
+            let client = Arc::clone(&work.client);
+            let now = Arc::clone(&work.now);
+            let quickme = crate::quickme::QuickMe::from_config(&work.cfg);
+            tasks.push(tokio::spawn(crate::quickme::run(
+                client,
+                quickme,
+                now,
+                eligible.clone(),
+                stop_rx.clone(),
+            )));
+        }
         tasks.push(tokio::spawn(work.run_while_lease_leading(leading_rx)));
         Ok(Self {
             stop,
@@ -862,7 +890,7 @@ impl Leader {
             )),
             tokio::spawn(election.run(candidate, eligible.clone(), stop_rx.clone())),
         ];
-        if work.cfg.mesh_leader && work.cfg.refreshes_quickme(&work.worker) {
+        if work.cfg.refreshes_quickme(&work.worker) {
             let client = Arc::clone(&work.client);
             let now = Arc::clone(&work.now);
             let quickme = crate::quickme::QuickMe::from_config(&work.cfg);
@@ -1245,11 +1273,14 @@ mod tests {
             .route("/oidc/me", get(|| async { Json(json!({"sub":"owner"})) })))
             .await;
         let mut cfg = (*rig.cfg).clone();
-        cfg.mesh_leader = true;
         cfg.mesh_precedence = names.map(str::to_string).to_vec();
         cfg.mesh_worker_health = urls;
         cfg.quickme_refresher = "david-server".into();
         cfg.quickme_url = quickme;
+        rig.client
+            .set_mesh_leader_enabled(true, NOW)
+            .await
+            .expect("mesh leader enabled");
         rig.client
             .set_setting(
                 crate::quickme::SESSION_SETTING,
@@ -1270,6 +1301,7 @@ mod tests {
                     every: Duration::from_millis(100),
                     stale: Duration::from_millis(500),
                     down: Duration::from_millis(500),
+                    unknown_down: Duration::from_secs(600),
                     preempt_after: Duration::from_secs(2),
                 },
             )
@@ -1377,6 +1409,10 @@ mod tests {
     async fn an_unreachable_t3_does_not_hold_up_alert_pushes() {
         let rig = rig().await;
         rig.clock.store(Utc::now().timestamp(), Ordering::SeqCst);
+        rig.client
+            .set_mesh_leader_enabled(true, Utc::now().timestamp())
+            .await
+            .expect("mesh leader enabled");
         rig.t3.stalled.store(true, Ordering::SeqCst);
         let mut work = rig.work("local");
         Arc::make_mut(&mut work.cfg).mesh_precedence = vec!["local".into()];
@@ -1441,7 +1477,7 @@ mod tests {
                     ),
             )
             .await;
-        Arc::make_mut(&mut rig.cfg).alertmanager_url = am;
+        Arc::make_mut(&mut rig.cfg).alertmanager_urls = vec![am.clone(), am];
         let work = rig.work("prism-worker-0");
         rig.fire("WebhookFirst").await;
         work.reconcile().await.expect("initial pull");
@@ -1632,7 +1668,9 @@ mod tests {
             .to_rfc3339();
         work.reconcile().await.expect("mark missing");
         rig.clock.fetch_add(600, Ordering::SeqCst);
-        work.reconcile().await.expect("untrusted replica blocks end");
+        work.reconcile()
+            .await
+            .expect("untrusted replica blocks end");
         assert_eq!(
             rig.client
                 .list_alerts(AlertFilter::Open)
@@ -1643,8 +1681,20 @@ mod tests {
             "an untrusted replica prevents ending any alert"
         );
 
-        // Once both replicas are trusted and neither lists the alerts, end them.
+        // Once both replicas are trusted, the absence grace period starts fresh
+        // (incomplete/untrusted polls never count toward grace) and ends after grace.
         rig.clock.fetch_add(3600, Ordering::SeqCst);
+        work.reconcile().await.expect("all trusted -> mark missing");
+        assert_eq!(
+            rig.client
+                .list_alerts(AlertFilter::Open)
+                .await
+                .expect("open")
+                .len(),
+            2,
+            "grace period starts only once all replicas are trusted"
+        );
+        rig.clock.fetch_add(600, Ordering::SeqCst);
         work.reconcile().await.expect("all trusted -> end");
         assert_eq!(
             rig.client

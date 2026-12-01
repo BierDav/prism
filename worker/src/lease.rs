@@ -248,9 +248,21 @@ impl LeaseClient {
 }
 
 /// Campaigns until `stop` turns true, publishing whether this worker leads,
-/// while `eligible` allows it.
+/// while `eligible` allows it and mesh leadership is off.
 pub async fn campaign(
     client: LeaseClient,
+    leading: watch::Sender<bool>,
+    eligible: watch::Receiver<Eligibility>,
+    stop: watch::Receiver<bool>,
+) {
+    campaign_with_mesh_switch(client, None, leading, eligible, stop).await
+}
+
+/// Like `campaign`, but re-reads `mesh_leader_enabled` from `prism` each round
+/// and steps down / releases the Lease as soon as mesh leadership is enabled.
+pub async fn campaign_with_mesh_switch(
+    client: LeaseClient,
+    prism: Option<std::sync::Arc<rocky_prism::PrismClient>>,
     leading: watch::Sender<bool>,
     mut eligible: watch::Receiver<Eligibility>,
     mut stop: watch::Receiver<bool>,
@@ -283,6 +295,18 @@ pub async fn campaign(
                 step_down(&leading, "the lease could not be renewed in time");
                 continue;
             }
+        }
+        if let Some(prism) = &prism
+            && prism.mesh_leader_enabled().await.unwrap_or(false)
+        {
+            if *leading.borrow() {
+                step_down(&leading, "mesh leadership is enabled");
+                valid_until = None;
+                if let Err(err) = client.release().await {
+                    eprintln!("prism-worker: could not release the leader lease: {err}");
+                }
+            }
+            continue;
         }
         let eligibility = *eligible.borrow_and_update();
         if eligibility == Eligibility::Incomplete {

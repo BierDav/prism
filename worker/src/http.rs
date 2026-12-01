@@ -202,6 +202,10 @@ pub fn router(state: AppState) -> Router {
             get(crate::admin::get_rocky_link_requests),
         )
         .route(
+            "/v1/rocky/mesh-leader",
+            get(crate::admin::get_mesh_leader).put(crate::admin::put_mesh_leader),
+        )
+        .route(
             "/v1/rocky/approve-link",
             post(crate::admin::post_rocky_approve_link),
         )

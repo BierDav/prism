@@ -951,14 +951,31 @@ impl PrismClient {
             let row = self.current_alert(&fingerprint).await?;
             match status.as_str() {
                 "resolved" => {
-                    if let Some(row) = row
+                    let still_in_trusted_union = self
+                        .trusted_alert_union
+                        .read()
+                        .expect("trusted_alert_union")
+                        .as_ref()
+                        .is_some_and(|set| set.contains(&fingerprint));
+                    if !still_in_trusted_union
+                        && let Some(row) = row
                         && row.is_open()
                         && row.resolution_applies(&alert)
                     {
                         self.end_alert(&row.key, ALERT_RESOLVED, now).await?;
                     }
                 }
-                "firing" => self.fire(&fingerprint, row, &alert, &raw, now).await?,
+                "firing" => {
+                    if row.as_ref().is_some_and(|row| {
+                        // Keep an already-open episode even if Alertmanager
+                        // repopulates with a fresh start time across a restart
+                        // (same continuity rule as pull).
+                        row.is_open() && !row.same_episode(&alert.starts_at)
+                    }) {
+                        continue;
+                    }
+                    self.fire(&fingerprint, row, &alert, &raw, now).await?;
+                }
                 _ => {
                     return Err(AlertWebhookError::Invalid(
                         "alert status must be firing or resolved",
@@ -996,14 +1013,17 @@ impl PrismClient {
                 // Keep an already-open episode even if Alertmanager repopulates
                 // with a fresh start time across a restart and stays active after
                 // uptime recovers.
-                row.is_open()
-                    || (row.same_episode(&alert.starts_at) && row.state != ALERT_GONE)
+                row.is_open() || (row.same_episode(&alert.starts_at) && row.state != ALERT_GONE)
             }) {
                 continue;
             }
             let raw = serde_json::to_string(alert).map_err(storage_err)?;
             self.fire(&fingerprint, row, alert, &raw, now).await?;
         }
+        *self
+            .trusted_alert_union
+            .write()
+            .expect("trusted_alert_union") = if trusted { Some(present.clone()) } else { None };
         self.reconcile_alerts_locked(&present, trusted, grace_secs, now)
             .await
     }
@@ -1492,12 +1512,19 @@ impl PrismClient {
                 }
                 continue;
             }
+            if !trusted {
+                // Coverage is incomplete or untrusted: reset any in-progress
+                // absence grace period and never start one.
+                if row.missing_since != 0 {
+                    self.set_alert_missing(&row.key, 0).await?;
+                }
+                continue;
+            }
             if row.missing_since == 0 {
                 self.set_alert_missing(&row.key, now).await?;
                 continue;
             }
-            if !trusted
-                || now - row.missing_since < grace_secs
+            if now - row.missing_since < grace_secs
                 || (row.received_at > 0 && now - row.received_at < grace_secs)
             {
                 continue;

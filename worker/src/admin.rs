@@ -481,6 +481,38 @@ pub(crate) fn promotions_and_demotions(
     (promote, demote)
 }
 
+/// `GET /v1/rocky/mesh-leader` → `{"enabled": bool}`: whether replicated mesh
+/// leadership is currently enabled for registered hosts.
+pub async fn get_mesh_leader(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    match state.client.mesh_leader_enabled().await {
+        Ok(enabled) => (StatusCode::OK, Json(json!({ "enabled": enabled }))).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+/// `PUT /v1/rocky/mesh-leader` `{"enabled": bool}` → `{"enabled": bool}`:
+/// toggles replicated mesh leadership live across workers and hosts.
+pub async fn put_mesh_leader(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    let Some(enabled) = body.get("enabled").and_then(serde_json::Value::as_bool) else {
+        return (StatusCode::BAD_REQUEST, "enabled (bool) is required").into_response();
+    };
+    let now = (state.now_fn)();
+    match state.client.set_mesh_leader_enabled(enabled, now).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "enabled": enabled }))).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
 /// `GET /v1/rocky/admins` → `{self: {person, node, admin, owner}, pending:
 /// [person], stale: [person]}`: whether this worker is an admin, and (on an
 /// admin) the pods and hosts that still wait for the root holder, and the
