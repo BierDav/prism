@@ -124,6 +124,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with_data_dir(data_dir.into())
         .with_alerts_token(auth::secret("PRISM_ALERTS_TOKEN"));
     let leader = start_leader(&state)?;
+    // The `prism host` mesh: add every registered host's contact as a peer.
+    tokio::spawn(prism_worker::host::keep_mesh_forever(Arc::clone(&client)));
     let usage_task = state.usage.as_ref().map(|source| {
         let source = Arc::clone(source);
         tokio::spawn(async move { source.observe().await })

@@ -35,6 +35,10 @@ pub const ALERT_GONE: &str = "gone";
 /// it runs the request directly in T3 while the workers are unreachable, and
 /// no worker reclaims it as stale.
 pub const DEVICE_CLAIM_PREFIX: &str = "device:";
+/// What a request addressed to a machine running `prism host` is written
+/// claimed with (`host:<machine>`): only that host runs it, and neither a
+/// worker nor a device ever reclaims it (`crate::hosts`).
+pub const HOST_CLAIM_PREFIX: &str = "host:";
 
 pub const ACTION_FIX: &str = "fix";
 
@@ -1508,8 +1512,9 @@ impl PrismClient {
 
     /// Requests no worker finished: unclaimed, or claimed before
     /// `stale_before` by a worker that never finished them. Oldest first. A
-    /// device's own claim (`DEVICE_CLAIM_PREFIX`) never goes stale: the
-    /// device may have run it directly in T3 already.
+    /// device's own claim (`DEVICE_CLAIM_PREFIX`) and a host's
+    /// (`HOST_CLAIM_PREFIX`) never go stale: the device may have run it
+    /// directly in T3 already, and the host runs it whenever it can.
     pub async fn claimable_alert_actions(
         &self,
         stale_before: i64,
@@ -1524,7 +1529,7 @@ impl PrismClient {
                         && !a
                             .claimed_by
                             .as_deref()
-                            .is_some_and(|by| by.starts_with(DEVICE_CLAIM_PREFIX))
+                            .is_some_and(crate::hosts::held_elsewhere)
                 })
             })
             .collect())
@@ -1548,7 +1553,7 @@ impl PrismClient {
                     "UPDATE alert_actions SET claimed_by = ?, claimed_at = ? \
                      WHERE request_id = ? AND done_at IS NULL \
                      AND (claimed_by IS NULL OR claimed_by = ? \
-                     OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%'))",
+                     OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%'))",
                     params![
                         worker_owned.clone(),
                         now,

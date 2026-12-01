@@ -31,6 +31,43 @@ pub fn summary(status: &DatabaseStatus) -> String {
     )
 }
 
+/// What in the status loses or holds back Prism's writes, one line each:
+/// a committed transaction Rocky dropped on replay (`WriteDropped`, as when
+/// writes made apart during a partition merge into a constraint violation:
+/// the whole transaction is gone everywhere), and a replica that lost a
+/// compaction race or must start again from a seal (`LostCompaction`,
+/// `SealRebootstrap`: reads are refused until it syncs with an admin).
+/// Empty when there is none. The lines name Rocky's transaction tokens and
+/// nodes, never row contents.
+pub fn replica_trouble(status: &DatabaseStatus) -> Vec<String> {
+    let mut out: Vec<String> = status
+        .alerts()
+        .iter()
+        .filter_map(|alert| match &alert.kind {
+            rocky_sdk::AlertKind::WriteDropped {
+                token,
+                node,
+                reason,
+            } => Some(format!(
+                "Rocky dropped a committed write ({reason:?}, transaction {token:?}, written by node {node})"
+            )),
+            _ => None,
+        })
+        .collect();
+    for blocker in status.blockers() {
+        match blocker.kind {
+            rocky_sdk::BlockerKind::SealRebootstrap { listed, .. } => out.push(format!(
+                "the replica waits to start again from a seal ({listed} listed); reads are refused until it syncs with an admin"
+            )),
+            rocky_sdk::BlockerKind::LostCompaction => out.push(
+                "the replica lost a compaction race and must start again from a seal".into(),
+            ),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The bytes of the replica's SQLite files (`rocky.sqlite` and its WAL).
 pub fn replica_bytes(data_dir: &Path) -> u64 {
     ["rocky.sqlite", "rocky.sqlite-wal"]
@@ -74,7 +111,12 @@ pub async fn watch(client: Arc<PrismClient>, data_dir: PathBuf, every: Duration)
             _ => {}
         }
         let line = match tokio::time::timeout(READ_TIMEOUT, client.rocky_status()).await {
-            Ok(Ok(status)) => summary(&status),
+            Ok(Ok(status)) => {
+                for trouble in replica_trouble(&status) {
+                    eprintln!("prism-worker: rocky: {trouble}");
+                }
+                summary(&status)
+            }
             Ok(Err(err)) => format!("unreadable ({err})"),
             Err(_) => "unreadable (timed out)".into(),
         };
@@ -111,6 +153,7 @@ mod tests {
         assert!(line.starts_with("alerts ["), "{line}");
         assert!(line.contains("blockers ["), "{line}");
         assert!(replica_bytes(dir.path()) > 0);
+        assert!(replica_trouble(&status).is_empty());
         client.close().await.expect("close");
     }
 }

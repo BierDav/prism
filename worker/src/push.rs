@@ -22,6 +22,9 @@ pub struct Pusher {
     topic: String,
     secrets: Secrets,
     http: reqwest::Client,
+    /// Posts and records nothing (a `prism host`): pushes are the cluster's
+    /// duty, and a key recorded here would keep the leader from posting it.
+    paused: bool,
 }
 
 impl Pusher {
@@ -34,6 +37,17 @@ impl Pusher {
                 .timeout(Duration::from_secs(15))
                 .build()
                 .expect("reqwest client"),
+            paused: false,
+        }
+    }
+
+    /// A pusher that posts and records nothing: what a `prism host` runs
+    /// the leader's code with. Push through ntfy pauses while the cluster
+    /// is away, and the leader still posts what it finds unrecorded.
+    pub fn paused(secrets: Secrets) -> Self {
+        Self {
+            paused: true,
+            ..Self::new("", "", secrets)
         }
     }
 
@@ -70,7 +84,7 @@ impl Pusher {
         notifications: &[Notification],
         now: i64,
     ) -> Result<usize, PushError> {
-        if notifications.is_empty() {
+        if notifications.is_empty() || self.paused {
             return Ok(0);
         }
         let sent = client.pushed_keys().await?;

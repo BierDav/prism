@@ -475,8 +475,32 @@ pub async fn watch_agents(
     pusher: &Pusher,
     now: i64,
 ) -> Result<(), String> {
+    watch_agents_where(client, t3, pusher, now, |_| true).await
+}
+
+/// [`watch_agents`] for the agents whose T3 is `machine` only: what a
+/// `prism host` watches while the cluster is away. Another machine's
+/// agents are left alone (it can't reach them, and writing their next check
+/// would only race the machine that can).
+pub async fn watch_agents_on(
+    client: &PrismClient,
+    t3: &T3Hub,
+    pusher: &Pusher,
+    now: i64,
+    machine: &str,
+) -> Result<(), String> {
+    watch_agents_where(client, t3, pusher, now, |a| a.client == machine).await
+}
+
+async fn watch_agents_where(
+    client: &PrismClient,
+    t3: &T3Hub,
+    pusher: &Pusher,
+    now: i64,
+    keep: impl Fn(&AgentRow) -> bool,
+) -> Result<(), String> {
     let agents = client.due_agents(now).await.map_err(|e| e.to_string())?;
-    for mut agent in agents {
+    for mut agent in agents.into_iter().filter(|a| keep(a)) {
         if let Err(err) = check_agent(client, t3, pusher, &mut agent, now).await {
             eprintln!(
                 "prism-worker: agent watcher failed for {}: {err}",
