@@ -14,6 +14,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const CHECK_EVERY: Duration = Duration::from_secs(60);
+/// Seconds between checks, overriding [`CHECK_EVERY`]; `0` turns them off.
+/// On a replica waiting for a seal rebootstrap each status read costs Rocky's
+/// one thread tens of seconds, and every other call queues behind it.
+pub const EVERY_ENV: &str = "PRISM_ROCKY_STATUS_EVERY";
 const SUMMARY_EVERY: Duration = Duration::from_secs(60 * 60);
 /// A status read waits behind the replica's other work; give up after this.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -36,9 +40,25 @@ pub fn replica_bytes(data_dir: &Path) -> u64 {
         .sum()
 }
 
-/// Checks every [`CHECK_EVERY`] until the process ends.
-pub async fn watch(client: Arc<PrismClient>, data_dir: PathBuf) {
-    let mut ticker = tokio::time::interval(CHECK_EVERY);
+/// The interval [`EVERY_ENV`] sets, [`CHECK_EVERY`] without it, or `None`
+/// when it turns the checks off.
+pub fn interval(setting: Option<&str>) -> Option<Duration> {
+    match setting.map(|s| s.trim().parse::<u64>()) {
+        None => Some(CHECK_EVERY),
+        Some(Ok(0)) => None,
+        Some(Ok(secs)) => Some(Duration::from_secs(secs)),
+        Some(Err(_)) => {
+            eprintln!(
+                "prism-worker: {EVERY_ENV} is not a number of seconds; checking every minute"
+            );
+            Some(CHECK_EVERY)
+        }
+    }
+}
+
+/// Checks every `every` until the process ends.
+pub async fn watch(client: Arc<PrismClient>, data_dir: PathBuf, every: Duration) {
+    let mut ticker = tokio::time::interval(every);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last: Option<String> = None;
     let mut summarized: Option<tokio::time::Instant> = None;
@@ -71,6 +91,14 @@ pub async fn watch(client: Arc<PrismClient>, data_dir: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_interval_follows_the_setting() {
+        assert_eq!(interval(None), Some(CHECK_EVERY));
+        assert_eq!(interval(Some("0")), None);
+        assert_eq!(interval(Some("1800")), Some(Duration::from_secs(1800)));
+        assert_eq!(interval(Some("soon")), Some(CHECK_EVERY));
+    }
 
     #[tokio::test]
     async fn a_fresh_replica_reports_its_coordination() {

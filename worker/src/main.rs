@@ -103,10 +103,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     // Phase 2 & 3: alerts, approvals, questions, agents, machines. The leader
     // (a Kubernetes Lease, or always outside a cluster) runs once-only work.
-    tokio::spawn(prism_worker::rocky_status::watch(
-        Arc::clone(&client),
-        PathBuf::from(&data_dir),
-    ));
+    let every = std::env::var(prism_worker::rocky_status::EVERY_ENV).ok();
+    match prism_worker::rocky_status::interval(every.as_deref()) {
+        Some(every) => {
+            tokio::spawn(prism_worker::rocky_status::watch(
+                Arc::clone(&client),
+                PathBuf::from(&data_dir),
+                every,
+            ));
+        }
+        None => eprintln!("prism-worker: Rocky status checks are off"),
+    }
     let cfg = Arc::new(config::Config::load_from_env()?);
     let state = AppState::new(Arc::clone(&client), event_key);
     let state = state

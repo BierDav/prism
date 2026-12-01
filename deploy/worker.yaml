@@ -195,6 +195,11 @@ spec:
                   fieldPath: metadata.namespace
             - name: PRISM_WORKER_DATA
               value: /data/prism
+            # Each Rocky status read costs a replica waiting for a seal
+            # rebootstrap tens of seconds of its one thread; at one a minute
+            # pod 0 had no time left to sync with its peers.
+            - name: PRISM_ROCKY_STATUS_EVERY
+              value: "1800"
             # SQLite's temporary files: the root filesystem is read-only.
             - name: TMPDIR
               value: /tmp
