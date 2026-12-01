@@ -692,6 +692,12 @@ impl AlertRow {
         v
     }
 
+    fn same_episode(&self, start: &str) -> bool {
+        self.episode == start
+            || parse_time_nanos(start)
+                .is_some_and(|time| parse_time_nanos(&self.episode) == Some(time))
+    }
+
     /// The earliest trustworthy start of the episode, in nanoseconds: its
     /// start, bounded by when it was received.
     fn episode_ref(&self) -> Option<i128> {
@@ -949,6 +955,44 @@ impl PrismClient {
         Ok(())
     }
 
+    /// Records a complete snapshot of the active Alertmanager alerts using
+    /// the same episode keys as the webhook. Alertmanager extends endsAt
+    /// routinely, so seeing a known episode by pull does not rewrite it.
+    pub async fn record_alert_snapshot(
+        &self,
+        alerts: &[AmAlert],
+        trusted: bool,
+        grace_secs: i64,
+        now: i64,
+    ) -> Result<Vec<String>, PrismError> {
+        let _guard = self.alerts_lock.lock().await;
+        let mut present = BTreeSet::new();
+        for alert in alerts {
+            if alert.is_host_event() || alert.is_worker_episode() {
+                continue;
+            }
+            let labels = alert
+                .labels
+                .as_ref()
+                .ok_or_else(|| storage_err("missing labels"))?;
+            let fingerprint = label_fingerprint(labels);
+            present.insert(fingerprint.clone());
+            let row = self.current_alert(&fingerprint).await?;
+            if row.as_ref().is_some_and(|row| {
+                // A sender may repost with a fresh start time as Alertmanager
+                // repopulates. Hold the existing open episode during that window.
+                (row.is_open() && !trusted)
+                    || (row.same_episode(&alert.starts_at) && row.state != ALERT_GONE)
+            }) {
+                continue;
+            }
+            let raw = serde_json::to_string(alert).map_err(storage_err)?;
+            self.fire(&fingerprint, row, alert, &raw, now).await?;
+        }
+        self.reconcile_alerts_locked(&present, trusted, grace_secs, now)
+            .await
+    }
+
     /// Keeps one episode per fork open until a later sync succeeds. A retry
     /// that fails updates the link without starting another episode.
     pub async fn record_fork_sync_result(
@@ -1092,19 +1136,18 @@ impl PrismClient {
     ) -> Result<(), PrismError> {
         let episode = alert.starts_at.as_str();
         if let Some(row) = &row {
-            if row.episode != episode
+            let same_episode = row.same_episode(episode);
+            if !same_episode
                 && let (Some(reference), Some(start)) =
                     (row.episode_ref(), parse_time_nanos(episode))
                 && start < reference
             {
                 return Ok(()); // A delayed retry of an older episode.
             }
-            if row.episode == episode
-                && (row.state == ALERT_RESOLVED || row.state == ALERT_DISMISSED)
-            {
+            if same_episode && (row.state == ALERT_RESOLVED || row.state == ALERT_DISMISSED) {
                 return Ok(()); // A firing retry must not resurrect an ended episode.
             }
-            if row.episode == episode && row.state != ALERT_GONE {
+            if same_episode && row.state != ALERT_GONE {
                 if row.payload == raw && row.missing_since == 0 {
                     return Ok(());
                 }
@@ -1114,9 +1157,13 @@ impl PrismClient {
                 self.end_alert(&row.key, ALERT_RESOLVED, now).await?;
             }
         }
-        let key = alert_key(fingerprint, episode);
+        let existing_key = row
+            .as_ref()
+            .filter(|r| r.same_episode(episode))
+            .map(|r| r.key.clone());
+        let is_same_key = existing_key.is_some();
+        let key = existing_key.unwrap_or_else(|| alert_key(fingerprint, episode));
         let fields = AlertFields::of(alert);
-        let is_same_key = row.as_ref().is_some_and(|r| r.key == key);
         let fingerprint = fingerprint.to_owned();
         let episode = episode.to_owned();
         let raw = raw.to_owned();
@@ -1409,6 +1456,17 @@ impl PrismClient {
         now: i64,
     ) -> Result<Vec<String>, PrismError> {
         let _guard = self.alerts_lock.lock().await;
+        self.reconcile_alerts_locked(present, trusted, grace_secs, now)
+            .await
+    }
+
+    async fn reconcile_alerts_locked(
+        &self,
+        present: &BTreeSet<String>,
+        trusted: bool,
+        grace_secs: i64,
+        now: i64,
+    ) -> Result<Vec<String>, PrismError> {
         let mut ended = Vec::new();
         for row in self.alert_rows().await? {
             if !row.is_open() || row.alert().is_host_event() || row.alert().is_worker_episode() {

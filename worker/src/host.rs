@@ -1506,11 +1506,25 @@ pub struct HealthAnswer {
 /// The host's `/health`: answers who it is, and nothing else. It holds no
 /// reference to the replica or the request loop, so neither can hold it up.
 pub fn health_router(answer: HealthAnswer) -> axum::Router {
+    host_health_router(answer, None)
+}
+
+fn host_health_router(
+    answer: HealthAnswer,
+    mesh_health: Option<crate::mesh::Health>,
+) -> axum::Router {
+    use axum::response::IntoResponse;
     axum::Router::new().route(
         "/health",
         axum::routing::get(move || {
             let answer = answer.clone();
-            async move { axum::Json(answer) }
+            let health = mesh_health.clone();
+            async move {
+                match health {
+                    Some(health) => axum::Json(health.answer(answer.machine)).into_response(),
+                    None => axum::Json(answer).into_response(),
+                }
+            }
         }),
     )
 }
@@ -1521,6 +1535,7 @@ pub fn health_router(answer: HealthAnswer) -> axum::Router {
 pub async fn serve_health(
     binds: &[SocketAddr],
     answer: HealthAnswer,
+    mesh_health: Option<crate::mesh::Health>,
 ) -> Result<tokio::task::JoinHandle<()>, Failure> {
     let mut listeners = Vec::new();
     for bind in binds {
@@ -1532,7 +1547,7 @@ pub async fn serve_health(
     }
     Ok(tokio::spawn(async move {
         let serves = listeners.into_iter().map(|listener| {
-            let router = health_router(answer.clone());
+            let router = host_health_router(answer.clone(), mesh_health.clone());
             async move {
                 if let Err(err) = axum::serve(listener, router).await {
                     eprintln!("prism-worker: host /health stopped: {err}");
@@ -1932,11 +1947,34 @@ pub async fn main() -> Result<(), Failure> {
              as running no requests, so the workers keep running this machine's"
         );
     }
+    let leader = Config::load_host()?.map(|mut cfg| {
+        if settings.t3.mcp_token.is_some() {
+            let own = cfg.machines.entry(settings.machine.clone()).or_default();
+            if own.has_t3() {
+                own.t3_url = settings.t3.origin.clone();
+                own.t3_token = "PRISM_HOST_T3_TOKEN".into();
+            }
+        }
+        let cfg = Arc::new(cfg);
+        let secrets = crate::auth::configured_secrets(&cfg, true);
+        let work = crate::leader::LeaderWork::for_host(
+            Arc::clone(&client),
+            cfg,
+            settings.machine.clone(),
+            secrets,
+        );
+        let cluster_url = settings.cluster_url.clone();
+        crate::leader::Leader::start(
+            work,
+            Arc::new(move |node| Some(format!("{cluster_url}/rocky/health/{node}"))),
+        )
+    });
     let health = serve_health(
         &settings.health_binds,
         HealthAnswer {
             machine: settings.machine.clone(),
         },
+        leader.as_ref().map(|leader| leader.health.clone()),
     )
     .await?;
     if let Some(every) = crate::rocky_status::interval(
@@ -1970,6 +2008,9 @@ pub async fn main() -> Result<(), Failure> {
     }
     health.abort();
     let _ = health.await;
+    if let Some(leader) = leader {
+        leader.shutdown().await;
+    }
     if let Ok(client) = Arc::try_unwrap(client) {
         let _ = client.close().await;
     }
@@ -3858,10 +3899,10 @@ mod tests {
     }
 
     /// Review 3, item 8: the idle mesh with its real tasks, in real time.
-    /// Pod 0 runs the leader's request and scan loops, reconciles with
-    /// Alertmanager and probes the hosts. david-mb and david-tp run the
-    /// host loops, including the T3 scans because their worker HTTP route is
-    /// down. david-ws answers its probes but its
+    /// Pod 0 runs the complete elected leader runtime, including
+    /// Alertmanager pull, and probes the hosts with [`watch_hosts`]; david-mb
+    /// and david-tp run `prism host`'s own tasks ([`run`]: requests, scans,
+    /// handover, registration, mesh). david-ws answers its probes but its
     /// replica never gets the request written for it an hour ago (Rocky
     /// partitioned it, say; here it runs no replica at all), so the request
     /// waits unacknowledged, the leader rightly leaves it (the host is
@@ -3975,18 +4016,31 @@ mod tests {
                     "/api/v2/alerts",
                     get({
                         let reconciles = Arc::clone(&reconciles);
-                        move || async move {
-                            reconciles.fetch_add(1, Ordering::Relaxed);
-                            Json(json!([]))
+                        let starts_at = chrono::Utc::now().to_rfc3339();
+                        move || {
+                            let reconciles = Arc::clone(&reconciles);
+                            let starts_at = starts_at.clone();
+                            async move {
+                                reconciles.fetch_add(1, Ordering::Relaxed);
+                                Json(json!([{
+                                    "labels": {"alertname": "SteadyAlert"},
+                                    "startsAt": starts_at,
+                                    "endsAt": (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339(),
+                                    "status": {"state": "active"},
+                                }]))
+                            }
                         }
                     }),
                 ),
         )
         .await;
+        let worker_health = FakeHealth::start("prism-worker-0").await;
         let cfg = Arc::new(
             crate::config::Config::parse(
                 &serde_json::json!({
                     "push": {"url": ntfy_url, "topic": "prism-test"},
+                    "mesh_precedence": ["prism-worker-0", "david-mb", "david-tp"],
+                    "mesh_worker_health": {"prism-worker-0": worker_health.url},
                     "alertmanager_url": alertmanager_url,
                     "cluster_machine": "david-server",
                     "machines": {"david-server": {"t3_url": t3_url}},
@@ -4000,28 +4054,40 @@ mod tests {
             "T3_ACCESS_TOKEN" => Some("t3-token".into()),
             _ => None,
         });
-        let leader = Arc::new(crate::leader::LeaderWork::new(
-            Arc::clone(&pod0),
-            cfg,
-            "prism-worker-0".into(),
-            secrets,
-        ));
-        let mut tasks = vec![
-            tokio::spawn({
-                let leader = Arc::clone(&leader);
-                async move { leader.lead_requests().await }
-            }),
-            tokio::spawn({
-                let leader = Arc::clone(&leader);
-                async move { leader.lead_scans().await }
-            }),
-            tokio::spawn(watch_hosts(
+        let leader = crate::leader::Leader::start(
+            crate::leader::LeaderWork::new(
                 Arc::clone(&pod0),
-                String::new(),
-                NetbirdRoute::Node,
-                Arc::clone(&now),
-            )),
-        ];
+                Arc::clone(&cfg),
+                "prism-worker-0".into(),
+                Arc::clone(&secrets),
+            ),
+            Arc::new(|_| None),
+        );
+        worker_health.publish(&leader);
+        let followers: Vec<_> = hosts
+            .iter()
+            .zip(healths.iter())
+            .zip(machines)
+            .map(|(((client, _), health), name)| {
+                let follower = crate::leader::Leader::start(
+                    crate::leader::LeaderWork::for_host(
+                        Arc::clone(client),
+                        Arc::clone(&cfg),
+                        name.into(),
+                        Arc::clone(&secrets),
+                    ),
+                    Arc::new(|_| None),
+                );
+                health.publish(&follower);
+                follower
+            })
+            .collect();
+        let mut tasks = vec![tokio::spawn(watch_hosts(
+            Arc::clone(&pod0),
+            String::new(),
+            NetbirdRoute::Node,
+            Arc::clone(&now),
+        ))];
         let mut stops = Vec::new();
         for work in works {
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -4058,7 +4124,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(200);
         loop {
             let alerted = alert().await.is_some_and(|a| a.id > 0);
-            let pushed = !ntfy.posts.lock().expect("posts").is_empty();
+            let pushed = ntfy.posts.lock().expect("posts").len() == 2;
             let marked = pod0.host_down_since("david-mm").await.ok().flatten();
             if alerted && pushed && marked == Some(start - 7200) {
                 break;
@@ -4170,8 +4236,13 @@ mod tests {
         for task in tasks {
             let _ = task.await;
         }
-        drop(leader);
-        drop((healths, ws_health, cluster));
+        assert!(leader.health.answer("prism-worker-0".into()).leading);
+        for follower in followers {
+            assert!(!follower.health.answer(String::new()).leading);
+            follower.shutdown().await;
+        }
+        leader.shutdown().await;
+        drop((healths, worker_health, ws_health, cluster));
         drop(hosts);
         a.close().await;
     }

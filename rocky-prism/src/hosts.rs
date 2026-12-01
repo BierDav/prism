@@ -102,7 +102,8 @@ pub const HOST_HEALTH_PORT: u16 = 7412;
 pub const RESERVED_TARGETS: [&str; 2] = ["cluster", AUTO_PROJECT];
 /// The `settings` key of the leader's mark ([`LeaderMark`]): which replica
 /// took the leader role, written only when that changes.
-pub const LEADER_SETTING: &str = "prism.leader";
+pub const LEADER_SETTING: &str = "mesh.leader";
+const LEGACY_LEADER_SETTING: &str = "prism.leader";
 
 /// Which worker leads, and since when: written by a replica as it takes the
 /// role over from another (rare), never refreshed. A host hands the T3
@@ -111,6 +112,7 @@ pub const LEADER_SETTING: &str = "prism.leader";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LeaderMark {
+    #[serde(rename = "holder", alias = "worker")]
     pub worker: String,
     /// The leader's Rocky node key, hex.
     #[serde(default)]
@@ -618,7 +620,7 @@ impl PrismClient {
     /// leader, never as a heartbeat. Returns whether it wrote.
     pub async fn mark_leader(&self, worker: &str, now: i64) -> Result<bool, PrismError> {
         let node = self.node().await?;
-        if let Some(mark) = self.leader_mark().await?
+        if let Some(mark) = self.read_leader_mark(LEADER_SETTING).await?
             && mark.worker == worker
             && mark.node.eq_ignore_ascii_case(&node)
         {
@@ -636,8 +638,15 @@ impl PrismClient {
 
     /// The leader's mark as this replica has it.
     pub async fn leader_mark(&self) -> Result<Option<LeaderMark>, PrismError> {
+        if let Some(mark) = self.read_leader_mark(LEADER_SETTING).await? {
+            return Ok(Some(mark));
+        }
+        self.read_leader_mark(LEGACY_LEADER_SETTING).await
+    }
+
+    async fn read_leader_mark(&self, key: &str) -> Result<Option<LeaderMark>, PrismError> {
         Ok(self
-            .get_setting(LEADER_SETTING)
+            .get_setting(key)
             .await?
             .and_then(|v| serde_json::from_str(&v).ok()))
     }

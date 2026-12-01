@@ -1,6 +1,6 @@
 use prism_worker::http::{self, AppState, router};
 use prism_worker::rocky_route::{RockyRoute, valid_node};
-use prism_worker::{auth, config, leader, lease, provision};
+use prism_worker::{auth, config, leader, provision};
 use std::{future::IntoFuture, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 
@@ -101,8 +101,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .map(|domain| format!("{other}.{domain}.:{rocky_port}"))
         }),
     };
-    // Phase 2 & 3: alerts, approvals, questions, agents, machines. The leader
-    // (a Kubernetes Lease, or always outside a cluster) runs once-only work.
     let every = std::env::var(prism_worker::rocky_status::EVERY_ENV).ok();
     match prism_worker::rocky_status::interval(every.as_deref()) {
         Some(every) => {
@@ -115,15 +113,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         None => eprintln!("prism-worker: Rocky status checks are off"),
     }
     let cfg = Arc::new(config::Config::load_from_env()?);
-    let state = AppState::new(Arc::clone(&client), event_key);
-    let state = state
+    let mut state = AppState::new(Arc::clone(&client), event_key);
+    state.secrets = auth::configured_secrets(&cfg, false);
+    let mut state = state
         .with_node(route.node.clone())
         .with_peer_http(peer_http)
         .with_rocky(route)
         .with_config(cfg)
         .with_data_dir(data_dir.into())
         .with_alerts_token(auth::secret("PRISM_ALERTS_TOKEN"));
-    let leader = start_leader(&state)?;
+    let leader = start_leader(&state);
+    state.mesh_health = leader.health.clone();
     // The `prism host` mesh: probe every registered host's /health (kept in
     // memory, never written) and add its contact as a peer. A pod reaches
     // NetBird through its node, not an interface of its own.
@@ -147,7 +147,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let app = router(state.with_eligibility(leader.eligible.clone()));
     // Kubernetes stops the pod with SIGTERM; as PID 1 the worker gets no
     // default handler for it, and without one it waits out the grace period
-    // and is killed before it hands over the lease and closes the replica.
+    // and is killed before it closes the replica.
     let (stop, stopping) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         shutdown_signal().await;
@@ -181,18 +181,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-fn start_leader(
-    state: &AppState,
-) -> Result<leader::Leader, Box<dyn std::error::Error + Send + Sync>> {
+fn start_leader(state: &AppState) -> leader::Leader {
     let mut work = leader::LeaderWork::new(
         Arc::clone(&state.client),
         Arc::clone(&state.cfg),
         state.node.clone(),
         Arc::clone(&state.secrets),
     );
+    // A standalone worker without an explicit mesh roster keeps serving
+    // local work without waiting for the production deployment's peers.
+    if work.cfg.mesh_precedence.is_empty()
+        && state
+            .peer_http
+            .as_ref()
+            .and_then(|peer| peer(&state.node))
+            .is_none()
+        && !config::WORKER_NAMES.contains(&state.node.as_str())
+    {
+        Arc::make_mut(&mut work.cfg).mesh_precedence = vec![state.node.clone()];
+    }
     work.usage = state.usage.clone();
-    Ok(leader::Leader::start(
+    let peer = state.peer_http.clone();
+    leader::Leader::start(
         work,
-        lease::LeaseConfig::from_env(&state.node),
-    )?)
+        Arc::new(move |node| {
+            peer.as_ref()
+                .and_then(|peer| peer(node))
+                .map(|url| format!("{url}/health"))
+        }),
+    )
 }

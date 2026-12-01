@@ -1,12 +1,12 @@
 use crate::approvals::register_t3_client_session;
 use crate::auth::verify_machine_token;
 use crate::config::Config;
-use crate::lease::Eligibility;
+use crate::health::Eligibility;
 use crate::rocky_route::{RockyRoute, rocky_upgrade};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -45,6 +45,7 @@ pub struct AppState {
     pub secrets: crate::t3::Secrets,
     /// Whether this worker's replica can serve (`/ready`); ready unless set.
     pub eligible: watch::Receiver<Eligibility>,
+    pub mesh_health: crate::mesh::Health,
     /// Where placement decisions are written, when configured.
     pub placement_log: Option<Arc<crate::placement_log::PlacementLog>>,
     /// Where placement reads the accounts' usage, when configured.
@@ -70,6 +71,7 @@ impl AppState {
             peer_http: None,
             secrets: Arc::new(crate::auth::secret),
             eligible: watch::channel(Eligibility::Ready).1,
+            mesh_health: Default::default(),
             placement_log: None,
             usage: None,
             metrics: None,
@@ -129,6 +131,7 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/rocky/health/{node}", get(worker_health))
         .route("/ready", get(ready))
         .route("/v1/health", get(v1_health))
         .route("/rocky/{node}", get(rocky_upgrade))
@@ -209,8 +212,54 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn health() -> StatusCode {
-    StatusCode::OK
+async fn health(State(state): State<AppState>) -> Json<crate::mesh::Answer> {
+    Json(state.mesh_health.answer(state.node))
+}
+
+/// Hosts need to probe individual workers through the existing Rocky
+/// ingress, including when a worker is alive but ineligible. Only known
+/// worker names are forwarded, and always to the fixed /health path.
+async fn worker_health(
+    State(state): State<AppState>,
+    Path(node): Path<String>,
+) -> Result<Json<crate::mesh::Answer>, StatusCode> {
+    if node == state.node {
+        return Ok(Json(state.mesh_health.answer(node)));
+    }
+    if !crate::config::WORKER_NAMES.contains(&node.as_str())
+        && !state.cfg.mesh_worker_health.contains_key(&node)
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let origin = state
+        .peer_http
+        .and_then(|peer| peer(&node))
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let http = reqwest::Client::builder()
+        .timeout(crate::mesh::PROBE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let response = http
+        .get(format!("{origin}/health"))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let answer: crate::mesh::Answer = if bytes.is_empty() {
+        // An older image exposes only an HTTP status.
+        return Err(StatusCode::NO_CONTENT);
+    } else {
+        serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_GATEWAY)?
+    };
+    if answer.machine != node {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    Ok(Json(answer))
 }
 
 /// The readiness probe: an incomplete replica takes no traffic (webhooks,

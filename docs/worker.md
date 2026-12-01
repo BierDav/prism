@@ -253,30 +253,49 @@ Placement ranking is a pure function of the replicated rows, so any worker
 can answer T3's `POST /v1/placement/sync`. It writes the host's report and
 answers with the instructions it derives.
 
-Work that must happen once runs only on the leader: numbering alerts,
-claiming requests, launching fix threads, posting to ntfy and reconciling
-with Alertmanager (deciding moves joins it later). The leader is a
-Kubernetes `coordination.k8s.io/v1` `Lease`, the same pattern as the Go
-elector but without Postgres: renewed every 3 s, 15 s long, and the leader
-stops leading 10 s after its last successful renewal by its own clock, so it
-has stopped before anyone else can take it. A worker shutting down releases
-the lease at once. Outside a cluster (no service-account token) the worker
-always leads, so local runs and tests need no API server.
+### Mesh leadership
 
-Only a worker whose replica can do that work campaigns (`worker/src/health.rs`).
-Every 5 s it reads `alert_numbers` and `alerts`. When Rocky refuses them as
-incomplete (the replica is still importing, or its node's author log forked),
-it releases the lease at once, never takes it, and answers 503 on `/ready`,
-the readiness probe, so Alertmanager's webhooks reach another worker. It
-counts as ready again after three good reads in a row. A busy database
-(Preempted, Timeout) changes nothing. Until its first verdict a worker takes
-a free lease only once it has been left for another 15 s past its expiry, so
-a worker known to be ready gets it first. `/health` stays the liveness probe
-and always answers 200.
+A worker pod or a configured `prism host` can lead. The same leader loop
+numbers alerts, pulls Alertmanager, posts ntfy pushes, handles requests and
+`auto` picks, activates weekly account windows, watches Fork Kit and CI,
+runs subscriptions, expires and announces publications, and publishes
+`t3.config`. QuickMe refresh follows its own configured node.
 
-The worker reaches the API server with its pod's service-account token and
-CA from `/var/run/secrets/kubernetes.io/serviceaccount`, and needs `get`, `create` and
-`update` on `leases` in its namespace.
+Set the same `mesh_precedence` list on all nodes, highest priority first.
+The default is `prism-worker-0`, `prism-worker-1`, `prism-worker-2`,
+`david-server`, `david-mb`, `david-mm-linz`, then `david-tp`. This list
+also controls membership in the election. A standalone worker with a name
+outside the deployment and no mesh config elects itself once ready.
+
+Every candidate reads `alert_numbers` and `alerts` every 5 seconds and
+advertises its verdict on `/health`. An incomplete replica steps down on
+the first such verdict and needs three successful reads to return. Busy
+reads keep the last verdict. Workers return 503 from `/ready` while
+incomplete so webhooks reach a worker that can store them.
+
+Candidates probe each other's health every 10 seconds. Hosts use the
+registered NetBird URLs for hosts and
+`<PRISM_HOST_CLUSTER_URL>/rocky/health/<pod>` for pods. Workers use the
+headless Service for other pods. `mesh_worker_health` can override full
+health URLs per process, for example when a worker has a different name.
+Health includes `machine`, `leading` and `eligibleForSeconds` (null when
+ineligible). A missed probe preserves the last observation for 60 seconds,
+or while Rocky has fresh evidence it heard from that candidate. An explicit
+ineligible response takes effect immediately.
+
+A healthy incumbent gives way to a higher-priority node after that node
+has been continuously eligible for two minutes. The challenger waits for
+the incumbent to step down. If the incumbent goes offline, the first
+eligible candidate takes over, normally within 90 seconds. A partition can
+elect a leader on each side. Both sides keep their work and converge on
+the higher-priority leader when probes work again. Notifications are
+reserved in Rocky before posting. Two isolated leaders can each reserve
+and post. Retrying a failed post uses the existing pending queue.
+
+The leader writes `mesh.leader` with `holder`, `node` and `since` when the
+holder or its Rocky node changes. Probes and steady leadership write no
+heartbeat. Replicas can still read the older `prism.leader` mark before a
+new leader publishes the new key.
 
 The leader claims a request by setting `claimed_by` and `claimed_at`, and
 acts only when the claim is its own. A request a former leader claimed but
@@ -329,26 +348,23 @@ token when it has one, which only lifts GitHub's anonymous rate limit.
 
 ### QuickMe session
 
-The leader keeps the owner's QuickMe session (`worker/src/quickme.rs`,
-docs/quickme.md): only it refreshes, because every refresh rotates the
-refresh token. Every minute, when `quickme.session` exists, it refreshes
-(`POST /oidc/token`, `grant_type=refresh_token`, `client_id=quickmeprism`,
-no secret) if `quickme.access` has less than 20 minutes left, is missing or
-empty, or the session's refresh token isn't the one this leader last saw (a
-new sign-in, or a new leader). It writes the rotated refresh token back into
-`quickme.session` first, unless the owner signed out or in again meanwhile,
-then the new access token into `quickme.access`, with the profile and the
-linked accounts from `/oidc/me` (the `identities` claim; Microsoft's address
-may only be in `rawData`). When the linked accounts change (or the leader
-reads them for a sign-in's first token), it adds a mail account for each
-linked Gmail and Microsoft address `mail.accounts` doesn't have, ignoring
-case: `auth: "quickme"`, the hosts docs/quickme.md lists, a new UUID. It
-never removes one. When QuickMe answers `invalid_grant`, `quickme.access`
-gets the `error` and loses its token, and the leader asks no more until the
-app signs in again. Other failures are logged and tried again a minute
-later; tokens never are. `PRISM_QUICKME_URL` replaces
-`https://auth.quickme.at` (tests); the pods reach it through a `hostAliases`
-entry (`deploy/worker.yaml`).
+The node named by `quickme_refresher` keeps the owner's QuickMe session
+(`worker/src/quickme.rs`, docs/quickme.md). When the setting is empty,
+`prism-worker-0` refreshes. Each refresh rotates the token, so when moving
+the role to david-server, restart pod 0 with `quickme_refresher` set to
+`david-server` before starting the david-server host with that setting.
+
+The refresher checks every minute. It refreshes when the access token has
+less than 20 minutes left, is missing or empty, or belongs to a previous
+sign-in. It stores the rotated refresh token before the access token and
+the linked accounts. It adds any new Gmail and Microsoft addresses to
+`mail.accounts`. On `invalid_grant` it marks the session refused and waits
+for a new sign-in. Other failures are tried again the next minute. A
+successful rotation logs its completion without credentials.
+
+The refresher and subscriptions both use `quickme_url`, falling back to
+`PRISM_QUICKME_URL` and then `https://auth.quickme.at`. The pods reach it
+through a `hostAliases` entry in `deploy/worker.yaml`.
 
 ### Subscriptions
 
@@ -359,16 +375,16 @@ runs those that are due or that a device asked to run now (four at a time).
 A script runs in QuickJS on a blocking thread, with a 30-second deadline
 (the interrupt handler stops it), 64 MB of memory and 1 MB of stack, and only
 what the host gives it: `fetch` resolves each host itself and refuses
-anything but public addresses (no cluster, pod, NetBird or LAN addresses,
-also not through a redirect), and `mail.search` reads the accounts in the
+loopback, private, NetBird and directly attached LAN addresses at every
+redirect hop, and `mail.search` reads the accounts in the
 `mail.accounts` setting read-only (IMAP `EXAMINE` and `BODY.PEEK`, or JMAP;
 an account with `auth: "quickme"` signs in with `AUTHENTICATE XOAUTH2` and
 the token QuickMe's Account API gives for its `quickmeTarget`, asked for
 right before it connects).
 A successful run keeps the script's `state`; the notifications it sent
 become `subscription_events` rows, which the leader posts as
-`subscription.fired` (a push outbox over the last hour, keyed by event, so
-a failed post goes again on the next tick). A failed run keeps the state
+`subscription.fired` (a push outbox over the last hour, keyed by event).
+A failed post uses the pending queue's backoff. A failed run keeps the state
 from before it and sends nothing. Three failures in a row open a warning
 alert, `SubscriptionFailing` (category "Subscriptions", labelled with the
 subscription's id), which the worker owns as it does `CiWorkflowFailed`:
@@ -380,10 +396,21 @@ The script engine is the worker's default `scripts` feature. The apps'
 library (rocky-prism-ffi) builds the worker without it: a device never runs
 a subscription, even while it can't reach the workers.
 
-On its own, when an alert fires, the Go server did nothing but notify, and
-so does the worker: the leader numbers the episode and posts its
-`alert.firing` push; when it ends, `alert.ended`. Fixes start only on a
-request.
+### Alertmanager
+
+With `alertmanager_url` configured, the mesh leader requests
+`GET /api/v2/alerts?active=true&silenced=false&inhibited=false` every 15
+seconds. The webhook and pull share the episode key derived from the labels
+and `startsAt`. A repeated snapshot, including extensions to `endsAt`,
+leaves the episode untouched. Numbering and pushing run on their own
+two-second timer.
+
+An episode missing from the active list is marked missing once. The leader
+ends it as `gone` once the grace period has passed (default 180 seconds)
+and `/api/v2/status` reports at least 30 minutes of uptime. An Alertmanager
+restart or failed poll cannot end an episode based on an untrusted snapshot.
+Local host checks, Fork Kit, CI and subscription alerts keep their own
+resolution paths. Alertmanager's webhook stays available during the rollout.
 
 ## HTTP on prism.quickme.at
 
@@ -496,8 +523,9 @@ arrive only when the app happens to be running.
 
 The server and topic are `push.url` and `push.topic` in `PRISM_CONFIG`
 (default `https://ntfy.quickme.at`, `prism-events`), and the token is
-`PRISM_PUSH_TOKEN(_FILE)`, read on every post. Without a token, or for an
-event over an hour old, the push is recorded unposted, as in Go.
+`PRISM_PUSH_TOKEN`, read from the configured file or environment at delivery.
+A leading host without a token queues recent pushes. Events older than an
+hour expire without posting.
 
 ## Enrollment from fleet
 
@@ -796,7 +824,8 @@ unreachable.
 
 Each host serves `GET /health` on its NetBird address and `127.0.0.1`, port 7412,
 in a task of its own, so nothing the host runs can hold it up (a wildcard bind
-only when `PRISM_HOST_HEALTH_BIND` says so). It answers `{machine}` and nothing else.
+only when `PRISM_HOST_HEALTH_BIND` says so). The response identifies the
+machine and includes its candidacy when it is configured for the election.
 Every worker pod and every host probes every registered host every 30 seconds;
 the phone and the Macs probe a host when they need to know (before writing a
 request for it, and before taking one over). Each keeps what it found in its own
@@ -894,21 +923,15 @@ host, the check `prism-host-requests` fires. The alert resolves once no
 requests meet that condition. Its text uses the oldest request's timestamp,
 so probe changes and elapsed time alone leave the alert row untouched.
 
-**Until P10 step 5 these duties need a cluster pod.** Taking back what a
-down host holds, delivering the hosts' pending pushes, forgetting hosts and
-the `prism-host-requests` check all run in the leader's tick, and the
-leader is the pod holding the Kubernetes Lease. While no pod leads (the
-cluster is down), devices still take over unacknowledged requests and the
-hosts keep running theirs, but nothing is taken back from a down host, no
-pending push is posted (they wait in the replica) and the check isn't
-raised. The code is written against "the leader", so it moves with the role
-when P10 step 5 moves the leader into the mesh.
+The elected worker or dev host also takes back requests from down hosts,
+delivers pending pushes and maintains the `prism-host-requests` check when
+the cluster is away. Services such as ntfy and Alertmanager still need to
+be reachable for their respective duties.
 
 ### While the cluster is away
 
 The host probes `<cluster>/health` every 15 seconds (`Handover` in
-`worker/src/host.rs`, the one place to change once the leader role moves off
-the cluster). The cluster counts as away after three failed probes in a row,
+`worker/src/host.rs`). The cluster counts as away after three failed probes in a row,
 and back after three answers in a row.
 
 From the moment the cluster is away, the host runs the leader's T3 scans for
@@ -918,7 +941,7 @@ answers to approvals and questions on its T3 (claimed as `host:<machine>`
 with the leader's guard; T3 takes each answer once). It leaves other
 machines' alone. It hands the scans back only once the cluster is back and
 it has synced with the leader since it took over. The leader's mark
-(`prism.leader`: worker, node, since) is written only when a replica takes
+(`mesh.leader` with holder, node and since) is written only when a replica takes
 the role from another, never refreshed. The host counts the leader as back only after proof it received data from the
 leader's node since the takeover: either the leader mark is newer than its
 takeover, or Rocky's own per-peer status shows a receipt from the leader's node
@@ -1107,6 +1130,47 @@ renewal can't bring a stopped publication back. Ended rows stay a week. While
 no worker answers Traefik keeps its last routes, but a publication whose
 process stopped has no forwarder left to reach.
 
+## Deploying mesh leadership
+
+Fleet supplies `/etc/prism/config.json` on dev hosts. `PRISM_CONFIG`
+overrides the path. A host without either file can still sync and run its
+own requests. A host with a file participates if its name appears in
+`mesh_precedence`. Distribute the machine, workspace and publication
+configuration to every candidate so it can publish the same device config
+and take over requests.
+
+| Host config | Values |
+| --- | --- |
+| `mesh_precedence` | Identical on pods and hosts. Start with workers first, then move david-server and the other hosts ahead of workers after they can lead. |
+| `quickme_refresher`, `quickme_url` | `david-server` for the rollout, with the QuickMe origin if different from the default. |
+| `alertmanager_url` | `https://alertmanager.quickme.at` on hosts. The worker's internal URL can stay in its config. |
+| `push.url`, `push.topic` | `https://ntfy.quickme.at` and `prism-events` (defaults). |
+| `text_generation.url`, `text_generation.model` | `https://ai.quickme.at/v1` and the model for project selection. |
+| `metrics_url`, `usage_url`, `metrics_user` | The host-reachable ClickHouse HTTP endpoints and `telemetry_reader`. |
+| `fork_kit_forks`, `ci_watch` | Arrays of `owner/repo` and `owner/repo/workflow.yaml` entries. Workers still accept `PRISM_FORK_KIT_FORKS` and `PRISM_CI_WATCH`. |
+| `secret_files` | Maps credential names to sops file paths. Supply `PRISM_PUSH_TOKEN`, `PRISM_TEXT_GENERATION_KEY`, `PRISM_METRICS_PASSWORD` and `PRISM_FORK_KIT_TOKEN`. |
+
+A configured file takes precedence over the existing `NAME_FILE` or
+`NAME` environment variable. Credentials are reread on use. A missing
+host credential is logged once. Before step 6, hosts also need a way to
+reach other machines' T3 for the leader's scans and unclaimed requests.
+Use paired sessions or configure the file named by `machines.*.t3_token`
+(`T3_ACCESS_TOKEN` by default).
+
+Pushes wait in the pending queue, auto selection falls back to replicated
+load and the chosen machine's workspace,
+weekly activation skips the unavailable gateway or usage data, and the
+GitHub polls wait for their token.
+
+During the worker image rollout, keep the old Lease Role and RoleBinding
+until all old workers have stopped. The new election defers while a worker
+still answers in the old health format. Use a staged prune if deployment
+reconciles deleted resources automatically. Set `quickme_refresher` on
+the workers before enabling the david-server refresher. Keep Alertmanager's
+webhook route and token mounted through the transition. Verify that every
+host reaches Alertmanager and ClickHouse through NetBird and can probe each
+worker via the existing Rocky ingress.
+
 ## Environment
 
 Beyond the network settings above:
@@ -1122,9 +1186,6 @@ Beyond the network settings above:
 | `PRISM_TEXT_GENERATION_KEY(_FILE)` | API key for OpenAI-compatible text generation (magic picks). |
 | `PRISM_TELEMETRY_PASSWORD(_FILE)` | The phone's telemetry password (`telemetry_user`, default `prism_phone`): what `POST /v1/telemetry/write` checks and sends on to `telemetry_url`, and what the workers write their placement decisions with (`placement_log_url`, `docs/placement.md`). |
 | `PRISM_ROCKY_STATUS_EVERY` | Seconds between the checks of Rocky's status (default 60; `0` turns them off; "Rocky's own status"). |
-| `PRISM_LEADER_LEASE` | The Lease's name (default `prism-worker-leader`). |
-| `PRISM_LEADER_NAMESPACE` | Its namespace (default: the pod's own). |
-| `KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT` | Set by Kubernetes; with the service-account token they make the worker campaign. |
 
 ## Phases
 

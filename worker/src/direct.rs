@@ -101,6 +101,16 @@ pub fn device_config(cfg: &Config) -> String {
         m.t3_token.clear();
     }
     c.alertmanager_url.clear();
+    c.mesh_precedence.clear();
+    c.mesh_worker_health.clear();
+    c.quickme_refresher.clear();
+    c.quickme_url.clear();
+    c.secret_files.clear();
+    c.fork_kit_forks.clear();
+    c.ci_watch.clear();
+    c.usage_url.clear();
+    c.placement_log_url.clear();
+    c.telemetry_url.clear();
     c.metrics_url.clear();
     c.metrics_user.clear();
     c.text_generation = Default::default();

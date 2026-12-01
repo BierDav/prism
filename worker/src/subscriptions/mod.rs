@@ -17,8 +17,7 @@ pub mod runtime;
 use crate::leader::LeaderWork;
 use futures_util::StreamExt;
 use rocky_prism::{
-    Notification, PrismClient, SubscriptionEventRow, SubscriptionRow, SubscriptionStateRow,
-    next_run,
+    Notification, SubscriptionEventRow, SubscriptionRow, SubscriptionStateRow, next_run,
 };
 use runtime::{FetchRequest, FetchResponse, Host, MailItem, MailQuery, RunInput, RunOutput};
 use std::sync::Arc;
@@ -66,14 +65,14 @@ impl Host for WorkerHost {
 }
 
 /// Runs `script` from `state_json` on a blocking thread.
-pub async fn run_script(
-    client: &PrismClient,
+async fn run_script(
+    work: &LeaderWork,
     script: &str,
     state_json: &str,
     first: bool,
     now: i64,
 ) -> RunOutput {
-    let accounts = match client.get_setting(mail::MAIL_SETTING).await {
+    let accounts = match work.client.get_setting(mail::MAIL_SETTING).await {
         Ok(Some(json)) => mail::parse_accounts(&json),
         _ => Vec::new(),
     };
@@ -81,7 +80,7 @@ pub async fn run_script(
         .iter()
         .any(|a| a.auth == crate::quickme::AUTH_QUICKME)
     {
-        crate::quickme::MailTokens::load(client, now).await
+        crate::quickme::MailTokens::load(&work.client, &work.cfg, now).await
     } else {
         crate::quickme::MailTokens::none()
     };
@@ -205,7 +204,7 @@ pub async fn run_tests(work: &LeaderWork) -> Result<(), String> {
             let state = t.state_json.trim();
             let first = state.is_empty() || state == "{}";
             let state = if state.is_empty() { "{}" } else { state };
-            let out = run_script(&work.client, &t.script, state, first, now).await;
+            let out = run_script(work, &t.script, state, first, now).await;
             let result = out.test_json().to_string();
             if let Err(err) = work
                 .client
@@ -364,7 +363,7 @@ async fn run_one(
     } else {
         s.state_json.clone()
     };
-    let out = run_script(&work.client, &sub.script, &input_state, first, now).await;
+    let out = run_script(work, &sub.script, &input_state, first, now).await;
     s.runs += 1;
     s.last_run_at = now;
     s.handled_run_request = s.handled_run_request.max(sub.run_requested_at);
@@ -483,6 +482,7 @@ fn tail(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rocky_prism::PrismClient;
 
     fn sub(enabled: bool) -> SubscriptionRow {
         SubscriptionRow {

@@ -4,16 +4,18 @@
 //! as leadership ends.
 
 use crate::config::Config;
-use crate::lease::{Eligibility, LeaseClient, LeaseConfig, campaign};
+use crate::health::Eligibility;
+use crate::http::PeerHttp;
+use crate::mesh::{Election, Health, Timing};
 use crate::push::Pusher;
 use crate::t3::{Secrets, T3Hub};
 use chrono::Utc;
 use rocky_prism::{
-    ACTION_FIX, AlertActionOutcome, AlertActionView, Notification, PrismClient, PrismError,
-    check_action, label_fingerprint, parse_time,
+    ACTION_FIX, AlertActionOutcome, AlertActionView, AmAlert, Notification, PrismClient,
+    PrismError, check_action, parse_time,
 };
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -24,7 +26,7 @@ pub const CLAIM_TIMEOUT_SECS: i64 = 5 * 60;
 /// How long finished requests and closed approvals and questions stay.
 const PHASE3_KEEP_SECS: i64 = 7 * 24 * 60 * 60;
 const TICK: Duration = Duration::from_secs(2);
-const RECONCILE_EVERY: Duration = Duration::from_secs(60);
+const RECONCILE_EVERY: Duration = Duration::from_secs(15);
 const SCAN_EVERY: Duration = Duration::from_secs(30);
 
 /// How long a worker leads before it trims the profiles' stored padding, so
@@ -44,6 +46,7 @@ pub struct LeaderWork {
     pub http: reqwest::Client,
     pub now: Clock,
     pub usage: Option<Arc<crate::usage::UsageSource>>,
+    pub(crate) host: bool,
 }
 
 impl LeaderWork {
@@ -66,37 +69,52 @@ impl LeaderWork {
             worker,
             now: Arc::new(|| Utc::now().timestamp()),
             usage: None,
+            host: false,
         }
     }
 
-    /// One pass of the leader's work. Alerts and pushes come first, so an
-    /// unavailable T3 never delays them.
+    pub fn for_host(
+        client: Arc<PrismClient>,
+        mut cfg: Arc<Config>,
+        machine: String,
+        secrets: Secrets,
+    ) -> Self {
+        Arc::make_mut(&mut cfg).text_generation.requires_key = true;
+        let mut work = Self::new(client, cfg, machine, secrets);
+        work.host = true;
+        work.pusher.require_token();
+        work.usage = crate::usage::UsageSource::for_host(&work.cfg, &work.secrets);
+        work
+    }
+
+    /// One pass, including the alert work that runs on a separate timer in production.
     pub async fn tick(&self) -> Result<(), String> {
-        let now = (self.now)();
-        if let Ok(sessions) = self.client.list_t3_sessions().await {
-            self.t3.load_paired_sessions(&sessions);
-        }
-        // Numbering failing must not hold up pushes, requests and approvals.
-        if let Err(err) = self.client.assign_alert_numbers(now).await {
+        self.tick_alerts().await?;
+        self.tick_requests().await?;
+        self.tick_alerts().await
+    }
+
+    async fn tick_alerts(&self) -> Result<(), String> {
+        if let Err(err) = self.client.assign_alert_numbers((self.now)()).await {
             eprintln!("prism-worker: numbering alerts failed; retrying: {err}");
         }
-        self.publish_device_config(now).await;
-        // The hosts' mesh: mark that this worker leads (written only when
-        // the mark names another worker, never as a heartbeat; a host hands
-        // the T3 scans back once it has synced with the leader it names),
-        // take back what down hosts hold, and raise each host's check while
-        // requests wait for it.
+        self.deliver_alert_pushes().await
+    }
+
+    async fn tick_requests(&self) -> Result<(), String> {
+        let now = (self.now)();
+        // On change only, including after a partition's marks merge.
         if let Err(err) = self.client.mark_leader(&self.worker, now).await {
             eprintln!("prism-worker: marking the leader failed: {err}");
         }
+        if let Ok(sessions) = self.client.list_t3_sessions().await {
+            self.t3.load_paired_sessions(&sessions);
+        }
+        self.publish_device_config(now).await;
         crate::host::lead_hosts(&self.client, now).await;
-        // What hosts left for the leader to push (`Pusher::deferred`).
         if let Err(err) = self.pusher.deliver_pending(&self.client, now).await {
             eprintln!("prism-worker: hosts' pending pushes failed; retrying: {err}");
         }
-        self.deliver_alert_pushes()
-            .await
-            .map_err(|err| format!("push delivery: {err}"))?;
         self.run_requests()
             .await
             .map_err(|err| format!("requests: {err}"))?;
@@ -163,10 +181,7 @@ impl LeaderWork {
         {
             eprintln!("prism-worker: publications failed; retrying: {err}");
         }
-        // Alerts that fired or ended wake the phone in the same pass.
-        self.deliver_alert_pushes()
-            .await
-            .map_err(|err| format!("push delivery: {err}"))
+        Ok(())
     }
 
     /// Keeps the config the devices run their own requests with
@@ -341,7 +356,8 @@ impl LeaderWork {
         run_alert_action(&self.client, &self.t3, &self.pusher, &self.now, req).await
     }
 
-    /// Ends the alerts Alertmanager no longer has (Go's `Reconcile`).
+    /// Pulls active alerts and reconciles missing episodes with the same
+    /// uptime and grace guards as the webhook-era reconciliation.
     pub async fn reconcile(&self) -> Result<(), String> {
         let base = self.cfg.alertmanager_url.trim_end_matches('/');
         if base.is_empty() {
@@ -353,34 +369,79 @@ impl LeaderWork {
             uptime: String,
         }
         #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct Current {
-            #[serde(default)]
             labels: BTreeMap<String, String>,
+            #[serde(default)]
+            annotations: BTreeMap<String, String>,
+            starts_at: String,
+            #[serde(default)]
+            ends_at: String,
         }
+        let current: Vec<Current> = self
+            .get_json(&format!(
+                "{base}/api/v2/alerts?active=true&silenced=false&inhibited=false"
+            ))
+            .await
+            .map_err(|err| format!("alertmanager alerts: {err}"))?;
+        let alerts = current
+            .into_iter()
+            .map(|alert| {
+                if alert.labels.is_empty() || parse_time(&alert.starts_at).is_none() {
+                    return Err(
+                        "Alertmanager returned an alert without labels or a valid startsAt",
+                    );
+                }
+                Ok(AmAlert {
+                    labels: Some(alert.labels),
+                    annotations: alert.annotations,
+                    starts_at: alert.starts_at,
+                    ends_at: alert.ends_at,
+                    status: "firing".into(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let status: Status = self
             .get_json(&format!("{base}/api/v2/status"))
             .await
             .map_err(|err| format!("alertmanager status: {err}"))?;
-        let current: Vec<Current> = self
-            .get_json(&format!("{base}/api/v2/alerts"))
-            .await
-            .map_err(|err| format!("alertmanager alerts: {err}"))?;
-        let present: BTreeSet<String> = current
-            .iter()
-            .map(|a| label_fingerprint(&a.labels))
-            .collect();
         let now = (self.now)();
         let trusted = parse_time(&status.uptime)
             .is_some_and(|up| now - up >= self.cfg.reconcile_uptime_seconds);
         let ended = self
             .client
-            .reconcile_alerts(&present, trusted, self.cfg.reconcile_grace_seconds, now)
+            .record_alert_snapshot(&alerts, trusted, self.cfg.reconcile_grace_seconds, now)
             .await
             .map_err(|e| e.to_string())?;
         for key in ended {
             eprintln!("prism-worker: alert {key} no longer in Alertmanager; ended it");
         }
         Ok(())
+    }
+
+    async fn lead_reconciliation(&self) {
+        if self.cfg.alertmanager_url.is_empty() {
+            return;
+        }
+        let mut ticker = tokio::time::interval(RECONCILE_EVERY);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(err) = self.reconcile().await {
+                eprintln!("prism-worker: alert reconciliation failed; retrying: {err}");
+            }
+        }
+    }
+
+    async fn lead_alerts(&self) {
+        let mut ticker = tokio::time::interval(TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(err) = self.tick_alerts().await {
+                eprintln!("prism-worker: alert work failed; retrying: {err}");
+            }
+        }
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, String> {
@@ -392,14 +453,14 @@ impl LeaderWork {
     }
 
     /// Works while `leading` is true; stops at once when it turns false.
-    pub async fn run_while_leading(self, mut leading: watch::Receiver<bool>) {
+    pub async fn run_while_leading(self, mut health: Health) {
         loop {
-            if leading.wait_for(|l| *l).await.is_err() {
+            if health.leading(true).await.is_err() {
                 return;
             }
             tokio::select! {
                 _ = self.lead() => {}
-                _ = leading.wait_for(|l| !*l) => {}
+                _ = health.leading(false) => {}
             }
         }
     }
@@ -418,13 +479,19 @@ impl LeaderWork {
         let subscriptions = std::future::pending::<()>();
         tokio::join!(
             self.lead_requests(),
+            self.lead_alerts(),
+            self.lead_reconciliation(),
             self.lead_scans(),
             self.lead_weekly_activations(),
-            crate::fork_kit::lead(&self.client, &self.secrets, &self.now),
-            crate::ci_watch::lead(&self.client, &self.secrets, &self.now),
-            // Every refresh rotates the QuickMe session's refresh token:
-            // only one holder may refresh it.
-            crate::quickme::lead(&self.client, &self.now),
+            async {
+                if self.host
+                    && let Some(source) = &self.usage
+                {
+                    source.observe().await;
+                }
+            },
+            crate::fork_kit::lead(self),
+            crate::ci_watch::lead(self),
             subscriptions,
         );
     }
@@ -437,6 +504,9 @@ impl LeaderWork {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
+            if self.host && (self.secrets)("PRISM_TEXT_GENERATION_KEY").is_none() {
+                continue;
+            }
             let usage = source.latest();
             if let Err(err) = crate::activate::activate_weekly_windows(
                 &self.client,
@@ -455,7 +525,6 @@ impl LeaderWork {
     pub(crate) async fn lead_requests(&self) {
         let mut ticker = tokio::time::interval(TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut last_reconcile: Option<tokio::time::Instant> = None;
         let leading_since = tokio::time::Instant::now();
         let mut trimmed = false;
         loop {
@@ -475,14 +544,8 @@ impl LeaderWork {
                     }
                 }
             }
-            if let Err(err) = self.tick().await {
+            if let Err(err) = self.tick_requests().await {
                 eprintln!("prism-worker: leader work failed; retrying: {err}");
-            }
-            if last_reconcile.is_none_or(|t| t.elapsed() >= RECONCILE_EVERY) {
-                last_reconcile = Some(tokio::time::Instant::now());
-                if let Err(err) = self.reconcile().await {
-                    eprintln!("prism-worker: alert reconciliation failed; retrying: {err}");
-                }
             }
         }
     }
@@ -604,72 +667,74 @@ fn storage_failure(err: PrismError) -> String {
     "The worker could not run this request. Try again.".into()
 }
 
-/// The running leader: the campaign (when in a cluster) and the work.
+/// The running election, leader duties and this node's replica probe.
 pub struct Leader {
     stop: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    /// Whether this worker's replica can do the leader's work (`/ready`).
     pub eligible: watch::Receiver<Eligibility>,
+    pub health: Health,
 }
 
 impl Leader {
-    /// Starts campaigning for the Kubernetes Lease (or leads at once outside
-    /// a cluster) and runs the leader's work while leading. In a cluster only
-    /// while the replica can serve it (`crate::health`).
-    pub fn start(work: LeaderWork, lease: Option<LeaseConfig>) -> Result<Self, String> {
-        Self::start_probing(work, lease, crate::health::PROBE_EVERY)
+    pub fn start(work: LeaderWork, worker_url: PeerHttp) -> Self {
+        Self::start_probing(
+            work,
+            worker_url,
+            crate::health::PROBE_EVERY,
+            Timing::default(),
+        )
     }
 
-    pub fn start_probing(
+    pub(crate) fn start_probing(
         work: LeaderWork,
-        lease: Option<LeaseConfig>,
+        worker_url: PeerHttp,
         probe_every: Duration,
-    ) -> Result<Self, String> {
+        timing: Timing,
+    ) -> Self {
         let (stop, stop_rx) = watch::channel(false);
-        let mut tasks = Vec::new();
         let (eligible_tx, eligible) = watch::channel(Eligibility::Unknown);
         let probed = Arc::clone(&work.client);
-        tasks.push(tokio::spawn(crate::health::watch_replica(
-            move || {
-                let client = Arc::clone(&probed);
-                async move { client.leader_ready().await }
-            },
-            eligible_tx,
-            probe_every,
-            stop_rx.clone(),
-        )));
-        let leading_rx = match lease {
-            Some(cfg) => {
-                let client = LeaseClient::new(cfg)?;
-                let (leading_tx, leading_rx) = watch::channel(false);
-                tasks.push(tokio::spawn(campaign(
-                    client,
-                    leading_tx,
-                    eligible.clone(),
-                    stop_rx.clone(),
-                )));
-                leading_rx
-            }
-            None => {
-                eprintln!("prism-worker: not in a cluster; leading without a lease");
-                let (leading_tx, leading_rx) = watch::channel(true);
-                let mut stop_rx = stop_rx.clone();
-                tasks.push(tokio::spawn(async move {
-                    let _ = stop_rx.wait_for(|s| *s).await;
-                    leading_tx.send_replace(false);
-                }));
-                leading_rx
-            }
+        let (candidate, health) = Health::new();
+        let election = Election {
+            client: Arc::clone(&work.client),
+            cfg: Arc::clone(&work.cfg),
+            own: work.worker.clone(),
+            worker_url,
+            timing,
         };
-        tasks.push(tokio::spawn(work.run_while_leading(leading_rx)));
-        Ok(Self {
+        let mut tasks = vec![
+            tokio::spawn(crate::health::watch_replica(
+                move || {
+                    let client = Arc::clone(&probed);
+                    async move { client.leader_ready().await }
+                },
+                eligible_tx,
+                probe_every,
+                stop_rx.clone(),
+            )),
+            tokio::spawn(election.run(candidate, eligible.clone(), stop_rx.clone())),
+        ];
+        if work.cfg.refreshes_quickme(&work.worker) {
+            let client = Arc::clone(&work.client);
+            let now = Arc::clone(&work.now);
+            let quickme = crate::quickme::QuickMe::from_config(&work.cfg);
+            tasks.push(tokio::spawn(crate::quickme::run(
+                client,
+                quickme,
+                now,
+                eligible.clone(),
+                stop_rx,
+            )));
+        }
+        tasks.push(tokio::spawn(work.run_while_leading(health.clone())));
+        Self {
             stop,
             tasks,
             eligible,
-        })
+            health,
+        }
     }
 
-    /// Stops leading (releasing the lease) and waits for the tasks.
     pub async fn shutdown(self) {
         self.stop.send_replace(true);
         for task in self.tasks {
@@ -681,9 +746,8 @@ impl Leader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lease::LeaseConfig;
     use crate::t3::launch_key;
-    use crate::testutil::{FakeLeases, FakeNtfy, FakeT3, serve};
+    use crate::testutil::{FakeNtfy, FakeT3, serve};
     use rocky_prism::{AlertActionRequest, AlertFilter, sha256_hex};
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -1002,75 +1066,161 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn work_runs_only_while_this_worker_holds_the_lease() {
+    async fn mixed_mesh_fails_over_and_waits_before_preempting() {
+        use axum::{Json, Router, routing::get};
         let rig = rig().await;
-        let leases = FakeLeases::default();
-        let api = serve(leases.router()).await;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let token = dir.path().join("token");
-        std::fs::write(&token, "sa-token").expect("token");
-        let lease = LeaseConfig {
-            api,
-            namespace: "monitoring".into(),
-            name: "prism-worker-leader".into(),
-            identity: "prism-worker-0".into(),
-            token_path: token.display().to_string(),
-            ca_path: None,
-            ttl: Duration::from_secs(2),
-            renew: Duration::from_millis(150),
-            margin: Duration::from_millis(500),
+        let names = [
+            "prism-worker-0",
+            "prism-worker-1",
+            "david-server",
+            "david-mb",
+        ];
+        let mut urls = BTreeMap::new();
+        let mut listeners = Vec::new();
+        for name in names {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            urls.insert(
+                name.into(),
+                format!("http://{}/health", listener.local_addr().unwrap()),
+            );
+            listeners.push(listener);
+        }
+        let refreshes = Arc::new(AtomicI64::new(0));
+        let quickme = serve(Router::new()
+            .route("/oidc/token", axum::routing::post({
+                let refreshes = Arc::clone(&refreshes);
+                move || async move {
+                    refreshes.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"access_token":"fake-access","refresh_token":"fake-rotated","expires_in":86400}))
+                }
+            }))
+            .route("/oidc/me", get(|| async { Json(json!({"sub":"owner"})) })))
+            .await;
+        let mut cfg = (*rig.cfg).clone();
+        cfg.mesh_precedence = names.map(str::to_string).to_vec();
+        cfg.mesh_worker_health = urls;
+        cfg.quickme_refresher = "david-server".into();
+        cfg.quickme_url = quickme;
+        rig.client
+            .set_setting(
+                crate::quickme::SESSION_SETTING,
+                r#"{"refreshToken":"fake-refresh","subject":"owner"}"#,
+                NOW,
+            )
+            .await
+            .expect("QuickMe session");
+        let cfg = Arc::new(cfg);
+        let start = |name| {
+            let mut work = rig.work(name);
+            work.cfg = Arc::clone(&cfg);
+            Leader::start_probing(
+                work,
+                Arc::new(|_| None),
+                Duration::from_millis(75),
+                Timing {
+                    every: Duration::from_millis(100),
+                    stale: Duration::from_millis(500),
+                    preempt_after: Duration::from_secs(2),
+                },
+            )
         };
-        // Real time here: the leader loop stamps pushes with the clock.
-        rig.clock.store(Utc::now().timestamp(), Ordering::SeqCst);
-        rig.fire("EtcdNoLeader").await;
-        let leader = Leader::start(rig.work("prism-worker-0"), Some(lease)).expect("start");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while rig.posts().is_empty() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the leader never posted"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut leaders = Vec::new();
+        let mut servers = Vec::new();
+        let health_route = |name: &'static str, mut_health: Health| {
+            Router::new().route(
+                "/health",
+                get(move || {
+                    let health = mut_health.clone();
+                    async move { Json(health.answer(name.into())) }
+                }),
+            )
+        };
+        for (name, listener) in names.into_iter().zip(listeners) {
+            let leader = start(name);
+            let app = health_route(name, leader.health.clone());
+            servers.push(tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap()
+            }));
+            leaders.push(leader);
         }
-        assert_eq!(leases.holder().as_deref(), Some("prism-worker-0"));
-
-        leases.steal("prism-worker-1");
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        rig.fire("DNSRedundancyLost").await;
-        tokio::time::sleep(TICK + Duration::from_secs(1)).await;
-        assert_eq!(
-            rig.posts().len(),
-            1,
-            "a worker that lost the lease posts nothing"
-        );
-        assert_eq!(
-            rig.client
-                .list_alerts(AlertFilter::Open)
+        async fn leads(leader: &Leader) {
+            tokio::time::timeout(Duration::from_secs(5), leader.health.clone().leading(true))
                 .await
-                .expect("list")
-                .iter()
-                .filter(|a| a.id > 0)
-                .count(),
-            1
-        );
-        leader.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn outside_a_cluster_the_worker_always_leads() {
-        let rig = rig().await;
-        rig.clock.store(Utc::now().timestamp(), Ordering::SeqCst);
-        rig.fire("NodeNotReady").await;
-        let leader = Leader::start(rig.work("local"), None).expect("start");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while rig.posts().is_empty() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the leader never posted"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+                .expect("leader chosen")
+                .expect("election running");
         }
-        leader.shutdown().await;
+        async fn marked(client: &PrismClient, want: &str) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if client
+                        .leader_mark()
+                        .await
+                        .unwrap()
+                        .is_some_and(|mark| mark.worker == want)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("leader mark");
+        }
+        leads(&leaders[0]).await;
+        marked(&rig.client, names[0]).await;
+        for leader in &leaders[1..] {
+            assert!(!leader.health.answer(String::new()).leading);
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while refreshes.load(Ordering::SeqCst) != 1 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a follower refreshes independently");
+
+        let old_server = servers.remove(0);
+        old_server.abort();
+        let _ = old_server.await;
+        leaders.remove(0).shutdown().await;
+        leads(&leaders[0]).await;
+        marked(&rig.client, names[1]).await;
+        assert!(
+            leaders[1..]
+                .iter()
+                .all(|l| !l.health.answer(String::new()).leading)
+        );
+
+        let endpoint = cfg.mesh_worker_health[names[0]]
+            .parse::<reqwest::Url>()
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", endpoint.port().unwrap()))
+            .await
+            .expect("restart worker 0");
+        let returned = start(names[0]);
+        let app = health_route(names[0], returned.health.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!returned.health.answer(names[0].into()).leading);
+        assert!(leaders[0].health.answer(names[1].into()).leading);
+        leads(&returned).await;
+        marked(&rig.client, names[0]).await;
+        assert!(
+            leaders
+                .iter()
+                .all(|l| !l.health.answer(String::new()).leading)
+        );
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+        returned.shutdown().await;
+        server.abort();
+        servers.remove(0).abort();
+        leaders.remove(0).shutdown().await;
+        leads(&leaders[0]).await;
+        marked(&rig.client, names[2]).await;
+        assert!(!leaders[1].health.answer(names[3].into()).leading);
+        for leader in leaders {
+            leader.shutdown().await;
+        }
     }
 
     #[tokio::test]
@@ -1078,7 +1228,9 @@ mod tests {
         let rig = rig().await;
         rig.clock.store(Utc::now().timestamp(), Ordering::SeqCst);
         rig.t3.stalled.store(true, Ordering::SeqCst);
-        let leader = Leader::start(rig.work("local"), None).expect("start");
+        let mut work = rig.work("local");
+        Arc::make_mut(&mut work.cfg).mesh_precedence = vec!["local".into()];
+        let leader = Leader::start(work, Arc::new(|_| None));
         // Let the first scan reach the stalled T3, then an alert fires.
         tokio::time::sleep(Duration::from_millis(500)).await;
         rig.fire("NodeNotReady").await;
@@ -1094,35 +1246,155 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconciliation_asks_alertmanager() {
-        use axum::{Json, Router, routing::get};
+    async fn polling_and_webhooks_share_episodes_and_restarts_do_not_end_alerts() {
+        use axum::{Json, Router, extract::OriginalUri, routing::get};
+        use std::sync::Mutex;
         let mut rig = rig().await;
-        let am = serve(
-            Router::new()
-                .route(
-                    "/api/v2/status",
-                    get(|| async { Json(json!({"uptime": "2026-11-01T00:00:00Z"})) }),
-                )
-                .route("/api/v2/alerts", get(|| async { Json(json!([])) })),
-        )
-        .await;
-        let mut cfg = (*rig.cfg).clone();
-        cfg.alertmanager_url = am;
-        rig.cfg = Arc::new(cfg);
+        let make_alert = |name| {
+            json!({
+                "labels": {"alertname": name, "severity": "critical"},
+                "annotations": {"summary": "test alert"},
+                "startsAt": "2026-11-21T10:00:00+00:00",
+                "endsAt": "2026-11-21T10:05:00Z",
+                "status": {"state": "active"},
+            })
+        };
+        let active = Arc::new(Mutex::new(vec![
+            make_alert("Pulled"),
+            make_alert("WebhookFirst"),
+        ]));
+        let uptime = Arc::new(Mutex::new("2026-11-01T00:00:00Z".to_string()));
+        let am =
+            serve(
+                Router::new()
+                    .route(
+                        "/api/v2/status",
+                        get({
+                            let uptime = Arc::clone(&uptime);
+                            move || async move {
+                                Json(json!({"uptime": uptime.lock().unwrap().as_str()}))
+                            }
+                        }),
+                    )
+                    .route(
+                        "/api/v2/alerts",
+                        get({
+                            let active = Arc::clone(&active);
+                            move |OriginalUri(uri): OriginalUri| async move {
+                                assert_eq!(
+                                    uri.query(),
+                                    Some("active=true&silenced=false&inhibited=false")
+                                );
+                                Json(active.lock().unwrap().clone())
+                            }
+                        }),
+                    ),
+            )
+            .await;
+        Arc::make_mut(&mut rig.cfg).alertmanager_url = am;
         let work = rig.work("prism-worker-0");
-        rig.fire("NodeNotReady").await;
-        work.reconcile().await.expect("mark missing");
-        rig.clock.fetch_add(600, Ordering::SeqCst);
-        work.reconcile().await.expect("end");
+        rig.fire("WebhookFirst").await;
+        work.reconcile().await.expect("initial pull");
+        work.tick_alerts().await.expect("number and push");
+        let alerts = rig
+            .client
+            .list_alerts(AlertFilter::Open)
+            .await
+            .expect("list");
+        assert_eq!(alerts.len(), 2);
+        assert!(alerts.iter().all(|a| a.id > 0));
+        assert_eq!(rig.posts().len(), 2);
+        async fn pulled_payload(client: &PrismClient) -> String {
+            client
+                .alert_rows()
+                .await
+                .expect("rows")
+                .into_iter()
+                .find(|row| row.alert().name() == "Pulled")
+                .expect("pulled episode")
+                .payload
+        }
+        let before = pulled_payload(&rig.client).await;
+        active.lock().unwrap()[0]["endsAt"] = json!("2026-11-21T10:10:00Z");
+        work.reconcile().await.expect("repeat pull");
+        assert_eq!(pulled_payload(&rig.client).await, before);
+        rig.fire("Pulled").await;
+        work.tick_alerts().await.expect("skip duplicate pushes");
         assert_eq!(
             rig.client
                 .list_alerts(AlertFilter::All)
                 .await
-                .expect("list")[0]
-                .state,
+                .expect("list")
+                .len(),
+            2
+        );
+        assert_eq!(rig.posts().len(), 2);
+
+        let previous = std::mem::take(&mut *active.lock().unwrap());
+        *uptime.lock().unwrap() = chrono::DateTime::from_timestamp(NOW, 0)
+            .unwrap()
+            .to_rfc3339();
+        work.reconcile().await.expect("mark missing during restart");
+        rig.clock.fetch_add(600, Ordering::SeqCst);
+        work.reconcile().await.expect("restart still untrusted");
+        assert_eq!(
+            rig.client
+                .list_alerts(AlertFilter::Open)
+                .await
+                .expect("open")
+                .len(),
+            2
+        );
+        let mut repopulated = previous.clone();
+        repopulated[0]["startsAt"] = json!("2026-11-21T10:06:00Z");
+        *active.lock().unwrap() = repopulated;
+        work.reconcile()
+            .await
+            .expect("untrusted restart repopulates");
+        assert_eq!(
+            rig.client
+                .list_alerts(AlertFilter::All)
+                .await
+                .expect("list")
+                .len(),
+            2,
+            "a repost during an Alertmanager restart keeps its existing open episode"
+        );
+        *active.lock().unwrap() = previous;
+        work.reconcile().await.expect("alerts reappear");
+        rig.clock.fetch_add(3600, Ordering::SeqCst);
+        active.lock().unwrap().remove(0);
+        work.reconcile().await.expect("mark missing after expiry");
+        assert_eq!(
+            rig.client
+                .list_alerts(AlertFilter::Open)
+                .await
+                .expect("grace")
+                .len(),
+            2
+        );
+        rig.clock.fetch_add(600, Ordering::SeqCst);
+        work.reconcile().await.expect("end expired");
+        work.tick_alerts().await.expect("push the end");
+        let rows = rig
+            .client
+            .list_alerts(AlertFilter::All)
+            .await
+            .expect("list");
+        assert_eq!(
+            rows.iter().find(|r| r.name == "Pulled").unwrap().state,
             "gone"
         );
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.name == "WebhookFirst")
+                .unwrap()
+                .state,
+            "open"
+        );
+        assert_eq!(rig.posts().len(), 3);
     }
+
     /// The workers are gone: the phone runs its own requests in T3 with its
     /// own session, the config the leader published and the leader's code,
     /// and no worker runs them again once it is back.
