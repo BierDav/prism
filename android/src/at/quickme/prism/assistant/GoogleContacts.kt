@@ -62,7 +62,7 @@ internal object GoogleContacts {
 
     /** One contact as Google has it now (with its etag). */
     suspend fun get(c: Context, id: String): JsonObject = try {
-        Json.parseToJsonElement(Http.get("${GooglePeople.BASE}/people/$id?personFields=${GooglePeople.FIELDS}", headers(c))).jsonObject
+        Json.parseToJsonElement(Http.get("${GooglePeople.BASE}/people/$id?personFields=${GooglePeople.FIELDS}&sources=READ_SOURCE_TYPE_CONTACT", headers(c))).jsonObject
     } catch (e: HttpException) {
         throw said(e)
     }

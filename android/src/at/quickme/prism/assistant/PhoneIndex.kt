@@ -58,8 +58,13 @@ internal object PhoneIndex {
     /** Reads again in the background what is old. */
     fun refresh(c: Context) {
         val app = c.applicationContext
-        people(app)
-        if (System.currentTimeMillis() - (people?.second ?: 0L) > PEOPLE_MS) once(readingPeople) { readPeople(app) }
+        // The file is read here too, off the caller's thread (the overlay opening on the main one).
+        if (people == null || System.currentTimeMillis() - (people?.second ?: 0L) > PEOPLE_MS) {
+            once(readingPeople) {
+                kept(app)
+                if (System.currentTimeMillis() - (people?.second ?: 0L) > PEOPLE_MS) readPeople(app)
+            }
+        }
         if (roomsAge(app) > ROOMS_MS) once(readingRooms) { readRooms(app) }
         if ((agents?.age() ?: Long.MAX_VALUE) > AGENTS_MS) once(readingAgents) { readAgents(app) }
     }
@@ -92,9 +97,12 @@ internal object PhoneIndex {
     }
 
     /** The contacts as last read (from the file after a restart); none before the first read. Never waits for Google. */
-    fun people(c: Context): List<Lookup.Person> {
+    fun people(c: Context): List<Lookup.Person> = kept(c).orEmpty()
+
+    /** The contacts as last read, or null when they never were. */
+    private fun kept(c: Context): List<Lookup.Person>? {
         people?.let { return it.first }
-        val kept = GoogleContacts.kept(c.applicationContext) ?: return emptyList()
+        val kept = GoogleContacts.kept(c.applicationContext) ?: return null
         return GooglePeople.people(kept.first).also { people = it to kept.second }
     }
 
@@ -162,21 +170,30 @@ internal object PhoneIndex {
         return list
     }
 
+    /** When the assistant last changed a contact: a read begun before that is stale when it ends. */
+    @Volatile private var changedAt = 0L
+
     /** The owner's Google Contacts, starred ones first (GoogleContacts.kt), read now and kept. */
     private suspend fun readPeople(c: Context): List<Lookup.Person> {
-        val started = SystemClock.elapsedRealtime()
+        val started = System.currentTimeMillis()
         val list = GooglePeople.people(GoogleContacts.read(c))
-        people = list to System.currentTimeMillis()
-        Log.i(TAG, "${list.size} Google contacts read in ${SystemClock.elapsedRealtime() - started}ms")
+        // Older than a change made meanwhile: kept, but read again at the next refresh.
+        people = list to if (changedAt >= started) 0L else System.currentTimeMillis()
+        Log.i(TAG, "${list.size} Google contacts read in ${System.currentTimeMillis() - started}ms")
         return list
     }
 
-    /** The contacts as kept, else read from Google now; Google's error says why when it can't. */
-    suspend fun peopleNow(c: Context): List<Lookup.Person> = people(c).ifEmpty { readPeople(c.applicationContext) }
+    /** The contacts as kept, else read from Google now (at most 15 s); Google's error says why when it can't. */
+    suspend fun peopleNow(c: Context): List<Lookup.Person> =
+        kept(c.applicationContext) ?: withTimeoutOrNull(15_000) { readPeople(c.applicationContext) }
+            ?: throw IllegalStateException("Google Contacts didn't answer in time; try again in a moment")
 
-    /** A contact was changed: read them all again soon. */
-    fun peopleChanged(c: Context) {
-        people = people?.let { it.first to 0L }
+    /** The assistant changed or added [changed] (as Google answered): in use at once, all read again soon. */
+    fun peopleChanged(c: Context, changed: Lookup.Person?) {
+        changedAt = System.currentTimeMillis()
+        val now = people?.first.orEmpty()
+        val list = if (changed == null) now else listOf(changed).plus(now.filter { it.resource != changed.resource })
+        people = list to 0L
         refresh(c)
     }
 }

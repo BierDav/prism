@@ -107,6 +107,8 @@ object GooglePeople {
         removeNicknames: List<String> = emptyList(),
         addPhone: String? = null,
         addEmail: String? = null,
+        removePhone: String? = null,
+        removeEmail: String? = null,
     ): Change? {
         val body = LinkedHashMap<String, JsonElement>()
         fun values(key: String) = p.list(key)
@@ -121,14 +123,19 @@ object GooglePeople {
             }
         }
         if (changed) body["nicknames"] = JsonArray(nicks)
+        // Numbers and addresses: removed, then added; the field goes in whole (empty too) when it changed.
+        var numbers = values("phoneNumbers")
+        removePhone?.trim()?.takeIf { it.isNotEmpty() }?.let { gone -> numbers = numbers.filterNot { PhoneNumbers.same(it.str("value"), gone) } }
         addPhone?.trim()?.takeIf { it.isNotEmpty() }?.let { phone ->
-            val numbers = values("phoneNumbers")
-            if (numbers.none { PhoneNumbers.same(it.str("value"), phone) }) body["phoneNumbers"] = JsonArray(numbers + buildJsonObject { put("value", phone) })
+            if (numbers.none { PhoneNumbers.same(it.str("value"), phone) }) numbers = numbers + buildJsonObject { put("value", phone) }
         }
+        if (numbers != values("phoneNumbers")) body["phoneNumbers"] = JsonArray(numbers)
+        var emails = values("emailAddresses")
+        removeEmail?.trim()?.takeIf { it.isNotEmpty() }?.let { gone -> emails = emails.filterNot { it.str("value").equals(gone, ignoreCase = true) } }
         addEmail?.trim()?.takeIf { it.isNotEmpty() }?.let { email ->
-            val emails = values("emailAddresses")
-            if (emails.none { it.str("value").equals(email, ignoreCase = true) }) body["emailAddresses"] = JsonArray(emails + buildJsonObject { put("value", email) })
+            if (emails.none { it.str("value").equals(email, ignoreCase = true) }) emails = emails + buildJsonObject { put("value", email) }
         }
+        if (emails != values("emailAddresses")) body["emailAddresses"] = JsonArray(emails)
         if (body.isEmpty()) return null
         val fields = body.keys.joinToString(",")
         body["etag"] = JsonPrimitive(p.str("etag"))

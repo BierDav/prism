@@ -67,6 +67,9 @@ internal fun googlePeopleChecks() {
     val phone = GooglePeople.change(first, addPhone = "+43 699 1", addEmail = "a@b.c")
     check(phone?.fields == "phoneNumbers,emailAddresses", "a number and an address: ${phone?.fields}")
     check(Json.parseToJsonElement(phone!!.body.toString()) is JsonObject, "a JSON body")
+    val gone = GooglePeople.change(first, removePhone = "0660 1234567", removeEmail = "ALEX@example.com")
+    check(gone?.fields == "phoneNumbers,emailAddresses" && gone.body["phoneNumbers"]!!.jsonArray.isEmpty() && gone.body["emailAddresses"]!!.jsonArray.isEmpty(), "removing the last number and address sends them empty: ${gone?.body}")
+    check(GooglePeople.change(first, removePhone = "+43 1 999") == null, "removing a number it hasn't: nothing")
 
     check(failed == 0, "google people: all passed")
     if (failed > 0) error("$failed google people checks failed")
