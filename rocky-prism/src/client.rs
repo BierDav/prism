@@ -49,7 +49,7 @@ enum First<'a> {
     Join(&'a str),
 }
 
-const PLACEMENT_FRESH_REPORT_SECS: i64 = 3 * 60;
+const PLACEMENT_FRESH_REPORT_SECS: i64 = 15 * 60;
 /// How often an account with unchanged usage gets a new burn-rate sample.
 const PLACEMENT_SAMPLE_EVERY_SECS: i64 = 5 * 60;
 const PLACEMENT_DAY_REPORT_SECS: i64 = 24 * 60 * 60;
@@ -2978,8 +2978,8 @@ struct HostReport {
 }
 
 /// How often an unchanged host report refreshes its `seen_at`. Reports count
-/// as fresh for PLACEMENT_FRESH_REPORT_SECS (3 minutes).
-const HOST_SEEN_REFRESH_SECS: i64 = 60;
+/// as fresh for PLACEMENT_FRESH_REPORT_SECS (15 minutes).
+const HOST_SEEN_REFRESH_SECS: i64 = 10 * 60;
 /// Move acknowledgements stored per write transaction: two statements each,
 /// well inside Rocky's 256 statements and its 5-second write timeout.
 const MOVE_ACKS_PER_WRITE: usize = 64;
@@ -3432,21 +3432,22 @@ mod tests {
         let first = host_rows(&client).await;
         assert_eq!(first.len(), 1);
 
-        // Within a minute: nothing is written.
+        // Within HOST_SEEN_REFRESH_SECS (10 minutes): nothing is written.
         client
-            .sync_placement("host-a".into(), req.clone(), NOW + 30)
+            .sync_placement("host-a".into(), req.clone(), NOW + 300)
             .await
             .expect("same report");
         assert_eq!(host_rows(&client).await, first);
 
-        // After a minute: seen_at moves, the row stays.
+        // After HOST_SEEN_REFRESH_SECS: seen_at moves, the row stays.
+        let refresh_at = NOW + HOST_SEEN_REFRESH_SECS;
         client
-            .sync_placement("host-a".into(), req.clone(), NOW + 60)
+            .sync_placement("host-a".into(), req.clone(), refresh_at)
             .await
             .expect("refresh");
         assert_eq!(
             host_rows(&client).await,
-            vec![(first[0].0.clone(), NOW + 60)]
+            vec![(first[0].0.clone(), refresh_at)]
         );
         // The threads still belong to the report, so they count as running.
         let fresh = client.hosts_since(NOW).await.expect("hosts");
@@ -3460,12 +3461,12 @@ mod tests {
         let mut catalog = req.clone();
         catalog.models[0].label = "New model label".into();
         client
-            .sync_placement("host-a".into(), catalog, NOW + 65)
+            .sync_placement("host-a".into(), catalog, refresh_at + 5)
             .await
             .expect("catalog change");
         assert_eq!(
             host_rows(&client).await,
-            vec![(first[0].0.clone(), NOW + 65)]
+            vec![(first[0].0.clone(), refresh_at + 5)]
         );
         let fresh = client.hosts_since(NOW).await.expect("new catalog");
         assert_eq!(fresh[0].models[0].label, "New model label");
