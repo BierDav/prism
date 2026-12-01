@@ -127,7 +127,16 @@ pub fn environment_from_link(link: &str) -> String {
 /// Every T3 Prism reaches: each machine it has a session with, and each
 /// reachable environment those link.
 pub async fn sources(t3: &T3Hub) -> Vec<SourceThreads> {
-    let direct = t3.direct_machines().await;
+    sources_except(t3, &BTreeSet::new()).await
+}
+
+async fn sources_except(t3: &T3Hub, owned: &BTreeSet<String>) -> Vec<SourceThreads> {
+    let direct: Vec<_> = t3
+        .direct_machines()
+        .await
+        .into_iter()
+        .filter(|machine| !owned.contains(machine))
+        .collect();
     let mut out: Vec<SourceThreads> = direct
         .iter()
         .map(|m| SourceThreads {
@@ -140,7 +149,9 @@ pub async fn sources(t3: &T3Hub) -> Vec<SourceThreads> {
     for m in &direct {
         if let Ok(links) = t3.environment_links(m).await {
             for link in links {
-                if link.environment_id.is_empty()
+                let host = t3.link_host(&link.label);
+                if owned.contains(&host)
+                    || link.environment_id.is_empty()
                     || !seen_envs.insert(link.environment_id.clone())
                     || (!link.status.is_empty() && link.status != "reachable")
                 {
@@ -148,7 +159,7 @@ pub async fn sources(t3: &T3Hub) -> Vec<SourceThreads> {
                 }
                 out.push(SourceThreads {
                     client: m.clone(),
-                    host: t3.link_host(&link.label),
+                    host,
                     via: link.environment_id,
                     threads: None,
                 });
@@ -197,7 +208,26 @@ async fn list(
 
 /// The active threads on every T3 Prism reaches.
 pub async fn list_active(t3: &T3Hub) -> Vec<SourceThreads> {
-    let mut out = sources(t3).await;
+    list_active_sources(t3, sources(t3).await).await
+}
+
+pub(crate) async fn list_active_except(t3: &T3Hub, owned: &BTreeSet<String>) -> Vec<SourceThreads> {
+    list_active_sources(t3, sources_except(t3, owned).await).await
+}
+
+pub(crate) async fn list_active_on(t3: &T3Hub, machine: &str) -> Vec<SourceThreads> {
+    list_active_sources(
+        t3,
+        vec![SourceThreads {
+            client: machine.into(),
+            host: machine.into(),
+            ..SourceThreads::default()
+        }],
+    )
+    .await
+}
+
+async fn list_active_sources(t3: &T3Hub, mut out: Vec<SourceThreads>) -> Vec<SourceThreads> {
     for src in &mut out {
         src.threads = list(t3, src, &ACTIVE_STATUSES, None).await;
     }
@@ -279,13 +309,17 @@ pub async fn track_thread_finishes(
 
     // Watched threads no longer active on a T3 that answered: their turn ended.
     for row in rows.values() {
+        let (source, via) = t3.thread_route(&row.host, &row.client, &row.via);
         if row.state != THREAD_ACTIVE
             || active.contains(&row.thread_id)
-            || !covered.contains(&format!("{}\x00{}", row.client, row.via))
+            || !covered.contains(&format!("{source}\x00{via}"))
         {
             continue;
         }
-        conclude(client, t3, row.clone(), false, now).await?;
+        let mut row = row.clone();
+        row.client = source.into();
+        row.via = via.into();
+        conclude(client, t3, row, false, now).await?;
     }
 
     // Turns that started and ended between two scans.

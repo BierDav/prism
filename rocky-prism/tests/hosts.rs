@@ -265,6 +265,7 @@ async fn requests_for_a_registered_host_are_written_claimed_by_it() {
         dns_name: "david-mb.netbird.cloud".into(),
         registered_at: NOW,
         runs_requests: true,
+        ..HostEntry::default()
     };
     assert!(client.register_host(&entry, NOW).await.expect("register"));
     let bad = HostEntry {

@@ -764,10 +764,11 @@ settings are environment variables:
 | `PRISM_HOST_ADVERTISE` | The contact's address (default `tcp://<NetBird address>:<port>`, an address so no peer depends on NetBird's DNS). |
 | `PRISM_HOST_HEALTH_BIND` | Where it serves `GET /health` (default: this host's NetBird address and `127.0.0.1`, port 7412; a comma-separated list; a wildcard such as `0.0.0.0:7412` only when set here, with a warning; P10 step 3 puts the host API on this port). |
 | `PRISM_HOST_HEALTH_URL` | The health URL it registers for others to probe (default `http://<NetBird address>:7412/health`; the `<machine>.netbird.cloud` name is registered beside it for people to read only). |
-| `PRISM_HOST_CLUSTER_URL` | The cluster it probes (default `https://prism.quickme.at`). |
 | `PRISM_HOST_T3_ORIGIN` | This host's T3 (default `http://127.0.0.1:3773`). |
-| `PRISM_HOST_T3_TOKEN(_FILE)` | A full-access T3 MCP session: launches, follow-ups, stops, questions. |
-| `PRISM_HOST_T3_CLIENT_TOKEN(_FILE)`, `PRISM_HOST_T3_ENVIRONMENT` | A T3 client API session and its environment ID, for approvals. |
+| `PRISM_HOST_T3_TOKEN(_FILE)` | A full-access T3 MCP session: launches, follow-ups, stops, alert fixes, questions, and local T3 scans. |
+| `PRISM_HOST_T3_TOKEN_EXPIRES_AT` | Optional Unix expiry timestamp for the host's MCP credential, for expiry reminders. |
+| `PRISM_HOST_T3_CLIENT_TOKEN(_FILE)`, `PRISM_HOST_T3_ENVIRONMENT` | A T3 client API session and its environment ID, for scanning and answering approvals. |
+| `PRISM_HOST_T3_CLIENT_TOKEN_EXPIRES_AT` | Optional Unix expiry timestamp for the host's client credential, for expiry reminders. |
 | `PRISM_HOST_COMPACT_PERCENT`, `PRISM_HOST_RETENTION_BYTES`, `PRISM_HOST_RETENTION_HANDLES` | When the replica counts as under retention pressure: its files at 75% (default) of 64 MiB (default; 65,536 handles), Rocky's limits. |
 | `PRISM_ROCKY_STATUS_EVERY` | As for a worker ("Rocky's own status"). |
 
@@ -836,31 +837,36 @@ unlinked by the leader at once.
 
 ### Requests for a host: `host:<machine>`
 
-A request addressed to a registered host that is live to the writer (it
-runs requests and answered the writer's probe) is written already claimed
-as `host:<machine>`, with `claimed_at` equal to `requested_at`. A writer
-that can't tell (it never probed the host) writes it unclaimed, for the
-leader, as before the mesh. Pre-claimed are:
+A request addressed to a registered host is written already claimed as
+`host:<machine>`, with `claimed_at` equal to `requested_at`. Pre-claimed are:
 
-- a new agent whose target is the host's name or one of its aliases (any
+- a new agent whose target is a live host's name or one of its aliases (any
   case, with or without `@`), unless its project is `auto`: picking the
-  project takes the workers' text generation, so that request stays the
-  leader's;
-- a follow-up or stop for an agent whose T3 is a registered host.
+  machine or project takes the workers' text generation, so that request
+  stays the leader's and the leader hands it off by rewriting the claim to
+  `host:<machine>` once chosen;
+- a follow-up or stop for an agent whose T3 is a live registered host;
+- an approval answer for an approval whose machine has a registered host
+  with `scans_approvals`;
+- a question answer for a question whose machine has a registered host with
+  `scans_t3`;
+- an alert fix whose execution host (the alert's `machine`, else
+  `cluster_machine`, or an `ssh_runners` host for machines without T3) is a
+  registered host with `scans_t3` and `runs_requests`.
 
-Every two seconds the host runs the requests it holds, oldest first: new
-agents, then follow-ups and stops. It acknowledges each as it picks it up
-(`claimed_at` moves past `requested_at`), then runs it with the leader's
-code and the published config, with only its own T3 reachable, through its
-MCP session. One it acknowledged and never finished (it crashed, or the run
-failed) it runs again once the acknowledgement is older than the claim
-timeout (five minutes), acknowledging it afresh; after six failed retries
+Every two seconds the host runs the requests it holds, oldest first:
+approval and question answers, alert fixes, new agents, then follow-ups and
+stops. It acknowledges each as it picks it up (`claimed_at` moves past
+`requested_at`), then runs it with the leader's code and the published
+config, with only its own T3 reachable, through its local sessions. One it
+acknowledged and never finished (it crashed, or the run failed) it runs
+again once the acknowledgement is older than the claim timeout (five
+minutes), acknowledging it afresh; after six failed retries
 (`HOST_RUN_RETRIES`) it finishes the request as failed with the error so it
-stops rewriting every five minutes. The same retry rule applies to its own
-claims of answers to approvals and questions. A host without
-`PRISM_HOST_T3_TOKEN` registers as running no requests, so nothing is
-claimed for it. The request loop runs in a task of its own, apart from
-`/health`, the cluster probe, the registration and the check.
+stops rewriting every five minutes. A host without `PRISM_HOST_T3_TOKEN`
+registers as running no requests, so nothing is claimed for it. The request
+loop runs in a task of its own, apart from `/health`, the local scans, the
+registration and the check.
 
 The leader's ordinary claims skip `host:` as they skip `device:`. Two
 things take one over:
@@ -904,41 +910,34 @@ pending push is posted (they wait in the replica) and the check isn't
 raised. The code is written against "the leader", so it moves with the role
 when P10 step 5 moves the leader into the mesh.
 
-### While the cluster is away
+### Local T3 scans
 
-The host probes `<cluster>/health` every 15 seconds (`Handover` in
-`worker/src/host.rs`, the one place to change once the leader role moves off
-the cluster). The cluster counts as away after three failed probes in a row,
-and back after three answers in a row.
+Every 30 seconds, whether the cluster is reachable or not, each `prism host`
+scans its own T3: approvals (with its client session), agents' questions,
+finished threads, active agents whose T3 is this machine, its machine and
+project catalogue, local credential expiry reminders, and pruning after 7
+days. Scans write to Rocky only on change, keeping idle history growth near
+zero.
 
-From the moment the cluster is away, the host runs the leader's T3 scans for
-its own T3 only, every 30 seconds: approvals (with the client session), the
-agents' questions, the agents whose T3 is this machine, and the owner's
-answers to approvals and questions on its T3 (claimed as `host:<machine>`
-with the leader's guard; T3 takes each answer once). It leaves other
-machines' alone. It hands the scans back only once the cluster is back and
-it has synced with the leader since it took over. The leader's mark
-(`prism.leader`: worker, node, since) is written only when a replica takes
-the role from another, never refreshed. The host counts the leader as back only after proof it received data from the
-leader's node since the takeover: either the leader mark is newer than its
-takeover, or Rocky's own per-peer status shows a receipt from the leader's node
-since the takeover. Without that proof it keeps scanning.
-
-Alert numbering, reconciliation and the machines catalogue stay the
-leader's. Only the leader posts to ntfy: the host's pusher writes each push
-it makes as a pending-push row in the replica (`prism.push.pending.<key>` in
-`settings`), with the cluster up or not. The leader posts each one once it
-sees it, if what it announces still holds (an approval or question still
-open, an agent not done, at most a day old; an event such as "agent
-finished" at most an hour old), and drops the row. It records the key
-**before** it posts, so a crash or a failover between the two loses that
-push rather than posting it twice, and it never posts a key recorded
-already. A post ntfy refuses stays pending and is retried with time-based exponential
-backoff (5 seconds up to 5 minutes) without holding up the others; it is
-dropped after an hour of failures (or once its condition is no longer current)
-with a log line. Retry state lives in the leader's memory. If the leader
-restarts or fails over during backoff, the next leader sees the recorded key
-and drops the pending push. This preserves at-most-once delivery.
+The leader stops scanning any T3 host that has an available `prism host`
+registered (`scans_t3` / `scans_approvals`), and continues scanning only
+legacy T3 hosts without one during the rollout. Alert numbering and
+reconciliation stay the leader's. Only the leader posts to ntfy: the host's
+pusher writes each push it makes as a pending-push row in the replica
+(`prism.push.pending.<key>` in `settings`), with the cluster up or not. The
+leader posts each one once it sees it, if what it announces still holds (an
+approval or question still open, an agent not done, at most a day old; an
+event such as "agent finished" at most an hour old), and drops the row. It
+records the key **before** it posts, so a crash or a failover between the
+two loses that push rather than posting it twice, and it never posts a key
+recorded already. A post ntfy refuses stays pending and is retried with
+time-based exponential backoff (5 seconds up to 5 minutes) without holding up
+the others; it is dropped after an hour of failures (or once its condition
+is no longer current) with a log line. Retry state lives in the leader's
+memory. If the leader restarts or fails over during backoff, the next leader
+sees the recorded key and drops the pending push. This preserves at-most-once
+delivery. So "Agent started", `agent.finished` and `thread.finished` for a
+host's T3 arrive whether the cluster was up or came back later.
 
 ### Its own health: `prism-host-replica`
 

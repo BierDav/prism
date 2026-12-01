@@ -148,7 +148,8 @@ pub async fn scan_listed_questions(
         .await
         .map_err(|e| e.to_string())?;
     for q in open {
-        let src_key = format!("{}\x00{}", q.client, q.via);
+        let (source, via) = t3.thread_route(&q.host, &q.client, &q.via);
+        let src_key = format!("{source}\x00{via}");
         if covered_sources.contains(&src_key)
             && !seen_questions.contains(&q.question_id)
             && !unread_threads.contains(&q.thread_id)
@@ -200,6 +201,23 @@ pub async fn run_question_answers(
         .await
         .map_err(|e| e.to_string())?;
     for item in items {
+        if item.claimed_by.is_none()
+            && let Some(host) = client
+                .question_answer_host(&item.question_id)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            client
+                .handoff_unclaimed(
+                    rocky_prism::RequestTable::QuestionAnswers,
+                    &item.request_id,
+                    &host.machine,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+
         if !client
             .claim_question_answer(&item.request_id, worker, now, now - claim_timeout)
             .await
@@ -284,10 +302,11 @@ pub async fn process_question_answer(
         } => message.clone(),
         _ => format!("T3 on {place} does not answer. Try again, or answer in T3."),
     };
+    let (source, via) = t3.thread_route(&q.host, &q.client, &q.via);
     let listed = t3
         .call(
-            &q.client,
-            &q.via,
+            source,
+            via,
             "t3_pending_request",
             json!({"action": "list", "threadId": q.thread_id}),
         )
@@ -302,8 +321,8 @@ pub async fn process_question_answer(
     }
     if let Err(err) = t3
         .call(
-            &q.client,
-            &q.via,
+            source,
+            via,
             "t3_pending_request",
             json!({
                 "action": "respond",

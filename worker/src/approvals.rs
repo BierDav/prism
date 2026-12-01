@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-const APPROVAL_NAMESPACE: &str = "approval@prism.quickme.at";
+pub(crate) const APPROVAL_NAMESPACE: &str = "approval@prism.quickme.at";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalOption {
@@ -440,11 +440,20 @@ pub async fn register_t3_client_session(
 
 /// Scans every unexpired T3 client session for pending approvals.
 pub async fn scan_approvals(client: &PrismClient, pusher: &Pusher, now: i64) -> Result<(), String> {
+    scan_approvals_except(client, pusher, now, &BTreeSet::new()).await
+}
+
+pub(crate) async fn scan_approvals_except(
+    client: &PrismClient,
+    pusher: &Pusher,
+    now: i64,
+    owned: &BTreeSet<String>,
+) -> Result<(), String> {
     let sessions = client
         .list_t3_client_sessions(now)
         .await
         .map_err(|e| e.to_string())?;
-    for session in sessions {
+    for session in sessions.into_iter().filter(|s| !owned.contains(&s.machine)) {
         if let Err(err) = scan_one_session(client, pusher, &session, now).await {
             eprintln!(
                 "prism-worker: approval scan failed for {}: {err}",
@@ -456,7 +465,7 @@ pub async fn scan_approvals(client: &PrismClient, pusher: &Pusher, now: i64) -> 
 }
 
 /// Scans one T3 client session for approvals: a `prism host` scans its own
-/// T3 with its own session while the cluster is away.
+/// T3 with its own session.
 pub async fn scan_session(
     client: &PrismClient,
     pusher: &Pusher,
@@ -574,6 +583,23 @@ pub async fn run_approval_answers(
         .await
         .map_err(|e| e.to_string())?;
     for item in items {
+        if item.claimed_by.is_none()
+            && let Some(host) = client
+                .approval_answer_host(&item.approval_id)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            client
+                .handoff_unclaimed(
+                    rocky_prism::RequestTable::ApprovalAnswers,
+                    &item.request_id,
+                    &host.machine,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+
         if !client
             .claim_approval_answer(&item.request_id, worker, now, now - claim_timeout)
             .await
@@ -862,7 +888,7 @@ fn write_ssh_string(buf: &mut Vec<u8>, data: &[u8]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Made with OpenSSH: `ssh-keygen -Y sign -n approval@prism.quickme.at -f <key> msg`.
@@ -985,7 +1011,7 @@ pMZ7xb55wXBX9xiwAX8SsvOGQ5CPFK5e709uzUNI0CAG3vTXsM
         }
     }
 
-    mod mock_t3 {
+    pub(crate) mod mock_t3 {
         use axum::{
             Router,
             extract::{
@@ -1013,7 +1039,11 @@ pMZ7xb55wXBX9xiwAX8SsvOGQ5CPFK5e709uzUNI0CAG3vTXsM
         }
 
         pub async fn start(t3: T3) -> String {
-            let app = Router::new()
+            crate::testutil::serve(router(t3)).await
+        }
+
+        pub fn router(t3: T3) -> Router {
+            Router::new()
                 .route("/.well-known/t3/environment", get(|h: HeaderMap| async move {
                     if !authed(&h) { return (axum::http::StatusCode::UNAUTHORIZED, "").into_response(); }
                     r#"{"environmentId":"env","label":"david-server"}"#.into_response()
@@ -1043,11 +1073,7 @@ pMZ7xb55wXBX9xiwAX8SsvOGQ5CPFK5e709uzUNI0CAG3vTXsM
                         }
                     }) as Response
                 }))
-                .with_state(t3);
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            format!("http://{addr}")
+                .with_state(t3)
         }
     }
 

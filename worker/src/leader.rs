@@ -44,6 +44,7 @@ pub struct LeaderWork {
     pub http: reqwest::Client,
     pub now: Clock,
     pub usage: Option<Arc<crate::usage::UsageSource>>,
+    agent_watcher: crate::agents::AgentWatcher,
 }
 
 impl LeaderWork {
@@ -66,6 +67,7 @@ impl LeaderWork {
             worker,
             now: Arc::new(|| Utc::now().timestamp()),
             usage: None,
+            agent_watcher: Default::default(),
         }
     }
 
@@ -82,8 +84,7 @@ impl LeaderWork {
         }
         self.publish_device_config(now).await;
         // The hosts' mesh: mark that this worker leads (written only when
-        // the mark names another worker, never as a heartbeat; a host hands
-        // the T3 scans back once it has synced with the leader it names),
+        // the mark names another worker, never as a heartbeat),
         // take back what down hosts hold, and raise each host's check while
         // requests wait for it.
         if let Err(err) = self.client.mark_leader(&self.worker, now).await {
@@ -236,48 +237,97 @@ impl LeaderWork {
             .map_err(|e| e.to_string())
     }
 
-    /// Periodic Phase 3 scans (agents, questions, approvals, machines, expiry).
+    /// Legacy scans for T3s without an available scanner of their own.
     pub async fn tick_scans(&self) {
         let now = (self.now)();
-        if let Err(err) =
-            crate::agents::watch_agents(&self.client, &self.t3, &self.pusher, now).await
+        let hosts = match self.client.hosts().await {
+            Ok(hosts) => hosts,
+            Err(err) => {
+                eprintln!("prism-worker: reading T3 scan ownership failed: {err}");
+                return;
+            }
+        };
+        let rocky = if hosts
+            .iter()
+            .any(|h| self.client.host_state(&h.machine, now) == rocky_prism::HostState::Down)
+        {
+            self.client.rocky_view(now).await.ok()
+        } else {
+            None
+        };
+        let available = |h: &&rocky_prism::HostEntry| {
+            self.client.host_state(&h.machine, now) != rocky_prism::HostState::Down
+                || rocky
+                    .as_ref()
+                    .is_none_or(|v| v.seen_since(&h.node, now - rocky_prism::HOST_STALE_SECS))
+        };
+        let names = |h: &rocky_prism::HostEntry| {
+            std::iter::once(h.machine.clone()).chain(h.aliases.clone())
+        };
+        let owned: BTreeSet<_> = hosts
+            .iter()
+            .filter(available)
+            .filter(|h| h.scans_t3)
+            .flat_map(names)
+            .collect();
+        let approvals: BTreeSet<_> = hosts
+            .iter()
+            .filter(available)
+            .filter(|h| h.scans_approvals)
+            .flat_map(names)
+            .collect();
+        let t3 = T3Hub::new(Arc::clone(&self.cfg), Arc::clone(&self.secrets));
+        if let Ok(sessions) = self.client.list_t3_sessions().await {
+            let legacy = sessions
+                .into_iter()
+                .filter(|s| !owned.contains(&s.machine))
+                .collect::<Vec<_>>();
+            t3.load_paired_sessions(&legacy);
+        }
+        let listing = crate::threads::list_active_except(&t3, &owned).await;
+        scan_threads(&self.client, &t3, &self.pusher, &listing, now).await;
+        if let Err(err) = self
+            .agent_watcher
+            .scan(&self.client, &t3, &self.pusher, now, |a| {
+                !owned.contains(crate::agents::agent_host(a)) && !owned.contains(&a.client)
+            })
+            .await
         {
             eprintln!("prism-worker: agent watcher failed: {err}");
         }
-        // One listing of the active threads for questions and finished threads.
-        let listing = crate::threads::list_active(&self.t3).await;
-        if let Err(err) = crate::questions::scan_listed_questions(
-            &self.client,
-            &self.t3,
-            &self.pusher,
-            &listing,
-            now,
-        )
-        .await
-        {
-            eprintln!("prism-worker: question scanner failed: {err}");
-        }
         if let Err(err) =
-            crate::threads::track_thread_finishes(&self.client, &self.t3, &listing, now).await
+            crate::approvals::scan_approvals_except(&self.client, &self.pusher, now, &approvals)
+                .await
         {
-            eprintln!("prism-worker: finished-thread tracker failed: {err}");
-        }
-        if let Err(err) = crate::threads::prune_thread_finishes(&self.client, now).await {
-            eprintln!("prism-worker: pruning finished threads failed: {err}");
-        }
-        if let Err(err) = crate::approvals::scan_approvals(&self.client, &self.pusher, now).await {
             eprintln!("prism-worker: approval scanner failed: {err}");
         }
-        if let Err(err) = crate::agents::refresh_machines_and_projects(
-            &self.client,
-            &self.cfg,
-            &self.t3,
-            &self.secrets,
-            now,
-        )
-        .await
+        for machine in self.cfg.machines.keys().filter(|m| !owned.contains(*m)) {
+            if let Err(err) =
+                crate::agents::refresh_machine(&self.client, &self.cfg, machine, now).await
+            {
+                eprintln!("prism-worker: machine refresh failed: {err}");
+            }
+        }
+        for machine in t3
+            .direct_machines()
+            .await
+            .into_iter()
+            .filter(|m| !owned.contains(m))
         {
-            eprintln!("prism-worker: machine/project refresh failed: {err}");
+            if let Err(err) =
+                crate::agents::refresh_machine_projects(&self.client, &t3, &machine, now).await
+            {
+                eprintln!("prism-worker: project refresh failed: {err}");
+            }
+        }
+        // The apps' placement view and models rank the cluster machine's models.
+        if !self.cfg.cluster_machine.is_empty()
+            && let Err(err) = self
+                .client
+                .set_setting("cluster_machine", &self.cfg.cluster_machine, now)
+                .await
+        {
+            eprintln!("prism-worker: publishing the cluster machine failed: {err}");
         }
         if let Err(err) = crate::agents::expiry_reminders(
             &self.client,
@@ -285,14 +335,13 @@ impl LeaderWork {
             &self.pusher,
             &self.secrets,
             now,
+            &owned,
         )
         .await
         {
             eprintln!("prism-worker: expiry reminders failed: {err}");
         }
-        if let Err(err) = self.client.prune_phase3(now, PHASE3_KEEP_SECS).await {
-            eprintln!("prism-worker: pruning finished requests failed: {err}");
-        }
+        prune_scans(&self.client, now).await;
     }
 
     async fn deliver_alert_pushes(&self) -> Result<(), String> {
@@ -318,7 +367,19 @@ impl LeaderWork {
             .await?
         {
             // A request can replicate before its alert does: wait for it.
-            if self.client.alert_by_key(&req.alert).await?.is_none() {
+            let Some(row) = self.client.alert_by_key(&req.alert).await? else {
+                continue;
+            };
+            if req.claimed_by.is_none()
+                && let Some(host) = self.client.alert_action_host(&row).await?
+            {
+                self.client
+                    .handoff_unclaimed(
+                        rocky_prism::RequestTable::AlertActions,
+                        &req.request_id,
+                        &host.machine,
+                    )
+                    .await?;
                 continue;
             }
             let now = (self.now)();
@@ -494,6 +555,32 @@ impl LeaderWork {
             ticker.tick().await;
             self.tick_scans().await;
         }
+    }
+}
+
+pub(crate) async fn scan_threads(
+    client: &PrismClient,
+    t3: &T3Hub,
+    pusher: &Pusher,
+    listing: &[crate::threads::SourceThreads],
+    now: i64,
+) {
+    if let Err(err) =
+        crate::questions::scan_listed_questions(client, t3, pusher, listing, now).await
+    {
+        eprintln!("prism-worker: question scanner failed: {err}");
+    }
+    if let Err(err) = crate::threads::track_thread_finishes(client, t3, listing, now).await {
+        eprintln!("prism-worker: finished-thread tracker failed: {err}");
+    }
+}
+
+pub(crate) async fn prune_scans(client: &PrismClient, now: i64) {
+    if let Err(err) = crate::threads::prune_thread_finishes(client, now).await {
+        eprintln!("prism-worker: pruning finished threads failed: {err}");
+    }
+    if let Err(err) = client.prune_phase3(now, PHASE3_KEEP_SECS).await {
+        eprintln!("prism-worker: pruning finished requests failed: {err}");
     }
 }
 
