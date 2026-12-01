@@ -91,8 +91,8 @@ UIs
 Resilience
 22. When a dev host or the whole cluster fails, the owner can keep working and
     repair things from any other dev host or the phone (peer to peer).
-23. Model access survives a cluster outage of days (recovery gateway on a
-    dev host, started by hand).
+23. Model access survives a cluster outage of days (direct sign-ins on a
+    dev host, switched by hand).
 24. A bad change to the gateway can't lock out every agent at once.
 
 ## Decisions so far
@@ -110,7 +110,7 @@ Resilience
 | Every dev host holds a full replica, including all T3 tokens | Acceptable. |
 | Tunnel types | Only `http`, `window` and `port`. Terminals, logs, files and device screens are already covered by T3 (its terminal, file viewer and device panel). |
 | Rocky coordinator voters | Stay in the cluster (revised). Prism no longer uses the coordinator, and every voter move so far reset the stores. Revisit only if a feature needs agreement between hosts. |
-| Model access during a multi-day outage | Claude and Codex must keep working. Recovery by hand: the owner starts a local CLIProxy (or bypass) on a dev host and signs in the accounts needed. |
+| Model access during a multi-day outage | Claude and Codex must keep working. Recovery by hand with a bypass: the owner signs Claude Code and Codex in directly on a dev host, without any gateway (2026-12-01; replaces the local CLIProxy, which was built and drilled first). |
 | Quick-question target | At most 2.5 s from the end of speech to the first spoken word; a warm assistant may use at most 1% battery per hour. |
 
 ## Today (Prism `main` at 3c08968) and what that already covers
@@ -207,7 +207,7 @@ Each dev host (david-mb, david-mm-linz, david-server, david-tp)
                      owns this host's scarce slots, Spaces and tunnels
   T3                 runner and UI server for native harnesses (fork frozen)
   Spaces             /work/<space> worktrees with a pinned Nix devshell
-  [on demand]        recovery CLIProxy with local sign-ins
+  [on demand]        direct Claude Code and Codex sign-ins (bypass)
 
 Phone (a dev host too)
   Prism app          Rocky replica (mesh over NetBird), voice, phone tools
@@ -267,62 +267,39 @@ else is a new service.
    cluster, since a replica refuses writes at 512 MiB of retained history.
    A bad result stops slice 2 until it is solved.
 6. **Gateway.** CLIProxy stays unmodified in the cluster. For a long outage,
-   recovery by hand on a dev host:
-   - **Binary:** the digest-pinned CLIProxy image's binary, extracted with
-     `crane` (Linux only; the fork builds `linux/amd64` and `linux/arm64`
-     against glibc, which runs on NixOS hosts through nix-ld). macOS later,
-     built with Nix from the same tag. Staged and tested before it's needed.
-   - **Config:** a snapshot with no provider sign-ins: only the model and
-     routing settings (aliases), plus the non-secret prefix and alias
-     metadata of the accounts to recover (it lives on their auth records),
-     no plugins, no management secret, so the management API is off. A
-     separate recovery client key; the gateway user and each drill user get
-     their own copy, mode 0400. Taken while the cluster is up and kept on the dev hosts,
-     because the live config is in the cluster's PostgreSQL.
-   - **Listener:** port 8317 on all interfaces, with a host firewall rule
-     allowing it only on loopback and the NetBird interface.
-   - **Refresh timing:** Claude access tokens last hours, so a Claude
-     recovery sign-in must refresh during an outage. A Codex sign-in is
-     valid for about ten days and CLIProxy refreshes it 96 hours before
-     expiry (`sdk/cliproxy/auth/types.go`), so a fresh Codex sign-in covers
-     about six days without any refresh.
-   - **Sign-in:** the owner signs in the Claude and Codex accounts needed into
-     a private auth directory. A fresh sign-in is its own refresh-token
-     family, so it never collides with the cluster's; the file store keeps
-     its own refresh journal. The new auth files get the same account
-     prefixes (`claude-david`, ...) and the account-pin alias metadata from
-     the staged snapshot (never fetched from the cluster during recovery),
-     because aliases apply before the prefix: with prefixes alone a model shows up as
-     `claude-david/claude/claude-opus-5-5`, not the `claude-david/claude-opus-5-5`
-     fleet selects.
-   - **Clients:** `fleet-gateway use <host>` (in fleet, which owns every harness config) writes a private override file
-     (recovery URL and a reference to the recovery key file) that fleet's
-     apply reads on every run, the boot and activation unit
-     (`fleet/agents/modules/nixos.nix`, `fleet-config-<user>`) included, and
-     re-applies. The override changes only the inference settings (`base_url`,
-     `baseURL`, `ANTHROPIC_BASE_URL` and the client key); the usage source (`usageLimitSources`, built from the same
-     URL today) keeps the cluster URL and its management key, so that key
-     never goes to the recovery gateway. `fleet-gateway use cluster` requires
-     an explicit cluster key file (`FLEET_CLIENT_KEY_FILE`, the same source
-     the boot unit uses), validates it the way fleet does, rejects the
-     recovery key, and runs fleet's apply in an explicit one-time cluster
-     mode that ignores the override and has the installed-key fallback
-     disabled. That run holds the same lock as ordinary applies, saves the
-     inference files first and restores them if any step fails, so no
-     harness is left split between gateways; only after it succeeds is the
-     override deleted. Without a valid key it refuses and keeps the override, because fleet
-     would otherwise reuse the installed key, which is the recovery key at
-     that point (`render-secrets.py`). The gateway URL
-     becomes a placeholder like the key (today `agents/profiles/lib.nix` hard-codes it), and
-     `apply-config.sh` reads the overlay from its file instead of a `jq`
-     argument and creates its outputs with mode 0600 before writing, so no
-     key shows in process arguments or a readable file. Fleet stays the one
-     owner of every harness config, T3's included. New sessions use the new
-     gateway.
-   Rejected: a standby holding only access tokens (expires in hours), a lease
-   in the Rocky mesh (not partition safe), moving refresh into Prism (a
-   rewrite), a permanently running standby with its own sign-ins (P7, and
-   extra sign-ins to keep alive).
+   a bypass by hand on a dev host (owner decision of 2026-12-01):
+   - **Switch:** `fleet-gateway use direct` (in fleet, which owns every
+     harness config) writes a private override file that fleet's apply reads
+     on every run, the boot and activation unit included, and re-applies.
+     Claude Code (its CLI and T3's) loses `ANTHROPIC_BASE_URL`, the gateway
+     key and the gateway headers; Codex (its CLI and T3's) uses its built-in
+     OpenAI provider instead of the `cliproxy` one; T3's Claude and Codex
+     instances list the plain model IDs (`claude-opus-5-5`, `gpt-6.2-sol`)
+     instead of the gateway's account IDs (`claude-david/...`). Instances
+     that only work through the gateway (Antigravity, OpenCode, GitHub
+     models) stay as they are and fail until the cluster is back. The usage
+     cards keep the cluster URL and its management key.
+   - **Sign-in:** the owner signs each harness home in with the provider's
+     own login (`claude` `/login`, `codex login`), one login per home; a
+     credential file is never copied between homes, because refresh tokens
+     are single-use and two refreshers revoke each other. The harnesses
+     refresh their own tokens, so access lasts as long as the outage. Works
+     on macOS too.
+   - **Back:** `fleet-gateway use cluster` re-applies without the override
+     under the same lock as ordinary applies, with the cluster client key
+     (`FLEET_CLIENT_KEY_FILE`, else the installed key); without a usable key
+     it refuses and keeps the override. Inference files are saved first and
+     restored if any step fails. Only after success it deletes the override
+     and the direct sign-ins' credential files, so no local refresher stays
+     behind.
+   - Kept from the drilled gateway work: `apply-config.sh` reads the overlay
+     from its file and creates key-holding outputs with mode 0600.
+   Rejected: a local CLIProxy on a dev host (built and drilled on
+   2026-12-01: extra binary, config snapshot, user, firewall rule and switch
+   for the same result; dropped by the owner), a standby holding only access
+   tokens (expires in hours), a lease in the Rocky mesh (not partition safe),
+   moving refresh into Prism (a rewrite), a permanently running standby with
+   its own sign-ins (P7).
 
 ### Features changed or removed
 
@@ -337,62 +314,21 @@ else is a new service.
 
 ### Development slices
 
-1. **Recovery gateway.** Two hosts, david-server and david-tp, each with:
-   - a **drill user** with its own home, its own loopback-only T3 instance,
-     its own copy of the cluster client key (sops) and only the recovery
-     inference key; it selects concrete Claude and Codex model IDs directly,
-     since a fresh T3 home has no saved placement profiles; its
-     `PRISM_CLIENT_CONFIG` points to a missing file, so its apply never
-     installs the host's Prism token;
-   - an nftables rule dropping that user's traffic to every cluster address
-     (`ai`, `prism`, `gitea`, `ntfy`, `ai-admin`).
-   On david-server also a **gateway user**, separate from the drill user and
-   blocked the same way, running the extracted CLIProxy binary from the
-   snapshot with a private auth directory; the owner signs in one Claude and
-   one Codex account there with the usual prefixes. Agent tools never see
-   the provider credentials. `fleet-gateway use` with fleet's override file
-   switches the drill users. A refresh counts as successful when its receipt
-   has neither `rejected` nor `stage`; the journal writes one receipt per
-   key and each refresh continues under a new key derived from the next
-   refresh token, and it has no timestamps. Verified:
-   - cluster requests from both drill users fail before the drill starts;
-   - both exact fleet model IDs appear in the recovery gateway's
-     `/v1/models`;
-   - as the drill user on both hosts, a fresh T3 turn for Claude and for
-     Codex through the recovery gateway, over plain `http://`;
-   - a plain fleet apply keeps the drill users on the recovery gateway
-     (covered by fleet's `test_apply_config.py` and checked live);
-   - the management API is unreachable from david-tp;
-   - the Claude recovery sign-in refreshes successfully while blocked (a
-     successful receipt for that credential, recorded redacted), then a
-     restart of the recovery gateway and the same turns again;
-   - after that, while both sign-ins are active, take the exact live
-     `auth_store` record that the fleet model ID selects (a Claude account
-     that isn't alone in its pool), derive its current journal key without
-     printing the token, and confirm that key has no receipt yet. That key,
-     or one further down its chain, later gets a successful receipt from the
-     cluster's normal rotation, so both sign-ins coexist. Wait for it before
-     deleting the Claude recovery sign-in; a `rejected` receipt means that
-     cluster account needs a new sign-in through the dashboard;
-   - with the block lifted and `fleet-gateway use cluster`, fresh turns go
-     through the cluster.
-   The Claude result closes the main drill: delete the Claude recovery
-   sign-in, lift the block and run `fleet-gateway use cluster` on david-tp
-   only. The recovery gateway
-   and the david-server drill user stay, still blocked, with only the Codex
-   sign-in until its refresh, due at the fresh credential's expiry minus
-   96 hours (confirm first in `conductor_refresh.go` that CLIProxy refreshes
-   without traffic; otherwise one drill turn after that time triggers it).
-   The slice is complete when, after that refresh's successful receipt, the
-   recovery auth file holds the credential from that receipt (compared by
-   hash, nothing printed), and after a recovery gateway restart a fresh Codex
-   turn still works from david-server with the cluster blocked; then stop it and remove its auth directory with its
-   journal, and the drill users and nftables rules on both hosts and the
-   gateway user. Deleting files doesn't revoke
-   the drill's refresh-token families; sign them out with the provider where
-   possible. Left out: macOS hosts, the phone, CLIProxy plugins, the
-   automatic snapshot. Later: keep a staged recovery gateway on david-tp
-   too, since david-server shares a site with `ccs-kematen-1`.
+1. **Gateway bypass.** Replace the drilled local CLIProxy in fleet with
+   `fleet-gateway use direct` and `use cluster` as in decision 6, and remove
+   the recovery CLIProxy package, its user, service, firewall rule, snapshot
+   tool and recovery key. Verified on david-tp with its drill user (own home,
+   own loopback-only T3, nftables drop to every cluster address: `ai`,
+   `prism`, `gitea`, `ntfy`, `ai-admin` and the cluster nodes):
+   - cluster requests from the drill user fail;
+   - `fleet-gateway use direct`, then the owner signs in T3's Claude and
+     Codex homes of the drill user;
+   - fresh T3 turns for Claude and for Codex, cluster still blocked;
+   - a plain fleet apply keeps the bypass (test and live);
+   - block lifted, `fleet-gateway use cluster`: fresh turns go through the
+     cluster and the direct credential files are gone.
+   Then remove the drill users and the block from both hosts. Ordinary hosts
+   render byte-identical configs without an override (test).
 2. **`prism host` mesh.** Replica plus NetBird listener on every dev host;
    requests addressed to a host are pre-claimed as `host:<machine>`.
    Verified by blocking `prism.quickme.at` on two hosts: a request written on
@@ -423,6 +359,7 @@ else is a new service.
 ## Process
 
 1. **Architecture design** through the council (rounds 1-9, 2026-11-30/12-01); the
-   result is the Architecture section above.
+   result is the Architecture section above. Decision 6 changed afterwards by
+   owner decision (bypass instead of a local CLIProxy, 2026-12-01).
 2. **Development cycles**, one slice at a time from "Development slices":
    implementation, deployment, verification on the live system.
