@@ -748,12 +748,13 @@ mod tests {
         r.scan(NOW + 30).await;
         assert_eq!(r.state("t1").await, THREAD_HELD);
 
-        r.mac(true, NOW + 25, NOW + 35).await;
-        r.tick(NOW + 36).await;
+        let hb = NOW + rocky_prism::PRESENCE_HEARTBEAT_SECS;
+        r.mac(true, NOW + 25, hb).await;
+        r.tick(hb + 1).await;
         assert_eq!(r.state("t1").await, THREAD_SEEN);
         // Leaving afterwards sends nothing.
-        r.mac(false, NOW + 25, NOW + 85).await;
-        r.tick(NOW + 90).await;
+        r.mac(false, NOW + 25, hb + 50).await;
+        r.tick(hb + 55).await;
         assert!(r.sent().is_empty());
     }
 

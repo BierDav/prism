@@ -3916,6 +3916,185 @@ mod tests {
         a.close().await;
     }
 
+    /// Simulates one hour (120 × 30 s) of realistic traffic on a replica and
+    /// asserts the replicated-history bytes/hour for each source:
+    /// 1. a host reporting every 30 s with a running thread and an ~8 KB model
+    ///    catalog (toggling a thread mid-hour),
+    /// 2. a running thread listed over two flapping routes (direct + relayed),
+    /// 3. a failing agent watcher backing off in memory,
+    /// 4. a Mac sending presence updates every 30 s while present.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_realistic_hour_of_traffic_stays_within_the_replicated_write_budget() {
+        use crate::agents::{AgentWatchState, watch_agents};
+        use crate::config::Config;
+        use crate::push::Pusher;
+        use crate::t3::T3Hub;
+        use crate::threads::{ListedThread, SourceThreads, track_thread_finishes};
+        use rocky_prism::{AgentRow, PlacementSyncRequest};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = Arc::new(
+            PrismClient::open_or_create(dir.path().display().to_string(), None)
+                .await
+                .expect("open"),
+        );
+        let cfg = Config::default();
+        let secrets: Secrets = Arc::new(|_: &str| None);
+        let hub = T3Hub::new(Arc::new(cfg), Arc::clone(&secrets));
+        let pusher = Pusher::new("", "", secrets);
+        let start = chrono::Utc::now().timestamp();
+
+        // Seed a failing agent (client not reachable -> t3_thread_read fails).
+        client
+            .save_agent(&AgentRow {
+                thread_id: "stale-agent-1".into(),
+                kind: "custom".into(),
+                client: "david-mb".into(),
+                state: "active".into(),
+                created_at: start - 60,
+                updated_at: start - 60,
+                next_check: 0,
+                ..AgentRow::default()
+            })
+            .await
+            .expect("seed agent");
+        let watch_state = AgentWatchState::default();
+
+        // Realistic ~8 KB model catalog.
+        let models: Vec<serde_json::Value> = (0..25)
+            .map(|i| {
+                serde_json::json!({
+                    "instanceId": format!("inst-{i}"),
+                    "provider": "openai",
+                    "model": format!("gpt-5-model-{i:02}"),
+                    "label": format!("Model {i:02} with a realistic description string for catalog size"),
+                })
+            })
+            .collect();
+        let base_req: PlacementSyncRequest = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "environmentId": "env-mb",
+            "models": models,
+            "threads": [{
+                "threadId": "thr-running",
+                "title": "Running thread",
+                "profile": "default",
+                "selection": {
+                    "instanceId": "inst-0",
+                    "model": "gpt-5-model-00",
+                },
+                "running": true,
+            }],
+            "moves": [],
+        }))
+        .expect("placement request");
+
+        // Warm-up: initial host report, initial thread_finish, initial presence.
+        client
+            .sync_placement("david-mb".into(), base_req.clone(), start)
+            .await
+            .expect("warmup sync");
+        let direct_src = SourceThreads {
+            host: "david-mb".into(),
+            client: "david-mb".into(),
+            via: String::new(),
+            threads: Some(vec![ListedThread {
+                thread_id: "thr-flapping".into(),
+                title: "Flapping route thread".into(),
+                latest_run_id: "run-1".into(),
+                ..ListedThread::default()
+            }]),
+        };
+        let relayed_src = SourceThreads {
+            host: "david-mb".into(),
+            client: "david-tp".into(),
+            via: "link-mb".into(),
+            threads: direct_src.threads.clone(),
+        };
+        track_thread_finishes(
+            &client,
+            &hub,
+            &[direct_src.clone(), relayed_src.clone()],
+            start,
+        )
+        .await
+        .expect("warmup track");
+        client
+            .report_presence("david-mb", true, "input", start, start)
+            .await
+            .expect("warmup presence");
+
+        let mut host_bytes: i64 = 0;
+        let mut route_bytes: i64 = 0;
+        let mut watcher_bytes: i64 = 0;
+        let mut presence_bytes: i64 = 0;
+
+        for i in 1..=120 {
+            let at = start + i * 30;
+
+            // 1. Host reporting every 30 s, with a thread toggle at step 60.
+            let mut req = base_req.clone();
+            if i == 60 {
+                req.threads[0].running = false;
+            }
+            let b0 = retained_bytes(dir.path());
+            client
+                .sync_placement("david-mb".into(), req, at)
+                .await
+                .expect("sync");
+            host_bytes += retained_bytes(dir.path()) - b0;
+
+            // 2. Flapping route on thread_finishes every 30 s.
+            let listing = if i % 2 == 0 {
+                vec![relayed_src.clone(), direct_src.clone()]
+            } else {
+                vec![relayed_src.clone()]
+            };
+            let b0 = retained_bytes(dir.path());
+            track_thread_finishes(&client, &hub, &listing, at)
+                .await
+                .expect("track");
+            route_bytes += retained_bytes(dir.path()) - b0;
+
+            // 3. Failing agent watcher every 30 s.
+            let b0 = retained_bytes(dir.path());
+            watch_agents(&client, &hub, &pusher, &watch_state, at)
+                .await
+                .expect("watch");
+            watcher_bytes += retained_bytes(dir.path()) - b0;
+
+            // 4. Presence updates every 30 s while present.
+            let b0 = retained_bytes(dir.path());
+            client
+                .report_presence("david-mb", true, "input", at - 2, at)
+                .await
+                .expect("presence");
+            presence_bytes += retained_bytes(dir.path()) - b0;
+        }
+
+        eprintln!(
+            "realistic traffic (1 simulated hour): host={host_bytes} B/h, \
+             flapping_route={route_bytes} B/h, failing_watcher={watcher_bytes} B/h, \
+             presence={presence_bytes} B/h"
+        );
+        assert!(
+            host_bytes < 50 * 1024,
+            "host reporting grew by {host_bytes} B/h (budget 50 KB/h)"
+        );
+        assert!(
+            route_bytes < 10 * 1024,
+            "flapping route grew by {route_bytes} B/h (budget 10 KB/h)"
+        );
+        assert!(
+            watcher_bytes < 10 * 1024,
+            "failing watcher grew by {watcher_bytes} B/h (budget 10 KB/h)"
+        );
+        assert!(
+            presence_bytes < 30 * 1024,
+            "presence grew by {presence_bytes} B/h (budget 30 KB/h)"
+        );
+    }
+
     /// Review 3, item 8: the idle mesh with its real tasks, in real time.
     /// Pod 0 runs the complete elected leader runtime and probes the hosts
     /// with [`watch_hosts`]; david-mb and david-tp run `prism host`'s own tasks ([`run`]: requests, scans,

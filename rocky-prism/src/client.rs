@@ -4207,4 +4207,80 @@ mod retry_tests {
             retry_unavailable(|| async { Err(PrismError::Storage("broken".into())) }).await;
         assert!(matches!(result, Err(PrismError::Storage(_))));
     }
+
+    #[tokio::test]
+    async fn prune_done_instructions_removes_old_acked_rows_and_keeps_pending_and_recent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .expect("open");
+        let now = 1_800_000_000_i64;
+        let old = now - 10_000;
+        let recent = now - 100;
+        client
+            .db
+            .write(async move |tx| {
+                for (iid, created_at) in [
+                    ("i-old-done", old),
+                    ("i-recent-done", recent),
+                    ("i-pending", old),
+                ] {
+                    let id = tx.next_id("instructions").await?;
+                    tx.execute(
+                        "INSERT INTO instructions (id, instruction_id, host, thread_id, kind, from_selection_json, selection_json, reason, state, created_at, done_at) VALUES (?, ?, 'mac', 't1', 'move', '{}', '{}', 'full', 'asked', ?, NULL)",
+                        params![id, iid, created_at],
+                    )
+                    .await?;
+                }
+                Ok::<_, PrismError>(())
+            })
+            .await
+            .expect("seed instructions");
+
+        client
+            .write_move_acks("mac", &[("i-old-done".into(), "applied".into())], old)
+            .await
+            .expect("ack old");
+        client
+            .write_move_acks("mac", &[("i-recent-done".into(), "applied".into())], recent)
+            .await
+            .expect("ack recent");
+
+        client
+            .prune_done_instructions(now - 1_000)
+            .await
+            .expect("prune");
+
+        let mut remaining_instructions = Vec::new();
+        let mut rows = client
+            .db
+            .query(
+                "SELECT instruction_id FROM instructions ORDER BY instruction_id",
+                params![],
+            )
+            .await
+            .expect("query instructions");
+        while let Some(r) = rows.next().await.expect("row") {
+            remaining_instructions.push(r.get::<String>("instruction_id").expect("id"));
+        }
+        drop(rows);
+        assert_eq!(remaining_instructions, ["i-pending", "i-recent-done"]);
+
+        let mut remaining_acks = Vec::new();
+        let mut rows = client
+            .db
+            .query(
+                "SELECT instruction_id FROM move_acks ORDER BY instruction_id",
+                params![],
+            )
+            .await
+            .expect("query move_acks");
+        while let Some(r) = rows.next().await.expect("row") {
+            remaining_acks.push(r.get::<String>("instruction_id").expect("id"));
+        }
+        drop(rows);
+        assert_eq!(remaining_acks, ["i-recent-done"]);
+
+        client.close().await.expect("close");
+    }
 }

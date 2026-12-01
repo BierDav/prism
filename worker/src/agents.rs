@@ -512,12 +512,14 @@ async fn watch_agents_where(
     for mut agent in agents.into_iter().filter(|a| keep(a)) {
         let mut entry = {
             let map = state.entries.lock().expect("agent watch state");
-            map.get(&agent.thread_id).cloned().unwrap_or_else(|| WatchEntry {
-                terminal_run: agent.terminal_run.clone(),
-                terminal_seen: agent.terminal_seen,
-                last_updated_at: agent.updated_at,
-                ..WatchEntry::default()
-            })
+            map.get(&agent.thread_id)
+                .cloned()
+                .unwrap_or_else(|| WatchEntry {
+                    terminal_run: agent.terminal_run.clone(),
+                    terminal_seen: agent.terminal_seen,
+                    last_updated_at: agent.updated_at,
+                    ..WatchEntry::default()
+                })
         };
         // If another writer (e.g. a follow-up message) updated the agent row,
         // reset our local schedule so we check it immediately.
@@ -1211,6 +1213,54 @@ mod tests {
         assert_eq!(
             paired,
             "Prism's T3 session with elsewhere expires on 2027-01-16. To renew it, create a fresh pairing link on elsewhere and run `prism pair elsewhere` in a prism-worker pod. Until then agents cannot start there."
+        );
+    }
+
+    #[tokio::test]
+    async fn unreachable_agent_expires_to_done_after_four_hours() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .unwrap();
+        let cfg = std::sync::Arc::new(Config::parse(r#"{"machines": {}}"#).unwrap());
+        let secrets: Secrets = std::sync::Arc::new(|_: &str| None);
+        let hub = T3Hub::new(cfg, secrets.clone());
+        let pusher = Pusher::new("", "", secrets);
+        let state = AgentWatchState::default();
+        let now = 1_800_000_000_i64;
+
+        client
+            .save_agent(&AgentRow {
+                thread_id: "t-unreachable".into(),
+                client: "missing-host".into(),
+                state: "active".into(),
+                updated_at: now,
+                ..AgentRow::default()
+            })
+            .await
+            .unwrap();
+
+        // First failure records first_failure_at and backs off in memory; agent stays active.
+        watch_agents(&client, &hub, &pusher, &state, now)
+            .await
+            .unwrap();
+        let after_first = client.due_agents(now).await.unwrap();
+        assert_eq!(after_first.len(), 1);
+        assert_eq!(after_first[0].state, "active");
+
+        // After MAX_FAILURE_SECS (4 hours) of failures, the watcher marks it done and drops state.
+        watch_agents(&client, &hub, &pusher, &state, now + MAX_FAILURE_SECS)
+            .await
+            .unwrap();
+        let after_expiry = client.due_agents(now + MAX_FAILURE_SECS).await.unwrap();
+        assert!(after_expiry.is_empty(), "{after_expiry:?}");
+        assert!(
+            state
+                .entries
+                .lock()
+                .expect("state")
+                .get("t-unreachable")
+                .is_none()
         );
     }
 }
