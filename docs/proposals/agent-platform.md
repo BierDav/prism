@@ -450,7 +450,9 @@ chosen without one.
   host's `GET /health` (NetBird address, port 7412) every 30 s and keeps the
   answers in memory, as PR #56 does. To a host, another is live when it
   answered within 2 minutes, and down once it hasn't answered for 2 minutes
-  of probing. `/health` also says whether that host leads.
+  of probing and Rocky heard nothing from its node in that time; a probe
+  that couldn't even try (no DNS, no route) says nothing either way.
+  `/health` also says whether that host leads.
 - **Who leads:** an eligible host leads when every candidate ahead of it in
   the precedence is down to it. A host that outranks the leader takes over
   only once it has been eligible and live to itself for 2 minutes, and the
@@ -461,8 +463,9 @@ chosen without one.
   by a host as it starts leading, and only when the mark names another host.
   It is never renewed: one write per change of leader. Devices read "who
   leads" from it, and a host that scanned during an outage hands back once
-  it has synced with the holder since (Rocky's peer status, as PR #56 does
-  with the workers' mark).
+  it has proof of data from the holder's node since the outage ended (a
+  newer mark, or Rocky's last exchange with that node, as PR #56 does with
+  the workers' mark); without it, it keeps scanning.
 - **Not partition safe, by choice.** Both sides of a partition can lead.
   When they meet again each sees the other within 30 s, the lower one steps
   down, and Rocky's order leaves one mark; the leader rewrites it only if

@@ -17,13 +17,19 @@
 //! its `/health` and keeps the answer in memory ([`HostLiveness`],
 //! [`PrismClient::note_host_probe`]): the workers and the hosts every
 //! [`HOST_PROBE_EVERY_SECS`], a device on demand. Nothing about liveness is
-//! written to the replica. A host is **live** to this process when it runs
-//! requests and answered a probe at most [`HOST_STALE_SECS`] ago, and
-//! **down** once this process has probed for that long without an answer
-//! ([`HostState`]). Rocky's own per-peer status can't stand in for it on
-//! beta.16: `PeerStatus::last_exchange` moves only when a link opens or an
-//! inbound sync runs, and an idle link has no keepalive, so a host that
-//! lost power can look connected for long.
+//! written to the replica. A host registers its health URL with its NetBird
+//! *address*, so no probe depends on NetBird's DNS; a probe that can't
+//! resolve or route to it says nothing ([`Probe::Unknown`]). A host is
+//! **live** to this process when it runs requests and answered a probe at
+//! most [`HOST_STALE_SECS`] ago, and **down** to its probes once this
+//! process has probed for that long, every probe since its last answer a
+//! real failure ([`HostState`]). Rocky's own per-peer status can't stand in
+//! for a probe on beta.16 (`PeerStatus::last_exchange` moves only when a
+//! link opens or an inbound sync runs, and an idle link has no keepalive,
+//! so a host that lost power can look connected for long), but it vetoes
+//! one: the leader acts on a host only when its probes say down **and**
+//! Rocky heard nothing from its node in that time, directly or through the
+//! health reports other admins relay ([`RockyView`]).
 //!
 //! A request addressed to a live host is written already claimed as
 //! `host:<machine>` ([`HOST_CLAIM_PREFIX`]), with `claimed_at` equal to
@@ -130,10 +136,15 @@ pub struct HostEntry {
     /// Its Rocky node key, hex.
     #[serde(default)]
     pub node: String,
-    /// Where it answers liveness probes, e.g.
-    /// `http://david-mb.netbird.cloud:7412/health`.
+    /// Where it answers liveness probes, on its NetBird address, e.g.
+    /// `http://100.64.0.9:7412/health`: an address, so no prober depends on
+    /// NetBird's DNS.
     #[serde(default)]
     pub health: String,
+    /// Its NetBird name (`<machine>.netbird.cloud`), for people to read
+    /// only: nothing resolves it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dns_name: String,
     /// When it first registered (unix seconds).
     #[serde(default)]
     pub registered_at: i64,
@@ -158,6 +169,7 @@ impl HostEntry {
             && self.contact == other.contact
             && self.node == other.node
             && self.health == other.health
+            && self.dns_name == other.dns_name
             && self.runs_requests == other.runs_requests
     }
 }
@@ -167,34 +179,65 @@ impl HostEntry {
 pub enum HostState {
     /// It answered a probe at most [`HOST_STALE_SECS`] ago.
     Live,
-    /// This process has probed it for at least [`HOST_STALE_SECS`] and it
-    /// hasn't answered in that time.
+    /// Its probes have failed for at least [`HOST_STALE_SECS`]: every probe
+    /// in that time reached it and failed ([`Probe::Failed`]), none
+    /// answered and none said nothing.
     Down,
     /// Not probed long enough to say (a replica that just started, or a
-    /// device that never probed it).
+    /// device that never probed it), or a probe since its last answer said
+    /// nothing ([`Probe::Unknown`]: its URL didn't resolve or route).
     Unknown,
+}
+
+/// What one probe of a host's `/health` found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// It answered, as that machine.
+    Answered,
+    /// The prober reached it (or timed out connecting to its address) and
+    /// it didn't answer as that machine: evidence it is down.
+    Failed,
+    /// The probe never got to try: the URL's name didn't resolve, this
+    /// machine has no route to it, or there is no URL. No evidence either
+    /// way, and it never counts toward down.
+    Unknown,
+}
+
+impl From<bool> for Probe {
+    fn from(answered: bool) -> Self {
+        if answered {
+            Probe::Answered
+        } else {
+            Probe::Failed
+        }
+    }
 }
 
 /// What this process's probes found, per machine: in memory only, so
 /// liveness costs the replicated history nothing.
 #[derive(Clone, Debug, Default)]
 pub struct HostLiveness {
-    /// The first probe this process made of each machine.
-    first: BTreeMap<String, i64>,
     /// The last answered probe of each machine.
     answered: BTreeMap<String, i64>,
-    /// Since when each machine hasn't answered (unset while it answers).
+    /// Since when each machine's probes fail, while every probe since its
+    /// last answer failed (unset while it answers, and after a probe that
+    /// said nothing).
     failing: BTreeMap<String, i64>,
 }
 
 impl HostLiveness {
-    fn note(&mut self, machine: &str, answered: bool, now: i64) {
-        self.first.entry(machine.to_string()).or_insert(now);
-        if answered {
-            self.answered.insert(machine.to_string(), now);
-            self.failing.remove(machine);
-        } else {
-            self.failing.entry(machine.to_string()).or_insert(now);
+    fn note(&mut self, machine: &str, probe: Probe, now: i64) {
+        match probe {
+            Probe::Answered => {
+                self.answered.insert(machine.to_string(), now);
+                self.failing.remove(machine);
+            }
+            Probe::Failed => {
+                self.failing.entry(machine.to_string()).or_insert(now);
+            }
+            Probe::Unknown => {
+                self.failing.remove(machine);
+            }
         }
     }
 
@@ -206,8 +249,8 @@ impl HostLiveness {
         {
             return HostState::Live;
         }
-        match self.first.get(machine) {
-            Some(first) if now - first >= HOST_STALE_SECS => HostState::Down,
+        match self.failing.get(machine) {
+            Some(since) if now - since >= HOST_STALE_SECS => HostState::Down,
             _ => HostState::Unknown,
         }
     }
@@ -215,6 +258,108 @@ impl HostLiveness {
     fn failing_since(&self, machine: &str) -> Option<i64> {
         self.failing.get(machine).copied()
     }
+}
+
+/// How recently this replica must have exchanged with some peer for its own
+/// view of the mesh to count as working ([`RockyView::broken`]).
+pub const PEER_VIEW_SECS: i64 = 10 * 60;
+
+/// What this replica's Rocky has heard from other nodes, from one status
+/// read (nothing is written): its own peers' last authenticated exchange
+/// and open links, and the health reports admins relay to each other (each
+/// node's report every minute while it is linked to an admin, with the
+/// time that admin received it). The leader's veto on its own probes: a
+/// node Rocky heard from lately is alive, whatever its `/health` says.
+#[derive(Clone, Debug, Default)]
+pub struct RockyView {
+    /// Node (hex, lower case) → when this replica last heard from it,
+    /// directly or relayed (unix seconds).
+    heard: BTreeMap<String, i64>,
+    /// Nodes with an open link to this replica.
+    linked: std::collections::BTreeSet<String>,
+    /// How many peers this replica lists.
+    peers: usize,
+    /// Whether it exchanged with any of them in the last
+    /// [`PEER_VIEW_SECS`].
+    peers_recent: bool,
+}
+
+impl RockyView {
+    /// The view in `status`, as of `now` (unix seconds).
+    pub fn from_status(status: &rocky_sdk::DatabaseStatus, now: i64) -> Self {
+        let mut view = RockyView::default();
+        for peer in status.peers() {
+            let node = peer.device.key().to_hex().to_lowercase();
+            view.peers += 1;
+            let at = peer.last_exchange.map(|t| t.unix_micros() / 1_000_000);
+            view.peers_recent |= peer.connected || at.is_some_and(|at| now - at <= PEER_VIEW_SECS);
+            if peer.connected {
+                view.linked.insert(node.clone());
+            }
+            if let Some(at) = at {
+                view.hear(&node, at);
+            }
+        }
+        for device in mesh_reports(status) {
+            let node = device.node.key().to_hex().to_lowercase();
+            let at = i64::try_from(device.received_at_epoch_seconds).unwrap_or(0);
+            view.peers_recent |= now - at <= PEER_VIEW_SECS;
+            view.hear(&node, at);
+        }
+        view
+    }
+
+    /// Records that this replica heard from `node` at `at`: for tests, and
+    /// for [`RockyView::from_status`].
+    pub fn hear(&mut self, node: &str, at: i64) {
+        let heard = self.heard.entry(node.to_lowercase()).or_insert(at);
+        *heard = (*heard).max(at);
+    }
+
+    /// When this replica last heard from `node`, if ever.
+    pub fn heard(&self, node: &str) -> Option<i64> {
+        self.heard.get(&node.to_lowercase()).copied()
+    }
+
+    /// Whether it heard from `node` at or after `since`: an exchange, not
+    /// merely an open link.
+    pub fn heard_since(&self, node: &str, since: i64) -> bool {
+        self.heard(node).is_some_and(|at| at >= since)
+    }
+
+    /// Whether `node` showed any sign of life since `since`: heard from, or
+    /// linked to this replica now. What keeps the leader from forgetting it.
+    pub fn seen_since(&self, node: &str, since: i64) -> bool {
+        self.linked.contains(&node.to_lowercase()) || self.heard_since(node, since)
+    }
+
+    /// Whether this replica's own view of the mesh is clearly broken: it
+    /// lists peers and exchanged with none of them for [`PEER_VIEW_SECS`].
+    /// The leader forgets no host then. (A replica that lists no peer at
+    /// all, a lone test replica, has nothing to judge by.)
+    pub fn broken(&self) -> bool {
+        self.peers > 0 && !self.peers_recent
+    }
+}
+
+/// Of one health report an admin replica holds: whose it is and when it
+/// arrived. Rocky exposes the reports as a method only to its own tests,
+/// so they are read from the status's serialized form, which carries them.
+#[derive(serde::Deserialize)]
+struct MeshReport {
+    node: rocky_sdk::DeviceId,
+    received_at_epoch_seconds: u64,
+}
+
+/// The health reports in `status` (none on a replica that isn't an
+/// admin's); anything unreadable counts as none.
+fn mesh_reports(status: &rocky_sdk::DatabaseStatus) -> Vec<MeshReport> {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|mut v| v.get_mut("mesh").map(serde_json::Value::take))
+        .and_then(|mesh| serde_json::from_value::<Option<Vec<MeshReport>>>(mesh).ok())
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// Why an alias can't be a host's: it is a reserved target, not a DNS
@@ -280,8 +425,11 @@ pub struct HostWait {
 impl PrismClient {
     /// Registers this host. Writes only when the registration changed
     /// (contact, node, aliases, health URL, or whether it runs requests),
-    /// never as a heartbeat, and keeps the first `registered_at`. Returns
-    /// whether it wrote.
+    /// never as a heartbeat, and keeps the first `registered_at`. A host the
+    /// leader forgot that registers again with the same node takes back its
+    /// retired mark ([`PrismClient::retire_host`]), so `make-admins` doesn't
+    /// demote it: one delete, only while the mark is there. Returns whether
+    /// it wrote the registration.
     pub async fn register_host(&self, entry: &HostEntry, now: i64) -> Result<bool, PrismError> {
         if !crate::enroll::is_valid_device_name(&entry.machine) {
             return Err(PrismError::InvalidInput(format!(
@@ -290,6 +438,7 @@ impl PrismClient {
             )));
         }
         crate::enroll::contact_node(&entry.contact)?;
+        self.unretire(&entry.machine, &entry.node).await?;
         let key = format!("{HOST_SETTING_PREFIX}{}", entry.machine);
         let current = self
             .get_setting(&key)
@@ -349,12 +498,19 @@ impl PrismClient {
             .collect())
     }
 
-    /// Records one probe of `machine`'s `/health` (in memory only).
-    pub fn note_host_probe(&self, machine: &str, answered: bool, now: i64) {
+    /// Records one probe of `machine`'s `/health` (in memory only): a
+    /// [`Probe`], or whether it answered.
+    pub fn note_host_probe(&self, machine: &str, probe: impl Into<Probe>, now: i64) {
         self.liveness
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .note(machine, answered, now);
+            .note(machine, probe.into(), now);
+    }
+
+    /// What this replica's Rocky has heard from the other nodes as of
+    /// `now` ([`RockyView`]). Reads Rocky's status; writes nothing.
+    pub async fn rocky_view(&self, now: i64) -> Result<RockyView, PrismError> {
+        Ok(RockyView::from_status(&self.rocky_status().await?, now))
     }
 
     /// `machine`'s liveness as this process's probes found it.
@@ -441,12 +597,15 @@ impl PrismClient {
             .and_then(|v| serde_json::from_str(&v).ok()))
     }
 
-    /// Whether this replica has synced with the leader since `since` (unix
-    /// seconds), from Rocky's own peer status, without a write: the leader
-    /// took the role after `since`, or this replica's link to the leader's
-    /// node is open or exchanged since then. When this replica doesn't
-    /// peer with the leader's node at all (it syncs through another
-    /// replica), the mark alone counts. False without a mark.
+    /// Whether this replica has proof it received data from the leader's
+    /// node at or after `since` (unix seconds), without a write: the leader's
+    /// mark was written at or after `since` (it reached this replica), or
+    /// Rocky heard from the leader's node since then, directly (an
+    /// authenticated exchange) or through the health reports other admins
+    /// relay ([`RockyView::heard_since`]). An open link alone is no proof,
+    /// and neither is a leader this replica doesn't peer with: without
+    /// proof it waits for a newer mark or a relayed report. False without a
+    /// mark.
     pub async fn leader_synced_since(&self, since: i64) -> Result<bool, PrismError> {
         let Some(mark) = self.leader_mark().await? else {
             return Ok(false);
@@ -454,24 +613,13 @@ impl PrismClient {
         if mark.since >= since {
             return Ok(true);
         }
-        let status = self.rocky_status().await?;
-        let peer = status
-            .peers()
-            .into_iter()
-            .find(|p| p.device.key().to_hex().eq_ignore_ascii_case(&mark.node));
-        Ok(match peer {
-            None => true,
-            Some(p) => {
-                p.connected
-                    || p.last_exchange
-                        .is_some_and(|at| at.unix_micros() / 1_000_000 >= since)
-            }
-        })
+        let now = chrono::Utc::now().timestamp();
+        Ok(self.rocky_view(now).await?.heard_since(&mark.node, since))
     }
 
     /// The leader marks `machine` as down since `since`, once it has been
     /// down a while: what lets any later leader forget a host gone for a
-    /// week. Written once per outage, never refreshed. Returns whether it
+    /// month. Written once per outage, never refreshed. Returns whether it
     /// wrote.
     pub async fn mark_host_down(&self, machine: &str, since: i64) -> Result<bool, PrismError> {
         if self.host_down_since(machine).await?.is_some() {
@@ -513,8 +661,11 @@ impl PrismClient {
     }
 
     /// The retired hosts whose devices wait to be demoted and unlinked:
-    /// `(machine, node)`.
+    /// `(machine, node)`. A node that is registered again (the host came
+    /// back) is none of them, whether or not its mark is cleared yet, so
+    /// `make-admins` never demotes a registered host.
     pub async fn retired_hosts(&self) -> Result<Vec<(String, String)>, PrismError> {
+        let registered: Vec<String> = self.hosts().await?.into_iter().map(|h| h.node).collect();
         Ok(self
             .list_settings()
             .await?
@@ -524,7 +675,21 @@ impl PrismClient {
                     .strip_prefix(HOST_RETIRED_PREFIX)
                     .map(|m| (m.to_string(), row.value.trim().to_string()))
             })
+            .filter(|(_, node)| !registered.iter().any(|r| r.eq_ignore_ascii_case(node)))
             .collect())
+    }
+
+    /// Takes back `machine`'s retired mark when it names `node`: the host
+    /// came back (it registers again, or answers the leader). Writes only
+    /// while such a mark is there. Returns whether it cleared one.
+    pub async fn unretire(&self, machine: &str, node: &str) -> Result<bool, PrismError> {
+        let key = format!("{HOST_RETIRED_PREFIX}{machine}");
+        match self.get_setting(&key).await? {
+            Some(retired) if !node.is_empty() && retired.trim().eq_ignore_ascii_case(node) => {
+                self.delete_setting(&key).await
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Done with a retired host: its device is unlinked.
@@ -779,21 +944,73 @@ mod tests {
     fn liveness_comes_from_this_process_probes_alone() {
         let mut l = HostLiveness::default();
         assert_eq!(l.state("mb", 1000), HostState::Unknown);
-        l.note("mb", false, 1000);
+        l.note("mb", Probe::Failed, 1000);
         assert_eq!(
             l.state("mb", 1000 + HOST_STALE_SECS - 1),
             HostState::Unknown
         );
         assert_eq!(l.state("mb", 1000 + HOST_STALE_SECS), HostState::Down);
         assert_eq!(l.failing_since("mb"), Some(1000));
-        l.note("mb", true, 1200);
+        l.note("mb", Probe::Answered, 1200);
         assert_eq!(l.state("mb", 1200), HostState::Live);
         assert_eq!(l.failing_since("mb"), None);
         assert_eq!(l.state("mb", 1200 + HOST_STALE_SECS), HostState::Live);
-        l.note("mb", false, 1230);
+        // Down counts from the first failure after the last answer: the
+        // streak has to last HOST_STALE_SECS on its own.
+        l.note("mb", Probe::Failed, 1230);
         assert_eq!(l.failing_since("mb"), Some(1230));
-        assert_eq!(l.state("mb", 1200 + HOST_STALE_SECS + 1), HostState::Down);
+        assert_eq!(
+            l.state("mb", 1200 + HOST_STALE_SECS + 1),
+            HostState::Unknown
+        );
+        assert_eq!(l.state("mb", 1230 + HOST_STALE_SECS), HostState::Down);
         assert_eq!(l.state("tp", 5000), HostState::Unknown);
+    }
+
+    /// A probe that never got to try (its name didn't resolve, no route)
+    /// is no evidence: it breaks a failing streak, and a host whose probes
+    /// only ever say nothing is never down.
+    #[test]
+    fn a_probe_that_says_nothing_never_counts_toward_down() {
+        let mut l = HostLiveness::default();
+        for t in (0..10_000).step_by(30) {
+            l.note("mb", Probe::Unknown, t);
+            assert_eq!(l.state("mb", t), HostState::Unknown);
+        }
+        l.note("mb", Probe::Failed, 10_000);
+        l.note("mb", Probe::Failed, 10_100);
+        l.note("mb", Probe::Unknown, 10_110);
+        assert_eq!(l.failing_since("mb"), None);
+        l.note("mb", Probe::Failed, 10_200);
+        assert_eq!(
+            l.state("mb", 10_200 + HOST_STALE_SECS - 1),
+            HostState::Unknown
+        );
+        assert_eq!(l.state("mb", 10_200 + HOST_STALE_SECS), HostState::Down);
+        assert_eq!(Probe::from(true), Probe::Answered);
+        assert_eq!(Probe::from(false), Probe::Failed);
+    }
+
+    #[test]
+    fn rocky_view_tells_heard_from_linked_and_a_broken_view() {
+        let mut view = RockyView::default();
+        assert!(!view.broken(), "no peers: nothing to judge by");
+        view.hear("ABCD", 100);
+        view.hear("abcd", 50);
+        assert_eq!(view.heard("abcd"), Some(100));
+        assert!(view.heard_since("AbCd", 100));
+        assert!(!view.heard_since("abcd", 101));
+        assert!(!view.seen_since("abcd", 101));
+        view.linked.insert("abcd".into());
+        assert!(view.seen_since("abcd", 101));
+        assert!(
+            !view.heard_since("abcd", 101),
+            "a link alone is no exchange"
+        );
+        view.peers = 2;
+        assert!(view.broken());
+        view.peers_recent = true;
+        assert!(!view.broken());
     }
 
     #[test]

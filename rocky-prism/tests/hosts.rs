@@ -261,7 +261,8 @@ async fn requests_for_a_registered_host_are_written_claimed_by_it() {
         aliases: vec!["mb".into()],
         contact: contact.clone(),
         node: node.clone(),
-        health: "http://david-mb.netbird.cloud:7412/health".into(),
+        health: "http://100.64.0.8:7412/health".into(),
+        dns_name: "david-mb.netbird.cloud".into(),
         registered_at: NOW,
         runs_requests: true,
     };
@@ -562,10 +563,14 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
     assert_eq!(waits.len(), 1);
     assert_eq!((waits[0].requests, waits[0].oldest), (2, NOW));
 
-    // The host stops answering: past HOST_STALE_SECS, nothing new is
-    // claimed for it.
-    let later = NOW + HOST_STALE_SECS + 1;
+    // The host stops answering: once its probes have failed for
+    // HOST_STALE_SECS, it is down and nothing new is claimed for it.
+    let later = NOW + 30 + HOST_STALE_SECS;
     client.note_host_probe("david-tp", false, NOW + 30);
+    assert_eq!(
+        client.host_state("david-tp", later - 1),
+        rocky_prism::HostState::Unknown
+    );
     assert_eq!(
         client.host_state("david-tp", later),
         rocky_prism::HostState::Down

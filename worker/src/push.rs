@@ -34,14 +34,38 @@ pub struct Pusher {
     /// Leaves each push for the leader instead of posting it (a `prism
     /// host`): only the leader posts, and it re-checks each one first.
     deferred: bool,
-    /// Failed posts per pending push, in this process's memory: after
-    /// [`PENDING_PUSH_ATTEMPTS`] it is dropped, so one message ntfy refuses
-    /// doesn't hold up the rest.
-    attempts: std::sync::Mutex<std::collections::BTreeMap<String, u32>>,
+    /// Pending pushes whose posts failed, in this process's memory: each is
+    /// tried again with a backoff and dropped after
+    /// [`PENDING_PUSH_GIVE_UP_SECS`], so one message ntfy refuses never
+    /// holds up the rest, and an ntfy that is down a while loses nothing.
+    failing: std::sync::Mutex<std::collections::BTreeMap<String, Failing>>,
 }
 
-/// How many times the leader tries to post one pending push.
-pub const PENDING_PUSH_ATTEMPTS: u32 = 5;
+/// One pending push whose posts failed.
+#[derive(Clone, Copy, Debug)]
+struct Failing {
+    /// When its first post failed (unix seconds).
+    first: i64,
+    /// How many posts failed.
+    failures: u32,
+    /// Not tried again before this.
+    next_at: i64,
+}
+
+/// The wait after a pending push's first failed post; it doubles with each
+/// failure up to [`PENDING_PUSH_RETRY_MAX_SECS`].
+pub const PENDING_PUSH_RETRY_FIRST_SECS: i64 = 5;
+/// The longest wait between two posts of one pending push.
+pub const PENDING_PUSH_RETRY_MAX_SECS: i64 = 5 * 60;
+/// A pending push whose posts have failed this long is dropped (if it isn't
+/// dropped earlier for no longer being current, [`still_current`]).
+pub const PENDING_PUSH_GIVE_UP_SECS: i64 = 60 * 60;
+
+/// The wait before the next post of a push that failed `failures` times.
+fn retry_after(failures: u32) -> i64 {
+    let doublings = failures.saturating_sub(1).min(16);
+    (PENDING_PUSH_RETRY_FIRST_SECS << doublings).min(PENDING_PUSH_RETRY_MAX_SECS)
+}
 /// A pending push for an event (an agent finished, an approval closed) older
 /// than this is dropped instead of posted late: it would only be noise.
 pub const PENDING_EVENT_MAX_AGE_SECS: i64 = 60 * 60;
@@ -57,7 +81,7 @@ impl Pusher {
                 .build()
                 .expect("reqwest client"),
             deferred: false,
-            attempts: Default::default(),
+            failing: Default::default(),
         }
     }
 
@@ -143,9 +167,13 @@ impl Pusher {
     /// - One that no longer holds ([`still_current`]) is recorded unposted.
     /// - Otherwise its key is recorded **before** it is posted, so a crash
     ///   or a failover between the two loses that push rather than posting
-    ///   it twice. A post that fails keeps the row and is tried again on the
-    ///   next tick; after [`PENDING_PUSH_ATTEMPTS`] it is dropped with a log
-    ///   line, and the others go out meanwhile.
+    ///   it twice. A post that fails keeps the row and is tried again after
+    ///   [`PENDING_PUSH_RETRY_FIRST_SECS`], doubling up to
+    ///   [`PENDING_PUSH_RETRY_MAX_SECS`] (by `now`, not by ticks), while the
+    ///   others go out meanwhile. It is dropped with a log line once it no
+    ///   longer holds, or once its posts have failed for
+    ///   [`PENDING_PUSH_GIVE_UP_SECS`]: an ntfy that is down for minutes
+    ///   loses nothing.
     ///
     /// Returns how many it posted.
     pub async fn deliver_pending(
@@ -161,13 +189,13 @@ impl Pusher {
         let token = (self.secrets)("PRISM_PUSH_TOKEN");
         let mut posted = 0;
         for n in &pending {
-            let tried = self
-                .attempts
+            let failing = self
+                .failing
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&n.key)
                 .copied();
-            let post = match tried {
+            let post = match failing {
                 // Recorded by someone, and not a post of ours that failed.
                 None if sent.contains(&n.key) => false,
                 None => {
@@ -176,10 +204,14 @@ impl Pusher {
                     client.record_push(&n.key, now).await?;
                     post
                 }
-                Some(failed) if failed >= PENDING_PUSH_ATTEMPTS => {
+                // Waits for its next try; the row stays.
+                Some(f) if now < f.next_at => continue,
+                Some(f) if now - f.first >= PENDING_PUSH_GIVE_UP_SECS => {
                     eprintln!(
-                        "prism-worker: dropped push {} after {failed} failed posts",
-                        n.key
+                        "prism-worker: dropped push {} after {} failed posts over {} s",
+                        n.key,
+                        f.failures,
+                        now - f.first
                     );
                     false
                 }
@@ -187,24 +219,32 @@ impl Pusher {
             };
             if post && let Some(token) = token.as_deref() {
                 if let Err(err) = self.publish(token, n).await {
-                    let failed = {
-                        let mut attempts = self
-                            .attempts
+                    let f = {
+                        let mut failing = self
+                            .failing
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let failed = attempts.entry(n.key.clone()).or_insert(0);
-                        *failed += 1;
-                        *failed
+                        let f = failing.entry(n.key.clone()).or_insert(Failing {
+                            first: now,
+                            failures: 0,
+                            next_at: now,
+                        });
+                        f.failures += 1;
+                        f.next_at = now + retry_after(f.failures);
+                        *f
                     };
                     eprintln!(
-                        "prism-worker: posting push {} failed ({failed}/{PENDING_PUSH_ATTEMPTS}): {err}",
-                        n.key
+                        "prism-worker: posting push {} failed ({} times since {} s ago), trying again in {} s: {err}",
+                        n.key,
+                        f.failures,
+                        now - f.first,
+                        f.next_at - now
                     );
                     continue;
                 }
                 posted += 1;
             }
-            self.attempts
+            self.failing
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&n.key);
@@ -242,6 +282,7 @@ pub async fn still_current(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
     fn event(key: &str, title: &str, time: i64) -> Notification {
@@ -254,38 +295,94 @@ mod tests {
         }
     }
 
+    /// An ntfy at `url` that refuses titles `refused`, and answers 503 to
+    /// everything while `down`; the titles it took, and how many posts it
+    /// saw.
+    struct Ntfy {
+        url: String,
+        posts: Arc<Mutex<Vec<String>>>,
+        tries: Arc<std::sync::atomic::AtomicUsize>,
+        down: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Ntfy {
+        async fn start() -> Self {
+            let posts: Arc<Mutex<Vec<String>>> = Arc::default();
+            let tries: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+            let down: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+            let app = axum::Router::new().route(
+                "/",
+                axum::routing::post({
+                    let (posts, tries, down) =
+                        (Arc::clone(&posts), Arc::clone(&tries), Arc::clone(&down));
+                    move |axum::Json(body): axum::Json<serde_json::Value>| {
+                        let (posts, tries, down) =
+                            (Arc::clone(&posts), Arc::clone(&tries), Arc::clone(&down));
+                        async move {
+                            tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if down.load(std::sync::atomic::Ordering::SeqCst) {
+                                return axum::http::StatusCode::SERVICE_UNAVAILABLE;
+                            }
+                            let title = body["title"].as_str().unwrap_or_default().to_string();
+                            if title == "refused" {
+                                return axum::http::StatusCode::BAD_REQUEST;
+                            }
+                            posts.lock().expect("posts").push(title);
+                            axum::http::StatusCode::OK
+                        }
+                    }
+                }),
+            );
+            Self {
+                url: crate::testutil::serve(app).await,
+                posts,
+                tries,
+                down,
+            }
+        }
+
+        fn posts(&self) -> Vec<String> {
+            self.posts.lock().expect("posts").clone()
+        }
+
+        fn tries(&self) -> usize {
+            self.tries.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn secrets() -> Secrets {
+        Arc::new(|name: &str| (name == "PRISM_PUSH_TOKEN").then(|| "push".to_string()))
+    }
+
+    async fn pending_keys(client: &PrismClient) -> Vec<String> {
+        client
+            .pending_pushes()
+            .await
+            .expect("pending")
+            .into_iter()
+            .map(|n| n.key)
+            .collect()
+    }
+
+    #[test]
+    fn retries_back_off_from_five_seconds_to_five_minutes() {
+        let waits: Vec<i64> = (1..=9).map(retry_after).collect();
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+        assert_eq!(retry_after(u32::MAX), PENDING_PUSH_RETRY_MAX_SECS);
+    }
+
     /// Nitpick N1: the leader records a pending push's key before it posts
     /// it (at most once, also across a crash or a failover), retries one ntfy
-    /// refuses without holding up the others, drops it after
-    /// [`PENDING_PUSH_ATTEMPTS`], and drops an event push older than an hour.
+    /// refuses without holding up the others, and drops an event push older
+    /// than an hour.
     #[tokio::test]
     async fn pending_pushes_go_out_at_most_once_and_never_block_or_arrive_late() {
         let dir = tempfile::tempdir().expect("tempdir");
         let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
             .await
             .expect("open");
-        let posts: Arc<Mutex<Vec<String>>> = Arc::default();
-        let app = axum::Router::new().route(
-            "/",
-            axum::routing::post({
-                let posts = Arc::clone(&posts);
-                move |axum::Json(body): axum::Json<serde_json::Value>| {
-                    let posts = Arc::clone(&posts);
-                    async move {
-                        let title = body["title"].as_str().unwrap_or_default().to_string();
-                        if title == "refused" {
-                            return axum::http::StatusCode::BAD_REQUEST;
-                        }
-                        posts.lock().expect("posts").push(title);
-                        axum::http::StatusCode::OK
-                    }
-                }
-            }),
-        );
-        let url = crate::testutil::serve(app).await;
-        let secrets: Secrets =
-            Arc::new(|name: &str| (name == "PRISM_PUSH_TOKEN").then(|| "push".to_string()));
-        let pusher = Pusher::new(&url, "prism-test", Arc::clone(&secrets));
+        let ntfy = Ntfy::start().await;
+        let pusher = Pusher::new(&ntfy.url, "prism-test", secrets());
         let now = 1_800_000_000;
         for n in [
             event("agent.finished:r", "refused", now),
@@ -298,15 +395,6 @@ mod tests {
         ] {
             client.queue_push(&n, now).await.expect("queue");
         }
-        let pending_keys = || async {
-            client
-                .pending_pushes()
-                .await
-                .expect("pending")
-                .into_iter()
-                .map(|n| n.key)
-                .collect::<Vec<_>>()
-        };
 
         // The refused one doesn't hold up the fine one; the late one is
         // recorded unposted. Every key is recorded before any post.
@@ -314,23 +402,27 @@ mod tests {
             pusher.deliver_pending(&client, now).await.expect("deliver"),
             1
         );
-        assert_eq!(*posts.lock().expect("posts"), ["fine"]);
+        assert_eq!(ntfy.posts(), ["fine"]);
         let keys = client.pushed_keys().await.expect("keys");
         for key in ["agent.finished:r", "agent.finished:f", "agent.finished:old"] {
             assert!(keys.contains(key), "{key}");
         }
-        assert_eq!(pending_keys().await, ["agent.finished:r"]);
-        // Retried on each tick, then dropped after the fifth failure.
-        for _ in 2..=PENDING_PUSH_ATTEMPTS {
-            assert_eq!(
-                pusher.deliver_pending(&client, now).await.expect("retry"),
-                0
-            );
-            assert_eq!(pending_keys().await, ["agent.finished:r"]);
+        assert_eq!(pending_keys(&client).await, ["agent.finished:r"]);
+        // Not tried again before its backoff, however often the leader ticks.
+        let tries = ntfy.tries();
+        for t in [now + 2, now + 4] {
+            assert_eq!(pusher.deliver_pending(&client, t).await.expect("wait"), 0);
         }
-        assert_eq!(pusher.deliver_pending(&client, now).await.expect("drop"), 0);
-        assert!(pending_keys().await.is_empty());
-        assert_eq!(*posts.lock().expect("posts"), ["fine"]);
+        assert_eq!(ntfy.tries(), tries);
+        assert_eq!(
+            pusher
+                .deliver_pending(&client, now + 6)
+                .await
+                .expect("retry"),
+            0
+        );
+        assert_eq!(ntfy.tries(), tries + 1);
+        assert_eq!(pending_keys(&client).await, ["agent.finished:r"]);
 
         // A key recorded before its row went (a crash between recording and
         // posting, or the old leader's record after a failover): another
@@ -338,7 +430,7 @@ mod tests {
         let n = event("agent.finished:crash", "again", now);
         client.queue_push(&n, now).await.expect("queue");
         client.record_push(&n.key, now).await.expect("record");
-        let next_leader = Pusher::new(&url, "prism-test", secrets);
+        let next_leader = Pusher::new(&ntfy.url, "prism-test", secrets());
         assert_eq!(
             next_leader
                 .deliver_pending(&client, now)
@@ -346,8 +438,113 @@ mod tests {
                 .expect("deliver"),
             0
         );
-        assert!(pending_keys().await.is_empty());
-        assert_eq!(*posts.lock().expect("posts"), ["fine"]);
+        // It drops the failing one too: recorded by the old leader, so the
+        // new one can't tell whether it went out (at most once).
+        assert!(pending_keys(&client).await.is_empty());
+        assert_eq!(ntfy.posts(), ["fine"]);
+        client.close().await.expect("close");
+    }
+
+    /// Review 3, item 4: an ntfy that is down for two minutes loses nothing.
+    /// The leader ticks every two seconds; the push is tried with a backoff
+    /// (not every tick) and posted exactly once after ntfy is back, within
+    /// one longest backoff.
+    #[tokio::test]
+    async fn a_push_survives_ntfy_down_for_two_minutes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .expect("open");
+        let ntfy = Ntfy::start().await;
+        ntfy.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let pusher = Pusher::new(&ntfy.url, "prism-test", secrets());
+        let start = 1_800_000_000;
+        client
+            .queue_push(&event("agent.finished:a", "kept", start), start)
+            .await
+            .expect("queue");
+        let mut posted_at = None;
+        for t in (start..start + 600).step_by(2) {
+            if t >= start + 120 {
+                ntfy.down.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            if pusher.deliver_pending(&client, t).await.expect("deliver") > 0 {
+                assert!(posted_at.is_none(), "posted twice");
+                posted_at = Some(t);
+            }
+        }
+        let posted_at = posted_at.expect("posted once ntfy was back");
+        assert!(
+            (start + 120..=start + 120 + PENDING_PUSH_RETRY_MAX_SECS).contains(&posted_at),
+            "posted {} s after the start",
+            posted_at - start
+        );
+        assert_eq!(ntfy.posts(), ["kept"]);
+        // Tried at 0, 5, 15, 35, 75 and 155 s: six posts, not one per tick.
+        assert_eq!(ntfy.tries(), 6);
+        assert!(pending_keys(&client).await.is_empty());
+        client.close().await.expect("close");
+    }
+
+    /// A push ntfy keeps refusing is dropped after an hour of failures, and
+    /// one whose condition ends is dropped as soon as it no longer holds.
+    #[tokio::test]
+    async fn a_failing_push_is_dropped_after_an_hour_or_once_it_no_longer_holds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .expect("open");
+        let ntfy = Ntfy::start().await;
+        let pusher = Pusher::new(&ntfy.url, "prism-test", secrets());
+        let start = 1_800_000_000;
+        // A running agent's push stays current: only the hour drops it.
+        client
+            .save_agent(&rocky_prism::AgentRow {
+                thread_id: "t1".into(),
+                state: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("agent");
+        let started = Notification {
+            kind: "agent.started".into(),
+            key: "agent.started:t1".into(),
+            time: start,
+            title: "refused".into(),
+            agent_id: "t1".into(),
+            ..Notification::default()
+        };
+        // An event a minute short of its hour: it stops holding first.
+        let finished = event(
+            "agent.finished:b",
+            "refused",
+            start - PENDING_EVENT_MAX_AGE_SECS + 60,
+        );
+        for n in [&started, &finished] {
+            client.queue_push(n, start).await.expect("queue");
+        }
+        let mut gone = BTreeMap::new();
+        for t in (start..start + 2 * PENDING_PUSH_GIVE_UP_SECS).step_by(2) {
+            pusher.deliver_pending(&client, t).await.expect("deliver");
+            let pending = pending_keys(&client).await;
+            for key in ["agent.started:t1", "agent.finished:b"] {
+                if !pending.iter().any(|k| k == key) {
+                    gone.entry(key).or_insert(t - start);
+                }
+            }
+        }
+        let finished_gone = gone["agent.finished:b"];
+        assert!(
+            (60..60 + PENDING_PUSH_RETRY_MAX_SECS).contains(&finished_gone),
+            "dropped after {finished_gone} s"
+        );
+        let started_gone = gone["agent.started:t1"];
+        assert!(
+            (PENDING_PUSH_GIVE_UP_SECS..PENDING_PUSH_GIVE_UP_SECS + PENDING_PUSH_RETRY_MAX_SECS)
+                .contains(&started_gone),
+            "dropped after {started_gone} s"
+        );
+        assert!(ntfy.posts().is_empty());
         client.close().await.expect("close");
     }
 }

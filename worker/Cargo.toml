@@ -18,6 +18,8 @@ hex = "0.4"
 hmac = "0.12"
 hyper = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
+# Finds the host's NetBird address (getifaddrs).
+libc = "0.2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rocky-prism = { path = "../rocky-prism" }

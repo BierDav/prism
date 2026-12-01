@@ -1342,27 +1342,38 @@ mod tests {
     /// leader reaches): registered once, with a `/health` the test switches
     /// up and down, and probed once at the rig's clock ([`probe_hosts`]).
     async fn register_host(rig: &Rig) -> crate::testutil::FakeHealth {
-        let health = crate::testutil::FakeHealth::start("david-server", "").await;
-        // The rig's replica has no network, so no contact of its own: the
-        // entry as a host's registration leaves it.
+        register_machine(rig, "david-server").await
+    }
+
+    /// Registers `machine` as a host with a `/health` the test switches,
+    /// and probes every host once.
+    async fn register_machine(rig: &Rig, machine: &str) -> crate::testutil::FakeHealth {
+        let health = crate::testutil::FakeHealth::start(machine).await;
+        set_host_health(rig, machine, &health.url).await;
+        probe_hosts(rig).await;
+        health
+    }
+
+    /// Writes `machine`'s registration with `health` as its URL. The rig's
+    /// replica has no network, so no contact of its own: the entry as a
+    /// host's registration leaves it.
+    async fn set_host_health(rig: &Rig, machine: &str, health: &str) {
         let entry = rocky_prism::HostEntry {
-            machine: "david-server".into(),
+            machine: machine.into(),
             contact: "rocky://peer/test".into(),
-            health: health.url.clone(),
+            health: health.into(),
             runs_requests: true,
             registered_at: NOW,
             ..Default::default()
         };
         rig.client
             .set_setting(
-                &format!("{}david-server", rocky_prism::HOST_SETTING_PREFIX),
+                &format!("{}{machine}", rocky_prism::HOST_SETTING_PREFIX),
                 &serde_json::to_string(&entry).expect("json"),
                 NOW,
             )
             .await
             .expect("register");
-        probe_hosts(rig).await;
-        health
     }
 
     /// What every worker's `watch_hosts` does every 30 s: probe each host's
@@ -1689,8 +1700,9 @@ mod tests {
     /// `prism-host-requests` check (a condition, not an event); once it
     /// hasn't answered the leader's probes for `HOST_STALE_SECS` the leader
     /// takes them back and runs them, and the check resolves by itself.
-    /// Down for an hour, it is marked down (one write); a week after that
-    /// mark it is forgotten.
+    /// Down for an hour, it is marked down (one write); a month after that
+    /// mark it is forgotten, but only while another host answers: with
+    /// every host down at once, nobody is forgotten.
     #[tokio::test]
     async fn the_leader_takes_back_a_stopped_hosts_requests_and_alerts_while_they_wait() {
         let rig = rig().await;
@@ -1754,7 +1766,16 @@ mod tests {
             Some("host:david-server"),
             "not down yet"
         );
-        at(rocky_prism::HOST_WAIT_ALERT_SECS + rocky_prism::HOST_STALE_SECS + 1);
+        // Down counts from the first failed probe after the last answer.
+        at(stopped + rocky_prism::HOST_STALE_SECS - 1);
+        probe_hosts(&rig).await;
+        work.tick().await.expect("tick");
+        assert_eq!(
+            outcome(&rig, "w1").await.claimed_by.as_deref(),
+            Some("host:david-server"),
+            "failing for less than HOST_STALE_SECS"
+        );
+        at(stopped + rocky_prism::HOST_STALE_SECS);
         probe_hosts(&rig).await;
         work.tick().await.expect("tick");
         let w1 = outcome(&rig, "w1").await;
@@ -1807,17 +1828,151 @@ mod tests {
             "nothing written while it stays down"
         );
 
-        // Retired for a week: forgotten, no longer a mesh peer.
+        // Down for a month, but it is the only host and every host is
+        // down: this replica may be the one cut off, so nobody is forgotten.
         at(stopped + crate::host::HOST_FORGET_SECS + 1);
         probe_hosts(&rig).await;
         work.tick().await.expect("tick");
-        assert!(rig.client.hosts().await.expect("hosts").is_empty());
+        assert_eq!(rig.client.hosts().await.expect("hosts").len(), 1);
+        // Another host answers: this replica's view works, and david-server
+        // alone is gone. Forgotten, no longer a mesh peer.
+        let _other = register_machine(&rig, "david-mm").await;
+        work.tick().await.expect("tick");
+        let hosts: Vec<String> = rig
+            .client
+            .hosts()
+            .await
+            .expect("hosts")
+            .into_iter()
+            .map(|h| h.machine)
+            .collect();
+        assert_eq!(hosts, ["david-mm"]);
         assert_eq!(
             rig.client
                 .host_down_since("david-server")
                 .await
                 .expect("mark"),
             None
+        );
+    }
+
+    /// A held request whose run keeps failing (a storage error, say) is
+    /// tried again each claim timeout, then finished as failed with the
+    /// error after HOST_RUN_RETRIES retries, so the host stops rewriting it.
+    #[tokio::test]
+    async fn a_held_request_that_keeps_failing_is_finished_as_failed() {
+        use crate::host::HOST_RUN_RETRIES;
+        use rocky_prism::{RequestTable, host_claim};
+        let rig = rig().await;
+        let _health = register_host(&rig).await;
+        let host = host_work(&rig);
+        rig.client
+            .request_agent("f1", "do", "david-server", "x", "", "", "david-phone", NOW)
+            .await
+            .expect("request");
+        let claim = host_claim("david-server");
+        for _ in 0..HOST_RUN_RETRIES {
+            let line = host
+                .run_failed(RequestTable::AgentRequests, "f1", &claim, NOW, "disk full")
+                .await;
+            assert_eq!(line, "request:f1: disk full");
+            let o = outcome(&rig, "f1").await;
+            assert_eq!(o.done_at, None);
+            assert_eq!(o.claimed_by.as_deref(), Some(claim.as_str()));
+        }
+        let line = host
+            .run_failed(
+                RequestTable::AgentRequests,
+                "f1",
+                &claim,
+                NOW + 60,
+                "disk full",
+            )
+            .await;
+        assert_eq!(line, "request:f1: disk full; gave up after 7 tries");
+        let o = outcome(&rig, "f1").await;
+        assert_eq!(o.done_at, Some(NOW + 60));
+        assert_eq!(
+            o.error,
+            "disk full (prism host on david-server gave up after 7 tries)"
+        );
+        assert!(
+            rig.client
+                .held_requests(RequestTable::AgentRequests, &claim)
+                .await
+                .expect("held")
+                .is_empty()
+        );
+        assert_eq!(host.run_held().await.expect("run"), 0);
+    }
+
+    /// Review 3, item 1: a host whose health URL stops resolving (NetBird's
+    /// DNS, say) is never down on that account: its probes say nothing, so
+    /// the leader never takes back what it holds, never marks it down and
+    /// never forgets it, however long it lasts, while another host answers.
+    #[tokio::test]
+    async fn a_host_whose_name_does_not_resolve_is_never_down() {
+        let rig = rig().await;
+        let work = rig.work("prism-worker-0");
+        let at = |secs: i64| {
+            rig.clock.store(NOW + secs, Ordering::SeqCst);
+        };
+        let _health = register_host(&rig).await;
+        let _other = register_machine(&rig, "david-mm").await;
+        rig.client
+            .request_agent("u1", "do", "david-server", "x", "", "", "david-phone", NOW)
+            .await
+            .expect("request");
+        assert_eq!(
+            outcome(&rig, "u1").await.claimed_by.as_deref(),
+            Some("host:david-server")
+        );
+        // Its registration now names a host nothing resolves.
+        set_host_health(
+            &rig,
+            "david-server",
+            "http://david-server.invalid:7412/health",
+        )
+        .await;
+        for secs in [
+            60,
+            121,
+            600,
+            3601,
+            7200,
+            crate::host::HOST_FORGET_SECS + 7200,
+        ] {
+            at(secs);
+            probe_hosts(&rig).await;
+            work.tick().await.expect("tick");
+            // Live while its last answer is recent, then unknown, never down.
+            let state = rig.client.host_state("david-server", NOW + secs);
+            if secs > 120 {
+                assert_eq!(state, rocky_prism::HostState::Unknown, "at {secs}");
+            }
+            assert_ne!(state, rocky_prism::HostState::Down, "at {secs}");
+            assert_eq!(
+                outcome(&rig, "u1").await.claimed_by.as_deref(),
+                Some("host:david-server"),
+                "taken back at {secs}"
+            );
+        }
+        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 0);
+        assert_eq!(rig.client.hosts().await.expect("hosts").len(), 2);
+        assert_eq!(
+            rig.client
+                .host_down_since("david-server")
+                .await
+                .expect("mark"),
+            None
+        );
+        let after = rig.client.list_settings().await.expect("settings");
+        assert!(
+            !after
+                .iter()
+                .any(|row| row.key.starts_with("prism.down.")
+                    || row.key.starts_with("prism.retired.")),
+            "no down or retired mark: {after:?}"
         );
     }
 }

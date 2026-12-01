@@ -340,8 +340,6 @@ enum Direct {
 static HEALTH: std::sync::Mutex<Option<(String, std::time::Instant, bool)>> =
     std::sync::Mutex::new(None);
 
-/// Whether the workers answer at `url` (`GET /v1/health`), remembered
-/// briefly so a burst of actions checks once.
 /// Probes the `prism host` a request for `target` would go to, when this
 /// device can't tell yet whether it is up, so the request is written
 /// pre-claimed for a live host (`rocky_prism::hosts`). At most two seconds,
@@ -368,6 +366,8 @@ fn agent_machine(agent: &AgentRow) -> &str {
     }
 }
 
+/// Whether the workers answer at `url` (`GET /v1/health`), remembered
+/// briefly so a burst of actions checks once.
 async fn workers_reachable(url: &str) -> bool {
     if url.is_empty() {
         return true;

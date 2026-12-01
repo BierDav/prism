@@ -33,12 +33,10 @@ pub struct FakeHealth {
 }
 
 impl FakeHealth {
-    pub async fn start(machine: &str, node: &str) -> Self {
+    pub async fn start(machine: &str) -> Self {
         let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let answer = crate::host::HealthAnswer {
             machine: machine.into(),
-            node: node.into(),
-            runs_requests: true,
         };
         let flag = Arc::clone(&up);
         let app = Router::new().route(

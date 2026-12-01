@@ -240,13 +240,18 @@ impl Direct {
         if self.client.host_live(&host, now) {
             return Ok(false);
         }
+        // A device takes over on any probe that doesn't answer, a name that
+        // didn't resolve included: it runs the request itself only when no
+        // one acknowledged it, so it needs no proof the host is down.
+        let mut last = rocky_prism::Probe::Unknown;
         for _ in 0..2 {
-            if crate::host::probe_host(&self.http, &host).await {
-                self.client.note_host_probe(machine, true, now);
+            last = crate::host::probe_host(&self.http, &host).await;
+            if last == rocky_prism::Probe::Answered {
+                self.client.note_host_probe(machine, last, now);
                 return Ok(false);
             }
         }
-        self.client.note_host_probe(machine, false, now);
+        self.client.note_host_probe(machine, last, now);
         Ok(true)
     }
 
