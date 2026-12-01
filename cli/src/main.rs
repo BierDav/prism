@@ -241,8 +241,10 @@ fn t3_command(env: Env) -> devices::T3Command {
 /// the replica (the CLI itself has no Rocky in it, so every fleet host keeps
 /// a small `prism`).
 fn host_command(args: &[String], env: Env) -> i32 {
-    if !matches!(args, [] | [_]) || args.first().is_some_and(|a| a != "check") {
-        return fail("usage: prism host [check] (settings come from PRISM_HOST_* variables)");
+    if !matches!(args, [] | [_]) || args.first().is_some_and(|a| a != "check" && a != "drain") {
+        return fail(
+            "usage: prism host [check | drain] (settings come from PRISM_HOST_* variables)",
+        );
     }
     let worker = env("PRISM_WORKER")
         .filter(|w| !w.is_empty())

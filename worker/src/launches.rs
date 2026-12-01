@@ -1,10 +1,10 @@
 //! What a runner does with a request that launches a thread (a new agent,
 //! an alert fix) before it launches: its launch record decides
-//! (`rocky_prism::launches`). The leader, the hosts and the devices run the
-//! same code.
+//! (`rocky_prism::launches`). The leader and the hosts run the same code;
+//! the apps never launch.
 
-use crate::t3::{Launch, T3Hub};
-use rocky_prism::{LaunchRecord, LaunchState, PrismClient, RequestTable};
+use crate::t3::{Launch, LaunchError, T3Hub};
+use rocky_prism::{Advance, LaunchRecord, LaunchState, PrismClient, RequestTable};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -20,17 +20,19 @@ pub enum Ran {
 /// What the record of a request says to do now.
 #[derive(Debug)]
 pub enum Prior {
-    /// No launch started: launch, recording it first.
+    /// No launch started: resolve it and send the first attempt.
     Fresh,
-    /// The owner said to launch again: on this record's assignment.
+    /// Send the next attempt of this record (the owner said to launch
+    /// again, or the last attempt never reached T3): on its recorded route
+    /// with its recorded arguments ([`LaunchRecord::next_attempt`]).
     Again(LaunchRecord),
     /// Its thread is known: finish the request with it.
     Launched(Launch, LaunchRecord),
-    /// Leave it pending: the owner hasn't answered, or T3 didn't answer the
-    /// lookup. Tried again later ([`Retries`]).
+    /// Leave it pending: the owner hasn't answered, T3 didn't answer the
+    /// lookup, or the record moved meanwhile. Tried again later ([`Retries`]).
     Wait(String),
     /// The owner said not to launch it again.
-    Declined(LaunchRecord),
+    Abandoned(LaunchRecord),
 }
 
 /// The error a request the owner declined to launch again ends with.
@@ -41,71 +43,111 @@ pub fn declined_error(record: &LaunchRecord) -> String {
     )
 }
 
-/// Reads `request_id`'s launch record and settles what it can: a launch
-/// whose outcome is unknown ([`LaunchState::Started`]) is looked for on
-/// the recorded T3 by `marker`. Found: [`Prior::Launched`] (recorded).
-/// Not found: the owner is asked ([`PrismClient::ask_relaunch`]) and the
-/// request waits. T3 not answering: it waits and nothing is written.
+/// Reads `request_id`'s launch record and settles what it can: an attempt
+/// whose outcome is unknown ([`LaunchState::Started`]) is looked for on the
+/// recorded T3 by its marker. Found: [`Prior::Launched`] (recorded). Not
+/// found: the owner is asked ([`PrismClient::ask_relaunch`]) and the
+/// request waits. T3 not answering: it waits and nothing is written. Each
+/// change is a compare-and-set against what was read; when another runner
+/// or the owner moved the record meanwhile, it is read again.
 pub async fn prior(
     client: &PrismClient,
     t3: &T3Hub,
     table: RequestTable,
     request_id: &str,
-    marker: &str,
     now: i64,
 ) -> Result<Prior, String> {
-    let Some(record) = client
+    let mut current = client
         .launch_record(table, request_id)
         .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(Prior::Fresh);
-    };
-    Ok(match record.state {
-        LaunchState::Launched => Prior::Launched(
-            Launch {
-                thread_id: record.thread_id.clone(),
-                link: record.link.clone(),
-            },
-            record,
-        ),
-        LaunchState::Relaunch => Prior::Again(record),
-        LaunchState::Declined => Prior::Declined(record),
-        LaunchState::Uncertain => Prior::Wait(format!(
-            "waiting for the owner: launch {request_id} again on {}?",
-            record.place()
-        )),
-        LaunchState::Started => match t3.find_launch(&record, marker).await {
-            Ok(Some(launch)) => {
-                let mut launched = record.clone();
-                launched.state = LaunchState::Launched;
-                launched.thread_id = launch.thread_id.clone();
-                launched.link = launch.link.clone();
-                client
-                    .save_launch(&launched, now)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Prior::Launched(launch, launched)
+        .map_err(|e| e.to_string())?;
+    for _ in 0..3 {
+        let Some(record) = current.take() else {
+            return Ok(Prior::Fresh);
+        };
+        let lost = match record.state {
+            LaunchState::Launched => {
+                return Ok(Prior::Launched(
+                    Launch {
+                        thread_id: record.thread_id.clone(),
+                        link: record.link.clone(),
+                    },
+                    record,
+                ));
             }
-            Ok(None) => {
-                eprintln!(
-                    "prism-worker: launch {request_id} on {} never reported back and its thread isn't there; asking the owner",
+            LaunchState::Relaunch | LaunchState::Unsent => return Ok(Prior::Again(record)),
+            LaunchState::Abandoned => return Ok(Prior::Abandoned(record)),
+            LaunchState::Uncertain => {
+                return Ok(Prior::Wait(format!(
+                    "waiting for the owner: launch {request_id} again on {}?",
                     record.place()
-                );
-                client
-                    .ask_relaunch(&record, now)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Prior::Wait(format!(
-                    "asked the owner whether to launch {request_id} again"
-                ))
+                )));
             }
-            Err(err) => Prior::Wait(format!(
-                "looking for launch {request_id} on {} failed: {err}",
-                record.place()
-            )),
-        },
-    })
+            LaunchState::Started => match t3.find_launch(&record).await {
+                Ok(Some(launch)) => {
+                    let mut launched = record.clone();
+                    launched.state = LaunchState::Launched;
+                    launched.thread_id = launch.thread_id.clone();
+                    launched.link = launch.link.clone();
+                    match client
+                        .advance_launch(Some(&record), &launched, now)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        Advance::Done(r) => return Ok(Prior::Launched(launch, r)),
+                        Advance::Lost(now_is) => now_is,
+                    }
+                }
+                Ok(None) => {
+                    eprintln!(
+                        "prism-worker: launch {request_id} (attempt {}) on {} never reported back and its thread isn't there; asking the owner",
+                        record.attempt,
+                        record.place()
+                    );
+                    match client
+                        .ask_relaunch(&record, now)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        Advance::Done(_) => {
+                            return Ok(Prior::Wait(format!(
+                                "asked the owner whether to launch {request_id} again"
+                            )));
+                        }
+                        Advance::Lost(now_is) => now_is,
+                    }
+                }
+                Err(err) => {
+                    return Ok(Prior::Wait(format!(
+                        "looking for launch {request_id} on {} failed: {err}",
+                        record.place()
+                    )));
+                }
+            },
+        };
+        current = lost;
+    }
+    Ok(Prior::Wait(format!(
+        "launch {request_id} keeps changing; reading it again later"
+    )))
+}
+
+/// Sends the next attempt of `record` ([`Prior::Again`]) for `runner`.
+pub async fn launch_again(
+    client: &PrismClient,
+    t3: &T3Hub,
+    record: &LaunchRecord,
+    runner: &str,
+    now: i64,
+) -> Result<(Launch, LaunchRecord), LaunchError> {
+    eprintln!(
+        "prism-worker: launching {} again (attempt {}) on {}, as recorded",
+        record.request_id,
+        record.attempt + 1,
+        record.place()
+    );
+    t3.launch_recorded(client, Some(record), record.next_attempt(runner, now), now)
+        .await
 }
 
 /// The first retry of a pending request after this long, doubling up to
@@ -121,7 +163,9 @@ pub struct Retries(Mutex<BTreeMap<String, (i64, i64)>>);
 
 impl Retries {
     fn map(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, (i64, i64)>> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether `key` may run at `now`.
@@ -136,6 +180,12 @@ impl Retries {
             .get(key)
             .map_or(RETRY_FIRST_SECS, |(_, d)| (d * 2).min(RETRY_MAX_SECS));
         map.insert(key.to_string(), (now + delay, delay));
+    }
+
+    /// Whether `key` waits in this process: its runner holds it and tries
+    /// it again after the backoff, with no new claim.
+    pub fn waiting(&self, key: &str) -> bool {
+        self.map().contains_key(key)
     }
 
     /// `key` ran or ended.

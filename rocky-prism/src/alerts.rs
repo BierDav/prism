@@ -31,13 +31,15 @@ pub const ALERT_DISMISSED: &str = "dismissed";
 /// Alertmanager no longer had the alert (reconciliation).
 pub const ALERT_GONE: &str = "gone";
 
-/// What a device's claim on its own request starts with (`device:<name>`):
-/// it runs the request directly in T3 while the workers are unreachable, and
-/// no worker reclaims it as stale.
+/// What an older app's claim on its own request starts with
+/// (`device:<name>`): apps before P10 step 6 (round 3) ran their requests in
+/// T3 while the workers were unreachable. The leader takes such a claim over
+/// once it is a claim timeout old, as a worker's; devices no longer run
+/// requests.
 pub const DEVICE_CLAIM_PREFIX: &str = "device:";
 /// What a request addressed to a machine running `prism host` is written
-/// claimed with (`host:<machine>`): only that host runs it, and neither a
-/// worker nor a device ever reclaims it (`crate::hosts`).
+/// claimed with (`host:<machine>`): only that host runs it, and no worker
+/// reclaims it as stale (`crate::hosts`).
 pub const HOST_CLAIM_PREFIX: &str = "host:";
 
 pub const ACTION_FIX: &str = "fix";
@@ -1530,10 +1532,10 @@ impl PrismClient {
     }
 
     /// Requests no worker finished: unclaimed, or claimed before
-    /// `stale_before` by a worker that never finished them. Oldest first. A
-    /// device's own claim (`DEVICE_CLAIM_PREFIX`) and a host's
-    /// (`HOST_CLAIM_PREFIX`) never go stale: the device may have run it
-    /// directly in T3 already, and the host runs it whenever it can.
+    /// `stale_before` by a worker (or an older app, `DEVICE_CLAIM_PREFIX`)
+    /// that never finished them. Oldest first. A host's claim
+    /// (`HOST_CLAIM_PREFIX`) never goes stale: the host runs it whenever it
+    /// can, and the leader releases it by its own rules.
     pub async fn claimable_alert_actions(
         &self,
         stale_before: i64,

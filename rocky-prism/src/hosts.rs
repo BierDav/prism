@@ -44,7 +44,8 @@
 //! ([`PrismClient::acknowledge_held`]: `claimed_at` moves past
 //! `requested_at`). Then:
 //!
-//! - The leader's ordinary claims skip `host:%` as they skip `device:%`, but
+//! - The leader's ordinary claims skip `host:%` (and take an older app's
+//!   `device:%` claim once it is a claim timeout old), but
 //!   the leader takes back what a down host holds
 //!   ([`PrismClient::release_host_claims`]) and runs it as before, except a
 //!   request the host acknowledged less than the claim timeout ago.
@@ -72,7 +73,7 @@
 //! a live host whose `/health` says it scans that itself ([`SCAN_T3`],
 //! [`PrismClient::host_serves`]).
 
-use crate::alerts::{DEVICE_CLAIM_PREFIX, HOST_CLAIM_PREFIX};
+use crate::alerts::HOST_CLAIM_PREFIX;
 use crate::client::{PrismClient, storage_err};
 use crate::types::PrismError;
 use rocky_sdk::{SqlValue, params};
@@ -191,6 +192,12 @@ pub const RUNS_FIXES: &str = "run:fixes";
 pub const RUNS_QUESTIONS: &str = "run:questions";
 /// See [`RUNS_FIXES`].
 pub const RUNS_APPROVALS: &str = "run:approvals";
+/// A host whose `/health` says it `runs` `launches` reads a request's
+/// launch record before it launches (`crate::launches`). A binary without
+/// it launches an agent request again whatever its record says, so the
+/// leader takes back the agent requests with a record that such a host
+/// holds ([`PrismClient::release_journaled_agents`]).
+pub const RUNS_LAUNCHES: &str = "run:launches";
 
 /// The routing fields in the published device config, with no T3 credentials.
 #[derive(Default, Deserialize)]
@@ -484,10 +491,12 @@ pub fn host_claim(machine: &str) -> String {
     format!("{HOST_CLAIM_PREFIX}{machine}")
 }
 
-/// Whether a claim is one no worker reclaims once stale: a device's own, or
-/// a host's.
+/// Whether a claim is one no worker reclaims once stale: a host's. A
+/// device's own (`device:<name>`, from apps before P10 step 6, round 3) is
+/// reclaimed like a worker's once a claim timeout old: devices no longer
+/// run requests.
 pub fn held_elsewhere(claimed_by: &str) -> bool {
-    claimed_by.starts_with(DEVICE_CLAIM_PREFIX) || claimed_by.starts_with(HOST_CLAIM_PREFIX)
+    claimed_by.starts_with(HOST_CLAIM_PREFIX)
 }
 
 /// A request one host holds.
@@ -1178,6 +1187,40 @@ impl PrismClient {
         Ok(released)
     }
 
+    /// The leader takes back the unfinished agent requests `host:<machine>`
+    /// holds whose launch is recorded (`crate::launches`): the host runs a
+    /// binary that doesn't read launch records ([`RUNS_LAUNCHES`]) and would
+    /// launch them again. The leader then reads the record like any runner:
+    /// it reuses a known thread, looks for an unknown one and asks the
+    /// owner, never launching again unasked. A request the host
+    /// acknowledged at or after `acknowledged_since` stays with it, as in
+    /// [`PrismClient::release_host_claims`]. Returns how many it released.
+    pub async fn release_journaled_agents(
+        &self,
+        machine: &str,
+        acknowledged_since: i64,
+    ) -> Result<usize, PrismError> {
+        let claim = host_claim(machine);
+        let table = crate::RequestTable::AgentRequests;
+        let mut released = 0;
+        for held in self.held_requests(table, &claim).await? {
+            if (held.acknowledged() && held.claimed_at >= acknowledged_since)
+                || self.launch_record(table, &held.request_id).await?.is_none()
+            {
+                continue;
+            }
+            let _guard = self.alerts_lock.lock().await;
+            self.exec_one(
+                "UPDATE agent_requests SET claimed_by = NULL, claimed_at = NULL \
+                 WHERE request_id = ? AND claimed_by = ? AND claimed_at = ? AND done_at IS NULL",
+                params![held.request_id.clone(), claim.clone(), held.claimed_at],
+            )
+            .await?;
+            released += 1;
+        }
+        Ok(released)
+    }
+
     /// Per machine, the unfinished requests a `host:` claim holds.
     pub async fn host_waits(&self) -> Result<Vec<HostWait>, PrismError> {
         let mut by_machine: std::collections::BTreeMap<String, HostWait> = Default::default();
@@ -1344,8 +1387,9 @@ mod tests {
     }
 
     #[test]
-    fn device_and_host_claims_are_held_elsewhere() {
-        assert!(held_elsewhere("device:david-pixel"));
+    fn host_claims_are_held_elsewhere_and_old_device_claims_are_not() {
+        // An older app's `device:` claim is claimed again once stale.
+        assert!(!held_elsewhere("device:david-pixel"));
         assert!(held_elsewhere(&host_claim("david-mb")));
         assert!(!held_elsewhere("prism-worker-0"));
     }

@@ -140,9 +140,10 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   `android.settings.<device>` (a phone's published settings, which the
   phone reads from its replica as `GET /v1/android/settings`),
   `t3.device.<device>.<machine>.<client|mcp>` (a device's own T3 sessions,
-  which the T3 hosts register) and `t3.config` (what the devices run their
-  own requests with; both in docs/direct-fix.md), `prism.launch.<table>.<request_id>`
-  (a request's launch record, "Launch records"), `mail.accounts` and
+  which the T3 hosts register) and `t3.config` (the routing the devices
+  read; both in docs/direct-fix.md), `prism.launch.<table>.<request_id>#…`
+  (a request's launch record, one row per attempt, state and writer,
+  "Launch records"), `mail.accounts` and
   `moodle.sites` (what the apps set up), `quickme.session` and
   `quickme.access` (the owner's QuickMe session, "QuickMe session" below).
 - `publications(...)`: services the dev hosts publish while `prism publish`
@@ -176,9 +177,11 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
 
 Request rows are written once per `request_id`, claimed like `alert_actions`
 (unclaimed, stale after 5 minutes, or already the worker's) and finished only
-by their holder. A device that can't reach the workers claims its own request
-as `device:<name>` and runs it in T3 itself (docs/direct-fix.md); no worker
-reclaims such a claim. The leader forgets finished requests and closed approvals and
+by their holder. The apps never run a request themselves: a device that
+can't reach the workers only routes it, pre-claimed `host:<machine>` for a
+live host or unclaimed for the leader (docs/direct-fix.md). A `device:<name>`
+claim an older app wrote is claimed again like any other once it is stale.
+The leader forgets finished requests and closed approvals and
 questions after a week.
 
 A device asks for anything with a side effect (start an agent, send a follow-up,
@@ -910,15 +913,14 @@ things take one over:
   right now. A down host keeps a request whose launch it started (below);
   one that is live but can't run it, or isn't registered any more, gives it
   to the leader, which only looks for its thread.
-- **A device** that can't reach the workers, when the host hasn't
-  acknowledged the request within a minute (the device waits that long), or
-  at once if the host doesn't answer, including an inconclusive probe.
-  If the host already acknowledged, the device requires two failed probes
-  and no Rocky activity from the host's node in the last two minutes. A
-  device never takes over a request whose launch the host started.
-  Inconclusive probes leave an acknowledged request with the host
-  (docs/direct-fix.md). The same applies to answers and fixes a host holds
-  (an approval answer needs the device's client session with that machine).
+- **The leader, for a host that doesn't read launch records**: a live host
+  whose `/health` doesn't say it runs `launches` (an older binary, which
+  would launch a request again whatever its record says) gives back the
+  agent requests it holds whose launch is recorded. The leader reads the
+  record like any runner: it reuses a known thread, looks for an unknown
+  one and asks the owner, never launching again unasked.
+
+Devices take over nothing: they only route.
 
 Whoever runs it launches with the same request-keyed `clientRequestId`
 (`prism:agent:sha256(requested_by:request_id)`), on every route, including a
@@ -933,48 +935,102 @@ time by itself ("Launch records" below).
 #### Launch records
 
 A request that starts a thread (a new agent, an alert fix) has one launch
-record (`prism.launch.<table>.<request_id>` in `settings`,
-`rocky-prism/src/launches.rs`, `worker/src/launches.rs`), the one
-authoritative assignment of the request:
+record (`rocky-prism/src/launches.rs`, `worker/src/launches.rs`), the one
+authoritative assignment of the request and the history of its attempts:
 
-1. Right before the runner calls `t3_thread_launch` it writes the record
-   as `started`: the runner, the resolved machine and project (so an `auto`
-   pick is made once), the T3 it calls and the T3 the thread runs on, its
-   MCP session and the attempt. Every launch's first message names the
-   request on its second line (`Prism request: <clientRequestId>`).
-2. When T3 answers with the thread it writes `launched` with the thread.
-   T3 refusing the launch (a tool error, an HTTP 4xx, no connection) is a
-   definite failure and ends the request with its error. Any other error (a
-   timeout, a 5xx, a reply without a thread) leaves the outcome unknown and
-   the request pending.
-3. Whoever runs the request next (a retry, a restarted runner, a new
-   leader, a device or a host that takes it over) reads the record first:
-   `launched` is reused. `started` without a thread is looked for on the
-   recorded T3 by the marker: T3's search, then every thread created since
-   the launch, page by page (up to 1,000). Found, it is reused. Not found,
-   the record becomes `uncertain` and the owner is asked through Prism's
+1. The runner resolves the launch once: the target's route (the T3 it
+   calls, the link, the T3 the thread runs on), the project, and the exact
+   `t3_thread_launch` arguments (project, workspace strategy, model or
+   profile, title, message). Right before it calls T3 it checks that T3
+   answers at all (a T3 that is down costs no write), then records the
+   attempt as `started` with all of that, the runner, its MCP session and
+   the attempt number. Every attempt's first message names it on its second
+   line (`Prism request: <clientRequestId>`): attempt 1 uses the request's
+   key (`prism:agent:sha256(requested_by:request_id)` for agents), attempt
+   n `<key>:attempt-<n>`, so neither T3's dedupe nor a lookup ever takes one
+   attempt's thread for another's. The lookup matches the marker as a whole
+   line.
+2. When T3 answers with the thread it records `launched`. A call that never
+   reached T3 (no connection, or HTTP refused it before the tool ran) is
+   `unsent`: the next run sends the next attempt, without asking anyone.
+3. T3's failures keep their code (`OrchestratorMcpFailure`). Only a refusal
+   (`capability_denied`, `invalid_request`, `provider_unavailable`,
+   `model_unavailable`, the escalation denials, `thread_credential_required`,
+   `target_required`, `parent_not_active`) or the owner's own input (a
+   project on another machine, a missing project) ends a request with its
+   error. Anything else (`orchestration_error`, no code, a timeout, a 5xx,
+   a reply without a thread) may pass: before the launch the request just
+   waits; on the launch the outcome is unknown and the attempt stays
+   `started`. Only `thread_not_found` tells a lookup that a thread is gone.
+4. Whoever runs the request next (a retry, a restarted runner, a new
+   leader, a host that takes it over) reads the record first: `launched` is
+   reused. `started` without a thread is looked for on the recorded T3 by
+   the attempt's marker: T3's search, then every thread created since the
+   attempt, page by page (up to 1,000). Found, it is reused. Not found, the
+   attempt becomes `uncertain` and the owner is asked through Prism's
    questions, with a push: "<request> may already be running on <host>.
-   Launch again?". Only their "Launch again" (`relaunch`) launches it once
-   more, as a new attempt on the same recorded T3, machine and project;
-   "Don't launch" (`declined`) ends the request with that answer. The phone
-   applies the answer itself (it is a replica write); the leader or a host
-   act on it.
-4. A lookup T3 doesn't answer changes nothing: the request stays pending
-   and is tried again with a backoff (10 seconds, doubling to 5 minutes, in
-   the runner's memory). It never ends a request.
+   Launch again?". Only their "Launch again" (`relaunch`) sends the next
+   attempt, with the recorded arguments on the recorded route, never
+   resolved again; "Don't launch" (`abandoned`) ends the request with that
+   answer. The phone applies the answer itself (it is a replica write); the
+   leader or a host act on it.
+5. A lookup T3 doesn't answer, or any failure that may pass, changes
+   nothing: the request stays pending and is tried again with a backoff (10
+   seconds, doubling to 5 minutes, in the runner's memory), with no new
+   claim or acknowledgement. It never ends a request.
+
+Every change of a record is a compare-and-set: it commits only if the
+record is still what its writer read (same attempt and state), checked and
+written in one transaction; a writer that lost reads it again. Its rows are
+only ever inserted, one per attempt, state and writer node
+(`prism.launch.<table>.<request_id>#<attempt>.<state>.<node>` in
+`settings`), so rows from replicas that wrote at the same time never
+overwrite each other, and every replica reads the same winner: the highest
+attempt, then the state (`launched` > `relaunch` = `abandoned` >
+`uncertain` > `unsent` > `started`), then the writer node, never a
+timestamp. So a lookup that finishes after the owner answered can't turn
+the answer back: it loses, locally or in the merge, and a question it
+reopens on a replica that hadn't seen the answer is stale (a "launch
+again?" question counts as open only while its attempt is the record's and
+uncertain). Within one process only one runner launches a request at a time
+(an in-memory guard per request).
 
 A request with a record keeps its assignment. No runner other than its
-holder takes it over: the leader leaves it with a host that is down, a
-device never takes it, and a host doesn't acknowledge it again (its record
-keeps it there), so waiting writes nothing. A fix the leader took over is
-handed back only to the host that started it, and only once that host runs
-fixes again; otherwise, and for an agent request, the leader looks for the
-thread itself, through its own session with that T3. A request
-written before any launch started may still go to another live host, as
-before. A request without a record whose runner may have launched it
-without one (an older binary) is looked for by its marker before it
-launches, as before; that lookup failing also leaves it pending. Records go
-with the finished requests after a week.
+holder takes it over: the leader leaves it with a host that is down, and a
+host doesn't acknowledge it again (its record keeps it there), so waiting
+writes nothing. A fix the leader took over is handed back only to the host
+that started it, and only once that host runs fixes again; otherwise, and
+for an agent request, the leader looks for the thread itself, through its
+own session with that T3. A request written before any launch started may
+still go to another live host, as before. A request without a record whose
+runner may have launched it without one (an older binary) is looked for by
+its marker before it launches, as before; that lookup failing also leaves
+it pending. Records go with the finished requests after a week.
+
+Accepted, as in the mesh-leader design: two runners in a partition, each
+blind to the other's record, can both launch; the merge then picks one
+record, and the other thread is the owner's to close.
+
+#### Rolling a host back below launch records
+
+A `prism host` from before launch records reads no record and would launch
+a recorded agent request again. Rolling a host back below this version is
+not supported without draining it first:
+
+```sh
+prism host drain   # on the host, with the current binary running
+prism host drain   # again, until it says "Drained"
+```
+
+The first call asks the running host (through `prism-host-drain.json` in
+its data directory) to give back the recorded launches it holds, agents and
+fixes, to the leader, to launch nothing more, and to stop saying it runs
+`launches` and `fixes` in `/health`; the leader reads those records like any
+runner. The command succeeds once the host holds no recorded launch; only
+then install the older binary. Deleting the file ends the drain. As a
+second line of defence, the leader takes back the recorded agent requests
+of any live host whose `/health` doesn't say it runs `launches` (above),
+from its next probe on.
 
 When a request has waited ten minutes and the leader leaves it with the
 host, the check `prism-host-requests` fires. The alert resolves once no
@@ -985,7 +1041,7 @@ so probe changes and elapsed time alone leave the alert row untouched.
 down host holds, delivering the hosts' pending pushes, forgetting hosts and
 the `prism-host-requests` check all run in the leader's tick, and the
 leader is the pod holding the Kubernetes Lease. While no pod leads (the
-cluster is down), devices still take over unacknowledged requests and the
+cluster is down), devices still route requests to live hosts and the
 hosts keep running theirs, but nothing is taken back from a down host, no
 pending push is posted (they wait in the replica) and the check isn't
 raised. The code is written against "the leader", so it moves with the role
@@ -1015,8 +1071,8 @@ rows), so host and leader never erase each other's projects.
 Known limitation: `t3.config` is a replicated setting, and every enrolled
 replica (worker pods, hosts, the owner's devices) may write settings; the
 trust model treats all of them as members. A member writing the config can
-hand the hosts their scans or take them back, as it can already change what
-the devices run with. Tying the value to the leader mark keeps a stale or
+hand the hosts their scans or take them back, as it can already change how
+the devices route. Tying the value to the leader mark keeps a stale or
 copied value from taking effect under another leader, not a member that
 writes both rows.
 
@@ -1055,9 +1111,10 @@ pending-push row in one transaction (the agent's reported run, the thread's
 pending-push loop is the one path that posts them.
 
 That outbox is **at least once**. The leader posts each row once it sees
-it, if what it announces still holds (an approval or question still open,
-an agent not done, at most a day old; an event such as "agent finished" at
-most an hour old), and only then settles it: it records the key and drops
+it, if what it announces still holds (an approval still open or an agent
+not done, at most a day old; a question still open, whatever its age; an
+event such as "agent finished" at most an hour old), and only then settles
+it: it records the key and drops
 the row in one transaction. A crash or a failover before that, even right
 after the post, leaves the row, and the next leader posts it again; a post
 ntfy timed out on is retried too. Duplicates cost nothing: the message
@@ -1066,6 +1123,9 @@ carries the event's `key`, and the phone (and the Mac) handle each key once
 stays pending and is retried with time-based exponential backoff (5 seconds
 up to 5 minutes) without holding up the others; it is dropped after an hour
 of failures (or once its condition is no longer current) with a log line.
+A question's push is never dropped while the question is open, however long
+ntfy fails: a request may be waiting on the owner's answer ("Launch
+again?"). It settles once the question is answered or ends.
 Retry state lives in the leader's memory; a new leader starts it afresh. So
 "Agent started", `agent.finished` and `thread.finished` for a host's T3
 arrive whether the cluster was up or came back later.

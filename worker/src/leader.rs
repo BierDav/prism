@@ -4,9 +4,9 @@
 //! as leadership ends.
 
 use crate::config::Config;
+use crate::launches::Prior;
 use crate::lease::{Eligibility, LeaseClient, LeaseConfig, campaign};
 use crate::push::Pusher;
-use crate::launches::Prior;
 use crate::t3::{LaunchError, Secrets, T3Hub};
 use chrono::Utc;
 use rocky_prism::{
@@ -390,12 +390,17 @@ impl LeaderWork {
         // Its own claims whose launch waits, before their claim goes stale:
         // `retries` paces them.
         for own in self.client.held_alert_actions(&self.worker).await? {
+            let waits = self.retries.waiting(&crate::launches::retry_key(
+                rocky_prism::RequestTable::AlertActions,
+                &own.request_id,
+            ));
             if !items.iter().any(|r| r.request_id == own.request_id)
-                && self
-                    .client
-                    .launch_record(rocky_prism::RequestTable::AlertActions, &own.request_id)
-                    .await?
-                    .is_some()
+                && (waits
+                    || self
+                        .client
+                        .launch_record(rocky_prism::RequestTable::AlertActions, &own.request_id)
+                        .await?
+                        .is_some())
             {
                 items.push(own);
             }
@@ -431,14 +436,10 @@ impl LeaderWork {
                     // Back to the host that started it, if it runs fixes
                     // again; else the leader looks for it itself.
                     Some(r) => match r.runner.strip_prefix(rocky_prism::HOST_CLAIM_PREFIX) {
-                        Some(machine) => self
-                            .client
-                            .host_for_target(machine)
-                            .await?
-                            .filter(|h| {
-                                self.client.host_serves(h, rocky_prism::SCAN_T3, now)
-                                    && self.client.host_scans(&h.machine, rocky_prism::RUNS_FIXES)
-                            }),
+                        Some(machine) => self.client.host_for_target(machine).await?.filter(|h| {
+                            self.client.host_serves(h, rocky_prism::SCAN_T3, now)
+                                && self.client.host_scans(&h.machine, rocky_prism::RUNS_FIXES)
+                        }),
                         None => None,
                     },
                 };
@@ -454,11 +455,17 @@ impl LeaderWork {
                 }
             }
             let now = (self.now)();
-            let own = record.is_some() && req.claimed_by.as_deref() == Some(self.worker.as_str());
+            let own = (record.is_some() || self.retries.waiting(&key))
+                && req.claimed_by.as_deref() == Some(self.worker.as_str());
             if !own
                 && !self
                     .client
-                    .claim_alert_action(&req.request_id, &self.worker, now, now - CLAIM_TIMEOUT_SECS)
+                    .claim_alert_action(
+                        &req.request_id,
+                        &self.worker,
+                        now,
+                        now - CLAIM_TIMEOUT_SECS,
+                    )
                     .await?
             {
                 continue;
@@ -676,13 +683,13 @@ pub(crate) async fn prune_scans(client: &PrismClient, now: i64) {
     }
 }
 
-/// Runs one claimed alert action (fix): the leader's, a host's, and
-/// a device's own when the workers are unreachable (`crate::direct`).
+/// Runs one claimed alert action (fix): the leader's, and a host's.
 /// `req` is the row as `runner` read it before it claimed it. Its launch
 /// record comes first (`crate::launches::prior`), as for agents: a known
 /// launch is reused, an unknown one is looked for and left to the owner
-/// when it isn't found, and a launch goes only to the recorded T3. `Err`
-/// keeps the request pending (why): the runner tries it again later.
+/// when it isn't found, and every further attempt goes out with the
+/// recorded route and arguments. `Err` keeps the request pending (why):
+/// the runner tries it again later.
 pub async fn run_alert_action(
     client: &PrismClient,
     t3: &T3Hub,
@@ -706,20 +713,73 @@ pub async fn run_alert_action(
     if req.kind != ACTION_FIX {
         return Ok(failed(rocky_prism::unknown_action(&req.kind)));
     }
-    let marker = crate::t3::fix_marker(&req.instruction, &req.requested_by, &req.request_id);
-    let again = match crate::launches::prior(
+    let Some(_launching) =
+        client.launch_guard(rocky_prism::RequestTable::AlertActions, &req.request_id)
+    else {
+        return Err("another runner of this process launches it".into());
+    };
+    let launched = match crate::launches::prior(
         client,
         t3,
         rocky_prism::RequestTable::AlertActions,
         &req.request_id,
-        &marker,
         clock(),
     )
     .await?
     {
         Prior::Wait(why) => return Err(why),
-        Prior::Declined(record) => return Ok(failed(crate::launches::declined_error(&record))),
-        Prior::Launched(launch, r) => {
+        Prior::Abandoned(record) => {
+            return Ok(failed(crate::launches::declined_error(&record)));
+        }
+        Prior::Launched(launch, r) => Ok((launch, r)),
+        // The owner said to launch again, or it never reached T3: the
+        // recorded route and arguments, never resolved again.
+        Prior::Again(record) => {
+            crate::launches::launch_again(client, t3, &record, runner, clock()).await
+        }
+        Prior::Fresh => {
+            let profile = match client.alert_fix_profile().await {
+                Ok(p) => p,
+                Err(err) => return Ok(failed(storage_failure(err))),
+            };
+            match t3
+                .plan_fix(
+                    &row,
+                    &req.instruction,
+                    &req.requested_by,
+                    &req.request_id,
+                    &profile,
+                )
+                .await
+            {
+                Err(err) => Err(err),
+                Ok(mut first) => {
+                    first.table = "alert_actions".into();
+                    first.request_id = req.request_id.clone();
+                    first.runner = runner.to_string();
+                    first.started_at = clock();
+                    // Without a record, a runner that kept none (an older
+                    // binary) may have launched it: look first.
+                    match crate::t3::retry_since(
+                        req.requested_at,
+                        req.claimed_by.as_deref(),
+                        req.claimed_at,
+                        runner,
+                        clock(),
+                    ) {
+                        Some(since) => match t3.find_earlier(&first, since).await {
+                            Ok(Some(launch)) => Ok((launch, first)),
+                            Ok(None) => t3.launch_recorded(client, None, first, clock()).await,
+                            Err(err) => Err(err),
+                        },
+                        None => t3.launch_recorded(client, None, first, clock()).await,
+                    }
+                }
+            }
+        }
+    };
+    match launched {
+        Ok((launch, r)) => {
             let target = crate::t3::Target {
                 name: r.machine.clone(),
                 client: r.client.clone(),
@@ -727,51 +787,7 @@ pub async fn run_alert_action(
                 host: r.host.clone(),
                 ..crate::t3::Target::default()
             };
-            return Ok(fix_launched(client, pusher, clock, req, &row, launch, r.title, &target).await);
-        }
-        Prior::Again(record) => Some(record),
-        Prior::Fresh => None,
-    };
-    let profile = match client.alert_fix_profile().await {
-        Ok(p) => p,
-        Err(err) => return Ok(failed(storage_failure(err))),
-    };
-    let journal = crate::t3::Journal {
-        client,
-        record: rocky_prism::LaunchRecord {
-            table: "alert_actions".into(),
-            request_id: req.request_id.clone(),
-            runner: runner.to_string(),
-            attempt: again.as_ref().map_or(1, |r| r.attempt + 1),
-            ..rocky_prism::LaunchRecord::default()
-        },
-        now: clock(),
-    };
-    let launched = match &again {
-        // The owner said to launch again: on the recorded T3 only.
-        Some(r) => t3.fix_alert_on(&row, &req.instruction, &req.requested_by, &req.request_id, &profile, r, &journal).await,
-        None => {
-            t3.fix_alert(
-                &row,
-                &req.instruction,
-                &req.requested_by,
-                &req.request_id,
-                &profile,
-                crate::t3::retry_since(
-                    req.requested_at,
-                    req.claimed_by.as_deref(),
-                    req.claimed_at,
-                    runner,
-                    clock(),
-                ),
-                Some(&journal),
-            )
-            .await
-        }
-    };
-    match launched {
-        Ok((launch, title, target)) => {
-            Ok(fix_launched(client, pusher, clock, req, &row, launch, title, &target).await)
+            Ok(fix_launched(client, pusher, clock, req, &row, launch, r.title, &target).await)
         }
         Err(LaunchError::Failed(err)) => {
             eprintln!(
@@ -1163,11 +1179,12 @@ mod tests {
                 .await
                 .expect("claim")
         );
-        let (first, _, _) = work
+        let planned = work
             .t3
-            .fix_alert(&row, "restart the node", "david-phone", "r2", "fixes", None, None)
+            .plan_fix(&row, "restart the node", "david-phone", "r2", "fixes")
             .await
-            .expect("launch");
+            .expect("plan");
+        let first = work.t3.launch_unrecorded(&planned).await.expect("launch");
         let next = rig.work("prism-worker-1");
         next.tick().await.expect("tick");
         assert_eq!(
@@ -1382,219 +1399,6 @@ mod tests {
             "gone"
         );
     }
-    /// The workers are gone: the phone runs its own requests in T3 with its
-    /// own session, the config the leader published and the leader's code,
-    /// and no worker runs them again once it is back.
-    #[tokio::test]
-    async fn a_device_runs_its_own_requests_while_the_workers_are_unreachable() {
-        use crate::direct::{CONFIG_SETTING, DeviceSession, Direct, KIND_MCP, session_key};
-        let rig = rig().await;
-        let work = rig.work("prism-worker-0");
-        rig.fire("NodeNotReady").await;
-        work.tick().await.expect("tick");
-        let posts = rig.posts().len();
-
-        // The leader published the config without the workers' T3 URL.
-        let t3_url = rig.cfg.machines["david-server"].t3_url.clone();
-        let published = rig
-            .client
-            .get_setting(CONFIG_SETTING)
-            .await
-            .expect("get")
-            .expect("published");
-        assert!(!published.contains(&t3_url));
-        assert!(published.contains("/srv/selfhosted-platform"));
-
-        let clock = Arc::clone(&rig.clock);
-        let now: Clock = Arc::new(move || clock.load(Ordering::SeqCst));
-        // Without a session of its own the phone can't run anything.
-        let refused = Direct::open(Arc::clone(&rig.client), "david-phone", Arc::clone(&now)).await;
-        assert!(
-            refused
-                .err()
-                .expect("no sessions")
-                .contains("no T3 sessions")
-        );
-
-        // david-server registered the phone's MCP session.
-        let session = DeviceSession {
-            origin: t3_url.clone(),
-            token: "t3-token".into(),
-            environment_id: "env".into(),
-            expires_at: NOW + 3600,
-        };
-        rig.client
-            .set_setting(
-                &session_key("david-phone", "david-server", KIND_MCP),
-                &serde_json::to_string(&session).expect("json"),
-                NOW,
-            )
-            .await
-            .expect("session");
-        let direct = Direct::open(Arc::clone(&rig.client), "david-phone", Arc::clone(&now))
-            .await
-            .expect("open");
-        assert_eq!(direct.machines(), ["david-server"]);
-
-        // A fix: the leader's launch, in full access, claimed by the phone.
-        rig.request("r9", "fix", "").await;
-        assert!(direct.alert_action("r9").await.expect("fix"));
-        let launches = rig.t3.launches.lock().expect("launches").clone();
-        assert_eq!(launches.len(), 1);
-        assert_eq!(launches[0]["runtimeMode"], "full-access");
-        assert_eq!(launches[0]["placementProfile"], "fixes");
-        assert_eq!(launches[0]["projectId"], "project-platform");
-        assert_eq!(
-            launches[0]["clientRequestId"],
-            format!(
-                "prism:{}",
-                sha256_hex(&launch_key("investigate", "david-phone", "r9"))
-            )
-        );
-        let done = rig
-            .client
-            .alert_action("r9")
-            .await
-            .expect("get")
-            .expect("r9");
-        assert_eq!(done.claimed_by.as_deref(), Some("device:david-phone"));
-        assert!(done.done_at.is_some());
-        assert!(done.error.is_empty(), "{}", done.error);
-        let agent = rig
-            .client
-            .get_agent(&done.thread_id)
-            .await
-            .expect("get")
-            .expect("agent");
-        assert_eq!(agent.host, "david-server");
-        assert_eq!(agent.requested_by, "david-phone");
-        assert!(
-            !direct.alert_action("r9").await.expect("again"),
-            "done once"
-        );
-
-        // An agent of its own, and stopping it.
-        rig.client
-            .request_agent("a1", "do", "", "clean up", "", "", "david-phone", NOW)
-            .await
-            .expect("request");
-        assert!(direct.agent_request("a1").await.expect("agent"));
-        let started = rig
-            .client
-            .request_outcome(rocky_prism::RequestTable::AgentRequests, "a1")
-            .await
-            .expect("get")
-            .expect("a1");
-        assert!(started.error.is_empty(), "{}", started.error);
-        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 2);
-        rig.client
-            .request_agent_stop("s1", &started.thread_id, "david-phone", NOW)
-            .await
-            .expect("stop");
-        assert!(direct.agent_message("s1").await.expect("stop"));
-        assert_eq!(rig.t3.interrupts.lock().expect("interrupts").len(), 1);
-
-        // The device posted nothing; once the workers are back, their leader
-        // runs none of it again, not even after the claim timeout.
-        assert_eq!(rig.posts().len(), posts);
-        rig.clock
-            .fetch_add(CLAIM_TIMEOUT_SECS + 60, Ordering::SeqCst);
-        work.tick().await.expect("tick");
-        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 2);
-        assert_eq!(rig.t3.interrupts.lock().expect("interrupts").len(), 1);
-        // A request the phone claimed but never finished stays its own.
-        rig.request("r10", "fix", "").await;
-        let at = rig.clock.load(Ordering::SeqCst);
-        assert!(
-            rig.client
-                .claim_alert_action("r10", "device:david-phone", at, at - CLAIM_TIMEOUT_SECS)
-                .await
-                .expect("claim")
-        );
-        rig.clock
-            .fetch_add(CLAIM_TIMEOUT_SECS + 60, Ordering::SeqCst);
-        work.tick().await.expect("tick");
-        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 2);
-    }
-
-    /// The overlay's default is project "auto", which the leader picks with
-    /// its text generation. A device has none (the published config leaves
-    /// it out), so it must not claim such a request: claimed as
-    /// `device:<name>` it ended in an error at best, and at worst stayed the
-    /// device's own and never ran, since no worker takes a device's claim.
-    #[tokio::test]
-    async fn a_device_leaves_a_request_for_an_auto_project_to_the_workers() {
-        use crate::direct::{DeviceSession, Direct, KIND_MCP, session_key};
-        let rig = rig().await;
-        let work = rig.work("prism-worker-0");
-        work.tick().await.expect("tick");
-        let t3_url = rig.cfg.machines["david-server"].t3_url.clone();
-        let session = DeviceSession {
-            origin: t3_url,
-            token: "t3-token".into(),
-            environment_id: "env".into(),
-            expires_at: NOW + 3600,
-        };
-        rig.client
-            .set_setting(
-                &session_key("david-phone", "david-server", KIND_MCP),
-                &serde_json::to_string(&session).expect("json"),
-                NOW,
-            )
-            .await
-            .expect("session");
-        let clock = Arc::clone(&rig.clock);
-        let now: Clock = Arc::new(move || clock.load(Ordering::SeqCst));
-        let direct = Direct::open(Arc::clone(&rig.client), "david-phone", now)
-            .await
-            .expect("open");
-
-        rig.client
-            .request_agent(
-                "a1",
-                "do",
-                "auto",
-                "what is the uptime of david-server",
-                "",
-                "auto",
-                "david-phone",
-                NOW,
-            )
-            .await
-            .expect("request");
-        let why = direct
-            .agent_request("a1")
-            .await
-            .expect_err("left to the workers");
-        assert!(why.contains("waits for them"), "{why}");
-        let waiting = rig
-            .client
-            .request_outcome(rocky_prism::RequestTable::AgentRequests, "a1")
-            .await
-            .expect("get")
-            .expect("a1");
-        assert_eq!(waiting.claimed_by, None, "the device did not claim it");
-        assert_eq!(waiting.done_at, None);
-
-        // The leader takes it on its next pass.
-        work.tick().await.expect("tick");
-        let ran = rig
-            .client
-            .request_outcome(rocky_prism::RequestTable::AgentRequests, "a1")
-            .await
-            .expect("get")
-            .expect("a1");
-        assert_eq!(ran.claimed_by.as_deref(), Some("prism-worker-0"));
-        assert!(ran.done_at.is_some());
-
-        // A request naming its project still runs on the device.
-        rig.client
-            .request_agent("a2", "do", "", "clean up", "", "", "david-phone", NOW)
-            .await
-            .expect("request");
-        assert!(direct.agent_request("a2").await.expect("agent"));
-    }
-
     // --- The `prism host` mesh --------------------------------------------
 
     /// david-server runs `prism host` with the rig's T3 (the same T3 the
@@ -1663,30 +1467,6 @@ mod tests {
         work
     }
 
-    async fn phone(rig: &Rig, grace: Duration) -> crate::direct::Direct {
-        use crate::direct::{DeviceSession, Direct, KIND_MCP, session_key};
-        let session = DeviceSession {
-            origin: rig.cfg.machines["david-server"].t3_url.clone(),
-            token: "t3-token".into(),
-            environment_id: "env".into(),
-            expires_at: NOW + 30 * 86_400,
-        };
-        rig.client
-            .set_setting(
-                &session_key("david-phone", "david-server", KIND_MCP),
-                &serde_json::to_string(&session).expect("json"),
-                NOW,
-            )
-            .await
-            .expect("session");
-        let clock = Arc::clone(&rig.clock);
-        let now: Clock = Arc::new(move || clock.load(Ordering::SeqCst));
-        Direct::open(Arc::clone(&rig.client), "david-phone", now)
-            .await
-            .expect("open")
-            .with_host_grace(grace)
-    }
-
     fn outcome(
         rig: &Rig,
         id: &str,
@@ -1700,217 +1480,6 @@ mod tests {
                 .expect("get")
                 .expect("written")
         }
-    }
-
-    /// During an outage the phone reaches neither the workers nor the hosts
-    /// (it syncs with the cluster only). A request it writes for a host
-    /// machine is claimed `host:<machine>`; the phone runs it itself once
-    /// the host didn't acknowledge it within the grace, at once when the
-    /// host is down, and never when the host picked it up. Each runs once.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_phone_runs_a_hosts_request_during_an_outage_with_the_host_up_or_down() {
-        let rig = rig().await;
-        // The leader published its config, then the cluster went away.
-        rig.work("prism-worker-0").tick().await.expect("tick");
-        let health = register_host(&rig).await;
-        let host = host_work(&rig);
-        let request = |id: &'static str| {
-            let client = Arc::clone(&rig.client);
-            let at = rig.clock.load(Ordering::SeqCst);
-            async move {
-                client
-                    .request_agent(
-                        id,
-                        "do",
-                        "david-server",
-                        "build it",
-                        "",
-                        "",
-                        "david-phone",
-                        at,
-                    )
-                    .await
-                    .expect("request");
-            }
-        };
-
-        // The host is up but never sees the row: the phone waits out the
-        // grace, then runs it.
-        let direct = phone(&rig, Duration::from_millis(600)).await;
-        request("h1").await;
-        assert_eq!(
-            outcome(&rig, "h1").await.claimed_by.as_deref(),
-            Some("host:david-server")
-        );
-        let started = std::time::Instant::now();
-        assert!(direct.agent_request("h1").await.expect("taken over"));
-        assert!(
-            started.elapsed() >= Duration::from_millis(500),
-            "it waited for the host"
-        );
-        let h1 = outcome(&rig, "h1").await;
-        assert_eq!(h1.claimed_by.as_deref(), Some("device:david-phone"));
-        assert!(h1.done_at.is_some() && h1.error.is_empty(), "{}", h1.error);
-        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 1);
-        // The host sees it later: nothing left to run.
-        assert_eq!(host.run_held().await.expect("host"), 0);
-
-        // The host is up and picks it up within the grace: the phone leaves
-        // it alone.
-        let direct = phone(&rig, Duration::from_secs(20)).await;
-        request("h2").await;
-        // The host's request loop picks it up (acknowledges, then runs it)
-        // while the phone waits.
-        let racing = tokio::spawn({
-            let host = host_work(&rig);
-            async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                host.run_held().await.expect("host")
-            }
-        });
-        assert!(!direct.agent_request("h2").await.expect("left to the host"));
-        assert_eq!(racing.await.expect("ran"), 1);
-        // Acknowledged and finished: nothing to run again.
-        assert_eq!(host.run_held().await.expect("host"), 0);
-        let h2 = outcome(&rig, "h2").await;
-        assert_eq!(h2.claimed_by.as_deref(), Some("host:david-server"));
-        assert!(h2.done_at.is_some());
-        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 2);
-
-        // The host acknowledged h3, then went down before it finished: it
-        // no longer answers the phone's probe, and the phone runs it
-        // without waiting.
-        request("h3").await;
-        assert!(
-            rig.client
-                .acknowledge_held(
-                    rocky_prism::RequestTable::AgentRequests,
-                    "h3",
-                    "host:david-server",
-                    NOW,
-                    NOW - CLAIM_TIMEOUT_SECS,
-                )
-                .await
-                .expect("ack")
-        );
-        let direct = phone(&rig, Duration::from_secs(3600)).await;
-        health.set(false);
-        rig.clock
-            .fetch_add(rocky_prism::HOST_STALE_SECS + 1, Ordering::SeqCst);
-        let started = std::time::Instant::now();
-        assert!(direct.agent_request("h3").await.expect("taken over"));
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "it didn't wait out the grace"
-        );
-        let h3 = outcome(&rig, "h3").await;
-        assert_eq!(h3.claimed_by.as_deref(), Some("device:david-phone"));
-        assert!(h3.done_at.is_some());
-        // One thread per request, three in all.
-        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 3);
-        assert_eq!(rig.t3.distinct_threads(), 3);
-
-        // A phone without a session with that machine leaves it waiting.
-        health.set(true);
-        assert_eq!(probe_hosts(&rig).await, 1);
-        request("h4").await;
-        rig.client
-            .delete_setting(&crate::direct::session_key(
-                "david-phone",
-                "david-server",
-                crate::direct::KIND_MCP,
-            ))
-            .await
-            .expect("forget the session");
-        rig.client
-            .set_setting(
-                &crate::direct::session_key("david-phone", "david-mm", crate::direct::KIND_MCP),
-                &serde_json::to_string(&crate::direct::DeviceSession {
-                    origin: "http://127.0.0.1:9".into(),
-                    token: "t".into(),
-                    environment_id: String::new(),
-                    expires_at: NOW + 30 * 86_400,
-                })
-                .expect("json"),
-                NOW,
-            )
-            .await
-            .expect("session");
-        let clock = Arc::clone(&rig.clock);
-        let direct = crate::direct::Direct::open(
-            Arc::clone(&rig.client),
-            "david-phone",
-            Arc::new(move || clock.load(Ordering::SeqCst)),
-        )
-        .await
-        .expect("open")
-        .with_host_grace(Duration::ZERO);
-        let why = direct.agent_request("h4").await.expect_err("waits");
-        assert!(why.contains("no T3 session with david-server"), "{why}");
-        assert_eq!(
-            outcome(&rig, "h4").await.claimed_by.as_deref(),
-            Some("host:david-server")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_phone_needs_failed_probes_and_rocky_silence_for_an_acknowledged_host_claim() {
-        use rocky_prism::{HOST_STALE_SECS, RequestTable, host_claim};
-        let rig = rig().await;
-        rig.work("prism-worker-0")
-            .tick()
-            .await
-            .expect("publish config");
-        let health = register_host(&rig).await;
-        let direct = phone(&rig, Duration::ZERO).await;
-        let holder = host_claim("david-server");
-        rig.client
-            .request_agent(
-                "acked",
-                "do",
-                "david-server",
-                "x",
-                "",
-                "",
-                "david-phone",
-                NOW,
-            )
-            .await
-            .expect("request");
-        assert!(
-            rig.client
-                .acknowledge_held(RequestTable::AgentRequests, "acked", &holder, NOW + 1, NOW)
-                .await
-                .expect("host acknowledges before T3 launch")
-        );
-        rig.clock.store(NOW + HOST_STALE_SECS + 1, Ordering::SeqCst);
-        set_host_health(
-            &rig,
-            "david-server",
-            "http://david-server.invalid:7412/health",
-        )
-        .await;
-        assert!(!direct.agent_request("acked").await.expect("unknown health"));
-        let held = outcome(&rig, "acked").await;
-        assert_eq!(held.claimed_by.as_deref(), Some(holder.as_str()));
-        assert!(held.done_at.is_none());
-        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 0);
-
-        health.set(false);
-        set_host_health(&rig, "david-server", &health.url).await;
-        assert!(
-            direct
-                .agent_request("acked")
-                .await
-                .expect("failed probes, Rocky silence")
-        );
-        let finished = outcome(&rig, "acked").await;
-        assert_eq!(finished.claimed_by.as_deref(), Some("device:david-phone"));
-        assert!(
-            finished.done_at.is_some() && finished.error.is_empty(),
-            "{finished:?}"
-        );
-        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 1);
     }
 
     #[tokio::test]

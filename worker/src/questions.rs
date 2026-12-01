@@ -347,8 +347,9 @@ pub async fn process_question_answer(
         )
         .await
     {
-        if let crate::t3::T3Error::Tool(message) = &err
-            && GONE_MESSAGES.iter().any(|m| message.contains(m))
+        if let crate::t3::T3Error::Tool { code, message } = &err
+            && (code == crate::t3::THREAD_NOT_FOUND
+                || GONE_MESSAGES.iter().any(|m| message.contains(m)))
         {
             close_question_with_push(client, pusher, &q, "closed", now).await?;
             return Err("Not found.".into());

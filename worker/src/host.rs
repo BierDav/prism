@@ -534,6 +534,77 @@ pub fn check_command(data_dir: &Path, now: i64, out: &mut impl std::io::Write) -
     i32::from(check.status != "ok")
 }
 
+/// `prism host drain` asks the running host, through this file in its data
+/// directory, to get ready for a binary from before launch records
+/// ([`rocky_prism::RUNS_LAUNCHES`]): it gives back the recorded launches it
+/// holds (agents and fixes) to the leader, launches nothing more, and its
+/// `/health` stops saying it runs `launches` and `fixes`. It writes how
+/// many recorded launches it still holds into the file. Deleting the file
+/// ends the drain.
+pub const DRAIN_FILE: &str = "prism-host-drain.json";
+
+/// What the running host last wrote into [`DRAIN_FILE`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DrainState {
+    /// When `prism host drain` asked (unix seconds).
+    pub asked_at: i64,
+    /// When the running host last drained (0: not yet).
+    pub seen_at: i64,
+    /// The recorded launches it still holds.
+    pub left: usize,
+}
+
+/// `prism host drain`: asks the running host to drain ([`DRAIN_FILE`]), or
+/// says how far it got. Succeeds once the host holds no recorded launch:
+/// only then may an older binary run on this machine.
+pub fn drain_command(data_dir: &Path, now: i64, out: &mut impl std::io::Write) -> i32 {
+    let path = data_dir.join(DRAIN_FILE);
+    let state = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<DrainState>(&t).ok());
+    let Some(state) = state else {
+        let asked = DrainState {
+            asked_at: now,
+            ..DrainState::default()
+        };
+        let written = serde_json::to_string(&asked)
+            .map_err(|e| e.to_string())
+            .and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string()));
+        if let Err(err) = written {
+            let _ = writeln!(out, "writing {}: {err}", path.display());
+            return 1;
+        }
+        let _ = writeln!(
+            out,
+            "Asked prism host to drain: it gives back its recorded launches and launches nothing more. Run `prism host drain` again until it says drained. Delete {} to stop draining.",
+            path.display()
+        );
+        return 1;
+    };
+    if state.seen_at < state.asked_at {
+        let _ = writeln!(
+            out,
+            "prism host hasn't drained yet (asked {} s ago): is it running?",
+            now - state.asked_at
+        );
+        return 1;
+    }
+    if state.left > 0 {
+        let _ = writeln!(
+            out,
+            "Draining: prism host still holds {} recorded launch(es); the leader takes them back.",
+            state.left
+        );
+        return 1;
+    }
+    let _ = writeln!(
+        out,
+        "Drained: prism host holds no recorded launch. An older binary may run on this machine now."
+    );
+    0
+}
+
 /// The key a held request's failed runs are counted under.
 fn run_key(table: RequestTable, request_id: &str) -> String {
     match table {
@@ -665,7 +736,8 @@ impl HostWork {
     /// requests require the local MCP session.
     pub async fn run_held(&self) -> Result<usize, String> {
         let claim = self.claim();
-        let requests = self
+        let draining = self.drain(&claim).await?;
+        let mut requests = self
             .client
             .held_agent_requests(&claim)
             .await
@@ -675,11 +747,16 @@ impl HostWork {
             .held_agent_messages(&claim)
             .await
             .map_err(|e| e.to_string())?;
-        let fixes = self
+        let mut fixes = self
             .client
             .held_alert_actions(&claim)
             .await
             .map_err(|e| e.to_string())?;
+        if draining {
+            // An older binary takes over: it launches nothing more.
+            requests.clear();
+            fixes.clear();
+        }
         let approvals = self
             .client
             .held_requests(RequestTable::ApprovalAnswers, &claim)
@@ -836,6 +913,84 @@ impl HostWork {
         Ok(ran)
     }
 
+    /// While `prism host drain` asks ([`DRAIN_FILE`]): gives back the
+    /// recorded launches this host holds, says in its `/health` that it no
+    /// longer runs `launches` or `fixes`, and writes how many it still
+    /// holds. Otherwise keeps its `/health` saying everything it runs.
+    /// True while draining.
+    async fn drain(&self, claim: &str) -> Result<bool, String> {
+        let path = self.data_dir.join(DRAIN_FILE);
+        let state = std::fs::read_to_string(&path)
+            .ok()
+            .map(|t| serde_json::from_str::<DrainState>(&t).unwrap_or_default());
+        let mut runs = HealthAnswer::new(&self.machine, &self.t3).runs;
+        if state.is_some() {
+            runs.retain(|r| r != "launches" && r != "fixes");
+        }
+        {
+            let mut advertised = self
+                .advertised
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if advertised.runs != runs {
+                eprintln!("prism-worker: host: runs {}", runs.join(", "));
+                advertised.runs = runs;
+            }
+        }
+        let Some(mut state) = state else {
+            return Ok(false);
+        };
+        let now = (self.now)();
+        let err = |e: rocky_prism::PrismError| e.to_string();
+        // Whatever it acknowledged lately: nothing runs here any more.
+        let agents = self
+            .client
+            .release_journaled_agents(&self.machine, i64::MAX)
+            .await
+            .map_err(err)?;
+        let fixes = self
+            .client
+            .release_host_claims(&self.machine, i64::MAX, &[RequestTable::AlertActions], true)
+            .await
+            .map_err(err)?;
+        if agents + fixes > 0 {
+            eprintln!(
+                "prism-worker: host {}: draining, gave back {agents} recorded agent launch(es) and {fixes} fix(es)",
+                self.machine
+            );
+        }
+        let mut left = 0;
+        for held in self
+            .client
+            .held_requests(RequestTable::AgentRequests, claim)
+            .await
+            .map_err(err)?
+        {
+            if self
+                .client
+                .launch_record(RequestTable::AgentRequests, &held.request_id)
+                .await
+                .map_err(err)?
+                .is_some()
+            {
+                left += 1;
+            }
+        }
+        left += self
+            .client
+            .held_requests(RequestTable::AlertActions, claim)
+            .await
+            .map_err(err)?
+            .len();
+        if state.seen_at == 0 || state.left != left || now - state.seen_at >= 60 {
+            state.seen_at = now;
+            state.left = left;
+            let text = serde_json::to_string(&state).map_err(|e| e.to_string())?;
+            std::fs::write(&path, text).map_err(|e| format!("writing {}: {e}", path.display()))?;
+        }
+        Ok(true)
+    }
+
     /// Records a failed run of a held request or follow-up and, once it has
     /// failed more than [`HOST_RUN_RETRIES`] times, finishes it as failed
     /// with the error, so the host stops rewriting it every claim timeout.
@@ -903,9 +1058,9 @@ impl HostWork {
         )
     }
 
-    /// Whether to run a held request that launches a thread now. One with
-    /// a launch record stays with this host whatever its acknowledgement
-    /// (no device or leader takes over a launch it started), so it isn't
+    /// Whether to run a held request that launches a thread now. One that
+    /// waits in this process ([`crate::launches::Retries`]), or has a
+    /// launch record (no leader takes over a launch it started), isn't
     /// acknowledged again: it runs when its backoff allows, writing nothing.
     /// One waiting for the owner's answer doesn't run. Others are
     /// acknowledged as before ([`HostWork::acknowledge`]).
@@ -916,11 +1071,13 @@ impl HostWork {
         claim: &str,
         now: i64,
     ) -> Result<bool, String> {
-        if !self
-            .retries
-            .due(&crate::launches::retry_key(table, request_id), now)
-        {
+        let key = crate::launches::retry_key(table, request_id);
+        if !self.retries.due(&key, now) {
             return Ok(false);
+        }
+        // It waited in this process: acknowledged when it first ran.
+        if self.retries.waiting(&key) {
+            return Ok(true);
         }
         match self
             .client
@@ -1454,7 +1611,11 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
         // A down host keeps the launches it started: it looks for their
         // threads itself when it is back.
         let take_back = match host {
-            None => Some(("it isn't registered".to_string(), HOST_TABLES.to_vec(), true)),
+            None => Some((
+                "it isn't registered".to_string(),
+                HOST_TABLES.to_vec(),
+                true,
+            )),
             Some(h) if down.contains_key(&h.machine) => {
                 Some((down[&h.machine].clone(), HOST_TABLES.to_vec(), false))
             }
@@ -1472,6 +1633,28 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
                 })
             }
         };
+        // A live host on a binary that doesn't read launch records would
+        // launch a recorded agent request again: the leader takes those
+        // back and only looks for their threads (`crate::launches`).
+        if let Some(h) = host
+            && client.host_state(&h.machine, now) == HostState::Live
+            && !client.host_scans(&h.machine, rocky_prism::RUNS_LAUNCHES)
+        {
+            match client
+                .release_journaled_agents(&wait.machine, now - CLAIM_TIMEOUT_SECS)
+                .await
+            {
+                Ok(n) if n > 0 => eprintln!(
+                    "prism-worker: took back {n} recorded agent launch(es) from host {}: its /health doesn't say it runs launches (an older binary)",
+                    wait.machine,
+                ),
+                Ok(_) => {}
+                Err(err) => eprintln!(
+                    "prism-worker: taking back host {}'s recorded launches failed: {err}",
+                    wait.machine
+                ),
+            }
+        }
         if let Some((why, tables, with_launches)) = take_back {
             match client
                 .release_host_claims(
@@ -1624,7 +1807,8 @@ pub struct HealthAnswer {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scans: Vec<String>,
     /// What this binary can run of what it holds, beside agents and
-    /// follow-ups: `fixes` and `questions` with an MCP session, `approvals`
+    /// follow-ups: `launches` (it reads launch records before it launches,
+    /// always), `fixes` and `questions` with an MCP session, `approvals`
     /// with a client session. Whatever the published config says, so a
     /// leader can take back what a host rolled back to an older binary
     /// (which says nothing) can't run ([`lead_hosts`]).
@@ -1635,7 +1819,8 @@ pub struct HealthAnswer {
 impl HealthAnswer {
     /// The answer of a host with these sessions, before its first scan.
     pub fn new(machine: &str, t3: &HostT3) -> Self {
-        let mut runs = Vec::new();
+        // This binary reads launch records before it launches.
+        let mut runs = vec!["launches".to_string()];
         if t3.mcp_token.is_some() {
             runs.extend(["fixes".to_string(), "questions".to_string()]);
         }
@@ -3267,6 +3452,7 @@ mod tests {
             rocky_prism::RUNS_FIXES,
             rocky_prism::RUNS_QUESTIONS,
             rocky_prism::RUNS_APPROVALS,
+            rocky_prism::RUNS_LAUNCHES,
         ]
         .map(String::from)
         .to_vec()
@@ -3315,12 +3501,19 @@ mod tests {
         // david-tp acknowledges it and records its launch, then dies.
         assert!(
             client
-                .acknowledge_held(RequestTable::AlertActions, "f1", "host:david-tp", now + 1, 0)
+                .acknowledge_held(
+                    RequestTable::AlertActions,
+                    "f1",
+                    "host:david-tp",
+                    now + 1,
+                    0
+                )
                 .await
                 .expect("ack")
         );
         client
-            .save_launch(
+            .advance_launch(
+                None,
                 &LaunchRecord {
                     table: "alert_actions".into(),
                     request_id: "f1".into(),
@@ -3396,11 +3589,13 @@ mod tests {
         close_arc(client).await;
     }
 
-    /// Re-review 5: a host rolled back to a binary that runs only agents
-    /// and follow-ups (its `/health` says nothing in `runs`) gives back the
-    /// fixes and answers it holds, started launches included (the leader
-    /// looks for those itself), but not what it acknowledged within the
-    /// claim timeout, nor its agents. Once it says it runs them again,
+    /// Re-review 5 and round 3's D: a host rolled back to a binary that
+    /// runs only agents and follow-ups (its `/health` says nothing in
+    /// `runs`) gives back the fixes and answers it holds, started launches
+    /// included (the leader looks for those itself), and the agent requests
+    /// whose launch is recorded (that binary reads no record and would
+    /// launch them again), but not what it acknowledged within the claim
+    /// timeout, nor its other agents. Once it says it runs them again,
     /// nothing more is taken.
     #[tokio::test]
     async fn a_host_rolled_back_gives_back_what_it_cannot_run() {
@@ -3434,13 +3629,20 @@ mod tests {
         // f2 acknowledged just now: it may be running.
         assert!(
             client
-                .acknowledge_held(RequestTable::AlertActions, "f2", "host:david-tp", now - 10, 0)
+                .acknowledge_held(
+                    RequestTable::AlertActions,
+                    "f2",
+                    "host:david-tp",
+                    now - 10,
+                    0
+                )
                 .await
                 .expect("ack")
         );
         // f3's launch started (long ago).
         client
-            .save_launch(
+            .advance_launch(
+                None,
                 &LaunchRecord {
                     table: "alert_actions".into(),
                     request_id: "f3".into(),
@@ -3459,6 +3661,28 @@ mod tests {
             .request_agent("a1", "do", "david-tp", "x", "", "", "david-pixel", old)
             .await
             .expect("agent");
+        // a2's launch is recorded: the old binary would launch it again.
+        client
+            .request_agent("a2", "do", "david-tp", "y", "", "", "david-pixel", old)
+            .await
+            .expect("agent");
+        client
+            .advance_launch(
+                None,
+                &LaunchRecord {
+                    table: "agent_requests".into(),
+                    request_id: "a2".into(),
+                    runner: "host:david-tp".into(),
+                    client: "david-tp".into(),
+                    host: "david-tp".into(),
+                    started_at: old,
+                    attempt: 1,
+                    ..LaunchRecord::default()
+                },
+                old,
+            )
+            .await
+            .expect("record");
         client
             .upsert_open_question(&rocky_prism::QuestionRow {
                 question_id: "q1".into(),
@@ -3493,11 +3717,18 @@ mod tests {
                     .collect::<Vec<_>>()
             }
         };
-        assert_eq!(holds(RequestTable::AgentRequests).await, ["a1"]);
+        assert_eq!(holds(RequestTable::AgentRequests).await, ["a1", "a2"]);
         lead_hosts(&client, now).await;
         assert_eq!(holds(RequestTable::AlertActions).await, ["f2"]);
         assert!(holds(RequestTable::QuestionAnswers).await.is_empty());
         assert_eq!(holds(RequestTable::AgentRequests).await, ["a1"]);
+        let a2 = client
+            .request_outcome(RequestTable::AgentRequests, "a2")
+            .await
+            .expect("read")
+            .expect("a2");
+        assert!(a2.done_at.is_none());
+        assert_eq!(a2.claimed_by, None, "the leader runs a2 from its record");
         // Upgraded again: what it holds stays.
         client
             .handoff_unclaimed(RequestTable::AlertActions, "f1", "david-tp")
@@ -3634,6 +3865,126 @@ mod tests {
     /// MCP session, where T3's `clientRequestId` dedupes nothing: it finds
     /// the first launch's thread by the request's marker and adopts it, so
     /// T3 takes one launch call and there is one thread.
+    /// Round 3's D: before an older binary runs on a machine, `prism host
+    /// drain` has the running host give back the recorded launches it holds
+    /// (the older binary would launch them again), launch nothing more and
+    /// stop saying it runs `launches` and `fixes`. It says "drained" once
+    /// nothing recorded is left. Deleting the file ends the drain.
+    #[tokio::test]
+    async fn a_draining_host_gives_back_its_recorded_launches_and_launches_nothing() {
+        use crate::testutil::{FakeT3, serve};
+        use rocky_prism::LaunchRecord;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = Arc::new(
+            PrismClient::open_or_create(dir.path().join("replica").display().to_string(), None)
+                .await
+                .expect("open"),
+        );
+        let t3 = FakeT3::default();
+        let mut work = HostWork::new(
+            Arc::clone(&client),
+            "david-tp",
+            HostT3 {
+                origin: serve(t3.router()).await,
+                mcp_token: Some("t3-token".into()),
+                ..HostT3::default()
+            },
+        );
+        work.data_dir = dir.path().join("host");
+        std::fs::create_dir_all(&work.data_dir).expect("data dir");
+        let now = chrono::Utc::now().timestamp();
+        let entry = HostEntry {
+            machine: "david-tp".into(),
+            contact: "rocky://peer/test".into(),
+            runs_requests: true,
+            registered_at: now,
+            ..HostEntry::default()
+        };
+        client
+            .set_setting(
+                &format!("{}david-tp", rocky_prism::HOST_SETTING_PREFIX),
+                &serde_json::to_string(&entry).expect("json"),
+                now,
+            )
+            .await
+            .expect("register");
+        client.note_host_probe("david-tp", true, now);
+        for id in ["a1", "a2"] {
+            client
+                .request_agent(id, "do", "david-tp", "build it", "", "", "david-pixel", now)
+                .await
+                .expect("request");
+        }
+        client
+            .advance_launch(
+                None,
+                &LaunchRecord {
+                    table: "agent_requests".into(),
+                    request_id: "a1".into(),
+                    runner: work.claim(),
+                    client: "david-tp".into(),
+                    host: "david-tp".into(),
+                    started_at: now,
+                    attempt: 1,
+                    ..LaunchRecord::default()
+                },
+                now,
+            )
+            .await
+            .expect("record");
+        let held = || {
+            let client = Arc::clone(&client);
+            let claim = work.claim();
+            async move {
+                client
+                    .held_agent_requests(&claim)
+                    .await
+                    .expect("held")
+                    .into_iter()
+                    .map(|r| r.request_id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(held().await, ["a1", "a2"]);
+        let drain = |at: i64| {
+            let mut out = Vec::new();
+            let code = drain_command(&work.data_dir, at, &mut out);
+            (code, String::from_utf8(out).expect("utf8"))
+        };
+        let (code, said) = drain(now);
+        assert_eq!(code, 1, "{said}");
+        assert!(said.starts_with("Asked prism host to drain"), "{said}");
+        assert!(drain(now + 1).1.contains("hasn't drained yet"));
+
+        work.run_held().await.expect("drain");
+        assert_eq!(held().await, ["a2"], "a1's launch is recorded: given back");
+        assert_eq!(t3.launch_calls(), 0, "a draining host launches nothing");
+        let runs = work.advertised.lock().expect("health").runs.clone();
+        assert!(
+            !runs.iter().any(|r| r == "launches" || r == "fixes"),
+            "{runs:?}"
+        );
+        let (code, said) = drain(now + 2);
+        assert_eq!(code, 0, "{said}");
+        assert!(said.starts_with("Drained"), "{said}");
+
+        // Draining ends: it says it runs launches again and runs a2.
+        std::fs::remove_file(work.data_dir.join(DRAIN_FILE)).expect("undrain");
+        work.run_held().await.expect("run");
+        assert!(
+            work.advertised
+                .lock()
+                .expect("health")
+                .runs
+                .iter()
+                .any(|r| r == "launches")
+        );
+        assert_eq!(t3.launch_calls(), 1);
+        assert_eq!(held().await, Vec::<String>::new());
+        drop(work);
+        close_arc(client).await;
+    }
+
     #[tokio::test]
     async fn a_host_that_crashes_between_launch_and_finish_ends_with_one_thread() {
         use crate::testutil::{FakeT3, serve};
@@ -3737,17 +4088,22 @@ mod tests {
                 .is_none()
         );
 
-        // It died before recording the launch: the record says "started".
-        let mut started = client
+        // It died before recording the launch: only its "started" row is
+        // there.
+        for row in client.list_settings().await.expect("settings") {
+            if row.key.starts_with("prism.launch.agent_requests.req-1#")
+                && row.key.contains(".launched.")
+            {
+                client.delete_setting(&row.key).await.expect("forget");
+            }
+        }
+        let started = client
             .launch_record(RequestTable::AgentRequests, "req-1")
             .await
             .expect("read")
             .expect("record");
         assert_eq!(started.host, "david-tp");
-        started.state = rocky_prism::LaunchState::Started;
-        started.thread_id.clear();
-        started.link.clear();
-        client.save_launch(&started, now).await.expect("started");
+        assert_eq!(started.state, rocky_prism::LaunchState::Started);
         // Restarted, it runs it again at once (its record keeps it with
         // this host, whatever its acknowledgement), on a new session, and
         // adopts the thread the first launch started.
@@ -5376,247 +5732,6 @@ mod tests {
         drop((healths, ws_health));
         drop(hosts);
         a.close().await;
-    }
-
-    /// The phone and the host on separate replicas (nitpick N4): the phone
-    /// writes a request for the host, which reaches the host; then they part.
-    /// The host acknowledges and runs it; the phone never sees that, waits
-    /// out the grace and runs it too. Both finish on their own replica, then
-    /// they merge with the cluster: one done row, one thread, and the
-    /// "agent started" push the host left goes out once (the outbox is at
-    /// least once; the phone dedupes by key). The phone finds the host's
-    /// thread by its marker, so T3 takes one launch call.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_phone_and_a_host_both_run_a_request_apart_and_merge_into_one() {
-        use crate::testutil::{FakeHealth, FakeNtfy, FakeT3, serve};
-        let dir = tempfile::tempdir().expect("tempdir");
-        let a = loopback().await;
-        let (pod0, mut hosts, _) = admin_mesh(dir.path(), &a, &["david-tp"]).await;
-        let (tp, tp_link) = hosts.pop().expect("tp");
-        let t3 = FakeT3::default();
-        let t3_url = serve(t3.router()).await;
-        let ntfy = FakeNtfy::default();
-        let ntfy_url = serve(ntfy.router()).await;
-        let cfg = Config::parse(
-            &serde_json::json!({
-                "push": {"url": ntfy_url, "topic": "prism-test"},
-                "machines": {"david-tp": {"t3_url": t3_url}},
-            })
-            .to_string(),
-        )
-        .expect("config");
-        let now = chrono::Utc::now().timestamp();
-        pod0.set_setting(
-            crate::direct::CONFIG_SETTING,
-            &crate::direct::device_config(&cfg),
-            now,
-        )
-        .await
-        .expect("config");
-        pod0.set_setting(
-            &crate::direct::session_key("david-phone", "david-tp", crate::direct::KIND_MCP),
-            &serde_json::to_string(&crate::direct::DeviceSession {
-                origin: t3_url.clone(),
-                token: "t3-token".into(),
-                environment_id: String::new(),
-                expires_at: now + 30 * 86_400,
-            })
-            .expect("json"),
-            now,
-        )
-        .await
-        .expect("session");
-        let health = FakeHealth::start("david-tp").await;
-        let mut tp_work = HostWork::new(
-            Arc::clone(&tp),
-            "david-tp",
-            HostT3 {
-                origin: t3_url.clone(),
-                mcp_token: Some("t3-token".into()),
-                ..HostT3::default()
-            },
-        );
-        tp_work.health = health.url.clone();
-        tp_work.register().await.expect("register");
-
-        // The phone joins like any device and syncs with the cluster.
-        let phone_dir = dir.path().join("phone").display().to_string();
-        let p = loopback().await;
-        let invitation = pod0.invite(Some("david-phone")).await.expect("invite");
-        let phone = PrismClient::open_invited(
-            phone_dir.clone(),
-            invitation,
-            rocky_sdk::Network::Borrowed(p.transport()).into(),
-        )
-        .await
-        .expect("join");
-        phone
-            .add_peers(vec![pod0.contact().await.expect("contact")])
-            .await
-            .expect("peers");
-        wait_until(
-            "the phone has the config, its session and the host",
-            || async {
-                phone.hosts().await.is_ok_and(|h| h.len() == 1)
-                    && phone
-                        .get_setting(crate::direct::CONFIG_SETTING)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some()
-                    && crate::direct::device_sessions(&phone, "david-phone", now)
-                        .await
-                        .is_ok_and(|s| !s.is_empty())
-            },
-        )
-        .await;
-        // The phone probes the host as it writes: live, so pre-claimed.
-        crate::host::probe_target(&phone, &reqwest::Client::new(), "david-tp", now).await;
-        phone
-            .request_agent(
-                "x1",
-                "do",
-                "david-tp",
-                "build it",
-                "",
-                "",
-                "david-phone",
-                now,
-            )
-            .await
-            .expect("request");
-        wait_until("the host receives it", || async {
-            tp.held_agent_requests("host:david-tp")
-                .await
-                .is_ok_and(|r| r.len() == 1)
-        })
-        .await;
-
-        // They part: the cluster goes away, the phone is offline.
-        pod0.close().await.expect("close");
-        a.close().await;
-        phone.close().await.expect("close");
-        p.close().await;
-        let phone = Arc::new(
-            PrismClient::open_or_create(phone_dir.clone(), None)
-                .await
-                .expect("phone offline"),
-        );
-
-        // The host runs it and leaves the push for the leader.
-        assert_eq!(tp_work.run_held().await.expect("host"), 1);
-        assert_eq!(tp.pending_pushes().await.expect("pending").len(), 1);
-        // The phone never sees the acknowledgement: after the grace it runs
-        // it itself, into the same T3, and finds the host's thread there.
-        let direct = crate::direct::Direct::open(
-            Arc::clone(&phone),
-            "david-phone",
-            Arc::new(move || now + 1),
-        )
-        .await
-        .expect("open")
-        .with_host_grace(Duration::from_millis(500));
-        assert!(direct.agent_request("x1").await.expect("taken over"));
-        drop(direct);
-        // Taking over a host's claim, the phone looks for the host's launch
-        // first (its own T3 session would dedupe nothing) and adopts it.
-        assert_eq!(t3.launch_calls(), 1);
-        assert_eq!(t3.distinct_threads(), 1);
-        let on_phone = phone
-            .request_outcome(RequestTable::AgentRequests, "x1")
-            .await
-            .expect("read")
-            .expect("row");
-        let on_host = tp
-            .request_outcome(RequestTable::AgentRequests, "x1")
-            .await
-            .expect("read")
-            .expect("row");
-        assert_eq!(on_phone.claimed_by.as_deref(), Some("device:david-phone"));
-        assert_eq!(on_host.claimed_by.as_deref(), Some("host:david-tp"));
-        assert!(on_phone.done_at.is_some() && on_host.done_at.is_some());
-        assert_eq!(on_phone.thread_id, on_host.thread_id);
-        let thread = on_host.thread_id.clone();
-        close_arc(phone).await;
-
-        // They merge, with the cluster back.
-        let (a, p) = (loopback().await, loopback().await);
-        let pod0 = PrismClient::open_or_create(
-            dir.path().join("pod0").display().to_string(),
-            rocky_sdk::Network::Borrowed(a.transport()).into(),
-        )
-        .await
-        .expect("pod 0 back");
-        let phone = PrismClient::open_or_create(
-            phone_dir,
-            rocky_sdk::Network::Borrowed(p.transport()).into(),
-        )
-        .await
-        .expect("phone back");
-        let contacts = vec![
-            pod0.contact().await.expect("contact"),
-            tp.contact().await.expect("contact"),
-            phone.contact().await.expect("contact"),
-        ];
-        for r in [&pod0, &phone, tp.as_ref()] {
-            r.add_peers(contacts.clone()).await.expect("peers");
-        }
-        let key = format!("agent.started:{thread}");
-        wait_until("one outcome everywhere, and the push records", || async {
-            let mut rows = Vec::new();
-            for r in [&pod0, &phone, tp.as_ref()] {
-                rows.push(
-                    r.request_outcome(RequestTable::AgentRequests, "x1")
-                        .await
-                        .ok()
-                        .flatten(),
-                );
-            }
-            rows.iter().all(|r| r == &rows[0])
-                && pod0.pushed_keys().await.is_ok_and(|k| k.contains(&key))
-                && pod0
-                    .pending_pushes()
-                    .await
-                    .is_ok_and(|p| p.iter().any(|n| n.key == key))
-        })
-        .await;
-        let merged = pod0
-            .request_outcome(RequestTable::AgentRequests, "x1")
-            .await
-            .expect("read")
-            .expect("row");
-        assert!(
-            merged.done_at.is_some() && merged.error.is_empty(),
-            "{merged:?}"
-        );
-        assert_eq!(merged.thread_id, thread);
-        assert!(pod0.get_agent(&thread).await.expect("agent").is_some());
-        // The leader delivers what the host left, at least once: the
-        // phone recorded the key without posting it (it has no ntfy token),
-        // and the outbox row goes only with its own post. Posted once, and
-        // a second delivery posts nothing.
-        let secrets: Secrets =
-            Arc::new(|name: &str| (name == "PRISM_PUSH_TOKEN").then(|| "push".to_string()));
-        let pusher = Pusher::new(&ntfy_url, "prism-test", secrets);
-        assert_eq!(
-            pusher.deliver_pending(&pod0, now + 60).await.expect("push"),
-            1
-        );
-        assert_eq!(
-            pusher.deliver_pending(&pod0, now + 62).await.expect("push"),
-            0
-        );
-        assert_eq!(ntfy.posts.lock().expect("posts").len(), 1);
-        assert!(pod0.pending_pushes().await.expect("pending").is_empty());
-        assert_eq!(t3.distinct_threads(), 1);
-
-        drop(tp_work);
-        pod0.close().await.expect("close");
-        phone.close().await.expect("close");
-        close_arc(tp).await;
-        for link in [a, p, tp_link] {
-            link.close().await;
-        }
     }
 
     async fn listed_members(pod0: &PrismClient) -> Vec<rocky_prism::RockyMember> {

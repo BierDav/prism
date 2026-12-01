@@ -1,11 +1,13 @@
-# T3 directly from a device when the workers are unreachable
+# Devices route, the workers and hosts run
 
 The workers are how Prism normally acts: a device writes a request row, and
-the leading worker runs it in T3 (docs/worker.md). When a device can't reach
-the workers, it runs its own request in T3 over NetBird instead, using its
-own T3 sessions and the leader's own code (`worker/src/direct.rs`). The phone
-reaches the workers over `prism.quickme.at` and needs no NetBird handshake
-while they answer. It uses NetBird only for the fallback.
+the leading worker runs it in T3 (docs/worker.md). A `prism host` runs the
+requests for its own machine, with or without the cluster. The phone and the
+Macs never launch T3 work themselves: when the workers are unreachable they
+only route a request, pre-claimed for a live host or unclaimed for the
+leader, and it runs once a host or the leader gets it. This page covers the
+devices' T3 sessions, which the T3 hosts still register, and how a device
+routes.
 
 ## Pairing: automatic
 
@@ -38,60 +40,35 @@ The leader also publishes what targets and prompts need from its config
 (`t3.config`: the machines, the cluster's workspace, the instructions and
 the devices' public keys), without the workers' T3 URLs and credentials.
 
-## When a device runs a request itself
+## How a device routes a request
 
-`Replica.call` (`rocky-prism-ffi/src/api.rs`) checks the workers' health
-first (`GET https://prism.quickme.at/v1/health`, remembered for 30 s when
-up, 10 s when down). A worker answers it at once, without reading its
-replica: `503` only while its replica is incomplete (as `/ready`), `200`
-however busy the database is, since a busy leader still runs the request:
+`Replica.call` (`rocky-prism-ffi/src/api.rs`) writes every request row
+itself. A request for a dev host that runs `prism host` is written already
+claimed `host:<machine>` when that host is live to the device: its
+`/health` (port 7412 on its NetBird address) answered and says it runs that
+kind of request (docs/worker.md, "prism host"). That covers a new agent for
+that host (unless its project is `auto`), a follow-up or stop for an agent
+on it, a question answer for its T3, an approval answer for its machine and
+a fix whose execution host it is. The device probes those hosts before it
+writes, all at once and bounded to 2 seconds, so a cold probe cache during a
+cluster outage still finds a live host. The host acknowledges the request as
+it picks it up and runs it; its outcome reaches the device by sync.
 
-- **Reachable:** the request goes to the workers, as before. Approvals,
-  question answers and stops, which T3 takes only once anyway (an approval
-  carries the same `commandId` on both routes), also run on the device when
-  the workers haven't finished them after 8 s.
-- **Unreachable:** the device claims its own request row as
-  `device:<name>` and runs it right away with the leader's code: the same
-  target, prompt, placement profile and full access for a Fix; T3's client
-  API for an approval, with the same checks the leader makes (still
-  pending, unchanged, signed for an accept). No worker reclaims a device's
-  claim, so nothing runs twice once the workers are back; the finished row,
-  the agent and the closed approval sync to them then.
+Anything else is written unclaimed, for the leader, which routes it by the
+same rules or runs it itself. The device checks the workers' health first
+(`GET https://prism.quickme.at/v1/health`, remembered for 30 s when up,
+10 s when down): while they answer, or a host holds the request, the call
+waits for the outcome as before; while they don't and no host holds it,
+the call answers `202` at once with the reason and the request waits for
+the leader.
 
-A request for a dev host that runs `prism host` is different: when the
-device's probe of the host's `/health` answers (port 7412 on its NetBird
-address, probed as the device writes the request, never written to the
-replica), it is written already claimed as `host:<machine>`
-(docs/worker.md, "prism host"). That covers a new agent for that host
-(unless its project is `auto`) and a follow-up or stop for an agent on it.
-The host acknowledges the request as it picks it up and runs it, with or
-without the cluster, and its outcome reaches the device by sync. The
-workers' ordinary claims skip `host:` as they skip `device:`.
-
-During an outage the phone may sync with neither the workers nor the
-hosts. For an unacknowledged request, it waits up to a minute for an
-answering host to acknowledge it. If the host's probe gets no answer, the
-device can take over an unacknowledged request immediately. For an
-acknowledged request, it requires two failed probes and two minutes
-without Rocky activity from the host's node. An inconclusive probe leaves
-an acknowledged request with the host. It never takes over a request
-whose launch the host started (its launch record, docs/worker.md "Launch
-records"): only the host looks for that thread.
-
-The device needs an MCP session with the target machine (otherwise the
-call answers `202` with the reason). It takes the claim as `device:<name>`
-and launches into the host's T3 with the same request-keyed
-`clientRequestId` the host uses. T3 scopes that key to each MCP session.
-If the phone never receives the acknowledgement (or the launch record) from
-a host that has already started the request, both sessions can still
-launch a thread.
-
-A device with no sessions yet, or none for the target machine, leaves the
-request to the workers and answers `202` with the reason in `detail`. So does
-an agent request for the project `auto`: the leader picks it with its text
-generation, which the published config leaves out.
-A Fix, Do… or follow-up sent while the workers answered is never repeated on
-the device: the workers may already have started it.
+A device never claims a request as `device:<name>` and never calls T3 to
+launch, answer or approve anything. A `device:` claim an older app wrote is
+claimed again by the leader (or a host it routes it to) once it is older
+than the claim timeout (5 minutes), like any stale claim; the runner reads
+the request's launch record first (docs/worker.md, "Launch records"), so a
+thread the older app may have started is looked for rather than started
+again.
 
 New alerts and approvals still reach the devices through the workers, who
 watch every T3 for approvals with their own sessions and push them.

@@ -36,7 +36,8 @@ pub struct Pusher {
     deferred: bool,
     /// Pending pushes whose posts failed, in this process's memory: each is
     /// tried again with a backoff and dropped after
-    /// [`PENDING_PUSH_GIVE_UP_SECS`], so one message ntfy refuses never
+    /// [`PENDING_PUSH_GIVE_UP_SECS`] (a question's only once it closes), so
+    /// one message ntfy refuses never
     /// holds up the rest, and an ntfy that is down a while loses nothing.
     /// Lost with the process: after a restart or failover the row is posted
     /// again at once ([`Pusher::deliver_pending`]).
@@ -210,7 +211,9 @@ impl Pusher {
             let post = match failing {
                 // Waits for its next try; the row stays.
                 Some(f) if now < f.next_at => continue,
-                Some(f) if now - f.first >= PENDING_PUSH_GIVE_UP_SECS => {
+                // An open question of the owner's keeps its push however
+                // long ntfy fails: it settles when the question ends.
+                Some(f) if now - f.first >= PENDING_PUSH_GIVE_UP_SECS && !asks_owner(n) => {
                     eprintln!(
                         "prism-worker: dropped push {} after {} failed posts over {} s",
                         n.key,
@@ -258,17 +261,27 @@ impl Pusher {
     }
 }
 
+/// Whether a push asks the owner something (a question, Prism's "launch
+/// again?" among them): it stays pending, and is posted however late, for
+/// as long as the question is open, never given up after
+/// [`PENDING_PUSH_GIVE_UP_SECS`] or [`PENDING_PUSH_MAX_AGE_SECS`]. A request
+/// waits on the answer.
+fn asks_owner(n: &Notification) -> bool {
+    n.kind == "agent.question"
+}
+
 /// Whether a pending push still announces something true at `now`: at most
-/// [`PENDING_PUSH_MAX_AGE_SECS`] old, and for a condition, the condition
-/// still holds: an approval or a question still open, an agent still
-/// running. A push of an event that ended something (an agent finished, an
-/// approval closed) is current for [`PENDING_EVENT_MAX_AGE_SECS`] only.
+/// [`PENDING_PUSH_MAX_AGE_SECS`] old (a question: whatever its age), and for
+/// a condition, the condition still holds: an approval or a question still
+/// open, an agent still running. A push of an event that ended something
+/// (an agent finished, an approval closed) is current for
+/// [`PENDING_EVENT_MAX_AGE_SECS`] only.
 pub async fn still_current(
     client: &PrismClient,
     n: &Notification,
     now: i64,
 ) -> Result<bool, PrismError> {
-    if now - n.time > PENDING_PUSH_MAX_AGE_SECS {
+    if now - n.time > PENDING_PUSH_MAX_AGE_SECS && !asks_owner(n) {
         return Ok(false);
     }
     let id = n.key.split_once(':').map(|(_, id)| id).unwrap_or_default();
@@ -539,6 +552,74 @@ mod tests {
         assert_eq!(ntfy.posts(), ["kept"]);
         // Tried at 0, 5, 15, 35, 75 and 155 s: six posts, not one per tick.
         assert_eq!(ntfy.tries(), 6);
+        assert!(pending_keys(&client).await.is_empty());
+        client.close().await.expect("close");
+    }
+
+    /// Re-review 7: the push of an open owner question (Prism's "launch
+    /// again?", which a request waits on) is never given up while the
+    /// question is open: through an ntfy outage of more than a day it stays
+    /// pending and is posted once ntfy is back. It settles, unposted, once
+    /// the question is answered.
+    #[tokio::test]
+    async fn an_open_questions_push_outlasts_any_outage_and_settles_when_it_ends() {
+        use rocky_prism::{Advance, LaunchRecord, LaunchState, PENDING_PUSH_MAX_AGE_SECS};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .expect("open");
+        let ntfy = Ntfy::start().await;
+        let pusher = Pusher::new(&ntfy.url, "prism-test", secrets());
+        let start = 1_800_000_000;
+        let ask = |id: &'static str| {
+            let client = &client;
+            async move {
+                let record = LaunchRecord {
+                    table: "agent_requests".into(),
+                    request_id: id.into(),
+                    state: LaunchState::Started,
+                    host: "david-tp".into(),
+                    title: "clean up".into(),
+                    started_at: start,
+                    attempt: 1,
+                    ..LaunchRecord::default()
+                };
+                let Advance::Done(started) = client
+                    .advance_launch(None, &record, start)
+                    .await
+                    .expect("start")
+                else {
+                    panic!("start");
+                };
+                assert!(matches!(
+                    client.ask_relaunch(&started, start).await.expect("ask"),
+                    Advance::Done(_)
+                ));
+                started.question_id()
+            }
+        };
+        let q1 = ask("r1").await;
+        let q2 = ask("r2").await;
+        ntfy.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let end = start + PENDING_PUSH_MAX_AGE_SECS + 2 * PENDING_PUSH_GIVE_UP_SECS;
+        let mut answered = false;
+        for t in (start..end).step_by(60) {
+            pusher.deliver_pending(&client, t).await.expect("deliver");
+            if !answered && t >= start + 2 * PENDING_PUSH_GIVE_UP_SECS {
+                client.answer_relaunch(&q2, false, t).await.expect("no");
+                answered = true;
+            }
+        }
+        let keys = pending_keys(&client).await;
+        assert_eq!(keys, vec![format!("agent.question:{q1}")], "{keys:?}");
+        assert!(ntfy.posts().is_empty());
+        // ntfy is back: posted, late but while the owner still has to answer.
+        ntfy.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        pusher
+            .deliver_pending(&client, end + PENDING_PUSH_RETRY_MAX_SECS)
+            .await
+            .expect("deliver");
+        assert_eq!(ntfy.posts(), vec!["Launch again?".to_string()]);
         assert!(pending_keys(&client).await.is_empty());
         client.close().await.expect("close");
     }

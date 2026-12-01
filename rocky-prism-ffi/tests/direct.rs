@@ -1,8 +1,8 @@
-//! The phone's own route to T3 (`api.rs`, `prism_worker::direct`): while
-//! the workers are unreachable, `Replica::call` runs the phone's request in
-//! T3 with the phone's own sessions; while they answer, it leaves the
-//! request to them. A fake T3 (MCP and client API) and a fake health
-//! endpoint stand in for T3 and the workers.
+//! The phone routes requests and never runs them (`api.rs`): while the
+//! workers are unreachable it writes each request for a live `prism host`
+//! or leaves it unclaimed for the leader, and T3 never hears from it. A
+//! fake T3 (MCP and client API), a fake host `/health` and a fake workers'
+//! health endpoint stand in for T3, a host and the workers.
 
 use axum::{
     Json, Router,
@@ -310,9 +310,10 @@ async fn phone_with_host(sessions: bool, health: Option<String>) -> Phone {
                 host: "david-server".into(),
                 client: "david-server".into(),
                 title: "Which disk?".into(),
-                payload: json!({"questions": [{"id": "disk", "header": "Disk", "question": "Which disk?",
+                payload:
+                    json!({"questions": [{"id": "disk", "header": "Disk", "question": "Which disk?",
                     "options": [{"label": "sda"}, {"label": "sdb"}]}]})
-                .to_string(),
+                    .to_string(),
                 state: "open".into(),
                 created_at: at,
                 updated_at: at,
@@ -323,11 +324,7 @@ async fn phone_with_host(sessions: bool, health: Option<String>) -> Phone {
     }
     worker.close().await.expect("close");
     let replica = open_replica(path, false).await.expect("replica");
-    Phone {
-        replica,
-        t3,
-        dir,
-    }
+    Phone { replica, t3, dir }
 }
 
 /// A `prism host`'s `/health` for `machine`, saying it scans and runs
@@ -369,11 +366,15 @@ impl Phone {
     }
 }
 
+/// Round 3, decision A: the phone never runs a request itself. With the
+/// workers unreachable and no `prism host` for the machine, a fix, a new
+/// agent, a stop, a question answer and an approval answer are each
+/// written unclaimed for the leader and answered `202` at once; nothing
+/// reaches T3 from the phone, sessions or not.
 #[tokio::test(flavor = "multi_thread")]
-async fn without_the_workers_the_phone_fixes_starts_and_stops_in_t3() {
+async fn without_the_workers_the_phone_never_launches_and_leaves_it_to_the_leader() {
     let phone = phone(true).await;
     let down = nobody().await;
-
     let started = Instant::now();
     let (status, body) = phone
         .call(
@@ -384,32 +385,15 @@ async fn without_the_workers_the_phone_fixes_starts_and_stops_in_t3() {
             20,
         )
         .await;
-    assert_eq!(status, 201, "{body}");
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["pending"], true);
     assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "no wait for the workers"
+        body["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unreachable"),
+        "{body}"
     );
-    let thread = body["agent"]["id"].as_str().expect("agent").to_string();
-    assert_eq!(thread, "thread-1");
-    let launches = phone.t3.launches.lock().expect("launches").clone();
-    assert_eq!(launches.len(), 1);
-    assert_eq!(launches[0]["runtimeMode"], "full-access");
-    // No alert-fix profile is set: T3 places it with its own default.
-    assert!(launches[0].get("placementProfile").is_none());
-
-    // The same request again is the same launch.
-    let (status, _) = phone
-        .call(
-            &down,
-            "POST",
-            "/v1/alerts/1/fix",
-            json!({"requestId": "fix-1"}),
-            20,
-        )
-        .await;
-    assert!(status == 201 || status == 200, "{status}");
-    assert_eq!(phone.t3.launches.lock().expect("launches").len(), 1);
-
     let (status, body) = phone
         .call(
             &down,
@@ -419,25 +403,7 @@ async fn without_the_workers_the_phone_fixes_starts_and_stops_in_t3() {
             20,
         )
         .await;
-    assert_eq!(status, 201, "{body}");
-    assert_eq!(phone.t3.launches.lock().expect("launches").len(), 2);
-
-    let (status, body) = phone
-        .call(
-            &down,
-            "POST",
-            &format!("/v1/agents/{thread}/stop"),
-            json!({"requestId": "stop-1"}),
-            20,
-        )
-        .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(phone.t3.interrupts.lock().expect("interrupts").len(), 1);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn without_the_workers_the_phone_answers_an_approval_itself() {
-    let phone = phone(true).await;
+    assert_eq!(status, 202, "{body}");
     let (_, list) = phone.call("", "GET", "/v1/approvals", json!({}), 0).await;
     let mut view = list["approvals"][0].clone();
     let id = view["id"].as_str().expect("approval").to_string();
@@ -445,26 +411,56 @@ async fn without_the_workers_the_phone_answers_an_approval_itself() {
     let message = data_encoding_base64(&serde_json::to_vec(&view).expect("json"));
     let (status, body) = phone
         .call(
-            &nobody().await,
+            &down,
             "POST",
             &format!("/v1/approvals/{}/answer", encode(&id)),
             json!({"message": message}),
             20,
         )
         .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(*phone.t3.decisions.lock().expect("decisions"), ["decline"]);
-    let (_, list) = phone.call("", "GET", "/v1/approvals", json!({}), 0).await;
-    assert_eq!(list["approvals"], json!([]));
+    assert_eq!(status, 202, "{body}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "no wait for the unreachable workers"
+    );
+    assert!(phone.t3.launches.lock().expect("launches").is_empty());
+    assert!(phone.t3.decisions.lock().expect("decisions").is_empty());
+    assert!(phone.t3.interrupts.lock().expect("interrupts").is_empty());
+
+    phone.replica.shutdown().await.expect("shutdown");
+    let client = PrismClient::open_or_create(phone.dir.path().display().to_string(), None)
+        .await
+        .expect("open");
+    let fix = client
+        .alert_action("fix-1")
+        .await
+        .expect("read")
+        .expect("fix");
+    assert_eq!(fix.claimed_by, None);
+    let agent = client
+        .request_outcome(rocky_prism::RequestTable::AgentRequests, "do-1")
+        .await
+        .expect("read")
+        .expect("agent");
+    assert_eq!(agent.claimed_by, None);
+    assert!(
+        client
+            .claimable_approval_answers(i64::MAX)
+            .await
+            .expect("answers")
+            .iter()
+            .all(|a| a.claimed_by.is_none())
+    );
+    client.close().await.expect("close");
 }
 
+/// Reachable but slow workers: the phone only waits for them, whatever the
+/// request, and runs nothing itself.
 #[tokio::test(flavor = "multi_thread")]
-async fn slow_workers_leave_an_approval_to_the_phone_but_not_a_fix() {
+async fn slow_workers_are_waited_for_and_never_replaced_by_the_phone() {
     let phone = phone(true).await;
     let up = Arc::new(AtomicBool::new(true));
     let workers = workers(Arc::clone(&up)).await;
-
-    // Reachable workers run a fix; the phone only waits for them.
     let (status, body) = phone
         .call(
             &workers,
@@ -476,128 +472,93 @@ async fn slow_workers_leave_an_approval_to_the_phone_but_not_a_fix() {
         .await;
     assert_eq!(status, 202, "{body}");
     assert_eq!(body["pending"], true);
-    assert!(phone.t3.launches.lock().expect("launches").is_empty());
-
-    // An approval they haven't answered after a while, the phone answers.
     let (_, list) = phone.call("", "GET", "/v1/approvals", json!({}), 0).await;
     let mut view = list["approvals"][0].clone();
     let id = view["id"].as_str().expect("approval").to_string();
     view["decision"] = "decline".into();
     let message = data_encoding_base64(&serde_json::to_vec(&view).expect("json"));
-    let started = Instant::now();
     let (status, body) = phone
         .call(
             &workers,
             "POST",
             &format!("/v1/approvals/{}/answer", encode(&id)),
             json!({"message": message}),
-            20,
-        )
-        .await;
-    assert_eq!(status, 200, "{body}");
-    assert!(
-        started.elapsed() >= Duration::from_secs(7),
-        "the workers came first"
-    );
-    assert!(started.elapsed() < Duration::from_secs(15));
-    assert_eq!(*phone.t3.decisions.lock().expect("decisions"), ["decline"]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn without_sessions_the_request_waits_for_the_workers() {
-    let phone = phone(false).await;
-    let started = Instant::now();
-    let (status, body) = phone
-        .call(
-            &nobody().await,
-            "POST",
-            "/v1/alerts/1/fix",
-            json!({"requestId": "fix-3"}),
-            20,
+            2,
         )
         .await;
     assert_eq!(status, 202, "{body}");
-    assert_eq!(body["pending"], true);
-    assert!(
-        body["detail"]
-            .as_str()
-            .unwrap_or("")
-            .contains("no T3 sessions"),
-        "{body}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "no wait for the unreachable workers"
-    );
     assert!(phone.t3.launches.lock().expect("launches").is_empty());
+    assert!(phone.t3.decisions.lock().expect("decisions").is_empty());
 }
 
-/// Re-review 4: with the cluster down and nothing probed yet (a cold
-/// cache), the phone probes the host a fix, a question answer or an
-/// approval answer goes to before it writes it, so each is written
-/// pre-claimed for that live host, which reads only its own claims.
+/// Re-review 4 (and nit 8): with the cluster down and nothing probed yet (a
+/// cold cache, a fresh phone for each case), the phone probes the host a
+/// fix, a question answer or an approval answer goes to before it writes
+/// it, so each is written pre-claimed for that live host, which reads only
+/// its own claims.
 #[tokio::test(flavor = "multi_thread")]
 async fn with_the_cluster_down_a_cold_phone_hands_fixes_and_answers_to_the_live_host() {
-    let phone = phone_with_host(false, Some(host_health("david-server").await)).await;
     let down = nobody().await;
-    let (status, body) = phone
-        .call(
-            &down,
-            "POST",
-            "/v1/alerts/1/fix",
-            json!({"requestId": "fix-cold"}),
-            0,
-        )
-        .await;
-    assert_eq!(status, 202, "{body}");
-    let (status, body) = phone
-        .call(
-            &down,
-            "POST",
-            "/v1/questions/q1/answer",
-            json!({"answers": {"Disk": "sda"}, "requestId": "answer-cold"}),
-            0,
-        )
-        .await;
-    assert_eq!(status, 202, "{body}");
-    let (_, list) = phone.call("", "GET", "/v1/approvals", json!({}), 0).await;
-    let mut view = list["approvals"][0].clone();
-    let id = view["id"].as_str().expect("approval").to_string();
-    view["decision"] = "decline".into();
-    let message = data_encoding_base64(&serde_json::to_vec(&view).expect("json"));
-    let (status, body) = phone
-        .call(
-            &down,
-            "POST",
-            &format!("/v1/approvals/{}/answer", encode(&id)),
-            json!({"message": message}),
-            0,
-        )
-        .await;
-    assert_eq!(status, 202, "{body}");
-    assert!(phone.t3.launches.lock().expect("launches").is_empty());
-
-    phone.replica.shutdown().await.expect("shutdown");
-    let client = PrismClient::open_or_create(phone.dir.path().display().to_string(), None)
-        .await
-        .expect("open");
-    let fix = client
-        .alert_action("fix-cold")
-        .await
-        .expect("read")
-        .expect("fix");
-    assert_eq!(fix.claimed_by.as_deref(), Some("host:david-server"));
-    for table in [
-        rocky_prism::RequestTable::QuestionAnswers,
-        rocky_prism::RequestTable::ApprovalAnswers,
-    ] {
+    for case in ["fix", "question", "approval"] {
+        let phone = phone_with_host(false, Some(host_health("david-server").await)).await;
+        let (status, body) = match case {
+            "fix" => {
+                phone
+                    .call(
+                        &down,
+                        "POST",
+                        "/v1/alerts/1/fix",
+                        json!({"requestId": "fix-cold"}),
+                        0,
+                    )
+                    .await
+            }
+            "question" => {
+                phone
+                    .call(
+                        &down,
+                        "POST",
+                        "/v1/questions/q1/answer",
+                        json!({"answers": {"Disk": "sda"}, "requestId": "answer-cold"}),
+                        0,
+                    )
+                    .await
+            }
+            _ => {
+                let (_, list) = phone.call("", "GET", "/v1/approvals", json!({}), 0).await;
+                let mut view = list["approvals"][0].clone();
+                let id = view["id"].as_str().expect("approval").to_string();
+                view["decision"] = "decline".into();
+                let message = data_encoding_base64(&serde_json::to_vec(&view).expect("json"));
+                phone
+                    .call(
+                        &down,
+                        "POST",
+                        &format!("/v1/approvals/{}/answer", encode(&id)),
+                        json!({"message": message}),
+                        0,
+                    )
+                    .await
+            }
+        };
+        assert_eq!(status, 202, "{case}: {body}");
+        assert!(phone.t3.launches.lock().expect("launches").is_empty());
+        phone.replica.shutdown().await.expect("shutdown");
+        let client = PrismClient::open_or_create(phone.dir.path().display().to_string(), None)
+            .await
+            .expect("open");
+        let table = match case {
+            "fix" => rocky_prism::RequestTable::AlertActions,
+            "question" => rocky_prism::RequestTable::QuestionAnswers,
+            _ => rocky_prism::RequestTable::ApprovalAnswers,
+        };
         let held = client
             .held_requests(table, "host:david-server")
             .await
             .expect("held");
-        assert_eq!(held.len(), 1, "{table:?}");
+        assert_eq!(held.len(), 1, "{case}");
+        client.close().await.expect("close");
     }
-    client.close().await.expect("close");
 }
 
 fn encode(s: &str) -> String {

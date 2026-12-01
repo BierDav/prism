@@ -349,7 +349,7 @@ impl PrismClient {
             &format!(
                 "UPDATE {table} SET claimed_by = ?, claimed_at = ? \
                  WHERE request_id = ? AND done_at IS NULL \
-                 AND (claimed_by IS NULL OR claimed_by = ? OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%'))"
+                 AND (claimed_by IS NULL OR claimed_by = ? OR (claimed_at < ? AND claimed_by NOT LIKE 'host:%'))"
             ),
             params![worker, now, request_id, worker, stale_before],
         )
@@ -793,7 +793,7 @@ impl PrismClient {
             .db
             .query(
                 "SELECT request_id, approval_id, message, signature, requested_by, requested_at, claimed_by, claimed_at, done_at, error
-                 FROM approval_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%') OR (claimed_by = ? AND (claimed_at <= requested_at OR claimed_at < ?)))
+                 FROM approval_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'host:%') OR (claimed_by = ? AND (claimed_at <= requested_at OR claimed_at < ?)))
                  ORDER BY requested_at ASC",
                 params![stale_before, own, stale_before],
             )
@@ -946,7 +946,24 @@ impl PrismClient {
             let item = Self::row_to_question(&r);
             seen.entry(item.question_id.clone()).or_insert(item);
         }
-        Ok(seen.into_values().collect())
+        drop(rows);
+        let mut out = Vec::with_capacity(seen.len());
+        for q in seen.into_values() {
+            if self.question_still_asks(&q).await? {
+                out.push(q);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether an open question still asks something: a "launch again?"
+    /// question whose attempt is no longer uncertain is stale (it merged in
+    /// open from a replica that hadn't seen the answer).
+    async fn question_still_asks(&self, q: &QuestionRow) -> Result<bool, PrismError> {
+        if q.client != crate::launches::PRISM_QUESTION_CLIENT {
+            return Ok(true);
+        }
+        self.relaunch_question_open(&q.question_id).await
     }
 
     pub async fn get_open_question(
@@ -962,11 +979,16 @@ impl PrismClient {
             )
             .await
             .map_err(storage_err)?;
-        Ok(rows
+        let Some(q) = rows
             .next()
             .await
             .map_err(storage_err)?
-            .map(|r| Self::row_to_question(&r)))
+            .map(|r| Self::row_to_question(&r))
+        else {
+            return Ok(None);
+        };
+        drop(rows);
+        Ok(self.question_still_asks(&q).await?.then_some(q))
     }
 
     pub async fn close_question(
@@ -1039,7 +1061,7 @@ impl PrismClient {
             .db
             .query(
                 "SELECT request_id, question_id, answers_json, requested_by, requested_at, claimed_by, claimed_at, done_at, error
-                 FROM question_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%') OR (claimed_by = ? AND (claimed_at <= requested_at OR claimed_at < ?)))
+                 FROM question_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'host:%') OR (claimed_by = ? AND (claimed_at <= requested_at OR claimed_at < ?)))
                  ORDER BY requested_at ASC",
                 params![stale_before, own, stale_before],
             )
@@ -1245,7 +1267,7 @@ impl PrismClient {
         stale_before: i64,
     ) -> Result<Vec<AgentRequestRow>, PrismError> {
         self.agent_requests_where(
-            "done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%'))",
+            "done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'host:%'))",
             params![stale_before],
         )
         .await
@@ -1413,7 +1435,7 @@ impl PrismClient {
         stale_before: i64,
     ) -> Result<Vec<AgentMessageRow>, PrismError> {
         self.agent_messages_where(
-            "done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%'))",
+            "done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'host:%'))",
             params![stale_before],
         )
         .await

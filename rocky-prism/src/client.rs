@@ -105,6 +105,9 @@ pub struct PrismClient {
     /// ([`crate::hosts::HostLiveness`]): kept in memory only, since every
     /// replicated write costs every replica, phones included.
     pub(crate) liveness: std::sync::Mutex<crate::hosts::HostLiveness>,
+    /// The requests a runner of this process is launching now
+    /// ([`PrismClient::launch_guard`]).
+    pub(crate) launching: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl PrismClient {
@@ -239,6 +242,7 @@ impl PrismClient {
             assistant_lock: tokio::sync::Mutex::new(()),
             publications_lock: tokio::sync::Mutex::new(()),
             liveness: std::sync::Mutex::default(),
+            launching: std::sync::Mutex::default(),
         }
     }
 
