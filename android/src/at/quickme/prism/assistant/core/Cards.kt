@@ -111,12 +111,13 @@ data class TimerCard(val seconds: Int, val label: String = "", val startedAt: Lo
 
 /**
  * A device setting or action, as Gemini's "Settings • Flashlight" card: what
- * ([kind]: flashlight, dnd, volume, media, app, link, navigation), a title, a
- * subtitle, and its state where it has one.
+ * ([kind]: flashlight, dnd, volume, media, app, link, navigation, home), a
+ * title, a subtitle, and its state where it has one; [ref] names what it is
+ * about where the title can't (a Google Home device's ID).
  */
 @Serializable
 @SerialName("setting")
-data class SettingCard(val kind: String, val title: String, val subtitle: String = "", val on: Boolean? = null) : Card
+data class SettingCard(val kind: String, val title: String, val subtitle: String = "", val on: Boolean? = null, val ref: String = "") : Card
 
 /** Contacts found. */
 @Serializable

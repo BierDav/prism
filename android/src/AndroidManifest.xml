@@ -220,6 +220,15 @@
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density" />
         <activity android:name=".PlacementActivity" android:exported="false" />
+        <!-- Google's screen where the owner lets Prism into their Google Home
+             (HomeConsentActivity.kt): see-through, kept across rotation so the
+             request it started isn't lost. -->
+        <activity
+            android:name=".HomeConsentActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density" />
         <activity
             android:name=".assistant.AssistHistoryActivity"
             android:exported="false"

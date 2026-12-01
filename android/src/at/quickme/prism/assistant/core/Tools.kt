@@ -2,7 +2,7 @@
 // transcript while each runs, and the parsing of their arguments (the model's
 // JSON), with errors the model can act on. The tools themselves are
 // assistant/PhoneTools.kt (Android), assistant/T3Tools.kt and
-// assistant/SubscriptionTools.kt, among others.
+// assistant/SubscriptionTools.kt and assistant/HomeTools.kt, among others.
 
 package at.quickme.prism.assistant.core
 
@@ -40,6 +40,9 @@ object Tools {
     const val DND = "do_not_disturb"
     const val CALENDAR = "calendar_events"
     const val SCREENSHOT = "take_screenshot"
+    const val HOME_DEVICES = "home_devices"
+    const val HOME_CONTROL = "home_control"
+    const val HOME_COMMAND = "home_command"
     const val START_T3 = "start_t3_agent"
     const val LIST_T3 = "list_t3_threads"
     const val SEND_T3 = "send_to_t3_thread"
@@ -104,6 +107,9 @@ object Tools {
             DND -> "Switching Do Not Disturb"
             CALENDAR -> "Checking the calendar"
             SCREENSHOT -> "Looking at the screen"
+            HOME_DEVICES -> s("target")?.let { "Checking $it" } ?: "Checking Google Home"
+            HOME_CONTROL -> s("target")?.let { "Switching $it" } ?: "Controlling Google Home"
+            HOME_COMMAND -> "Asking Google Home"
             START_T3 -> "Handing this to a T3 agent"
             LIST_T3 -> "Looking at T3 threads"
             SEND_T3 -> "Sending to the T3 thread"
@@ -162,6 +168,7 @@ object Tools {
         DND -> "Do Not Disturb"
         CALENDAR -> "Calendar"
         SCREENSHOT -> "Screen"
+        HOME_DEVICES, HOME_CONTROL, HOME_COMMAND -> "Home"
         START_T3, LIST_T3, SEND_T3, T3_PROJECTS, T3_PROFILES -> "T3"
         SHOW_UI -> "Surface"
         WEB_SEARCH, WEB_FETCH -> "Web"
@@ -189,6 +196,8 @@ object Tools {
         DND -> "do_not_disturb_on"
         CALENDAR -> "calendar_month"
         SCREENSHOT -> "screenshot_monitor"
+        HOME_DEVICES, HOME_CONTROL -> "home_iot_device"
+        HOME_COMMAND -> "routine"
         START_T3, LIST_T3, SEND_T3, T3_PROJECTS, T3_PROFILES -> "terminal"
         SHOW_UI -> "dashboard"
         WEB_SEARCH -> "travel_explore"
@@ -235,6 +244,12 @@ class Args(val json: JsonObject) {
     }
 
     fun boolean(name: String): Boolean = optBoolean(name) ?: throw ToolArgumentException("\"$name\" is required")
+
+    fun optDouble(name: String): Double? {
+        val p = primitive(name) ?: return null
+        return p.doubleOrNull ?: p.contentOrNull?.trim()?.replace(',', '.')?.toDoubleOrNull()
+            ?: throw ToolArgumentException("\"$name\" must be a number")
+    }
 
     /** One of [allowed] (case-insensitive), or null when absent. */
     fun optChoice(name: String, allowed: Collection<String>): String? {

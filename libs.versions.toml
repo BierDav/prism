@@ -71,3 +71,8 @@ coroutines-play-services = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-
 wear-compose-material3 = { module = "androidx.wear.compose:compose-material3", version = "1.7.2" }
 wear-compose-foundation = { module = "androidx.wear.compose:compose-foundation", version = "1.7.2" }
 wear-input = { module = "androidx.wear:wear-input", version = "1.2.0" }
+# Google's Home APIs for the assistant's Google Home tools
+# (android/src/at/quickme/prism/assistant/GoogleHome.kt). Not on a Maven
+# server: android/home_sdk.py puts them into the local Maven repository.
+play-services-home = { module = "com.google.android.gms:play-services-home", version = "17.12.0" }
+play-services-home-types = { module = "com.google.android.gms:play-services-home-types", version = "17.12.0" }

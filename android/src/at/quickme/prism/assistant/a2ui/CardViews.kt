@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DateRange
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Person
@@ -489,7 +490,12 @@ private fun SettingView(card: SettingCard, act: CardAct) {
     var wanted by remember(card) { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(status.busy) { if (status.busy == null) wanted = null }
     val switchable = LocalCardsAct.current && Toggles.switchable(card)
-    ActionCard(settingIcon(card.kind), if (card.kind in setOf("app", "link", "navigation")) settingHeader(card.kind) else "Settings • ${card.title}", null) {
+    val header = when (card.kind) {
+        "app", "link", "navigation" -> settingHeader(card.kind)
+        "home" -> "Google Home"
+        else -> "Settings • ${card.title}"
+    }
+    ActionCard(settingIcon(card.kind), header, null) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(card.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -682,6 +688,7 @@ private fun settingIcon(kind: String): ImageVector = when (kind) {
     "media" -> Icons.Rounded.PlayArrow
     "navigation" -> Icons.Rounded.LocationOn
     "link", "app" -> PrismIcons.OpenInNew
+    "home" -> Icons.Rounded.Home
     else -> Icons.Rounded.Settings
 }
 

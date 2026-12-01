@@ -153,7 +153,7 @@ class AssistantSession(
         val m = matrix.also { matrixClient = it }
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
-            tools = phoneTools(context, capture, TurnGuard.turn(tap)) + matrixTools(m) + mailTools(app) + t3Tools(app) + webTools(app) +
+            tools = phoneTools(context, capture, TurnGuard.turn(tap)) + homeTools(app) { context } + matrixTools(m) + mailTools(app) + t3Tools(app) + webTools(app) +
                 waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app) + browserTools(app) { context } + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null }),
             systemPrompt = {
                 SystemPrompt.build(
@@ -373,7 +373,7 @@ class AssistantSession(
         if (card.on == on) return null
         val (name, args) = Toggles.call(card, on) ?: return "This switch can't be changed from here."
         // The owner's own hand: nothing to confirm.
-        val tool = phoneTools(context, capture, TurnGuard.BY_HAND).firstOrNull { it.name == name } ?: return "This switch can't be changed from here."
+        val tool = (phoneTools(context, capture, TurnGuard.BY_HAND) + homeTools(app) { context }).firstOrNull { it.name == name } ?: return "This switch can't be changed from here."
         val mine = conversationId
         return try {
             val output = tool.run(Args(args))
