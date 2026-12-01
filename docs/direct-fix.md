@@ -58,6 +58,15 @@ however busy the database is, since a busy leader still runs the request:
   claim, so nothing runs twice once the workers are back; the finished row,
   the agent and the closed approval sync to them then.
 
+A request for a dev host that runs `prism host` is different: it is written
+already claimed as `host:<machine>` (docs/worker.md, "prism host"). That
+covers a new agent for that host (unless its project is `auto`) and a
+follow-up or stop for an agent on it. Like `device:`, a `host:` claim is
+never reclaimed, by a worker or by a device. The device never runs such a
+request itself. The host runs it, with or without the cluster, and its
+outcome reaches the device by sync; until then the call answers `202`
+pending.
+
 A device with no sessions yet, or none for the target machine, leaves the
 request to the workers and answers `202` with the reason in `detail`. So does
 an agent request for the project `auto`: the leader picks it with its text
