@@ -23,6 +23,47 @@ pub async fn serve(app: Router) -> String {
     format!("http://{addr}")
 }
 
+/// A `prism host`'s `/health` (`crate::host::serve_health`), switchable
+/// down (503) and up again.
+#[derive(Clone)]
+pub struct FakeHealth {
+    pub up: Arc<std::sync::atomic::AtomicBool>,
+    /// The URL to register as the host's `health`.
+    pub url: String,
+}
+
+impl FakeHealth {
+    pub async fn start(machine: &str) -> Self {
+        let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let answer = crate::host::HealthAnswer {
+            machine: machine.into(),
+        };
+        let flag = Arc::clone(&up);
+        let app = Router::new().route(
+            "/health",
+            get(move || {
+                let answer = answer.clone();
+                let up = flag.load(std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if up {
+                        Json(answer).into_response()
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
+                }
+            }),
+        );
+        Self {
+            url: format!("{}/health", serve(app).await),
+            up,
+        }
+    }
+
+    pub fn set(&self, up: bool) {
+        self.up.store(up, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// A Lease API with optimistic concurrency on `metadata.resourceVersion`.
 #[derive(Clone, Default)]
 pub struct FakeLeases {

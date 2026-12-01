@@ -35,6 +35,10 @@ pub const ALERT_GONE: &str = "gone";
 /// it runs the request directly in T3 while the workers are unreachable, and
 /// no worker reclaims it as stale.
 pub const DEVICE_CLAIM_PREFIX: &str = "device:";
+/// What a request addressed to a machine running `prism host` is written
+/// claimed with (`host:<machine>`): only that host runs it, and neither a
+/// worker nor a device ever reclaims it (`crate::hosts`).
+pub const HOST_CLAIM_PREFIX: &str = "host:";
 
 pub const ACTION_FIX: &str = "fix";
 
@@ -56,6 +60,11 @@ const MAX_REQUEST_ID_BYTES: usize = 200;
 
 /// A push undelivered for this long is dropped instead of flooding the phone.
 pub const PUSH_STALE_SECS: i64 = 60 * 60;
+/// The `settings` key prefix of the pushes hosts leave for the leader
+/// ([`PrismClient::queue_push`]).
+pub const PENDING_PUSH_PREFIX: &str = "prism.push.pending.";
+/// A pending push older than this is dropped unposted, however current.
+pub const PENDING_PUSH_MAX_AGE_SECS: i64 = 24 * 60 * 60;
 /// ntfy keeps a week; the leader remembers posted keys a bit longer.
 pub const PUSH_KEEP_SECS: i64 = 8 * 24 * 60 * 60;
 
@@ -1508,8 +1517,9 @@ impl PrismClient {
 
     /// Requests no worker finished: unclaimed, or claimed before
     /// `stale_before` by a worker that never finished them. Oldest first. A
-    /// device's own claim (`DEVICE_CLAIM_PREFIX`) never goes stale: the
-    /// device may have run it directly in T3 already.
+    /// device's own claim (`DEVICE_CLAIM_PREFIX`) and a host's
+    /// (`HOST_CLAIM_PREFIX`) never go stale: the device may have run it
+    /// directly in T3 already, and the host runs it whenever it can.
     pub async fn claimable_alert_actions(
         &self,
         stale_before: i64,
@@ -1524,7 +1534,7 @@ impl PrismClient {
                         && !a
                             .claimed_by
                             .as_deref()
-                            .is_some_and(|by| by.starts_with(DEVICE_CLAIM_PREFIX))
+                            .is_some_and(crate::hosts::held_elsewhere)
                 })
             })
             .collect())
@@ -1548,7 +1558,7 @@ impl PrismClient {
                     "UPDATE alert_actions SET claimed_by = ?, claimed_at = ? \
                      WHERE request_id = ? AND done_at IS NULL \
                      AND (claimed_by IS NULL OR claimed_by = ? \
-                     OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%'))",
+                     OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%'))",
                     params![
                         worker_owned.clone(),
                         now,
@@ -1689,6 +1699,40 @@ impl PrismClient {
             out.insert(row.get::<String>("key").map_err(storage_err)?);
         }
         Ok(out)
+    }
+
+    /// Leaves a push for the leader to post: what a `prism host` does with
+    /// the pushes the leader's code makes on it (`prism_worker::push`). The
+    /// row is the notification itself, kept in the replicated `settings`
+    /// table as [`PENDING_PUSH_PREFIX`]`<key>`, so it reaches the leader
+    /// whenever the host and the cluster sync, and survives restarts on
+    /// both sides. Written once per key.
+    pub async fn queue_push(&self, n: &Notification, now: i64) -> Result<(), PrismError> {
+        let value = serde_json::to_string(n).map_err(storage_err)?;
+        self.set_setting(&format!("{PENDING_PUSH_PREFIX}{}", n.key), &value, now)
+            .await
+    }
+
+    /// The pushes hosts left for the leader ([`PrismClient::queue_push`]),
+    /// oldest first.
+    pub async fn pending_pushes(&self) -> Result<Vec<Notification>, PrismError> {
+        let mut out: Vec<Notification> = self
+            .list_settings()
+            .await?
+            .into_iter()
+            .filter(|row| row.key.starts_with(PENDING_PUSH_PREFIX))
+            .filter_map(|row| serde_json::from_str::<Notification>(&row.value).ok())
+            .filter(|n| !n.key.is_empty())
+            .collect();
+        out.sort_by(|a, b| a.time.cmp(&b.time).then_with(|| a.key.cmp(&b.key)));
+        Ok(out)
+    }
+
+    /// Forgets a pending push once the leader posted it or found it stale.
+    pub async fn forget_pending_push(&self, key: &str) -> Result<(), PrismError> {
+        self.delete_setting(&format!("{PENDING_PUSH_PREFIX}{key}"))
+            .await
+            .map(drop)
     }
 
     /// Records that the leader posted (or dropped) the push `key`, and forgets

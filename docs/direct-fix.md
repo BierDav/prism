@@ -58,6 +58,30 @@ however busy the database is, since a busy leader still runs the request:
   claim, so nothing runs twice once the workers are back; the finished row,
   the agent and the closed approval sync to them then.
 
+A request for a dev host that runs `prism host` is different: when the
+device's probe of the host's `/health` answers (port 7412 on its NetBird
+address, probed as the device writes the request, never written to the
+replica), it is written already claimed as `host:<machine>`
+(docs/worker.md, "prism host"). That covers a new agent for that host
+(unless its project is `auto`) and a follow-up or stop for an agent on it.
+The host acknowledges the request as it picks it up and runs it, with or
+without the cluster, and its outcome reaches the device by sync. The
+workers' ordinary claims skip `host:` as they skip `device:`.
+
+During an outage the phone may sync with neither the workers nor the
+hosts, so the host may never see the request. The device then waits up to a
+minute for the host to acknowledge it, and if it doesn't, takes the claim
+over as `device:<name>` and runs it itself; when the host doesn't answer the
+device's probe it takes it over at once. It does so only for a machine it
+has an MCP session with (otherwise the call answers `202` with the reason).
+The wait happens inside the request, so the phone's call can block for up
+to a minute during an outage; that is accepted for now. The device launches
+into that host's T3 with the same request-keyed `clientRequestId` the host
+uses. T3 scopes that key to the MCP session, and the device's session is
+not the host's, so if the host did pick the request up without the device
+seeing it, T3 starts a second thread; the grace and the acknowledgement keep
+that to a host that is up but can't sync with the device.
+
 A device with no sessions yet, or none for the target machine, leaves the
 request to the workers and answers `202` with the reason in `detail`. So does
 an agent request for the project `auto`: the leader picks it with its text

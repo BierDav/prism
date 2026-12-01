@@ -455,6 +455,17 @@ pub async fn scan_approvals(client: &PrismClient, pusher: &Pusher, now: i64) -> 
     Ok(())
 }
 
+/// Scans one T3 client session for approvals: a `prism host` scans its own
+/// T3 with its own session while the cluster is away.
+pub async fn scan_session(
+    client: &PrismClient,
+    pusher: &Pusher,
+    session: &T3ClientSessionRow,
+    now: i64,
+) -> Result<(), String> {
+    scan_one_session(client, pusher, session, now).await
+}
+
 async fn scan_one_session(
     client: &PrismClient,
     pusher: &Pusher,

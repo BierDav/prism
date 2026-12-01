@@ -3,6 +3,7 @@ pub mod assistant;
 pub mod client;
 pub mod enroll;
 pub mod events;
+pub mod hosts;
 pub mod phase3;
 pub mod presence;
 pub mod publications;
@@ -15,11 +16,12 @@ pub mod weekly;
 pub use alerts::*;
 pub use assistant::*;
 pub use client::{
-    LinkRequestView, Members, OwnerLink, PrismClient, RockyMember, RockyMemberDevice, Unlink,
-    retry_unavailable,
+    AdminStatus, LinkRequestView, Members, OwnerLink, PrismClient, Promotion, PromotionOutcome,
+    RetentionPressure, RockyMember, RockyMemberDevice, Unlink, parse_root_key, retry_unavailable,
 };
 pub use enroll::is_valid_device_name;
 pub use events::*;
+pub use hosts::*;
 pub use phase3::*;
 pub use presence::*;
 pub use publications::*;

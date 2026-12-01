@@ -124,6 +124,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with_data_dir(data_dir.into())
         .with_alerts_token(auth::secret("PRISM_ALERTS_TOKEN"));
     let leader = start_leader(&state)?;
+    // The `prism host` mesh: probe every registered host's /health (kept in
+    // memory, never written) and add its contact as a peer.
+    tokio::spawn(prism_worker::host::watch_hosts(
+        Arc::clone(&client),
+        String::new(),
+        Arc::new(|| chrono::Utc::now().timestamp()),
+    ));
     let usage_task = state.usage.as_ref().map(|source| {
         let source = Arc::clone(source);
         tokio::spawn(async move { source.observe().await })
