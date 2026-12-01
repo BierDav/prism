@@ -38,7 +38,7 @@ let
   cargoDeps = rust.importCargoLock {
     lockFile = ../Cargo.lock;
     # Rocky's checkout, as in flake.nix (no git needed to evaluate).
-    outputHashes."rocky-core-0.1.0" = "sha256-/nQzPkqnrO/zpFlcxaqnnOpnc9NwN9nVVM6fGNCgsG0=";
+    outputHashes."rocky-core-0.1.0" = "sha256-l1ZWPKDbV11LsVQmwEaPJaSbhrT7nDunvuV3N9Tom7U=";
   };
 
   version = "0.1.0";

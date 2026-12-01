@@ -343,7 +343,7 @@ impl RockyView {
 }
 
 /// Of one health report an admin replica holds: whose it is and when it
-/// arrived. Rocky exposes the reports as a method only to its own tests,
+/// arrived. Rocky (beta.16 and beta.17) exposes the reports as a method only to tests,
 /// so they are read from the status's serialized form, which carries them.
 #[derive(serde::Deserialize)]
 struct MeshReport {
