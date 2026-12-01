@@ -1634,7 +1634,7 @@ async fn reach_host(http: &reqwest::Client, host: &HostEntry) -> Reach {
 /// Whether a request failed because this machine has no route to the
 /// address (its network or NetBird is down, or NetBird no longer has a peer
 /// there), rather than at the host.
-fn no_route(err: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn no_route(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut source = Some(err);
     while let Some(e) = source {
         if let Some(io) = e.downcast_ref::<std::io::Error>() {
@@ -1662,7 +1662,7 @@ fn no_route(err: &(dyn std::error::Error + 'static)) -> bool {
 /// prober's network map no longer lists; without this, such a host would
 /// never be down and what it holds never taken back. A live host is still
 /// safe: the leader also needs Rocky to have heard nothing from it.
-fn judge_no_route(netbird: bool, route_up: bool, others_answered: bool) -> Probe {
+pub(crate) fn judge_no_route(netbird: bool, route_up: bool, others_answered: bool) -> Probe {
     if netbird && route_up && others_answered {
         Probe::Failed
     } else {
@@ -1683,7 +1683,7 @@ pub enum NetbirdRoute {
 }
 
 impl NetbirdRoute {
-    fn up(self) -> bool {
+    pub(crate) fn up(self) -> bool {
         match self {
             NetbirdRoute::Interface => netbird_addresses().0.is_some(),
             NetbirdRoute::Node => true,
@@ -1947,7 +1947,9 @@ pub async fn main() -> Result<(), Failure> {
              as running no requests, so the workers keep running this machine's"
         );
     }
-    let leader = Config::load_host()?.map(|mut cfg| {
+    let leader = Config::load_host()?
+        .filter(|cfg| cfg.mesh_leader)
+        .map(|mut cfg| {
         if settings.t3.mcp_token.is_some() {
             let own = cfg.machines.entry(settings.machine.clone()).or_default();
             if own.has_t3() {
@@ -4039,6 +4041,7 @@ mod tests {
             crate::config::Config::parse(
                 &serde_json::json!({
                     "push": {"url": ntfy_url, "topic": "prism-test"},
+                    "mesh_leader": true,
                     "mesh_precedence": ["prism-worker-0", "david-mb", "david-tp"],
                     "mesh_worker_health": {"prism-worker-0": worker_health.url},
                     "alertmanager_url": alertmanager_url,

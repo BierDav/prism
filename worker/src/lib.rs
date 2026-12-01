@@ -17,6 +17,7 @@ pub mod health;
 pub mod host;
 pub mod http;
 pub mod leader;
+pub mod lease;
 pub mod machines;
 pub mod magic;
 pub mod mesh;

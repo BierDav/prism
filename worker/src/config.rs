@@ -143,6 +143,15 @@ pub struct Config {
     pub t3_workspace: String,
     #[serde(default)]
     pub alertmanager_url: String,
+    /// Per-replica Alertmanager base URLs. When set, every replica is polled
+    /// and its `/api/v2/alerts` is paired with its own `/api/v2/status` uptime.
+    /// Falls back to `alertmanager_url` when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alertmanager_urls: Vec<String>,
+    /// Switches workers and hosts from the Kubernetes Lease to precedence-based
+    /// mesh leadership (and enables `quickme_refresher` handoff).
+    #[serde(default)]
+    pub mesh_leader: bool,
     /// Highest precedence first. An empty list uses the deployment order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mesh_precedence: Vec<String>,
@@ -286,6 +295,23 @@ impl Config {
         }
     }
 
+    pub fn alertmanager_urls(&self) -> Vec<&str> {
+        if !self.alertmanager_urls.is_empty() {
+            self.alertmanager_urls
+                .iter()
+                .map(|u| u.trim().trim_end_matches('/'))
+                .filter(|u| !u.is_empty())
+                .collect()
+        } else {
+            let single = self.alertmanager_url.trim().trim_end_matches('/');
+            if single.is_empty() {
+                Vec::new()
+            } else {
+                vec![single]
+            }
+        }
+    }
+
     pub fn mesh_precedence(&self) -> Vec<&str> {
         if self.mesh_precedence.is_empty() {
             WORKER_NAMES.into_iter().chain(HOST_NAMES).collect()
@@ -303,6 +329,16 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), String> {
+        for url in &self.alertmanager_urls {
+            if !url::Url::parse(url.trim()).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            }) {
+                return Err("alertmanager_urls must contain HTTP(S) URLs without credentials".into());
+            }
+        }
         let mut candidates = std::collections::BTreeSet::new();
         for candidate in &self.mesh_precedence {
             if !is_valid_machine_name(candidate) || !candidates.insert(candidate) {

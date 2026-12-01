@@ -1,6 +1,6 @@
 use prism_worker::http::{self, AppState, router};
 use prism_worker::rocky_route::{RockyRoute, valid_node};
-use prism_worker::{auth, config, leader, provision};
+use prism_worker::{auth, config, leader, lease, provision};
 use std::{future::IntoFuture, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 
@@ -122,7 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with_config(cfg)
         .with_data_dir(data_dir.into())
         .with_alerts_token(auth::secret("PRISM_ALERTS_TOKEN"));
-    let leader = start_leader(&state);
+    let leader = start_leader(&state)?;
     state.mesh_health = leader.health.clone();
     // The `prism host` mesh: probe every registered host's /health (kept in
     // memory, never written) and add its contact as a peer. A pod reaches
@@ -181,13 +181,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-fn start_leader(state: &AppState) -> leader::Leader {
+fn start_leader(
+    state: &AppState,
+) -> Result<leader::Leader, Box<dyn std::error::Error + Send + Sync>> {
     let mut work = leader::LeaderWork::new(
         Arc::clone(&state.client),
         Arc::clone(&state.cfg),
         state.node.clone(),
         Arc::clone(&state.secrets),
     );
+    work.usage = state.usage.clone();
+    if !work.cfg.mesh_leader {
+        let lease_cfg = lease::LeaseConfig::from_env(&state.node);
+        return Ok(leader::Leader::start_lease(work, lease_cfg)?);
+    }
     // A standalone worker without an explicit mesh roster keeps serving
     // local work without waiting for the production deployment's peers.
     if work.cfg.mesh_precedence.is_empty()
@@ -200,14 +207,13 @@ fn start_leader(state: &AppState) -> leader::Leader {
     {
         Arc::make_mut(&mut work.cfg).mesh_precedence = vec![state.node.clone()];
     }
-    work.usage = state.usage.clone();
     let peer = state.peer_http.clone();
-    leader::Leader::start(
+    Ok(leader::Leader::start(
         work,
         Arc::new(move |node| {
             peer.as_ref()
                 .and_then(|peer| peer(node))
                 .map(|url| format!("{url}/health"))
         }),
-    )
+    ))
 }

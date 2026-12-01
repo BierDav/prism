@@ -214,6 +214,22 @@ fn parse_time_nanos(value: &str) -> Option<i128> {
     Some(t.timestamp() as i128 * 1_000_000_000 + t.timestamp_subsec_nanos() as i128)
 }
 
+/// Canonicalizes an Alertmanager `startsAt` timestamp to UTC with millisecond
+/// precision in one RFC 3339 spelling (`YYYY-MM-DDTHH:MM:SS.mmmZ`), so pull
+/// (which emits milliseconds) and webhooks (which keep finer precision or
+/// different offsets) derive identical episode keys even before syncing.
+pub fn canonical_starts_at(value: &str) -> String {
+    let trimmed = value.trim();
+    let Ok(t) = DateTime::parse_from_rfc3339(trimmed) else {
+        return trimmed.to_owned();
+    };
+    if t.year() < 2000 {
+        return trimmed.to_owned();
+    }
+    t.with_timezone(&chrono::Utc)
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
 /// `#42`, or "" for an unnumbered episode.
 pub fn alert_id(number: i64) -> String {
     if number <= 0 {
@@ -693,9 +709,7 @@ impl AlertRow {
     }
 
     fn same_episode(&self, start: &str) -> bool {
-        self.episode == start
-            || parse_time_nanos(start)
-                .is_some_and(|time| parse_time_nanos(&self.episode) == Some(time))
+        self.episode == start || canonical_starts_at(&self.episode) == canonical_starts_at(start)
     }
 
     /// The earliest trustworthy start of the episode, in nanoseconds: its
@@ -979,9 +993,10 @@ impl PrismClient {
             present.insert(fingerprint.clone());
             let row = self.current_alert(&fingerprint).await?;
             if row.as_ref().is_some_and(|row| {
-                // A sender may repost with a fresh start time as Alertmanager
-                // repopulates. Hold the existing open episode during that window.
-                (row.is_open() && !trusted)
+                // Keep an already-open episode even if Alertmanager repopulates
+                // with a fresh start time across a restart and stays active after
+                // uptime recovers.
+                row.is_open()
                     || (row.same_episode(&alert.starts_at) && row.state != ALERT_GONE)
             }) {
                 continue;
@@ -1134,12 +1149,12 @@ impl PrismClient {
         raw: &str,
         now: i64,
     ) -> Result<(), PrismError> {
-        let episode = alert.starts_at.as_str();
+        let episode = canonical_starts_at(&alert.starts_at);
         if let Some(row) = &row {
-            let same_episode = row.same_episode(episode);
+            let same_episode = row.same_episode(&episode);
             if !same_episode
                 && let (Some(reference), Some(start)) =
-                    (row.episode_ref(), parse_time_nanos(episode))
+                    (row.episode_ref(), parse_time_nanos(&episode))
                 && start < reference
             {
                 return Ok(()); // A delayed retry of an older episode.
@@ -1159,13 +1174,12 @@ impl PrismClient {
         }
         let existing_key = row
             .as_ref()
-            .filter(|r| r.same_episode(episode))
+            .filter(|r| r.same_episode(&episode))
             .map(|r| r.key.clone());
         let is_same_key = existing_key.is_some();
-        let key = existing_key.unwrap_or_else(|| alert_key(fingerprint, episode));
+        let key = existing_key.unwrap_or_else(|| alert_key(fingerprint, &episode));
         let fields = AlertFields::of(alert);
         let fingerprint = fingerprint.to_owned();
-        let episode = episode.to_owned();
         let raw = raw.to_owned();
         self.db
             .write(async move |tx| {

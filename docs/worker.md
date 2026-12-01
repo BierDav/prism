@@ -255,11 +255,24 @@ answers with the instructions it derives.
 
 ### Mesh leadership
 
-A worker pod or a configured `prism host` can lead. The same leader loop
-numbers alerts, pulls Alertmanager, posts ntfy pushes, handles requests and
-`auto` picks, activates weekly account windows, watches Fork Kit and CI,
-runs subscriptions, expires and announces publications, and publishes
-`t3.config`. QuickMe refresh follows its own configured node.
+Mesh leadership is switched on by config (`mesh_leader: true`), not by
+deploying. Until `mesh_leader: true` is set, worker pods lead via the
+Kubernetes `Lease` (`prism-worker-leader`) and refresh QuickMe on the Lease
+leader exactly as before, and `prism host` processes never lead.
+
+Switch-on order:
+1. Roll out the new worker image to all worker pods (the StatefulSet uses
+   `OnDelete`, so restart each pod onto the new image).
+2. Roll out the new `prism` binary to all dev hosts via `fleet`.
+3. Set `mesh_leader: true` (along with `mesh_precedence` and
+   `quickme_refresher`) in the shared worker ConfigMap and host configs.
+
+Once `mesh_leader: true` is enabled, a worker pod or a configured `prism host`
+can lead. The same leader loop numbers alerts, pulls Alertmanager, posts ntfy
+pushes, handles requests and `auto` picks, activates weekly account windows,
+watches Fork Kit and CI, runs subscriptions, expires and announces publications,
+and publishes `t3.config`. QuickMe refresh follows its own configured node
+(`quickme_refresher`, only active when `mesh_leader: true`).
 
 Set the same `mesh_precedence` list on all nodes, highest priority first.
 The default is `prism-worker-0`, `prism-worker-1`, `prism-worker-2`,
@@ -398,19 +411,24 @@ a subscription, even while it can't reach the workers.
 
 ### Alertmanager
 
-With `alertmanager_url` configured, the mesh leader requests
-`GET /api/v2/alerts?active=true&silenced=false&inhibited=false` every 15
-seconds. The webhook and pull share the episode key derived from the labels
-and `startsAt`. A repeated snapshot, including extensions to `endsAt`,
-leaves the episode untouched. Numbering and pushing run on their own
-two-second timer.
+With `alertmanager_urls` (a list of per-replica base URLs; falls back to
+`alertmanager_url` when empty) configured, the mesh leader polls every replica's
+`GET /api/v2/alerts?active=true&silenced=false&inhibited=false` and pairs it
+with that same replica's `GET /api/v2/status` uptime every 15 seconds. Active
+alerts are unioned across all answering replicas. The webhook and pull
+canonicalize `startsAt` (UTC, millisecond precision) so both paths derive
+identical episode keys. A repeated snapshot, including extensions to `endsAt`,
+leaves the episode untouched, and an already-open episode is kept even if a
+sender reposts it with a fresh `startsAt` across an Alertmanager restart.
+Numbering and pushing run on their own two-second timer.
 
-An episode missing from the active list is marked missing once. The leader
-ends it as `gone` once the grace period has passed (default 180 seconds)
-and `/api/v2/status` reports at least 30 minutes of uptime. An Alertmanager
-restart or failed poll cannot end an episode based on an untrusted snapshot.
-Local host checks, Fork Kit, CI and subscription alerts keep their own
-resolution paths. Alertmanager's webhook stays available during the rollout.
+An episode missing from the unioned active list is marked missing once. The
+leader ends it as `gone` only when **every** configured replica answered, each
+replica's `/api/v2/status` reports at least 30 minutes of uptime, and none lists
+the alert for the grace period (default 180 seconds). If any replica is
+unreachable or untrusted, nothing is ended. Local host checks, Fork Kit, CI and
+subscription alerts keep their own resolution paths. Alertmanager's webhook
+stays available during the rollout.
 
 ## HTTP on prism.quickme.at
 

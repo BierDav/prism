@@ -10,8 +10,49 @@
 # when it is that pod and otherwise forwards it to
 # <pod>.prism-worker.monitoring.svc.cluster.local:7411, where the workers
 # also sync with each other. Every worker also answers Prism's HTTP API on
-# prism.quickme.at and prism-events.quickme.at. Workers and dev hosts elect
-# one mesh leader over their health probes for alert numbers, pushes and requests.
+# prism.quickme.at and prism-events.quickme.at (the Ingress below). One worker at a time holds the
+# prism-worker-leader Lease and does the once-only work (alert numbers,
+# pushes, requests, fix launches).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prism-worker
+  namespace: monitoring
+  labels:
+    app: prism-worker
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: prism-worker-leader
+  namespace: monitoring
+  labels:
+    app: prism-worker
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["prism-worker-leader"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: prism-worker-leader
+  namespace: monitoring
+  labels:
+    app: prism-worker
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: prism-worker-leader
+subjects:
+  - kind: ServiceAccount
+    name: prism-worker
+    namespace: monitoring
+---
 # Headless: <pod>.prism-worker resolves to each pod, ready or not, so
 # workers find each other while starting.
 apiVersion: v1
@@ -106,7 +147,7 @@ spec:
       labels:
         app: prism-worker
     spec:
-      automountServiceAccountToken: false
+      serviceAccountName: prism-worker
       # Cluster DNS can't resolve the NetBird names of the T3 hosts fix
       # threads launch on and approvals are read from.
       hostAliases:

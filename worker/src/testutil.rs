@@ -2,7 +2,7 @@
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -73,6 +73,121 @@ impl FakeHealth {
     pub fn set(&self, up: bool) {
         self.up.store(up, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// A Lease API with optimistic concurrency on `metadata.resourceVersion`.
+#[derive(Clone, Default)]
+pub struct FakeLeases {
+    pub lease: Arc<Mutex<Option<Value>>>,
+    pub version: Arc<Mutex<u64>>,
+    /// While true every request fails with 500.
+    pub broken: Arc<Mutex<bool>>,
+}
+
+impl FakeLeases {
+    pub fn holder(&self) -> Option<String> {
+        self.lease
+            .lock()
+            .expect("lease")
+            .as_ref()
+            .and_then(|l| l.pointer("/spec/holderIdentity"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+
+    /// Someone else takes the lease behind the holder's back.
+    pub fn steal(&self, identity: &str) {
+        let mut lease = self.lease.lock().expect("lease");
+        let l = lease.as_mut().expect("a lease");
+        l["spec"]["holderIdentity"] = identity.into();
+        l["spec"]["renewTime"] = chrono::Utc::now()
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+            .into();
+        l["spec"]["leaseDurationSeconds"] = 3600.into();
+        let mut v = self.version.lock().expect("version");
+        *v += 1;
+        l["metadata"]["resourceVersion"] = v.to_string().into();
+    }
+
+    pub fn router(&self) -> Router {
+        Router::new()
+            .route(
+                "/apis/coordination.k8s.io/v1/namespaces/{ns}/leases",
+                post(create_lease),
+            )
+            .route(
+                "/apis/coordination.k8s.io/v1/namespaces/{ns}/leases/{name}",
+                get(read_lease).put(update_lease),
+            )
+            .with_state(self.clone())
+    }
+
+    fn check(&self, headers: &HeaderMap) -> Option<Response> {
+        if *self.broken.lock().expect("broken") {
+            return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+        if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer sa-token") {
+            return Some(StatusCode::UNAUTHORIZED.into_response());
+        }
+        None
+    }
+}
+
+async fn create_lease(
+    State(f): State<FakeLeases>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if let Some(r) = f.check(&headers) {
+        return r;
+    }
+    let mut lease = f.lease.lock().expect("lease");
+    if lease.is_some() {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let mut v = f.version.lock().expect("version");
+    *v += 1;
+    body["metadata"]["resourceVersion"] = v.to_string().into();
+    *lease = Some(body.clone());
+    (StatusCode::CREATED, Json(body)).into_response()
+}
+
+async fn read_lease(
+    State(f): State<FakeLeases>,
+    headers: HeaderMap,
+    Path(_): Path<(String, String)>,
+) -> Response {
+    if let Some(r) = f.check(&headers) {
+        return r;
+    }
+    match f.lease.lock().expect("lease").clone() {
+        Some(l) => Json(l).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn update_lease(
+    State(f): State<FakeLeases>,
+    headers: HeaderMap,
+    Path(_): Path<(String, String)>,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if let Some(r) = f.check(&headers) {
+        return r;
+    }
+    let mut lease = f.lease.lock().expect("lease");
+    let mut v = f.version.lock().expect("version");
+    if body
+        .pointer("/metadata/resourceVersion")
+        .and_then(Value::as_str)
+        != Some(&v.to_string())
+    {
+        return StatusCode::CONFLICT.into_response();
+    }
+    *v += 1;
+    body["metadata"]["resourceVersion"] = v.to_string().into();
+    *lease = Some(body.clone());
+    Json(body).into_response()
 }
 
 /// ntfy: records every published JSON body with its Authorization header.
