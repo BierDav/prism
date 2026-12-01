@@ -47,6 +47,28 @@ pub(crate) fn contact_node(contact: &str) -> Result<serde_json::Value, PrismErro
     }
 }
 
+/// The route the apps advertised before they only dialed
+/// (`Options::dialer()`): nobody can dial it.
+pub const LEGACY_APP_ROUTE: &str = "tcp://127.0.0.1:9";
+
+/// Whether `contact` is an old app contact (a phone's or a Mac's) whose only
+/// route is [`LEGACY_APP_ROUTE`]: adding it only makes Rocky dial nowhere,
+/// and share that route with other devices. An unreadable contact is not.
+pub fn is_legacy_app_contact(contact: &str) -> bool {
+    let Some(encoded) = contact.trim().strip_prefix(CONTACT_PREFIX) else {
+        return false;
+    };
+    let Ok(bytes) = BASE64URL_NOPAD.decode(encoded.as_bytes()) else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    record["routes"].as_array().is_some_and(|routes| {
+        !routes.is_empty() && routes.iter().all(|r| r.as_str() == Some(LEGACY_APP_ROUTE))
+    })
+}
+
 /// Persists `key`'s 24-word phrase inside `directory` so future opens can
 /// supply it to `Configuration::identity`.
 pub(crate) fn save_identity(directory: &Path, key: &IdentityKey) -> Result<(), PrismError> {

@@ -2202,6 +2202,7 @@ dependencies = [
  "rocky-core",
  "rocky-sdk",
  "rocky-tcp",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -2216,6 +2217,7 @@ name = "rocky-prism-ffi"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "data-encoding",
  "prism-worker",
  "qrcode",
  "reqwest",

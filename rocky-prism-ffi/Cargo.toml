@@ -30,6 +30,7 @@ uniffi = "=0.29.4"
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
+data-encoding = "2"
 serde_json.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["time"] }

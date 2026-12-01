@@ -357,11 +357,23 @@ impl PrismClient {
     /// naming this device is skipped, so every worker can get the same list,
     /// and so is one naming a device that was unlinked (a replaced worker's
     /// old node, still in a list set at enrollment): Rocky refuses it, and it
-    /// must not keep the replica from opening. Returns how many were added.
+    /// must not keep the replica from opening. An old app contact, whose only
+    /// route is `tcp://127.0.0.1:9` ([`crate::enroll::is_legacy_app_contact`]),
+    /// is skipped too: the apps dial, and nobody dials that route. Returns how
+    /// many were added.
+    ///
+    /// A contact Rocky refuses for good fails with
+    /// [`PrismError::InvalidInput`]; a retryable failure (`Busy`, a conflict)
+    /// with [`PrismError::Unavailable`].
     pub async fn add_peers(&self, contacts: Vec<String>) -> Result<u32, PrismError> {
         let own = serde_json::to_value(self.own_node().await?).map_err(storage_err)?;
         let mut added = 0;
         for contact in &contacts {
+            // An old app contact (`tcp://127.0.0.1:9`): the apps dial, and
+            // nobody can dial that route.
+            if crate::enroll::is_legacy_app_contact(contact) {
+                continue;
+            }
             match contact_node(contact) {
                 Ok(node) if node == own => continue,
                 Ok(_) => {}
@@ -370,6 +382,13 @@ impl PrismClient {
             match self.db.add_peer(contact.trim()).await {
                 Ok(_) => added += 1,
                 Err(err) if err.to_string().contains(REVOKED_CONTACT) => {}
+                // A busy or closed Rocky: the same call may pass later, so
+                // the caller retries ([`PrismError::Unavailable`]) or stops.
+                Err(err)
+                    if err.retryable() || matches!(err.kind(), rocky_sdk::ErrorKind::Closed) =>
+                {
+                    return Err(storage_err(err));
+                }
                 Err(err) => {
                     return Err(PrismError::InvalidInput(format!(
                         "could not add a peer: {err}"
@@ -378,6 +397,39 @@ impl PrismClient {
             }
         }
         Ok(added)
+    }
+
+    /// The routes this replica dials each peer at, by node (lowercase hex),
+    /// as Rocky's status lists them. Local only.
+    pub async fn peer_routes(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>, PrismError> {
+        let status = serde_json::to_value(self.rocky_status().await?).map_err(storage_err)?;
+        let mut out = std::collections::BTreeMap::new();
+        for peer in status["network"]["peers"].as_array().into_iter().flatten() {
+            let Some(node) = peer["node"].as_str() else {
+                continue;
+            };
+            let routes = peer["routes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.as_str().map(str::to_owned))
+                .collect();
+            out.insert(node.to_ascii_lowercase(), routes);
+        }
+        Ok(out)
+    }
+
+    /// The devices currently in this replica's local peer list.
+    pub async fn peer_devices(&self) -> Result<Vec<rocky_sdk::DeviceId>, PrismError> {
+        Ok(self
+            .rocky_status()
+            .await?
+            .peers()
+            .iter()
+            .map(|p| p.device)
+            .collect())
     }
 
     /// Every member and their devices, as Rocky lists them. Rocky lists them
