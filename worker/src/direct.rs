@@ -105,8 +105,23 @@ pub fn device_config(cfg: &Config) -> String {
     c.metrics_user.clear();
     c.text_generation = Default::default();
     c.android_publishers.clear();
-    c.host_scans = true;
+    c.host_scans_by.clear();
     serde_json::to_string(&c).unwrap_or_default()
+}
+
+/// [`device_config`] as the leader `worker` on Rocky node `node` publishes
+/// it: it hands each host its own T3's scans ([`Config::host_scans_by`]).
+pub fn leader_config(cfg: &Config, worker: &str, node: &str) -> String {
+    let mut c = cfg.clone();
+    c.host_scans_by = scans_handed_by(worker, node);
+    let mut out: Config = serde_json::from_str(&device_config(&c)).unwrap_or_default();
+    out.host_scans_by = c.host_scans_by;
+    serde_json::to_string(&out).unwrap_or_default()
+}
+
+/// The identity a leader hands the hosts their scans under.
+pub fn scans_handed_by(worker: &str, node: &str) -> String {
+    format!("{worker}@{}", node.to_ascii_lowercase())
 }
 
 /// `device`'s unexpired sessions, by machine and kind.
@@ -428,7 +443,7 @@ impl Direct {
         if !claimed {
             return Ok(false);
         }
-        let outcome = run_alert_action(
+        let outcome = match run_alert_action(
             &self.client,
             &self.hub,
             &self.pusher,
@@ -436,7 +451,15 @@ impl Direct {
             &self.claimer,
             &req,
         )
-        .await;
+        .await
+        {
+            Ok(outcome) => outcome,
+            // Its launch waits (for the owner, or for T3): it stays pending.
+            Err(why) => {
+                eprintln!("prism: fix {request_id} waits: {why}");
+                return Ok(false);
+            }
+        };
         self.client
             .finish_alert_action(request_id, &self.claimer, (self.clock)(), outcome)
             .await
@@ -497,7 +520,7 @@ impl Direct {
         if !claimed {
             return Ok(false);
         }
-        process_agent_request(
+        match process_agent_request(
             &self.client,
             &self.cfg,
             &self.hub,
@@ -507,8 +530,14 @@ impl Direct {
             (self.clock)(),
             &req,
         )
-        .await?;
-        Ok(true)
+        .await?
+        {
+            crate::launches::Ran::Done => Ok(true),
+            crate::launches::Ran::Waiting(why) => {
+                eprintln!("prism: agent request {request_id} waits: {why}");
+                Ok(false)
+            }
+        }
     }
 
     /// Sends a follow-up, or stops an agent; takes it over from a `prism

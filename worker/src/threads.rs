@@ -67,6 +67,8 @@ pub struct ListedThread {
     pub delegated_from: Option<Value>,
     #[serde(default, deserialize_with = "null_default")]
     pub updated_at: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub created_at: String,
 }
 
 impl ListedThread {

@@ -354,6 +354,27 @@ async fn probe_host_for(client: &PrismClient, target: &str) {
     }
 }
 
+/// Probes the hosts a fix or an answer may go to ([`probe_host_for`]'s
+/// probe, all at once): the writer pre-claims it only for one live to it.
+async fn probe_hosts(client: &PrismClient, hosts: &[rocky_prism::HostEntry]) {
+    static HTTP: std::sync::LazyLock<Option<reqwest::Client>> =
+        std::sync::LazyLock::new(|| prism_worker::host::probe_client().ok());
+    if let Some(http) = HTTP.as_ref() {
+        prism_worker::host::probe_hosts_now(client, http, hosts, now_unix()).await;
+    }
+}
+
+/// The registered host of `machine`, if any.
+async fn host_of(client: &PrismClient, machine: &str) -> Vec<rocky_prism::HostEntry> {
+    client
+        .host_for_target(machine)
+        .await
+        .ok()
+        .flatten()
+        .into_iter()
+        .collect()
+}
+
 /// The machine whose T3 runs an agent, as follow-ups are addressed.
 fn agent_machine(agent: &AgentRow) -> &str {
     if agent.client.is_empty() {
@@ -791,6 +812,9 @@ impl Api {
         let instruction = str_field(body, "instruction");
         let request_id = self.request_id(body, &format!("{ACTION_FIX}:{}", alert.key))?;
         let c = &self.client;
+        if let Some(row) = c.alert_by_key(&alert.key).await? {
+            probe_hosts(c, &c.alert_action_candidates(&row).await?).await;
+        }
         let req = AlertActionRequest {
             request_id: request_id.clone(),
             alert: alert.key.clone(),
@@ -1265,11 +1289,24 @@ impl Api {
         if answers.as_object().is_none_or(Map::is_empty) {
             return Err(ApiError::invalid("answers is required."));
         }
-        if self.client.get_open_question(id).await?.is_none() {
+        let Some(question) = self.client.get_open_question(id).await? else {
             return Err(ApiError::not_found());
+        };
+        // Prism's own "launch again?" question: the answer is a replica
+        // write the runner holding the request acts on, no T3 involved.
+        if let Some(answer) = rocky_prism::relaunch_answer(id, &answers.to_string()) {
+            let yes = answer.map_err(ApiError::invalid)?;
+            self.client.answer_relaunch(id, yes, now_unix()).await?;
+            return Ok(done_or_pending(true));
         }
         let request_id = self.request_id(body, &format!("answer:{id}:{answers}"))?;
         let c = &self.client;
+        let machine = if question.host.is_empty() {
+            &question.client
+        } else {
+            &question.host
+        };
+        probe_hosts(c, &host_of(c, machine).await).await;
         let text = answers.to_string();
         retrying(|| c.request_question_answer(&request_id, id, &text, &self.device, now_unix()))
             .await?;
@@ -1313,15 +1350,16 @@ impl Api {
         if message.is_empty() {
             return Err(ApiError::invalid("message is required."));
         }
-        if self.client.get_open_approval(id).await?.is_none() {
+        let Some(approval) = self.client.get_open_approval(id).await? else {
             return Err(ApiError::not_found());
-        }
+        };
         // The body has no request ID: the same signed answer is one request.
         let request_id = format!(
             "approval:{}",
             sha256_hex(&format!("{}:{id}:{message}:{signature}", self.device))
         );
         let c = &self.client;
+        probe_hosts(c, &host_of(c, &approval.machine).await).await;
         retrying(|| {
             c.request_approval_answer(
                 &request_id,

@@ -6,7 +6,8 @@
 use crate::config::Config;
 use crate::lease::{Eligibility, LeaseClient, LeaseConfig, campaign};
 use crate::push::Pusher;
-use crate::t3::{Secrets, T3Hub};
+use crate::launches::Prior;
+use crate::t3::{LaunchError, Secrets, T3Hub};
 use chrono::Utc;
 use rocky_prism::{
     ACTION_FIX, AlertActionOutcome, AlertActionView, Notification, PrismClient, PrismError,
@@ -45,6 +46,8 @@ pub struct LeaderWork {
     pub now: Clock,
     pub usage: Option<Arc<crate::usage::UsageSource>>,
     agent_watcher: crate::agents::AgentWatcher,
+    /// When each request whose launch waits is tried again.
+    retries: crate::launches::Retries,
 }
 
 impl LeaderWork {
@@ -68,6 +71,7 @@ impl LeaderWork {
             now: Arc::new(|| Utc::now().timestamp()),
             usage: None,
             agent_watcher: Default::default(),
+            retries: Default::default(),
         }
     }
 
@@ -128,6 +132,7 @@ impl LeaderWork {
             &self.worker,
             (self.now)(),
             CLAIM_TIMEOUT_SECS,
+            &self.retries,
         )
         .await?;
         crate::agents::run_agent_messages(
@@ -173,7 +178,14 @@ impl LeaderWork {
     /// Keeps the config the devices run their own requests with
     /// (`crate::direct`) in the replica, written once per change.
     async fn publish_device_config(&self, now: i64) {
-        let wanted = crate::direct::device_config(&self.cfg);
+        let node = match self.client.node().await {
+            Ok(node) => node,
+            Err(err) => {
+                eprintln!("prism-worker: reading this replica's node failed: {err}");
+                return;
+            }
+        };
+        let wanted = crate::direct::leader_config(&self.cfg, &self.worker, &node);
         match self.client.get_setting(crate::direct::CONFIG_SETTING).await {
             Ok(Some(current)) if current == wanted => {}
             Ok(_) => {
@@ -362,53 +374,112 @@ impl LeaderWork {
         Ok(())
     }
 
-    /// Claims every request no worker finished and runs it.
+    /// Claims every request no worker finished and runs it. A fix whose
+    /// launch started is never handed to a host other than the one that
+    /// started it; one waiting for the owner is left alone, and one whose
+    /// launch waits is tried again after a backoff, with no new claim.
     pub async fn run_requests(&self) -> Result<(), PrismError> {
         let now = (self.now)();
         // Not before this leader has probed every host: the one before it
         // may have handed an unclaimed fix to a host already.
         let unjudged = self.client.hosts_unjudged().await?;
-        for req in self
+        let mut items = self
             .client
             .claimable_alert_actions(now - CLAIM_TIMEOUT_SECS)
-            .await?
-        {
+            .await?;
+        // Its own claims whose launch waits, before their claim goes stale:
+        // `retries` paces them.
+        for own in self.client.held_alert_actions(&self.worker).await? {
+            if !items.iter().any(|r| r.request_id == own.request_id)
+                && self
+                    .client
+                    .launch_record(rocky_prism::RequestTable::AlertActions, &own.request_id)
+                    .await?
+                    .is_some()
+            {
+                items.push(own);
+            }
+        }
+        for req in items {
             if unjudged && req.claimed_by.is_none() {
+                continue;
+            }
+            let key = crate::launches::retry_key(
+                rocky_prism::RequestTable::AlertActions,
+                &req.request_id,
+            );
+            if !self.retries.due(&key, now) {
                 continue;
             }
             // A request can replicate before its alert does: wait for it.
             let Some(row) = self.client.alert_by_key(&req.alert).await? else {
                 continue;
             };
-            if req.claimed_by.is_none()
-                && let Some(host) = self.client.alert_action_host(&row, now).await?
+            let record = self
+                .client
+                .launch_record(rocky_prism::RequestTable::AlertActions, &req.request_id)
+                .await?;
+            if record
+                .as_ref()
+                .is_some_and(|r| r.state == rocky_prism::LaunchState::Uncertain)
             {
-                self.client
-                    .handoff_unclaimed(
-                        rocky_prism::RequestTable::AlertActions,
-                        &req.request_id,
-                        &host.machine,
-                    )
-                    .await?;
                 continue;
+            }
+            if req.claimed_by.is_none() {
+                let host = match &record {
+                    None => self.client.alert_action_host(&row, now).await?,
+                    // Back to the host that started it, if it runs fixes
+                    // again; else the leader looks for it itself.
+                    Some(r) => match r.runner.strip_prefix(rocky_prism::HOST_CLAIM_PREFIX) {
+                        Some(machine) => self
+                            .client
+                            .host_for_target(machine)
+                            .await?
+                            .filter(|h| {
+                                self.client.host_serves(h, rocky_prism::SCAN_T3, now)
+                                    && self.client.host_scans(&h.machine, rocky_prism::RUNS_FIXES)
+                            }),
+                        None => None,
+                    },
+                };
+                if let Some(host) = host {
+                    self.client
+                        .handoff_unclaimed(
+                            rocky_prism::RequestTable::AlertActions,
+                            &req.request_id,
+                            &host.machine,
+                        )
+                        .await?;
+                    continue;
+                }
             }
             let now = (self.now)();
-            if !self
-                .client
-                .claim_alert_action(&req.request_id, &self.worker, now, now - CLAIM_TIMEOUT_SECS)
-                .await?
+            let own = record.is_some() && req.claimed_by.as_deref() == Some(self.worker.as_str());
+            if !own
+                && !self
+                    .client
+                    .claim_alert_action(&req.request_id, &self.worker, now, now - CLAIM_TIMEOUT_SECS)
+                    .await?
             {
                 continue;
             }
-            let outcome = self.run(&req).await;
-            self.client
-                .finish_alert_action(&req.request_id, &self.worker, (self.now)(), outcome)
-                .await?;
+            match self.run(&req).await {
+                Ok(outcome) => {
+                    self.retries.done(&key);
+                    self.client
+                        .finish_alert_action(&req.request_id, &self.worker, (self.now)(), outcome)
+                        .await?;
+                }
+                Err(why) => {
+                    eprintln!("prism-worker: fix {} waits: {why}", req.request_id);
+                    self.retries.wait(&key, now);
+                }
+            }
         }
         Ok(())
     }
 
-    async fn run(&self, req: &AlertActionView) -> AlertActionOutcome {
+    async fn run(&self, req: &AlertActionView) -> Result<AlertActionOutcome, String> {
         run_alert_action(
             &self.client,
             &self.t3,
@@ -600,11 +671,18 @@ pub(crate) async fn prune_scans(client: &PrismClient, now: i64) {
     if let Err(err) = client.prune_phase3(now, PHASE3_KEEP_SECS).await {
         eprintln!("prism-worker: pruning finished requests failed: {err}");
     }
+    if let Err(err) = client.prune_launches(now - PHASE3_KEEP_SECS).await {
+        eprintln!("prism-worker: pruning launch records failed: {err}");
+    }
 }
 
-/// Runs one claimed alert action (fix): the leader's, and
+/// Runs one claimed alert action (fix): the leader's, a host's, and
 /// a device's own when the workers are unreachable (`crate::direct`).
-/// `req` is the row as `runner` read it before it claimed it.
+/// `req` is the row as `runner` read it before it claimed it. Its launch
+/// record comes first (`crate::launches::prior`), as for agents: a known
+/// launch is reused, an unknown one is looked for and left to the owner
+/// when it isn't found, and a launch goes only to the recorded T3. `Err`
+/// keeps the request pending (why): the runner tries it again later.
 pub async fn run_alert_action(
     client: &PrismClient,
     t3: &T3Hub,
@@ -612,104 +690,170 @@ pub async fn run_alert_action(
     clock: &Clock,
     runner: &str,
     req: &AlertActionView,
-) -> AlertActionOutcome {
+) -> Result<AlertActionOutcome, String> {
     let failed = |error: String| AlertActionOutcome {
         error,
         ..AlertActionOutcome::default()
     };
     let row = match client.alert_by_key(&req.alert).await {
         Ok(Some(row)) => row,
-        Ok(None) => return failed("The alert is gone.".into()),
-        Err(err) => return failed(storage_failure(err)),
+        Ok(None) => return Ok(failed("The alert is gone.".into())),
+        Err(err) => return Ok(failed(storage_failure(err))),
     };
     if let Err(err) = check_action(&row, &req.kind, &req.instruction) {
-        return failed(err.to_string());
+        return Ok(failed(err.to_string()));
     }
-    match req.kind.as_str() {
-        ACTION_FIX => {
-            let profile = match client.alert_fix_profile().await {
-                Ok(p) => p,
-                Err(err) => return failed(storage_failure(err)),
+    if req.kind != ACTION_FIX {
+        return Ok(failed(rocky_prism::unknown_action(&req.kind)));
+    }
+    let marker = crate::t3::fix_marker(&req.instruction, &req.requested_by, &req.request_id);
+    let again = match crate::launches::prior(
+        client,
+        t3,
+        rocky_prism::RequestTable::AlertActions,
+        &req.request_id,
+        &marker,
+        clock(),
+    )
+    .await?
+    {
+        Prior::Wait(why) => return Err(why),
+        Prior::Declined(record) => return Ok(failed(crate::launches::declined_error(&record))),
+        Prior::Launched(launch, r) => {
+            let target = crate::t3::Target {
+                name: r.machine.clone(),
+                client: r.client.clone(),
+                environment_id: r.environment_id.clone(),
+                host: r.host.clone(),
+                ..crate::t3::Target::default()
             };
-            match t3
-                .fix_alert(
-                    &row,
-                    &req.instruction,
-                    &req.requested_by,
-                    &req.request_id,
-                    &profile,
-                    crate::t3::retry_since(
-                        req.requested_at,
-                        req.claimed_by.as_deref(),
-                        req.claimed_at,
-                        runner,
-                        clock(),
-                    ),
-                )
-                .await
-            {
-                Ok((launch, title, target)) => {
-                    let now = clock();
-                    let _ = client
-                        .save_agent(&rocky_prism::AgentRow {
-                            thread_id: launch.thread_id.clone(),
-                            kind: if req.instruction.trim().is_empty() {
-                                "investigate".into()
-                            } else {
-                                "instruct".into()
-                            },
-                            title: title.clone(),
-                            alert_id: row.number,
-                            target: target.name.clone(),
-                            client: target.client.clone(),
-                            environment_id: target.environment_id.clone(),
-                            host: target.host.clone(),
-                            link: launch.link.clone(),
-                            request_text: req.instruction.clone(),
-                            state: "active".into(),
-                            run_status: "running".into(),
-                            question_pending: false,
-                            last_message: String::new(),
-                            requested_by: req.requested_by.clone(),
-                            created_at: now,
-                            updated_at: now,
-                            next_check: now + 10,
-                            reported_run: String::new(),
-                            terminal_run: String::new(),
-                            terminal_seen: 0,
-                        })
-                        .await;
-                    let started = Notification {
-                        kind: "agent.started".into(),
-                        key: format!("agent.started:{}", launch.thread_id),
-                        time: clock(),
-                        title: format!("Agent started: {title}"),
-                        alert_id: row.number,
-                        agent_id: launch.thread_id.clone(),
-                        thread_id: launch.thread_id.clone(),
-                        environment_id: target.environment_id.clone(),
-                        host: target.host.clone(),
-                        ..Notification::default()
-                    };
-                    if let Err(err) = pusher.deliver(client, &[started], clock()).await {
-                        eprintln!("prism-worker: could not post the agent's push: {err}");
-                    }
-                    AlertActionOutcome {
-                        thread_id: launch.thread_id,
-                        link: launch.link,
-                        error: String::new(),
-                    }
-                }
-                Err(err) => {
-                    eprintln!(
-                        "prism-worker: fix launch for {} failed: {err}",
-                        req.request_id
-                    );
-                    failed(err.for_owner())
-                }
-            }
+            return Ok(fix_launched(client, pusher, clock, req, &row, launch, r.title, &target).await);
         }
-        other => failed(rocky_prism::unknown_action(other)),
+        Prior::Again(record) => Some(record),
+        Prior::Fresh => None,
+    };
+    let profile = match client.alert_fix_profile().await {
+        Ok(p) => p,
+        Err(err) => return Ok(failed(storage_failure(err))),
+    };
+    let journal = crate::t3::Journal {
+        client,
+        record: rocky_prism::LaunchRecord {
+            table: "alert_actions".into(),
+            request_id: req.request_id.clone(),
+            runner: runner.to_string(),
+            attempt: again.as_ref().map_or(1, |r| r.attempt + 1),
+            ..rocky_prism::LaunchRecord::default()
+        },
+        now: clock(),
+    };
+    let launched = match &again {
+        // The owner said to launch again: on the recorded T3 only.
+        Some(r) => t3.fix_alert_on(&row, &req.instruction, &req.requested_by, &req.request_id, &profile, r, &journal).await,
+        None => {
+            t3.fix_alert(
+                &row,
+                &req.instruction,
+                &req.requested_by,
+                &req.request_id,
+                &profile,
+                crate::t3::retry_since(
+                    req.requested_at,
+                    req.claimed_by.as_deref(),
+                    req.claimed_at,
+                    runner,
+                    clock(),
+                ),
+                Some(&journal),
+            )
+            .await
+        }
+    };
+    match launched {
+        Ok((launch, title, target)) => {
+            Ok(fix_launched(client, pusher, clock, req, &row, launch, title, &target).await)
+        }
+        Err(LaunchError::Failed(err)) => {
+            eprintln!(
+                "prism-worker: fix launch for {} failed: {err}",
+                req.request_id
+            );
+            Ok(failed(err.for_owner()))
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Records a fix's launched agent (unless it is there already), posts
+/// "Agent started" and returns the outcome that finishes the request.
+#[allow(clippy::too_many_arguments)]
+async fn fix_launched(
+    client: &PrismClient,
+    pusher: &Pusher,
+    clock: &Clock,
+    req: &AlertActionView,
+    row: &rocky_prism::AlertRow,
+    launch: crate::t3::Launch,
+    title: String,
+    target: &crate::t3::Target,
+) -> AlertActionOutcome {
+    let now = clock();
+    if client
+        .get_agent(&launch.thread_id)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        let _ = client
+            .save_agent(&rocky_prism::AgentRow {
+                thread_id: launch.thread_id.clone(),
+                kind: if req.instruction.trim().is_empty() {
+                    "investigate".into()
+                } else {
+                    "instruct".into()
+                },
+                title: title.clone(),
+                alert_id: row.number,
+                target: target.name.clone(),
+                client: target.client.clone(),
+                environment_id: target.environment_id.clone(),
+                host: target.host.clone(),
+                link: launch.link.clone(),
+                request_text: req.instruction.clone(),
+                state: "active".into(),
+                run_status: "running".into(),
+                question_pending: false,
+                last_message: String::new(),
+                requested_by: req.requested_by.clone(),
+                created_at: now,
+                updated_at: now,
+                next_check: now + 10,
+                reported_run: String::new(),
+                terminal_run: String::new(),
+                terminal_seen: 0,
+            })
+            .await;
+    }
+    let started = Notification {
+        kind: "agent.started".into(),
+        key: format!("agent.started:{}", launch.thread_id),
+        time: clock(),
+        title: format!("Agent started: {title}"),
+        alert_id: row.number,
+        agent_id: launch.thread_id.clone(),
+        thread_id: launch.thread_id.clone(),
+        environment_id: target.environment_id.clone(),
+        host: target.host.clone(),
+        ..Notification::default()
+    };
+    if let Err(err) = pusher.deliver(client, &[started], clock()).await {
+        eprintln!("prism-worker: could not post the agent's push: {err}");
+    }
+    AlertActionOutcome {
+        thread_id: launch.thread_id,
+        link: launch.link,
+        error: String::new(),
     }
 }
 
@@ -1021,7 +1165,7 @@ mod tests {
         );
         let (first, _, _) = work
             .t3
-            .fix_alert(&row, "restart the node", "david-phone", "r2", "fixes", None)
+            .fix_alert(&row, "restart the node", "david-phone", "r2", "fixes", None, None)
             .await
             .expect("launch");
         let next = rig.work("prism-worker-1");

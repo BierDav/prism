@@ -93,7 +93,9 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   the thread and dispatches `runtime-request.respond` over T3's WebSocket RPC
   only while T3 still asks exactly that; otherwise the approval closes.
 - `questions(id, machine, environment_id, thread_id, request_id, payload_json, created_at, updated_at)`:
-  pending T3 agent questions collected by the leader across all reachable T3s.
+  pending T3 agent questions collected by the leader across all reachable T3s,
+  and Prism's own "Launch again?" questions (`prism.relaunch.*`, client
+  `prism`: no T3 lists or closes them; "Launch records").
 - `question_answers(request_id, question_id, answers_json, requested_by, requested_at, claimed_by, claimed_at, done_at, error)`:
   owner answers to a pending question. The leader calls `t3_pending_request`
   (`respond`) and posts a `question.closed` push.
@@ -139,7 +141,8 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   phone reads from its replica as `GET /v1/android/settings`),
   `t3.device.<device>.<machine>.<client|mcp>` (a device's own T3 sessions,
   which the T3 hosts register) and `t3.config` (what the devices run their
-  own requests with; both in docs/direct-fix.md), `mail.accounts` and
+  own requests with; both in docs/direct-fix.md), `prism.launch.<table>.<request_id>`
+  (a request's launch record, "Launch records"), `mail.accounts` and
   `moodle.sites` (what the apps set up), `quickme.session` and
   `quickme.access` (the owner's QuickMe session, "QuickMe session" below).
 - `publications(...)`: services the dev hosts publish while `prism publish`
@@ -797,15 +800,24 @@ unreachable.
 
 Each host serves `GET /health` on its NetBird address and `127.0.0.1`, port 7412,
 in a task of its own, so nothing the host runs can hold it up (a wildcard bind
-only when `PRISM_HOST_HEALTH_BIND` says so). It answers `{machine, scans}`:
+only when `PRISM_HOST_HEALTH_BIND` says so). It answers `{machine, scans, runs}`:
 `scans` lists what this binary scans and answers itself (`t3` with an MCP
 session, `approvals` with a client session; left out by a binary from before
 P10 step 6, and while the leader's published config doesn't hand hosts their
-scans, see "Local T3 scans"). Probers keep `scans` in memory with the answer;
-it is never registered in the replica.
+scans, see "Local T3 scans"); `runs` lists what it can run of what it holds
+besides agents and follow-ups, whatever the config says (`fixes` and
+`questions` with an MCP session, `approvals` with a client session; a binary
+from before P10 step 6 says nothing and runs only agents and follow-ups).
+Probers keep both in memory with the answer; neither is registered in the
+replica.
 Every worker pod and every host probes every registered host every 30 seconds;
 the phone and the Macs probe a host when they need to know (before writing a
-request for it, and before taking one over). Each keeps what it found in its own
+request for it, a fix or an answer that may go to it, and before taking one
+over). For a fix the phone probes every host the fix may run on (the alert's
+machine's, or each SSH runner's) at once; for a question or approval answer,
+the host of its T3. So a phone with nothing probed yet and the cluster down
+still writes them pre-claimed for a live host, which reads only its own
+claims. Each keeps what it found in its own
 memory (`rocky_prism::HostLiveness`) and writes nothing. To that process a host
 is **live** when it answered within two minutes and **down** once every
 probe in a two-minute interval has failed. If the probes lack that evidence,
@@ -891,14 +903,19 @@ things take one over:
   claims in every table (fixes and answers as well as agents and
   follow-ups), and its ordinary pass routes them again, never to that host
   while it is down, or runs them itself. A host that runs no requests gives
-  back only what needs MCP (it still answers approvals). It never takes
-  back a request the host acknowledged less than the claim timeout ago: the
-  host may be launching it right now.
+  back only what needs MCP (it still answers approvals). A live host whose
+  `/health` doesn't say it runs fixes, questions or approvals (rolled back to
+  an older binary) gives those back. It never takes back a request the host
+  acknowledged less than the claim timeout ago: the host may be launching it
+  right now. A down host keeps a request whose launch it started (below);
+  one that is live but can't run it, or isn't registered any more, gives it
+  to the leader, which only looks for its thread.
 - **A device** that can't reach the workers, when the host hasn't
   acknowledged the request within a minute (the device waits that long), or
   at once if the host doesn't answer, including an inconclusive probe.
   If the host already acknowledged, the device requires two failed probes
-  and no Rocky activity from the host's node in the last two minutes.
+  and no Rocky activity from the host's node in the last two minutes. A
+  device never takes over a request whose launch the host started.
   Inconclusive probes leave an acknowledged request with the host
   (docs/direct-fix.md). The same applies to answers and fixes a host holds
   (an approval answer needs the device's client session with that machine).
@@ -908,17 +925,56 @@ Whoever runs it launches with the same request-keyed `clientRequestId`
 launch through another machine's T3 link. T3 scopes that key to the MCP
 session it arrives on, and a call forwarded through a T3 link arrives
 re-keyed (`fwd:sha256(namespace, key)`), so it deduplicates only the retries
-of one runner on one session. So every launch's first message also names the
-request on its second line (`Prism request: <clientRequestId>`), and a launch
-that may repeat an earlier one first looks for that thread on the target T3
-(`t3_thread_list` of the threads changed since the request, with the title
-for agents, then their messages) and adopts it instead of launching: when the
-runner takes over a request someone else held (a host, a device, another
-worker), when it retries one it acknowledged before (after a crash or a
-failure), or when the request is 30 seconds old or more. A first run of a
-fresh request launches at once. A T3 that doesn't answer the lookup fails the
-launch rather than risk a second thread. What is left is two runners
-launching within the same seconds, which the claim rules above keep apart.
+of one runner on one session. T3's thread list leaves archived threads out,
+filters by the current title and pages, so no runner can prove that a
+thread wasn't launched. Prism therefore never launches a request a second
+time by itself ("Launch records" below).
+
+#### Launch records
+
+A request that starts a thread (a new agent, an alert fix) has one launch
+record (`prism.launch.<table>.<request_id>` in `settings`,
+`rocky-prism/src/launches.rs`, `worker/src/launches.rs`), the one
+authoritative assignment of the request:
+
+1. Right before the runner calls `t3_thread_launch` it writes the record
+   as `started`: the runner, the resolved machine and project (so an `auto`
+   pick is made once), the T3 it calls and the T3 the thread runs on, its
+   MCP session and the attempt. Every launch's first message names the
+   request on its second line (`Prism request: <clientRequestId>`).
+2. When T3 answers with the thread it writes `launched` with the thread.
+   T3 refusing the launch (a tool error, an HTTP 4xx, no connection) is a
+   definite failure and ends the request with its error. Any other error (a
+   timeout, a 5xx, a reply without a thread) leaves the outcome unknown and
+   the request pending.
+3. Whoever runs the request next (a retry, a restarted runner, a new
+   leader, a device or a host that takes it over) reads the record first:
+   `launched` is reused. `started` without a thread is looked for on the
+   recorded T3 by the marker: T3's search, then every thread created since
+   the launch, page by page (up to 1,000). Found, it is reused. Not found,
+   the record becomes `uncertain` and the owner is asked through Prism's
+   questions, with a push: "<request> may already be running on <host>.
+   Launch again?". Only their "Launch again" (`relaunch`) launches it once
+   more, as a new attempt on the same recorded T3, machine and project;
+   "Don't launch" (`declined`) ends the request with that answer. The phone
+   applies the answer itself (it is a replica write); the leader or a host
+   act on it.
+4. A lookup T3 doesn't answer changes nothing: the request stays pending
+   and is tried again with a backoff (10 seconds, doubling to 5 minutes, in
+   the runner's memory). It never ends a request.
+
+A request with a record keeps its assignment. No runner other than its
+holder takes it over: the leader leaves it with a host that is down, a
+device never takes it, and a host doesn't acknowledge it again (its record
+keeps it there), so waiting writes nothing. A fix the leader took over is
+handed back only to the host that started it, and only once that host runs
+fixes again; otherwise, and for an agent request, the leader looks for the
+thread itself, through its own session with that T3. A request
+written before any launch started may still go to another live host, as
+before. A request without a record whose runner may have launched it
+without one (an older binary) is looked for by its marker before it
+launches, as before; that lookup failing also leaves it pending. Records go
+with the finished requests after a week.
 
 When a request has waited ten minutes and the leader leaves it with the
 host, the check `prism-host-requests` fires. The alert resolves once no
@@ -945,13 +1001,24 @@ days. Scans write to Rocky only on change, keeping idle history growth near
 zero.
 
 A host scans, and says so in `/health`, only while the leader's published
-config (`t3.config`) carries `host_scans: true`, which a leader of this
-version always publishes. A leader rolled back to an older binary
-republishes the config without it (one write), and the hosts leave the scans
-and the project catalogue to it again: an older leader replaces the whole
+config (`t3.config`) names the current leader in `host_scans_by`
+(`<worker>@<node>`, which a leader of this version always publishes) and
+the replica's leader mark (`prism.leader`) names the same leader. A leader
+rolled back to an older binary republishes the config without it (one
+write), and one that takes over from another names itself in the mark at
+once, so a stale value hands the hosts nothing and they leave the scans and
+the project catalogue to that leader: an older leader replaces the whole
 catalogue, which would delete what the hosts publish and churn history. A
 leader of this version replaces the catalogue per machine (`host:<machine>/`
 rows), so host and leader never erase each other's projects.
+
+Known limitation: `t3.config` is a replicated setting, and every enrolled
+replica (worker pods, hosts, the owner's devices) may write settings; the
+trust model treats all of them as members. A member writing the config can
+hand the hosts their scans or take them back, as it can already change what
+the devices run with. Tying the value to the leader mark keeps a stale or
+copied value from taking effect under another leader, not a member that
+writes both rows.
 
 The leader stops scanning a T3 whose host's last answer to the leader's
 probes says it scans it (`t3`, `approvals`), unless that host is down (failed
@@ -979,26 +1046,29 @@ scanning; rolling a host back makes the leader scan its T3 again.
 Alert numbering and reconciliation stay the leader's. Only the leader posts
 to ntfy: the host's pusher writes each push it makes as a pending-push row in
 the replica (`prism.push.pending.<key>` in `settings`), with the cluster up or
-not, once per key: a key already pending keeps its row and its first time, so
-a reminder a host makes on every scan during an outage writes nothing after
-the first. `agent.finished` and `thread.finished`, the leader's included, are
-written together with their pending-push row in one transaction (the agent's
-reported run, the thread's `sent` state), so a crash can't keep one without
-the other, and the pending-push loop is the one path that posts them. The
-message carries the event's `key`, which the phone dedupes by. The
-leader posts each one once it sees it, if what it announces still holds (an
-approval or question still open, an agent not done, at most a day old; an
-event such as "agent finished" at most an hour old), and drops the row. It
-records the key **before** it posts, so a crash or a failover between the
-two loses that push rather than posting it twice, and it never posts a key
-recorded already. A post ntfy refuses stays pending and is retried with
-time-based exponential backoff (5 seconds up to 5 minutes) without holding up
-the others; it is dropped after an hour of failures (or once its condition
-is no longer current) with a log line. Retry state lives in the leader's
-memory. If the leader restarts or fails over during backoff, the next leader
-sees the recorded key and drops the pending push. This preserves at-most-once
-delivery. So "Agent started", `agent.finished` and `thread.finished` for a
-host's T3 arrive whether the cluster was up or came back later.
+not, once per key: a key already pending (or recorded as posted) keeps its
+row and its first time, so a reminder a host makes on every scan during an
+outage writes nothing after the first. `agent.finished` and
+`thread.finished`, the leader's included, are written together with their
+pending-push row in one transaction (the agent's reported run, the thread's
+`sent` state), so a crash can't keep one without the other, and the
+pending-push loop is the one path that posts them.
+
+That outbox is **at least once**. The leader posts each row once it sees
+it, if what it announces still holds (an approval or question still open,
+an agent not done, at most a day old; an event such as "agent finished" at
+most an hour old), and only then settles it: it records the key and drops
+the row in one transaction. A crash or a failover before that, even right
+after the post, leaves the row, and the next leader posts it again; a post
+ntfy timed out on is retried too. Duplicates cost nothing: the message
+carries the event's `key`, and the phone (and the Mac) handle each key once
+(`SeenKeys` in the shared Kotlin core, `PrismPush.kt`). A post ntfy refuses
+stays pending and is retried with time-based exponential backoff (5 seconds
+up to 5 minutes) without holding up the others; it is dropped after an hour
+of failures (or once its condition is no longer current) with a log line.
+Retry state lives in the leader's memory; a new leader starts it afresh. So
+"Agent started", `agent.finished` and `thread.finished` for a host's T3
+arrive whether the cluster was up or came back later.
 
 ### Its own health: `prism-host-replica`
 

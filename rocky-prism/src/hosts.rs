@@ -58,10 +58,13 @@
 //! Whoever runs it launches with the same request-keyed `clientRequestId`.
 //! T3 scopes that key to the MCP session it arrives on (and a call
 //! forwarded through a T3 link arrives re-keyed), so it deduplicates only
-//! the retries of one runner; a runner that takes over or retries a request
-//! first looks for the earlier launch's thread by the request marker in its
-//! first message (`prism_worker::t3::retry_since`), and the claim rules
-//! above keep two runners apart otherwise. A request whose project is
+//! the retries of one runner. So a request that starts a thread carries a
+//! launch record ([`crate::launches`]): written before T3 is called, it is
+//! the request's one assignment, and a launch whose outcome is unknown is
+//! looked for by the request marker in its first message and never
+//! launched again without the owner's yes. Neither release nor takeover
+//! moves a request whose launch started to another runner while its host
+//! is down; the claim rules above keep two runners apart otherwise. A request whose project is
 //! "auto" is not pre-claimed: picking the project takes the workers' text
 //! generation, which a host doesn't have; the leader hands it on.
 //!
@@ -178,6 +181,16 @@ pub struct HostEntry {
 pub const SCAN_T3: &str = "t3";
 /// See [`SCAN_T3`].
 pub const SCAN_APPROVALS: &str = "approvals";
+/// What a host's `/health` says it can run (`runs`), whatever it scans:
+/// alert fixes, question answers, approval answers. Kept with the scans
+/// ([`PrismClient::host_scans`]) under these names. A binary from before
+/// P10 step 6 says nothing and runs only agents and follow-ups, so the
+/// leader takes back the rest from it (`prism_worker::host::lead_hosts`).
+pub const RUNS_FIXES: &str = "run:fixes";
+/// See [`RUNS_FIXES`].
+pub const RUNS_QUESTIONS: &str = "run:questions";
+/// See [`RUNS_FIXES`].
+pub const RUNS_APPROVALS: &str = "run:approvals";
 
 /// The routing fields in the published device config, with no T3 credentials.
 #[derive(Default, Deserialize)]
@@ -741,6 +754,22 @@ impl PrismClient {
         row: &crate::AlertRow,
         now: i64,
     ) -> Result<Option<HostEntry>, PrismError> {
+        Ok(self
+            .alert_action_candidates(row)
+            .await?
+            .into_iter()
+            .find(|h| self.host_serves(h, SCAN_T3, now)))
+    }
+
+    /// The registered hosts a fix of `row` may run on, in the order they
+    /// are tried ([`PrismClient::alert_action_host`]), whatever their
+    /// liveness: the alert's machine's host, or for a machine without T3
+    /// the `ssh_runners` hosts (else the cluster machine's). A writer with
+    /// no probe of them yet probes these before it writes the fix.
+    pub async fn alert_action_candidates(
+        &self,
+        row: &crate::AlertRow,
+    ) -> Result<Vec<HostEntry>, PrismError> {
         let cfg: RoutingConfig = self
             .get_setting("t3.config")
             .await?
@@ -754,24 +783,25 @@ impl PrismClient {
             &label
         };
         let hosts = self.hosts().await?;
-        let find = |name: &str| {
-            hosts
+        let find = |name: &str| hosts.iter().find(|h| h.answers_to(name)).cloned();
+        Ok(
+            match cfg
+                .machines
                 .iter()
-                .find(|h| h.answers_to(name) && self.host_serves(h, SCAN_T3, now))
-        };
-        match cfg
-            .machines
-            .iter()
-            .find(|(name, m)| *name == target || m.aliases.contains(target))
-        {
-            Some((_, m)) if m.t3 == Some(false) => Ok(if cfg.ssh_runners.is_empty() {
-                find(&cfg.cluster_machine)
-            } else {
-                cfg.ssh_runners.iter().find_map(|r| find(r))
-            }
-            .cloned()),
-            machine => Ok(find(machine.map_or(target, |(name, _)| name)).cloned()),
-        }
+                .find(|(name, m)| *name == target || m.aliases.contains(target))
+            {
+                Some((_, m)) if m.t3 == Some(false) => {
+                    if cfg.ssh_runners.is_empty() {
+                        find(&cfg.cluster_machine).into_iter().collect()
+                    } else {
+                        cfg.ssh_runners.iter().filter_map(|r| find(r)).collect()
+                    }
+                }
+                machine => find(machine.map_or(target, |(name, _)| name))
+                    .into_iter()
+                    .collect(),
+            },
+        )
     }
 
     /// Redirects a row written by a client that did not have a host route.
@@ -1067,6 +1097,15 @@ impl PrismClient {
         unacknowledged_before: i64,
         down_holder: Option<&str>,
     ) -> Result<bool, PrismError> {
+        // A launch the host started stays with it: only its runner may
+        // look for the thread or ask the owner (`crate::launches`).
+        if matches!(
+            table,
+            crate::RequestTable::AgentRequests | crate::RequestTable::AlertActions
+        ) && self.launch_unsettled(table, request_id).await?
+        {
+            return Ok(false);
+        }
         {
             let _guard = self.alerts_lock.lock().await;
             self.exec_one(
@@ -1094,38 +1133,47 @@ impl PrismClient {
     /// while it is down) or runs them itself. For a host that is down, runs
     /// no requests, or isn't registered. A request the host acknowledged at or after
     /// `acknowledged_since` (less than the claim timeout ago) stays with
-    /// it: it may be launching it right now. Returns how many it released;
-    /// writes nothing when there are none.
+    /// it: it may be launching it right now. So does one whose launch
+    /// started and whose thread isn't known (`crate::launches`), unless
+    /// `with_launches` (a live host that can no longer run it, rolled back
+    /// to an older binary): then the leader takes it over and looks for the
+    /// thread on the recorded T3 itself, never launching it elsewhere.
+    /// Returns how many it released; writes nothing when there are none.
     pub async fn release_host_claims(
         &self,
         machine: &str,
         acknowledged_since: i64,
         tables: &[crate::RequestTable],
+        with_launches: bool,
     ) -> Result<usize, PrismError> {
         let claim = host_claim(machine);
         let mut released = 0;
         for &table in tables {
-            let held = self
-                .held_requests(table, &claim)
-                .await?
-                .iter()
-                .filter(|h| !(h.acknowledged() && h.claimed_at >= acknowledged_since))
-                .count();
-            if held == 0 {
-                continue;
+            for held in self.held_requests(table, &claim).await? {
+                if held.acknowledged() && held.claimed_at >= acknowledged_since {
+                    continue;
+                }
+                if !with_launches
+                    && matches!(
+                        table,
+                        crate::RequestTable::AgentRequests | crate::RequestTable::AlertActions
+                    )
+                    && self.launch_unsettled(table, &held.request_id).await?
+                {
+                    continue;
+                }
+                let _guard = self.alerts_lock.lock().await;
+                self.exec_one(
+                    &format!(
+                        "UPDATE {} SET claimed_by = NULL, claimed_at = NULL \
+                         WHERE request_id = ? AND claimed_by = ? AND claimed_at = ? AND done_at IS NULL",
+                        table.name()
+                    ),
+                    params![held.request_id.clone(), claim.clone(), held.claimed_at],
+                )
+                .await?;
+                released += 1;
             }
-            let _guard = self.alerts_lock.lock().await;
-            self.exec_one(
-                &format!(
-                    "UPDATE {} SET claimed_by = NULL, claimed_at = NULL \
-                     WHERE claimed_by = ? AND done_at IS NULL \
-                     AND NOT (claimed_at > requested_at AND claimed_at >= ?)",
-                    table.name()
-                ),
-                params![claim.clone(), acknowledged_since],
-            )
-            .await?;
-            released += held;
         }
         Ok(released)
     }

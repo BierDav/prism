@@ -195,13 +195,19 @@ async fn nobody() -> String {
 struct Phone {
     replica: Arc<Replica>,
     t3: FakeT3,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 /// The phone's replica as the workers left it: alert #1 open, an approval
 /// pending on david-server, the published config and, with `sessions`, the
 /// phone's own sessions with david-server's T3.
 async fn phone(sessions: bool) -> Phone {
+    phone_with_host(sessions, None).await
+}
+
+/// [`phone`], with `david-server` registered as a `prism host` that
+/// answers its probes at `health`.
+async fn phone_with_host(sessions: bool, health: Option<String>) -> Phone {
     let t3 = FakeT3::default();
     let origin = serve(t3.router()).await;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -279,13 +285,63 @@ async fn phone(sessions: bool) -> Phone {
                 .expect("session");
         }
     }
+    if let Some(health) = health {
+        let entry = rocky_prism::HostEntry {
+            machine: "david-server".into(),
+            contact: "rocky://peer/test".into(),
+            health,
+            runs_requests: true,
+            registered_at: at,
+            ..rocky_prism::HostEntry::default()
+        };
+        worker
+            .set_setting(
+                &format!("{}david-server", rocky_prism::HOST_SETTING_PREFIX),
+                &serde_json::to_string(&entry).expect("json"),
+                at,
+            )
+            .await
+            .expect("host");
+        // An agent's question on david-server's T3.
+        worker
+            .upsert_open_question(&rocky_prism::QuestionRow {
+                question_id: "q1".into(),
+                thread_id: "thread-q".into(),
+                host: "david-server".into(),
+                client: "david-server".into(),
+                title: "Which disk?".into(),
+                payload: json!({"questions": [{"id": "disk", "header": "Disk", "question": "Which disk?",
+                    "options": [{"label": "sda"}, {"label": "sdb"}]}]})
+                .to_string(),
+                state: "open".into(),
+                created_at: at,
+                updated_at: at,
+                ..rocky_prism::QuestionRow::default()
+            })
+            .await
+            .expect("question");
+    }
     worker.close().await.expect("close");
     let replica = open_replica(path, false).await.expect("replica");
     Phone {
         replica,
         t3,
-        _dir: dir,
+        dir,
     }
+}
+
+/// A `prism host`'s `/health` for `machine`, saying it scans and runs
+/// everything (P10 step 6).
+async fn host_health(machine: &'static str) -> String {
+    let url = serve(Router::new().route(
+        "/health",
+        get(move || async move {
+            Json(json!({"machine": machine, "scans": ["t3", "approvals"],
+                "runs": ["fixes", "questions", "approvals"]}))
+        }),
+    ))
+    .await;
+    format!("{url}/health")
 }
 
 impl Phone {
@@ -474,6 +530,74 @@ async fn without_sessions_the_request_waits_for_the_workers() {
         "no wait for the unreachable workers"
     );
     assert!(phone.t3.launches.lock().expect("launches").is_empty());
+}
+
+/// Re-review 4: with the cluster down and nothing probed yet (a cold
+/// cache), the phone probes the host a fix, a question answer or an
+/// approval answer goes to before it writes it, so each is written
+/// pre-claimed for that live host, which reads only its own claims.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_the_cluster_down_a_cold_phone_hands_fixes_and_answers_to_the_live_host() {
+    let phone = phone_with_host(false, Some(host_health("david-server").await)).await;
+    let down = nobody().await;
+    let (status, body) = phone
+        .call(
+            &down,
+            "POST",
+            "/v1/alerts/1/fix",
+            json!({"requestId": "fix-cold"}),
+            0,
+        )
+        .await;
+    assert_eq!(status, 202, "{body}");
+    let (status, body) = phone
+        .call(
+            &down,
+            "POST",
+            "/v1/questions/q1/answer",
+            json!({"answers": {"Disk": "sda"}, "requestId": "answer-cold"}),
+            0,
+        )
+        .await;
+    assert_eq!(status, 202, "{body}");
+    let (_, list) = phone.call("", "GET", "/v1/approvals", json!({}), 0).await;
+    let mut view = list["approvals"][0].clone();
+    let id = view["id"].as_str().expect("approval").to_string();
+    view["decision"] = "decline".into();
+    let message = data_encoding_base64(&serde_json::to_vec(&view).expect("json"));
+    let (status, body) = phone
+        .call(
+            &down,
+            "POST",
+            &format!("/v1/approvals/{}/answer", encode(&id)),
+            json!({"message": message}),
+            0,
+        )
+        .await;
+    assert_eq!(status, 202, "{body}");
+    assert!(phone.t3.launches.lock().expect("launches").is_empty());
+
+    phone.replica.shutdown().await.expect("shutdown");
+    let client = PrismClient::open_or_create(phone.dir.path().display().to_string(), None)
+        .await
+        .expect("open");
+    let fix = client
+        .alert_action("fix-cold")
+        .await
+        .expect("read")
+        .expect("fix");
+    assert_eq!(fix.claimed_by.as_deref(), Some("host:david-server"));
+    for table in [
+        rocky_prism::RequestTable::QuestionAnswers,
+        rocky_prism::RequestTable::ApprovalAnswers,
+    ] {
+        let held = client
+            .held_requests(table, "host:david-server")
+            .await
+            .expect("held");
+        assert_eq!(held.len(), 1, "{table:?}");
+    }
+    client.close().await.expect("close");
 }
 
 fn encode(s: &str) -> String {

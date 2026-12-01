@@ -594,7 +594,7 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
     // the claim timeout ago: it may be launching it right now.
     assert_eq!(
         client
-            .release_host_claims("david-tp", NOW, &HOST_TABLES)
+            .release_host_claims("david-tp", NOW, &HOST_TABLES, false)
             .await
             .expect("release"),
         1
@@ -609,7 +609,7 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
     assert!(take("r1", later, Some("host:david-tp")).await);
     assert_eq!(
         client
-            .release_host_claims("david-tp", NOW + 2, &HOST_TABLES)
+            .release_host_claims("david-tp", NOW + 2, &HOST_TABLES, false)
             .await
             .expect("again"),
         0

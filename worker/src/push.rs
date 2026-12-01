@@ -38,8 +38,8 @@ pub struct Pusher {
     /// tried again with a backoff and dropped after
     /// [`PENDING_PUSH_GIVE_UP_SECS`], so one message ntfy refuses never
     /// holds up the rest, and an ntfy that is down a while loses nothing.
-    /// Lost with the process: a restart or failover during a backoff drops
-    /// that push ([`Pusher::deliver_pending`]).
+    /// Lost with the process: after a restart or failover the row is posted
+    /// again at once ([`Pusher::deliver_pending`]).
     failing: std::sync::Mutex<std::collections::BTreeMap<String, Failing>>,
 }
 
@@ -90,8 +90,8 @@ impl Pusher {
     /// A pusher that leaves every push for the leader as a pending-push row
     /// ([`PrismClient::queue_push`]): what a `prism host` runs the leader's
     /// code with, whether or not the cluster is up. Nothing is lost when the
-    /// host makes a transition the leader never sees as new, and nothing is
-    /// posted twice: the leader records each key it posts.
+    /// host makes a transition the leader never sees as new; a key the
+    /// leader recorded as posted is not queued again.
     pub fn deferred(secrets: Secrets) -> Self {
         Self {
             deferred: true,
@@ -161,27 +161,28 @@ impl Pusher {
 }
 
 impl Pusher {
-    /// The leader delivers what hosts left ([`Pusher::deferred`]), oldest
-    /// first, at most once each:
+    /// The leader delivers what hosts left ([`Pusher::deferred`]) and the
+    /// outbox rows written with their events, oldest first, **at least
+    /// once** each: the phone drops a message whose `key` it has handled
+    /// (`SeenKeys` in the shared Kotlin core, `PrismPush.kt`), so a
+    /// duplicate costs nothing, and a lost one is lost for good.
     ///
-    /// - A key already recorded is not posted (by this leader before a crash,
-    ///   or by another before a failover); its row is forgotten.
-    /// - One that no longer holds ([`still_current`]) is recorded unposted.
-    /// - Otherwise its key is recorded **before** it is posted, so a crash
-    ///   or a failover between the two loses that push rather than posting
-    ///   it twice. A post that fails keeps the row and is tried again after
+    /// - The row is the outbox: it goes only once its push is settled, and
+    ///   its key is recorded in the same transaction
+    ///   ([`PrismClient::settle_push`]). A crash or a failover before that,
+    ///   even after the post, leaves the row, and the next leader posts it
+    ///   again. A post ntfy timed out on may have gone out; it is retried.
+    /// - One that no longer holds ([`still_current`]) is settled unposted.
+    /// - A post that fails keeps the row and is tried again after
     ///   [`PENDING_PUSH_RETRY_FIRST_SECS`], doubling up to
     ///   [`PENDING_PUSH_RETRY_MAX_SECS`] (by `now`, not by ticks), while the
-    ///   others go out meanwhile. It is dropped with a log line once it no
+    ///   others go out meanwhile. It is settled with a log line once it no
     ///   longer holds, or once its posts have failed for
     ///   [`PENDING_PUSH_GIVE_UP_SECS`]: an ntfy that is down for minutes
     ///   loses nothing.
     /// - The retry state (`failing`) lives in this process's memory only;
-    ///   the key is recorded already. If this leader restarts or the role
-    ///   fails over while a push waits for its next try, the next leader
-    ///   finds the key recorded and forgets the row unposted: that push is
-    ///   lost. At most once, by design: nothing about a push's retries is
-    ///   written to the replica.
+    ///   a leader that restarts or fails over meanwhile starts the backoff
+    ///   afresh and posts the row at once.
     ///
     /// Returns how many it posted.
     pub async fn deliver_pending(
@@ -197,7 +198,6 @@ impl Pusher {
         if pending.is_empty() {
             return Ok(0);
         }
-        let sent = client.pushed_keys().await?;
         let token = (self.secrets)("PRISM_PUSH_TOKEN");
         let mut posted = 0;
         for n in &pending {
@@ -208,13 +208,6 @@ impl Pusher {
                 .get(&n.key)
                 .copied();
             let post = match failing {
-                // Recorded by someone, and not a post of ours that failed.
-                None if sent.contains(&n.key) => false,
-                None => {
-                    let post = token.is_some() && still_current(client, n, now).await?;
-                    client.record_push(&n.key, now).await?;
-                    post
-                }
                 // Waits for its next try; the row stays.
                 Some(f) if now < f.next_at => continue,
                 Some(f) if now - f.first >= PENDING_PUSH_GIVE_UP_SECS => {
@@ -226,7 +219,7 @@ impl Pusher {
                     );
                     false
                 }
-                Some(_) => token.is_some() && still_current(client, n, now).await?,
+                _ => token.is_some() && still_current(client, n, now).await?,
             };
             if post && let Some(token) = token.as_deref() {
                 if let Err(err) = self.publish(token, n).await {
@@ -259,7 +252,7 @@ impl Pusher {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&n.key);
-            client.forget_pending_push(&n.key).await?;
+            client.settle_push(&n.key, now).await?;
         }
         Ok(posted)
     }
@@ -382,12 +375,14 @@ mod tests {
         assert_eq!(retry_after(u32::MAX), PENDING_PUSH_RETRY_MAX_SECS);
     }
 
-    /// Nitpick N1: the leader records a pending push's key before it posts
-    /// it (at most once, also across a crash or a failover), retries one ntfy
-    /// refuses without holding up the others, and drops an event push older
-    /// than an hour.
+    /// Re-review 3: the outbox is at least once. The leader settles a
+    /// pending push (records its key, drops its row) only after it posted
+    /// it, retries one ntfy refuses without holding up the others, drops an
+    /// event push older than an hour unposted, and a row left by a crash
+    /// after the post, or after an older leader recorded it before posting,
+    /// is posted again: the phone dedupes by key.
     #[tokio::test]
-    async fn pending_pushes_go_out_at_most_once_and_never_block_or_arrive_late() {
+    async fn pending_pushes_go_out_at_least_once_and_never_block_or_arrive_late() {
         let dir = tempfile::tempdir().expect("tempdir");
         let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
             .await
@@ -408,16 +403,17 @@ mod tests {
         }
 
         // The refused one doesn't hold up the fine one; the late one is
-        // recorded unposted. Every key is recorded before any post.
+        // settled unposted. Only what is settled is recorded.
         assert_eq!(
             pusher.deliver_pending(&client, now).await.expect("deliver"),
             1
         );
         assert_eq!(ntfy.posts(), ["fine"]);
         let keys = client.pushed_keys().await.expect("keys");
-        for key in ["agent.finished:r", "agent.finished:f", "agent.finished:old"] {
+        for key in ["agent.finished:f", "agent.finished:old"] {
             assert!(keys.contains(key), "{key}");
         }
+        assert!(!keys.contains("agent.finished:r"));
         assert_eq!(pending_keys(&client).await, ["agent.finished:r"]);
         // Not tried again before its backoff, however often the leader ticks.
         let tries = ntfy.tries();
@@ -435,24 +431,74 @@ mod tests {
         assert_eq!(ntfy.tries(), tries + 1);
         assert_eq!(pending_keys(&client).await, ["agent.finished:r"]);
 
-        // A key recorded before its row went (a crash between recording and
-        // posting, or the old leader's record after a failover): another
-        // leader never posts it.
+        // The leader fails over while that one waits for its backoff, and
+        // a crash left another row whose key an older leader recorded
+        // before posting: the next leader posts both at once.
         let n = event("agent.finished:crash", "again", now);
         client.queue_push(&n, now).await.expect("queue");
         client.record_push(&n.key, now).await.expect("record");
         let next_leader = Pusher::new(&ntfy.url, "prism-test", secrets());
         assert_eq!(
             next_leader
-                .deliver_pending(&client, now)
+                .deliver_pending(&client, now + 8)
                 .await
                 .expect("deliver"),
-            0
+            1
         );
-        // It drops the failing one too: recorded by the old leader, so the
-        // new one can't tell whether it went out (at most once).
+        assert_eq!(ntfy.posts(), ["fine", "again"]);
+        assert_eq!(pending_keys(&client).await, ["agent.finished:r"]);
+        client.close().await.expect("close");
+    }
+
+    /// A crash after the post and before the row is settled: the next
+    /// leader posts it again (a duplicate the phone drops by its key), and
+    /// the message names that key.
+    #[tokio::test]
+    async fn a_push_posted_before_a_crash_is_posted_again_with_its_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .expect("open");
+        let bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post({
+                let bodies = Arc::clone(&bodies);
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let bodies = Arc::clone(&bodies);
+                    async move {
+                        bodies.lock().expect("bodies").push(body);
+                        axum::http::StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let url = crate::testutil::serve(app).await;
+        let now = 1_800_000_000;
+        let n = event("agent.finished:t1", "done", now);
+        client.queue_push(&n, now).await.expect("queue");
+        // The first leader posts it and dies before it settles the row.
+        Pusher::new(&url, "prism-test", secrets())
+            .publish("push", &n)
+            .await
+            .expect("post");
+        let next_leader = Pusher::new(&url, "prism-test", secrets());
+        assert_eq!(
+            next_leader
+                .deliver_pending(&client, now + 2)
+                .await
+                .expect("deliver"),
+            1
+        );
         assert!(pending_keys(&client).await.is_empty());
-        assert_eq!(ntfy.posts(), ["fine"]);
+        let bodies = bodies.lock().expect("bodies").clone();
+        assert_eq!(bodies.len(), 2);
+        for body in &bodies {
+            let message: serde_json::Value =
+                serde_json::from_str(body["message"].as_str().expect("message")).expect("json");
+            assert_eq!(message["key"], "agent.finished:t1");
+            assert_eq!(message["v"], 1);
+        }
         client.close().await.expect("close");
     }
 
