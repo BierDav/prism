@@ -25,8 +25,10 @@ private val steffi = Person("Steffanie Bieregger", numbers = listOf(Number("+43 
 private val alex = Person("Alexander Dickbauer", numbers = listOf(Number("+43 676 5550001", "Mobile")), id = 4)
 private val alex2 = Person("Alexander Huber", numbers = listOf(Number("+43 676 5550002", "Mobile")), id = 5)
 private val will = Person("Will", numbers = listOf(Number("+1 555 0100")), id = 6)
+private val juergen = Person("Jürgen Köhler", id = 8)
+private val lena = Person("Lena Maier", numbers = listOf(Number("+43 699 1110000")), id = 9)
 private val papaya = Person("Papaya Shop", numbers = listOf(Number("+43 1 2345678")), id = 7)
-private val people = listOf(papaya, dad, mum, steffi, alex, alex2, will)
+private val people = listOf(papaya, dad, mum, steffi, alex, alex2, will, juergen, lena)
 
 private val rooms = listOf(
     Matrix.Room("!family:q.at", "Familie Bieregger", members = listOf("@wa_436641234567:q.at", "@wa_436647654321:q.at")),
@@ -35,6 +37,11 @@ private val rooms = listOf(
     Matrix.Room("!steffi:q.at", "Steffanie Bieregger", direct = true, members = listOf("@steffi:q.at")),
     Matrix.Room("!alexsecret:q.at", "Alexander Dickbauer", direct = true, encrypted = true, members = listOf("@alex:q.at")),
     Matrix.Room("!climb:q.at", "Klettern Graz", members = listOf("@a:q.at", "@b:q.at")),
+    // Teams names people "Last, First"; Prism's bridged chats may be end-to-end encrypted.
+    Matrix.Room("!alexteams:q.at", "Dickbauer, Alexander (Teams)", direct = true, encrypted = true, members = listOf("@tm_8c1f:q.at")),
+    Matrix.Room("!juergen:q.at", "Juergen Kohler", direct = true, members = listOf("@j:q.at")),
+    Matrix.Room("!lenafh:q.at", "Maier Lena FH", direct = true, members = listOf("@tm_99:q.at")),
+    Matrix.Room("!lenagroup:q.at", "Lena Maier Fanclub", members = listOf("@x:q.at", "@y:q.at")),
 )
 
 private val agents = listOf(
@@ -61,6 +68,11 @@ internal fun lookupChecks() {
     check(dadChats == listOf("!dadwa:q.at", "!dadsms:q.at"), "chats by number and by name, the SMS one last, no group: $dadChats")
     check(Lookup.chats(steffi, rooms).map { it.id } == listOf("!steffi:q.at"), "a chat by name")
     check(Lookup.chats(alex, rooms).isEmpty(), "an encrypted chat can't be sent to")
+    val alexChats = Lookup.chats(alex, rooms, sendable = false).map { it.id }
+    check(alexChats == listOf("!alexsecret:q.at", "!alexteams:q.at"), "Alexander Dickbauer's encrypted chats, the Teams one as \"Dickbauer, Alexander\": $alexChats")
+    check(Lookup.chats(alex2, rooms, sendable = false).isEmpty(), "the other Alexander gets none of them")
+    check(Lookup.chats(juergen, rooms).map { it.id } == listOf("!juergen:q.at"), "a name without its accents")
+    check(Lookup.chats(lena, rooms).map { it.id } == listOf("!lenafh:q.at"), "a full name in any order with one word more, but no group named longer")
     check(Lookup.chats(mum, rooms).isEmpty(), "a national number in a group only: no chat")
     check(Lookup.network(rooms[2]) == "WhatsApp" && Lookup.network(rooms[1]).startsWith("Google Messages") && Lookup.network(rooms[3]) == "Matrix", "networks")
     check(Lookup.bare("Anna Huber (GM)") == "Anna Huber" && Lookup.bare("Team (Graz)") == "Team (Graz)", "a bridge's mark")
@@ -80,6 +92,12 @@ internal fun lookupChecks() {
     check("Matrix rooms" !in framed && "T3 agents" !in framed, "nothing else")
     check(Lookup.framed(Lookup.find("Wie spät ist es?", people, rooms, emptyList())) == null, "nothing found, nothing framed")
     check("no Matrix chat" in Lookup.framed(Lookup.find("Ruf Mama an", people, rooms, emptyList())).orEmpty(), "no chat said")
+    val alexFramed = Lookup.framed(Lookup.find("Schreib Alexander Dickbauer", people, rooms, emptyList())).orEmpty()
+    check(
+        "Alexander Dickbauer: Mobile +43 676 5550001; Matrix chats: !alexsecret:q.at (Matrix, \"Alexander Dickbauer\", end-to-end encrypted: Prism can't read or send there), " +
+            "!alexteams:q.at (Teams, \"Dickbauer, Alexander (Teams)\", end-to-end encrypted" in alexFramed,
+        "Alexander Dickbauer's chats are attached, marked encrypted: $alexFramed",
+    )
 
     // --- The room cache ---
     val cached = Lookup.encodeRooms(rooms, "https://q.at", 42)
