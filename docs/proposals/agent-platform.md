@@ -526,6 +526,12 @@ which already sends their traffic to the publishing host over NetBird.
      cluster and the direct credential files are gone.
    Then remove the drill users and the block from both hosts. Ordinary hosts
    render byte-identical configs without an override (test).
+   **Status (owner decision of 2026-12-01):** fleet #127 merged and deployed;
+   the recovery CLIProxy and its data are gone. The live drill is skipped and
+   the drill removed: during a long outage the owner signs in to the real
+   Claude and Codex apps (the default `~/.claude` and `~/.codex`, or the
+   desktop apps) by hand, as an external workaround. `fleet-gateway use
+   direct` stays merged but unused.
 2. **`prism host` mesh.** A decentralized version of xAI's Grok Bot. Grok
    Bot runs always-on AI teammates on a computer in xAI's cloud: a chief of
    staff orchestrates specialist bots, they pass work in shared threads, and
