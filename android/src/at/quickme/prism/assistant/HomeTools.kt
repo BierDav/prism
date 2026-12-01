@@ -32,15 +32,17 @@ private fun pick(things: List<GoogleHome.Thing>, target: String, kind: String?):
     fun ofKind(list: List<GoogleHome.Thing>, k: String?) =
         if (k == null || k == "all") list else list.filter { SmartHome.group(it.info.kind) == k }
     val named = kind ?: SmartHome.groupNamed(target)
-    if (SmartHome.wholeHome(target) || (named != null && SmartHome.wholeHome(target.replace(Regex("(?i)\\b(the|all|my)\\b"), "").trim()))) {
+    if (SmartHome.wholeHome(target)) {
         return Picked(ofKind(things, named), single = false, where = "the home")
     }
     val rooms = things.map { it.info.room }.filter { it.isNotEmpty() }.distinct()
     val exactRoom = rooms.firstOrNull { it.equals(target.trim(), ignoreCase = true) }
     val devices = SmartHome.find(target, things.map { it.info })
-    if (exactRoom == null && devices.isNotEmpty()) {
-        val found = things.filter { t -> devices.any { it.id == t.info.id } }
-        val narrowed = if (found.size > 1 && kind != null) ofKind(found, kind).ifEmpty { found } else found
+    val found = things.filter { t -> devices.any { it.id == t.info.id } }
+    // A device of another kind than asked for ("kitchen" the speaker for the kitchen lights) gives way to the room.
+    val ofKindFound = if (kind != null) ofKind(found, kind) else found
+    if (exactRoom == null && found.isNotEmpty() && !(ofKindFound.isEmpty() && SmartHome.room(target, rooms) != null)) {
+        val narrowed = ofKindFound.ifEmpty { found }
         if (narrowed.size == 1) return Picked(narrowed, single = true, where = narrowed[0].info.name)
         throw ToolArgumentException(
             "Several devices match \"$target\": " + narrowed.joinToString(", ") { SmartHome.label(it.info) } + ". Ask the owner which one (or all).",
@@ -164,7 +166,7 @@ private fun change(args: Args): GoogleHome.Change {
     val color = args.optString("color")?.takeIf { it.isNotBlank() }?.let {
         SmartHome.color(it) ?: throw ToolArgumentException("\"$it\" isn't a color I know; give a common name or #rrggbb")
     }
-    val kelvin = args.optInt("color_temperature")?.also { if (it !in 1500..10000) throw ToolArgumentException("color_temperature is in kelvin, 2000 to 6500") }
+    val kelvin = args.optInt("color_temperature")?.also { if (it !in 1500..10000) throw ToolArgumentException("color_temperature is in kelvin, 1500 to 10000") }
     val temperature = args.optDouble("temperature")?.also { if (it !in 4.0..35.0) throw ToolArgumentException("temperature is in °C, 4 to 35") }
     val volume = args.optInt("volume")?.also { if (it !in 0..100) throw ToolArgumentException("volume is 0 to 100") }
     val c = GoogleHome.Change(

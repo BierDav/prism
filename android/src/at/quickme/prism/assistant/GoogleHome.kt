@@ -139,7 +139,11 @@ internal object GoogleHome {
                 PermissionsResultStatus.SUCCESS -> home
                 PermissionsResultStatus.ERROR -> throw IllegalStateException(setupHelp(c, result.errorMessage))
                 else -> throw IllegalStateException(
-                    "The owner didn't let Prism into their Google Home (Google's screen was closed). It only has to be done once; ask again when they want it.",
+                    if (!asked.isCompleted) {
+                        "Google's screen to let Prism into the owner's Google Home got no answer within 5 minutes (or didn't show). Ask again when the owner is ready."
+                    } else {
+                        "The owner didn't let Prism into their Google Home (Google's screen was closed). It only has to be done once; ask again when they want it."
+                    },
                 )
             }
         } finally {
@@ -318,7 +322,7 @@ internal object GoogleHome {
                     simple != null -> simple.setSystemMode(simplifiedMode(mode))
                     thermostat != null -> {
                         val m = matterMode(mode)
-                        thermostat.update { setSystemMode(m) }
+                        if (m == null) missing.add("eco mode") else thermostat.update { setSystemMode(m) }
                     }
                     else -> missing.add("mode")
                 }
@@ -388,7 +392,7 @@ internal object GoogleHome {
         "auto" -> ThermostatTrait.SystemModeEnum.Auto
         "fan_only" -> ThermostatTrait.SystemModeEnum.FanOnly
         "dry" -> ThermostatTrait.SystemModeEnum.Dry
-        else -> throw ToolArgumentException("this thermostat has no \"$mode\" mode (off, heat, cool, auto, fan_only, dry)")
+        else -> null // eco: Matter's thermostat has none
     }
 
     private fun simplifiedMode(mode: String) = when (mode) {

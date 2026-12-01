@@ -113,7 +113,15 @@ object SmartHome {
     }
 
     /** Whether [query] means the whole home ("all", "everything", "the house"). */
-    fun wholeHome(query: String): Boolean = norm(query) in setOf("all", "everything", "home", "house", "the house", "the home", "whole home", "whole house", "everywhere", "alles", "überall")
+    fun wholeHome(query: String): Boolean {
+        if (norm(query) in WHOLE) return true
+        // "all lights", "every light", "the lights everywhere": a kind and no place.
+        val w = words(query)
+        val rest = w - GROUP_WORDS.keys - setOf("the", "my", "in", "of", "all", "every", "alle")
+        return if (rest.isEmpty()) w.any { it in setOf("all", "every", "alle") } else rest.joinToString(" ") in WHOLE
+    }
+
+    private val WHOLE = setOf("all", "everything", "home", "house", "the house", "the home", "whole home", "whole house", "everywhere", "alles", "überall")
 
     /** A device for the model: "Ceiling light (light, Living room)". */
     fun label(d: Device): String = d.name + " (" + listOf(d.kind, d.room).filter { it.isNotEmpty() }.joinToString(", ") + ")"
