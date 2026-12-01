@@ -11,7 +11,7 @@
 // [TurnGuard]).
 //
 // Prism is the Device Owner (Dpc.kt): it grants itself the runtime
-// permissions these need (CALL_PHONE, READ_CONTACTS,
+// permissions these need (CALL_PHONE,
 // READ_CALENDAR, location) at start, and again here if one is missing. Do Not
 // Disturb needs notification policy access, which Prism's shell (uid 2000,
 // shell/Shell.kt) grants it; so does the notification listener that lets
@@ -39,7 +39,6 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.provider.AlarmClock
 import android.provider.CalendarContract
-import android.provider.ContactsContract
 import android.view.KeyEvent
 import at.quickme.prism.AssistFocus
 import at.quickme.prism.AudioContext
@@ -54,6 +53,7 @@ import at.quickme.prism.assistant.core.ContactEntry
 import at.quickme.prism.assistant.core.ContactsCard
 import at.quickme.prism.assistant.core.EventEntry
 import at.quickme.prism.assistant.core.EventsCard
+import at.quickme.prism.assistant.core.GooglePeople
 import at.quickme.prism.assistant.core.Lookup
 import at.quickme.prism.assistant.core.MediaPick
 import at.quickme.prism.assistant.core.MessageCard
@@ -136,61 +136,49 @@ internal fun Context.launch(intent: Intent) {
     startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }
 
-/** Contacts and the numbers they have. */
+/** The owner's Google Contacts (PhoneIndex, GoogleContacts.kt) and the numbers they have. */
 internal class Contacts(private val c: Context) {
-    data class Found(val name: String, val number: String, val type: Int, val label: String, val contactId: Long = 0)
+    data class Found(val name: String, val number: String, val mobile: Boolean, val label: String, val contactId: Long = 0)
 
-    fun search(query: String, limit: Int = 20): List<Found> {
-        Grants.require(c, Manifest.permission.READ_CONTACTS)
-        val uri = Uri.withAppendedPath(ContactsContract.CommonDataKinds.Phone.CONTENT_FILTER_URI, Uri.encode(query.trim()))
-        val out = ArrayList<Found>()
-        c.contentResolver.query(
-            uri,
-            arrayOf(
-                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                ContactsContract.CommonDataKinds.Phone.NUMBER,
-                ContactsContract.CommonDataKinds.Phone.TYPE,
-                ContactsContract.CommonDataKinds.Phone.LABEL,
-                ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
-            ),
-            null, null, null,
-        )?.use { cur ->
-            while (cur.moveToNext() && out.size < limit) {
-                val name = cur.getString(0) ?: continue
-                val number = cur.getString(1) ?: continue
-                val type = cur.getInt(2)
-                val label = ContactsContract.CommonDataKinds.Phone.getTypeLabel(c.resources, type, cur.getString(3)).toString()
-                val contactId = cur.getLong(4)
-                if (out.none { it.contactId == contactId && PhoneNumbers.same(it.number, number) }) out.add(Found(name, number, type, label, contactId))
-            }
-        }
-        if (out.isNotEmpty()) return out
-        // Not a name: maybe a nickname ("Papa") or what one means ("Vater").
-        return Lookup.people(query, PhoneIndex.people(c)).flatMap { p ->
-            p.numbers.map { Found(p.name, it.number, if (it.label == mobileLabel) ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE else 0, it.label, p.id) }
-        }.take(limit)
+    private fun mobile(label: String) = label.contains("mobil", ignoreCase = true) || label.contains("handy", ignoreCase = true)
+
+    /** The contacts, read from Google now when none were read yet (its error says why not). */
+    private suspend fun people(): List<Lookup.Person> = PhoneIndex.people(c).ifEmpty { PhoneIndex.peopleNow(c) }
+
+    /**
+     * The contacts [query] names exactly (a nickname the owner saved, "Alex",
+     * or a whole name), else those whose name holds its words (each the start
+     * of a word), else those its nicknames or kin words mean ("Papa", "Vater").
+     */
+    suspend fun matching(query: String): List<Lookup.Person> {
+        val all = people()
+        exactly(query, all).takeIf { it.isNotEmpty() }?.let { return it }
+        val words = Lookup.words(query)
+        val byName = if (words.isEmpty()) emptyList() else all.filter { p -> Lookup.words(p.name).let { n -> words.all { w -> n.any { it.startsWith(w) } } } }
+        return byName.ifEmpty { Lookup.people(query, all) }
     }
 
-    private val mobileLabel: String
-        get() = ContactsContract.CommonDataKinds.Phone.getTypeLabel(c.resources, ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE, null).toString()
+    /** The contacts [query] names exactly: a saved nickname first, else a whole name. */
+    fun exactly(query: String, all: List<Lookup.Person>): List<Lookup.Person> {
+        val q = query.trim()
+        return all.filter { p -> p.nicknames.any { it.equals(q, ignoreCase = true) } }
+            .ifEmpty { all.filter { it.name.equals(q, ignoreCase = true) } }
+    }
+
+    /** The numbers of the contacts [query] means. */
+    suspend fun search(query: String, limit: Int = 20): List<Found> =
+        matching(query).flatMap { p -> p.numbers.map { Found(p.name, it.number, mobile(it.label), it.label, p.id) } }.take(limit)
 
     /** The contact's name for [number], or null. */
-    fun nameOf(number: String): String? {
-        if (c.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return null
-        val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number))
-        return runCatching {
-            c.contentResolver.query(uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)?.use {
-                if (it.moveToFirst()) it.getString(0) else null
-            }
-        }.getOrNull()
-    }
+    fun nameOf(number: String): String? =
+        PhoneIndex.people(c).firstOrNull { p -> p.numbers.any { PhoneNumbers.same(it.number, number) } }?.name
 
     /**
      * Who [to] means: a number as given, or the one contact whose name
      * matches (its mobile number first). Ambiguity goes back to the model,
      * which asks the owner.
      */
-    fun resolve(to: String): Pair<String, String> {
+    suspend fun resolve(to: String): Pair<String, String> {
         PhoneNumbers.normalize(to)?.let { return (nameOf(it) ?: to) to it }
         val found = search(to)
         if (found.isEmpty()) throw ToolArgumentException("No contact matches \"$to\". Ask the owner for the number.")
@@ -205,7 +193,7 @@ internal class Contacts(private val c: Context) {
         }
         val numbers = people.values.first()
         val name = numbers[0].name
-        val mobiles = numbers.filter { it.type == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE }
+        val mobiles = numbers.filter { it.mobile }
         val pick = when {
             numbers.size == 1 -> numbers[0]
             mobiles.size == 1 -> mobiles[0]
@@ -267,22 +255,79 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
         },
         object : AssistantTool(
             Tools.FIND_CONTACTS,
-            "Find the owner's contacts by name, part of it, or nickname (\"Papa\"); gives names, numbers and their kind (mobile, work, …), and each contact's Matrix chats (room IDs for matrix_send).",
+            "Find the owner's Google Contacts by name, part of it, or nickname (\"Papa\"); gives each contact's ID (for contact_save), nicknames, numbers and their kind (mobile, work, …), email addresses, and Matrix chats (room IDs for matrix_send).",
             required = listOf(stringParam("query", "A name or part of it, or a nickname")),
         ) {
             override suspend fun run(args: Args): ToolOutput {
                 val q = args.string("query")
-                val found = withContext(Dispatchers.IO) { contacts.search(q) }
+                val found = withContext(Dispatchers.IO) { contacts.matching(q) }.take(10)
                 if (found.isEmpty()) return ToolOutput("No contact matches \"$q\".")
-                val list = found.map { ContactEntry(it.name, it.number, it.label) }
+                // A row without a number would offer Call and Text that can't work.
+                val list = found.flatMap { p -> p.numbers.map { ContactEntry(p.name, it.number, it.label) } }
                 val rooms = PhoneIndex.rooms(c).orEmpty()
-                val text = found.groupBy { it.contactId }.values.joinToString("\n") { numbers ->
-                    val person = Lookup.Person(numbers[0].name, numbers = numbers.map { Lookup.Number(it.number, it.label) })
-                    val chats = Lookup.chats(person, rooms, sendable = false)
-                    person.name + ": " + numbers.joinToString(", ") { "${it.number} (${it.label})" } +
+                val text = found.joinToString("\n") { p ->
+                    val chats = Lookup.chats(p, rooms, sendable = false)
+                    p.name + " [contact ${p.resource}]" +
+                        (if (p.nicknames.isEmpty()) "" else " (nicknames: " + p.nicknames.joinToString(", ") + ")") + ": " +
+                        p.numbers.joinToString(", ") { "${it.number} (${it.label})" }.ifEmpty { "no number" } +
+                        (if (p.emails.isEmpty()) "" else "; " + p.emails.joinToString(", ")) +
                         if (chats.isEmpty()) "" else "; Matrix chats: " + chats.joinToString(", ", transform = Lookup::chatLabel)
                 }
-                return ToolOutput(text, ContactsCard(list))
+                return ToolOutput(text, list.takeIf { it.isNotEmpty() }?.let { ContactsCard(it) })
+            }
+        },
+        object : AssistantTool(
+            Tools.CONTACT_SAVE,
+            "Add a contact to the owner's Google Contacts, or change one: add or remove a nickname (how the owner calls someone: \"Alex\", \"Papa\"; " +
+                "the lookup then picks that contact for it), add a number or an email address. `contact` is a contact's ID from find_contacts " +
+                "(\"c123\") or its exact name or nickname; leave it out with `name` to add a new contact. Add or remove a nickname, number or address. No confirmation; say what you changed.",
+            optional = listOf(
+                stringParam("contact", "The contact's ID (\"c123\") or name; left out: a new contact"),
+                stringParam("name", "A new contact's full name"),
+                stringParam("add_nickname", "A nickname to add"),
+                stringParam("remove_nickname", "A nickname to remove"),
+                stringParam("phone", "A phone number to add"),
+                stringParam("email", "An email address to add"),
+                stringParam("remove_phone", "A phone number to remove"),
+                stringParam("remove_email", "An email address to remove"),
+            ),
+        ) {
+            override suspend fun run(args: Args): ToolOutput {
+                val target = args.optString("contact")?.trim()?.takeIf { it.isNotEmpty() }
+                val nick = args.optString("add_nickname")?.trim()?.takeIf { it.isNotEmpty() }
+                val unnick = args.optString("remove_nickname")?.trim()?.takeIf { it.isNotEmpty() }
+                val phone = args.optString("phone")?.trim()?.takeIf { it.isNotEmpty() }
+                val email = args.optString("email")?.trim()?.takeIf { it.isNotEmpty() }
+                val unphone = args.optString("remove_phone")?.trim()?.takeIf { it.isNotEmpty() }
+                val unemail = args.optString("remove_email")?.trim()?.takeIf { it.isNotEmpty() }
+                if (target == null) {
+                    val name = args.optString("name")?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: throw ToolArgumentException("give `contact` to change one, or `name` to add a new contact")
+                    val made = GoogleContacts.create(c, GooglePeople.newContact(name, phone, email, nick))
+                    PhoneIndex.peopleChanged(c, GooglePeople.person(made))
+                    return ToolOutput("Added $name to Google Contacts [contact ${GooglePeople.id(made)}].")
+                }
+                // A change goes to the contact meant exactly: its ID, or its whole name or nickname.
+                val id = if (GooglePeople.isId(target)) target else {
+                    val found = contacts.exactly(target, PhoneIndex.peopleNow(c))
+                    found.singleOrNull()?.resource ?: throw ToolArgumentException(
+                        if (found.isEmpty()) "No contact is called exactly \"$target\": find it with find_contacts and give its ID."
+                        else "Several contacts are called \"$target\": " + found.take(8).joinToString(", ") { "${it.name} [${it.resource}]" } + ". Give the ID.",
+                    )
+                }
+                val current = GoogleContacts.get(c, id)
+                val change = GooglePeople.change(current, listOfNotNull(nick), listOfNotNull(unnick), phone, email, unphone, unemail)
+                    ?: return ToolOutput("Nothing to change: ${GooglePeople.person(current)?.name ?: id} already has that.")
+                val after = GoogleContacts.update(c, id, change)
+                val p = GooglePeople.person(after)
+                PhoneIndex.peopleChanged(c, p)
+                return ToolOutput(
+                    "Changed ${p?.name ?: id} in Google Contacts: " + listOfNotNull(
+                        nick?.let { "nickname \"$it\" added" }, unnick?.let { "nickname \"$it\" removed" },
+                        phone?.let { "number $it added" }, email?.let { "address $it added" },
+                        unphone?.let { "number $it removed" }, unemail?.let { "address $it removed" },
+                    ).joinToString(", ") + ". Nicknames now: " + (p?.nicknames?.joinToString(", ")?.ifEmpty { null } ?: "none") + ".",
+                )
             }
         },
         object : AssistantTool(

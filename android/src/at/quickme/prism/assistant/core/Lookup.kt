@@ -25,7 +25,15 @@ import kotlinx.serialization.json.put
 
 object Lookup {
     /** A contact: its name, nicknames ("Papa") and numbers. */
-    data class Person(val name: String, val nicknames: List<String> = emptyList(), val numbers: List<Number> = emptyList(), val id: Long = 0)
+    data class Person(
+        val name: String,
+        val nicknames: List<String> = emptyList(),
+        val numbers: List<Number> = emptyList(),
+        val id: Long = 0,
+        /** Its Google contact's ID ("c123": GooglePeople.id), for changing it. */
+        val resource: String = "",
+        val emails: List<String> = emptyList(),
+    )
 
     data class Number(val number: String, val label: String = "")
 
