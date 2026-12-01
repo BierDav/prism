@@ -154,7 +154,7 @@ internal fun browserChecks() {
     check(Tools.label(Tools.BROWSER_OPEN, kotlinx.serialization.json.buildJsonObject { put("url", kotlinx.serialization.json.JsonPrimitive("account.live.com/names/Manage")) }) == "Opening account.live.com", "opening names the site")
     check(Tools.label(Tools.BROWSER_TYPE, kotlinx.serialization.json.buildJsonObject { put("text", kotlinx.serialization.json.JsonPrimitive("hunter2")) }).let { "hunter2" !in it }, "typing never shows the text")
     val prompt = SystemPrompt.build(SystemPrompt.Context(now = "Monday, 30 November 2026, 10:00", timeZone = "Europe/Vienna", device = "Pixel"))
-    check(Tools.BROWSER_SHOW in prompt && Tools.MAIL_LIST in prompt && Tools.READ_SMS in prompt && "Never guess" in prompt, "the prompt says how to do web tasks")
+    check(Tools.BROWSER_SHOW in prompt && Tools.MAIL_LIST in prompt && Tools.MATRIX_SEND in prompt && "Never guess" in prompt, "the prompt says how to do web tasks")
 
     println(if (failed == 0) "all passed" else "$failed failed")
     kotlin.check(failed == 0) { "Browser: $failed failed" }

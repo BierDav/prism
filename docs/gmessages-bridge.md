@@ -193,9 +193,8 @@ Which rows, and when (`GmMessageWatch`):
   the views `sms_restricted`/`pdu_restricted`) from apps without the app op
   READ_RESTRICTED_MESSAGES, which Prism doesn't have (its mode is `ignore`;
   Google Messages has it). These look like messages withheld from apps for
-  a while, such as one-time codes; Prism doesn't grant itself the op, since
-  that would also hand those messages' bodies to the assistant's
-  `read_sms`. A restricted row that becomes readable later has an `_id`
+  a while, such as one-time codes; Prism doesn't grant itself the op: the
+  bridge needs no message withheld from apps. A restricted row that becomes readable later has an `_id`
   below the last seen and is not sent. So the `sms` stream is not complete:
   the bridge must not treat a missing `sms` as a lost message.
 - If the relay can't be reached, messages wait (500 at most, the oldest

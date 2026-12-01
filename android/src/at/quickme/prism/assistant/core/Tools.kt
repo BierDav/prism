@@ -19,6 +19,8 @@ object Tools {
     const val WEATHER = "get_weather"
     const val FIND_CONTACTS = "find_contacts"
     const val CALL = "call_phone"
+    // No tools any more (texts, SMS too, go through Matrix: the Google
+    // Messages bridge); kept for older conversations' rows and SMS cards.
     const val SEND_SMS = "send_sms"
     const val READ_SMS = "read_sms"
     const val MATRIX_ROOMS = "matrix_rooms"
