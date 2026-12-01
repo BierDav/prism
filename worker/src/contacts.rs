@@ -244,12 +244,12 @@ impl People {
         let mask = names.join(",");
         // Google wants the contact's source (with its etag) in the change.
         let current = self.get(id).await?;
-        let mut source = contact_source(&current).cloned().unwrap_or(Value::Null);
+        let source = contact_source(&current).cloned().unwrap_or(Value::Null);
+        // The caller's etag when it gave one (Google refuses a stale one), else the one just read.
         let etag = match person.remove("etag") {
             Some(Value::String(e)) if !e.is_empty() => e,
             _ => current["etag"].as_str().unwrap_or("").to_string(),
         };
-        source["etag"] = Value::String(etag.clone());
         person.insert("etag".into(), Value::String(etag));
         person.insert("metadata".into(), json!({"sources": [source]}));
         let body = self
@@ -362,6 +362,25 @@ fn words(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// The owner's country, for numbers written without one ("0660 …").
+const HOME_COUNTRY: &str = "43";
+
+/// [number]'s digits with its country code: "+43 660 1", "0043 660 1" and
+/// "0660 1" are all "436601".
+fn international(number: &str) -> String {
+    let t = number.trim();
+    let d: String = t.chars().filter(char::is_ascii_digit).collect();
+    if t.starts_with('+') {
+        d
+    } else if let Some(rest) = d.strip_prefix("00") {
+        rest.to_string()
+    } else if let Some(rest) = d.strip_prefix('0') {
+        format!("{HOME_COUNTRY}{rest}")
+    } else {
+        d
+    }
+}
+
 /// Whether [p]'s names, nicknames, numbers or addresses hold all of [q]'s
 /// words (numbers compared by their digits).
 pub fn matches(p: &Value, q: &str) -> bool {
@@ -369,21 +388,18 @@ pub fn matches(p: &Value, q: &str) -> bool {
     if wanted.is_empty() {
         return true;
     }
-    // A number as one: "+43 660 1234567" by its last nine digits.
+    // A number as one: a whole one ("+43 660 1234567", "0660 1234567") equal
+    // in international form, a part of one ("212555") anywhere in its digits.
     let qd: String = q.chars().filter(char::is_ascii_digit).collect();
     if qd.len() >= 4
         && q.chars()
             .all(|c| c.is_ascii_digit() || " +-/()".contains(c))
     {
-        let tail = &qd[qd.len().saturating_sub(9)..];
+        let whole = international(q);
         return p["phoneNumbers"].as_array().into_iter().flatten().any(|n| {
-            let d: String = n["value"]
-                .as_str()
-                .unwrap_or("")
-                .chars()
-                .filter(char::is_ascii_digit)
-                .collect();
-            d.ends_with(tail) || (d.len() >= 4 && tail.ends_with(&d[d.len().saturating_sub(9)..]))
+            let raw = n["value"].as_str().unwrap_or("");
+            let d: String = raw.chars().filter(char::is_ascii_digit).collect();
+            (whole.len() >= 9 && international(raw) == whole) || d.contains(&qd)
         });
     }
     let mut hay: Vec<String> = Vec::new();
@@ -608,7 +624,7 @@ mod tests {
                     move |AxPath(rest): AxPath<String>, AxQuery(q): AxQuery<HashMap<String, String>>, Json(b): Json<Value>| {
                         let seen = s3.clone();
                         async move {
-                            if b["metadata"]["sources"][0]["type"] != "CONTACT" {
+                            if b["metadata"]["sources"][0]["type"] != "CONTACT" || b["metadata"]["sources"][0]["etag"] != "s-c1" {
                                 return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "person.metadata.sources is required"}}))).into_response();
                             }
                             seen.lock().unwrap().push(format!("update {rest} {} {b}", q["updatePersonFields"]));
@@ -657,6 +673,14 @@ mod tests {
         assert_eq!(hits("0660 1234567"), ["c1"]);
         assert_eq!(hits("+43 664 7654321"), ["c2"]);
         assert!(hits("+43 660 7654321").is_empty());
+        assert_eq!(hits("1234"), ["c1"]);
+        assert_eq!(hits("660 123"), ["c1"]);
+        assert_eq!(international("+1 212 555 0123"), "12125550123");
+        assert_ne!(
+            international("+1 212 555 0123"),
+            international("+1 312 555 0123")
+        );
+        assert_eq!(international("0043 660 1"), international("0660 1"));
         assert_eq!(hits("Alex Krassnigg"), Vec::<String>::new());
         assert_eq!(hits("").len(), 2);
 
@@ -710,7 +734,7 @@ mod tests {
         let last = seen.lock().unwrap().last().cloned().unwrap();
         assert_eq!(
             last,
-            r#"update c1:updateContact nicknames {"etag":"e-c1","metadata":{"sources":[{"etag":"e-c1","id":"c1","type":"CONTACT"}]},"nicknames":[{"value":"Alex"},{"value":"Xandi"}]}"#
+            r#"update c1:updateContact nicknames {"etag":"e-c1","metadata":{"sources":[{"etag":"s-c1","id":"c1","type":"CONTACT"}]},"nicknames":[{"value":"Alex"},{"value":"Xandi"}]}"#
         );
         assert_eq!(
             people
