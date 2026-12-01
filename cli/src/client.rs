@@ -230,9 +230,13 @@ impl Client {
     /// another address. After anything else (a timeout once sent, a broken
     /// connection, an answer of 429 or 5xx) the request may have been taken,
     /// so it is resent only to that same server, and only when a resend is
-    /// harmless: GET, PUT and DELETE, and a POST that carries an
-    /// `Idempotency-Key` (`key`) the server dedupes. Any other POST is
-    /// resent only after 429 or 503, which say it was not taken.
+    /// harmless: GET, HEAD, PUT and DELETE. A POST (a report, a
+    /// notification, a publication) is never sent again once any byte of it
+    /// may have arrived, `Idempotency-Key` or not: behind the workers'
+    /// ingress a resend can reach another pod, whose replay cache never saw
+    /// the first, and older servers ignore the key. Only 429 and 503, which
+    /// say it was not taken, send it again. The key (`key`) is still sent:
+    /// a server that dedupes on it answers a stray duplicate from the first.
     fn send_to(
         &self,
         method: &str,
@@ -249,14 +253,13 @@ impl Client {
         let http = builder.build().map_err(|err| err.to_string())?;
         let payload = body.map(Value::to_string).unwrap_or_default();
         let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
-        let resendable = key.is_some()
-            || matches!(
-                method,
-                reqwest::Method::GET
-                    | reqwest::Method::HEAD
-                    | reqwest::Method::PUT
-                    | reqwest::Method::DELETE
-            );
+        let resendable = matches!(
+            method,
+            reqwest::Method::GET
+                | reqwest::Method::HEAD
+                | reqwest::Method::PUT
+                | reqwest::Method::DELETE
+        );
         let mut pinned = None;
         for delay in self.retry.iter().copied().map(Some).chain([None]) {
             let mut last = String::new();
@@ -337,11 +340,10 @@ impl Client {
         Ok((base, text(&out, "machine")))
     }
 
-    /// Sends one check result and returns the event's state. It carries an
-    /// `Idempotency-Key` of its own, so a resend after a timeout is answered
-    /// from the first one (a server older than the key takes the same report
-    /// again, which changes nothing either: an event's state is the latest
-    /// report's).
+    /// Sends one check result and returns the event's state. It is sent
+    /// again only to another URL that nothing reached yet, never after it
+    /// may have arrived ([`Client::send_to`]): a report that timed out is the
+    /// caller's error to show. Its `Idempotency-Key` is a harmless extra.
     pub fn report(&self, report: &EventReport) -> Result<String, String> {
         let body = serde_json::to_value(report).map_err(|e| e.to_string())?;
         let key = idempotency_key();
@@ -351,8 +353,9 @@ impl Client {
     }
 
     /// Notifies the owner's phone and Macs (`POST /v1/notify`): `{id, title,
-    /// body, url, urgency}`; the id makes a resend send nothing new, and is
-    /// its `Idempotency-Key` too.
+    /// body, url, urgency}`; the id makes a duplicate send nothing new, and is
+    /// its `Idempotency-Key` too. Like a report, it is never resent once it
+    /// may have arrived.
     pub fn notify(&self, notification: &Value) -> Result<Value, String> {
         let id = text(notification, "id");
         let key = (!id.is_empty()).then_some(id.as_str());

@@ -353,20 +353,21 @@ fn an_http_error_keeps_retries_on_the_answering_url() {
     }
 }
 
-/// Review finding 2: a server that took the report but answered after the
-/// client's timeout. The report is resent to that server alone, with the
-/// same `Idempotency-Key` (the server answers the resend from the first),
-/// never to the next URL; a POST without a key is not resent at all.
+/// Review finding 2 (second round): a server that took the report but
+/// answered after the client's timeout. Behind the workers' ingress a
+/// resend can reach another pod, whose replay cache never saw the first,
+/// so it is not resent at all: exactly one POST in total, to the first URL,
+/// and the timeout is the caller's error. The same holds for a
+/// notification and for a POST without a key.
 #[test]
-fn a_request_that_may_have_arrived_is_never_sent_to_another_url() {
-    let first_call = Arc::new(Mutex::new(true));
-    let slow_once = Arc::clone(&first_call);
-    let (slow, slow_seen) = serve(Arc::new(move |seen: &Seen| {
-        if std::mem::replace(&mut *slow_once.lock().unwrap(), false) {
+fn a_post_that_may_have_arrived_is_never_sent_again() {
+    let slow_handler = || {
+        Arc::new(|seen: &Seen| {
             std::thread::sleep(Duration::from_millis(600));
-        }
-        events(seen)
-    }));
+            events(seen)
+        })
+    };
+    let (slow, slow_seen) = serve(slow_handler());
     let (backup, backup_seen) = serve(Arc::new(events));
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("client.json");
@@ -377,30 +378,72 @@ fn a_request_that_may_have_arrived_is_never_sent_to_another_url() {
     ]);
     let mut client = Client::from_env(&e).unwrap();
     client.timeout = Duration::from_millis(300);
-    client.retry = vec![Duration::from_millis(400)];
+    client.retry = vec![Duration::from_millis(1), Duration::from_millis(1)];
+    let report = EventReport {
+        check: "backup".into(),
+        status: "failed".into(),
+        ..Default::default()
+    };
+    let err = client.report(&report).unwrap_err();
+    assert!(err.contains("not sent again"), "{err}");
+    // Let the slow server finish what it took.
+    std::thread::sleep(Duration::from_millis(500));
+    {
+        let slow_seen = slow_seen.lock().unwrap();
+        assert_eq!(slow_seen.len(), 1, "exactly one POST in total");
+        assert_eq!(slow_seen[0].path, "/v1/events");
+        assert_eq!(
+            slow_seen[0].idempotency_key.len(),
+            32,
+            "the key is still sent"
+        );
+    }
+    assert!(
+        backup_seen.lock().unwrap().is_empty(),
+        "never to another URL"
+    );
+
+    for (path, body) in [
+        ("/v1/notify", json!({"id": "n-1", "title": "t"})),
+        ("/v1/publications", json!({"name": "x"})),
+    ] {
+        slow_seen.lock().unwrap().clear();
+        let err = client.send("POST", path, Some(&body)).unwrap_err();
+        assert!(err.contains("not sent again"), "{path}: {err}");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(slow_seen.lock().unwrap().len(), 1, "{path}: one POST");
+        assert!(backup_seen.lock().unwrap().is_empty(), "{path}");
+    }
+    let err = client
+        .notify(&json!({"id": "n-2", "title": "t"}))
+        .unwrap_err();
+    assert!(err.contains("not sent again"), "{err}");
+}
+
+/// A POST whose connection was refused reached nobody: it goes to the next
+/// URL, once.
+#[test]
+fn a_refused_post_fails_over_once() {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let (backup, backup_seen) = serve(Arc::new(events));
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("client.json");
+    std::fs::write(&config, json!({"urls": [refused, backup]}).to_string()).unwrap();
+    let e = env(vec![
+        ("PRISM_CLIENT_CONFIG", config.display().to_string()),
+        ("PRISM_TOKEN", TOKEN.into()),
+    ]);
+    let mut client = Client::from_env(&e).unwrap();
+    client.retry = vec![Duration::ZERO];
     let report = EventReport {
         check: "backup".into(),
         status: "failed".into(),
         ..Default::default()
     };
     assert_eq!(client.report(&report).as_deref(), Ok("firing"));
-    {
-        let slow_seen = slow_seen.lock().unwrap();
-        assert_eq!(slow_seen.len(), 2, "sent once, resent to the same server");
-        assert_eq!(slow_seen[0].idempotency_key.len(), 32);
-        assert_eq!(slow_seen[0].idempotency_key, slow_seen[1].idempotency_key);
-    }
-    assert!(backup_seen.lock().unwrap().is_empty(), "never to another URL");
-
-    // A POST without a key (a new publication): sent once, then an error.
-    *first_call.lock().unwrap() = true;
-    slow_seen.lock().unwrap().clear();
-    let err = client
-        .send("POST", "/v1/publications", Some(&json!({"name": "x"})))
-        .unwrap_err();
-    assert!(err.contains("not sent again"), "{err}");
-    assert_eq!(slow_seen.lock().unwrap().len(), 1);
-    assert!(backup_seen.lock().unwrap().is_empty());
+    assert_eq!(backup_seen.lock().unwrap().len(), 1);
 }
 
 /// Review finding 2: a redirect to a port nothing listens on. Followed, it

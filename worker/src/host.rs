@@ -1930,7 +1930,12 @@ pub async fn main() -> Result<(), Failure> {
         } else {
             ""
         },
-        if settings.health_binds.iter().any(|b| b.ip().is_unspecified()) && !api_on_wildcard {
+        if settings
+            .health_binds
+            .iter()
+            .any(|b| b.ip().is_unspecified())
+            && !api_on_wildcard
+        {
             "; the wildcard bind serves /health only (PRISM_HOST_API_WILDCARD=1 serves the API there)"
         } else {
             ""
@@ -3753,6 +3758,83 @@ mod tests {
         rows
     }
 
+    /// The snapshot key of the pooled model in [`idle_t3_report`].
+    const IDLE_POOLED: &str = "agy-pooled/agy-pro/claude-opus-5-5";
+
+    /// An idle T3's placement report with a populated catalog: a pooled
+    /// model whose session this T3 reads at `pooled_used` (two T3s reading
+    /// one account differently, 99% and 100%, is what flapped the apps'
+    /// usage snapshot) and a Claude model with its weekly reading, both
+    /// with reasoning options, resetting at fixed times after `start`.
+    fn idle_t3_report(
+        environment: &str,
+        pooled_used: f64,
+        start: i64,
+    ) -> rocky_prism::PlacementSyncRequest {
+        let at = |secs: i64| {
+            chrono::DateTime::from_timestamp(start + secs, 0)
+                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                .unwrap_or_default()
+        };
+        let reasoning = Some(rocky_prism::PlacementSyncReasoning {
+            option_id: "effort".into(),
+            levels: vec!["low".into(), "high".into()],
+            default: "high".into(),
+        });
+        rocky_prism::PlacementSyncRequest {
+            v: 1,
+            environment_id: environment.into(),
+            models: vec![
+                rocky_prism::PlacementSyncModel {
+                    instance_id: "agy-pooled".into(),
+                    model: "agy-pro/claude-opus-5-5".into(),
+                    label: "Claude Opus 5.5".into(),
+                    provider: "antigravity".into(),
+                    driver: "antigravity".into(),
+                    hidden: false,
+                    reasoning: reasoning.clone(),
+                    blocked: None,
+                    session: Some(rocky_prism::PlacementWindow {
+                        used_percent: pooled_used,
+                        resets_at: at(3 * 3600),
+                    }),
+                    weekly: None,
+                },
+                rocky_prism::PlacementSyncModel {
+                    instance_id: "claudeAgent".into(),
+                    model: "claude-david/claude-opus-5-5".into(),
+                    label: "Claude Opus 5.5".into(),
+                    provider: "claude".into(),
+                    driver: "claudeAgent".into(),
+                    hidden: false,
+                    reasoning,
+                    blocked: None,
+                    session: None,
+                    weekly: Some(rocky_prism::PlacementWindow {
+                        used_percent: 40.0,
+                        resets_at: at(5 * 86_400),
+                    }),
+                },
+            ],
+            threads: vec![],
+            moves: vec![],
+        }
+    }
+
+    /// The pooled model's session in `replica`'s usage snapshot.
+    async fn pooled_snapshot(replica: &PrismClient) -> Option<f64> {
+        replica
+            .usage_snapshot()
+            .await
+            .ok()
+            .flatten()?
+            .models
+            .get(IDLE_POOLED)?
+            .session
+            .as_ref()
+            .map(|w| w.used_percent)
+    }
+
     /// Blocker B1 of the second review: an idle mesh (pod 0 leading and
     /// three hosts, every replica an admin) runs for one simulated hour,
     /// every duty on its own pace: the leader's tick (its mark, the hosts'
@@ -3817,6 +3899,42 @@ mod tests {
             .chain(machines.iter().map(|m| dir.path().join(m)))
             .collect();
         let start = now();
+        // Two idle T3s with populated catalogs report every step, reading
+        // one pooled account differently (re-review finding 1): david-mb's
+        // at 99% to its own replica, david-tp's at 100% to its own. Once
+        // the worse reading is in every replica's usage snapshot, neither
+        // writes it again.
+        let t3_reports = [
+            (
+                Arc::clone(&hosts[0].0),
+                "david-mb",
+                idle_t3_report("env-mb", 99.0, start),
+            ),
+            (
+                Arc::clone(&hosts[1].0),
+                "david-tp",
+                idle_t3_report("env-tp", 100.0, start),
+            ),
+        ];
+        // david-tp's worse reading first, everywhere; then david-mb's, which
+        // its replica's snapshot already holds above.
+        let (tp_replica, tp_machine, tp_report) = &t3_reports[1];
+        tp_replica
+            .sync_placement(tp_machine.to_string(), tp_report.clone(), start)
+            .await
+            .expect("seed placement");
+        for r in &all_replicas {
+            wait_until("every replica has the worse reading", || async {
+                pooled_snapshot(r).await == Some(100.0)
+            })
+            .await;
+        }
+        let (mb_replica, mb_machine, mb_report) = &t3_reports[0];
+        mb_replica
+            .sync_placement(mb_machine.to_string(), mb_report.clone(), start)
+            .await
+            .expect("seed placement");
+        assert_eq!(pooled_snapshot(mb_replica).await, Some(100.0));
         let (mut before, mut settings_before) = (Vec::new(), Vec::new());
         // A warm-up round (i = 0) of everything, then one hour, a step every
         // 30 s.
@@ -3831,6 +3949,12 @@ mod tests {
             pod0.mark_leader("prism-worker-0", at).await.expect("mark");
             lead_hosts(&pod0, at).await;
             pusher.deliver_pending(&pod0, at).await.expect("pushes");
+            for (replica, machine, report) in &t3_reports {
+                replica
+                    .sync_placement(machine.to_string(), report.clone(), at)
+                    .await
+                    .expect("placement");
+            }
             // Each host.
             for (work, known) in works.iter().zip(known.iter_mut()) {
                 assert_eq!(work.run_held().await.expect("requests"), 0);
@@ -3875,6 +3999,7 @@ mod tests {
             settings_before,
             "an idle mesh writes no settings"
         );
+        assert_eq!(pooled_snapshot(&pod0).await, Some(100.0));
         // The measure isn't blind: one registration change (a new health
         // URL) shows in pod 0's history.
         works[0].health = "http://100.64.0.9:7412/health".into();
@@ -4119,15 +4244,13 @@ mod tests {
         // A connected T3 on david-mb sends unchanged placement reports and
         // repeats its identical MCP and client session registrations every
         // 15 seconds: seed them once before measuring so only repeats run
-        // during IDLE_WINDOW.
+        // during IDLE_WINDOW. david-tp's T3 reports to its own replica too,
+        // reading the pooled account at 100% where david-mb's reads 99%
+        // (re-review finding 1).
         let t3_host = Arc::clone(&hosts[0].0);
-        let t3_placement = rocky_prism::PlacementSyncRequest {
-            v: 1,
-            environment_id: "env-mb".into(),
-            models: vec![],
-            threads: vec![],
-            moves: vec![],
-        };
+        let t3_placement = idle_t3_report("env-mb", 99.0, start);
+        let tp_host = Arc::clone(&hosts[1].0);
+        let tp_placement = idle_t3_report("env-tp", 100.0, start);
         let t3_mcp_origin = host_t3_url.clone();
         let t3_mcp_session = move |paired_at| rocky_prism::T3SessionRow {
             machine: "david-mb".into(),
@@ -4137,17 +4260,23 @@ mod tests {
             label: "david-mb".into(),
             access: "full".into(),
             paired_at,
-            expires_at: start + 86_400,
+            // Well past the leader's expiry reminder (5 days ahead), which
+            // would push and write during the measured window.
+            expires_at: start + 30 * 86_400,
         };
         let t3_client_session = rocky_prism::T3ClientSessionRow {
             machine: "david-mb".into(),
             origin: host_t3_url.clone(),
             token: "t3-client-token".into(),
             environment_id: "env-mb".into(),
-            expires_at: start + 86_400,
+            expires_at: start + 30 * 86_400,
         };
         t3_host
             .sync_placement("david-mb".into(), t3_placement.clone(), now())
+            .await
+            .expect("seed placement");
+        tp_host
+            .sync_placement("david-tp".into(), tp_placement.clone(), now())
             .await
             .expect("seed placement");
         t3_host
@@ -4161,6 +4290,7 @@ mod tests {
         let t3_repeats = Arc::new(AtomicUsize::new(0));
         tasks.push(tokio::spawn({
             let t3_host = Arc::clone(&t3_host);
+            let tp_host = Arc::clone(&tp_host);
             let now = Arc::clone(&now);
             let t3_repeats = Arc::clone(&t3_repeats);
             async move {
@@ -4171,6 +4301,10 @@ mod tests {
                     let at = now();
                     t3_host
                         .sync_placement("david-mb".into(), t3_placement.clone(), at)
+                        .await
+                        .expect("repeat placement");
+                    tp_host
+                        .sync_placement("david-tp".into(), tp_placement.clone(), at)
                         .await
                         .expect("repeat placement");
                     t3_host
@@ -4185,7 +4319,14 @@ mod tests {
                 }
             }
         }));
-        // Let the replicas sync what that wrote, then measure.
+        // The worse reading settles (USAGE_STATE_SETTLE_SECS) and reaches
+        // every replica's usage snapshot; let the replicas sync, then measure.
+        for r in [&pod0, &t3_host, &tp_host] {
+            wait_until("every replica has the worse reading", || async {
+                pooled_snapshot(r).await == Some(100.0)
+            })
+            .await;
+        }
         tokio::time::sleep(Duration::from_secs(15)).await;
         let dirs: Vec<PathBuf> = ["pod0", "david-mb", "david-tp"]
             .iter()

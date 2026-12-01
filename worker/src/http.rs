@@ -224,15 +224,15 @@ pub fn api_routes() -> Router<AppState> {
         ))
 }
 
-/// The `Idempotency-Key` a client sends with a POST it may resend after a
-/// timeout (`prism run`'s report): the answers this server gave, by
-/// caller (a hash of its `Authorization`), path and key, kept in memory
-/// for [`REPLAY_KEEP`]. A resend gets the first answer again instead of
-/// running twice; one that arrives while the first still runs waits for
-/// it. Nothing is written for it: the cache is this process's alone, which
-/// is enough, since the client resends only to the server that may have
-/// taken the request (it fails over to another only when the connection
-/// failed before anything was sent).
+/// The `Idempotency-Key` a client sends with a POST: the answers this
+/// server gave, by caller (a hash of its `Authorization`), path and key,
+/// kept in memory for [`REPLAY_KEEP`]. A duplicate gets the first answer
+/// again instead of running twice; one that arrives while the first still
+/// runs waits for it. It is a best-effort extra and nothing relies on it:
+/// the cache is this process's alone, bounded and lost on restart, and
+/// behind the workers' ingress a duplicate can reach another pod. So the
+/// CLI never resends a POST once any byte of it may have arrived
+/// (`prism_cli::client::Client::send_to`).
 #[derive(Clone, Default)]
 pub struct Replays(Arc<std::sync::Mutex<std::collections::HashMap<String, ReplayEntry>>>);
 
@@ -284,7 +284,11 @@ pub async fn dedupe_replays(
         let now = std::time::Instant::now();
         map.retain(|_, (at, _)| now.duration_since(*at) < REPLAY_KEEP);
         (map.len() < REPLAY_MAX || map.contains_key(&scope)).then(|| {
-            Arc::clone(&map.entry(scope.clone()).or_insert_with(|| (now, Arc::default())).1)
+            Arc::clone(
+                &map.entry(scope.clone())
+                    .or_insert_with(|| (now, Arc::default()))
+                    .1,
+            )
         })
     };
     let Some(cell) = cell else {
@@ -910,10 +914,17 @@ mod tests {
         assert_eq!(b, a, "the concurrent resend waited for the first");
         assert_eq!(send("Bearer m1", Some("k1")).await, a, "a later resend");
         assert_eq!(runs.load(Ordering::SeqCst), 1);
-        assert_eq!(send("Bearer m2", Some("k1")).await.1, r#"{"run":2}"#, "another caller");
+        assert_eq!(
+            send("Bearer m2", Some("k1")).await.1,
+            r#"{"run":2}"#,
+            "another caller"
+        );
         assert_eq!(send("Bearer m1", None).await.1, r#"{"run":3}"#, "no key");
         fail_next.store(true, Ordering::SeqCst);
-        assert_eq!(send("Bearer m1", Some("k2")).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            send("Bearer m1", Some("k2")).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         assert_eq!(
             send("Bearer m1", Some("k2")).await,
             (StatusCode::ACCEPTED, r#"{"run":5}"#.into()),

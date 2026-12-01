@@ -73,6 +73,9 @@ pub const GATEWAY_DISABLED: &str = "the gateway turned its account off";
 /// How often the apps' usage snapshot may change unless an account ran out
 /// or came back: each change replicates everywhere.
 const USAGE_SNAPSHOT_EVERY_SECS: i64 = 5 * 60;
+/// How long an account's new state (ran out, came back, turned off or on)
+/// must hold on this server before it skips [`USAGE_SNAPSHOT_EVERY_SECS`].
+const USAGE_STATE_SETTLE_SECS: i64 = 60;
 /// The setting that holds the apps' [`PlacementUsageSnapshot`].
 const SETTING_PLACEMENT_USAGE: &str = "placement_usage";
 
@@ -100,10 +103,16 @@ pub struct PrismClient {
     /// write grows Rocky's history, and each worker sees enough syncs to keep
     /// its own over `PLACEMENT_BURN_WINDOW_SECS`.
     samples: std::sync::Mutex<BTreeMap<String, Vec<PlacementSample>>>,
-    /// Host-reported usage per model key (for pooled models like `agy-pro/*`
-    /// that have no single-account ClickHouse row), kept in memory so a host
-    /// that reports no usage inherits another host's recent reading.
-    host_usage: std::sync::Mutex<BTreeMap<String, (i64, PlacementUsageReading)>>,
+    /// Host-reported usage per model key and reporting machine (for pooled
+    /// models like `agy-pro/*` that have no single-account ClickHouse row),
+    /// kept in memory so a host that reports no usage inherits another
+    /// host's recent reading. Each key reads as the worst of its machines'
+    /// fresh readings ([`worst_window`]), whichever machine synced last.
+    host_usage: std::sync::Mutex<HostUsage>,
+    /// What each snapshot model last read as (ran out per window, blocked)
+    /// and since when, in memory: a change skips the snapshot's rate limit
+    /// only once it held for [`USAGE_STATE_SETTLE_SECS`].
+    usage_states: std::sync::Mutex<BTreeMap<String, (UsageState, i64)>>,
     placement_usage_changed: tokio::sync::watch::Sender<()>,
     /// Serialises this process's writes of assistant conversations.
     pub(crate) assistant_lock: tokio::sync::Mutex<()>,
@@ -243,6 +252,7 @@ impl PrismClient {
             events_lock: tokio::sync::Mutex::new(()),
             samples: std::sync::Mutex::default(),
             host_usage: std::sync::Mutex::default(),
+            usage_states: std::sync::Mutex::default(),
             placement_usage_changed: tokio::sync::watch::channel(()).0,
             assistant_lock: tokio::sync::Mutex::new(()),
             publications_lock: tokio::sync::Mutex::new(()),
@@ -1018,7 +1028,10 @@ impl PrismClient {
         // Share host-reported usage (e.g. pooled models like agy-pro/* that
         // have no single-account ClickHouse row) across hosts via in-memory
         // cache + the replicated usage snapshot.
-        let shared_host_usage = {
+        // Two hosts may read the same account differently (99% and 100%):
+        // each key reads as the worst of every machine's fresh reading, the
+        // same whichever host synced last, so the snapshot doesn't flap.
+        let shared_host_usage: BTreeMap<String, PlacementUsageReading> = {
             let mut cache = self.host_usage.lock().expect("host_usage");
             let mut changed = false;
             if fresh_report {
@@ -1030,18 +1043,39 @@ impl PrismClient {
                             weekly: m.weekly.clone(),
                             blocked: None,
                         };
-                        changed |= cache.get(&key).is_none_or(|(_, old)| {
+                        let by_machine = cache.entry(key).or_default();
+                        changed |= by_machine.get(&machine).is_none_or(|(_, old)| {
                             old.session != reading.session || old.weekly != reading.weekly
                         });
-                        cache.insert(key, (now_unix, reading));
+                        by_machine.insert(machine.clone(), (now_unix, reading));
                     }
                 }
             }
-            cache.retain(|_, (at, _)| now_unix - *at <= USAGE_FRESH_SECS);
+            cache.retain(|_, by_machine| {
+                by_machine.retain(|_, (at, _)| now_unix - *at <= USAGE_FRESH_SECS);
+                !by_machine.is_empty()
+            });
             if changed {
                 self.placement_usage_changed.send_replace(());
             }
-            cache.clone()
+            cache
+                .iter()
+                .map(|(key, by_machine)| {
+                    let worst = |pick: fn(&PlacementUsageReading) -> Option<&PlacementWindow>| {
+                        by_machine
+                            .values()
+                            .filter_map(|(_, r)| pick(r))
+                            .fold(None, |a, b| worst_window(a, Some(b), now_time))
+                            .cloned()
+                    };
+                    let reading = PlacementUsageReading {
+                        session: worst(|r| r.session.as_ref()),
+                        weekly: worst(|r| r.weekly.as_ref()),
+                        blocked: None,
+                    };
+                    (key.clone(), reading)
+                })
+                .collect()
         };
         let snapshot_fallback = self
             .usage_snapshot()
@@ -1059,7 +1093,7 @@ impl PrismClient {
             {
                 option_ids.insert(k.clone(), r.option_id.clone());
             }
-            let shared = shared_host_usage.get(&k).map(|(_, r)| r).or_else(|| {
+            let shared = shared_host_usage.get(&k).or_else(|| {
                 snapshot_fallback
                     .as_ref()
                     .and_then(|s| s.models.get(&k.replace('\0', "/")))
@@ -2959,10 +2993,13 @@ impl PrismClient {
     }
 
     /// Merges this sync's readings (whole percents) and this worker's burn
-    /// rates into the apps' snapshot. Writes only when something changed, and
-    /// then at most every `USAGE_SNAPSHOT_EVERY_SECS` unless a window ran out
-    /// or came back, or the gateway turned an account off or on, which changes
-    /// what the apps should show at once.
+    /// rates into the apps' snapshot. A window still counts at least what the
+    /// snapshot holds until its reset ([`snapshot_floor`]), so servers whose
+    /// hosts read an account differently agree on the worst. Writes only when
+    /// something changed, and then at most every `USAGE_SNAPSHOT_EVERY_SECS`
+    /// unless a window ran out or came back, or the gateway turned an account
+    /// off or on, which changes what the apps should show at once, and only
+    /// once that held for [`USAGE_STATE_SETTLE_SECS`] on this server.
     async fn store_usage_snapshot(
         &self,
         host_models: &BTreeMap<String, PlacementHostModel>,
@@ -2970,17 +3007,26 @@ impl PrismClient {
         now_unix: i64,
     ) -> Result<(), PrismError> {
         let old = self.usage_snapshot().await?.unwrap_or_default();
+        let now_time = DateTime::from_timestamp(now_unix, 0).unwrap_or_else(Utc::now);
         let mut next = old.clone();
         for (k, h) in host_models {
             let key = k.replace('\0', "/");
             // Only the workers' own block: the apps see the host's in its report.
             let blocked = h.blocked.clone().filter(|b| b == GATEWAY_DISABLED);
             if h.session.is_some() || h.weekly.is_some() || blocked.is_some() {
+                let before = old.models.get(&key);
+                let window = |w: Option<&PlacementWindow>, floor: Option<&PlacementWindow>| {
+                    let w = w.map(whole_percent);
+                    worst_window(w.as_ref(), snapshot_floor(floor, now_time), now_time).cloned()
+                };
                 next.models.insert(
                     key,
                     PlacementUsageReading {
-                        session: h.session.as_ref().map(whole_percent),
-                        weekly: h.weekly.as_ref().map(whole_percent),
+                        session: window(
+                            h.session.as_ref(),
+                            before.and_then(|b| b.session.as_ref()),
+                        ),
+                        weekly: window(h.weekly.as_ref(), before.and_then(|b| b.weekly.as_ref())),
                         blocked,
                     },
                 );
@@ -2995,20 +3041,28 @@ impl PrismClient {
                 Some((acct.clone(), (burn * 10.0).round() / 10.0))
             })
             .collect();
+        // A state change counts only once it held here for a while: one that
+        // flips back and forth never skips the rate limit.
+        let ran_out_or_back = {
+            let mut states = self.usage_states.lock().expect("usage_states");
+            states.retain(|k, _| next.models.contains_key(k));
+            next.models.iter().fold(false, |settled, (k, r)| {
+                let state = usage_state(Some(r));
+                let since = match states.get(k) {
+                    Some((held, since)) if *held == state => *since,
+                    _ => {
+                        states.insert(k.clone(), (state, now_unix));
+                        now_unix
+                    }
+                };
+                settled
+                    || (state != usage_state(old.models.get(k))
+                        && now_unix - since >= USAGE_STATE_SETTLE_SECS)
+            })
+        };
         if next == old {
             return Ok(());
         }
-        let full = |r: Option<&PlacementUsageReading>| {
-            r.map(|r| {
-                [&r.session, &r.weekly].map(|w| w.as_ref().is_some_and(|w| w.used_percent >= 100.0))
-            })
-            .unwrap_or_default()
-        };
-        let blocked = |r: Option<&PlacementUsageReading>| r.is_some_and(|r| r.blocked.is_some());
-        let ran_out_or_back = next.models.iter().any(|(k, r)| {
-            full(Some(r)) != full(old.models.get(k))
-                || blocked(Some(r)) != blocked(old.models.get(k))
-        });
         if !ran_out_or_back && now_unix - old.at < USAGE_SNAPSHOT_EVERY_SECS {
             return Ok(());
         }
@@ -3060,8 +3114,8 @@ struct StoredReport {
 }
 
 /// What a model ranks with. Each window is its account's from ClickHouse
-/// when `usage` read it within [`USAGE_FRESH_SECS`], else this host's
-/// reading, else another host's recent reading (for pooled models like
+/// when `usage` read it within [`USAGE_FRESH_SECS`], else the worst of this
+/// host's reading and the hosts' recent ones (for pooled models like
 /// `agy-pro/*`). An older ClickHouse reading still counts as a floor until
 /// its window resets: usage only grows until then, and a host may report
 /// nothing or 0% for an account the gateway stopped reading. A model whose
@@ -3080,7 +3134,9 @@ fn usage_readings(
         if fresh && let Some(ch) = ch {
             return Some(ch.clone());
         }
-        let reported = host.or(other);
+        // This host's reading and the others' (which include it after a
+        // stored report): the worst of them, so every host's sync agrees.
+        let reported = worst_window(host, other, now);
         let floor = ch.filter(|w| parse_placement_time(&w.resets_at).is_some_and(|t| t > now));
         match (reported, floor) {
             (Some(r), Some(f)) => {
@@ -3123,6 +3179,58 @@ fn whole_percent(w: &PlacementWindow) -> PlacementWindow {
         used_percent: w.used_percent.round(),
         resets_at: w.resets_at.clone(),
     }
+}
+
+/// [`PrismClient::host_usage`]: per model key, each machine's last reading
+/// and when it came.
+type HostUsage = BTreeMap<String, BTreeMap<String, (i64, PlacementUsageReading)>>;
+
+/// A snapshot model's state as the apps act on it: each window ran out
+/// (session, weekly), and whether it is blocked.
+type UsageState = ([bool; 2], bool);
+
+fn usage_state(r: Option<&PlacementUsageReading>) -> UsageState {
+    let full = r
+        .map(|r| {
+            [&r.session, &r.weekly].map(|w| w.as_ref().is_some_and(|w| w.used_percent >= 100.0))
+        })
+        .unwrap_or_default();
+    (full, r.is_some_and(|r| r.blocked.is_some()))
+}
+
+/// The one of two readings of a window that counts, the same whichever
+/// comes first: the later window (by its reset; one whose reset passed
+/// counts as 0% without one), then the higher percent in it, then the text.
+/// Usage only grows within a window, so the higher of two readings of it is
+/// the newer, and a window that reset early wins with its later reset.
+fn worst_window<'a>(
+    a: Option<&'a PlacementWindow>,
+    b: Option<&'a PlacementWindow>,
+    now: DateTime<Utc>,
+) -> Option<&'a PlacementWindow> {
+    let (a, b) = match (a, b) {
+        (Some(a), Some(b)) => (a, b),
+        (a, b) => return a.or(b),
+    };
+    let rank = |w: &PlacementWindow| {
+        let live = live_used(Some(w), now).unwrap_or_else(|| w.clone());
+        (parse_placement_time(&live.resets_at), live.used_percent)
+    };
+    let (ra, rb) = (rank(a), rank(b));
+    let order =
+        ra.0.cmp(&rb.0)
+            .then(ra.1.total_cmp(&rb.1))
+            .then_with(|| a.resets_at.cmp(&b.resets_at))
+            .then(a.used_percent.total_cmp(&b.used_percent));
+    Some(if order.is_lt() { b } else { a })
+}
+
+/// A window of the apps' last snapshot that still counts as a floor: its
+/// reset is known and still ahead. Usage only grows until then, so a server
+/// whose own hosts read less keeps what another server's hosts read, and
+/// two servers don't overwrite each other's readings back and forth.
+fn snapshot_floor(w: Option<&PlacementWindow>, now: DateTime<Utc>) -> Option<&PlacementWindow> {
+    w.filter(|w| parse_placement_time(&w.resets_at).is_some_and(|t| t > now))
 }
 
 fn same_threads(a: &[StoredThread], b: &[StoredThread]) -> bool {
@@ -3901,7 +4009,8 @@ mod tests {
             .await
             .expect("sync");
         assert_eq!(client.usage_snapshot().await.unwrap().unwrap().at, NOW);
-        // Out at 100%: the apps learn at once.
+        // Out at 100%: the apps learn as soon as it held for
+        // USAGE_STATE_SETTLE_SECS, not after USAGE_SNAPSHOT_EVERY_SECS.
         client
             .sync_placement_with_usage(
                 "host-a".into(),
@@ -3911,9 +4020,19 @@ mod tests {
             )
             .await
             .expect("sync");
+        assert_eq!(client.usage_snapshot().await.unwrap().unwrap().at, NOW);
+        client
+            .sync_placement_with_usage(
+                "host-a".into(),
+                request(10.0, NOW + 180, vec![thread("thr-1", "coding", DAVID)]),
+                NOW + 120 + USAGE_STATE_SETTLE_SECS,
+                &reading(100.0, NOW + 150),
+            )
+            .await
+            .expect("sync");
         assert_eq!(
             client.usage_snapshot().await.unwrap().unwrap().at,
-            NOW + 120
+            NOW + 120 + USAGE_STATE_SETTLE_SECS
         );
 
         // A stale ClickHouse reading stays a floor under the host's lower
@@ -3954,11 +4073,286 @@ mod tests {
             .await
             .expect("sync");
         assert_eq!(resp.profiles[0].ranked[0].state, "unavailable");
+        // Once it held for USAGE_STATE_SETTLE_SECS, the apps learn it.
+        client
+            .sync_placement_with_usage(
+                "host-a".into(),
+                request(10.0, NOW + 300, vec![thread("thr-1", "coding", DAVID)]),
+                NOW + 300 + USAGE_STATE_SETTLE_SECS,
+                &off,
+            )
+            .await
+            .expect("sync");
         let snapshot = client.usage_snapshot().await.unwrap().unwrap();
-        assert_eq!(snapshot.at, NOW + 300, "turning off replicates at once");
+        assert_eq!(
+            snapshot.at,
+            NOW + 300 + USAGE_STATE_SETTLE_SECS,
+            "turning off replicates within a minute"
+        );
         assert_eq!(
             snapshot.models[&key].blocked.as_deref(),
             Some(GATEWAY_DISABLED)
+        );
+        client.close().await.expect("close");
+    }
+
+    /// Re-review finding 3: the writer refreshes an idle report only every
+    /// HOST_IDLE_REFRESH_SECS (6 h). The reader uses its catalog (here the
+    /// reasoning optionId host-b's T3 lacks) all the time in between, and
+    /// lets it go only PLACEMENT_IDLE_FRESH_REPORT_SECS after its T3 went
+    /// away. (A reader older than this one drops it after 3 minutes, which
+    /// is why the workers are updated before the hosts.)
+    #[tokio::test]
+    async fn an_idle_hosts_catalog_counts_between_its_six_hourly_refreshes() {
+        let (_dir, client) = open().await;
+        client
+            .put_placement_profile(
+                "coding".into(),
+                PutPlacementProfileRequest {
+                    label: "Coding".into(),
+                    entries: vec![PutPlacementEntryInput {
+                        instance_id: "claudeAgent".into(),
+                        model: DAVID.into(),
+                        reasoning: "high".into(),
+                        enabled: true,
+                        session_share_of_weekly: None,
+                    }],
+                },
+                NOW,
+            )
+            .await
+            .expect("put profile");
+        let mut with_option = request(10.0, NOW, Vec::new());
+        with_option.models[0].session = None;
+        with_option.models[0].reasoning = Some(crate::types::PlacementSyncReasoning {
+            option_id: "effort".into(),
+            levels: vec!["high".into()],
+            default: "high".into(),
+        });
+        let mut without = request(10.0, NOW, Vec::new());
+        without.models[0].session = None;
+        let option_of = |resp: &PlacementSyncResponse| {
+            resp.profiles[0].entries[0]
+                .selection
+                .options
+                .first()
+                .map(|o| o.id.clone())
+        };
+        let mut writes = BTreeSet::new();
+        let mut last = NOW;
+        // host-a's T3 syncs for a day; host-b's just before each of
+        // host-a's syncs, when host-a's report is oldest.
+        for i in 0..48 {
+            last = NOW + i * 1800;
+            client
+                .sync_placement("host-a".into(), with_option.clone(), last)
+                .await
+                .expect("host-a");
+            writes.insert(
+                client
+                    .stored_report("host-a")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .seen_at,
+            );
+            let resp = client
+                .sync_placement("host-b".into(), without.clone(), last + 1799)
+                .await
+                .expect("host-b");
+            assert_eq!(
+                option_of(&resp).as_deref(),
+                Some("effort"),
+                "at +{}s",
+                last + 1799 - NOW
+            );
+        }
+        assert!(
+            writes.len() as i64 <= 1 + 24 * 3600 / HOST_IDLE_REFRESH_SECS,
+            "host-a's report was written at {writes:?}"
+        );
+        // host-a's T3 went away: its catalog counts until its report is
+        // PLACEMENT_IDLE_FRESH_REPORT_SECS old, then no longer.
+        let seen = client
+            .stored_report("host-a")
+            .await
+            .unwrap()
+            .unwrap()
+            .seen_at;
+        assert!(seen <= last);
+        let resp = client
+            .sync_placement(
+                "host-b".into(),
+                without.clone(),
+                seen + PLACEMENT_IDLE_FRESH_REPORT_SECS - 60,
+            )
+            .await
+            .expect("host-b");
+        assert_eq!(option_of(&resp).as_deref(), Some("effort"));
+        let resp = client
+            .sync_placement(
+                "host-b".into(),
+                without,
+                seen + PLACEMENT_IDLE_FRESH_REPORT_SECS + 1,
+            )
+            .await
+            .expect("host-b");
+        assert_eq!(option_of(&resp), None);
+        client.close().await.expect("close");
+    }
+
+    /// A request of an idle host with one pooled model whose session reads
+    /// `used`, resetting at `resets_at`.
+    fn pooled(used: f64, resets_at: &str) -> PlacementSyncRequest {
+        PlacementSyncRequest {
+            v: 1,
+            environment_id: "env".into(),
+            models: vec![PlacementSyncModel {
+                instance_id: "agy-pooled".into(),
+                model: "agy-pro/claude-opus-5-5".into(),
+                label: "Claude Opus 5.5".into(),
+                provider: "antigravity".into(),
+                hidden: false,
+                driver: "antigravity".into(),
+                reasoning: None,
+                blocked: None,
+                session: Some(PlacementWindow {
+                    used_percent: used,
+                    resets_at: resets_at.into(),
+                }),
+                weekly: None,
+            }],
+            threads: Vec::new(),
+            moves: Vec::new(),
+        }
+    }
+
+    fn rfc3339(at: i64) -> String {
+        DateTime::from_timestamp(at, 0)
+            .map(|t| t.to_rfc3339_opts(SecondsFormat::Secs, true))
+            .unwrap_or_default()
+    }
+
+    /// Re-review finding 1: two idle T3s read one pooled account
+    /// differently (99% and 100%) and report it every 30 seconds to the
+    /// same server for an hour. Every sync reads it as the worst of both,
+    /// so the snapshot is written once with the first reading and once when
+    /// the worse one has settled, and never again.
+    #[tokio::test]
+    async fn two_hosts_reading_an_account_differently_never_flap_the_snapshot() {
+        let (_dir, client) = open().await;
+        let resets = rfc3339(NOW + 3 * 3600);
+        let mut writes = Vec::new();
+        let mut last = None;
+        for i in 0..120 {
+            let at = NOW + i * 30;
+            let (machine, used) = if i % 2 == 0 {
+                ("host-a", 99.0)
+            } else {
+                ("host-b", 100.0)
+            };
+            client
+                .sync_placement(machine.into(), pooled(used, &resets), at)
+                .await
+                .expect("sync");
+            let snapshot = client.usage_snapshot().await.unwrap().unwrap();
+            if last != Some(snapshot.at) {
+                writes.push(snapshot.at);
+                last = Some(snapshot.at);
+            }
+        }
+        assert_eq!(writes.len(), 2, "written at {writes:?}");
+        let snapshot = client.usage_snapshot().await.unwrap().unwrap();
+        let reading = &snapshot.models["agy-pooled/agy-pro/claude-opus-5-5"];
+        assert_eq!(
+            reading.session.as_ref().map(|w| w.used_percent),
+            Some(100.0)
+        );
+        client.close().await.expect("close");
+    }
+
+    /// Re-review finding 1, across servers: another server's hosts read the
+    /// account at 100% and wrote it; this server's only host reads 99%. The
+    /// snapshot's reading is a floor until its window resets, so this server
+    /// never writes it back down, and the two never take turns.
+    #[tokio::test]
+    async fn a_server_never_writes_another_servers_worse_reading_back_down() {
+        let (_dir, client) = open().await;
+        let resets = rfc3339(NOW + 3 * 3600);
+        let theirs = PlacementUsageSnapshot {
+            at: NOW,
+            models: BTreeMap::from([(
+                "agy-pooled/agy-pro/claude-opus-5-5".to_string(),
+                PlacementUsageReading {
+                    session: Some(PlacementWindow {
+                        used_percent: 100.0,
+                        resets_at: resets.clone(),
+                    }),
+                    weekly: None,
+                    blocked: None,
+                },
+            )]),
+            burn: BTreeMap::new(),
+        };
+        client
+            .set_setting(
+                SETTING_PLACEMENT_USAGE,
+                &serde_json::to_string(&theirs).unwrap(),
+                NOW,
+            )
+            .await
+            .unwrap();
+        for i in 1..=120 {
+            client
+                .sync_placement("host-a".into(), pooled(99.0, &resets), NOW + i * 30)
+                .await
+                .expect("sync");
+        }
+        assert_eq!(client.usage_snapshot().await.unwrap().unwrap(), theirs);
+        // Once the window reset, its new reading replaces it.
+        let later = NOW + 3 * 3600 + 60;
+        let next = rfc3339(later + 5 * 3600);
+        for at in [later, later + USAGE_STATE_SETTLE_SECS] {
+            client
+                .sync_placement("host-a".into(), pooled(3.0, &next), at)
+                .await
+                .expect("sync");
+        }
+        let snapshot = client.usage_snapshot().await.unwrap().unwrap();
+        let reading = &snapshot.models["agy-pooled/agy-pro/claude-opus-5-5"];
+        assert_eq!(reading.session.as_ref().map(|w| w.used_percent), Some(3.0));
+        client.close().await.expect("close");
+    }
+
+    /// Re-review finding 1: a reading that flips across 100% on every sync
+    /// (here without a known reset, so nothing holds it) never skips the
+    /// rate limit: at most one write per USAGE_SNAPSHOT_EVERY_SECS.
+    #[tokio::test]
+    async fn a_reading_flapping_across_full_waits_for_the_rate_limit() {
+        let (_dir, client) = open().await;
+        let mut writes = Vec::new();
+        let mut last = None;
+        for i in 0..120 {
+            let used = if i % 2 == 0 { 99.0 } else { 100.0 };
+            client
+                .sync_placement("host-a".into(), pooled(used, ""), NOW + i * 30)
+                .await
+                .expect("sync");
+            let at = client.usage_snapshot().await.unwrap().unwrap().at;
+            if last != Some(at) {
+                writes.push(at);
+                last = Some(at);
+            }
+        }
+        assert!(
+            writes.len() as i64 <= 1 + 3600 / USAGE_SNAPSHOT_EVERY_SECS,
+            "written at {writes:?}"
+        );
+        assert!(
+            writes
+                .windows(2)
+                .all(|w| w[1] - w[0] >= USAGE_SNAPSHOT_EVERY_SECS),
+            "written at {writes:?}"
         );
         client.close().await.expect("close");
     }

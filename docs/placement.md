@@ -98,7 +98,10 @@ in Rocky's history, which Prism can't compact yet. Instead:
 - A model `<account>/<model>` ranks with its account's windows when
   ClickHouse read them in the last 20 minutes. Any other model (pooled
   names like `agy-pro`, `jetbrains`, `gh`), and any account ClickHouse
-  doesn't have fresh, ranks with the host's reading from the sync request.
+  doesn't have fresh, ranks with the hosts' readings: the worst of this
+  host's and every other host's reading from the last 20 minutes on that
+  server (the later window by its reset, then the higher percent), so it
+  reads the same whichever host synced last.
   An older ClickHouse reading (up to a week back) still counts as a floor
   until its window resets: usage only grows until then, and a host may
   report nothing or 0% for an account the gateway stopped reading.
@@ -110,9 +113,13 @@ in Rocky's history, which Prism can't compact yet. Instead:
   not in Rocky.
 - The apps rank from the `placement_usage` setting: the readings and burn
   rates the workers ranked with last, in whole percents, and `blocked` for a
-  model whose account the gateway turned off. A worker rewrites it when it
-  changed, at most every 5 minutes unless a window ran out or came back or
-  an account was turned off or on.
+  model whose account the gateway turned off. A window in it is a floor
+  until its reset: a server whose hosts read an account lower doesn't write
+  another server's worse reading back down, so two servers never take
+  turns. A server rewrites it when it changed, at most every 5 minutes
+  unless a window ran out or came back or an account was turned off or on,
+  and that only once the new state held on that server for a minute: a
+  reading that flips across 100% waits for the 5 minutes.
 
 ### Temporary account limits
 

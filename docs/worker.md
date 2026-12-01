@@ -767,7 +767,7 @@ settings are environment variables:
 | `PRISM_HOST_API_WILDCARD` | Set to `1` to serve the HTTP API on an explicit wildcard `PRISM_HOST_HEALTH_BIND` (default: wildcard serves `/health` only). |
 | `PRISM_HOST_TRAEFIK_TOKEN(_FILE)` | Shared-secret bearer token required for `GET /traefik` over non-loopback interfaces (loopback is always allowed). Without it, `GET /traefik` is loopback-only. |
 | `PRISM_HOST_APK_STORE` | Where uploaded APKs are stored: `relay` (default during rollout, passes uploads to `PRISM_HOST_CLUSTER_URL` so `stored_on` names a worker pod) or `local` (stored on this host once every serving worker can relay from hosts). |
-| `PRISM_HOST_CONFIG` | The HTTP API settings file (default `/etc/prism/config.json`). |
+| `PRISM_HOST_CONFIG` | The HTTP API settings file (default `/etc/prism/config.json`). Its `machines.<name>.prism_url` entries are the only addresses this host fetches other hosts' APKs from. |
 | `PRISM_EVENT_KEY(_FILE)` | The worker event key from fleet. Machine tokens and admin tokens work on both servers. |
 | `PRISM_HOST_HEALTH_URL` | The health URL it registers for others to probe (default `http://<NetBird address>:7412/health`; the `<machine>.netbird.cloud` name is registered beside it for people to read only). |
 | `PRISM_HOST_CLUSTER_URL` | The cluster it probes (default `https://prism.quickme.at`). |
@@ -778,6 +778,25 @@ settings are environment variables:
 | `PRISM_ROCKY_STATUS_EVERY` | As for a worker ("Rocky's own status"). |
 
 ### HTTP API and client rollout
+
+**Deploy order.** Workers first, then hosts; mixed versions are tolerated
+only in that order, and nothing negotiates versions across them:
+
+1. Merging a Prism change makes Prism CI pin the new worker image in
+   `deploy/`, and Argo CD applies it.
+2. The worker StatefulSet uses `updateStrategy: OnDelete`, so nothing
+   restarts by itself: delete the worker pods one at a time (wait for each
+   to be ready) so every pod runs the new image.
+3. Only then does fleet repin the dev hosts to the new Prism (`prism host`
+   and the `prism` CLI).
+
+Why the order matters: a new host refreshes an unchanged idle placement
+report only every 6 hours, and a new reader counts such a report for 12
+hours; an old worker drops every report older than 3 minutes. If hosts are
+updated before the workers, the old workers lose the idle hosts' catalogs
+(reasoning option IDs and other fallbacks) until they are updated. An old
+worker also cannot fetch an APK stored on a host (see the APK steps below).
+Transient effects in the window between steps 1 and 3 are accepted.
 
 On port 7412 a host serves the machine and device routes listed under
 "HTTP on prism.quickme.at", including placement sync and stream, public APK
@@ -810,7 +829,8 @@ reachable from the dev hosts:
   "netbird_domain": "netbird.cloud",
   "t3_web_port": 3774,
   "machines": {
-    "david-server": { "aliases": ["server"], "t3_url": "http://100.64.x.x:3773", "t3_token": "T3_TOKEN_DAVID_SERVER" }
+    "david-server": { "aliases": ["server"], "t3_url": "http://100.64.x.x:3773", "t3_token": "T3_TOKEN_DAVID_SERVER" },
+    "david-mm-linz": { "prism_url": "http://100.64.x.y:7412" }
   },
   "publish": {
     "machines": { "david-tp": "100.64.x.x" },
@@ -842,16 +862,48 @@ replicated Rocky settings. Without `/etc/prism/config.json`, those features stay
 off (safe defaults) and the host logs it once at startup until fleet renders the
 file and the host restarts.
 
-APK files live under `PRISM_HOST_DATA`. A server missing a file fetches it from
-the registered host or the existing worker ingress and verifies the size and
-SHA-256 before caching it. Rollout order for APK uploads:
-1. Deploy updated worker images that can relay APKs from `prism host` peers.
+APK files live under `PRISM_HOST_DATA`. A server missing a file fetches it once
+and verifies the size and SHA-256 against the release row before caching it.
+It fetches only from addresses in its own fleet config, never from a
+replicated row: a file stored on a host comes from that host's
+`machines.<name>.prism_url` (`http://<NetBird address>:7412`, an origin
+without a path), in the workers' `/config/config.json` and in every host's
+`/etc/prism/config.json`. Without that entry a host asks the workers'
+ingress (`PRISM_HOST_CLUSTER_URL`) and a worker fails the fetch; a file
+stored on a pod comes from that pod by name. A host's registered health
+URL is never used, so a replica that can write hosts or settings cannot
+point a server's outbound request elsewhere. Rollout order for APK uploads:
+1. Deploy updated worker images that can relay APKs from `prism host` peers,
+   with `prism_url` set for every publishing host in the workers' config.
 2. While any older worker still serves phones, keep `PRISM_HOST_APK_STORE=relay`
    (the default): host uploads are forwarded unchanged to
    `PRISM_HOST_CLUSTER_URL` so `stored_on` names a worker pod that older workers
-   can resolve.
+   can resolve. The host checks the `Content-Length` (at most 200 MiB) before
+   it forwards anything and never forwards more than that.
 3. Once every serving worker supports host relay, set
    `PRISM_HOST_APK_STORE=local` on dev hosts to store uploads locally.
+4. Before slice 2b's step 12 scales the workers to zero
+   (`docs/proposals/agent-platform.md`), every channel's current APK (each
+   package with a release row, `at.quickme.prism` and the others) must be
+   host-backed: a host-stored release (uploaded with `local`, so the release
+   row's `stored_on` names a host whose `prism_url` every host's config
+   lists), or a verified copy on every host that will serve phones (a
+   release a pod stores is fetched through the workers' ingress, which is
+   about to go). Check each package on every such host; a peer fetch is
+   answered only from the host's own disk, so 200 means the verified copy
+   is there:
+
+   ```sh
+   curl -fsS "http://<host>:7412/v1/android/release?package=<pkg>"   # its versionCode
+   curl -sS -o /dev/null -w '%{http_code}\n' -H 'x-prism-peer-fetch: 1' \
+     "http://<host>:7412/v1/android/release.apk?package=<pkg>&versionCode=<code>"
+   ```
+
+   For a host that answers 404, download the APK through that host once
+   without the header (it fetches, verifies and keeps the copy) and check
+   again, or publish the next version with `PRISM_HOST_APK_STORE=local`.
+   Scaling to zero before every check answers 200 leaves phones on that
+   channel without updates.
 
 Fleet opens TCP 7412 on each dev host's NetBird interface and renders
 `/etc/prism/client.json`. During transition, include both `"url"` (used by older
@@ -874,6 +926,15 @@ readers such as fleet's `render-secrets.py` for T3's `placementSource`) and
     "token_file": "/run/secrets/prism-token"
   }
   ```
+
+`prism` tries the next URL only when the connection to one failed before
+any byte of the request was sent (refused, unreachable, no DNS, connect
+timeout). A POST (`prism run`'s report, `prism notify`, a publication) is
+never sent again once it may have arrived: a timeout after sending is
+reported as an error, because behind the workers' ingress a resend can reach
+another pod, and the `Idempotency-Key` it carries is deduplicated only in one
+server's memory. Only 429 and 503, which say it was not taken, are retried.
+GET, PUT and DELETE are retried on the server that may have taken them.
 
 The legacy single `"url"` key still works. Set the dev hosts' T3
 `placementSource` to `http://127.0.0.1:7412` and keep its machine token. The

@@ -165,7 +165,8 @@ pub fn refuse_prism_target(target: &str, ports: &[u16]) -> Result<(), String> {
     let port = if spec.bytes().all(|b| b.is_ascii_digit()) {
         spec.parse::<u16>().ok()
     } else {
-        spec.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
+        spec.rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
     };
     match port {
         Some(port) if PRISM_PORTS.contains(&port) || ports.contains(&port) => Err(format!(
@@ -774,10 +775,19 @@ mod tests {
 
     #[test]
     fn prism_itself_is_never_published() {
-        for target in ["7412", "localhost:7412", "127.0.0.1:7411", "http://[::1]:7412/", "100.64.0.7:7412"] {
+        for target in [
+            "7412",
+            "localhost:7412",
+            "127.0.0.1:7411",
+            "http://[::1]:7412/",
+            "100.64.0.7:7412",
+        ] {
             assert!(refuse_prism_target(target, &[]).is_err(), "{target}");
         }
-        assert!(refuse_prism_target("17412", &[17412]).is_err(), "the client's own local API");
+        assert!(
+            refuse_prism_target("17412", &[17412]).is_err(),
+            "the client's own local API"
+        );
         for target in ["3000", "localhost:8080", "127.0.0.1:47000"] {
             assert_eq!(refuse_prism_target(target, &[17412]), Ok(()), "{target}");
         }
