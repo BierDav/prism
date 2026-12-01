@@ -1,5 +1,5 @@
 // The assistant's tools on this phone: weather where it is (or anywhere),
-// contacts, calls placed directly, texts sent at once and read back, alarms
+// contacts, calls placed directly (texts go through Matrix: MatrixTools.kt), alarms
 // and timers in the clock app, apps, links and directions, playback, volume,
 // the flashlight, Do Not Disturb, the calendar, and a look at the screen. The
 // switches on their cards run the same tools again (core/Toggles.kt,
@@ -11,7 +11,7 @@
 // [TurnGuard]).
 //
 // Prism is the Device Owner (Dpc.kt): it grants itself the runtime
-// permissions these need (CALL_PHONE, SEND_SMS, READ_SMS, READ_CONTACTS,
+// permissions these need (CALL_PHONE, READ_CONTACTS,
 // READ_CALENDAR, location) at start, and again here if one is missing. Do Not
 // Disturb needs notification policy access, which Prism's shell (uid 2000,
 // shell/Shell.kt) grants it; so does the notification listener that lets
@@ -24,13 +24,10 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.admin.DevicePolicyManager
-import android.content.BroadcastReceiver
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
@@ -43,8 +40,6 @@ import android.os.BatteryManager
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.ContactsContract
-import android.provider.Telephony
-import android.telephony.SmsManager
 import android.view.KeyEvent
 import at.quickme.prism.AssistFocus
 import at.quickme.prism.AudioContext
@@ -66,9 +61,6 @@ import at.quickme.prism.assistant.core.OwnerTap
 import at.quickme.prism.assistant.core.PhoneNumbers
 import at.quickme.prism.assistant.core.ScreenshotCard
 import at.quickme.prism.assistant.core.SettingCard
-import at.quickme.prism.assistant.core.ThreadCard
-import at.quickme.prism.assistant.core.ThreadListCard
-import at.quickme.prism.assistant.core.ThreadMessage
 import at.quickme.prism.assistant.core.TimerCard
 import at.quickme.prism.assistant.core.ToolArgumentException
 import at.quickme.prism.assistant.core.Volume
@@ -81,7 +73,6 @@ import java.net.URLEncoder
 import java.text.DateFormat
 import java.util.Calendar
 import java.util.Date
-import java.util.UUID
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -90,15 +81,16 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** Runtime permissions as the Device Owner grants them to itself. */
 internal object Grants {
-    private val RESTRICTED = setOf(Manifest.permission.SEND_SMS, Manifest.permission.READ_SMS)
+    private val RESTRICTED = setOf(Manifest.permission.READ_SMS)
 
     /** Grants what is missing of [permissions]; throws with what is still missing. */
     fun require(c: Context, vararg permissions: String) {
         val missing = permissions.filter { c.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isEmpty()) return
         if (Dpc.owner(c)) {
-            // SMS permissions are hard-restricted: granted only once the
-            // installer (Prism updates itself) exempts them.
+            // READ_SMS (the Google Messages bridge's metadata: Gmessages.kt) is
+            // hard-restricted: granted only once the installer (Prism updates
+            // itself) exempts it.
             for (p in missing) if (p in RESTRICTED) runCatching {
                 c.packageManager.addWhitelistedRestrictedPermission(c.packageName, p, PackageManager.FLAG_PERMISSION_WHITELIST_INSTALLER)
             }
@@ -307,30 +299,6 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
             }
         },
         object : AssistantTool(
-            Tools.SEND_SMS,
-            "Send an SMS right away (no confirmation, no draft). `to` is a phone number or a contact's name. An SMS can't be edited after it is sent.",
-            required = listOf(stringParam("to", "A phone number, or a contact's name"), stringParam("text", "The message, as the owner would write it")),
-        ) {
-            override suspend fun run(args: Args): ToolOutput {
-                Grants.require(c, Manifest.permission.SEND_SMS)
-                val text = args.string("text")
-                val (name, number) = withContext(Dispatchers.IO) { contacts.resolve(args.string("to")) }
-                val confirmed = sendSms(c, number, text)
-                return ToolOutput(
-                    if (confirmed) "Sent to $name ($number). It can't be edited; send a correction if needed."
-                    else "Handed to the radio for $name ($number), not yet confirmed as sent; it will most likely go out. Don't send it again.",
-                    MessageCard(MessageCard.SMS, name, number, text, at = System.currentTimeMillis(), unconfirmed = !confirmed),
-                )
-            }
-        },
-        object : AssistantTool(
-            Tools.READ_SMS,
-            "Read text messages: the conversation with a contact or number (newest last), or without `contact` the latest message of each recent conversation.",
-            optional = listOf(stringParam("contact", "A contact's name or a number"), intParam("limit", "How many messages (default 10, at most 40)")),
-        ) {
-            override suspend fun run(args: Args): ToolOutput = withContext(Dispatchers.IO) { readSms(c, contacts, args.optString("contact"), (args.optInt("limit") ?: 10).coerceIn(1, 40)) }
-        },
-        object : AssistantTool(
             Tools.ALARM,
             "Set an alarm in the clock app (no confirmation).",
             required = listOf(stringParam("time", "The time of day, e.g. \"7:30\", \"19:00\" or \"7 pm\"")),
@@ -489,94 +457,6 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
  * Sends [text] to [number] and waits until the radio took every part; false
  * when it didn't say within a minute (it may still go out: never resend).
  */
-private suspend fun sendSms(c: Context, number: String, text: String): Boolean {
-    val sms = c.getSystemService(SmsManager::class.java) ?: throw IllegalStateException("this phone can't send SMS")
-    val parts = sms.divideMessage(text)
-    val action = "at.quickme.prism.SMS_SENT." + UUID.randomUUID()
-    val results: List<Int> = withTimeoutOrNull(60_000) {
-        suspendCancellableCoroutine<List<Int>> { cont ->
-            val codes = ArrayList<Int>()
-            val receiver = object : BroadcastReceiver() {
-                override fun onReceive(context: Context, intent: Intent) {
-                    codes.add(resultCode)
-                    if (codes.size == parts.size) {
-                        runCatching { c.unregisterReceiver(this) }
-                        if (cont.isActive) cont.resume(codes.toList())
-                    }
-                }
-            }
-            c.registerReceiver(receiver, IntentFilter(action), Context.RECEIVER_NOT_EXPORTED)
-            cont.invokeOnCancellation { runCatching { c.unregisterReceiver(receiver) } }
-            val sent = ArrayList(parts.indices.map { i ->
-                PendingIntent.getBroadcast(
-                    c, i, Intent(action).setPackage(c.packageName),
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT,
-                )
-            })
-            try {
-                sms.sendMultipartTextMessage(number, null, parts, sent, null)
-            } catch (e: RuntimeException) {
-                runCatching { c.unregisterReceiver(receiver) }
-                if (cont.isActive) cont.resume(listOf(-1000))
-            }
-        }
-    } ?: return false
-    val bad = results.firstOrNull { code -> code != Activity.RESULT_OK } ?: return true
-    throw IllegalStateException(
-        when (bad) {
-            SmsManager.RESULT_ERROR_RADIO_OFF -> "the SMS wasn't sent: the phone's radio is off (airplane mode?)"
-            SmsManager.RESULT_ERROR_NO_SERVICE -> "the SMS wasn't sent: no mobile service"
-            -1000 -> "the SMS couldn't be handed to the radio"
-            else -> "the SMS wasn't sent (error $bad)"
-        },
-    )
-}
-
-private fun readSms(c: Context, contacts: Contacts, contact: String?, limit: Int): ToolOutput {
-    Grants.require(c, Manifest.permission.READ_SMS)
-    val numbers: List<String>? = contact?.takeIf { it.isNotBlank() }?.let { who ->
-        PhoneNumbers.normalize(who)?.let { listOf(it) }
-            ?: contacts.search(who).map { it.number }.ifEmpty { throw ToolArgumentException("No contact matches \"$who\".") }
-    }
-    data class Row(val address: String, val body: String, val date: Long, val mine: Boolean, val thread: Long)
-    val rows = ArrayList<Row>()
-    c.contentResolver.query(
-        Telephony.Sms.CONTENT_URI,
-        arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE, Telephony.Sms.TYPE, Telephony.Sms.THREAD_ID),
-        null, null, Telephony.Sms.DEFAULT_SORT_ORDER,
-    )?.use { cur ->
-        var scanned = 0
-        while (cur.moveToNext() && scanned < 2000) {
-            scanned++
-            val address = cur.getString(0) ?: continue
-            if (numbers != null && numbers.none { PhoneNumbers.same(it, address) }) continue
-            rows.add(Row(address, cur.getString(1).orEmpty(), cur.getLong(2), cur.getInt(3) != Telephony.Sms.MESSAGE_TYPE_INBOX, cur.getLong(4)))
-            if (numbers != null && rows.size >= limit) break
-            if (numbers == null && rows.map { it.thread }.distinct().size > limit) break
-        }
-    }
-    val names = HashMap<String, String>()
-    fun name(address: String) = names.getOrPut(address) { contacts.nameOf(address) ?: address }
-    val time = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
-    return if (numbers != null) {
-        if (rows.isEmpty()) return ToolOutput("No texts with $contact.")
-        val title = name(rows.first().address)
-        val messages = rows.take(limit).reversed().map { ThreadMessage(if (it.mine) "Me" else name(it.address), it.body, it.date, it.mine) }
-        ToolOutput(
-            "Texts with $title, oldest first:\n" + messages.joinToString("\n") { "[${time.format(Date(it.at))}] ${it.from}: ${it.text}" },
-            ThreadCard(MessageCard.SMS, title, messages, address = rows.first().address),
-        )
-    } else {
-        val latest = rows.groupBy { it.thread }.values.map { it.first() }.take(limit)
-            .map { ThreadMessage(name(it.address), (if (it.mine) "Me: " else "") + it.body, it.date, it.mine) }
-        if (latest.isEmpty()) return ToolOutput("No texts on this phone.")
-        ToolOutput(
-            "Latest text of each recent conversation, newest first:\n" + latest.joinToString("\n") { "[${time.format(Date(it.at))}] ${it.from}: ${it.text}" },
-            ThreadListCard(MessageCard.SMS, latest),
-        )
-    }
-}
-
 private fun launcherApps(c: Context): List<Pair<String, String>> {
     val pm = c.packageManager
     return pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
