@@ -10,7 +10,9 @@
 //!
 //! The worker reads them from `usage_url` (ClickHouse's HTTP interface) as
 //! `metrics_user` with PRISM_METRICS_PASSWORD, at most every
-//! [`REFRESH_EVERY`]; a failed read keeps the last readings.
+//! [`REFRESH_EVERY`]; a failed read keeps the last readings. Each account's
+//! latest status comes along: placement skips an account the gateway turned
+//! off (`disabled`), whatever its windows read.
 
 use crate::config::Config;
 use crate::t3::Secrets;
@@ -21,23 +23,55 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const REFRESH_EVERY: Duration = Duration::from_secs(60);
-/// The gateway's collector reads each account every few minutes; older
-/// readings are not worth ranking with (`rocky_prism::USAGE_FRESH_SECS`).
-const QUERY: &str = "SELECT
-    replaceRegexpOne(account_id, '\\\\.json$', '') AS account,
+
+/// The account a row belongs to: the routing prefix clients pin
+/// (`claude-alex`) when the collector recorded one, else the auth file's name.
+/// Claude logins are files named after the login (`claude-0d15fefe-ad@….json`)
+/// and reached by their prefix.
+const ACCOUNT_BY_PREFIX: &str =
+    "if(account_prefix != '', account_prefix, replaceRegexpOne(account_id, '\\\\.json$', ''))";
+/// For a collector that records no prefix yet.
+const ACCOUNT_BY_FILE: &str = "replaceRegexpOne(account_id, '\\\\.json$', '')";
+
+/// Each account's last session and weekly windows, and its latest status.
+///
+/// A window is read back a week, a weekly window's length: usage only grows
+/// until a window resets, so the last reading is still a floor for it when
+/// the collector stops reading the account (`rocky_prism::USAGE_FRESH_SECS`
+/// says how long it counts as current). The status comes from the last half
+/// hour only; the collector reads each account every five minutes, and
+/// `disabled` (the gateway turned the account off) has no windows.
+fn query(account: &str) -> String {
+    format!(
+        "SELECT
+    {account} AS account,
     window,
-    argMax((used_percent, reset_at), observed_at) AS last,
-    tupleElement(last, 1) AS used,
-    toUnixTimestamp(tupleElement(last, 2)) AS reset,
+    tupleElement(argMax((used_percent, reset_at), observed_at), 1) AS used,
+    toUnixTimestamp(tupleElement(argMax((used_percent, reset_at), observed_at), 2)) AS reset,
     toUnixTimestamp(max(observed_at)) AS observed,
-    any(provider) AS provider
+    any(provider) AS provider,
+    '' AS state
 FROM ai_usage.account_limits
-WHERE observed_at > now() - INTERVAL 30 MINUTE
+WHERE observed_at > now() - INTERVAL 8 DAY
     AND status = 'ok'
     AND used_percent IS NOT NULL
     AND window IN ('five_hour', 'seven_day', 'primary_window', 'secondary_window')
 GROUP BY account, window
-FORMAT JSONEachRow";
+UNION ALL
+SELECT
+    {account} AS account,
+    '' AS window,
+    NULL AS used,
+    NULL AS reset,
+    toUnixTimestamp(max(observed_at)) AS observed,
+    any(provider) AS provider,
+    argMax(status, observed_at) AS state
+FROM ai_usage.account_limits
+WHERE observed_at > now() - INTERVAL 30 MINUTE
+GROUP BY account
+FORMAT JSONEachRow"
+    )
+}
 
 pub struct UsageSource {
     url: String,
@@ -129,11 +163,19 @@ impl UsageSource {
     }
 
     async fn read(&self) -> Result<UsageByAccount, String> {
+        match self.read_with(ACCOUNT_BY_PREFIX).await {
+            // A collector that records no prefix yet has no such column.
+            Err(err) if err.contains("account_prefix") => self.read_with(ACCOUNT_BY_FILE).await,
+            read => read,
+        }
+    }
+
+    async fn read_with(&self, account: &str) -> Result<UsageByAccount, String> {
         let mut req = self
             .http
             .post(&self.url)
             .query(&[("output_format_json_quote_64bit_integers", "0")])
-            .body(QUERY);
+            .body(query(account));
         if let Some(password) = &self.password {
             req = req.basic_auth(&self.user, Some(password));
         }
@@ -154,11 +196,16 @@ impl UsageSource {
 struct Row {
     account: String,
     window: String,
-    used: f64,
+    #[serde(default)]
+    used: Option<f64>,
+    #[serde(default)]
     reset: Option<i64>,
     observed: i64,
     #[serde(default)]
     provider: String,
+    /// The gateway's latest status, on an account's status row (no window).
+    #[serde(default)]
+    state: String,
 }
 
 /// An untouched window reports a rolling reset one full window after the
@@ -178,21 +225,32 @@ fn window_secs(window: &str) -> Option<i64> {
 /// to the minute: the gateway reports them a second apart from one read to
 /// the next, and an unchanged reading should stay unchanged. A window at 0%
 /// whose reset is one full window after the reading has not started and has
-/// no reset.
+/// no reset. An account whose latest status is `disabled` is marked so.
 pub fn parse_rows(body: &str) -> UsageByAccount {
     let mut out = UsageByAccount::new();
     for line in body.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(row) = serde_json::from_str::<Row>(line) else {
             continue;
         };
+        if row.window.is_empty() {
+            let account = out.entry(row.account).or_default();
+            account.disabled = row.state == "disabled";
+            if account.provider.is_empty() {
+                account.provider = row.provider;
+            }
+            continue;
+        }
+        let Some(used) = row.used else {
+            continue;
+        };
         let untouched = |reset: &i64| {
-            row.used == 0.0
+            used == 0.0
                 && window_secs(&row.window).is_some_and(|len| {
                     (reset - row.observed - len).abs() <= ROLLING_RESET_SLACK_SECS
                 })
         };
         let window = PlacementWindow {
-            used_percent: row.used,
+            used_percent: used,
             resets_at: row
                 .reset
                 .filter(|r| *r > 0 && !untouched(r))
@@ -247,6 +305,25 @@ mod tests {
         // A window without a reset (nothing used yet).
         assert_eq!(usage["claude-1"].session.as_ref().unwrap().resets_at, "");
         assert!(usage["claude-1"].weekly.is_none());
+    }
+
+    #[test]
+    fn a_disabled_status_marks_the_account() {
+        let body = r#"{"account":"claude-alex","window":"seven_day","used":12,"reset":1796306400,"observed":1795596000,"provider":"claude","state":""}
+{"account":"claude-alex","window":"","used":null,"reset":null,"observed":1795597000,"provider":"claude","state":"disabled"}
+{"account":"codex-2","window":"","used":null,"reset":null,"observed":1795597000,"provider":"codex","state":"ok"}
+{"account":"codex-2","window":"five_hour","used":null,"reset":null,"observed":1795597000,"provider":"codex","state":""}
+"#;
+        let usage = parse_rows(body);
+        assert!(usage["claude-alex"].disabled);
+        assert_eq!(
+            usage["claude-alex"].weekly.as_ref().unwrap().used_percent,
+            12.0
+        );
+        assert!(!usage["codex-2"].disabled);
+        assert_eq!(usage["codex-2"].provider, "codex");
+        // A window without a reading is skipped.
+        assert!(usage["codex-2"].session.is_none());
     }
 
     #[test]

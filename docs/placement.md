@@ -91,17 +91,28 @@ in Rocky's history, which Prism can't compact yet. Instead:
   (`ai_usage.account_limits`, which the AI gateway's collector fills every
   few minutes) at most once a minute (`usage_url`, `worker/src/usage.rs`).
   The session window is `five_hour` (Codex: `primary_window`), the weekly
-  window `seven_day` (Codex: `secondary_window`).
+  window `seven_day` (Codex: `secondary_window`). A row belongs to the
+  account its routing prefix names (`account_prefix`, such as `claude-alex`
+  for the login file `claude-0d15fefe-ad@….json`), else to its file name
+  without `.json`.
 - A model `<account>/<model>` ranks with its account's windows when
   ClickHouse read them in the last 20 minutes. Any other model (pooled
   names like `agy-pro`, `jetbrains`, `gh`), and any account ClickHouse
   doesn't have fresh, ranks with the host's reading from the sync request.
+  An older ClickHouse reading (up to a week back) still counts as a floor
+  until its window resets: usage only grows until then, and a host may
+  report nothing or 0% for an account the gateway stopped reading.
+- An account whose latest status in ClickHouse (last 30 minutes) is
+  `disabled`, an account the gateway turned off (an offline or signed-out
+  login), is `unavailable` ("Skipped: the gateway turned its account off."),
+  whatever its windows read: nothing is placed or moved onto it.
 - Burn-rate samples live in each worker's memory (45 minutes of them),
   not in Rocky.
 - The apps rank from the `placement_usage` setting: the readings and burn
-  rates the workers ranked with last, in whole percents. A worker rewrites
-  it when it changed, at most every 5 minutes unless a window ran out or
-  came back.
+  rates the workers ranked with last, in whole percents, and `blocked` for a
+  model whose account the gateway turned off. A worker rewrites it when it
+  changed, at most every 5 minutes unless a window ran out or came back or
+  an account was turned off or on.
 
 ### Temporary account limits
 
@@ -165,7 +176,7 @@ while its account can still run the compaction. The entry is
 
 - its session (5-hour) window is at or past `switchAtPercent`, or
 - at the current pace, its session or weekly window runs out within
-  15 minutes. The pace is the session burn rate per thread times the entry's
+  5 minutes (`PLACEMENT_PREEMPT_LEAD_SECS`). The pace is the session burn rate per thread times the entry's
   running threads. Prism compares the last 45 minutes with the most recent
   15 minutes so a sudden burst is visible. The weekly rate is
   that times `sessionShareOfWeekly` / 100. Without a known pace, only the
@@ -347,7 +358,8 @@ Response:
   `PlacementProfileDecision`, states `ok | promoted | full | over_threshold |
   exhausted | disabled | unavailable`, ranked exactly as the fork's
   `rankPlacementProfile`: the host's own `blocked` makes an entry
-  `unavailable`; a model the host did not report at all is `unavailable`
+  `unavailable`, and so does an account the gateway turned off (see
+  "Usage readings"); a model the host did not report at all is `unavailable`
   ("its provider instance is not configured"). `runningThreads` and the burn
   rate are counted over every host's last report.
 - `moves`: threads of this host that should move now, as the fork's

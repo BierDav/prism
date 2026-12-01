@@ -191,13 +191,17 @@ pub struct AccountUsage {
     pub session: Option<PlacementWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weekly: Option<PlacementWindow>,
-    /// When the gateway last read the account (unix seconds).
+    /// When the gateway last read the account's windows (unix seconds).
     #[serde(rename = "observedAt", default)]
     pub observed_at: i64,
     /// The gateway's provider for the account (`claude`, `codex`,
     /// `antigravity`, …), or empty when unknown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider: String,
+    /// The gateway turned the account off (an offline or signed-out login):
+    /// it routes nothing to it, whatever its windows read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
 }
 
 /// [`AccountUsage`] per gateway account (`claude-alex`, `codex-2`).
@@ -226,6 +230,10 @@ pub struct PlacementUsageReading {
     pub session: Option<PlacementWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weekly: Option<PlacementWindow>,
+    /// Why the workers skip the model though its host offers it (the gateway
+    /// turned its account off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
