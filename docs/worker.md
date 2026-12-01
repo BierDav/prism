@@ -797,7 +797,12 @@ unreachable.
 
 Each host serves `GET /health` on its NetBird address and `127.0.0.1`, port 7412,
 in a task of its own, so nothing the host runs can hold it up (a wildcard bind
-only when `PRISM_HOST_HEALTH_BIND` says so). It answers `{machine}` and nothing else.
+only when `PRISM_HOST_HEALTH_BIND` says so). It answers `{machine, scans}`:
+`scans` lists what this binary scans and answers itself (`t3` with an MCP
+session, `approvals` with a client session; left out by a binary from before
+P10 step 6, and while the leader's published config doesn't hand hosts their
+scans, see "Local T3 scans"). Probers keep `scans` in memory with the answer;
+it is never registered in the replica.
 Every worker pod and every host probes every registered host every 30 seconds;
 the phone and the Macs probe a host when they need to know (before writing a
 request for it, and before taking one over). Each keeps what it found in its own
@@ -843,16 +848,26 @@ A request addressed to a registered host is written already claimed as
 - a new agent whose target is a live host's name or one of its aliases (any
   case, with or without `@`), unless its project is `auto`: picking the
   machine or project takes the workers' text generation, so that request
-  stays the leader's and the leader hands it off by rewriting the claim to
-  `host:<machine>` once chosen;
+  stays the leader's and the leader hands it off once chosen, rewriting
+  target, project and claim (`host:<machine>`) in one write;
 - a follow-up or stop for an agent whose T3 is a live registered host;
-- an approval answer for an approval whose machine has a registered host
-  with `scans_approvals`;
-- a question answer for a question whose machine has a registered host with
-  `scans_t3`;
+- an approval answer for an approval whose machine's host is live to the
+  writer and says `approvals` in `/health`;
+- a question answer for a question whose T3's host is live to the writer
+  and says `t3`;
 - an alert fix whose execution host (the alert's `machine`, else
-  `cluster_machine`, or an `ssh_runners` host for machines without T3) is a
-  registered host with `scans_t3` and `runs_requests`.
+  `cluster_machine`; for a machine without T3 the first `ssh_runners` host
+  that qualifies) is live to the writer, runs requests and says `t3`.
+
+Only a live host is ever chosen, so a host that is down, unknown to the
+writer, or runs an older binary gets no answer or fix; the request is written
+unclaimed and the leader routes it by the same rules (and hands it to the
+host with a conditional write, `claimed_by IS NULL`), or runs it itself. A
+leader that just took over leaves unclaimed answers, fixes and agent requests
+alone until it has probed every registered host that runs requests once (at
+most 30 seconds): the leader before it may have handed one to a host in a
+write that hasn't reached its replica, and it routes the request to the same
+live host rather than run it itself.
 
 Every two seconds the host runs the requests it holds, oldest first:
 approval and question answers, alert fixes, new agents, then follow-ups and
@@ -871,29 +886,39 @@ registration and the check.
 The leader's ordinary claims skip `host:` as they skip `device:`. Two
 things take one over:
 
-- **The leader**, for a host that is down to it (or runs no requests, or
-  isn't registered): it releases the host's claims, and its ordinary pass
-  runs them through its own config. It never takes back a request the host
-  acknowledged less than the claim timeout ago: the host may be launching
-  it right now.
+- **The leader**, for a host that is down to it (failed probes and no Rocky
+  activity for two minutes), or isn't registered: it releases the host's
+  claims in every table (fixes and answers as well as agents and
+  follow-ups), and its ordinary pass routes them again, never to that host
+  while it is down, or runs them itself. A host that runs no requests gives
+  back only what needs MCP (it still answers approvals). It never takes
+  back a request the host acknowledged less than the claim timeout ago: the
+  host may be launching it right now.
 - **A device** that can't reach the workers, when the host hasn't
   acknowledged the request within a minute (the device waits that long), or
   at once if the host doesn't answer, including an inconclusive probe.
   If the host already acknowledged, the device requires two failed probes
   and no Rocky activity from the host's node in the last two minutes.
   Inconclusive probes leave an acknowledged request with the host
-  (docs/direct-fix.md).
+  (docs/direct-fix.md). The same applies to answers and fixes a host holds
+  (an approval answer needs the device's client session with that machine).
 
 Whoever runs it launches with the same request-keyed `clientRequestId`
 (`prism:agent:sha256(requested_by:request_id)`), on every route, including a
 launch through another machine's T3 link. T3 scopes that key to the MCP
 session it arrives on, and a call forwarded through a T3 link arrives
-re-keyed (`fwd:sha256(namespace, key)`), so it deduplicates the retries of
-one runner on one session (a host that crashed between launch and finish
-gets the same thread back), not two runners on different sessions. Two
-runners are kept apart by the claim rules above. Where they still overlap
-(a device that never sees a live host's acknowledgement), T3 would start a
-second thread; closing that needs a T3-wide idempotency key, a T3 change.
+re-keyed (`fwd:sha256(namespace, key)`), so it deduplicates only the retries
+of one runner on one session. So every launch's first message also names the
+request on its second line (`Prism request: <clientRequestId>`), and a launch
+that may repeat an earlier one first looks for that thread on the target T3
+(`t3_thread_list` of the threads changed since the request, with the title
+for agents, then their messages) and adopts it instead of launching: when the
+runner takes over a request someone else held (a host, a device, another
+worker), when it retries one it acknowledged before (after a crash or a
+failure), or when the request is 30 seconds old or more. A first run of a
+fresh request launches at once. A T3 that doesn't answer the lookup fails the
+launch rather than risk a second thread. What is left is two runners
+launching within the same seconds, which the claim rules above keep apart.
 
 When a request has waited ten minutes and the leader leaves it with the
 host, the check `prism-host-requests` fires. The alert resolves once no
@@ -919,12 +944,48 @@ project catalogue, local credential expiry reminders, and pruning after 7
 days. Scans write to Rocky only on change, keeping idle history growth near
 zero.
 
-The leader stops scanning any T3 host that has an available `prism host`
-registered (`scans_t3` / `scans_approvals`), and continues scanning only
-legacy T3 hosts without one during the rollout. Alert numbering and
-reconciliation stay the leader's. Only the leader posts to ntfy: the host's
-pusher writes each push it makes as a pending-push row in the replica
-(`prism.push.pending.<key>` in `settings`), with the cluster up or not. The
+A host scans, and says so in `/health`, only while the leader's published
+config (`t3.config`) carries `host_scans: true`, which a leader of this
+version always publishes. A leader rolled back to an older binary
+republishes the config without it (one write), and the hosts leave the scans
+and the project catalogue to it again: an older leader replaces the whole
+catalogue, which would delete what the hosts publish and churn history. A
+leader of this version replaces the catalogue per machine (`host:<machine>/`
+rows), so host and leader never erase each other's projects.
+
+The leader stops scanning a T3 whose host's last answer to the leader's
+probes says it scans it (`t3`, `approvals`), unless that host is down (failed
+probes and no Rocky activity for two minutes). A host rolled back to an
+older binary answers without `scans`, so the leader scans its T3 again from
+its next probe; nothing replicated says otherwise. Ownership is per T3, not
+per session: the leader still asks an owned host's T3 for its links, so a
+legacy T3 reached only through it (david-mm-linz behind david-mb, say) stays
+scanned, and it counts an agent by the T3 it runs on (`host`), not the one
+Prism called it through (`client`).
+
+#### Rollout order
+
+Prism CI rolls the cluster workers on merge; fleet updates the hosts
+afterwards. The hosts' new behaviour is gated twice, so an older executor
+never meets a request routed to a host: a host advertises scans only once
+the leader's published config says `host_scans` (a leader of this version
+leads), and answers and fixes are routed, and `auto` agents handed off, only
+to a host whose live `/health` advertises them. Older workers and apps skip
+`host:` claims as before. Rolling the workers back makes the hosts stop
+scanning; rolling a host back makes the leader scan its T3 again.
+
+#### Pushes
+
+Alert numbering and reconciliation stay the leader's. Only the leader posts
+to ntfy: the host's pusher writes each push it makes as a pending-push row in
+the replica (`prism.push.pending.<key>` in `settings`), with the cluster up or
+not, once per key: a key already pending keeps its row and its first time, so
+a reminder a host makes on every scan during an outage writes nothing after
+the first. `agent.finished` and `thread.finished`, the leader's included, are
+written together with their pending-push row in one transaction (the agent's
+reported run, the thread's `sent` state), so a crash can't keep one without
+the other, and the pending-push loop is the one path that posts them. The
+message carries the event's `key`, which the phone dedupes by. The
 leader posts each one once it sees it, if what it announces still holds (an
 approval or question still open, an agent not done, at most a day old; an
 event such as "agent finished" at most an hour old), and drops the row. It

@@ -750,7 +750,7 @@ impl PrismClient {
             return Ok(());
         }
         let claim = self
-            .approval_answer_host(approval_id)
+            .approval_answer_host(approval_id, now)
             .await?
             .map(|h| crate::host_claim(&h.machine));
         let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
@@ -997,7 +997,7 @@ impl PrismClient {
             return Ok(());
         }
         let claim = self
-            .question_answer_host(question_id)
+            .question_answer_host(question_id, now)
             .await?
             .map(|h| crate::host_claim(&h.machine));
         let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
@@ -1101,46 +1101,7 @@ impl PrismClient {
         let _guard = self.alerts_lock.lock().await;
         let a = a.clone();
         self.db
-            .write(async move |tx| {
-                tx.execute(
-                    "DELETE FROM agents WHERE thread_id = ?",
-                    params![a.thread_id.clone()],
-                )
-                .await?;
-                let id = tx.next_id("agents").await?;
-                tx.execute(
-                    "INSERT INTO agents (id,
-                        thread_id, kind, title, alert_id, target, client, environment_id, host, link,
-                        request_text, state, run_status, question_pending, last_message, requested_by,
-                        created_at, updated_at, next_check, reported_run, terminal_run, terminal_seen
-                     ) VALUES (?, ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    params![
-                        id,
-                        a.thread_id,
-                        a.kind,
-                        a.title,
-                        a.alert_id,
-                        a.target,
-                        a.client,
-                        a.environment_id,
-                        a.host,
-                        a.link,
-                        a.request_text,
-                        a.state,
-                        a.run_status,
-                        if a.question_pending { 1_i64 } else { 0_i64 },
-                        a.last_message,
-                        a.requested_by,
-                        a.created_at,
-                        a.updated_at,
-                        a.next_check,
-                        a.reported_run,
-                        a.terminal_run,
-                        a.terminal_seen,
-                    ],
-                )
-                .await
-            })
+            .write(async move |tx| save_agent_tx(tx, &a).await)
             .await
             .map_err(storage_err)?;
         Ok(())
@@ -2036,4 +1997,51 @@ impl PrismClient {
             .map_err(storage_err)?;
         Ok(true)
     }
+}
+
+/// Replaces the agent's row inside a transaction.
+pub(crate) async fn save_agent_tx(
+    tx: &mut rocky_sdk::Transaction,
+    a: &AgentRow,
+) -> Result<(), rocky_sdk::Error> {
+    let a = a.clone();
+    tx.execute(
+        "DELETE FROM agents WHERE thread_id = ?",
+        params![a.thread_id.clone()],
+    )
+    .await?;
+    let id = tx.next_id("agents").await?;
+    tx.execute(
+        "INSERT INTO agents (id,
+            thread_id, kind, title, alert_id, target, client, environment_id, host, link,
+            request_text, state, run_status, question_pending, last_message, requested_by,
+            created_at, updated_at, next_check, reported_run, terminal_run, terminal_seen
+         ) VALUES (?, ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        params![
+            id,
+            a.thread_id,
+            a.kind,
+            a.title,
+            a.alert_id,
+            a.target,
+            a.client,
+            a.environment_id,
+            a.host,
+            a.link,
+            a.request_text,
+            a.state,
+            a.run_status,
+            if a.question_pending { 1_i64 } else { 0_i64 },
+            a.last_message,
+            a.requested_by,
+            a.created_at,
+            a.updated_at,
+            a.next_check,
+            a.reported_run,
+            a.terminal_run,
+            a.terminal_seen,
+        ],
+    )
+    .await
+    .map(drop)
 }

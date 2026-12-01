@@ -3,7 +3,8 @@
 //! host are written already claimed by it.
 
 use rocky_prism::{
-    HostEntry, Members, PrismClient, PrismError, PromotionOutcome, RequestTable, host_claim,
+    HOST_TABLES, HostEntry, Members, PrismClient, PrismError, PromotionOutcome, RequestTable,
+    host_claim,
 };
 use rocky_sdk::{IdentityProvider, Network};
 use std::{
@@ -265,7 +266,6 @@ async fn requests_for_a_registered_host_are_written_claimed_by_it() {
         dns_name: "david-mb.netbird.cloud".into(),
         registered_at: NOW,
         runs_requests: true,
-        ..HostEntry::default()
     };
     assert!(client.register_host(&entry, NOW).await.expect("register"));
     let bad = HostEntry {
@@ -594,7 +594,7 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
     // the claim timeout ago: it may be launching it right now.
     assert_eq!(
         client
-            .release_host_claims("david-tp", NOW)
+            .release_host_claims("david-tp", NOW, &HOST_TABLES)
             .await
             .expect("release"),
         1
@@ -609,7 +609,7 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
     assert!(take("r1", later, Some("host:david-tp")).await);
     assert_eq!(
         client
-            .release_host_claims("david-tp", NOW + 2)
+            .release_host_claims("david-tp", NOW + 2, &HOST_TABLES)
             .await
             .expect("again"),
         0

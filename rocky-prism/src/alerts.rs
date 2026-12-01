@@ -1480,7 +1480,7 @@ impl PrismClient {
         check_action(&row, &req.kind, &instruction)?;
 
         let claim = self
-            .alert_action_host(&row)
+            .alert_action_host(&row, now)
             .await?
             .map(|h| crate::host_claim(&h.machine));
         let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
@@ -1697,11 +1697,77 @@ impl PrismClient {
     /// row is the notification itself, kept in the replicated `settings`
     /// table as [`PENDING_PUSH_PREFIX`]`<key>`, so it reaches the leader
     /// whenever the host and the cluster sync, and survives restarts on
-    /// both sides. Written once per key.
+    /// both sides. Written once per key: a key already pending keeps its
+    /// row (and its first `time`), so a scan that makes the same push every
+    /// 30 s while the leader is away writes nothing after the first.
     pub async fn queue_push(&self, n: &Notification, now: i64) -> Result<(), PrismError> {
+        let key = format!("{PENDING_PUSH_PREFIX}{}", n.key);
+        if self.get_setting(&key).await?.is_some() {
+            return Ok(());
+        }
         let value = serde_json::to_string(n).map_err(storage_err)?;
-        self.set_setting(&format!("{PENDING_PUSH_PREFIX}{}", n.key), &value, now)
+        self.set_setting(&key, &value, now).await
+    }
+
+    /// Saves `agent` and leaves `n` for the leader's outbox
+    /// ([`PrismClient::queue_push`]) in one transaction: a crash can't save
+    /// the agent's reported run without its push, or the other way round.
+    /// The outbox loop (`prism_worker::push::Pusher::deliver_pending`) is
+    /// the one path that posts it, recording its key before it posts.
+    pub async fn save_agent_with_push(
+        &self,
+        agent: &crate::AgentRow,
+        n: &Notification,
+        now: i64,
+    ) -> Result<(), PrismError> {
+        let _guard = self.alerts_lock.lock().await;
+        let pending = self.pending_push_row(n).await?;
+        let agent = agent.clone();
+        self.db
+            .write(async move |tx| {
+                crate::phase3::save_agent_tx(tx, &agent).await?;
+                if let Some((key, value)) = pending {
+                    set_setting_tx(tx, &key, &value, now).await?;
+                }
+                Ok::<_, rocky_sdk::Error>(())
+            })
             .await
+            .map_err(storage_err)
+    }
+
+    /// [`PrismClient::save_agent_with_push`] for a finished thread's row.
+    pub async fn save_thread_finish_with_push(
+        &self,
+        row: &crate::ThreadFinishRow,
+        n: &Notification,
+        now: i64,
+    ) -> Result<(), PrismError> {
+        let _guard = self.alerts_lock.lock().await;
+        let pending = self.pending_push_row(n).await?;
+        let row = row.clone();
+        self.db
+            .write(async move |tx| {
+                crate::presence::save_thread_finish_tx(tx, &row).await?;
+                if let Some((key, value)) = pending {
+                    set_setting_tx(tx, &key, &value, now).await?;
+                }
+                Ok::<_, rocky_sdk::Error>(())
+            })
+            .await
+            .map_err(storage_err)
+    }
+
+    /// The pending-push row to write for `n`: none when it is pending or
+    /// pushed already.
+    async fn pending_push_row(
+        &self,
+        n: &Notification,
+    ) -> Result<Option<(String, String)>, PrismError> {
+        let key = format!("{PENDING_PUSH_PREFIX}{}", n.key);
+        if self.get_setting(&key).await?.is_some() || self.pushed_keys().await?.contains(&n.key) {
+            return Ok(None);
+        }
+        Ok(Some((key, serde_json::to_string(n).map_err(storage_err)?)))
     }
 
     /// The pushes hosts left for the leader ([`PrismClient::queue_push`]),
@@ -1800,6 +1866,27 @@ pub fn check_action(row: &AlertRow, kind: &str, instruction: &str) -> Result<(),
         ACTION_FIX => Ok(()),
         other => Err(PrismError::InvalidInput(unknown_action(other))),
     }
+}
+
+/// Replaces setting `key` inside a transaction.
+async fn set_setting_tx(
+    tx: &mut rocky_sdk::Transaction,
+    key: &str,
+    value: &str,
+    now: i64,
+) -> Result<(), rocky_sdk::Error> {
+    tx.execute(
+        "DELETE FROM settings WHERE key = ?",
+        params![key.to_string()],
+    )
+    .await?;
+    let id = tx.next_id("settings").await?;
+    tx.execute(
+        "INSERT INTO settings (id, key, value, updated_at) VALUES (?, ?, ?, ?)",
+        params![id, key.to_string(), value.to_string(), now],
+    )
+    .await
+    .map(drop)
 }
 
 #[cfg(test)]

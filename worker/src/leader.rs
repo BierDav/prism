@@ -237,7 +237,18 @@ impl LeaderWork {
             .map_err(|e| e.to_string())
     }
 
-    /// Legacy scans for T3s without an available scanner of their own.
+    /// The T3 scans for every T3 no `prism host` scans itself. A host
+    /// scans its own when its last answer to this replica's probes says so
+    /// ([`rocky_prism::PrismClient::host_scans`], from its `/health`, never
+    /// from the replica) and it isn't down (its probes failed for
+    /// [`rocky_prism::HOST_STALE_SECS`] and Rocky heard nothing from it in
+    /// that time). A host rolled back to an older binary answers without
+    /// them, so the leader scans its T3 again from its next probe.
+    ///
+    /// Ownership is per T3, not per session: the leader still lists the
+    /// links of a host that scans itself, so a legacy T3 reached only
+    /// through that host's T3 link stays scanned, and an agent counts by the
+    /// T3 it runs on (`host`), not the one Prism called it through.
     pub async fn tick_scans(&self) {
         let now = (self.now)();
         let hosts = match self.client.hosts().await {
@@ -264,32 +275,26 @@ impl LeaderWork {
         let names = |h: &rocky_prism::HostEntry| {
             std::iter::once(h.machine.clone()).chain(h.aliases.clone())
         };
-        let owned: BTreeSet<_> = hosts
-            .iter()
-            .filter(available)
-            .filter(|h| h.scans_t3)
-            .flat_map(names)
-            .collect();
-        let approvals: BTreeSet<_> = hosts
-            .iter()
-            .filter(available)
-            .filter(|h| h.scans_approvals)
-            .flat_map(names)
-            .collect();
-        let t3 = T3Hub::new(Arc::clone(&self.cfg), Arc::clone(&self.secrets));
+        let scanning = |scan: &str| -> BTreeSet<String> {
+            hosts
+                .iter()
+                .filter(available)
+                .filter(|h| self.client.host_scans(&h.machine, scan))
+                .flat_map(names)
+                .collect()
+        };
+        let owned = scanning(rocky_prism::SCAN_T3);
+        let approvals = scanning(rocky_prism::SCAN_APPROVALS);
+        let t3 = &self.t3;
         if let Ok(sessions) = self.client.list_t3_sessions().await {
-            let legacy = sessions
-                .into_iter()
-                .filter(|s| !owned.contains(&s.machine))
-                .collect::<Vec<_>>();
-            t3.load_paired_sessions(&legacy);
+            t3.load_paired_sessions(&sessions);
         }
-        let listing = crate::threads::list_active_except(&t3, &owned).await;
-        scan_threads(&self.client, &t3, &self.pusher, &listing, now).await;
+        let listing = crate::threads::list_active_except(t3, &owned).await;
+        scan_threads(&self.client, t3, &self.pusher, &listing, now).await;
         if let Err(err) = self
             .agent_watcher
-            .scan(&self.client, &t3, &self.pusher, now, |a| {
-                !owned.contains(crate::agents::agent_host(a)) && !owned.contains(&a.client)
+            .scan(&self.client, t3, now, |a| {
+                !owned.contains(crate::agents::agent_host(a))
             })
             .await
         {
@@ -315,7 +320,7 @@ impl LeaderWork {
             .filter(|m| !owned.contains(m))
         {
             if let Err(err) =
-                crate::agents::refresh_machine_projects(&self.client, &t3, &machine, now).await
+                crate::agents::refresh_machine_projects(&self.client, t3, &machine, now).await
             {
                 eprintln!("prism-worker: project refresh failed: {err}");
             }
@@ -335,7 +340,6 @@ impl LeaderWork {
             &self.pusher,
             &self.secrets,
             now,
-            &owned,
         )
         .await
         {
@@ -361,17 +365,23 @@ impl LeaderWork {
     /// Claims every request no worker finished and runs it.
     pub async fn run_requests(&self) -> Result<(), PrismError> {
         let now = (self.now)();
+        // Not before this leader has probed every host: the one before it
+        // may have handed an unclaimed fix to a host already.
+        let unjudged = self.client.hosts_unjudged().await?;
         for req in self
             .client
             .claimable_alert_actions(now - CLAIM_TIMEOUT_SECS)
             .await?
         {
+            if unjudged && req.claimed_by.is_none() {
+                continue;
+            }
             // A request can replicate before its alert does: wait for it.
             let Some(row) = self.client.alert_by_key(&req.alert).await? else {
                 continue;
             };
             if req.claimed_by.is_none()
-                && let Some(host) = self.client.alert_action_host(&row).await?
+                && let Some(host) = self.client.alert_action_host(&row, now).await?
             {
                 self.client
                     .handoff_unclaimed(
@@ -399,7 +409,15 @@ impl LeaderWork {
     }
 
     async fn run(&self, req: &AlertActionView) -> AlertActionOutcome {
-        run_alert_action(&self.client, &self.t3, &self.pusher, &self.now, req).await
+        run_alert_action(
+            &self.client,
+            &self.t3,
+            &self.pusher,
+            &self.now,
+            &self.worker,
+            req,
+        )
+        .await
     }
 
     /// Ends the alerts Alertmanager no longer has (Go's `Reconcile`).
@@ -586,11 +604,13 @@ pub(crate) async fn prune_scans(client: &PrismClient, now: i64) {
 
 /// Runs one claimed alert action (fix): the leader's, and
 /// a device's own when the workers are unreachable (`crate::direct`).
+/// `req` is the row as `runner` read it before it claimed it.
 pub async fn run_alert_action(
     client: &PrismClient,
     t3: &T3Hub,
     pusher: &Pusher,
     clock: &Clock,
+    runner: &str,
     req: &AlertActionView,
 ) -> AlertActionOutcome {
     let failed = |error: String| AlertActionOutcome {
@@ -618,6 +638,13 @@ pub async fn run_alert_action(
                     &req.requested_by,
                     &req.request_id,
                     &profile,
+                    crate::t3::retry_since(
+                        req.requested_at,
+                        req.claimed_by.as_deref(),
+                        req.claimed_at,
+                        runner,
+                        clock(),
+                    ),
                 )
                 .await
             {
@@ -976,7 +1003,8 @@ mod tests {
         assert_eq!(posts[1].1["priority"], 1);
 
         // A leader launched r2 and died before recording it. The next leader
-        // re-claims it after the timeout, and T3 returns the same thread.
+        // re-claims it after the timeout on its own T3 session, finds the
+        // thread by the request's marker and adopts it: no second launch.
         rig.request("r2", "fix", "restart the node").await;
         let row = rig
             .client
@@ -993,7 +1021,7 @@ mod tests {
         );
         let (first, _, _) = work
             .t3
-            .fix_alert(&row, "restart the node", "david-phone", "r2", "fixes")
+            .fix_alert(&row, "restart the node", "david-phone", "r2", "fixes", None)
             .await
             .expect("launch");
         let next = rig.work("prism-worker-1");
@@ -1022,7 +1050,7 @@ mod tests {
             done.thread_id, first.thread_id,
             "the retried launch is the same thread"
         );
-        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 3);
+        assert_eq!(rig.t3.launch_calls(), 2);
         assert_eq!(rig.t3.distinct_threads(), 2);
 
         // Only its rule recovering ends the episode; that wakes the phone

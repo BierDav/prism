@@ -3,7 +3,13 @@
 //!
 //! T3's MCP endpoint (Streamable HTTP, plain JSON-RPC) takes `t3_thread_launch`
 //! with a `clientRequestId`. The worker derives it from the request id, so a
-//! launch a former leader started but never recorded returns the same thread.
+//! retry on the same MCP session returns the same thread. T3 scopes that key
+//! to the session, so a retry by another runner (a new session after a
+//! restart, the leader taking over from a host that went down) would start a
+//! second thread: every launch's first message also names the request
+//! ([`request_marker`]), and a launch of a request that may have been
+//! launched before first looks for that thread on the target T3
+//! ([`T3Hub::launched_before`]) and adopts it.
 
 use crate::config::{CLUSTER_TARGET, Config, MachineConfig};
 use crate::magic::{DEFAULT_PROJECT, host_project};
@@ -380,6 +386,10 @@ impl T3Hub {
     }
 
     /// Launches an arbitrary agent thread (used by `agent_requests`).
+    /// `earlier`: when the request may have been launched already (it was
+    /// written that long ago, see [`retry_since`]), the thread an earlier
+    /// launch started is looked for first and returned instead.
+    #[allow(clippy::too_many_arguments)]
     pub async fn launch_agent_thread(
         &self,
         target_name: &str,
@@ -388,6 +398,7 @@ impl T3Hub {
         client_request_id: &str,
         model: Option<Value>,
         project_id: &str,
+        earlier: Option<i64>,
     ) -> Result<(Launch, Target), T3Error> {
         let target = if target_name == CLUSTER_TARGET || target_name.is_empty() {
             Target {
@@ -415,9 +426,17 @@ impl T3Hub {
                 self.t3_target(&name, &m, configured.is_some()).await?
             }
         };
+        let marker = request_marker(client_request_id);
+        if let Some(since) = earlier
+            && let Some(launch) = self
+                .launched_before(&target, &marker, Some(title), since)
+                .await?
+        {
+            return Ok((launch, target));
+        }
         let mut args = json!({
             "title": title,
-            "message": prompt,
+            "message": with_marker(prompt, &marker),
             "clientRequestId": client_request_id,
         });
         // {"instanceId": "placement", "model": <profile>} launches in a
@@ -836,6 +855,7 @@ impl T3Hub {
         requested_by: &str,
         request_id: &str,
         profile: &str,
+        earlier: Option<i64>,
     ) -> Result<(Launch, String, Target), T3Error> {
         let target = self.alert_target(row).await?;
         let name = with_id(row.number, row.alert().name());
@@ -850,8 +870,100 @@ impl T3Hub {
         };
         let prompt = self.agent_prompt(&target, task, instruction, row);
         let key = launch_key(kind, requested_by, request_id);
-        let launch = self.launch(&key, &prompt, &target, profile).await?;
+        let marker = request_marker(&format!("prism:{}", sha256_hex(&key)));
+        if let Some(since) = earlier
+            && let Some(launch) = self.launched_before(&target, &marker, None, since).await?
+        {
+            return Ok((launch, title, target));
+        }
+        let launch = self
+            .launch(&key, &with_marker(&prompt, &marker), &target, profile)
+            .await?;
         Ok((launch, title, target))
+    }
+
+    /// The thread an earlier launch of a request started on `t`, if any:
+    /// among the threads that changed since `since` (newest first, at most
+    /// [`LOOKUP_THREADS`], with `title` when the launch sets it), the first
+    /// whose own messages carry `marker` ([`request_marker`]). A T3 that
+    /// doesn't answer fails the launch rather than risk a second thread.
+    async fn launched_before(
+        &self,
+        t: &Target,
+        marker: &str,
+        title: Option<&str>,
+        since: i64,
+    ) -> Result<Option<Launch>, T3Error> {
+        let mut args = json!({
+            "allProjects": true,
+            "includeSubagents": false,
+            "limit": LOOKUP_THREADS,
+        });
+        if let Some(title) = title {
+            args["titleContains"] = json!(title);
+        }
+        let listed = self
+            .call(&t.client, &t.environment_id, "t3_thread_list", args)
+            .await?;
+        let threads: Vec<crate::threads::ListedThread> = listed
+            .get("threads")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        for thread in threads {
+            if thread.thread_id.is_empty() {
+                continue;
+            }
+            // Newest change first: the rest changed before the request.
+            if chrono::DateTime::parse_from_rfc3339(&thread.updated_at)
+                .is_ok_and(|at| at.timestamp() < since)
+            {
+                break;
+            }
+            let read = self
+                .call(
+                    &t.client,
+                    &t.environment_id,
+                    "t3_thread_read",
+                    json!({
+                        "threadId": thread.thread_id,
+                        "view": "messages",
+                        "limit": 10,
+                        "maxCharsPerItem": 1000,
+                    }),
+                )
+                .await?;
+            let carries = read
+                .get("items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|i| {
+                    i.get("type").and_then(Value::as_str) == Some("user_message")
+                        && i.get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| text.contains(marker))
+                });
+            if carries {
+                let link = if thread.link.is_empty() {
+                    read.pointer("/thread/link")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string()
+                } else {
+                    thread.link
+                };
+                eprintln!(
+                    "prism-worker: {marker} was launched before as thread {}; adopting it",
+                    thread.thread_id
+                );
+                return Ok(Some(Launch {
+                    thread_id: thread.thread_id,
+                    link,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether T3 on `t` offers the placement profile `profile`.
@@ -979,6 +1091,52 @@ fn workspace_strategy(project: &Value) -> Value {
         json!({"type": "worktree", "baseRef": format!("{remote}/HEAD"), "startFromOrigin": true})
     } else {
         json!({"type": "root"})
+    }
+}
+
+/// How many recently changed threads a launch looks through for its
+/// request's earlier thread ([`T3Hub::launched_before`]).
+const LOOKUP_THREADS: usize = 20;
+
+/// A request first run this long after it was written may have been
+/// launched before: its launch looks for the earlier thread first. A first
+/// run happens within seconds.
+pub const RETRY_LOOKUP_AFTER_SECS: i64 = 30;
+
+/// What `earlier` a launch passes (`Some(since)`: look for an earlier
+/// thread first) for a request as `runner` read it before it claimed it:
+/// when someone else held it (a host, a device, another worker: it may have
+/// launched it), when `runner` itself acknowledged it before (a retry after
+/// a crash or a failure), or when it was written
+/// [`RETRY_LOOKUP_AFTER_SECS`] ago or more. A runner's first run of a fresh
+/// request it was given launches at once.
+pub fn retry_since(
+    requested_at: i64,
+    claimed_by: Option<&str>,
+    claimed_at: Option<i64>,
+    runner: &str,
+    now: i64,
+) -> Option<i64> {
+    let tried = match claimed_by {
+        None => false,
+        Some(by) if by == runner => claimed_at.is_some_and(|at| at > requested_at),
+        Some(_) => true,
+    };
+    (tried || now - requested_at >= RETRY_LOOKUP_AFTER_SECS).then_some(requested_at - 60)
+}
+
+/// The line a launch's first message names its request with, so a retry on
+/// another T3 session finds the thread ([`T3Hub::launched_before`]).
+pub fn request_marker(client_request_id: &str) -> String {
+    format!("Prism request: {client_request_id}")
+}
+
+/// `prompt` with `marker` as its second line: the first line stays first
+/// (the launch prefix the agent watcher recognizes, a skill's command).
+fn with_marker(prompt: &str, marker: &str) -> String {
+    match prompt.split_once('\n') {
+        Some((first, rest)) => format!("{first}\n{marker}\n{rest}"),
+        None => format!("{prompt}\n{marker}"),
     }
 }
 

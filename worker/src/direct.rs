@@ -105,6 +105,7 @@ pub fn device_config(cfg: &Config) -> String {
     c.metrics_user.clear();
     c.text_generation = Default::default();
     c.android_publishers.clear();
+    c.host_scans = true;
     serde_json::to_string(&c).unwrap_or_default()
 }
 
@@ -314,9 +315,10 @@ impl Direct {
             .is_none_or(|h| h.acknowledged()))
     }
 
-    /// Takes over a request `host:<machine>` holds, when this device may
-    /// it has an MCP session with that machine, and either the host is down
-    /// or the request is still unacknowledged. An answering host gets the
+    /// Takes over a request `host:<machine>` holds, when this device may:
+    /// it has a session with that machine (an MCP session, or for an
+    /// approval answer a client session), and either the host is down or
+    /// the request is still unacknowledged. An answering host gets the
     /// grace period to acknowledge. True when this device now holds it.
     async fn take_over(
         &self,
@@ -328,7 +330,12 @@ impl Direct {
         let Some(machine) = holder.strip_prefix(HOST_CLAIM_PREFIX) else {
             return Ok(false);
         };
-        if !self.machines().iter().any(|m| m == machine) {
+        let reachable = if table == RequestTable::ApprovalAnswers {
+            self.approvals.iter().any(|s| s.machine == machine)
+        } else {
+            self.machines().iter().any(|m| m == machine)
+        };
+        if !reachable {
             return Err(format!(
                 "this device has no T3 session with {machine}, so the request waits for its prism host."
             ));
@@ -400,17 +407,36 @@ impl Direct {
         else {
             return Ok(false);
         };
-        if req.done_at.is_some()
-            || !self
-                .client
+        if req.done_at.is_some() {
+            return Ok(false);
+        }
+        let holder = req.claimed_by.clone().unwrap_or_default();
+        let claimed = if holder.starts_with(HOST_CLAIM_PREFIX) {
+            self.take_over(
+                RequestTable::AlertActions,
+                request_id,
+                &holder,
+                req.requested_at,
+            )
+            .await?
+        } else {
+            self.client
                 .claim_alert_action(request_id, &self.claimer, now, self.stale_before(now))
                 .await
                 .map_err(storage)?
-        {
+        };
+        if !claimed {
             return Ok(false);
         }
-        let outcome =
-            run_alert_action(&self.client, &self.hub, &self.pusher, &self.clock, &req).await;
+        let outcome = run_alert_action(
+            &self.client,
+            &self.hub,
+            &self.pusher,
+            &self.clock,
+            &self.claimer,
+            &req,
+        )
+        .await;
         self.client
             .finish_alert_action(request_id, &self.claimer, (self.clock)(), outcome)
             .await
@@ -526,12 +552,32 @@ impl Direct {
         Ok(true)
     }
 
-    /// Answers an agent's question.
+    /// Who holds request `request_id` of `table`, when a `prism host` does.
+    async fn host_holder(
+        &self,
+        table: RequestTable,
+        request_id: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(self
+            .client
+            .request_outcome(table, request_id)
+            .await
+            .map_err(storage)?
+            .filter(|o| o.done_at.is_none())
+            .and_then(|o| o.claimed_by)
+            .filter(|by| by.starts_with(HOST_CLAIM_PREFIX)))
+    }
+
+    /// Answers an agent's question, or takes the answer over from a `prism
+    /// host` that doesn't ([`Direct::take_over`]).
     pub async fn question_answer(&self, request_id: &str) -> Result<bool, String> {
         let now = (self.clock)();
+        let holder = self
+            .host_holder(RequestTable::QuestionAnswers, request_id)
+            .await?;
         let Some(req) = self
             .client
-            .claimable_question_answers(i64::MAX)
+            .claimable_question_answers_for(i64::MAX, holder.as_deref().unwrap_or(&self.claimer))
             .await
             .map_err(storage)?
             .into_iter()
@@ -539,12 +585,23 @@ impl Direct {
         else {
             return Ok(false);
         };
-        if !self
-            .client
-            .claim_question_answer(request_id, &self.claimer, now, self.stale_before(now))
-            .await
-            .map_err(storage)?
-        {
+        let claimed = match &holder {
+            Some(holder) => {
+                self.take_over(
+                    RequestTable::QuestionAnswers,
+                    request_id,
+                    holder,
+                    req.requested_at,
+                )
+                .await?
+            }
+            None => self
+                .client
+                .claim_question_answer(request_id, &self.claimer, now, self.stale_before(now))
+                .await
+                .map_err(storage)?,
+        };
+        if !claimed {
             return Ok(false);
         }
         let error = process_question_answer(&self.client, &self.hub, &self.pusher, &req, now)
@@ -558,12 +615,16 @@ impl Direct {
         Ok(true)
     }
 
-    /// Answers an approval with this device's client session.
+    /// Answers an approval with this device's client session, or takes the
+    /// answer over from a `prism host` that doesn't ([`Direct::take_over`]).
     pub async fn approval_answer(&self, request_id: &str) -> Result<bool, String> {
         let now = (self.clock)();
+        let holder = self
+            .host_holder(RequestTable::ApprovalAnswers, request_id)
+            .await?;
         let Some(req) = self
             .client
-            .claimable_approval_answers(i64::MAX)
+            .claimable_approval_answers_for(i64::MAX, holder.as_deref().unwrap_or(&self.claimer))
             .await
             .map_err(storage)?
             .into_iter()
@@ -571,12 +632,23 @@ impl Direct {
         else {
             return Ok(false);
         };
-        if !self
-            .client
-            .claim_approval_answer(request_id, &self.claimer, now, self.stale_before(now))
-            .await
-            .map_err(storage)?
-        {
+        let claimed = match &holder {
+            Some(holder) => {
+                self.take_over(
+                    RequestTable::ApprovalAnswers,
+                    request_id,
+                    holder,
+                    req.requested_at,
+                )
+                .await?
+            }
+            None => self
+                .client
+                .claim_approval_answer(request_id, &self.claimer, now, self.stale_before(now))
+                .await
+                .map_err(storage)?,
+        };
+        if !claimed {
             return Ok(false);
         }
         let error = process_approval_answer(

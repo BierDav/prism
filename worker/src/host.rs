@@ -58,8 +58,9 @@ use crate::leader::{CLAIM_TIMEOUT_SECS, Clock};
 use crate::push::Pusher;
 use crate::t3::{Secrets, T3Hub};
 use rocky_prism::{
-    HOST_HEALTH_PORT, HOST_PROBE_EVERY_SECS, HOST_STALE_SECS, HOST_WAIT_ALERT_SECS, HostEntry,
-    HostEventReport, HostState, PrismClient, Probe, RequestTable, T3ClientSessionRow, host_claim,
+    HOST_HEALTH_PORT, HOST_PROBE_EVERY_SECS, HOST_STALE_SECS, HOST_TABLES, HOST_WAIT_ALERT_SECS,
+    HostEntry, HostEventReport, HostState, PrismClient, Probe, RequestTable, T3ClientSessionRow,
+    host_claim,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -561,6 +562,8 @@ pub struct HostWork {
     /// is finished as failed.
     failures: std::sync::Mutex<BTreeMap<String, u32>>,
     agent_watcher: crate::agents::AgentWatcher,
+    /// What its `/health` answers; [`HostWork::scan`] sets what it scans.
+    pub advertised: SharedHealth,
 }
 
 /// The leader's code as this host runs it: the published config with only
@@ -587,6 +590,10 @@ impl HostWork {
             refused: Default::default(),
             failures: Default::default(),
             agent_watcher: Default::default(),
+            advertised: Arc::new(std::sync::Mutex::new(HealthAnswer {
+                machine: machine.to_string(),
+                scans: Vec::new(),
+            })),
         }
     }
 
@@ -715,9 +722,15 @@ impl HostWork {
             {
                 continue;
             }
-            let outcome =
-                crate::leader::run_alert_action(&self.client, &r.hub, &r.pusher, &self.now, fix)
-                    .await;
+            let outcome = crate::leader::run_alert_action(
+                &self.client,
+                &r.hub,
+                &r.pusher,
+                &self.now,
+                &claim,
+                fix,
+            )
+            .await;
             self.client
                 .finish_alert_action(&fix.request_id, &claim, (self.now)(), outcome)
                 .await
@@ -882,7 +895,29 @@ impl HostWork {
             .map_err(|e| e.to_string())
     }
 
-    /// Runs the local T3 scans even while the cluster is healthy.
+    /// What this host scans itself under `cfg`, the published config: its
+    /// T3 with an MCP session, its approvals with a client session; nothing
+    /// while the leader's config doesn't hand hosts their scans
+    /// ([`Config::host_scans`]: a leader from before P10 step 6 scans every
+    /// T3 and replaces the whole project catalogue).
+    fn scans(&self, cfg: &Config) -> Vec<String> {
+        if !cfg.host_scans {
+            return Vec::new();
+        }
+        let mut scans = Vec::new();
+        if self.t3.mcp_token.is_some() {
+            scans.push(rocky_prism::SCAN_T3.to_string());
+        }
+        if self.t3.client_token.is_some() {
+            scans.push(rocky_prism::SCAN_APPROVALS.to_string());
+        }
+        scans
+    }
+
+    /// Scans its own T3 every 30 seconds, whether the cluster is reachable
+    /// or not, and says in `/health` what it scans ([`HostWork::scans`]),
+    /// which is what the leader and the writers go by: the leader leaves
+    /// those scans to it, and answers and fixes are routed to it.
     pub async fn scan(&self) {
         let now = (self.now)();
         let r = match self.runner().await {
@@ -892,6 +927,27 @@ impl HostWork {
                 return;
             }
         };
+        let scans = self.scans(&r.cfg);
+        {
+            let mut advertised = self
+                .advertised
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if advertised.scans != scans {
+                eprintln!(
+                    "prism-worker: host: scans {}",
+                    if scans.is_empty() {
+                        "nothing itself: the leader's published config leaves the scans to the leader".to_string()
+                    } else {
+                        scans.join(" and ")
+                    }
+                );
+                advertised.scans = scans.clone();
+            }
+        }
+        if scans.is_empty() {
+            return;
+        }
         if let Some(session) = self.client_session()
             && let Err(err) =
                 crate::approvals::scan_session(&self.client, &r.pusher, &session, now).await
@@ -903,7 +959,7 @@ impl HostWork {
             crate::leader::scan_threads(&self.client, &r.hub, &r.pusher, &listing, now).await;
             if let Err(err) = self
                 .agent_watcher
-                .scan(&self.client, &r.hub, &r.pusher, now, |a| {
+                .scan(&self.client, &r.hub, now, |a| {
                     crate::agents::agent_host(a) == self.machine
                 })
                 .await
@@ -1092,8 +1148,6 @@ impl HostWork {
             dns_name: self.dns_name.clone(),
             registered_at: now,
             runs_requests: self.t3.mcp_token.is_some(),
-            scans_t3: self.t3.mcp_token.is_some(),
-            scans_approvals: self.t3.client_token.is_some(),
         };
         self.client
             .register_host(&entry, now)
@@ -1304,14 +1358,27 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
     let mut alerting = BTreeSet::new();
     for wait in &waits {
         let host = hosts.iter().find(|h| h.machine == wait.machine);
+        // A host without an MCP session still answers approvals with its
+        // client session: only what needs MCP is taken back for that.
+        const NEEDS_MCP: [RequestTable; 4] = [
+            RequestTable::AlertActions,
+            RequestTable::AgentRequests,
+            RequestTable::AgentMessages,
+            RequestTable::QuestionAnswers,
+        ];
         let take_back = match host {
-            None => Some("it isn't registered".to_string()),
-            Some(h) if !h.runs_requests => Some("it runs no requests".to_string()),
-            Some(h) => down.get(&h.machine).cloned(),
+            None => Some(("it isn't registered".to_string(), &HOST_TABLES[..])),
+            Some(h) if down.contains_key(&h.machine) => {
+                Some((down[&h.machine].clone(), &HOST_TABLES[..]))
+            }
+            Some(h) if !h.runs_requests => {
+                Some(("it runs no requests".to_string(), &NEEDS_MCP[..]))
+            }
+            Some(_) => None,
         };
-        if let Some(why) = take_back {
+        if let Some((why, tables)) = take_back {
             match client
-                .release_host_claims(&wait.machine, now - CLAIM_TIMEOUT_SECS)
+                .release_host_claims(&wait.machine, now - CLAIM_TIMEOUT_SECS, tables)
                 .await
             {
                 Ok(n) if n > 0 => eprintln!(
@@ -1440,22 +1507,36 @@ pub async fn keep_mesh(client: &PrismClient, known: &mut BTreeSet<String>) -> us
     added
 }
 
-/// What a host's `/health` answers: its machine name, and nothing else
-/// (its Rocky node key and what it runs are in its registration, for the
-/// replica's members only).
+/// What a host's `/health` answers: its machine name, and what this binary
+/// scans and answers itself ([`rocky_prism::SCAN_T3`],
+/// [`rocky_prism::SCAN_APPROVALS`]; empty, and left out, on a binary from
+/// before P10 step 6 or while the leader's published config doesn't take
+/// it yet, see [`HostWork::scan`]). Its Rocky node key and the rest are in
+/// its registration, for the replica's members only. Probers keep `scans`
+/// in memory with the answer, so a host rolled back to an older binary is
+/// scanned by the leader again on the next probe, with nothing replicated
+/// to change.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HealthAnswer {
     pub machine: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scans: Vec<String>,
 }
 
-/// The host's `/health`: answers who it is, and nothing else. It holds no
+/// The answer `/health` gives, which the scan loop updates.
+pub type SharedHealth = Arc<std::sync::Mutex<HealthAnswer>>;
+
+/// The host's `/health`: who it is and what it scans. It holds no
 /// reference to the replica or the request loop, so neither can hold it up.
-pub fn health_router(answer: HealthAnswer) -> axum::Router {
+pub fn health_router(answer: SharedHealth) -> axum::Router {
     axum::Router::new().route(
         "/health",
         axum::routing::get(move || {
-            let answer = answer.clone();
+            let answer = answer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             async move { axum::Json(answer) }
         }),
     )
@@ -1466,7 +1547,7 @@ pub fn health_router(answer: HealthAnswer) -> axum::Router {
 /// binds.
 pub async fn serve_health(
     binds: &[SocketAddr],
-    answer: HealthAnswer,
+    answer: SharedHealth,
 ) -> Result<tokio::task::JoinHandle<()>, Failure> {
     let mut listeners = Vec::new();
     for bind in binds {
@@ -1478,7 +1559,7 @@ pub async fn serve_health(
     }
     Ok(tokio::spawn(async move {
         let serves = listeners.into_iter().map(|listener| {
-            let router = health_router(answer.clone());
+            let router = health_router(Arc::clone(&answer));
             async move {
                 if let Err(err) = axum::serve(listener, router).await {
                     eprintln!("prism-worker: host /health stopped: {err}");
@@ -1502,7 +1583,7 @@ pub async fn serve_health(
 /// "No route" is always Unknown here; [`probe_hosts`] and [`probe_judged`]
 /// judge it ([`judge_no_route`]). At most [`HOST_PROBE_TIMEOUT`] in all.
 pub async fn probe_host(http: &reqwest::Client, host: &HostEntry) -> Probe {
-    match reach_host(http, host).await {
+    match reach_host(http, host).await.0 {
         Reach::Probe(probe) => probe,
         Reach::NoRoute { .. } => Probe::Unknown,
     }
@@ -1524,14 +1605,14 @@ pub(crate) enum Reach {
 
 /// One probe of `host`'s `/health`, at most [`HOST_PROBE_TIMEOUT`] in all
 /// whatever `http`'s own timeout ([`probe_host`] says what each outcome
-/// means).
-async fn reach_host(http: &reqwest::Client, host: &HostEntry) -> Reach {
+/// means), with what an answer said it scans ([`HealthAnswer::scans`]).
+async fn reach_host(http: &reqwest::Client, host: &HostEntry) -> (Reach, Vec<String>) {
     let deadline = tokio::time::Instant::now() + HOST_PROBE_TIMEOUT;
     let Ok(url) = url::Url::parse(&host.health) else {
-        return Reach::Probe(Probe::Unknown);
+        return (Reach::Probe(Probe::Unknown), Vec::new());
     };
     if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
-        return Reach::Probe(Probe::Unknown);
+        return (Reach::Probe(Probe::Unknown), Vec::new());
     }
     let netbird = matches!(url.host(), Some(url::Host::Ipv4(ip)) if in_netbird_range(ip));
     if let Some(url::Host::Domain(name)) = url.host() {
@@ -1539,10 +1620,10 @@ async fn reach_host(http: &reqwest::Client, host: &HostEntry) -> Reach {
         let Ok(Ok(mut addrs)) =
             tokio::time::timeout_at(deadline, tokio::net::lookup_host((name, port))).await
         else {
-            return Reach::Probe(Probe::Unknown);
+            return (Reach::Probe(Probe::Unknown), Vec::new());
         };
         if addrs.next().is_none() {
-            return Reach::Probe(Probe::Unknown);
+            return (Reach::Probe(Probe::Unknown), Vec::new());
         }
     }
     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1550,16 +1631,18 @@ async fn reach_host(http: &reqwest::Client, host: &HostEntry) -> Reach {
     // client's: the probe's deadline is the one that counts.
     let resp = match http.get(url).timeout(left).send().await {
         Ok(resp) => resp,
-        Err(err) if no_route(&err) => return Reach::NoRoute { netbird },
-        Err(_) => return Reach::Probe(Probe::Failed),
+        Err(err) if no_route(&err) => return (Reach::NoRoute { netbird }, Vec::new()),
+        Err(_) => return (Reach::Probe(Probe::Failed), Vec::new()),
     };
     if !resp.status().is_success() {
-        return Reach::Probe(Probe::Failed);
+        return (Reach::Probe(Probe::Failed), Vec::new());
     }
-    Reach::Probe(match resp.json::<HealthAnswer>().await {
-        Ok(a) if a.machine.eq_ignore_ascii_case(&host.machine) => Probe::Answered,
-        _ => Probe::Failed,
-    })
+    match resp.json::<HealthAnswer>().await {
+        Ok(a) if a.machine.eq_ignore_ascii_case(&host.machine) => {
+            (Reach::Probe(Probe::Answered), a.scans)
+        }
+        _ => (Reach::Probe(Probe::Failed), Vec::new()),
+    }
 }
 
 /// Whether a request failed because this machine has no route to the
@@ -1643,7 +1726,16 @@ pub async fn probe_hosts(
         .iter()
         .filter(|h| h.machine != own)
         .map(|h| async move { (h.machine.clone(), reach_host(http, h).await) });
-    let round = futures_util::future::join_all(probes).await;
+    let round: Vec<(String, Reach)> = futures_util::future::join_all(probes)
+        .await
+        .into_iter()
+        .map(|(machine, (reach, scans))| {
+            if reach == Reach::Probe(Probe::Answered) {
+                client.note_host_scans(&machine, &scans);
+            }
+            (machine, reach)
+        })
+        .collect();
     // Looks for the interface only when a probe found no route.
     let route_up = round
         .iter()
@@ -1689,7 +1781,11 @@ pub(crate) async fn probe_judged(
     route: NetbirdRoute,
     now: i64,
 ) -> Probe {
-    let probe = match reach_host(http, host).await {
+    let (reach, scans) = reach_host(http, host).await;
+    if reach == Reach::Probe(Probe::Answered) {
+        client.note_host_scans(&host.machine, &scans);
+    }
+    let probe = match reach {
         Reach::Probe(probe) => probe,
         Reach::NoRoute { netbird } => judge_no_route(
             netbird,
@@ -1871,13 +1967,11 @@ pub async fn main() -> Result<(), Failure> {
              as running no requests, so the workers keep running this machine's"
         );
     }
-    let health = serve_health(
-        &settings.health_binds,
-        HealthAnswer {
-            machine: settings.machine.clone(),
-        },
-    )
-    .await?;
+    let advertised: SharedHealth = Arc::new(std::sync::Mutex::new(HealthAnswer {
+        machine: settings.machine.clone(),
+        scans: Vec::new(),
+    }));
+    let health = serve_health(&settings.health_binds, Arc::clone(&advertised)).await?;
     if let Some(every) = crate::rocky_status::interval(
         std::env::var(crate::rocky_status::EVERY_ENV)
             .ok()
@@ -1895,6 +1989,7 @@ pub async fn main() -> Result<(), Failure> {
     work.retention = settings.retention;
     work.health = settings.health_url.clone();
     work.dns_name = settings.dns_name.clone();
+    work.advertised = advertised;
     let netbird_task = netbird_listener.map(|listener| {
         tokio::spawn(async move {
             if let Err(err) = forward_rocky(listener, rocky_bind).await {
@@ -2235,9 +2330,12 @@ mod tests {
     async fn health_answers_only_the_machine_name() {
         let url = format!(
             "{}/health",
-            crate::testutil::serve(health_router(HealthAnswer {
-                machine: "david-mb".into(),
-            }))
+            crate::testutil::serve(health_router(Arc::new(std::sync::Mutex::new(
+                HealthAnswer {
+                    machine: "david-mb".into(),
+                    scans: Vec::new(),
+                }
+            ))))
             .await
         );
         let body: serde_json::Value = reqwest::get(&url)
@@ -2613,7 +2711,20 @@ mod tests {
         c.close().await;
     }
 
-    /// While the cluster is away a host watches its own agents only.
+    /// The config a leader of this version publishes: it leaves each
+    /// host's T3 to the host ([`Config::host_scans`]).
+    async fn publish_host_scans(client: &PrismClient) {
+        client
+            .set_setting(
+                crate::direct::CONFIG_SETTING,
+                &crate::direct::device_config(&Config::default()),
+                chrono::Utc::now().timestamp(),
+            )
+            .await
+            .expect("published config");
+    }
+
+    /// A host watches its own agents only.
     #[tokio::test]
     async fn a_host_scans_only_its_own_agents() {
         use crate::testutil::{FakeT3, serve};
@@ -2651,6 +2762,7 @@ mod tests {
                 ..HostT3::default()
             },
         );
+        publish_host_scans(&client).await;
         work.scan().await;
         let own = client.get_agent("t-own").await.expect("get").expect("own");
         let other = client
@@ -2668,9 +2780,382 @@ mod tests {
         }
     }
 
+    /// A standalone replica with david-tp registered as a host whose
+    /// `/health` is `health`.
+    async fn replica_with_host(dir: &Path, health: &str, now: i64) -> Arc<PrismClient> {
+        let client = Arc::new(
+            PrismClient::open_or_create(dir.display().to_string(), None)
+                .await
+                .expect("open"),
+        );
+        let entry = HostEntry {
+            machine: "david-tp".into(),
+            contact: "rocky://peer/test".into(),
+            health: health.into(),
+            runs_requests: true,
+            registered_at: now,
+            ..HostEntry::default()
+        };
+        client
+            .set_setting(
+                &format!("{}david-tp", rocky_prism::HOST_SETTING_PREFIX),
+                &serde_json::to_string(&entry).expect("json"),
+                now,
+            )
+            .await
+            .expect("register");
+        client
+    }
+
+    /// Review of PR #72, item 1: the leader fails over in the middle of a
+    /// handoff. The new leader's replica never got the old leader's write,
+    /// so it sees the request (from an app older than this version)
+    /// unclaimed too. Before its first probe round it leaves it alone; then
+    /// it routes it as the old leader did, to the same live host, and
+    /// neither leader launches anything. The host runs it once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leader_that_missed_a_handoff_hands_the_request_to_the_same_host() {
+        use crate::leader::LeaderWork;
+        use crate::testutil::{FakeHealth, FakeT3, serve};
+        let health = FakeHealth::start("david-tp").await;
+        health.set_scans(&[rocky_prism::SCAN_T3]);
+        let host_t3 = FakeT3::default();
+        let host_origin = serve(host_t3.router()).await;
+        let now = chrono::Utc::now().timestamp();
+        let claim = |client: Arc<PrismClient>| async move {
+            client
+                .request_outcome(RequestTable::AgentRequests, "x1")
+                .await
+                .expect("read")
+                .expect("x1")
+                .claimed_by
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut leaders = Vec::new();
+        for worker in ["prism-worker-0", "prism-worker-1"] {
+            let client = replica_with_host(&dir.path().join(worker), &health.url, now).await;
+            // Written by an older app: unclaimed, on each replica.
+            client
+                .request_agent(
+                    "x1",
+                    "do",
+                    "david-tp",
+                    "build it",
+                    "",
+                    "",
+                    "david-pixel",
+                    now,
+                )
+                .await
+                .expect("request");
+            let t3 = FakeT3::default();
+            let cfg = Arc::new(
+                Config::parse(
+                    &serde_json::json!({
+                        "cluster_machine": "david-server",
+                        "machines": {
+                            "david-server": {
+                                "t3_url": serve(t3.router()).await,
+                                "t3_token": "T3_ACCESS_TOKEN"
+                            },
+                            "david-tp": {}
+                        }
+                    })
+                    .to_string(),
+                )
+                .expect("config"),
+            );
+            let secrets: Secrets =
+                Arc::new(|name: &str| (name == "T3_ACCESS_TOKEN").then(|| "t3-token".to_string()));
+            let mut leader = LeaderWork::new(Arc::clone(&client), cfg, worker.into(), secrets);
+            leader.now = Arc::new(move || now);
+            leaders.push((leader, client, t3));
+        }
+        // The new leader before its first probe round: hands off of nothing,
+        // runs nothing.
+        leaders[1].0.tick().await.expect("tick");
+        assert_eq!(claim(Arc::clone(&leaders[1].1)).await, None);
+        assert_eq!(leaders[1].2.launch_calls(), 0);
+        for (leader, client, t3) in &leaders {
+            probe_hosts(client, &reqwest::Client::new(), "", NetbirdRoute::Node, now).await;
+            leader.tick().await.expect("tick");
+            assert_eq!(
+                claim(Arc::clone(client)).await.as_deref(),
+                Some("host:david-tp")
+            );
+            assert_eq!(
+                t3.launch_calls(),
+                0,
+                "a leader never runs what it hands off"
+            );
+        }
+        let work = HostWork::new(
+            Arc::clone(&leaders[0].1),
+            "david-tp",
+            HostT3 {
+                origin: host_origin,
+                mcp_token: Some("t3-token".into()),
+                ..HostT3::default()
+            },
+        );
+        assert_eq!(work.run_held().await.expect("run"), 1);
+        assert_eq!(work.run_held().await.expect("again"), 0);
+        assert_eq!(host_t3.launch_calls(), 1);
+        drop(work);
+        for (leader, client, _) in leaders {
+            drop(leader);
+            close_arc(client).await;
+        }
+    }
+
+    /// Review of PR #72, item 2: a fix is routed only to a live runner that
+    /// scans its own T3, never to the first configured one when it is down,
+    /// and the leader takes a down host's fixes back like its agents.
+    #[tokio::test]
+    async fn fixes_go_to_a_live_runner_and_come_back_from_a_down_one() {
+        use rocky_prism::{ACTION_FIX, AlertActionRequest, AlertFilter};
+        let now = chrono::Utc::now().timestamp();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = replica_with_host(dir.path(), "", now).await;
+        let mb = HostEntry {
+            machine: "david-mb".into(),
+            contact: "rocky://peer/test".into(),
+            runs_requests: true,
+            registered_at: now,
+            ..HostEntry::default()
+        };
+        client
+            .set_setting(
+                &format!("{}david-mb", rocky_prism::HOST_SETTING_PREFIX),
+                &serde_json::to_string(&mb).expect("json"),
+                now,
+            )
+            .await
+            .expect("register");
+        let cfg = Config::parse(
+            &serde_json::json!({
+                "cluster_machine": "david-tp",
+                "ssh_runners": ["david-mb", "david-tp"],
+                "machines": {
+                    "david-mb": {"t3_url": "http://mb"},
+                    "david-tp": {"t3_url": "http://tp"},
+                    "no-t3": {"t3": false}
+                }
+            })
+            .to_string(),
+        )
+        .expect("config");
+        client
+            .set_setting(
+                crate::direct::CONFIG_SETTING,
+                &crate::direct::device_config(&cfg),
+                now,
+            )
+            .await
+            .expect("config");
+        let scans = [rocky_prism::SCAN_T3.to_string()];
+        // david-mb, the first runner, answered once, then failed for 2 min.
+        client.note_host_probe("david-mb", true, now - 600);
+        client.note_host_scans("david-mb", &scans);
+        client.note_host_probe("david-mb", false, now - HOST_STALE_SECS);
+        client.note_host_probe("david-tp", true, now);
+        client.note_host_scans("david-tp", &scans);
+        client
+            .record_alert_webhook(
+                serde_json::json!({"status": "firing", "alerts": [{
+                    "labels": {"alertname": "DiskFull", "machine": "no-t3"},
+                    "startsAt": chrono::DateTime::from_timestamp(now, 0).expect("t").to_rfc3339()
+                }]})
+                .to_string()
+                .as_bytes(),
+                now,
+            )
+            .await
+            .expect("alert");
+        let alert = client
+            .list_alerts(AlertFilter::Open)
+            .await
+            .expect("alerts")
+            .remove(0);
+        let fix = |id: &str| AlertActionRequest {
+            request_id: id.into(),
+            alert: alert.key.clone(),
+            kind: ACTION_FIX.into(),
+            requested_by: "david-pixel".into(),
+            instruction: "Free some space.".into(),
+        };
+        client
+            .request_alert_action(fix("f1"), now)
+            .await
+            .expect("fix");
+        let claimed = |id: &'static str| {
+            let client = Arc::clone(&client);
+            async move {
+                client
+                    .alert_action(id)
+                    .await
+                    .expect("read")
+                    .expect("fix")
+                    .claimed_by
+            }
+        };
+        assert_eq!(claimed("f1").await.as_deref(), Some("host:david-tp"));
+        // With david-tp down too, nothing is routed to a host.
+        client.note_host_probe("david-tp", false, now + 10);
+        let later = now + 10 + HOST_STALE_SECS;
+        client
+            .request_alert_action(fix("f2"), later)
+            .await
+            .expect("fix");
+        assert_eq!(claimed("f2").await, None);
+        // david-tp acknowledged f1 (at now + 1) and is down: once that is a
+        // claim timeout old, the leader takes the fix back.
+        assert!(
+            client
+                .acknowledge_held(RequestTable::AlertActions, "f1", "host:david-tp", now, 0)
+                .await
+                .expect("ack")
+        );
+        assert_eq!(
+            client
+                .release_host_claims("david-tp", now + 1, &HOST_TABLES)
+                .await
+                .expect("release"),
+            0,
+            "acknowledged less than the claim timeout ago"
+        );
+        assert_eq!(
+            client
+                .release_host_claims("david-tp", now + 2, &HOST_TABLES)
+                .await
+                .expect("release"),
+            1
+        );
+        assert_eq!(claimed("f1").await, None);
+        close_arc(client).await;
+    }
+
+    /// Review of PR #72, item 4: what a host scans is read from its
+    /// `/health`, never from the replica. Rolled back to a binary that
+    /// doesn't scan its own T3 (its answer says nothing about scans), the
+    /// leader scans that T3 again from its next probe, with nothing written.
+    #[tokio::test]
+    async fn a_host_rolled_back_to_an_older_binary_is_scanned_by_the_leader_again() {
+        use crate::leader::LeaderWork;
+        use crate::testutil::{FakeHealth, FakeT3, serve};
+        let health = FakeHealth::start("david-tp").await;
+        health.set_scans(&[rocky_prism::SCAN_T3, rocky_prism::SCAN_APPROVALS]);
+        let now = chrono::Utc::now().timestamp();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = replica_with_host(dir.path(), &health.url, now).await;
+        let t3 = FakeT3::default();
+        t3.pending.lock().expect("pending").insert(
+            "thread-q".into(),
+            vec![(
+                "q-tp".into(),
+                serde_json::json!({
+                    "questions": [{"id": "reply", "header": "Reply", "question": "Continue?"}]
+                }),
+            )],
+        );
+        let cfg = Arc::new(
+            Config::parse(
+                &serde_json::json!({
+                    "cluster_machine": "david-tp",
+                    "machines": {"david-tp": {
+                        "t3_url": serve(t3.router()).await,
+                        "t3_token": "T3_ACCESS_TOKEN"
+                    }}
+                })
+                .to_string(),
+            )
+            .expect("config"),
+        );
+        let secrets: Secrets =
+            Arc::new(|name: &str| (name == "T3_ACCESS_TOKEN").then(|| "t3-token".to_string()));
+        let mut leader = LeaderWork::new(Arc::clone(&client), cfg, "worker".into(), secrets);
+        leader.now = Arc::new(move || now);
+        let http = reqwest::Client::new();
+        probe_hosts(&client, &http, "", NetbirdRoute::Node, now).await;
+        leader.tick_scans().await;
+        assert!(
+            client
+                .get_open_question("q-tp")
+                .await
+                .expect("read")
+                .is_none(),
+            "the host scans its own T3"
+        );
+        let hosts = client.hosts().await.expect("hosts");
+        health.set_scans(&[]);
+        probe_hosts(&client, &http, "", NetbirdRoute::Node, now + 30).await;
+        leader.tick_scans().await;
+        assert!(
+            client
+                .get_open_question("q-tp")
+                .await
+                .expect("read")
+                .is_some(),
+            "rolled back, its T3 is the leader's again"
+        );
+        assert_eq!(client.hosts().await.expect("hosts"), hosts);
+        drop(leader);
+        close_arc(client).await;
+    }
+
+    /// Review of PR #72, item 6: a host makes its credential's expiry
+    /// reminder on every scan while the leader is away. The pending push is
+    /// written once, with its first time; the scans after it write nothing.
+    #[tokio::test]
+    async fn an_expiry_reminder_during_an_outage_is_written_once() {
+        use crate::testutil::{FakeT3, serve};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = Arc::new(
+            PrismClient::open_or_create(dir.path().display().to_string(), None)
+                .await
+                .expect("open"),
+        );
+        publish_host_scans(&client).await;
+        let t3 = FakeT3::default();
+        let start = chrono::Utc::now().timestamp() / 86_400 * 86_400 + 3600;
+        let mut work = HostWork::new(
+            Arc::clone(&client),
+            "david-tp",
+            HostT3 {
+                origin: serve(t3.router()).await,
+                mcp_token: Some("t3-token".into()),
+                mcp_expires_at: Some(start + 86_400),
+                ..HostT3::default()
+            },
+        );
+        work.now = Arc::new(move || start);
+        work.scan().await;
+        let reminders = |pending: Vec<rocky_prism::Notification>| {
+            pending
+                .into_iter()
+                .filter(|n| n.key.contains("host-t3-expiry"))
+                .map(|n| n.time)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            reminders(client.pending_pushes().await.expect("pending")),
+            [start]
+        );
+        let settings = client.list_settings().await.expect("settings");
+        for at in [start + 30, start + 60, start + 90] {
+            work.now = Arc::new(move || at);
+            work.scan().await;
+        }
+        assert_eq!(client.list_settings().await.expect("settings"), settings);
+        drop(work);
+        close_arc(client).await;
+    }
+
     /// The host crashes after T3 launched the agent but before it recorded
-    /// the finish. Restarted, it runs the request again: T3 keys the launch
-    /// by the request, so the same thread comes back and there is one.
+    /// the finish. Restarted, it runs the request again on a new MCP
+    /// session, where T3's `clientRequestId` dedupes nothing: it finds the
+    /// first launch's thread by the request's marker and adopts it, so T3
+    /// takes one launch call and there is one thread.
     #[tokio::test]
     async fn a_host_that_crashes_between_launch_and_finish_ends_with_one_thread() {
         use crate::testutil::{FakeT3, serve};
@@ -2777,13 +3262,15 @@ mod tests {
         // Restarted at once: it acknowledged it less than the claim timeout
         // ago, so it may still be running; it waits.
         assert_eq!(work.run_held().await.expect("not yet"), 0);
-        // Past the claim timeout it runs it again, and T3 (the same
-        // session, the same key) hands back the same thread.
+        // Past the claim timeout it runs it again, on a new session, and
+        // adopts the thread the first launch started.
         let mut work = work;
         // (It acknowledged at requested_at + 1.)
         work.now = Arc::new(move || now + 1 + CLAIM_TIMEOUT_SECS + 1);
+        let sessions = t3.sessions.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(work.run_held().await.expect("again"), 1);
-        assert_eq!(t3.launches.lock().expect("launches").len(), 2);
+        assert!(t3.sessions.load(std::sync::atomic::Ordering::SeqCst) > sessions);
+        assert_eq!(t3.launch_calls(), 1);
         assert_eq!(t3.distinct_threads(), 1);
         let done = client
             .request_outcome(RequestTable::AgentRequests, "req-1")
@@ -2941,7 +3428,6 @@ mod tests {
         let entry = HostEntry {
             machine: work.machine.clone(),
             contact: "rocky://peer/test".into(),
-            scans_t3: true,
             runs_requests: true,
             ..Default::default()
         };
@@ -2953,6 +3439,9 @@ mod tests {
             )
             .await
             .expect("host registration");
+        // The writer's probe found it live, scanning its own T3.
+        client.note_host_probe(&work.machine, true, now);
+        client.note_host_scans(&work.machine, &[rocky_prism::SCAN_T3.into()]);
         for (question, machine) in [("q-1", "david-tp"), ("q-2", "david-mm")] {
             client
                 .upsert_open_question(&rocky_prism::QuestionRow {
@@ -3054,7 +3543,7 @@ mod tests {
             tests::{app_signature, mock_t3},
         };
         use crate::leader::LeaderWork;
-        use crate::testutil::{FakeHealth, FakeNtfy, FakeT3, serve};
+        use crate::testutil::{FakeNtfy, FakeT3, serve};
         use rocky_prism::{ACTION_FIX, AgentRow, AlertActionRequest, AlertFilter};
         use serde_json::json;
         use std::sync::atomic::{AtomicI64, Ordering};
@@ -3082,8 +3571,6 @@ mod tests {
         let start = chrono::Utc::now().timestamp();
         let clock = Arc::new(AtomicI64::new(start));
         let now: Clock = Arc::new(move || clock.load(Ordering::SeqCst));
-        let health_a = FakeHealth::start("david-mb").await;
-        let health_b = FakeHealth::start("david-tp").await;
 
         let mut a = HostWork::new(
             Arc::clone(&hosts[0].0),
@@ -3095,7 +3582,11 @@ mod tests {
             },
         );
         a.now = Arc::clone(&now);
-        a.health = health_a.url.clone();
+        // The hosts' own /health: it says what they scan once they do.
+        a.health = format!(
+            "{}/health",
+            serve(health_router(Arc::clone(&a.advertised))).await
+        );
         let mut b = HostWork::new(
             Arc::clone(&hosts[1].0),
             "david-tp",
@@ -3108,14 +3599,24 @@ mod tests {
             },
         );
         b.now = Arc::clone(&now);
-        b.health = health_b.url.clone();
+        b.health = format!(
+            "{}/health",
+            serve(health_router(Arc::clone(&b.advertised))).await
+        );
         a.register().await.unwrap();
         b.register().await.unwrap();
         wait_until("both registrations reach the worker", || async {
             worker.hosts().await.is_ok_and(|hosts| hosts.len() == 2)
         })
         .await;
-        probe_hosts(&worker, &reqwest::Client::new(), "", NetbirdRoute::Node, start).await;
+        probe_hosts(
+            &worker,
+            &reqwest::Client::new(),
+            "",
+            NetbirdRoute::Node,
+            start,
+        )
+        .await;
 
         let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
         let (public_key, _) = app_signature(&key, APPROVAL_NAMESPACE, b"");
@@ -3199,6 +3700,12 @@ mod tests {
 
         a.scan().await;
         b.scan().await;
+        // The leader and the writer (david-mb) learn from the hosts'
+        // /health what each scans itself.
+        let http = reqwest::Client::new();
+        probe_hosts(&worker, &http, "", NetbirdRoute::Node, start).await;
+        probe_hosts(&a.client, &http, "david-mb", NetbirdRoute::Node, start).await;
+        assert!(worker.host_scans("david-tp", rocky_prism::SCAN_APPROVALS));
         leader.tick_scans().await;
         assert!(
             worker
@@ -3337,9 +3844,12 @@ mod tests {
         assert_eq!(b.run_held().await.unwrap(), 0);
         assert_eq!(*b_client_api.decisions.lock().unwrap(), ["accept"]);
         assert_eq!(b_t3.responds.lock().unwrap().len(), 1);
+        // Raw launch calls: one per fix, none anywhere else.
+        assert_eq!(b_t3.launch_calls(), 3);
         assert_eq!(b_t3.distinct_threads(), 3);
-        assert_eq!(old_b_session.distinct_threads(), 0);
-        assert_eq!(worker_t3.distinct_threads(), 0);
+        assert_eq!(old_b_session.launch_calls(), 0);
+        assert_eq!(worker_t3.launch_calls(), 0);
+        assert_eq!(a_t3.launch_calls(), 0);
         b_client_api.gone.store(true, Ordering::SeqCst);
 
         for (table, id) in requests {
@@ -4509,7 +5019,7 @@ mod tests {
         assert_eq!(tp_work.run_held().await.expect("host"), 1);
         assert_eq!(tp.pending_pushes().await.expect("pending").len(), 1);
         // The phone never sees the acknowledgement: after the grace it runs
-        // it itself, into the same T3 with the same key.
+        // it itself, into the same T3, and finds the host's thread there.
         let direct = crate::direct::Direct::open(
             Arc::clone(&phone),
             "david-phone",
@@ -4520,7 +5030,9 @@ mod tests {
         .with_host_grace(Duration::from_millis(500));
         assert!(direct.agent_request("x1").await.expect("taken over"));
         drop(direct);
-        assert_eq!(t3.launches.lock().expect("launches").len(), 2);
+        // Taking over a host's claim, the phone looks for the host's launch
+        // first (its own T3 session would dedupe nothing) and adopts it.
+        assert_eq!(t3.launch_calls(), 1);
         assert_eq!(t3.distinct_threads(), 1);
         let on_phone = phone
             .request_outcome(RequestTable::AgentRequests, "x1")
