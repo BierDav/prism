@@ -173,6 +173,9 @@ internal object PhoneIndex {
     /** When the assistant last changed a contact: a read begun before that is stale when it ends. */
     @Volatile private var changedAt = 0L
 
+    /** A read's check and publication, and a change, one at a time (never the network read itself). */
+    private val publishing = Any()
+
     /** The owner's Google Contacts, starred ones first (GoogleContacts.kt), read now and kept. */
     private suspend fun readPeople(c: Context): List<Lookup.Person> {
         val started = System.currentTimeMillis()
@@ -181,9 +184,11 @@ internal object PhoneIndex {
         Log.i(TAG, "${list.size} Google contacts read in ${System.currentTimeMillis() - started}ms")
         // Begun before a change the assistant made: older than what is kept, so neither
         // kept nor written; the next refresh reads again (peopleChanged left it due).
-        if (changedAt >= started) return people?.first ?: list
-        people = list to System.currentTimeMillis()
-        GoogleContacts.keep(c, raw, System.currentTimeMillis())
+        synchronized(publishing) {
+            if (changedAt >= started) return people?.first ?: list
+            people = list to System.currentTimeMillis()
+            GoogleContacts.keep(c, raw, System.currentTimeMillis())
+        }
         return list
     }
 
@@ -197,10 +202,12 @@ internal object PhoneIndex {
 
     /** The assistant changed or added [changed] (as Google answered): in use at once, all read again soon. */
     fun peopleChanged(c: Context, changed: Lookup.Person?) {
-        changedAt = System.currentTimeMillis()
-        val now = people?.first.orEmpty()
-        val list = if (changed == null) now else listOf(changed).plus(now.filter { it.resource != changed.resource })
-        people = list to 0L
+        synchronized(publishing) {
+            changedAt = System.currentTimeMillis()
+            val now = people?.first.orEmpty()
+            val list = if (changed == null) now else listOf(changed).plus(now.filter { it.resource != changed.resource })
+            people = list to 0L
+        }
         refresh(c)
     }
 }

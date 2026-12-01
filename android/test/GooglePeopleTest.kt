@@ -73,6 +73,9 @@ internal fun googlePeopleChecks() {
     val two = Json.parseToJsonElement("""{"etag": "e", "phoneNumbers": [{"value": "+1 212 555 0100"}, {"value": "+1 312 555 0100"}]}""").jsonObject
     val one = GooglePeople.change(two, removePhone = "+1 212 555 0100")?.body?.get("phoneNumbers")?.jsonArray?.map { it.jsonObject["value"]!!.jsonPrimitive.content }
     check(one == listOf("+1 312 555 0100"), "removing a number keeps another with the same last digits: $one")
+    val ext = Json.parseToJsonElement("""{"etag": "e", "phoneNumbers": [{"value": "+43 1 234567 x42", "canonicalForm": "+431234567"}, {"value": "+43 1 234567 x43", "canonicalForm": "+431234567"}]}""").jsonObject
+    val left = GooglePeople.change(ext, removePhone = "+43 1 234567 x42")?.body?.get("phoneNumbers")?.jsonArray?.map { it.jsonObject["value"]!!.jsonPrimitive.content }
+    check(left == listOf("+43 1 234567 x43"), "an extension stays apart: $left")
     check(GooglePeople.sameNumber("+43 (0)660 1234567", "0660 1234567") && !GooglePeople.sameNumber("+43 660 1234567", "+43 660 12345678"), "whole numbers")
     check(GooglePeople.isId("c123") && !GooglePeople.isId("coach") && !GooglePeople.isId("c"), "a contact's ID, not a nickname")
     check("sources=READ_SOURCE_TYPE_CONTACT" in GooglePeople.connectionsUrl(null), "contacts only, not the profiles")

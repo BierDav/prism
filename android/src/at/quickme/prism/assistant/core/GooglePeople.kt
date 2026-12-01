@@ -150,7 +150,10 @@ object GooglePeople {
         // Numbers and addresses: removed, then added; the field goes in whole (empty too) when it changed.
         var numbers = values("phoneNumbers")
         removePhone?.trim()?.takeIf { it.isNotEmpty() }?.let { gone ->
-            numbers = numbers.filterNot { sameNumber(it.str("canonicalForm").ifEmpty { it.str("value") }, gone) }
+            // The number as written first (an extension stays apart), else Google's canonical form.
+            val asWritten = numbers.filter { sameNumber(it.str("value"), gone) }
+            val gone2 = asWritten.ifEmpty { numbers.filter { sameNumber(it.str("canonicalForm"), gone) } }
+            numbers = numbers.filterNot { it in gone2 }
         }
         addPhone?.trim()?.takeIf { it.isNotEmpty() }?.let { phone ->
             if (numbers.none { PhoneNumbers.same(it.str("value"), phone) }) numbers = numbers + buildJsonObject { put("value", phone) }
