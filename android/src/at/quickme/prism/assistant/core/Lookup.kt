@@ -165,20 +165,25 @@ object Lookup {
 
     /** A name's words without accents: "Dickbauer, Alexander" → [dickbauer, alexander], "Jürgen" → [jurgen]. */
     private fun plainWords(name: String): List<String> =
-        words(java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFD).replace(Regex("\\p{Mn}+"), ""))
+        words(java.text.Normalizer.normalize(name.replace("ß", "ss"), java.text.Normalizer.Form.NFD).replace(Regex("\\p{Mn}+"), ""))
+
+    /** Umlauts as they are written without them: "Jürgen" → "Juergen". */
+    private fun spelledOut(name: String) =
+        name.replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("Ä", "Ae").replace("Ö", "Oe").replace("Ü", "Ue")
 
     /**
      * Whether a room's name names [p]: its name or a nickname, in any order
      * and spelling of accents ("Dickbauer, Alexander" for "Alexander
-     * Dickbauer"), a letter off in a long word; a full name (two words or
+     * Dickbauer"); a full name (two words or
      * more) also with one word more in the room's (a middle name, "(FH)").
      */
     private fun names(p: Person, room: String): Boolean {
-        val r = plainWords(bare(room))
+        // Words match exactly, with the umlauts dropped ("Kohler" for "Köhler") or spelled out ("Juergen" for "Jürgen").
+        fun both(name: String) = plainWords(name).zip(plainWords(spelledOut(name)))
+        val r = both(bare(room))
         if (r.isEmpty()) return false
-        return (listOf(p.name) + p.nicknames).map(::plainWords).filter { it.isNotEmpty() }.any { n ->
-            val all = n.all { w -> r.any { sameName(it, w) } }
-            all && (r.size == n.size || (n.size >= 2 && r.size == n.size + 1))
+        return (listOf(p.name) + p.nicknames).map(::both).filter { it.isNotEmpty() }.any { n ->
+            n.all { w -> r.any { it.first == w.first || it.second == w.second } } && (r.size == n.size || (n.size >= 2 && r.size == n.size + 1))
         }
     }
 
@@ -192,7 +197,7 @@ object Lookup {
     fun chats(p: Person, rooms: List<Matrix.Room>, sendable: Boolean = true): List<Matrix.Room> {
         val tails = p.numbers.map { it.number.filter(Char::isDigit) }.filter { it.length >= 7 }.map { it.takeLast(9) }.toSet()
         return rooms.filter { r ->
-            val own = r.direct || r.members.size <= 1
+            val own = r.direct || r.members.size == 1
             val byNumber = r.members.any { m ->
                 val digits = Matrix.localpart(m).filter(Char::isDigit)
                 digits.length >= 7 && digits.takeLast(9) in tails

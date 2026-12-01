@@ -41,7 +41,9 @@ private val rooms = listOf(
     Matrix.Room("!alexteams:q.at", "Dickbauer, Alexander (Teams)", direct = true, encrypted = true, members = listOf("@tm_8c1f:q.at")),
     Matrix.Room("!juergen:q.at", "Juergen Kohler", direct = true, members = listOf("@j:q.at")),
     Matrix.Room("!lenafh:q.at", "Maier Lena FH", direct = true, members = listOf("@tm_99:q.at")),
-    Matrix.Room("!lenagroup:q.at", "Lena Maier Fanclub", members = listOf("@x:q.at", "@y:q.at")),
+    // Sliding sync names a named group's members (heroes) for none of them.
+    Matrix.Room("!lenagroup:q.at", "Lena Maier Fanclub", members = emptyList()),
+    Matrix.Room("!alexandra:q.at", "Alexandra Dickbauer", direct = true, members = listOf("@ad:q.at")),
 )
 
 private val agents = listOf(
@@ -70,7 +72,7 @@ internal fun lookupChecks() {
     check(Lookup.chats(alex, rooms).isEmpty(), "an encrypted chat can't be sent to")
     val alexChats = Lookup.chats(alex, rooms, sendable = false).map { it.id }
     check(alexChats == listOf("!alexsecret:q.at", "!alexteams:q.at"), "Alexander Dickbauer's encrypted chats, the Teams one as \"Dickbauer, Alexander\": $alexChats")
-    check(Lookup.chats(alex2, rooms, sendable = false).isEmpty(), "the other Alexander gets none of them")
+    check(Lookup.chats(alex2, rooms, sendable = false).isEmpty(), "the other Alexander gets none of them, nor Alexandra's chat")
     check(Lookup.chats(juergen, rooms).map { it.id } == listOf("!juergen:q.at"), "a name without its accents")
     check(Lookup.chats(lena, rooms).map { it.id } == listOf("!lenafh:q.at"), "a full name in any order with one word more, but no group named longer")
     check(Lookup.chats(mum, rooms).isEmpty(), "a national number in a group only: no chat")
