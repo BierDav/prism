@@ -286,9 +286,9 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
                 val rooms = PhoneIndex.rooms(c).orEmpty()
                 val text = found.groupBy { it.contactId }.values.joinToString("\n") { numbers ->
                     val person = Lookup.Person(numbers[0].name, numbers = numbers.map { Lookup.Number(it.number, it.label) })
-                    val chats = Lookup.chats(person, rooms)
+                    val chats = Lookup.chats(person, rooms, sendable = false)
                     person.name + ": " + numbers.joinToString(", ") { "${it.number} (${it.label})" } +
-                        if (chats.isEmpty()) "" else "; Matrix chats: " + chats.joinToString(", ") { "${it.id} (${Lookup.network(it)}, \"${it.name}\")" }
+                        if (chats.isEmpty()) "" else "; Matrix chats: " + chats.joinToString(", ", transform = Lookup::chatLabel)
                 }
                 return ToolOutput(text, ContactsCard(list))
             }
