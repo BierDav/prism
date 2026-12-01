@@ -400,7 +400,9 @@ The worker keeps the paths that outside callers use:
 - `POST /v1/placement/sync` and `GET /v1/placement/stream` (WebSocket):
   T3 hosts (machine token)
 - `POST /v1/events`, `GET /v1/ping`: `prism run` host check events and its
-  token check (machine token; 202 and plain-text errors, as in Go)
+  token check (machine token; 202 and plain-text errors, as in Go; 429 only
+  when nothing was written, which `prism` sends again, and 503 when part of
+  it may be written, which it doesn't)
 - `POST /v1/notify`: `prism notify` and `prism ring` (machine token;
   `{id, title, body, url, urgency}`, 202 with the event's id, plain-text
   errors, 429 past 30 an hour per machine): a `subscription_events` row with
@@ -890,20 +892,26 @@ point a server's outbound request elsewhere. Rollout order for APK uploads:
    lists), or a verified copy on every host that will serve phones (a
    release a pod stores is fetched through the workers' ingress, which is
    about to go). Check each package on every such host; a peer fetch is
-   answered only from the host's own disk, so 200 means the verified copy
-   is there:
+   answered only from the host's own disk. The check downloads that copy
+   and compares its SHA-256 with the release row's, so it passes only when
+   the host holds exactly the published APK, not merely some answer:
 
    ```sh
-   curl -fsS "http://<host>:7412/v1/android/release?package=<pkg>"   # its versionCode
-   curl -sS -o /dev/null -w '%{http_code}\n' -H 'x-prism-peer-fetch: 1' \
-     "http://<host>:7412/v1/android/release.apk?package=<pkg>&versionCode=<code>"
+   host=http://<host>:7412 pkg=<pkg>
+   rel=$(curl -fsS "$host/v1/android/release?package=$pkg")
+   code=$(printf '%s' "$rel" | jq -r .versionCode)
+   want=$(printf '%s' "$rel" | jq -r .sha256)
+   got=$(curl -fsS -H 'x-prism-peer-fetch: 1' \
+     "$host/v1/android/release.apk?package=$pkg&versionCode=$code" | shasum -a 256 | cut -d' ' -f1)
+   [ -n "$want" ] && [ "$got" = "$want" ] && echo "$pkg $code: ok" || echo "$pkg $code: MISSING or WRONG ($got)"
    ```
 
-   For a host that answers 404, download the APK through that host once
+   For a host that fails the check (a 404 makes `curl -f` fail, so `got`
+   is the hash of nothing), download the APK through that host once
    without the header (it fetches, verifies and keeps the copy) and check
    again, or publish the next version with `PRISM_HOST_APK_STORE=local`.
-   Scaling to zero before every check answers 200 leaves phones on that
-   channel without updates.
+   Scaling to zero before every check passes leaves phones on that channel
+   without updates.
 
 Fleet opens TCP 7412 on each dev host's NetBird interface and renders
 `/etc/prism/client.json`. During transition, include both `"url"` (used by older
@@ -933,8 +941,12 @@ timeout). A POST (`prism run`'s report, `prism notify`, a publication) is
 never sent again once it may have arrived: a timeout after sending is
 reported as an error, because behind the workers' ingress a resend can reach
 another pod, and the `Idempotency-Key` it carries is deduplicated only in one
-server's memory. Only 429 and 503, which say it was not taken, are retried.
-GET, PUT and DELETE are retried on the server that may have taken them.
+server's memory. Only 429 is retried: Prism answers it only before it
+writes anything (too many open events, or Rocky busy before the report's
+first write). A 503 or any other 5xx may follow a write (an `ok` report ends
+duplicate episodes in separate writes), so it is reported, never resent; a
+resend with the same `Idempotency-Key` gets that answer again. GET, PUT and
+DELETE are retried on the server that may have taken them, after a 5xx too.
 
 The legacy single `"url"` key still works. Set the dev hosts' T3
 `placementSource` to `http://127.0.0.1:7412` and keep its machine token. The

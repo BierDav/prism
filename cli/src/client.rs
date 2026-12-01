@@ -234,9 +234,12 @@ impl Client {
     /// notification, a publication) is never sent again once any byte of it
     /// may have arrived, `Idempotency-Key` or not: behind the workers'
     /// ingress a resend can reach another pod, whose replay cache never saw
-    /// the first, and older servers ignore the key. Only 429 and 503, which
-    /// say it was not taken, send it again. The key (`key`) is still sent:
-    /// a server that dedupes on it answers a stray duplicate from the first.
+    /// the first, and older servers ignore the key. Only 429, which Prism
+    /// answers before it writes anything, sends it again; a 503 or any other
+    /// 5xx may come after a write (an `ok` report that ended one duplicate
+    /// episode, then failed on the next), so it is the caller's error. The
+    /// key (`key`) is still sent: a server that dedupes on it answers a
+    /// stray duplicate from the first.
     fn send_to(
         &self,
         method: &str,
@@ -285,7 +288,7 @@ impl Client {
                             return Err(self.refusal(status, &data));
                         }
                         last = format!("Prism answered {status}");
-                        if !resendable && status != 429 && status != 503 {
+                        if !resendable && status != 429 {
                             return Err(format!("{last}; not sent again, it may have been taken"));
                         }
                     }

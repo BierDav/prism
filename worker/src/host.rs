@@ -3760,12 +3760,15 @@ mod tests {
 
     /// The snapshot key of the pooled model in [`idle_t3_report`].
     const IDLE_POOLED: &str = "agy-pooled/agy-pro/claude-opus-5-5";
+    /// The snapshot key of the pooled model without a reset.
+    const IDLE_NO_RESET: &str = "agy-pooled/agy-pro/gemini-3-pro";
 
-    /// An idle T3's placement report with a populated catalog: a pooled
-    /// model whose session this T3 reads at `pooled_used` (two T3s reading
+    /// An idle T3's placement report with a populated catalog: two pooled
+    /// models whose sessions this T3 reads at `pooled_used` (two T3s reading
     /// one account differently, 99% and 100%, is what flapped the apps'
-    /// usage snapshot) and a Claude model with its weekly reading, both
-    /// with reasoning options, resetting at fixed times after `start`.
+    /// usage snapshot), one resetting at a fixed time after `start` and one
+    /// without a reset (no floor holds it), and a Claude model with its
+    /// weekly reading, all with reasoning options.
     fn idle_t3_report(
         environment: &str,
         pooled_used: f64,
@@ -3801,6 +3804,21 @@ mod tests {
                     weekly: None,
                 },
                 rocky_prism::PlacementSyncModel {
+                    instance_id: "agy-pooled".into(),
+                    model: "agy-pro/gemini-3-pro".into(),
+                    label: "Gemini 3 Pro".into(),
+                    provider: "antigravity".into(),
+                    driver: "antigravity".into(),
+                    hidden: false,
+                    reasoning: reasoning.clone(),
+                    blocked: None,
+                    session: Some(rocky_prism::PlacementWindow {
+                        used_percent: pooled_used,
+                        resets_at: String::new(),
+                    }),
+                    weekly: None,
+                },
+                rocky_prism::PlacementSyncModel {
                     instance_id: "claudeAgent".into(),
                     model: "claude-david/claude-opus-5-5".into(),
                     label: "Claude Opus 5.5".into(),
@@ -3821,18 +3839,64 @@ mod tests {
         }
     }
 
-    /// The pooled model's session in `replica`'s usage snapshot.
-    async fn pooled_snapshot(replica: &PrismClient) -> Option<f64> {
+    /// The pooled models' sessions in `replica`'s usage snapshot, with and
+    /// without a reset, when it has both.
+    async fn pooled_snapshot(replica: &PrismClient) -> Option<(f64, f64)> {
+        let snapshot = replica.usage_snapshot().await.ok().flatten()?;
+        let used = |key: &str| {
+            snapshot
+                .models
+                .get(key)?
+                .session
+                .as_ref()
+                .map(|w| w.used_percent)
+        };
+        Some((used(IDLE_POOLED)?, used(IDLE_NO_RESET)?))
+    }
+
+    /// How every replica ranks the pooled models for a T3 with `report`:
+    /// (state, session percent) of the first entry of each profile.
+    async fn pooled_ranks(
+        replica: &PrismClient,
+        machine: &str,
+        report: &rocky_prism::PlacementSyncRequest,
+        at: i64,
+    ) -> Vec<(String, Option<f64>)> {
         replica
-            .usage_snapshot()
+            .sync_placement(machine.to_string(), report.clone(), at)
             .await
-            .ok()
-            .flatten()?
-            .models
-            .get(IDLE_POOLED)?
-            .session
-            .as_ref()
-            .map(|w| w.used_percent)
+            .expect("placement")
+            .profiles
+            .iter()
+            .filter_map(|p| p.ranked.first())
+            .map(|e| (e.state.clone(), e.session.as_ref().map(|w| w.used_percent)))
+            .collect()
+    }
+
+    /// A profile per pooled model of [`idle_t3_report`], on `replica`.
+    async fn put_pooled_profiles(replica: &PrismClient, at: i64) {
+        for (id, model) in [
+            ("pooled", "agy-pro/claude-opus-5-5"),
+            ("pooled-no-reset", "agy-pro/gemini-3-pro"),
+        ] {
+            replica
+                .put_placement_profile(
+                    id.into(),
+                    rocky_prism::PutPlacementProfileRequest {
+                        label: id.into(),
+                        entries: vec![rocky_prism::PutPlacementEntryInput {
+                            instance_id: "agy-pooled".into(),
+                            model: model.into(),
+                            reasoning: String::new(),
+                            enabled: true,
+                            session_share_of_weekly: None,
+                        }],
+                    },
+                    at,
+                )
+                .await
+                .expect("profile");
+        }
     }
 
     /// Blocker B1 of the second review: an idle mesh (pod 0 leading and
@@ -3884,10 +3948,16 @@ mod tests {
         pod0.mark_leader("prism-worker-0", now())
             .await
             .expect("mark");
+        // Pod 0 leads: it alone writes the apps' usage snapshot.
+        pod0.set_usage_writer(true);
+        put_pooled_profiles(&pod0, now()).await;
         for r in &all_replicas {
             wait_until("every replica has the mesh", || async {
                 r.hosts().await.is_ok_and(|h| h.len() == machines.len())
                     && r.leader_mark().await.ok().flatten().is_some()
+                    && r.placement_view(String::new(), now())
+                        .await
+                        .is_ok_and(|v| v.profiles.len() >= 2)
             })
             .await;
         }
@@ -3899,12 +3969,18 @@ mod tests {
             .chain(machines.iter().map(|m| dir.path().join(m)))
             .collect();
         let start = now();
-        // Two idle T3s with populated catalogs report every step, reading
-        // one pooled account differently (re-review finding 1): david-mb's
-        // at 99% to its own replica, david-tp's at 100% to its own. Once
-        // the worse reading is in every replica's usage snapshot, neither
-        // writes it again.
+        // Three idle T3s with populated catalogs report every step, reading
+        // the pooled accounts differently (re-review findings 1 and 2):
+        // the cluster's own (david-server) at 100% to the leader, david-mb's
+        // at 99% to its own replica, david-tp's at 100% to its own. Only the
+        // leader writes the snapshot; the hosts' replicas read it (mirrored
+        // by Rocky) and write nothing, with or without a reset.
         let t3_reports = [
+            (
+                Arc::clone(&pod0),
+                "david-server",
+                idle_t3_report("env-server", 100.0, start),
+            ),
             (
                 Arc::clone(&hosts[0].0),
                 "david-mb",
@@ -3916,25 +3992,19 @@ mod tests {
                 idle_t3_report("env-tp", 100.0, start),
             ),
         ];
-        // david-tp's worse reading first, everywhere; then david-mb's, which
-        // its replica's snapshot already holds above.
-        let (tp_replica, tp_machine, tp_report) = &t3_reports[1];
-        tp_replica
-            .sync_placement(tp_machine.to_string(), tp_report.clone(), start)
-            .await
-            .expect("seed placement");
+        for (replica, machine, report) in &t3_reports {
+            replica
+                .sync_placement(machine.to_string(), report.clone(), start)
+                .await
+                .expect("seed placement");
+        }
         for r in &all_replicas {
-            wait_until("every replica has the worse reading", || async {
-                pooled_snapshot(r).await == Some(100.0)
+            wait_until("every replica has the leader's snapshot", || async {
+                pooled_snapshot(r).await == Some((100.0, 100.0))
             })
             .await;
         }
-        let (mb_replica, mb_machine, mb_report) = &t3_reports[0];
-        mb_replica
-            .sync_placement(mb_machine.to_string(), mb_report.clone(), start)
-            .await
-            .expect("seed placement");
-        assert_eq!(pooled_snapshot(mb_replica).await, Some(100.0));
+        let snapshot_before = pod0.usage_snapshot().await.expect("snapshot");
         let (mut before, mut settings_before) = (Vec::new(), Vec::new());
         // A warm-up round (i = 0) of everything, then one hour, a step every
         // 30 s.
@@ -3949,11 +4019,14 @@ mod tests {
             pod0.mark_leader("prism-worker-0", at).await.expect("mark");
             lead_hosts(&pod0, at).await;
             pusher.deliver_pending(&pod0, at).await.expect("pushes");
+            // Every replica ranks both pooled accounts alike: exhausted.
             for (replica, machine, report) in &t3_reports {
-                replica
-                    .sync_placement(machine.to_string(), report.clone(), at)
-                    .await
-                    .expect("placement");
+                assert_eq!(
+                    pooled_ranks(replica, machine, report, at).await,
+                    vec![("exhausted".to_string(), Some(100.0)); 2],
+                    "{machine} at +{}s",
+                    at - start
+                );
             }
             // Each host.
             for (work, known) in works.iter().zip(known.iter_mut()) {
@@ -3999,7 +4072,13 @@ mod tests {
             settings_before,
             "an idle mesh writes no settings"
         );
-        assert_eq!(pooled_snapshot(&pod0).await, Some(100.0));
+        for r in &all_replicas {
+            assert_eq!(
+                r.usage_snapshot().await.expect("snapshot"),
+                snapshot_before,
+                "no replica rewrote the usage snapshot"
+            );
+        }
         // The measure isn't blind: one registration change (a new health
         // URL) shows in pod 0's history.
         works[0].health = "http://100.64.0.9:7412/health".into();
@@ -4245,12 +4324,20 @@ mod tests {
         // repeats its identical MCP and client session registrations every
         // 15 seconds: seed them once before measuring so only repeats run
         // during IDLE_WINDOW. david-tp's T3 reports to its own replica too,
-        // reading the pooled account at 100% where david-mb's reads 99%
-        // (re-review finding 1).
+        // reading the pooled accounts at 100% where david-mb's reads 99%,
+        // and the cluster's own T3 (david-server) to the leader at 100%
+        // (re-review findings 1 and 2). Pod 0 leads, so it alone writes the
+        // apps' usage snapshot.
+        pod0.set_usage_writer(true);
+        put_pooled_profiles(&pod0, now()).await;
         let t3_host = Arc::clone(&hosts[0].0);
         let t3_placement = idle_t3_report("env-mb", 99.0, start);
         let tp_host = Arc::clone(&hosts[1].0);
         let tp_placement = idle_t3_report("env-tp", 100.0, start);
+        let server_placement = idle_t3_report("env-server", 100.0, start);
+        pod0.sync_placement("david-server".into(), server_placement.clone(), now())
+            .await
+            .expect("seed placement");
         let t3_mcp_origin = host_t3_url.clone();
         let t3_mcp_session = move |paired_at| rocky_prism::T3SessionRow {
             machine: "david-mb".into(),
@@ -4291,6 +4378,7 @@ mod tests {
         tasks.push(tokio::spawn({
             let t3_host = Arc::clone(&t3_host);
             let tp_host = Arc::clone(&tp_host);
+            let pod0 = Arc::clone(&pod0);
             let now = Arc::clone(&now);
             let t3_repeats = Arc::clone(&t3_repeats);
             async move {
@@ -4299,6 +4387,9 @@ mod tests {
                 loop {
                     tick.tick().await;
                     let at = now();
+                    pod0.sync_placement("david-server".into(), server_placement.clone(), at)
+                        .await
+                        .expect("repeat placement");
                     t3_host
                         .sync_placement("david-mb".into(), t3_placement.clone(), at)
                         .await
@@ -4319,11 +4410,11 @@ mod tests {
                 }
             }
         }));
-        // The worse reading settles (USAGE_STATE_SETTLE_SECS) and reaches
-        // every replica's usage snapshot; let the replicas sync, then measure.
+        // The leader's snapshot reaches every replica; let the replicas
+        // sync, then measure.
         for r in [&pod0, &t3_host, &tp_host] {
-            wait_until("every replica has the worse reading", || async {
-                pooled_snapshot(r).await == Some(100.0)
+            wait_until("every replica has the leader's snapshot", || async {
+                pooled_snapshot(r).await == Some((100.0, 100.0))
             })
             .await;
         }
@@ -4335,6 +4426,7 @@ mod tests {
         let before: Vec<i64> = dirs.iter().map(|d| retained_bytes(d)).collect();
         let rows_before = table_rows(&dirs[0]);
         let settings_before = pod0.list_settings().await.expect("settings");
+        let snapshot_before = pod0.usage_snapshot().await.expect("snapshot");
         let alert_before = alert().await.expect("alert");
         let posts_before = ntfy.posts.lock().expect("posts").len();
         let activity = || {
@@ -4403,6 +4495,27 @@ mod tests {
             pod0.list_settings().await.expect("settings"),
             settings_before
         );
+        // No replica rewrote the usage snapshot, and all rank the pooled
+        // accounts alike, with and without a reset.
+        let server_placement = idle_t3_report("env-server", 100.0, start);
+        let t3_placement = idle_t3_report("env-mb", 99.0, start);
+        let tp_placement = idle_t3_report("env-tp", 100.0, start);
+        for (replica, machine, report) in [
+            (&pod0, "david-server", &server_placement),
+            (&t3_host, "david-mb", &t3_placement),
+            (&tp_host, "david-tp", &tp_placement),
+        ] {
+            assert_eq!(
+                replica.usage_snapshot().await.expect("snapshot"),
+                snapshot_before,
+                "{machine}'s replica rewrote the usage snapshot"
+            );
+            assert_eq!(
+                pooled_ranks(replica, machine, report, now()).await,
+                vec![("exhausted".to_string(), Some(100.0)); 2],
+                "{machine}"
+            );
+        }
         assert_eq!(ntfy.posts.lock().expect("posts").len(), posts_before);
         assert_eq!(pod0.hosts().await.expect("hosts").len(), machines.len() + 1);
         assert_eq!(

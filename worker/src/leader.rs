@@ -392,15 +392,20 @@ impl LeaderWork {
     }
 
     /// Works while `leading` is true; stops at once when it turns false.
+    /// Only while it leads does this worker write the apps' usage snapshot
+    /// (`PrismClient::set_usage_writer`): one writer, never two in turn.
     pub async fn run_while_leading(self, mut leading: watch::Receiver<bool>) {
         loop {
             if leading.wait_for(|l| *l).await.is_err() {
+                self.client.set_usage_writer(false);
                 return;
             }
+            self.client.set_usage_writer(true);
             tokio::select! {
                 _ = self.lead() => {}
                 _ = leading.wait_for(|l| !*l) => {}
             }
+            self.client.set_usage_writer(false);
         }
     }
 

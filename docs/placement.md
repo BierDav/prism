@@ -99,12 +99,20 @@ in Rocky's history, which Prism can't compact yet. Instead:
   ClickHouse read them in the last 20 minutes. Any other model (pooled
   names like `agy-pro`, `jetbrains`, `gh`), and any account ClickHouse
   doesn't have fresh, ranks with the hosts' readings: the worst of this
-  host's and every other host's reading from the last 20 minutes on that
-  server (the later window by its reset, then the higher percent), so it
-  reads the same whichever host synced last.
-  An older ClickHouse reading (up to a week back) still counts as a floor
-  until its window resets: usage only grows until then, and a host may
-  report nothing or 0% for an account the gateway stopped reading.
+  host's, every other host's reading from the last 20 minutes on that
+  server, and the leader's `placement_usage` snapshot, so it reads the same
+  whichever host synced last and on every server with the same snapshot.
+  "Worst" compares the raw resets first: a reading with a known reset ahead
+  beats one without, and of two resets more than 10 minutes apart the later
+  window wins, even at 0% (a window that reset early); within one window the
+  higher percent wins. Only then is a window whose reset passed read as 0%.
+  An older ClickHouse reading (up to a week back) or a snapshot window still
+  counts as a floor until its window resets, and only while it is at most
+  twice its window old (10 hours for a session, 2 weeks for a week): usage
+  only grows until then, and a host may report nothing or 0% for an account
+  the gateway stopped reading. A snapshot window without a reset counts on
+  the other servers for that long too, never on the leader, which wrote it
+  from its own readings and must be able to lower it.
 - An account whose latest status in ClickHouse (last 30 minutes) is
   `disabled`, an account the gateway turned off (an offline or signed-out
   login), is `unavailable` ("Skipped: the gateway turned its account off."),
@@ -112,14 +120,16 @@ in Rocky's history, which Prism can't compact yet. Instead:
 - Burn-rate samples live in each worker's memory (45 minutes of them),
   not in Rocky.
 - The apps rank from the `placement_usage` setting: the readings and burn
-  rates the workers ranked with last, in whole percents, and `blocked` for a
-  model whose account the gateway turned off. A window in it is a floor
-  until its reset: a server whose hosts read an account lower doesn't write
-  another server's worse reading back down, so two servers never take
-  turns. A server rewrites it when it changed, at most every 5 minutes
-  unless a window ran out or came back or an account was turned off or on,
-  and that only once the new state held on that server for a minute: a
-  reading that flips across 100% waits for the 5 minutes.
+  rates the leader ranked with last, in whole percents, and `blocked` for a
+  model whose account the gateway turned off. Only the leader writes it
+  (the worker holding the Kubernetes Lease); the other workers and every
+  `prism host` only read it, so servers whose hosts read an account
+  differently never take turns rewriting it. The leader writes from the
+  syncs it takes itself (readings other servers take stay on them). A window
+  in it is a floor until its reset. The leader rewrites it when it changed,
+  at most every 5 minutes unless a window ran out or came back or an account
+  was turned off or on, and that only once the new state held on the leader
+  for a minute: a reading that flips across 100% waits for the 5 minutes.
 
 ### Temporary account limits
 

@@ -307,8 +307,10 @@ pub async fn dedupe_replays(
         })
         .await
         .clone();
-    // Not taken (try again, too many): the next resend runs it again.
-    if answered.status.is_server_error() || answered.status == StatusCode::TOO_MANY_REQUESTS {
+    // Not taken (429: Prism answers it only before writing anything): the
+    // next resend runs it again. A 5xx may come after a write, so a resend
+    // gets that answer again rather than running twice.
+    if answered.status == StatusCode::TOO_MANY_REQUESTS {
         let mut map = replays
             .0
             .lock()
@@ -592,14 +594,30 @@ async fn post_event(State(state): State<AppState>, headers: HeaderMap, body: Byt
         )
             .into_response(),
         Err(HostEventError::Invalid(msg)) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        // 429 only when nothing was written: the CLI sends it again on 429
+        // and on nothing else.
         Err(HostEventError::TooManyEvents) => (
             StatusCode::TOO_MANY_REQUESTS,
             "too many open events for this machine",
         )
             .into_response(),
+        Err(HostEventError::NotTaken(err)) => {
+            eprintln!("prism-worker: event report not taken: {err}");
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "busy, nothing recorded; try again",
+            )
+                .into_response()
+        }
+        // Something of it may be written (an `ok` report ends duplicate
+        // episodes in separate writes): not to be sent again.
         Err(err) => {
             eprintln!("prism-worker: event report failed: {err}");
-            (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response()
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "failed; it may be partly recorded",
+            )
+                .into_response()
         }
     }
 }
@@ -862,13 +880,14 @@ mod tests {
 
     /// A POST resent with its `Idempotency-Key` gets the first answer and
     /// runs once, even while the first still runs; another caller's key, a
-    /// request without one, and a resend after 503 run again.
+    /// request without one, and a resend after 429 run again. A 503 may
+    /// follow a write, so a resend after it gets the 503 again.
     #[tokio::test]
     async fn a_resent_post_with_its_key_runs_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let runs = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&runs);
-        let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_next = Arc::new(std::sync::atomic::AtomicU16::new(0));
         let failing = Arc::clone(&fail_next);
         let app = Router::new()
             .route(
@@ -879,8 +898,12 @@ mod tests {
                     async move {
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                         let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
-                        if failing.swap(false, Ordering::SeqCst) {
-                            return (StatusCode::SERVICE_UNAVAILABLE, "try again".to_string());
+                        match failing.swap(0, Ordering::SeqCst) {
+                            429 => return (StatusCode::TOO_MANY_REQUESTS, "busy".to_string()),
+                            503 => {
+                                return (StatusCode::SERVICE_UNAVAILABLE, "failed".to_string());
+                            }
+                            _ => {}
                         }
                         (StatusCode::ACCEPTED, format!("{{\"run\":{n}}}"))
                     }
@@ -920,16 +943,27 @@ mod tests {
             "another caller"
         );
         assert_eq!(send("Bearer m1", None).await.1, r#"{"run":3}"#, "no key");
-        fail_next.store(true, Ordering::SeqCst);
+        fail_next.store(429, Ordering::SeqCst);
         assert_eq!(
             send("Bearer m1", Some("k2")).await.0,
-            StatusCode::SERVICE_UNAVAILABLE
+            StatusCode::TOO_MANY_REQUESTS
         );
         assert_eq!(
             send("Bearer m1", Some("k2")).await,
             (StatusCode::ACCEPTED, r#"{"run":5}"#.into()),
             "not taken the first time: run again"
         );
+        fail_next.store(503, Ordering::SeqCst);
+        assert_eq!(
+            send("Bearer m1", Some("k3")).await,
+            (StatusCode::SERVICE_UNAVAILABLE, "failed".into())
+        );
+        assert_eq!(
+            send("Bearer m1", Some("k3")).await,
+            (StatusCode::SERVICE_UNAVAILABLE, "failed".into()),
+            "it may have written: the same answer, not a second run"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 6);
     }
 
     #[tokio::test]

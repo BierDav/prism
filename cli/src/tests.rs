@@ -446,6 +446,64 @@ fn a_refused_post_fails_over_once() {
     assert_eq!(backup_seen.lock().unwrap().len(), 1);
 }
 
+/// Re-review finding 1 (third round): a 503 may come after a write (an `ok`
+/// report that ended one duplicate episode, then failed on the next), so a
+/// POST answered 503 (or any 5xx) is sent exactly once. Only 429, which
+/// Prism answers before it writes anything, sends it again, and only to the
+/// server that answered.
+#[test]
+fn a_post_is_resent_only_after_a_429() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("client.json");
+    let e = env(vec![
+        ("PRISM_CLIENT_CONFIG", config.display().to_string()),
+        ("PRISM_TOKEN", TOKEN.into()),
+    ]);
+    let (backup, backup_seen) = serve(Arc::new(events));
+    let report = EventReport {
+        check: "backup".into(),
+        status: "ok".into(),
+        ..Default::default()
+    };
+    for status in [500, 502, 503, 504] {
+        let (first, seen) = serve(Arc::new(move |_: &Seen| (status, "try again".into())));
+        std::fs::write(&config, json!({"urls": [first, backup]}).to_string()).unwrap();
+        let mut client = Client::from_env(&e).unwrap();
+        client.retry = vec![Duration::ZERO, Duration::ZERO];
+        let err = client.report(&report).unwrap_err();
+        assert_eq!(
+            err,
+            format!("Prism answered {status}; not sent again, it may have been taken")
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "{status}: exactly one POST");
+        let err = client
+            .notify(&json!({"id": "n-1", "title": "t"}))
+            .unwrap_err();
+        assert!(err.contains("not sent again"), "{status}: {err}");
+        assert_eq!(seen.lock().unwrap().len(), 2, "{status}: one notify POST");
+    }
+    assert!(backup_seen.lock().unwrap().is_empty());
+
+    // 429 twice, then taken: three POSTs, all to the first URL.
+    let calls = Arc::new(Mutex::new(0));
+    let counter = Arc::clone(&calls);
+    let (first, seen) = serve(Arc::new(move |req: &Seen| {
+        let mut n = counter.lock().unwrap();
+        *n += 1;
+        if *n < 3 {
+            (429, "too many".into())
+        } else {
+            events(req)
+        }
+    }));
+    std::fs::write(&config, json!({"urls": [first, backup]}).to_string()).unwrap();
+    let mut client = Client::from_env(&e).unwrap();
+    client.retry = vec![Duration::ZERO, Duration::ZERO];
+    assert!(client.report(&report).is_ok());
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    assert!(backup_seen.lock().unwrap().is_empty());
+}
+
 /// Review finding 2: a redirect to a port nothing listens on. Followed, it
 /// failed to connect and the report went to every URL. It is not followed
 /// now: one POST, answered as a refusal.
@@ -556,7 +614,7 @@ fn pair_sends_the_link_once_with_the_admin_token() {
     // Never twice, even when the worker fails.
     assert_eq!(
         pair_command(&s(&["david-mb"]), "boom".as_bytes(), &e),
-        Err("Prism answered 503".into())
+        Err("Prism answered 503; not sent again, it may have been taken".into())
     );
     assert_eq!(seen.lock().unwrap().len(), 3);
     for bad in ["", "  \n", "a\nb"] {
