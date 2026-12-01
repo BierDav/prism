@@ -21,7 +21,7 @@ import IOKit
 final class PresenceMonitor {
     /// rocky-prism's PRESENCE_IDLE_SECS and PRESENCE_HEARTBEAT_SECS.
     static let idleSeconds: TimeInterval = 60
-    static let heartbeatSeconds: TimeInterval = 30
+    static let heartbeatSeconds: TimeInterval = 600
     /// How often idle time and the lid are read.
     private static let pollSeconds: TimeInterval = 3
 

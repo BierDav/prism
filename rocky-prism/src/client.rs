@@ -2516,8 +2516,10 @@ impl PrismClient {
     }
 
     /// Stores `(move id, state)` acknowledgements for `machine`, at most
-    /// [`MOVE_ACKS_PER_WRITE`] per transaction. A write that fails leaves the
-    /// earlier ones stored; the retry skips them ([`Self::new_move_acks`]).
+    /// [`MOVE_ACKS_PER_WRITE`] per transaction, and marks the acknowledged
+    /// `instructions` rows done in separate single-table transactions. A write
+    /// that fails leaves the earlier ones stored; the retry skips them
+    /// ([`Self::new_move_acks`]).
     async fn write_move_acks(
         &self,
         machine: &str,
@@ -2526,17 +2528,80 @@ impl PrismClient {
     ) -> Result<(), PrismError> {
         for chunk in acks.chunks(MOVE_ACKS_PER_WRITE) {
             let chunk = chunk.to_vec();
-            let machine = machine.to_string();
+            let machine_w = machine.to_string();
             self.db
                 .write(async move |tx| {
                     for (id, state) in chunk {
                         let aid = tx.next_id("move_acks").await?;
                         tx.execute(
                             "INSERT INTO move_acks (id, instruction_id, host, state, at) VALUES (?, ?, ?, ?, ?)",
-                            params![aid, id, machine.clone(), state, now_unix],
+                            params![aid, id, machine_w.clone(), state, now_unix],
                         )
                         .await?;
                     }
+                    Ok::<_, PrismError>(())
+                })
+                .await?;
+        }
+        for chunk in acks.chunks(MOVE_ACKS_PER_WRITE) {
+            let chunk = chunk.to_vec();
+            let machine_w = machine.to_string();
+            self.db
+                .write(async move |tx| {
+                    for (id, state) in chunk {
+                        tx.execute(
+                            "UPDATE instructions SET state = ?, done_at = ? WHERE instruction_id = ? AND host = ? AND done_at IS NULL",
+                            params![state, now_unix, id, machine_w.clone()],
+                        )
+                        .await?;
+                    }
+                    Ok::<_, PrismError>(())
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Removes acknowledged `instructions` and `move_acks` older than `before`,
+    /// writing nothing when there is nothing to prune.
+    pub async fn prune_done_instructions(&self, before: i64) -> Result<(), PrismError> {
+        let mut rows = self
+            .db
+            .query(
+                "SELECT id FROM instructions WHERE done_at IS NOT NULL AND done_at < ? LIMIT 1",
+                params![before],
+            )
+            .await
+            .map_err(storage_err)?;
+        let has_done = rows.next().await.map_err(storage_err)?.is_some();
+        drop(rows);
+        if has_done {
+            self.db
+                .write(async move |tx| {
+                    tx.execute(
+                        "DELETE FROM instructions WHERE done_at IS NOT NULL AND done_at < ?",
+                        params![before],
+                    )
+                    .await?;
+                    Ok::<_, PrismError>(())
+                })
+                .await?;
+        }
+        let mut rows = self
+            .db
+            .query(
+                "SELECT id FROM move_acks WHERE at < ? LIMIT 1",
+                params![before],
+            )
+            .await
+            .map_err(storage_err)?;
+        let has_acks = rows.next().await.map_err(storage_err)?.is_some();
+        drop(rows);
+        if has_acks {
+            self.db
+                .write(async move |tx| {
+                    tx.execute("DELETE FROM move_acks WHERE at < ?", params![before])
+                        .await?;
                     Ok::<_, PrismError>(())
                 })
                 .await?;

@@ -328,6 +328,13 @@ impl LeaderWork {
         if let Err(err) = crate::threads::prune_thread_finishes(&self.client, now).await {
             eprintln!("prism-worker: pruning finished threads failed: {err}");
         }
+        if let Err(err) = self
+            .client
+            .prune_done_instructions(now - 24 * 60 * 60)
+            .await
+        {
+            eprintln!("prism-worker: pruning done instructions failed: {err}");
+        }
         if let Err(err) = crate::approvals::scan_approvals(&self.client, &self.pusher, now).await {
             eprintln!("prism-worker: approval scanner failed: {err}");
         }
