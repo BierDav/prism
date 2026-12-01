@@ -860,42 +860,100 @@ impl PrismClient {
             })
             .collect::<Result<_, PrismError>>()?;
         let stored = self.stored_report(&machine).await?;
-        let same_threads = stored.as_ref().filter(|s| {
-            s.environment_id == req.environment_id && same_threads(&s.threads, &threads)
-        });
-        let changed_models = same_threads.filter(|s| s.models_json != models_json);
-        let refresh = same_threads.filter(|s| now_unix - s.seen_at >= HOST_SEEN_REFRESH_SECS);
-        if same_threads.is_none() || changed_models.is_some() || refresh.is_some() {
+        let threads_changed = stored
+            .as_ref()
+            .is_none_or(|s| !same_threads(&s.threads, &threads));
+
+        // 1a. `hosts` in its own single-table transaction (never multi-table with
+        // `threads`, so Rocky emits no cross-table outcome frames). `models_json`
+        // is only written on initial insert or when the catalog / environment
+        // actually changes, never on a thread change or `seen_at` refresh.
+        let report_id: String = match &stored {
+            None => {
+                let machine_w = machine.clone();
+                let env_id_w = req.environment_id.clone();
+                let models_w = models_json.clone();
+                self.db
+                    .write(async move |tx| {
+                        tx.execute("DELETE FROM hosts WHERE name = ?", params![machine_w.clone()])
+                            .await
+                            .map_err(storage_err)?;
+                        let hid = tx.next_id("hosts").await.map_err(storage_err)?;
+                        let report = hid.to_string();
+                        tx.execute(
+                            "INSERT INTO hosts (id, name, seen_at, environment_id, models_json) VALUES (?, ?, ?, ?, ?)",
+                            params![hid, machine_w, now_unix, env_id_w, models_w],
+                        )
+                        .await
+                        .map_err(storage_err)?;
+                        Ok::<String, PrismError>(report)
+                    })
+                    .await?
+            }
+            Some(s) => {
+                let report = hex_string(&id_bytes(&s.id));
+                if s.environment_id != req.environment_id || s.models_json != models_json {
+                    let id = s.id.clone();
+                    let env_id_w = req.environment_id.clone();
+                    let models_w = models_json.clone();
+                    self.db
+                        .write(async move |tx| {
+                            tx.execute(
+                                "UPDATE hosts SET seen_at = ?, environment_id = ?, models_json = ? WHERE id = ?",
+                                params![now_unix, env_id_w, models_w, id],
+                            )
+                            .await?;
+                            Ok::<_, PrismError>(())
+                        })
+                        .await?;
+                } else if now_unix - s.seen_at >= HOST_SEEN_REFRESH_SECS {
+                    let id = s.id.clone();
+                    self.db
+                        .write(async move |tx| {
+                            tx.execute(
+                                "UPDATE hosts SET seen_at = ? WHERE id = ?",
+                                params![now_unix, id],
+                            )
+                            .await?;
+                            Ok::<_, PrismError>(())
+                        })
+                        .await?;
+                }
+                report
+            }
+        };
+
+        // 1b. `threads` in its own single-table transaction, only when the set
+        // of running threads actually changed.
+        if threads_changed {
             let machine_w = machine.clone();
-            let env_id_w = req.environment_id.clone();
-            let write_full = same_threads.is_none();
-            let changed_id = changed_models.map(|s| s.id.clone());
-            let refresh_id = refresh.map(|s| s.id.clone());
             self.db
                 .write(async move |tx| {
-                    if write_full {
-                        write_report_tx(
-                            tx,
-                            &machine_w,
-                            &env_id_w,
-                            &models_json,
-                            &threads,
-                            now_unix,
-                        )
-                        .await?;
-                    } else if let Some(id) = changed_id {
-                        // Usage and catalog changes don't invalidate the thread snapshot.
+                    tx.execute(
+                        "DELETE FROM threads WHERE host = ?",
+                        params![machine_w.clone()],
+                    )
+                    .await
+                    .map_err(storage_err)?;
+                    for thread in threads {
+                        let tid = tx.next_id("threads").await.map_err(storage_err)?;
                         tx.execute(
-                            "UPDATE hosts SET seen_at = ?, models_json = ? WHERE id = ?",
-                            params![now_unix, models_json, id],
+                            "INSERT INTO threads (id, host, thread_id, title, profile, selection_json, model, running, updated_at, report) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            params![
+                                tid,
+                                machine_w.clone(),
+                                thread.thread_id,
+                                thread.title,
+                                thread.profile,
+                                thread.selection_json,
+                                thread.model,
+                                thread.running,
+                                now_unix,
+                                report_id.clone(),
+                            ],
                         )
-                        .await?;
-                    } else if let Some(id) = refresh_id {
-                        tx.execute(
-                            "UPDATE hosts SET seen_at = ? WHERE id = ?",
-                            params![now_unix, id],
-                        )
-                        .await?;
+                        .await
+                        .map_err(storage_err)?;
                     }
                     Ok::<_, PrismError>(())
                 })
@@ -904,63 +962,6 @@ impl PrismClient {
         self.after_report(machine, req, now_unix, now_time, usage, true)
             .await
     }
-}
-
-/// Replaces this host's `hosts` row and its `threads` rows.
-async fn write_report_tx(
-    tx: &mut rocky_sdk::Transaction,
-    machine: &str,
-    environment_id: &str,
-    models_json: &str,
-    threads: &[StoredThread],
-    now_unix: i64,
-) -> Result<(), PrismError> {
-    let machine = machine.to_string();
-    let models_json = models_json.to_string();
-    tx.execute("DELETE FROM hosts WHERE name = ?", params![machine.clone()])
-        .await
-        .map_err(storage_err)?;
-    let hid = tx.next_id("hosts").await.map_err(storage_err)?;
-    let report = hid.to_string();
-    tx.execute(
-        "INSERT INTO hosts (id, name, seen_at, environment_id, models_json) VALUES (?, ?, ?, ?, ?)",
-        params![
-            hid,
-            machine.clone(),
-            now_unix,
-            environment_id.to_string(),
-            models_json,
-        ],
-    )
-    .await
-    .map_err(storage_err)?;
-    tx.execute(
-        "DELETE FROM threads WHERE host = ?",
-        params![machine.clone()],
-    )
-    .await
-    .map_err(storage_err)?;
-    for thread in threads {
-        let tid = tx.next_id("threads").await.map_err(storage_err)?;
-        tx.execute(
-            "INSERT INTO threads (id, host, thread_id, title, profile, selection_json, model, running, updated_at, report) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![
-                tid,
-                machine.clone(),
-                thread.thread_id.clone(),
-                thread.title.clone(),
-                thread.profile.clone(),
-                thread.selection_json.clone(),
-                thread.model.clone(),
-                thread.running,
-                now_unix,
-                report.clone(),
-            ],
-        )
-        .await
-        .map_err(storage_err)?;
-    }
-    Ok(())
 }
 
 impl PrismClient {
@@ -3477,7 +3478,7 @@ mod tests {
             Some(&1)
         );
 
-        // A changed thread rewrites the report.
+        // A changed thread updates `threads` without rewriting `hosts` or `models_json`.
         let mut changed = req.clone();
         changed.threads[0].running = false;
         client
@@ -3486,8 +3487,15 @@ mod tests {
             .expect("changed");
         let after = host_rows(&client).await;
         assert_eq!(after.len(), 1);
-        assert_ne!(after[0].0, first[0].0);
-        assert_eq!(after[0].1, NOW + 70);
+        assert_eq!(after[0].0, first[0].0);
+        let fresh = client.hosts_since(NOW).await.expect("fresh");
+        assert!(
+            client
+                .running_threads_for_hosts(&fresh)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     async fn open() -> (tempfile::TempDir, PrismClient) {
