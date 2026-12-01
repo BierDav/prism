@@ -253,26 +253,66 @@ Placement ranking is a pure function of the replicated rows, so any worker
 can answer T3's `POST /v1/placement/sync`. It writes the host's report and
 answers with the instructions it derives.
 
+Work that must happen once runs only on the leader: numbering alerts,
+claiming requests, launching fix threads, posting to ntfy and reconciling
+with Alertmanager (deciding moves joins it later).
+
+### The Lease
+
+By default the leader is a Kubernetes `coordination.k8s.io/v1` `Lease`, the
+same pattern as the Go elector but without Postgres: renewed every 3 s, 15 s
+long, and the leader stops leading 10 s after its last successful renewal by
+its own clock, so it has stopped before anyone else can take it. A worker
+shutting down releases the lease at once. Outside a cluster (no
+service-account token) the worker always leads while `mesh.leader` is
+`"lease"`, so local runs and tests need no API server.
+
+Only a worker whose replica can do that work campaigns (`worker/src/health.rs`).
+Every 5 s it reads `alert_numbers` and `alerts`. When Rocky refuses them as
+incomplete (the replica is still importing, or its node's author log forked),
+it releases the lease at once, never takes it, and answers 503 on `/ready`,
+the readiness probe, so Alertmanager's webhooks reach another worker. It
+counts as ready again after three good reads in a row. A busy database
+(Preempted, Timeout) changes nothing. Until its first verdict a worker takes
+a free lease only once it has been left for another 15 s past its expiry, so
+a worker known to be ready gets it first. `/health` stays the liveness probe
+and always answers 200.
+
+The worker reaches the API server with its pod's service-account token and
+CA from `/var/run/secrets/kubernetes.io/serviceaccount`, and needs `get`, `create` and
+`update` on `leases` in its namespace. `PRISM_LEADER_LEASE` and
+`PRISM_LEADER_NAMESPACE` name the Lease ("Environment").
+
 ### Mesh leadership
 
-Mesh leadership is controlled by one replicated Rocky setting, `mesh.leader`,
-with a value of either `"lease"` (the default: cluster workers lead through the
-Kubernetes `Lease` `prism-worker-leader`) or a registered `prism host`'s
-machine name. A monotonically increasing `mesh.epoch` is bumped on every
-change. There is no automatic host election or failover: only the named host
-ever does leader work in mesh mode, and if it dies the owner switches by hand.
+Mesh leadership is controlled by one replicated Rocky setting, `mesh.leader =
+{leader, epoch, previous}`. `leader` is either `"lease"` (the default: cluster
+workers lead through the Lease above) or a registered `prism host`'s machine
+name. `epoch` grows by one on every change, and `previous` names the one
+leader that may still be doing leader work until the epoch is acknowledged.
+The three live in one setting so no replica sees a new leader without its
+epoch. A missing setting means `"lease"` at epoch 0. There is no automatic
+host election or failover: only the named host ever does leader work in mesh
+mode, and if it dies the owner switches by hand.
 
 Switch-on and handoff are fenced with acknowledgements (`mesh.idle = {epoch,
-by}`):
+by}`). Only the leader that `previous` names acknowledges an epoch, and only
+once it has stopped all leader work; the new leader starts only after seeing
+an ack for the current epoch.
 - **lease → host**: the Lease-holding worker keeps holding and renewing the
   Lease (so no other worker can acquire it), stops all leader work as soon as
-  it sees `mesh.leader != "lease"`, and then writes `mesh.idle` for that epoch.
-  A worker that newly acquires the Lease completes one sync round with its
-  Rocky peers and re-reads the switch before doing any leader work. Any read
-  error on the switch fails closed (no leader work) on both workers and hosts.
-- **host → lease** and **host A → host B**: the previous leader stops all
-  leader work, then writes `mesh.idle` for the new epoch. The new leader starts
-  only after seeing an ack for the current epoch.
+  it sees `mesh.leader` name a host, and then, because `previous` is
+  `"lease"`, writes `mesh.idle` for that epoch. A worker that newly acquires
+  the Lease completes one sync round with its Rocky peers and re-reads the
+  switch before doing any leader work. Any read error on the switch fails
+  closed (no leader work) on both workers and hosts.
+- **host → lease** and **host A → host B**: the previous host stops all
+  leader work, then writes `mesh.idle` for the new epoch. The Lease holder
+  never acknowledges a handoff between hosts.
+- **Switching again before the ack**: the unacknowledged leader never
+  started, so the new epoch keeps its `previous`. Switching back to that
+  previous leader needs no ack.
+- **No-op**: naming the current leader changes nothing (no new epoch).
 - **Registration check**: a named host leads only when it has a current,
   non-retired host registration matching its local Rocky node identity.
 - **Force**: `PUT /v1/rocky/mesh-leader {"leader": "...", "force": true}`
@@ -289,7 +329,8 @@ Switch-on order:
    (using the admin token):
    `PUT /v1/rocky/mesh-leader {"leader": "david-server"}`.
 
-The same leader loop numbers alerts, pulls Alertmanager, posts ntfy pushes,
+The same leader loop numbers alerts, reconciles them with Alertmanager,
+posts ntfy pushes,
 handles requests and `auto` picks, activates weekly account windows, watches
 Fork Kit and CI, runs subscriptions, expires and announces publications, and
 publishes `t3.config`. The leader writes `prism.leader` with `holder`, `node`
@@ -489,7 +530,8 @@ worker serves them to the admin token, `admin:<hex HMAC-SHA256(event key,
   promotes worker pods and `prism host`s to Rocky admins ("Admin
   promotion").
 - `GET /v1/rocky/mesh-leader`, `PUT /v1/rocky/mesh-leader` `{"leader": "lease" | "<machine>", "force"?: bool}`:
-  reads or switches the replicated `mesh.leader` / `mesh.epoch` setting live.
+  reads or switches the replicated `mesh.leader` setting live (with
+  `mesh.idle`); naming the current leader changes nothing.
 
 Every other `/v1/*` route the phone and Mac use today becomes a read or a
 request row.
@@ -817,8 +859,9 @@ unreachable.
 
 Each host serves `GET /health` on its NetBird address and `127.0.0.1`, port 7412,
 in a task of its own, so nothing the host runs can hold it up (a wildcard bind
-only when `PRISM_HOST_HEALTH_BIND` says so). The response identifies the
-machine and includes its candidacy when it is configured for the election.
+only when `PRISM_HOST_HEALTH_BIND` says so). It answers `{machine}`, and
+`{machine, leading}` on a host with a config file, which runs the leader's
+work when `mesh.leader` names it.
 Every worker pod and every host probes every registered host every 30 seconds;
 the phone and the Macs probe a host when they need to know (before writing a
 request for it, and before taking one over). Each keeps what it found in its own
@@ -934,7 +977,7 @@ answers to approvals and questions on its T3 (claimed as `host:<machine>`
 with the leader's guard; T3 takes each answer once). It leaves other
 machines' alone. It hands the scans back only once the cluster is back and
 it has synced with the leader since it took over. The leader's mark
-(`mesh.leader` with holder, node and since) is written only when a replica takes
+(`prism.leader` with holder, node and since) is written only when a replica takes
 the role from another, never refreshed. The host counts the leader as back only after proof it received data from the
 leader's node since the takeover: either the leader mark is newer than its
 takeover, or Rocky's own per-peer status shows a receipt from the leader's node
@@ -1127,10 +1170,10 @@ process stopped has no forwarder left to reach.
 
 Fleet supplies `/etc/prism/config.json` on dev hosts. `PRISM_CONFIG`
 overrides the path. A host without either file can still sync and run its
-own requests. A host with a file participates if its name appears in
-`mesh_precedence`. Distribute the machine, workspace and publication
-configuration to every candidate so it can publish the same device config
-and take over requests.
+own requests. A host with a file leads once `mesh.leader` names it.
+Distribute the machine, workspace and publication configuration to every
+host that may be named so it can publish the same device config and take
+over requests.
 
 | Host config | Values |
 | --- | --- |
@@ -1154,10 +1197,9 @@ load and the chosen machine's workspace,
 weekly activation skips the unavailable gateway or usage data, and the
 GitHub polls wait for their token.
 
-During the worker image rollout, keep the old Lease Role and RoleBinding
-until all old workers have stopped. The new election defers while a worker
-still answers in the old health format. Use a staged prune if deployment
-reconciles deleted resources automatically. Set `quickme_refresher` on
+Keep the workers' Lease Role and RoleBinding (`get`, `create` and `update`
+on `leases`): `"lease"` stays the default leader, and the Lease holder keeps
+renewing it while a host leads. Set `quickme_refresher` on
 the workers before enabling the david-server refresher. Keep Alertmanager's
 webhook route and token mounted through the transition. Verify that every
 host reaches Alertmanager and ClickHouse through NetBird and can probe each
@@ -1178,6 +1220,9 @@ Beyond the network settings above:
 | `PRISM_TEXT_GENERATION_KEY(_FILE)` | API key for OpenAI-compatible text generation (magic picks). |
 | `PRISM_TELEMETRY_PASSWORD(_FILE)` | The phone's telemetry password (`telemetry_user`, default `prism_phone`): what `POST /v1/telemetry/write` checks and sends on to `telemetry_url`, and what the workers write their placement decisions with (`placement_log_url`, `docs/placement.md`). |
 | `PRISM_ROCKY_STATUS_EVERY` | Seconds between the checks of Rocky's status (default 60; `0` turns them off; "Rocky's own status"). |
+| `PRISM_LEADER_LEASE` | The Lease's name (default `prism-worker-leader`). |
+| `PRISM_LEADER_NAMESPACE` | Its namespace (default: the pod's own). |
+| `KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT` | Set by Kubernetes; with the service-account token they make the worker campaign. |
 
 ## Phases
 

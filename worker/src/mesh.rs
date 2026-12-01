@@ -1,9 +1,10 @@
 //! Named mesh leadership with fenced epoch handoffs.
 //!
-//! One replicated setting (`mesh.leader`) names who leads: `"lease"` (cluster
-//! workers via the Kubernetes Lease) or a registered `prism host`'s machine
-//! name. A monotonically increasing `mesh.epoch` is bumped on every change.
-//! The previous leader stops all leader work and writes `mesh.idle = {epoch,
+//! One replicated setting (`mesh.leader = {leader, epoch, previous}`) names
+//! who leads: `"lease"` (cluster workers via the Kubernetes Lease) or a
+//! registered `prism host`'s machine name. The epoch is bumped on every
+//! change, and `previous` names the one leader that may still be working.
+//! That previous leader stops all leader work and writes `mesh.idle = {epoch,
 //! by}` before the new leader starts. Any read error fails closed (no leader
 //! work).
 
@@ -12,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
-use tokio::time::Instant;
 
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -29,26 +29,25 @@ impl Default for Timing {
     }
 }
 
+/// What `/health` answers: the machine and whether it leads now.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Answer {
     pub machine: String,
     #[serde(default)]
     pub leading: bool,
-    #[serde(default)]
-    pub eligible_for_seconds: Option<u64>,
 }
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Candidacy {
-    since: Option<Instant>,
+    ready: bool,
     leading: bool,
 }
 
 impl Candidacy {
     pub(crate) fn from_leading(leading: bool) -> Self {
         Self {
-            since: leading.then(Instant::now),
+            ready: leading,
             leading,
         }
     }
@@ -57,7 +56,6 @@ impl Candidacy {
         Answer {
             machine,
             leading: self.leading,
-            eligible_for_seconds: self.since.map(|since| since.elapsed().as_secs()),
         }
     }
 }
@@ -106,16 +104,15 @@ impl Election {
         let mut ticker = tokio::time::interval(self.timing.every);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut local = Candidacy::default();
-        let mut led_epoch: Option<u64> = None;
         loop {
             let ready = *eligible.borrow_and_update() == crate::health::Eligibility::Ready;
             if ready {
-                if local.since.is_none() {
-                    local.since = Some(Instant::now());
+                if !local.ready {
+                    local.ready = true;
                     health.send_replace(local);
                     ticker.reset_immediately();
                 }
-            } else if local.since.is_some() {
+            } else if local.ready {
                 local = Candidacy::default();
                 health.send_replace(local);
                 eprintln!("prism-worker: {} is no longer eligible to lead", self.own);
@@ -153,15 +150,20 @@ impl Election {
                             local.leading = false;
                             health.send_replace(local);
                         }
-                        if led_epoch.is_some_and(|e| state.epoch > e) {
-                            let _ = leader_idle.wait_for(|&idle| idle).await;
+                        // Only the leader of the previous epoch acks, once
+                        // its leader work has stopped.
+                        if state.should_ack(&self.own) {
+                            tokio::select! {
+                                biased;
+                                _ = async { let _ = stop.wait_for(|s| *s).await; } => break,
+                                _ = leader_idle.wait_for(|&idle| idle) => {}
+                            }
                             let now = chrono::Utc::now().timestamp();
-                            match self.client.ack_mesh_idle(state.epoch, &self.own, now).await {
-                                Ok(_) => led_epoch = None,
-                                Err(err) => eprintln!(
+                            if let Err(err) = self.client.ack_mesh_idle(state.epoch, &self.own, now).await {
+                                eprintln!(
                                     "prism-worker: {} could not write mesh.idle ack for epoch {}: {err}",
                                     self.own, state.epoch
-                                ),
+                                );
                             }
                         }
                         continue;
@@ -184,9 +186,6 @@ impl Election {
                             state.epoch
                         );
                         local.leading = want;
-                        if want {
-                            led_epoch = Some(state.epoch);
-                        }
                         health.send_replace(local);
                     }
                 }
@@ -312,9 +311,9 @@ mod tests {
             .set_mesh_leader("david-server", true, 1000)
             .await
             .expect("switch");
-        // Corrupt mesh.epoch so mesh_leader_state() returns Err.
+        // Corrupt mesh.leader so mesh_leader_state() returns Err.
         client
-            .set_setting(rocky_prism::MESH_EPOCH_SETTING, "not-a-number", 1001)
+            .set_setting(rocky_prism::MESH_LEADER_SETTING, "not-json", 1001)
             .await
             .expect("corrupt");
 

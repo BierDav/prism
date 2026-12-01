@@ -1963,7 +1963,7 @@ pub async fn main() -> Result<(), Failure> {
             settings.machine.clone(),
             secrets,
         );
-        crate::leader::Leader::start(work, Arc::new(|_| None))
+        crate::leader::Leader::start(work)
     });
     let health = serve_health(
         &settings.health_binds,
@@ -3895,9 +3895,8 @@ mod tests {
     }
 
     /// Review 3, item 8: the idle mesh with its real tasks, in real time.
-    /// Pod 0 runs the complete elected leader runtime, including
-    /// Alertmanager pull, and probes the hosts with [`watch_hosts`]; david-mb
-    /// and david-tp run `prism host`'s own tasks ([`run`]: requests, scans,
+    /// Pod 0 runs the complete elected leader runtime and probes the hosts
+    /// with [`watch_hosts`]; david-mb and david-tp run `prism host`'s own tasks ([`run`]: requests, scans,
     /// handover, registration, mesh). david-ws answers its probes but its
     /// replica never gets the request written for it an hour ago (Rocky
     /// partitioned it, say; here it runs no replica at all), so the request
@@ -4057,15 +4056,12 @@ mod tests {
             .zip(healths.iter())
             .zip(machines)
             .map(|(((client, _), health), name)| {
-                let follower = crate::leader::Leader::start(
-                    crate::leader::LeaderWork::for_host(
-                        Arc::clone(client),
-                        Arc::clone(&cfg),
-                        name.into(),
-                        Arc::clone(&secrets),
-                    ),
-                    Arc::new(|_| None),
-                );
+                let follower = crate::leader::Leader::start(crate::leader::LeaderWork::for_host(
+                    Arc::clone(client),
+                    Arc::clone(&cfg),
+                    name.into(),
+                    Arc::clone(&secrets),
+                ));
                 health.publish(&follower);
                 follower
             })

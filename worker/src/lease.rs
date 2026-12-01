@@ -258,10 +258,12 @@ pub async fn campaign(
     campaign_with_mesh_switch(client, None, None, leading, eligible, stop).await
 }
 
-/// Like `campaign`, but re-reads `mesh.leader` / `mesh.epoch` / `mesh.idle`
-/// from `prism` each round:
-/// - Keeps holding and renewing the Lease when `mesh.leader != "lease"`,
-///   stops all leader work, waits for `leader_idle`, and writes `mesh.idle`.
+/// Like `campaign`, but re-reads `mesh.leader` / `mesh.idle` from `prism`
+/// each round:
+/// - Keeps holding and renewing the Lease when `mesh.leader` names a host and
+///   stops all leader work. When the Lease led the previous epoch, it waits
+///   for `leader_idle` and writes `mesh.idle`; any other handoff is acked by
+///   the host that led before.
 /// - On a newly acquired Lease, waits one round for Rocky sync before
 ///   re-reading the switch and starting any leader work.
 /// - Fails closed on any read error (no leader work).
@@ -381,15 +383,29 @@ pub async fn campaign_with_mesh_switch(
                 }
             }
             Ok(state) => {
-                // Keep holding and renewing the Lease, stop leader work, then
-                // write the fenced idle ack for this epoch.
+                // Keep holding and renewing the Lease and stop leader work.
+                // Only when the Lease led the previous epoch is the handoff
+                // ours to acknowledge; a host-to-host switch is the old
+                // host's.
                 step_down(&leading, "mesh.leader is not lease");
-                if let Some(idle) = &mut leader_idle {
-                    let _ = idle.wait_for(|&is_idle| is_idle).await;
+                if !state.should_ack(rocky_prism::MESH_LEADER_LEASE) {
+                    continue;
                 }
-                let _ = prism
+                if let Some(idle) = &mut leader_idle {
+                    tokio::select! {
+                        _ = idle.wait_for(|&is_idle| is_idle) => {}
+                        _ = stop.wait_for(|s| *s) => break,
+                    }
+                }
+                if let Err(err) = prism
                     .ack_mesh_idle(state.epoch, &cfg.identity, Utc::now().timestamp())
-                    .await;
+                    .await
+                {
+                    eprintln!(
+                        "prism-worker: could not write mesh.idle ack for epoch {}: {err}",
+                        state.epoch
+                    );
+                }
             }
             Err(err) => {
                 // Fail closed on any read error: do no leader work.
@@ -596,6 +612,124 @@ mod tests {
         );
         a.stop.send_replace(true);
         a.task.await.expect("stopped");
+    }
+
+    /// Review 4: a host A -> host B handoff while the Lease campaign runs.
+    /// Only host A, the previous leader, may ack epoch 2; the Lease holder
+    /// (which led no earlier than epoch 0) must not, or host B would start
+    /// while host A still works.
+    #[tokio::test]
+    async fn host_to_host_handoff_is_acked_by_the_old_host_not_the_lease() {
+        use crate::mesh::{Election, Health, Timing};
+        let (_fake, api, _dir, token) = rig().await;
+        let prism_dir = tempfile::tempdir().expect("prism_dir");
+        let prism = std::sync::Arc::new(
+            rocky_prism::PrismClient::open_or_create(prism_dir.path().display().to_string(), None)
+                .await
+                .expect("prism"),
+        );
+        let node = prism.node().await.expect("node");
+        for machine in ["host-a", "host-b"] {
+            let entry = rocky_prism::HostEntry {
+                machine: machine.into(),
+                node: node.clone(),
+                contact: "rocky://peer/test".into(),
+                health: "http://100.64.0.1:7412/health".into(),
+                runs_requests: true,
+                registered_at: 1000,
+                ..Default::default()
+            };
+            prism
+                .set_setting(
+                    &format!("{}{machine}", rocky_prism::HOST_SETTING_PREFIX),
+                    &serde_json::to_string(&entry).expect("json"),
+                    1000,
+                )
+                .await
+                .expect("register");
+        }
+
+        let (leading_tx, mut lease_leading) = watch::channel(false);
+        let (stop, stop_rx) = watch::channel(false);
+        let (_eligible, eligible_rx) = watch::channel(Eligibility::Ready);
+        let (_lease_idle, lease_idle_rx) = watch::channel(true);
+        let client = LeaseClient::new(config(&api, &token, "prism-worker-0")).expect("client");
+        let mut tasks = vec![tokio::spawn(campaign_with_mesh_switch(
+            client,
+            Some(std::sync::Arc::clone(&prism)),
+            Some(lease_idle_rx),
+            leading_tx,
+            eligible_rx.clone(),
+            stop_rx.clone(),
+        ))];
+        becomes(&mut lease_leading, true, Duration::from_secs(2)).await;
+
+        let mut host = |own: &str| {
+            let (health_tx, health) = Health::new();
+            let (idle_tx, idle_rx) = watch::channel(true);
+            tasks.push(tokio::spawn(
+                Election {
+                    client: std::sync::Arc::clone(&prism),
+                    own: own.into(),
+                    timing: Timing {
+                        every: Duration::from_millis(50),
+                    },
+                }
+                .run(health_tx, eligible_rx.clone(), idle_rx, stop_rx.clone()),
+            ));
+            (health, idle_tx)
+        };
+        let (mut a, a_idle) = host("host-a");
+        let (mut b, _b_idle) = host("host-b");
+        async fn leads(health: &mut Health, want: bool) {
+            tokio::time::timeout(Duration::from_secs(2), health.leading(want))
+                .await
+                .unwrap_or_else(|_| panic!("leading did not become {want}"))
+                .expect("election alive");
+        }
+
+        // lease -> host-a: the Lease holder stops and acks epoch 1.
+        prism
+            .set_mesh_leader("host-a", false, 1001)
+            .await
+            .expect("to host-a");
+        becomes(&mut lease_leading, false, Duration::from_secs(2)).await;
+        leads(&mut a, true).await;
+        a_idle.send_replace(false); // host-a's leader work runs.
+
+        // host-a -> host-b while host-a is still busy: nobody may ack yet.
+        prism
+            .set_mesh_leader("host-b", false, 1002)
+            .await
+            .expect("to host-b");
+        leads(&mut a, false).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let state = prism.mesh_leader_state().await.expect("state");
+        assert_eq!(
+            (state.epoch, state.previous.as_deref()),
+            (2, Some("host-a"))
+        );
+        assert!(
+            !state.epoch_acked(),
+            "epoch 2 acked while host-a still works: {state:?}"
+        );
+        assert!(!b.answer("host-b".into()).leading);
+        assert!(!*lease_leading.borrow());
+
+        // host-a's work stops: it acks, and host-b starts.
+        a_idle.send_replace(true);
+        leads(&mut b, true).await;
+        let state = prism.mesh_leader_state().await.expect("state");
+        assert_eq!(
+            state.idle.as_ref().map(|ack| (ack.epoch, ack.by.as_str())),
+            Some((2, "host-a"))
+        );
+        assert!(!*lease_leading.borrow());
+
+        stop.send_replace(true);
+        for task in tasks {
+            task.await.expect("stopped");
+        }
     }
 
     #[tokio::test]

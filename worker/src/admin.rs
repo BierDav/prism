@@ -481,8 +481,9 @@ pub(crate) fn promotions_and_demotions(
     (promote, demote)
 }
 
-/// `GET /v1/rocky/mesh-leader` → `{"leader": "...", "epoch": N, "idle": ...}`:
-/// returns the replicated mesh leadership state.
+/// `GET /v1/rocky/mesh-leader` → `{"leader": "...", "epoch": N, "previous":
+/// "...", "idle": {"epoch": N, "by": "..."}}`: the replicated mesh leadership
+/// state.
 pub async fn get_mesh_leader(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_admin(&state, &headers) {
         return resp;
@@ -494,9 +495,9 @@ pub async fn get_mesh_leader(State(state): State<AppState>, headers: HeaderMap) 
 }
 
 /// `PUT /v1/rocky/mesh-leader` `{"leader": "lease" | "<machine>", "force"?: bool}`:
-/// switches the named mesh leader, bumping `mesh.epoch`. When `force: true`,
-/// writes `mesh.idle` immediately so the new leader does not wait for a dead
-/// previous leader.
+/// switches the named mesh leader, bumping its epoch; naming the current
+/// leader changes nothing. When `force: true`, writes `mesh.idle` immediately
+/// so the new leader does not wait for a dead previous leader.
 pub async fn put_mesh_leader(
     State(state): State<AppState>,
     headers: HeaderMap,

@@ -5,7 +5,6 @@
 
 use crate::config::Config;
 use crate::health::Eligibility;
-use crate::http::PeerHttp;
 use crate::lease::{LeaseClient, LeaseConfig};
 use crate::mesh::{Election, Health, Timing};
 use crate::push::Pusher;
@@ -27,7 +26,7 @@ pub const CLAIM_TIMEOUT_SECS: i64 = 5 * 60;
 /// How long finished requests and closed approvals and questions stay.
 const PHASE3_KEEP_SECS: i64 = 7 * 24 * 60 * 60;
 const TICK: Duration = Duration::from_secs(2);
-const RECONCILE_EVERY: Duration = Duration::from_secs(15);
+const RECONCILE_EVERY: Duration = Duration::from_secs(60);
 const SCAN_EVERY: Duration = Duration::from_secs(30);
 
 /// How long a worker leads before it trims the profiles' stored padding, so
@@ -106,8 +105,9 @@ impl LeaderWork {
 
     async fn tick_requests(&self) -> Result<(), String> {
         let now = (self.now)();
-        // On change only, with a cooldown and precedence check so two briefly
-        // concurrent leaders cannot oscillate `mesh.leader` writes.
+        // The leader's mark (`prism.leader`), written on change only and
+        // with a cooldown so two briefly concurrent leaders cannot oscillate
+        // its writes.
         self.maybe_mark_leader(now).await;
         if let Ok(sessions) = self.client.list_t3_sessions().await {
             self.t3.load_paired_sessions(&sessions);
@@ -777,14 +777,30 @@ impl Leader {
                                         if *leading_tx.borrow() {
                                             leading_tx.send_replace(false);
                                         }
-                                        let _ = idle_rx.wait_for(|&is_idle| is_idle).await;
-                                        let _ = prism
+                                        // Only a handoff away from the Lease is ours to ack.
+                                        if !state.should_ack(rocky_prism::MESH_LEADER_LEASE) {
+                                            continue;
+                                        }
+                                        tokio::select! {
+                                            _ = idle_rx.wait_for(|&is_idle| is_idle) => {}
+                                            _ = stop_rx.wait_for(|s| *s) => {
+                                                leading_tx.send_replace(false);
+                                                break;
+                                            }
+                                        }
+                                        if let Err(err) = prism
                                             .ack_mesh_idle(
                                                 state.epoch,
                                                 &identity,
                                                 Utc::now().timestamp(),
                                             )
-                                            .await;
+                                            .await
+                                        {
+                                            eprintln!(
+                                                "prism-worker: could not write mesh.idle ack for epoch {}: {err}",
+                                                state.epoch
+                                            );
+                                        }
                                     }
                                     Err(_) => {
                                         if *leading_tx.borrow() {
@@ -840,21 +856,11 @@ impl Leader {
         })
     }
 
-    pub fn start(work: LeaderWork, worker_url: PeerHttp) -> Self {
-        Self::start_probing(
-            work,
-            worker_url,
-            crate::health::PROBE_EVERY,
-            Timing::default(),
-        )
+    pub fn start(work: LeaderWork) -> Self {
+        Self::start_probing(work, crate::health::PROBE_EVERY, Timing::default())
     }
 
-    pub(crate) fn start_probing(
-        work: LeaderWork,
-        _worker_url: PeerHttp,
-        probe_every: Duration,
-        timing: Timing,
-    ) -> Self {
+    pub(crate) fn start_probing(work: LeaderWork, probe_every: Duration, timing: Timing) -> Self {
         let (stop, stop_rx) = watch::channel(false);
         let (eligible_tx, eligible) = watch::channel(Eligibility::Unknown);
         let (idle_tx, idle_rx) = watch::channel(true);
@@ -1287,7 +1293,6 @@ mod tests {
             work.cfg = Arc::clone(&cfg);
             Leader::start_probing(
                 work,
-                Arc::new(|_| None),
                 Duration::from_millis(75),
                 Timing {
                     every: Duration::from_millis(50),
@@ -1371,7 +1376,7 @@ mod tests {
             .expect("mesh leader set");
         rig.t3.stalled.store(true, Ordering::SeqCst);
         let work = rig.work("local");
-        let leader = Leader::start(work, Arc::new(|_| None));
+        let leader = Leader::start(work);
         // Let the first scan reach the stalled T3, then an alert fires.
         tokio::time::sleep(Duration::from_millis(500)).await;
         rig.fire("NodeNotReady").await;
@@ -1384,6 +1389,37 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         leader.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reconciliation_asks_alertmanager() {
+        use axum::{Json, Router, routing::get};
+        let mut rig = rig().await;
+        let am = serve(
+            Router::new()
+                .route(
+                    "/api/v2/status",
+                    get(|| async { Json(json!({"uptime": "2026-11-01T00:00:00Z"})) }),
+                )
+                .route("/api/v2/alerts", get(|| async { Json(json!([])) })),
+        )
+        .await;
+        let mut cfg = (*rig.cfg).clone();
+        cfg.alertmanager_url = am;
+        rig.cfg = Arc::new(cfg);
+        let work = rig.work("prism-worker-0");
+        rig.fire("NodeNotReady").await;
+        work.reconcile().await.expect("mark missing");
+        rig.clock.fetch_add(600, Ordering::SeqCst);
+        work.reconcile().await.expect("end");
+        assert_eq!(
+            rig.client
+                .list_alerts(AlertFilter::All)
+                .await
+                .expect("list")[0]
+                .state,
+            "gone"
+        );
     }
 
     /// The workers are gone: the phone runs its own requests in T3 with its
