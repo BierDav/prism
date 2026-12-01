@@ -22,7 +22,7 @@ pub use client::{
 };
 pub use enroll::is_valid_device_name;
 pub use events::*;
-pub use host_peers::{HOST_PEERS_FILE, HostPeerSync, PEER_USABLE_SECS, PeerSyncReport};
+pub use host_peers::{HostPeerSync, PeerSyncReport};
 pub use hosts::*;
 pub use phase3::*;
 pub use presence::*;

@@ -603,18 +603,30 @@ address). The lists, by device:
 - **Phone and Macs**: `rocky_peers` / `rocky.peers` (hosts' `tcp://<NetBird
   address>:7411` contacts and, until they are taken out, the workers'
   `wss://` contacts). While the replica is open, `rocky-prism`'s
-  `HostPeerSync` keeps the list in step with the registrations: it adds every
-  registered host (`prism.host.<machine>`) as it registers and removes a host
-  it added once the host retires or is forgotten, and a contact it added once
-  it is taken out of the configuration. Either goes only while a peer that
-  stays is usable (connected, or exchanged in the last 15 minutes), so the
-  device never drops its last way in. It removes only peers it added itself, recorded in
-  `prism-host-peers.json` next to the replica, never in Rocky's history: the
-  peer the device joined through, peers added by hand and peers Rocky learned
-  on its own stay. (Rocky's `remove_peer` also keeps a peer from being learned
-  again, across restarts.) The apps only dial (`rocky_tcp::Options::dialer()`),
-  advertising no route, so no host lists a contact for them and none tries to
-  dial them; their links carry the sync both ways.
+  `HostPeerSync` adds every registered host (`prism.host.<machine>`) as it
+  registers. It keeps one contact per node: a host's current registration
+  wins over a configured contact for the same node, at every open too, so a
+  host that moved keeps its new address across restarts even while the
+  configuration still names the old one. A changed registration is added
+  again, and Rocky replaces that node's route.
+
+  It only adds; it never removes a peer. The peer the device joined through,
+  peers added by hand, peers Rocky learned on its own, and retired or
+  forgotten hosts all stay. A retired host's peer only costs failed dials
+  under Rocky's backoff; cleaning those up is a later change (or remove the
+  peer by hand). A failed add that Rocky marks retryable (`Busy`, a conflict)
+  is tried again after a backoff (1 s, doubling to a minute); only a contact
+  Rocky refuses for good is skipped, until it changes. Peer changes are local
+  settings, never Rocky's replicated history, and an idle replica reads and
+  writes nothing.
+
+  The apps only dial (`rocky_tcp::Options::dialer()`), advertising no route,
+  so no host or worker has a route to them and none tries to dial them; their
+  links carry the sync both ways. Workers and hosts skip an app's old contact
+  (route `tcp://127.0.0.1:9`, from before the apps only dialed) in
+  `PRISM_WORKER_PEERS` / `PRISM_HOST_PEERS`, so those entries can go.
+  Rocky offers no way to drop just that route from a peer it already saved:
+  `remove_peer` would also keep the app from being learned again.
 
 A contact changes only with the device's node (a new replica) or its
 address.

@@ -215,9 +215,11 @@ async fn device_attachment() -> Result<rocky_tcp::Attachment, ReplicaError> {
 /// Opens this device's enrolled replica in `directory`: installed from
 /// `provisioning` (`prism-device-v1:...`, minted by fleet with
 /// `prism-worker provision`) on the first open, reused afterwards. `peers`
-/// are the configured contacts (hosts and/or workers). The replica dials
-/// them and every registered host, and keeps that list in step with the
-/// hosts' registrations while it is open ([`rocky_prism::HostPeerSync`]).
+/// are the configured contacts (hosts and/or workers). Before it returns, the
+/// replica adds one contact per node: a host's current registration, else
+/// the configured contact, so a host that moved keeps its new address across
+/// restarts. While open, it adds newly registered hosts by itself
+/// ([`rocky_prism::HostPeerSync`]); it never removes a peer.
 #[uniffi::export]
 pub async fn open_provisioned_replica(
     directory: String,
@@ -227,24 +229,21 @@ pub async fn open_provisioned_replica(
     on_runtime(async move {
         let attachment = device_attachment().await?;
         let network = rocky_sdk::Network::Borrowed(attachment.transport());
-        let configured = peers.clone();
-        let opened = async {
-            let (client, _) = PrismClient::open_invited_with_peers(
-                directory.clone(),
-                provisioning,
-                Some(network),
-                peers,
-            )
-            .await?;
-            Ok::<_, PrismError>(client)
-        }
-        .await;
-        match opened {
+        match PrismClient::open_invited(directory, provisioning, Some(network)).await {
             Ok(client) => {
                 let client = Arc::new(client);
-                // After the open, which clears the directory for a new
-                // invitation: the record belongs to this replica.
-                let sync = rocky_prism::HostPeerSync::new(&directory, configured);
+                let mut sync = rocky_prism::HostPeerSync::new(peers);
+                // The configured contacts aren't applied blindly: a stale one
+                // would replace a moved host's registered route.
+                match sync.reconcile(&client).await {
+                    Ok(report) => {
+                        for skipped in report.skipped {
+                            eprintln!("prism: skipped a peer: {skipped}");
+                        }
+                    }
+                    // The watcher tries again.
+                    Err(err) => eprintln!("prism: adding the peers failed: {err}"),
+                }
                 let watched = Arc::clone(&client);
                 let peer_sync = RUNTIME.spawn(async move { sync.run(&watched).await });
                 Ok(Arc::new(Replica {
@@ -286,6 +285,16 @@ impl Drop for Replica {
 impl Replica {
     async fn client(&self) -> Result<Arc<PrismClient>, ReplicaError> {
         self.client.read().await.clone().ok_or(ReplicaError::Closed)
+    }
+
+    /// The routes this replica dials each peer at, by node (lowercase hex).
+    /// Not exported to the apps: for the tests.
+    #[doc(hidden)]
+    pub async fn peer_routes(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>, ReplicaError> {
+        let client = self.client().await?;
+        on_runtime(async move { Ok(client.peer_routes().await?) }).await
     }
 
     /// The nodes (hex) this replica lists as peers. Not exported to the

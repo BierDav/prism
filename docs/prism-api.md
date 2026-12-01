@@ -68,8 +68,9 @@ the whole database; there are no permissions inside it (docs/worker.md,
 | Phone | setting `rocky_provisioning` | setting `rocky_peers` (one per line) | `prism-phone-enroll` over USB (`--settings-only` to rotate) |
 | Mac | `rocky.provisioningFile` in the app's config (a file only the owner reads) | `rocky.peers` | fleet's Prism config (`--config FILE`) |
 
-Each worker lists every phone and Mac in `PRISM_WORKER_PEERS` as a dial-only
-contact (the devices dial; nobody dials them).
+Phones and Macs only dial (`Options::dialer()`), so no worker lists them in
+`PRISM_WORKER_PEERS`; an old dial-only contact (route `tcp://127.0.0.1:9`)
+there is skipped.
 
 The device name is also who requested an action (`requestedBy`), and the
 name the workers check an approval's signature under: each device's

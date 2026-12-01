@@ -3,44 +3,28 @@
 //!
 //! A phone or a Mac dials the peers it lists. [`HostPeerSync`] adds every
 //! registered host (`prism.host.<machine>` in `settings`) and the configured
-//! contacts (`rocky_peers` / `rocky.peers`), and removes only peers it added
-//! itself, once they are no longer wanted:
+//! contacts (`rocky_peers` / `rocky.peers`), one contact per node: a node's
+//! current registration wins over a configured contact for the same node,
+//! so a host that moved keeps its new address, also across restarts. When a
+//! registration's contact changes, the sync adds it again, and Rocky replaces
+//! the node's route of that scheme.
 //!
-//! - a host it added from a registration, once the registration is gone
-//!   (retired or forgotten) and the contact isn't configured either;
-//! - a configured contact it added, once it is removed from the
-//!   configuration and isn't a registered host.
+//! It only adds. It never removes a peer: not the one the device joined
+//! through (its invitation's issuer), not peers added by hand or learned by
+//! Rocky, and not a host that retired or was forgotten either. A retired
+//! host's peer only costs failed dials under Rocky's backoff; a later change
+//! (or a manual removal) cleans those up.
 //!
-//! Either goes only while a peer that stays is usable (connected, or
-//! exchanged within [`PEER_USABLE_SECS`]); until then the removal waits, so
-//! the device never drops its last way into the mesh.
-//!
-//! Every other peer stays: the one the device joined through (its
-//! invitation's issuer), peers added by hand, and peers Rocky learned on its
-//! own. Rocky's `remove_peer` also keeps a removed peer from being learned
-//! again, even after a restart, so a wrong removal would strand the device.
-//!
-//! Which peers Prism added lives in [`HOST_PEERS_FILE`] next to the replica,
-//! never in Rocky's replicated history: peer changes are local, and so is
-//! this record. A reconciliation that changes nothing writes nothing.
+//! Peer changes are local to the replica (its settings), never in Rocky's
+//! replicated history, and a reconciliation that changes nothing writes
+//! nothing.
 
 use crate::client::{PrismClient, storage_err};
+use crate::hosts::HostEntry;
 use crate::types::PrismError;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-/// The file in the replica's directory that records which peers Prism added.
-pub const HOST_PEERS_FILE: &str = "prism-host-peers.json";
-
-/// How recently a peer must have proved itself in an exchange to count as a
-/// usable replacement for a peer about to be removed.
-pub const PEER_USABLE_SECS: i64 = 15 * 60;
-
-/// How long [`HostPeerSync::run`] waits before it tries again a removal it
-/// deferred because no other peer was usable yet.
-const DEFERRED_RETRY: Duration = Duration::from_secs(60);
 /// The first and the longest wait before a failed reconciliation runs again.
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
@@ -48,212 +32,182 @@ const RETRY_MAX: Duration = Duration::from_secs(60);
 /// What one [`HostPeerSync::reconcile`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PeerSyncReport {
-    /// Peers added (new registered hosts, changed contacts, new configured
-    /// contacts).
+    /// Peers added: new registered hosts, changed contacts, configured
+    /// contacts (all of them on the first pass after an open).
     pub added: usize,
-    /// Peers removed (retired or forgotten hosts, contacts removed from the
-    /// configuration).
-    pub removed: usize,
-    /// Removals put off because no other peer was usable yet.
-    pub deferred: usize,
-    /// Contacts that could not be added (an unreadable registration): they
-    /// are skipped, not retried until the next change.
+    /// Contacts that can never be added (unreadable, or refused for good):
+    /// skipped, and not tried again until they change. Retryable failures
+    /// are not skipped: the reconciliation fails and runs again.
     pub skipped: Vec<String>,
 }
 
-impl PeerSyncReport {
-    /// Whether the reconciliation changed the peer list.
-    pub fn changed(&self) -> bool {
-        self.added > 0 || self.removed > 0
+/// What [`HostPeerSync`] needs from a replica: [`PrismClient`] in the apps, a
+/// stand-in in the tests.
+pub(crate) trait Peers {
+    /// This replica's node, as [`node_key`] spells it.
+    async fn own_node(&self) -> Result<String, PrismError>;
+    /// The registered hosts.
+    async fn hosts(&self) -> Result<Vec<HostEntry>, PrismError>;
+    /// Adds (or refreshes) one peer. [`PrismError::InvalidInput`] means the
+    /// contact can never be added; anything else may pass on a retry.
+    async fn add_peer(&self, contact: &str) -> Result<u32, PrismError>;
+}
+
+impl Peers for PrismClient {
+    async fn own_node(&self) -> Result<String, PrismError> {
+        let me = self.db.me().await.map_err(storage_err)?;
+        Ok(node_key(
+            &serde_json::to_value(me.device.key()).map_err(storage_err)?,
+        ))
+    }
+
+    async fn hosts(&self) -> Result<Vec<HostEntry>, PrismError> {
+        PrismClient::hosts(self).await
+    }
+
+    async fn add_peer(&self, contact: &str) -> Result<u32, PrismError> {
+        self.add_peers(vec![contact.to_owned()]).await
     }
 }
 
-/// The peers Prism added, by node (lowercase hex): their contacts.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Record {
-    /// Added from the configured contacts.
-    #[serde(default)]
-    configured: BTreeMap<String, String>,
-    /// Added from the hosts' registrations.
-    #[serde(default)]
-    hosts: BTreeMap<String, String>,
+/// Wakes [`HostPeerSync`] when `settings` changes: Rocky's table events in
+/// the apps, a channel in the tests.
+pub(crate) trait Changes {
+    /// Waits for the next change; `false` once the replica closed.
+    async fn changed(&mut self) -> bool;
+}
+
+impl Changes for rocky_sdk::TableEvents {
+    async fn changed(&mut self) -> bool {
+        self.next().await.is_ok()
+    }
 }
 
 /// Keeps an app's Rocky peers in step with the configured contacts and the
-/// registered hosts (see the module's documentation).
+/// registered hosts, adding only (see the module's documentation).
 pub struct HostPeerSync {
-    path: PathBuf,
     configured: Vec<String>,
-    record: Record,
+    /// The contact this sync last added for each node (lowercase hex), in
+    /// this process: what it doesn't add again.
+    applied: BTreeMap<String, String>,
+    /// Contacts refused for good, not tried again.
+    refused: BTreeSet<String>,
 }
 
 impl HostPeerSync {
-    /// The sync for the replica in `directory`, with the contacts the
-    /// device's configuration names. It reads which peers it added before
-    /// from [`HOST_PEERS_FILE`]; an unreadable record counts as empty, so
-    /// nothing is removed until it is added again.
-    pub fn new(directory: impl AsRef<Path>, configured: Vec<String>) -> Self {
-        let path = directory.as_ref().join(HOST_PEERS_FILE);
-        let record = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+    /// The sync for a replica whose configuration names `configured`.
+    pub fn new(configured: Vec<String>) -> Self {
         Self {
-            path,
             configured: configured
                 .into_iter()
                 .map(|c| c.trim().to_owned())
                 .filter(|c| !c.is_empty())
                 .collect(),
-            record,
+            applied: BTreeMap::new(),
+            refused: BTreeSet::new(),
         }
     }
 
-    /// The nodes (lowercase hex) Prism added from the hosts' registrations.
-    pub fn added_hosts(&self) -> Vec<String> {
-        self.record.hosts.keys().cloned().collect()
+    /// The contact each node (lowercase hex) gets: its registration's, or
+    /// else the configured one. What [`HostPeerSync::reconcile`] has added so
+    /// far in this process.
+    pub fn applied(&self) -> &BTreeMap<String, String> {
+        &self.applied
     }
 
-    /// The nodes (lowercase hex) Prism added from the configured contacts.
-    pub fn added_configured(&self) -> Vec<String> {
-        self.record.configured.keys().cloned().collect()
+    /// Brings the peer list in step once: one contact per node, the current
+    /// registration winning over the configuration. Reads Rocky, adds only
+    /// what changed since the last pass, and never removes a peer.
+    ///
+    /// If the registrations can't be read, it adds the configured contacts
+    /// (the device's way in) and fails, so the caller tries again.
+    pub async fn reconcile(&mut self, client: &PrismClient) -> Result<PeerSyncReport, PrismError> {
+        self.reconcile_with(client).await
     }
 
-    /// Brings the peer list in step once. Reads Rocky and writes nothing to
-    /// its history; touches [`HOST_PEERS_FILE`] only when the record changes.
-    pub async fn reconcile(
+    pub(crate) async fn reconcile_with<P: Peers>(
         &mut self,
-        client: &PrismClient,
-        now_unix: i64,
+        peers: &P,
     ) -> Result<PeerSyncReport, PrismError> {
-        let me = client.db.me().await.map_err(storage_err)?;
-        let own = node_key(&serde_json::to_value(me.device.key()).map_err(storage_err)?);
+        let own = peers.own_node().await?;
         let mut report = PeerSyncReport::default();
 
-        let mut configured = BTreeMap::new();
+        let mut wanted = BTreeMap::new();
         for contact in &self.configured {
             match crate::enroll::contact_node(contact) {
                 Ok(node) => {
-                    let node = node_key(&node);
-                    if node != own {
-                        configured.insert(node, contact.clone());
+                    wanted.insert(node_key(&node), contact.clone());
+                }
+                Err(err) => {
+                    if self.refused.insert(contact.clone()) {
+                        report.skipped.push(format!("configured contact: {err}"));
                     }
                 }
-                Err(err) => report.skipped.push(format!("configured contact: {err}")),
             }
         }
-        let mut hosts = BTreeMap::new();
-        for host in client.hosts().await? {
-            match crate::enroll::contact_node(&host.contact) {
-                Ok(node) => {
-                    let node = node_key(&node);
-                    if node != own {
-                        hosts.insert(node, host.contact);
-                    }
-                }
-                Err(err) => report
-                    .skipped
-                    .push(format!("host {}'s contact: {err}", host.machine)),
+        let hosts = match peers.hosts().await {
+            Ok(hosts) => hosts,
+            Err(err) => {
+                wanted.remove(&own);
+                self.add(peers, &wanted, &mut report).await?;
+                return Err(err);
             }
-        }
-
-        let mut record = self.record.clone();
-        add(client, &configured, &mut record.configured, &mut report).await?;
-        add(client, &hosts, &mut record.hosts, &mut report).await?;
-
-        // What this pass may remove: hosts whose registration is gone and
-        // contacts taken out of the configuration, unless still wanted.
-        let wanted = |node: &String| configured.contains_key(node) || hosts.contains_key(node);
-        let leaving: std::collections::BTreeSet<String> = record
-            .hosts
-            .keys()
-            .chain(record.configured.keys())
-            .filter(|node| !wanted(node))
-            .cloned()
-            .collect();
-        let peers = client.rocky_status().await?.peers();
-        // A peer that stays (wanted, the one the device joined through, one
-        // added by hand) and that is usable now.
-        let usable_replacement = peers.iter().any(|peer| {
-            let node = node_key(&serde_json::to_value(peer.device.key()).unwrap_or_default());
-            !leaving.contains(&node)
-                && (peer.connected
-                    || peer.last_exchange.is_some_and(|at| {
-                        at.unix_micros() / 1_000_000 >= now_unix - PEER_USABLE_SECS
-                    }))
-        });
-        let listed = |node: &str| {
-            peers.iter().find(|peer| {
-                node_key(&serde_json::to_value(peer.device.key()).unwrap_or_default()) == node
-            })
         };
-
-        // Retired or forgotten hosts: their registration is gone.
-        let gone: Vec<String> = record
-            .hosts
-            .keys()
-            .filter(|node| !hosts.contains_key(*node))
-            .cloned()
-            .collect();
-        for node in gone {
-            if configured.contains_key(&node) {
-                record.hosts.remove(&node);
-                continue;
-            }
-            match listed(&node) {
-                None => {
-                    record.hosts.remove(&node);
+        for host in hosts {
+            match crate::enroll::contact_node(&host.contact) {
+                // The registration wins over a configured contact.
+                Ok(node) => {
+                    wanted.insert(node_key(&node), host.contact);
                 }
-                // It may be the peer this device joined through: keep it
-                // until another is usable.
-                Some(_) if !usable_replacement => report.deferred += 1,
-                Some(peer) => {
-                    client.remove_peer(peer.device).await?;
-                    report.removed += 1;
-                    record.hosts.remove(&node);
+                Err(err) => {
+                    if self.refused.insert(host.contact.clone()) {
+                        report
+                            .skipped
+                            .push(format!("host {}'s contact: {err}", host.machine));
+                    }
                 }
             }
         }
-
-        // Contacts removed from the configuration.
-        let dropped: Vec<String> = record
-            .configured
-            .keys()
-            .filter(|node| !configured.contains_key(*node))
-            .cloned()
-            .collect();
-        for node in dropped {
-            if hosts.contains_key(&node) {
-                record.configured.remove(&node);
-                continue;
-            }
-            match listed(&node) {
-                None => {
-                    record.configured.remove(&node);
-                }
-                Some(_) if !usable_replacement => report.deferred += 1,
-                Some(peer) => {
-                    client.remove_peer(peer.device).await?;
-                    report.removed += 1;
-                    record.configured.remove(&node);
-                }
-            }
-        }
-
-        if record != self.record {
-            save(&self.path, &record)?;
-            self.record = record;
-        }
+        wanted.remove(&own);
+        self.add(peers, &wanted, &mut report).await?;
         Ok(report)
     }
 
+    /// Adds every `wanted` contact this sync hasn't added yet. A contact
+    /// refused for good is skipped; a retryable failure stops the pass, and
+    /// the contact stays unapplied, so the retry adds it.
+    async fn add<P: Peers>(
+        &mut self,
+        peers: &P,
+        wanted: &BTreeMap<String, String>,
+        report: &mut PeerSyncReport,
+    ) -> Result<(), PrismError> {
+        for (node, contact) in wanted {
+            if self.applied.get(node) == Some(contact) || self.refused.contains(contact) {
+                continue;
+            }
+            match peers.add_peer(contact).await {
+                Ok(n) => {
+                    report.added += n as usize;
+                    self.applied.insert(node.clone(), contact.clone());
+                }
+                Err(PrismError::InvalidInput(err)) => {
+                    self.refused.insert(contact.clone());
+                    report.skipped.push(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
     /// Keeps the peers in step until the replica closes: subscribes to
-    /// `settings` first and only then reconciles, so a registration or a
-    /// retirement committed in between is never missed. A failed
-    /// reconciliation runs again after a backoff (1 s, doubling to a
-    /// minute), and a deferred removal after a minute; otherwise it waits
-    /// for the next change and, while idle, reads and writes nothing.
-    pub async fn run(mut self, client: &PrismClient) {
+    /// `settings` first and only then reconciles, so a registration
+    /// committed in between is never missed. A failed reconciliation (a busy
+    /// Rocky, unreadable registrations) runs again after a backoff (1 s,
+    /// doubling to a minute); otherwise it waits for the next change and,
+    /// while idle, reads and writes nothing.
+    pub async fn run(self, client: &PrismClient) {
         let mut backoff = RETRY_MIN;
         let mut events = loop {
             match client.observe(Some(vec!["settings".to_owned()])).await {
@@ -266,21 +220,23 @@ impl HostPeerSync {
                 }
             }
         };
-        backoff = RETRY_MIN;
+        self.drive(client, &mut events).await;
+    }
+
+    /// [`HostPeerSync::run`] once subscribed.
+    pub(crate) async fn drive<P: Peers, C: Changes>(mut self, peers: &P, changes: &mut C) {
+        let mut backoff = RETRY_MIN;
         loop {
-            let retry = match self.reconcile(client, unix_now()).await {
+            let retry = match self.reconcile_with(peers).await {
                 Ok(report) => {
                     for skipped in &report.skipped {
                         eprintln!("prism: skipped a peer: {skipped}");
                     }
-                    if report.changed() || report.deferred > 0 {
-                        eprintln!(
-                            "prism: host peers: {} added, {} removed, {} removal(s) waiting for another usable peer",
-                            report.added, report.removed, report.deferred
-                        );
+                    if report.added > 0 {
+                        eprintln!("prism: host peers: {} added", report.added);
                     }
                     backoff = RETRY_MIN;
-                    (report.deferred > 0).then_some(DEFERRED_RETRY)
+                    None
                 }
                 Err(err) if closed(&err) => return,
                 Err(err) => {
@@ -293,45 +249,21 @@ impl HostPeerSync {
                     Some(wait)
                 }
             };
-            let next = match retry {
-                Some(wait) => match tokio::time::timeout(wait, events.next()).await {
-                    Ok(next) => next,
+            let open = match retry {
+                Some(wait) => match tokio::time::timeout(wait, changes.changed()).await {
+                    Ok(open) => open,
                     Err(_) => continue,
                 },
-                None => events.next().await,
+                None => changes.changed().await,
             };
-            if next.is_err() {
+            if !open {
                 return;
             }
         }
     }
 }
 
-/// Adds every `wanted` contact the record doesn't hold yet (a new node or a
-/// changed contact) and records it.
-async fn add(
-    client: &PrismClient,
-    wanted: &BTreeMap<String, String>,
-    record: &mut BTreeMap<String, String>,
-    report: &mut PeerSyncReport,
-) -> Result<(), PrismError> {
-    for (node, contact) in wanted {
-        if record.get(node) == Some(contact) {
-            continue;
-        }
-        match client.add_peers(vec![contact.clone()]).await {
-            Ok(n) => {
-                report.added += n as usize;
-                record.insert(node.clone(), contact.clone());
-            }
-            Err(PrismError::InvalidInput(err)) => report.skipped.push(err),
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
-}
-
-/// A node in Rocky's JSON form, as a record key: its lowercase hex.
+/// A node in Rocky's JSON form, as a map key: its lowercase hex.
 fn node_key(node: &serde_json::Value) -> String {
     match node.as_str() {
         Some(hex) => hex.to_ascii_lowercase(),
@@ -339,21 +271,142 @@ fn node_key(node: &serde_json::Value) -> String {
     }
 }
 
-fn save(path: &Path, record: &Record) -> Result<(), PrismError> {
-    let bytes = serde_json::to_vec_pretty(record).map_err(storage_err)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .map_err(|err| PrismError::Storage(format!("writing {}: {err}", path.display())))
-}
-
 fn closed(err: &PrismError) -> bool {
     let text = err.to_string().to_ascii_lowercase();
     text.contains("closed")
 }
 
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use data_encoding::BASE64URL_NOPAD;
+    use std::sync::Mutex;
+
+    /// A contact as `contact_node` reads it: only the node matters here.
+    fn contact(node: &str, addr: &str) -> String {
+        let record = serde_json::json!({ "node": node, "routes": [addr] });
+        format!(
+            "rocky://peer/{}",
+            BASE64URL_NOPAD.encode(record.to_string().as_bytes())
+        )
+    }
+
+    /// A replica whose `add_peer` fails `Busy` (retryable) `busy` times.
+    #[derive(Default)]
+    struct Fake {
+        hosts: Mutex<Vec<HostEntry>>,
+        busy: Mutex<u32>,
+        added: Mutex<Vec<String>>,
+    }
+
+    impl Peers for Fake {
+        async fn own_node(&self) -> Result<String, PrismError> {
+            Ok("00".into())
+        }
+        async fn hosts(&self) -> Result<Vec<HostEntry>, PrismError> {
+            Ok(self.hosts.lock().unwrap().clone())
+        }
+        async fn add_peer(&self, contact: &str) -> Result<u32, PrismError> {
+            let mut busy = self.busy.lock().unwrap();
+            if *busy > 0 {
+                *busy -= 1;
+                return Err(PrismError::Unavailable("busy: retry".into()));
+            }
+            self.added.lock().unwrap().push(contact.to_owned());
+            Ok(1)
+        }
+    }
+
+    /// A channel standing in for `settings` events; never fires here.
+    struct Quiet(tokio::sync::mpsc::Receiver<()>);
+
+    impl Changes for Quiet {
+        async fn changed(&mut self) -> bool {
+            self.0.recv().await.is_some()
+        }
+    }
+
+    fn host(machine: &str, contact: String) -> HostEntry {
+        HostEntry {
+            machine: machine.into(),
+            contact,
+            ..HostEntry::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_registration_wins_over_the_configured_contact() {
+        let old = contact("aa", "tcp://10.0.0.1:7411");
+        let new = contact("aa", "tcp://10.0.0.2:7411");
+        let fake = Fake::default();
+        *fake.hosts.lock().unwrap() = vec![host("h1", new.clone())];
+        let mut sync = HostPeerSync::new(vec![old.clone()]);
+        let report = sync.reconcile_with(&fake).await.expect("reconcile");
+        assert_eq!(report.added, 1);
+        assert_eq!(*fake.added.lock().unwrap(), vec![new.clone()]);
+
+        // Idle: nothing added again.
+        let report = sync.reconcile_with(&fake).await.expect("idle");
+        assert_eq!(report, PeerSyncReport::default());
+        assert_eq!(fake.added.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_retryable_add_failure_fails_the_pass_and_is_added_on_retry() {
+        let c = contact("aa", "tcp://10.0.0.1:7411");
+        let fake = Fake::default();
+        *fake.hosts.lock().unwrap() = vec![host("h1", c.clone())];
+        *fake.busy.lock().unwrap() = 1;
+        let mut sync = HostPeerSync::new(Vec::new());
+        let err = sync.reconcile_with(&fake).await.expect_err("busy");
+        assert!(matches!(err, PrismError::Unavailable(_)), "{err:?}");
+        assert!(sync.applied().is_empty());
+        let report = sync.reconcile_with(&fake).await.expect("retry");
+        assert_eq!((report.added, report.skipped.len()), (1, 0));
+    }
+
+    /// The watcher retries a `Busy` add after its backoff, with no change
+    /// in `settings` to wake it.
+    #[tokio::test]
+    async fn the_watcher_retries_a_busy_add_without_a_change() {
+        let c = contact("aa", "tcp://10.0.0.1:7411");
+        let fake = std::sync::Arc::new(Fake::default());
+        *fake.hosts.lock().unwrap() = vec![host("h1", c.clone())];
+        *fake.busy.lock().unwrap() = 1;
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let watched = std::sync::Arc::clone(&fake);
+        let task = tokio::spawn(async move {
+            HostPeerSync::new(Vec::new())
+                .drive(&*watched, &mut Quiet(rx))
+                .await;
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while fake.added.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "never retried");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(*fake.added.lock().unwrap(), vec![c]);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn an_invalid_contact_is_skipped_once() {
+        struct Refusing;
+        impl Peers for Refusing {
+            async fn own_node(&self) -> Result<String, PrismError> {
+                Ok("00".into())
+            }
+            async fn hosts(&self) -> Result<Vec<HostEntry>, PrismError> {
+                Ok(Vec::new())
+            }
+            async fn add_peer(&self, _: &str) -> Result<u32, PrismError> {
+                Err(PrismError::InvalidInput("refused".into()))
+            }
+        }
+        let mut sync = HostPeerSync::new(vec![contact("aa", "tcp://10.0.0.1:7411")]);
+        let report = sync.reconcile_with(&Refusing).await.expect("reconcile");
+        assert_eq!(report.skipped, vec!["refused".to_owned()]);
+        let report = sync.reconcile_with(&Refusing).await.expect("again");
+        assert!(report.skipped.is_empty());
+    }
 }
