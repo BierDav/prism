@@ -651,6 +651,10 @@ pub struct HostWork {
     pub now: Clock,
     pub data_dir: PathBuf,
     pub retention: HostRetention,
+    /// Measures Rocky's retained history bytes for retention-pressure checks.
+    /// Defaults to reading `secure_retained` read-only; overridable once Rocky
+    /// exposes the metric directly (and in tests).
+    pub retained_bytes: fn(&Path) -> Option<u64>,
     /// The URL others probe its `/health` at, as it registers it.
     pub health: String,
     /// Its NetBird name, registered for people to read only.
@@ -682,6 +686,7 @@ impl HostWork {
             now: Arc::new(|| chrono::Utc::now().timestamp()),
             data_dir: PathBuf::new(),
             retention: HostRetention::default(),
+            retained_bytes: crate::rocky_status::retained_bytes,
             health: String::new(),
             dns_name: String::new(),
             refused: Default::default(),
@@ -1176,10 +1181,10 @@ impl HostWork {
             .map_err(|e| e.to_string())?;
         let own = self.client.device_id().await.map_err(|e| e.to_string())?;
         let own_drops = crate::rocky_status::own_drops(status.alerts(), &own);
-        let bytes = crate::rocky_status::replica_bytes(&self.data_dir);
+        let bytes = (self.retained_bytes)(&self.data_dir).unwrap_or(0);
         let pressure = self.retention.pressed(bytes).then(|| {
             format!(
-                "the replica holds {} MiB, at least {}% of the {} MiB Rocky keeps; it shrinks only once Rocky compacts behind a seal",
+                "the replica retains {} MiB of history, at least {}% of the {} MiB Rocky keeps; it shrinks only once Rocky compacts behind a seal",
                 bytes / (1024 * 1024),
                 self.retention.percent,
                 self.retention.bytes / (1024 * 1024)
