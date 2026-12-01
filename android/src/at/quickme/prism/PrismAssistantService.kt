@@ -6,12 +6,15 @@ import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
 import android.speech.RecognitionService
 import android.speech.SpeechRecognizer
 import android.util.Log
+import android.app.assist.AssistStructure
+import at.quickme.prism.assistant.core.ScreenContext
 import at.quickme.prism.watch.Watch
 import at.quickme.prism.watch.WatchAssistActivity
 
@@ -24,12 +27,17 @@ private const val INVOCATION_TYPE_CORNER_SWIPE = 1
 class PrismAssistantService : VoiceInteractionService() {
     override fun onReady() {
         super.onReady()
-        // No view structure of the app on the screen; its screenshot, though,
-        // which Android sends only with Settings › Apps › Default apps ›
-        // Digital assistant › Use screenshot on (it then also flashes the
-        // screen's edges: Prism is no preinstalled assistant). The overlay's
-        // "Screen" attaches it (assistant/PhoneScreenCapture.kt).
-        setDisabledShowContext(VoiceInteractionSession.SHOW_WITH_ASSIST)
+        // The app on the screen's view structure and AssistContent (what is
+        // open under the overlay: core/ScreenContext.kt), which Android sends
+        // with "Use text from screen" on: Prism switches it on itself (it may
+        // write secure settings). Its screenshot too, which Android sends only
+        // with Settings › Apps › Default apps › Digital assistant › Use
+        // screenshot on (it then also flashes the screen's edges: Prism is no
+        // preinstalled assistant). The overlay's "Screen" attaches it
+        // (assistant/PhoneScreenCapture.kt).
+        setDisabledShowContext(0)
+        runCatching { Settings.Secure.putInt(contentResolver, "assist_structure_enabled", 1) }
+            .onFailure { Log.w("PrismAssistant", "Could not switch on the screen's text for the assistant", it) }
         enableInvocationEffect()
         buds.start()
     }
@@ -104,10 +112,45 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     @Volatile var screenshot: Bitmap? = null
         private set
 
+    /** What was open under the overlay when this invocation began, if Android said (core/ScreenContext.kt). */
+    @Volatile var under: ScreenContext.Under? = null
+        private set
+
     override fun onPrepareShow(args: Bundle?, showFlags: Int) {
         setUiEnabled(false) // The activity draws the overlay in the assistant layer.
         // A new invocation: the last one's screen is stale; this one's comes after onShow.
         screenshot = null
+        under = null
+    }
+
+    override fun onHandleAssist(state: AssistState) {
+        if (!state.isFocused) return
+        val structure = state.assistStructure ?: return
+        val pkg = structure.activityComponent?.packageName ?: return
+        if (pkg == context.packageName) return
+        val nodes = ArrayList<ScreenContext.Node>()
+        var title = ""
+        for (w in 0 until structure.windowNodeCount) {
+            val window = structure.getWindowNodeAt(w)
+            if (title.isEmpty()) title = window.title?.toString().orEmpty()
+            collect(window.rootViewNode, nodes)
+        }
+        val app = runCatching {
+            context.packageManager.getApplicationLabel(context.packageManager.getApplicationInfo(pkg, 0)).toString()
+        }.getOrDefault(pkg)
+        under = ScreenContext.read(app, pkg, state.assistContent?.webUri?.toString(), title, nodes)
+    }
+
+    /** The structure's views, depth first, at most 3000 (an app's whole screen is far fewer). */
+    private fun collect(node: AssistStructure.ViewNode?, into: MutableList<ScreenContext.Node>) {
+        if (node == null || into.size >= 3000) return
+        val id = node.idEntry.orEmpty()
+        val text = node.text?.toString().orEmpty()
+        val domain = node.webDomain.orEmpty()
+        if (id.isNotEmpty() || text.isNotEmpty() || domain.isNotEmpty()) {
+            into.add(ScreenContext.Node(id, text.take(500), node.className.orEmpty(), domain))
+        }
+        for (i in 0 until node.childCount) collect(node.getChildAt(i), into)
     }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
@@ -175,6 +218,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
 
     private fun dismiss() {
         screenshot = null
+        under = null
         if (current === this) current = null
         val activity = overlay
         overlay = null
