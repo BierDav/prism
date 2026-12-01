@@ -737,7 +737,8 @@ settings are environment variables:
 | `PRISM_HOST_DATA` | The replica's directory (default `./local/prism-host`). |
 | `PRISM_HOST_INVITATION(_FILE)` | The invitation for the first start, labelled `prism-host-<machine>` ("Enrollment from fleet"). |
 | `PRISM_HOST_PEERS(_FILE)` | Contacts to dial on every start, separated by whitespace: the workers' and other hosts'. |
-| `PRISM_HOST_BIND` | The rocky-tcp listener (default `0.0.0.0:7411`). |
+| `PRISM_HOST_BIND` | The Rocky TCP listener (default: the host's NetBird address and `127.0.0.1`, port 7411). An explicit value selects one bind address. A wildcard such as `0.0.0.0:7411` requires an explicit value and logs a warning. |
+| `PRISM_HOST_NETBIRD_ADDRESS` | Override the detected NetBird IPv4 address for the default binds and advertised addresses. |
 | `PRISM_HOST_ADVERTISE` | The contact's address (default `tcp://<NetBird address>:<port>`, an address so no peer depends on NetBird's DNS). |
 | `PRISM_HOST_HEALTH_BIND` | Where it serves `GET /health` (default: this host's NetBird address and `127.0.0.1`, port 7412; a comma-separated list; a wildcard such as `0.0.0.0:7412` only when set here, with a warning; P10 step 3 puts the host API on this port). |
 | `PRISM_HOST_HEALTH_URL` | The health URL it registers for others to probe (default `http://<NetBird address>:7412/health`; the `<machine>.netbird.cloud` name is registered beside it for people to read only). |
@@ -752,8 +753,11 @@ settings are environment variables:
 
 The host holds a full Rocky replica, joined once with its invitation like a
 worker pod. It never creates a database of its own: without an invitation
-and without a joined replica it stops with an error. Its rocky-tcp listener
-is on the host's NetBird address.
+and without a joined replica it stops with an error. By default, Rocky
+listens on the host's NetBird address and loopback. Only the NetBird address
+is advertised to peers. Address detection prefers NetBird's interface
+(`wt0` or `nb-wt0` on Linux, `utun100` on macOS) and falls back to the
+first address in `100.64.0.0/10`.
 
 The host registers itself in the replicated `settings` table as
 `prism.host.<machine>`: its machine name, aliases, Rocky contact and node,
@@ -775,10 +779,14 @@ Every worker pod and every host probes every registered host every 30 seconds;
 the phone and the Macs probe a host when they need to know (before writing a
 request for it, and before taking one over). Each keeps what it found in its own
 memory (`rocky_prism::HostLiveness`) and writes nothing. To that process a host
-is **live** when it answered within two minutes, **down** once it has probed the
-host for two minutes without an answer, and **unknown** before (a worker that
-just started takes nothing back yet; DNS or resolution failures also count as
-**unknown**, never **down**).
+is **live** when it answered within two minutes and **down** once every
+probe in a two-minute interval has failed. If the probes lack that evidence,
+the host is **unknown**. An unresolved name is unknown. A no-route error
+to a NetBird IP counts as a failure when the prober's NetBird interface has
+an address and another host answered in the current or previous probe
+round. Worker pods route through their nodes and use the other host's
+answer as evidence that the route works. Each probe has two seconds for
+name lookup, connection and response.
 
 Rocky's own per-peer status couldn't stand in for the probes on beta.16:
 its last exchange moves only when a link opens or an inbound sync runs, and
@@ -787,14 +795,16 @@ for long. It does veto false "down" calls (a host Rocky recently heard from is
 never treated as down) and serves the handover (below), where only a recent
 receipt matters.
 
-The leader marks a host down in the replica once it has been down an hour
+The leader records when a host stopped answering
 (`prism.down.<machine>`, one write per outage, cleared when it answers
-again), so the forget clock survives a change of leader. Thirty days after that
-mark it forgets the host (retired, renamed, or a new data directory), provided
-Rocky has heard nothing from its node for the whole window, not every host is
-down at once, and this replica's own peer view is healthy: the registration
-goes, so nothing is addressed to it and nobody adds it as a peer again, and its
-node is kept as `prism.retired.<machine>`. Rocky lets nobody unlink an admin's
+again). It writes the mark after an hour of failed probes or an hour
+without an answer when probes are inconclusive, provided Rocky saw no
+activity from the host in the last two minutes. Thirty days after the
+recorded time, it forgets the host if Rocky saw no activity from its node
+throughout that window, another host is live, and the leader's Rocky peer
+view is healthy. This also applies if every probe was inconclusive. Removing
+the registration stops new requests and peer discovery for the host. Its node
+is kept as `prism.retired.<machine>`. Rocky lets nobody unlink an admin's
 device and only the root key demotes, so the next `make-admins` run demotes it,
 which ends its Rocky identity and devices: it frees its admin place and stops
 being a peer everywhere, and the mark is cleared. A host that comes back and
@@ -840,7 +850,10 @@ things take one over:
   it right now.
 - **A device** that can't reach the workers, when the host hasn't
   acknowledged the request within a minute (the device waits that long), or
-  at once when the host doesn't answer the device's probe
+  at once if the host doesn't answer, including an inconclusive probe.
+  If the host already acknowledged, the device requires two failed probes
+  and no Rocky activity from the host's node in the last two minutes.
+  Inconclusive probes leave an acknowledged request with the host
   (docs/direct-fix.md).
 
 Whoever runs it launches with the same request-keyed `clientRequestId`
@@ -854,10 +867,10 @@ runners are kept apart by the claim rules above. Where they still overlap
 (a device that never sees a live host's acknowledgement), T3 would start a
 second thread; closing that needs a T3-wide idempotency key, a T3 change.
 
-While requests have waited ten minutes for a live host, the leader keeps
-that machine's check `prism-host-requests` failing (warning); it resolves
-by itself once none do. Its text names the oldest request's time, not a
-count of minutes, so it is rewritten only when the requests change.
+When a request has waited ten minutes and the leader leaves it with the
+host, the check `prism-host-requests` fires. The alert resolves once no
+requests meet that condition. Its text uses the oldest request's timestamp,
+so probe changes and elapsed time alone leave the alert row untouched.
 
 **Until P10 step 5 these duties need a cluster pod.** Taking back what a
 down host holds, delivering the hosts' pending pushes, forgetting hosts and
@@ -901,8 +914,9 @@ push rather than posting it twice, and it never posts a key recorded
 already. A post ntfy refuses stays pending and is retried with time-based exponential
 backoff (5 seconds up to 5 minutes) without holding up the others; it is
 dropped after an hour of failures (or once its condition is no longer current)
-with a log line. So "Agent started" for a host's launch arrives whether the cluster was
-up or came back later.
+with a log line. Retry state lives in the leader's memory. If the leader
+restarts or fails over during backoff, the next leader sees the recorded key
+and drops the pending push. This preserves at-most-once delivery.
 
 ### Its own health: `prism-host-replica`
 

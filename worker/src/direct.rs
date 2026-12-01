@@ -18,15 +18,26 @@
 //!
 //! A request for a machine running `prism host` is written claimed as
 //! `host:<machine>` (`rocky_prism::hosts`). The device takes such a claim
-//! over only when the host hasn't acknowledged it within
-//! [`rocky_prism::HOST_ACK_GRACE_SECS`] (the device waits that long first,
-//! inside the request: the phone's call may block up to a minute during an
-//! outage, which is accepted for now), or when the host doesn't answer the
-//! device's probe of its `/health`, and only for a machine it has an MCP
-//! session with. It launches into that host's T3 with the same
-//! request-keyed `clientRequestId` the host would. T3 scopes that key to the
-//! MCP session, and the device's session is not the host's, so the claim
-//! rules (the acknowledgement and the grace) are what keep the two apart.
+//! over only for a machine it has an MCP session with ([`Direct::take_over`]).
+//!
+//! - one the host hasn't acknowledged: when the host doesn't acknowledge it
+//!   within [`rocky_prism::HOST_ACK_GRACE_SECS`] (the device waits that long
+//!   first, inside the request: the phone's call may block up to a minute
+//!   during an outage, which is accepted for now), or at once when the host
+//!   doesn't answer the device's probe of its `/health`, whatever the probe
+//!   found: nobody has picked the request up, so it needs no proof the host
+//!   is down;
+//! - one the host acknowledged: only when the host is down to the device
+//!   ([`Holder::Down`]: both its probes reached the host and failed, and
+//!   Rocky heard nothing from the host's node for
+//!   [`rocky_prism::HOST_STALE_SECS`]), never on probes that said nothing (no
+//!   name, no route). The host may be launching it right now, and a launch
+//!   can wait on T3 for minutes.
+//!
+//! It launches into that host's T3 with the same request-keyed
+//! `clientRequestId` the host would. T3 scopes that key to the MCP session,
+//! and the device's session is not the host's, so the claim rules (the
+//! acknowledgement and the grace) are what keep the two apart.
 
 use crate::agents::{process_agent_message, process_agent_request};
 use crate::approvals::process_approval_answer;
@@ -141,6 +152,20 @@ fn storage(err: PrismError) -> String {
     format!("The replica failed: {err}")
 }
 
+/// What a device found about the `prism host` holding a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Holder {
+    /// It answers: lately to this device's probes, or now.
+    Alive,
+    /// It doesn't answer, and nothing shows it is down: a probe said nothing
+    /// (no name, no route from here), Rocky saw recent activity from its
+    /// node, or there is no registered host running requests to probe.
+    Silent,
+    /// Both probes failed and Rocky saw no activity from its node for
+    /// [`rocky_prism::HOST_STALE_SECS`].
+    Down,
+}
+
 impl Direct {
     /// The device's route from its replica: the published config and its
     /// sessions. Fails with the owner's text when it has neither yet.
@@ -204,10 +229,7 @@ impl Direct {
             approvals,
             clock,
             host_grace: std::time::Duration::from_secs(HOST_ACK_GRACE_SECS as u64),
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(3))
-                .build()
-                .map_err(|err| format!("HTTP client: {err}"))?,
+            http: crate::host::probe_client().map_err(|err| format!("HTTP client: {err}"))?,
         })
     }
 
@@ -218,11 +240,13 @@ impl Direct {
         self
     }
 
-    /// Whether `machine`'s host is not alive: unregistered, running no
-    /// requests, or not answering its `/health`. A recent answer to this
-    /// device's own probe counts; otherwise it probes now (twice at most),
-    /// keeping the result in memory. Nothing is written.
-    async fn host_stale(&self, machine: &str) -> Result<bool, String> {
+    /// What this device finds about `machine`'s host ([`Holder`]). A recent
+    /// answer to this device's own probe counts; otherwise it probes now
+    /// (twice at most, each kept in memory) and, when both failed, asks
+    /// Rocky whether it heard from the host's node lately. Nothing is
+    /// written.
+    async fn holder(&self, machine: &str) -> Result<Holder, String> {
+        use rocky_prism::Probe;
         let now = (self.clock)();
         let Some(host) = self
             .client
@@ -232,27 +256,39 @@ impl Direct {
             .into_iter()
             .find(|h| h.machine == machine)
         else {
-            return Ok(true);
+            return Ok(Holder::Silent);
         };
         if !host.runs_requests {
-            return Ok(true);
+            return Ok(Holder::Silent);
         }
         if self.client.host_live(&host, now) {
-            return Ok(false);
+            return Ok(Holder::Alive);
         }
-        // A device takes over on any probe that doesn't answer, a name that
-        // didn't resolve included: it runs the request itself only when no
-        // one acknowledged it, so it needs no proof the host is down.
-        let mut last = rocky_prism::Probe::Unknown;
+        let mut failed = true;
         for _ in 0..2 {
-            last = crate::host::probe_host(&self.http, &host).await;
-            if last == rocky_prism::Probe::Answered {
-                self.client.note_host_probe(machine, last, now);
-                return Ok(false);
+            let probe = crate::host::probe_judged(
+                &self.client,
+                &self.http,
+                &host,
+                crate::host::NetbirdRoute::Interface,
+                now,
+            )
+            .await;
+            if probe == Probe::Answered {
+                return Ok(Holder::Alive);
             }
+            failed &= probe == Probe::Failed;
         }
-        self.client.note_host_probe(machine, last, now);
-        Ok(true)
+        if !failed {
+            return Ok(Holder::Silent);
+        }
+        // Rocky heard from it lately: alive, whatever its /health says. A
+        // view this replica can't read proves nothing either way.
+        let now = (self.clock)();
+        let heard = self.client.rocky_view(now).await.map_or(true, |view| {
+            view.seen_since(&host.node, now - rocky_prism::HOST_STALE_SECS)
+        });
+        Ok(if heard { Holder::Silent } else { Holder::Down })
     }
 
     /// Probes the host a request for `target` would go to, so it is written
@@ -278,11 +314,10 @@ impl Direct {
             .is_none_or(|h| h.acknowledged()))
     }
 
-    /// Takes over a request `host:<machine>` holds, when this device may:
-    /// it has an MCP session with that machine, and the host's heartbeat is
-    /// stale or the host hasn't acknowledged the request after the grace
-    /// (waited out here, watching for the acknowledgement). True when this
-    /// device now holds it; false when the host has it in hand.
+    /// Takes over a request `host:<machine>` holds, when this device may
+    /// it has an MCP session with that machine, and either the host is down
+    /// or the request is still unacknowledged. An answering host gets the
+    /// grace period to acknowledge. True when this device now holds it.
     async fn take_over(
         &self,
         table: RequestTable,
@@ -298,10 +333,11 @@ impl Direct {
                 "this device has no T3 session with {machine}, so the request waits for its prism host."
             ));
         }
-        let mut stale = self.host_stale(machine).await?;
-        if !stale {
+        let found = self.holder(machine).await?;
+        if found == Holder::Alive {
             // The host may pick it up yet: give it the grace from when the
-            // request was written, watching for its acknowledgement.
+            // request was written, watching for its acknowledgement. Once
+            // it acknowledged, it is in the host's hands.
             let waited = ((self.clock)() - requested_at).max(0) as u64;
             let left = self
                 .host_grace
@@ -309,25 +345,31 @@ impl Direct {
             let deadline = tokio::time::Instant::now() + left;
             loop {
                 if self.acknowledged(table, holder, request_id).await? {
-                    // In the host's hands, unless it went stale since.
-                    stale = self.host_stale(machine).await?;
-                    if !stale {
-                        return Ok(false);
-                    }
-                    break;
+                    return Ok(false);
                 }
                 if tokio::time::Instant::now() >= deadline {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(500).min(left)).await;
             }
+        } else if found == Holder::Silent && self.acknowledged(table, holder, request_id).await? {
+            return Ok(false);
         }
         let now = (self.clock)();
-        // The grace has passed (waited out above): every unacknowledged
-        // request written before now qualifies.
+        // The grace has passed (waited out above), or the host doesn't
+        // answer: every unacknowledged request written before now
+        // qualifies; an acknowledged one only when the host is down (the
+        // replica re-checks the acknowledgement as it writes).
         let before = now.max(requested_at + 1);
         self.client
-            .take_over_host_claim(table, request_id, &self.claimer, now, before, stale)
+            .take_over_host_claim(
+                table,
+                request_id,
+                &self.claimer,
+                now,
+                before,
+                (found == Holder::Down).then_some(holder),
+            )
             .await
             .map_err(storage)
     }
