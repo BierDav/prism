@@ -668,25 +668,26 @@ fn test_pace_interrupts_before_a_limit_runs_out() {
     // 20% left lasts 20 minutes: keep going.
     let dec = paced_state((80.0, 180), (20.0, 72 * 60), 10.0, load.clone());
     assert_ne!(dec.state, "over_threshold", "{}", dec.reason);
-    // 8% left lasts 8 minutes, under the lead time: interrupt and compact.
+    // 8% left lasts 8 minutes, still over the 5-minute lead: keep going.
     let dec = paced_state((92.0, 180), (20.0, 72 * 60), 10.0, load.clone());
+    assert_ne!(dec.state, "over_threshold", "{}", dec.reason);
+    // 3% left lasts 3 minutes, under the lead time: interrupt and compact.
+    let dec = paced_state((97.0, 180), (20.0, 72 * 60), 10.0, load.clone());
     assert_eq!(dec.state, "over_threshold");
     assert!(
-        dec.reason.contains("session limit is at 92%"),
+        dec.reason.contains("session limit is at 97%"),
         "{}",
         dec.reason
     );
     // The same pace near a session reset runs into the limit and waits.
     let dec = paced_state((92.0, 20), (20.0, 72 * 60), 10.0, load.clone());
     assert_ne!(dec.state, "over_threshold", "{}", dec.reason);
-    // Weekly: 6% per hour leaves 0.8% for 8 minutes.
+    // Weekly: 6% per hour leaves 0.8% for 8 minutes, 0.3% for 3.
     let dec = paced_state((20.0, 180), (99.2, 72 * 60), 10.0, load.clone());
+    assert_ne!(dec.state, "over_threshold", "{}", dec.reason);
+    let dec = paced_state((20.0, 180), (99.7, 72 * 60), 10.0, load.clone());
     assert_eq!(dec.state, "over_threshold");
-    assert!(
-        dec.reason.contains("weekly limit is at 99%"),
-        "{}",
-        dec.reason
-    );
+    assert!(dec.reason.contains("weekly limit is at"), "{}", dec.reason);
     // Without a known pace only the session switch point applies.
     let dec = paced_state((92.0, 180), (99.2, 72 * 60), 10.0, PlacementLoad::default());
     assert_ne!(dec.state, "over_threshold", "{}", dec.reason);
@@ -705,8 +706,9 @@ fn test_burn_rate_detects_a_quota_spike_after_a_quiet_stretch() {
         .collect();
     let burn = compute_burn_rate(&samples, 34 * 60).expect("burst rate");
     assert!((burn - (44.0 * 60.0) / (14.0 * 2.0)).abs() < 0.01);
+    // 14% left at about 189% per hour lasts under 5 minutes.
     let dec = paced_state(
-        (68.0, 150),
+        (86.0, 150),
         (18.0, 72 * 60),
         10.0,
         PlacementLoad {

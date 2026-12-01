@@ -142,6 +142,7 @@ mod tests {
             weekly: Some(weekly),
             observed_at: at,
             provider: "codex".into(),
+            disabled: false,
         };
         UsageByAccount::from([
             ("codex-2".to_string(), reading(weekly)),
@@ -285,6 +286,7 @@ mod tests {
             }),
             observed_at: at,
             provider: ANTIGRAVITY.into(),
+            disabled: false,
         };
         let usage = |agy_1: AccountUsage, at| {
             UsageByAccount::from([

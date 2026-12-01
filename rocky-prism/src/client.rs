@@ -5,9 +5,10 @@ use crate::enroll::{
 use crate::rank::{
     PLACEMENT_BURN_WINDOW_SECS, PROFILE_ENTRY_INSTANCE, compute_burn_rate,
     expand_profile_references, guess_driver, is_profile_entry, live_used, model_key,
-    placement_compact_target, placement_compact_window_start, placement_drain_target,
-    placement_move_target, placement_waits_for_reset, rank_placement_profile, referenced_profiles,
-    same_placement_entry, selection_for_entry, vienna_tz,
+    parse_placement_time, placement_compact_target, placement_compact_window_start,
+    placement_drain_target, placement_move_target, placement_waits_for_reset,
+    rank_placement_profile, referenced_profiles, same_placement_entry, selection_for_entry,
+    vienna_tz,
 };
 use crate::schema::prism_schema;
 use crate::types::{
@@ -53,9 +54,14 @@ const PLACEMENT_FRESH_REPORT_SECS: i64 = 3 * 60;
 const PLACEMENT_SAMPLE_EVERY_SECS: i64 = 5 * 60;
 const PLACEMENT_DAY_REPORT_SECS: i64 = 24 * 60 * 60;
 const PLACEMENT_MOVE_COOLDOWN_SECS: i64 = 2 * 60;
-/// How old a ClickHouse reading may be and still rank. The gateway reads each
-/// account every few minutes; past this, the host's own reading counts.
+/// How old a ClickHouse reading may be and still rank as the account's usage.
+/// The gateway reads each account every few minutes; past this, the host's
+/// own reading counts, and the old reading only as a floor until its window
+/// resets ([`usage_readings`]).
 pub const USAGE_FRESH_SECS: i64 = 20 * 60;
+/// Why a model whose gateway account is turned off is skipped
+/// (`AccountUsage::disabled`).
+pub const GATEWAY_DISABLED: &str = "the gateway turned its account off";
 /// How often the apps' usage snapshot may change unless an account ran out
 /// or came back: each change replicates everywhere.
 const USAGE_SNAPSHOT_EVERY_SECS: i64 = 5 * 60;
@@ -709,7 +715,9 @@ impl PrismClient {
 
     /// Handles `POST /v1/placement/sync` from a T3 host. A model whose account
     /// `usage` knows (read from ClickHouse within [`USAGE_FRESH_SECS`]) ranks
-    /// with those windows; any other with the host's reading. Retries while
+    /// with those windows; any other with the host's reading, but never below
+    /// an older ClickHouse reading of a window that has not reset. A model
+    /// whose account the gateway turned off is unavailable. Retries while
     /// Rocky refuses the write (`PrismError::Unavailable`).
     pub async fn sync_placement_with_usage(
         &self,
@@ -949,6 +957,7 @@ impl PrismClient {
                         let reading = PlacementUsageReading {
                             session: m.session.clone(),
                             weekly: m.weekly.clone(),
+                            blocked: None,
                         };
                         changed |= cache.get(&key).is_none_or(|(_, old)| {
                             old.session != reading.session || old.weekly != reading.weekly
@@ -984,15 +993,7 @@ impl PrismClient {
                     .as_ref()
                     .and_then(|s| s.models.get(&k.replace('\0', "/")))
             });
-            let (session, weekly) = usage_readings(m, usage, shared, now_unix);
-            host_models.insert(
-                k,
-                PlacementHostModel {
-                    blocked: m.blocked.clone(),
-                    session,
-                    weekly,
-                },
-            );
+            host_models.insert(k, usage_readings(m, usage, shared, now_time));
         }
 
         // 3. Record session samples for burn rate, in memory. Every host
@@ -1342,7 +1343,12 @@ impl PrismClient {
                     cm.insert(
                         model_key(&m.instance_id, &m.model),
                         PlacementHostModel {
-                            blocked: m.blocked.clone(),
+                            blocked: m
+                                .blocked
+                                .clone()
+                                .filter(|b| !b.is_empty())
+                                .or_else(|| reading.and_then(|r| r.blocked.clone()))
+                                .or_else(|| m.blocked.clone()),
                             session: reading
                                 .and_then(|r| r.session.clone())
                                 .or_else(|| m.session.clone()),
@@ -2851,7 +2857,8 @@ impl PrismClient {
     /// Merges this sync's readings (whole percents) and this worker's burn
     /// rates into the apps' snapshot. Writes only when something changed, and
     /// then at most every `USAGE_SNAPSHOT_EVERY_SECS` unless a window ran out
-    /// or came back, which changes what the apps should show at once.
+    /// or came back, or the gateway turned an account off or on, which changes
+    /// what the apps should show at once.
     async fn store_usage_snapshot(
         &self,
         host_models: &BTreeMap<String, PlacementHostModel>,
@@ -2861,14 +2868,20 @@ impl PrismClient {
         let old = self.usage_snapshot().await?.unwrap_or_default();
         let mut next = old.clone();
         for (k, h) in host_models {
-            if h.session.is_some() || h.weekly.is_some() {
+            let key = k.replace('\0', "/");
+            // Only the workers' own block: the apps see the host's in its report.
+            let blocked = h.blocked.clone().filter(|b| b == GATEWAY_DISABLED);
+            if h.session.is_some() || h.weekly.is_some() || blocked.is_some() {
                 next.models.insert(
-                    k.replace('\0', "/"),
+                    key,
                     PlacementUsageReading {
                         session: h.session.as_ref().map(whole_percent),
                         weekly: h.weekly.as_ref().map(whole_percent),
+                        blocked,
                     },
                 );
+            } else if let Some(old) = next.models.get_mut(&key) {
+                old.blocked = None;
             }
         }
         next.burn = loads
@@ -2887,10 +2900,11 @@ impl PrismClient {
             })
             .unwrap_or_default()
         };
-        let ran_out_or_back = next
-            .models
-            .iter()
-            .any(|(k, r)| full(Some(r)) != full(old.models.get(k)));
+        let blocked = |r: Option<&PlacementUsageReading>| r.is_some_and(|r| r.blocked.is_some());
+        let ran_out_or_back = next.models.iter().any(|(k, r)| {
+            full(Some(r)) != full(old.models.get(k))
+                || blocked(Some(r)) != blocked(old.models.get(k))
+        });
         if !ran_out_or_back && now_unix - old.at < USAGE_SNAPSHOT_EVERY_SECS {
             return Ok(());
         }
@@ -2937,27 +2951,61 @@ struct StoredReport {
     threads: Vec<StoredThread>,
 }
 
-/// A model's session and weekly windows: its account's from ClickHouse when
-/// `usage` read them within [`USAGE_FRESH_SECS`], else this host's reading,
-/// else another host's recent reading (for pooled models like `agy-pro/*`).
+/// What a model ranks with. Each window is its account's from ClickHouse
+/// when `usage` read it within [`USAGE_FRESH_SECS`], else this host's
+/// reading, else another host's recent reading (for pooled models like
+/// `agy-pro/*`). An older ClickHouse reading still counts as a floor until
+/// its window resets: usage only grows until then, and a host may report
+/// nothing or 0% for an account the gateway stopped reading. A model whose
+/// account the gateway turned off is blocked ([`GATEWAY_DISABLED`]).
 fn usage_readings(
     m: &PlacementSyncModel,
     usage: &UsageByAccount,
     shared: Option<&PlacementUsageReading>,
-    now_unix: i64,
-) -> (Option<PlacementWindow>, Option<PlacementWindow>) {
-    let ch = usage
-        .get(account_of(&m.model))
-        .filter(|u| now_unix - u.observed_at <= USAGE_FRESH_SECS);
-    let session = ch
-        .and_then(|u| u.session.clone())
-        .or_else(|| m.session.clone())
-        .or_else(|| shared.and_then(|s| s.session.clone()));
-    let weekly = ch
-        .and_then(|u| u.weekly.clone())
-        .or_else(|| m.weekly.clone())
-        .or_else(|| shared.and_then(|s| s.weekly.clone()));
-    (session, weekly)
+    now: DateTime<Utc>,
+) -> PlacementHostModel {
+    let account = usage.get(account_of(&m.model));
+    let fresh = account.is_some_and(|u| now.timestamp() - u.observed_at <= USAGE_FRESH_SECS);
+    let window = |ch: Option<&PlacementWindow>,
+                  host: Option<&PlacementWindow>,
+                  other: Option<&PlacementWindow>| {
+        if fresh && let Some(ch) = ch {
+            return Some(ch.clone());
+        }
+        let reported = host.or(other);
+        let floor = ch.filter(|w| parse_placement_time(&w.resets_at).is_some_and(|t| t > now));
+        match (reported, floor) {
+            (Some(r), Some(f)) => {
+                let used =
+                    |w: &PlacementWindow| live_used(Some(w), now).map_or(0.0, |w| w.used_percent);
+                Some(if used(f) > used(r) { f } else { r }.clone())
+            }
+            (r, f) => r.or(f).cloned(),
+        }
+    };
+    let blocked = m
+        .blocked
+        .clone()
+        .filter(|b| !b.is_empty())
+        .or_else(|| {
+            account
+                .is_some_and(|u| u.disabled)
+                .then(|| GATEWAY_DISABLED.to_string())
+        })
+        .or_else(|| m.blocked.clone());
+    PlacementHostModel {
+        blocked,
+        session: window(
+            account.and_then(|u| u.session.as_ref()),
+            m.session.as_ref(),
+            shared.and_then(|s| s.session.as_ref()),
+        ),
+        weekly: window(
+            account.and_then(|u| u.weekly.as_ref()),
+            m.weekly.as_ref(),
+            shared.and_then(|s| s.weekly.as_ref()),
+        ),
+    }
 }
 
 /// A window rounded to whole percents, so the snapshot changes only when the
@@ -3632,6 +3680,7 @@ mod tests {
                     weekly: None,
                     observed_at,
                     provider: "claude".into(),
+                    disabled: false,
                 },
             )])
         };
@@ -3709,7 +3758,8 @@ mod tests {
             NOW + 120
         );
 
-        // A stale ClickHouse reading gives way to the host's.
+        // A stale ClickHouse reading stays a floor under the host's lower
+        // one until its window resets.
         let resp = client
             .sync_placement_with_usage(
                 "host-a".into(),
@@ -3719,7 +3769,39 @@ mod tests {
             )
             .await
             .expect("sync");
+        assert_eq!(session_of(&resp), Some(100.0));
+        // A stale reading above the floor: the host's wins.
+        let resp = client
+            .sync_placement_with_usage(
+                "host-a".into(),
+                request(10.0, NOW + 240, vec![thread("thr-1", "coding", DAVID)]),
+                NOW + 240,
+                &reading(5.0, NOW + 240 - USAGE_FRESH_SECS - 1),
+            )
+            .await
+            .expect("sync");
         assert_eq!(session_of(&resp), Some(10.0));
+
+        // The gateway turned the account off: unavailable, whatever the
+        // host reports.
+        let mut off = reading(10.0, NOW + 300);
+        off.get_mut("claude-david").unwrap().disabled = true;
+        let resp = client
+            .sync_placement_with_usage(
+                "host-a".into(),
+                request(10.0, NOW + 300, vec![thread("thr-1", "coding", DAVID)]),
+                NOW + 300,
+                &off,
+            )
+            .await
+            .expect("sync");
+        assert_eq!(resp.profiles[0].ranked[0].state, "unavailable");
+        let snapshot = client.usage_snapshot().await.unwrap().unwrap();
+        assert_eq!(snapshot.at, NOW + 300, "turning off replicates at once");
+        assert_eq!(
+            snapshot.models[&key].blocked.as_deref(),
+            Some(GATEWAY_DISABLED)
+        );
         client.close().await.expect("close");
     }
 
