@@ -1,6 +1,7 @@
 // What the local lookup ahead of a turn (core/Lookup.kt) searches, kept on
-// the phone so it costs the turn nothing: the contacts with their nicknames
-// and numbers (read again after 10 minutes), the owner's Matrix rooms (a
+// the phone so it costs the turn nothing: the owner's Google Contacts with
+// their nicknames and numbers (GoogleContacts.kt, kept in a file and read
+// again in the background after 10 minutes; not the phone's contact list), the owner's Matrix rooms (a
 // sliding sync of all of them takes seconds, so the last one is kept in a
 // file and read again in the background after 10 minutes), and the T3
 // agents Prism knows (read again after 30 seconds). Each is refreshed in the
@@ -10,16 +11,14 @@
 
 package at.quickme.prism.assistant
 
-import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
 import android.os.SystemClock
-import android.provider.ContactsContract
 import android.util.Log
 import at.quickme.prism.MasMatrixToken
 import at.quickme.prism.MatrixAuth
 import at.quickme.prism.PrismApi
 import at.quickme.prism.Settings
+import at.quickme.prism.assistant.core.GooglePeople
 import at.quickme.prism.assistant.core.Lookup
 import at.quickme.prism.assistant.core.Matrix
 import at.quickme.prism.assistant.core.ToolArgumentException
@@ -47,7 +46,8 @@ internal object PhoneIndex {
         fun age() = SystemClock.elapsedRealtime() - at
     }
 
-    @Volatile private var people: Kept<List<Lookup.Person>>? = null
+    /** The contacts with the wall-clock time they were read (they outlive the process in GoogleContacts' file). */
+    @Volatile private var people: Pair<List<Lookup.Person>, Long>? = null
     /** Rooms with the wall-clock time they were read (they outlive the process in [roomsFile]). */
     @Volatile private var rooms: Pair<String, Pair<List<Matrix.Room>, Long>>? = null
     @Volatile private var agents: Kept<List<Lookup.Agent>>? = null
@@ -58,7 +58,8 @@ internal object PhoneIndex {
     /** Reads again in the background what is old. */
     fun refresh(c: Context) {
         val app = c.applicationContext
-        if ((people?.age() ?: Long.MAX_VALUE) > PEOPLE_MS) once(readingPeople) { readPeople(app) }
+        people(app)
+        if (System.currentTimeMillis() - (people?.second ?: 0L) > PEOPLE_MS) once(readingPeople) { readPeople(app) }
         if (roomsAge(app) > ROOMS_MS) once(readingRooms) { readRooms(app) }
         if ((agents?.age() ?: Long.MAX_VALUE) > AGENTS_MS) once(readingAgents) { readAgents(app) }
     }
@@ -90,8 +91,12 @@ internal object PhoneIndex {
         Lookup.framed(found)
     }
 
-    /** The contacts, read now when there are none yet. */
-    fun people(c: Context): List<Lookup.Person> = people?.value ?: readPeople(c.applicationContext)
+    /** The contacts as last read (from the file after a restart); none before the first read. Never waits for Google. */
+    fun people(c: Context): List<Lookup.Person> {
+        people?.let { return it.first }
+        val kept = GoogleContacts.kept(c.applicationContext) ?: return emptyList()
+        return GooglePeople.people(kept.first).also { people = it to kept.second }
+    }
 
     /** The owner's Matrix rooms as last read (from the file after a restart), or null. */
     fun rooms(c: Context): List<Matrix.Room>? {
@@ -157,48 +162,21 @@ internal object PhoneIndex {
         return list
     }
 
-    /** Every contact with a number or a nickname, starred ones first. */
-    private fun readPeople(c: Context): List<Lookup.Person> {
-        if (c.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return emptyList()
+    /** The owner's Google Contacts, starred ones first (GoogleContacts.kt), read now and kept. */
+    private suspend fun readPeople(c: Context): List<Lookup.Person> {
         val started = SystemClock.elapsedRealtime()
-        class Building(val name: String, val starred: Boolean) {
-            val nicknames = ArrayList<String>()
-            val numbers = ArrayList<Lookup.Number>()
-        }
-        val byId = LinkedHashMap<Long, Building>()
-        val phone = ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE
-        val nickname = ContactsContract.CommonDataKinds.Nickname.CONTENT_ITEM_TYPE
-        c.contentResolver.query(
-            ContactsContract.Data.CONTENT_URI,
-            arrayOf(
-                ContactsContract.Data.CONTACT_ID,
-                ContactsContract.Data.DISPLAY_NAME_PRIMARY,
-                ContactsContract.Data.MIMETYPE,
-                ContactsContract.Data.DATA1,
-                ContactsContract.Data.DATA2,
-                ContactsContract.Data.DATA3,
-                ContactsContract.Data.STARRED,
-            ),
-            "${ContactsContract.Data.MIMETYPE} IN (?, ?)",
-            arrayOf(phone, nickname),
-            null,
-        )?.use { cur ->
-            while (cur.moveToNext()) {
-                val name = cur.getString(1)?.takeIf { it.isNotBlank() } ?: continue
-                val value = cur.getString(3)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-                val p = byId.getOrPut(cur.getLong(0)) { Building(name, cur.getInt(6) != 0) }
-                if (cur.getString(2) == phone) {
-                    val label = ContactsContract.CommonDataKinds.Phone.getTypeLabel(c.resources, cur.getInt(4), cur.getString(5)).toString()
-                    if (p.numbers.none { at.quickme.prism.assistant.core.PhoneNumbers.same(it.number, value) }) p.numbers.add(Lookup.Number(value, label))
-                } else if (!value.equals(name, ignoreCase = true) && value !in p.nicknames) {
-                    p.nicknames.add(value)
-                }
-            }
-        }
-        val list = byId.entries.sortedByDescending { it.value.starred }
-            .map { (id, p) -> Lookup.Person(p.name, p.nicknames, p.numbers, id) }
-        people = Kept(list, SystemClock.elapsedRealtime())
-        Log.i(TAG, "${list.size} contacts read in ${SystemClock.elapsedRealtime() - started}ms")
+        val list = GooglePeople.people(GoogleContacts.read(c))
+        people = list to System.currentTimeMillis()
+        Log.i(TAG, "${list.size} Google contacts read in ${SystemClock.elapsedRealtime() - started}ms")
         return list
+    }
+
+    /** The contacts as kept, else read from Google now; Google's error says why when it can't. */
+    suspend fun peopleNow(c: Context): List<Lookup.Person> = people(c).ifEmpty { readPeople(c.applicationContext) }
+
+    /** A contact was changed: read them all again soon. */
+    fun peopleChanged(c: Context) {
+        people = people?.let { it.first to 0L }
+        refresh(c)
     }
 }
