@@ -342,6 +342,32 @@ static HEALTH: std::sync::Mutex<Option<(String, std::time::Instant, bool)>> =
 
 /// Whether the workers answer at `url` (`GET /v1/health`), remembered
 /// briefly so a burst of actions checks once.
+/// Probes the `prism host` a request for `target` would go to, when this
+/// device can't tell yet whether it is up, so the request is written
+/// pre-claimed for a live host (`rocky_prism::hosts`). At most two seconds,
+/// and only for a registered host running requests; nothing is written.
+async fn probe_host_for(client: &PrismClient, target: &str) {
+    static HTTP: std::sync::LazyLock<Option<reqwest::Client>> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(2))
+            .build()
+            .ok()
+    });
+    if let Some(http) = HTTP.as_ref() {
+        prism_worker::host::probe_target(client, http, target, now_unix()).await;
+    }
+}
+
+/// The machine whose T3 runs an agent, as follow-ups are addressed.
+fn agent_machine(agent: &AgentRow) -> &str {
+    if agent.client.is_empty() {
+        &agent.target
+    } else {
+        &agent.client
+    }
+}
+
 async fn workers_reachable(url: &str) -> bool {
     if url.is_empty() {
         return true;
@@ -963,6 +989,7 @@ impl Api {
         };
         let request_id = self.request_id(body, &format!("agent:{task}:{target}:{request}"))?;
         let c = &self.client;
+        probe_host_for(c, &target).await;
         retrying(|| {
             c.request_agent(
                 &request_id,
@@ -1002,7 +1029,7 @@ impl Api {
     }
 
     async fn message(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
-        self.agent(id).await?;
+        let agent = self.agent(id).await?;
         let text = str_field(body, "text");
         if text.trim().is_empty() {
             return Err(ApiError::invalid("Say what the agent should do."));
@@ -1014,6 +1041,7 @@ impl Api {
         }
         let request_id = self.request_id(body, &format!("message:{id}:{text}"))?;
         let c = &self.client;
+        probe_host_for(c, agent_machine(&agent)).await;
         retrying(|| {
             c.request_agent_message(&request_id, id, text.trim(), &self.device, now_unix())
         })
@@ -1046,6 +1074,7 @@ impl Api {
         }
         let request_id = self.request_id(body, &format!("stop:{id}"))?;
         let c = &self.client;
+        probe_host_for(c, agent_machine(&agent)).await;
         retrying(|| c.request_agent_stop(&request_id, id, &self.device, now_unix())).await?;
         let unreachable = self
             .unless_reachable(Direct::AgentMessage, &request_id)

@@ -81,11 +81,13 @@ impl LeaderWork {
             eprintln!("prism-worker: numbering alerts failed; retrying: {err}");
         }
         self.publish_device_config(now).await;
-        // The hosts' mesh: say this worker leads (a host hands the T3 scans
-        // back only then), take back what stale hosts hold, and raise each
-        // host's check while requests wait for it.
-        if let Err(err) = self.client.beat_leader(&self.worker, now).await {
-            eprintln!("prism-worker: the leader's heartbeat failed: {err}");
+        // The hosts' mesh: mark that this worker leads (written only when
+        // the mark names another worker, never as a heartbeat; a host hands
+        // the T3 scans back once it has synced with the leader it names),
+        // take back what down hosts hold, and raise each host's check while
+        // requests wait for it.
+        if let Err(err) = self.client.mark_leader(&self.worker, now).await {
+            eprintln!("prism-worker: marking the leader failed: {err}");
         }
         crate::host::lead_hosts(&self.client, now).await;
         // What hosts left for the leader to push (`Pusher::deferred`).
@@ -1337,26 +1339,42 @@ mod tests {
     // --- The `prism host` mesh --------------------------------------------
 
     /// david-server runs `prism host` with the rig's T3 (the same T3 the
-    /// leader reaches): registered with a heartbeat at `seen`.
-    async fn register_host(rig: &Rig, seen: i64) {
+    /// leader reaches): registered once, with a `/health` the test switches
+    /// up and down, and probed once at the rig's clock ([`probe_hosts`]).
+    async fn register_host(rig: &Rig) -> crate::testutil::FakeHealth {
+        let health = crate::testutil::FakeHealth::start("david-server", "").await;
         // The rig's replica has no network, so no contact of its own: the
         // entry as a host's registration leaves it.
         let entry = rocky_prism::HostEntry {
             machine: "david-server".into(),
             contact: "rocky://peer/test".into(),
+            health: health.url.clone(),
             runs_requests: true,
             registered_at: NOW,
-            seen_at: seen,
             ..Default::default()
         };
         rig.client
             .set_setting(
                 &format!("{}david-server", rocky_prism::HOST_SETTING_PREFIX),
                 &serde_json::to_string(&entry).expect("json"),
-                seen,
+                NOW,
             )
             .await
             .expect("register");
+        probe_hosts(rig).await;
+        health
+    }
+
+    /// What every worker's `watch_hosts` does every 30 s: probe each host's
+    /// `/health` at the rig's clock (in memory only).
+    async fn probe_hosts(rig: &Rig) -> usize {
+        crate::host::probe_hosts(
+            &rig.client,
+            &reqwest::Client::new(),
+            "",
+            rig.clock.load(Ordering::SeqCst),
+        )
+        .await
     }
 
     fn host_work(rig: &Rig) -> crate::host::HostWork {
@@ -1423,7 +1441,7 @@ mod tests {
         let rig = rig().await;
         // The leader published its config, then the cluster went away.
         rig.work("prism-worker-0").tick().await.expect("tick");
-        register_host(&rig, NOW).await;
+        let health = register_host(&rig).await;
         let host = host_work(&rig);
         let request = |id: &'static str| {
             let client = Arc::clone(&rig.client);
@@ -1470,32 +1488,27 @@ mod tests {
         // it alone.
         let direct = phone(&rig, Duration::from_secs(20)).await;
         request("h2").await;
+        // The host's request loop picks it up (acknowledges, then runs it)
+        // while the phone waits.
         let racing = tokio::spawn({
-            let client = Arc::clone(&rig.client);
-            let at = rig.clock.load(Ordering::SeqCst);
+            let host = host_work(&rig);
             async move {
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                client
-                    .acknowledge_held(
-                        rocky_prism::RequestTable::AgentRequests,
-                        "h2",
-                        "host:david-server",
-                        at,
-                    )
-                    .await
-                    .expect("ack")
+                host.run_held().await.expect("host")
             }
         });
         assert!(!direct.agent_request("h2").await.expect("left to the host"));
-        assert!(racing.await.expect("ack"));
-        assert_eq!(host.run_held().await.expect("host"), 1);
+        assert_eq!(racing.await.expect("ran"), 1);
+        // Acknowledged and finished: nothing to run again.
+        assert_eq!(host.run_held().await.expect("host"), 0);
         let h2 = outcome(&rig, "h2").await;
         assert_eq!(h2.claimed_by.as_deref(), Some("host:david-server"));
         assert!(h2.done_at.is_some());
         assert_eq!(rig.t3.launches.lock().expect("launches").len(), 2);
 
-        // The host acknowledged h3, then went down before it finished; its
-        // heartbeat goes stale and the phone runs it without waiting.
+        // The host acknowledged h3, then went down before it finished: it
+        // no longer answers the phone's probe, and the phone runs it
+        // without waiting.
         request("h3").await;
         assert!(
             rig.client
@@ -1503,15 +1516,22 @@ mod tests {
                     rocky_prism::RequestTable::AgentRequests,
                     "h3",
                     "host:david-server",
-                    NOW
+                    NOW,
+                    NOW - CLAIM_TIMEOUT_SECS,
                 )
                 .await
                 .expect("ack")
         );
         let direct = phone(&rig, Duration::from_secs(3600)).await;
+        health.set(false);
         rig.clock
             .fetch_add(rocky_prism::HOST_STALE_SECS + 1, Ordering::SeqCst);
+        let started = std::time::Instant::now();
         assert!(direct.agent_request("h3").await.expect("taken over"));
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "it didn't wait out the grace"
+        );
         let h3 = outcome(&rig, "h3").await;
         assert_eq!(h3.claimed_by.as_deref(), Some("device:david-phone"));
         assert!(h3.done_at.is_some());
@@ -1520,7 +1540,8 @@ mod tests {
         assert_eq!(rig.t3.distinct_threads(), 3);
 
         // A phone without a session with that machine leaves it waiting.
-        register_host(&rig, rig.clock.load(Ordering::SeqCst)).await;
+        health.set(true);
+        assert_eq!(probe_hosts(&rig).await, 1);
         request("h4").await;
         rig.client
             .delete_setting(&crate::direct::session_key(
@@ -1584,7 +1605,7 @@ mod tests {
         let rig = rig().await;
         let work = rig.work("prism-worker-0");
         work.tick().await.expect("tick");
-        register_host(&rig, NOW).await;
+        let _health = register_host(&rig).await;
         let host = host_work(&rig);
 
         // The cluster is healthy: the host runs a request of its own (as it
@@ -1665,9 +1686,11 @@ mod tests {
     }
 
     /// A host that stops: requests that wait for it raise its
-    /// `prism-host-requests` check (a condition, not an event); once its
-    /// heartbeat is stale the leader takes them back and runs them, and the
-    /// check resolves by itself. A host gone for a week is forgotten.
+    /// `prism-host-requests` check (a condition, not an event); once it
+    /// hasn't answered the leader's probes for `HOST_STALE_SECS` the leader
+    /// takes them back and runs them, and the check resolves by itself.
+    /// Down for an hour, it is marked down (one write); a week after that
+    /// mark it is forgotten.
     #[tokio::test]
     async fn the_leader_takes_back_a_stopped_hosts_requests_and_alerts_while_they_wait() {
         let rig = rig().await;
@@ -1675,7 +1698,7 @@ mod tests {
         let at = |secs: i64| {
             rig.clock.store(NOW + secs, Ordering::SeqCst);
         };
-        register_host(&rig, NOW).await;
+        let health = register_host(&rig).await;
         rig.client
             .request_agent("w1", "do", "david-server", "x", "", "", "david-phone", NOW)
             .await
@@ -1698,17 +1721,41 @@ mod tests {
 
         // Ten minutes on, the host is alive but hasn't run it: a warning.
         at(rocky_prism::HOST_WAIT_ALERT_SECS);
-        register_host(&rig, NOW + rocky_prism::HOST_WAIT_ALERT_SECS).await;
+        assert_eq!(probe_hosts(&rig).await, 1);
         work.tick().await.expect("tick");
         let alerts = open().await;
         assert_eq!(alerts.len(), 1, "{alerts:?}");
         assert_eq!(alerts[0].host, "david-server");
         assert_eq!(rig.t3.launches.lock().expect("launches").len(), 0);
 
-        // It stopped: once its heartbeat is stale the leader takes the
-        // request back and runs it through its own config, and the check
-        // ends by itself.
+        // The alert's text doesn't count minutes, so the next tick writes
+        // nothing new.
+        let text = |alerts: Vec<rocky_prism::AlertView>| {
+            alerts
+                .into_iter()
+                .map(|a| (a.key, a.summary, a.updated_at))
+                .collect::<Vec<_>>()
+        };
+        let settled = text(open().await);
+        at(rocky_prism::HOST_WAIT_ALERT_SECS + 60);
+        work.tick().await.expect("tick");
+        assert_eq!(text(open().await), settled);
+
+        // It stopped: once it hasn't answered for HOST_STALE_SECS the
+        // leader takes the request back and runs it through its own config,
+        // and the check ends by itself.
+        health.set(false);
+        let stopped = rocky_prism::HOST_WAIT_ALERT_SECS + 90;
+        at(stopped);
+        assert_eq!(probe_hosts(&rig).await, 0);
+        work.tick().await.expect("tick");
+        assert_eq!(
+            outcome(&rig, "w1").await.claimed_by.as_deref(),
+            Some("host:david-server"),
+            "not down yet"
+        );
         at(rocky_prism::HOST_WAIT_ALERT_SECS + rocky_prism::HOST_STALE_SECS + 1);
+        probe_hosts(&rig).await;
         work.tick().await.expect("tick");
         let w1 = outcome(&rig, "w1").await;
         assert_eq!(w1.claimed_by.as_deref(), Some("prism-worker-0"));
@@ -1732,9 +1779,45 @@ mod tests {
             .expect("request");
         assert_eq!(outcome(&rig, "w2").await.claimed_by, None);
 
+        // Down for an hour: the leader marks it down, once.
+        assert_eq!(
+            rig.client
+                .host_down_since("david-server")
+                .await
+                .expect("mark"),
+            None
+        );
+        at(stopped + 3600);
+        probe_hosts(&rig).await;
+        work.tick().await.expect("tick");
+        assert_eq!(
+            rig.client
+                .host_down_since("david-server")
+                .await
+                .expect("mark"),
+            Some(NOW + stopped)
+        );
+        let settings = rig.client.list_settings().await.expect("settings");
+        at(stopped + 7200);
+        probe_hosts(&rig).await;
+        work.tick().await.expect("tick");
+        assert_eq!(
+            rig.client.list_settings().await.expect("settings"),
+            settings,
+            "nothing written while it stays down"
+        );
+
         // Retired for a week: forgotten, no longer a mesh peer.
-        at(crate::host::HOST_FORGET_SECS + 3600);
+        at(stopped + crate::host::HOST_FORGET_SECS + 1);
+        probe_hosts(&rig).await;
         work.tick().await.expect("tick");
         assert!(rig.client.hosts().await.expect("hosts").is_empty());
+        assert_eq!(
+            rig.client
+                .host_down_since("david-server")
+                .await
+                .expect("mark"),
+            None
+        );
     }
 }

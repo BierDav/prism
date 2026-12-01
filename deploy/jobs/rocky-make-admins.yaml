@@ -5,13 +5,18 @@
 # Argo CD never runs it; apply it by hand after a pod or a dev host joins.
 # Running it again changes nothing for those already promoted.
 #
-# It reads the database's root key phrase (pod 0's prism-root.key, from the
+# It reads the database's root key phrase (the prism-root.key of the
 # replica that created the database) from the short-lived Secret
-# prism-rocky-root and passes it, inside the cluster only, to pod 0's
-# internal port 8081 (no ingress reaches it) for one call:
-# POST /v1/rocky/admins. Pod 0 lends the key to Rocky for that call and
-# never stores, logs or answers it. The Job's log lists each person and its
-# outcome, never the root.
+# prism-rocky-root and passes it, inside the cluster only, to an admin
+# replica's internal port 8081 (no ingress reaches it) for one call:
+# POST /v1/rocky/admins. Any admin replica works; the one that created the
+# database is an admin from the start, so the Job names that pod. It lends
+# the key to Rocky for that call and never stores, logs or answers it. The
+# Job's log lists each person and its outcome, never the root.
+#
+# A host the leader forgot (gone for a week) is marked retired; this Job
+# demotes it, which ends its Rocky identity and devices, so it frees its
+# admin place and stops being a peer.
 #
 # The Secret is owned by the Job, so Kubernetes deletes both
 # ttlSecondsAfterFinished after the Job ends, whether it succeeded or not.
@@ -61,6 +66,7 @@ spec:
           image: ghcr.io/bierdav/prism-worker@sha256:REPLACE_WITH_WORKER_DIGEST
           args:
             - make-admins
+            # An admin replica: the one that created the database.
             - http://prism-worker-0.prism-worker.monitoring.svc.cluster.local.:8081
           env:
             - name: PRISM_ROOT_FILE

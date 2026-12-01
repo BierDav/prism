@@ -50,4 +50,7 @@ http-body-util = "0.1"
 p256 = { version = "0.13", features = ["ecdsa"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 tempfile = "3"
+# Reads a replica's retained-history counter in the idle-mesh test (the
+# version Rocky's own SQLite pulls in).
+rusqlite = { version = "=0.40.2", default-features = false }
 tower = { version = "0.5", features = ["util"] }

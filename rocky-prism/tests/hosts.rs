@@ -261,8 +261,8 @@ async fn requests_for_a_registered_host_are_written_claimed_by_it() {
         aliases: vec!["mb".into()],
         contact: contact.clone(),
         node: node.clone(),
+        health: "http://david-mb.netbird.cloud:7412/health".into(),
         registered_at: NOW,
-        seen_at: NOW,
         runs_requests: true,
     };
     assert!(client.register_host(&entry, NOW).await.expect("register"));
@@ -271,33 +271,60 @@ async fn requests_for_a_registered_host_are_written_claimed_by_it() {
         ..entry.clone()
     };
     assert!(client.register_host(&bad, NOW).await.is_err());
-    // A restart within the minute writes nothing; its heartbeat is written
-    // about once a minute, and the first registration time stays.
+    // Registered once, it never writes again while nothing changes: no
+    // heartbeat, however much later, and the first registration time stays.
     let before = client.list_settings().await.expect("settings");
     let again = |at: i64| HostEntry {
         registered_at: at,
-        seen_at: at,
         ..entry.clone()
     };
-    assert!(
-        !client
-            .register_host(&again(NOW + 30), NOW + 30)
-            .await
-            .expect("again")
-    );
+    for later in [NOW + 30, NOW + 3600, NOW + 7 * 86_400] {
+        assert!(
+            !client
+                .register_host(&again(later), later)
+                .await
+                .expect("again")
+        );
+    }
     assert_eq!(client.list_settings().await.expect("settings"), before);
     assert_eq!(
         client.hosts().await.expect("hosts"),
         std::slice::from_ref(&entry)
     );
-    assert!(
+    // A change (a new health URL) writes, keeping the registration time.
+    let moved = HostEntry {
+        health: "http://100.64.0.9:7412/health".into(),
+        ..again(NOW + 60)
+    };
+    assert!(client.register_host(&moved, NOW + 60).await.expect("moved"));
+    let now_registered = client.hosts().await.expect("hosts");
+    assert_eq!(now_registered[0].registered_at, NOW);
+    assert_eq!(now_registered[0].health, moved.health);
+    // Registered but never probed by this process: unknown, so nothing is
+    // pre-claimed for it yet. Once a probe answers, it is live.
+    client
+        .request_agent(
+            "r00",
+            "do",
+            "david-mb",
+            "x",
+            "",
+            "",
+            "david-pixel",
+            NOW + 60,
+        )
+        .await
+        .expect("request");
+    assert_eq!(
         client
-            .register_host(&again(NOW + 60), NOW + 60)
+            .request_outcome(RequestTable::AgentRequests, "r00")
             .await
-            .expect("beat")
+            .expect("read")
+            .expect("r00")
+            .claimed_by,
+        None
     );
-    let beat = client.hosts().await.expect("hosts");
-    assert_eq!((beat[0].registered_at, beat[0].seen_at), (NOW, NOW + 60));
+    client.note_host_probe("david-mb", true, NOW + 60);
     // Its own contact is no peer of its own.
     assert!(client.mesh_contacts().await.expect("mesh").is_empty());
 
@@ -334,7 +361,7 @@ async fn requests_for_a_registered_host_are_written_claimed_by_it() {
         .into_iter()
         .map(|r| r.request_id)
         .collect();
-    assert_eq!(claimable, ["r0", "r3", "r4", "r5", "r6"]);
+    assert_eq!(claimable, ["r0", "r00", "r3", "r4", "r5", "r6"]);
     for claimer in ["prism-worker-0", "device:david-pixel"] {
         assert!(
             !client
@@ -423,9 +450,11 @@ async fn requests_for_a_registered_host_are_written_claimed_by_it() {
 }
 
 /// A host that stops (retired, crashed, its data directory replaced) stops
-/// getting requests once its heartbeat is stale; what it holds is taken
-/// back for the leader, and a device takes over only what the host hasn't
-/// acknowledged within the grace, or what a stale host holds.
+/// getting requests once it hasn't answered this process's probes for
+/// [`HOST_STALE_SECS`]; what it holds is taken back for the leader (but not
+/// what it acknowledged less than the claim timeout ago), and a device
+/// takes over only what the host hasn't acknowledged within the grace, or
+/// what a down host holds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
     use rocky_prism::{HOST_ACK_GRACE_SECS, HOST_STALE_SECS};
@@ -445,6 +474,7 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
         ..HostEntry::default()
     };
     client.register_host(&entry, NOW).await.expect("register");
+    client.note_host_probe("david-tp", true, NOW);
     let claim = host_claim("david-tp");
     let held = |table| {
         let client = &client;
@@ -466,12 +496,31 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
             .expect("request");
     }
     // The host acknowledges r1 as it picks it up; nobody takes that over
-    // while its heartbeat is fresh, however late.
+    // while it answers its probes, however late. Acknowledged, it isn't
+    // run again until the claim timeout has passed.
     assert!(
         client
-            .acknowledge_held(RequestTable::AgentRequests, "r1", &claim, NOW + 1)
+            .acknowledge_held(
+                RequestTable::AgentRequests,
+                "r1",
+                &claim,
+                NOW + 1,
+                NOW - 300
+            )
             .await
             .expect("ack")
+    );
+    assert!(
+        !client
+            .acknowledge_held(
+                RequestTable::AgentRequests,
+                "r1",
+                &claim,
+                NOW + 2,
+                NOW - 299
+            )
+            .await
+            .expect("running")
     );
     assert_eq!(
         held(RequestTable::AgentRequests).await,
@@ -513,9 +562,15 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
     assert_eq!(waits.len(), 1);
     assert_eq!((waits[0].requests, waits[0].oldest), (2, NOW));
 
-    // The host stops: past HOST_STALE_SECS, nothing new is claimed for it.
+    // The host stops answering: past HOST_STALE_SECS, nothing new is
+    // claimed for it.
     let later = NOW + HOST_STALE_SECS + 1;
-    assert!(!client.hosts().await.expect("hosts")[0].alive(later));
+    client.note_host_probe("david-tp", false, NOW + 30);
+    assert_eq!(
+        client.host_state("david-tp", later),
+        rocky_prism::HostState::Down
+    );
+    assert!(!client.host_live(&entry, later));
     client
         .request_agent("r4", "do", "david-tp", "x", "", "", "david-pixel", later)
         .await
@@ -529,18 +584,26 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
             .claimed_by,
         None
     );
-    // A device may take over even an acknowledged claim of a stale host.
-    assert!(take("r1", later, true).await);
-    // The leader takes back the rest; the leader's ordinary pass runs them.
+    // The leader never takes back what the host acknowledged less than
+    // the claim timeout ago: it may be launching it right now.
     assert_eq!(
         client
-            .release_host_claims("david-tp")
+            .release_host_claims("david-tp", NOW)
             .await
             .expect("release"),
         1
     );
     assert_eq!(
-        client.release_host_claims("david-tp").await.expect("again"),
+        held(RequestTable::AgentRequests).await,
+        [("r1".to_string(), true)]
+    );
+    // A device may take over even an acknowledged claim of a down host.
+    assert!(take("r1", later, true).await);
+    assert_eq!(
+        client
+            .release_host_claims("david-tp", NOW + 2)
+            .await
+            .expect("again"),
         0
     );
     assert!(client.host_waits().await.expect("waits").is_empty());
@@ -553,9 +616,12 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
         .collect();
     assert_eq!(claimable, ["r3", "r4"]);
 
-    // Back up: its heartbeat makes it alive again.
-    assert!(client.register_host(&entry, later).await.expect("beat"));
-    assert!(client.hosts().await.expect("hosts")[0].alive(later));
+    // Back up: it answers its probe, so it is live again, with no write.
+    let settings = client.list_settings().await.expect("settings");
+    client.note_host_probe("david-tp", true, later);
+    assert!(client.host_live(&entry, later));
+    assert!(!client.register_host(&entry, later).await.expect("same"));
+    assert_eq!(client.list_settings().await.expect("settings"), settings);
     // A host with no T3 MCP session is a mesh member only.
     let mesh_only = HostEntry {
         runs_requests: false,

@@ -2,40 +2,60 @@
 //! addressed to them.
 //!
 //! Every dev host runs `prism host` (`prism-worker host`): a Rocky replica
-//! with a listener on its NetBird address. Each host registers itself in the
-//! replicated `settings` table as `prism.host.<machine>` ([`HostEntry`]):
-//! its Rocky contact, node and aliases, and a heartbeat (`seenAt`) it
-//! refreshes about once a minute ([`HOST_HEARTBEAT_SECS`]). Rocky syncs only
-//! with peers it lists, so every host and every worker adds the contacts of
-//! every registered host ([`PrismClient::mesh_contacts`]), and the replicas
-//! keep syncing with each other while the cluster is unreachable.
+//! with a listener on its NetBird address, and a small HTTP `/health` beside
+//! it (port 7412). Each host registers itself in the replicated `settings`
+//! table as `prism.host.<machine>` ([`HostEntry`]): its Rocky contact, node,
+//! aliases and health URL. The row is written only when one of those
+//! changes, never as a heartbeat: every replicated write stays in Rocky's
+//! history on every replica, phones included, until a compaction (see
+//! [`PrismClient::register_host`]). Rocky syncs only with peers it lists, so
+//! every host and every worker adds the contacts of every registered host
+//! ([`PrismClient::mesh_contacts`]), and the replicas keep syncing with each
+//! other while the cluster is unreachable.
 //!
-//! A request addressed to a live host (one that runs requests and whose
-//! heartbeat is at most [`HOST_STALE_SECS`] old) is written already claimed
-//! as `host:<machine>` ([`HOST_CLAIM_PREFIX`]), with `claimed_at` equal to
+//! **Liveness is local.** Whoever needs to know whether a host is up probes
+//! its `/health` and keeps the answer in memory ([`HostLiveness`],
+//! [`PrismClient::note_host_probe`]): the workers and the hosts every
+//! [`HOST_PROBE_EVERY_SECS`], a device on demand. Nothing about liveness is
+//! written to the replica. A host is **live** to this process when it runs
+//! requests and answered a probe at most [`HOST_STALE_SECS`] ago, and
+//! **down** once this process has probed for that long without an answer
+//! ([`HostState`]). Rocky's own per-peer status can't stand in for it on
+//! beta.15: `PeerStatus::last_exchange` moves only when a link opens or an
+//! inbound sync runs, and an idle link has no keepalive, so a host that
+//! lost power can look connected for long.
+//!
+//! A request addressed to a live host is written already claimed as
+//! `host:<machine>` ([`HOST_CLAIM_PREFIX`]), with `claimed_at` equal to
 //! `requested_at`: [`PrismClient::request_agent`] for new agents, and
-//! follow-ups and stops for an agent whose T3 is a registered host. The
-//! host acknowledges a row when it picks it up
+//! follow-ups and stops for an agent whose T3 is a registered host. A
+//! writer that never probed the host (unknown) writes it unclaimed, as
+//! before the mesh. The host acknowledges a row when it picks it up
 //! ([`PrismClient::acknowledge_held`]: `claimed_at` moves past
 //! `requested_at`). Then:
 //!
 //! - The leader's ordinary claims skip `host:%` as they skip `device:%`, but
-//!   the leader takes back every claim of a host whose heartbeat went stale
-//!   ([`PrismClient::release_host_claims`]) and runs it as before.
+//!   the leader takes back what a down host holds
+//!   ([`PrismClient::release_host_claims`]) and runs it as before, except a
+//!   request the host acknowledged less than the claim timeout ago.
 //! - A device that can't reach the workers takes over a `host:` claim the
 //!   host didn't acknowledge within [`HOST_ACK_GRACE_SECS`], or whose host
-//!   is stale ([`PrismClient::take_over_host_claim`]).
+//!   doesn't answer its probe ([`PrismClient::take_over_host_claim`]).
 //!
-//! Whoever runs it launches into the same T3 with the same request-keyed
-//! `clientRequestId`, so T3 starts one thread even when two of them ran it.
-//! A request whose project is "auto" is not pre-claimed: picking the project
-//! takes the workers' text generation, which a host doesn't have.
+//! Whoever runs it launches with the same request-keyed `clientRequestId`.
+//! T3 scopes that key to the MCP session it arrives on (and a call
+//! forwarded through a T3 link arrives re-keyed), so it deduplicates only
+//! the retries of one runner; the claim rules above are what keep two
+//! runners apart. A request whose project is "auto" is not pre-claimed:
+//! picking the project takes the workers' text generation, which a host
+//! doesn't have.
 
 use crate::alerts::{DEVICE_CLAIM_PREFIX, HOST_CLAIM_PREFIX};
 use crate::client::{PrismClient, storage_err};
 use crate::types::PrismError;
 use rocky_sdk::{SqlValue, params};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The project an agent request leaves to the workers to pick
 /// (`prism_worker::magic::AUTO_CHOICE`).
@@ -43,30 +63,48 @@ pub const AUTO_PROJECT: &str = "auto";
 
 /// The `settings` key prefix of the registered hosts.
 pub const HOST_SETTING_PREFIX: &str = "prism.host.";
-/// How often a host refreshes its heartbeat (`seenAt`): about once a
-/// minute, not on every tick, as each write stays in the history.
-pub const HOST_HEARTBEAT_SECS: i64 = 60;
-/// A host whose heartbeat is older than this counts as gone: nothing is
-/// pre-claimed for it, and the leader takes back what it holds.
-pub const HOST_STALE_SECS: i64 = 5 * 60;
+/// The `settings` key prefix of the leader's marks for hosts that have been
+/// down a while ([`PrismClient::mark_host_down`]).
+pub const HOST_DOWN_PREFIX: &str = "prism.down.";
+/// The `settings` key prefix of hosts the leader forgot whose Rocky identity
+/// still waits to be demoted by the root holder
+/// ([`PrismClient::retire_host`]): the value is the node key, hex.
+pub const HOST_RETIRED_PREFIX: &str = "prism.retired.";
+/// How often the workers and the hosts probe each registered host's
+/// `/health`.
+pub const HOST_PROBE_EVERY_SECS: i64 = 30;
+/// A host that hasn't answered a probe for this long counts as down:
+/// nothing is pre-claimed for it, and the leader takes back what it holds.
+pub const HOST_STALE_SECS: i64 = 2 * 60;
 /// How long a device waits for a host to acknowledge a request it holds
 /// before the device runs it itself.
 pub const HOST_ACK_GRACE_SECS: i64 = 60;
 /// Requests a host has held this long unfinished raise its
 /// `prism-host-requests` check.
 pub const HOST_WAIT_ALERT_SECS: i64 = 10 * 60;
+/// The port each `prism host` serves `/health` on, on its NetBird address
+/// (P10 step 3 puts the host API there too).
+pub const HOST_HEALTH_PORT: u16 = 7412;
 /// Names no host may take as an alias: the runners' own targets.
 pub const RESERVED_TARGETS: [&str; 2] = ["cluster", AUTO_PROJECT];
-/// The `settings` key of the leader's heartbeat ([`LeaderBeat`]): a host
-/// hands the T3 scans back only once it sees a beat newer than its outage.
+/// The `settings` key of the leader's mark ([`LeaderMark`]): which replica
+/// took the leader role, written only when that changes.
 pub const LEADER_SETTING: &str = "prism.leader";
 
-/// The leader's heartbeat, refreshed about once a minute while it leads.
+/// Which worker leads, and since when: written by a replica as it takes the
+/// role over from another (rare), never refreshed. A host hands the T3
+/// scans back once the cluster answers again and it has synced with the
+/// replica this names since the outage ([`PrismClient::leader_synced_since`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LeaderBeat {
+pub struct LeaderMark {
     pub worker: String,
-    pub seen_at: i64,
+    /// The leader's Rocky node key, hex.
+    #[serde(default)]
+    pub node: String,
+    /// When it took the role (unix seconds).
+    #[serde(default)]
+    pub since: i64,
 }
 
 /// The request tables a host's claims can hold.
@@ -77,7 +115,8 @@ pub const HOST_TABLES: [crate::RequestTable; 4] = [
     crate::RequestTable::QuestionAnswers,
 ];
 
-/// One registered `prism host`, as `settings` keeps it.
+/// One registered `prism host`, as `settings` keeps it. Written only when
+/// it changes: no timestamps that move.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostEntry {
@@ -91,12 +130,13 @@ pub struct HostEntry {
     /// Its Rocky node key, hex.
     #[serde(default)]
     pub node: String,
-    /// When it first registered (unix seconds); kept across heartbeats.
+    /// Where it answers liveness probes, e.g.
+    /// `http://david-mb.netbird.cloud:7412/health`.
+    #[serde(default)]
+    pub health: String,
+    /// When it first registered (unix seconds).
     #[serde(default)]
     pub registered_at: i64,
-    /// Its heartbeat: when it last said it is up (unix seconds).
-    #[serde(default)]
-    pub seen_at: i64,
     /// Whether it has a T3 MCP session to run requests with. A host without
     /// one is a mesh member only: nothing is pre-claimed for it.
     #[serde(default)]
@@ -111,28 +151,69 @@ impl HostEntry {
         !target.is_empty() && (target == self.machine || self.aliases.iter().any(|a| a == &target))
     }
 
-    /// When it last said it is up: its heartbeat, or its registration.
-    pub fn last_seen(&self) -> i64 {
-        self.seen_at.max(self.registered_at)
-    }
-
-    /// Whether its heartbeat is at most [`HOST_STALE_SECS`] old at `now`.
-    pub fn fresh(&self, now: i64) -> bool {
-        now - self.last_seen() <= HOST_STALE_SECS
-    }
-
-    /// Whether requests may be left to it: it runs requests and is fresh.
-    pub fn alive(&self, now: i64) -> bool {
-        self.runs_requests && self.fresh(now)
-    }
-
-    /// The same host apart from its timestamps.
+    /// The same host apart from its registration time.
     fn same_registration(&self, other: &HostEntry) -> bool {
         self.machine == other.machine
             && self.aliases == other.aliases
             && self.contact == other.contact
             && self.node == other.node
+            && self.health == other.health
             && self.runs_requests == other.runs_requests
+    }
+}
+
+/// A host's liveness as this process knows it from its own probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostState {
+    /// It answered a probe at most [`HOST_STALE_SECS`] ago.
+    Live,
+    /// This process has probed it for at least [`HOST_STALE_SECS`] and it
+    /// hasn't answered in that time.
+    Down,
+    /// Not probed long enough to say (a replica that just started, or a
+    /// device that never probed it).
+    Unknown,
+}
+
+/// What this process's probes found, per machine: in memory only, so
+/// liveness costs the replicated history nothing.
+#[derive(Clone, Debug, Default)]
+pub struct HostLiveness {
+    /// The first probe this process made of each machine.
+    first: BTreeMap<String, i64>,
+    /// The last answered probe of each machine.
+    answered: BTreeMap<String, i64>,
+    /// Since when each machine hasn't answered (unset while it answers).
+    failing: BTreeMap<String, i64>,
+}
+
+impl HostLiveness {
+    fn note(&mut self, machine: &str, answered: bool, now: i64) {
+        self.first.entry(machine.to_string()).or_insert(now);
+        if answered {
+            self.answered.insert(machine.to_string(), now);
+            self.failing.remove(machine);
+        } else {
+            self.failing.entry(machine.to_string()).or_insert(now);
+        }
+    }
+
+    fn state(&self, machine: &str, now: i64) -> HostState {
+        if self
+            .answered
+            .get(machine)
+            .is_some_and(|at| now - at <= HOST_STALE_SECS)
+        {
+            return HostState::Live;
+        }
+        match self.first.get(machine) {
+            Some(first) if now - first >= HOST_STALE_SECS => HostState::Down,
+            _ => HostState::Unknown,
+        }
+    }
+
+    fn failing_since(&self, machine: &str) -> Option<i64> {
+        self.failing.get(machine).copied()
     }
 }
 
@@ -197,9 +278,10 @@ pub struct HostWait {
 }
 
 impl PrismClient {
-    /// Registers this host and refreshes its heartbeat. Writes only when
-    /// the registration changed or the heartbeat is [`HOST_HEARTBEAT_SECS`]
-    /// old, and keeps the first `registered_at`. Returns whether it wrote.
+    /// Registers this host. Writes only when the registration changed
+    /// (contact, node, aliases, health URL, or whether it runs requests),
+    /// never as a heartbeat, and keeps the first `registered_at`. Returns
+    /// whether it wrote.
     pub async fn register_host(&self, entry: &HostEntry, now: i64) -> Result<bool, PrismError> {
         if !crate::enroll::is_valid_device_name(&entry.machine) {
             return Err(PrismError::InvalidInput(format!(
@@ -213,20 +295,18 @@ impl PrismClient {
             .get_setting(&key)
             .await?
             .and_then(|v| serde_json::from_str::<HostEntry>(&v).ok());
+        if let Some(c) = &current
+            && c.same_registration(entry)
+            && c.registered_at > 0
+        {
+            return Ok(false);
+        }
         let mut wanted = entry.clone();
-        wanted.seen_at = now;
         wanted.registered_at = match &current {
             Some(c) if c.registered_at > 0 => c.registered_at,
             _ if entry.registered_at > 0 => entry.registered_at,
             _ => now,
         };
-        if let Some(c) = &current
-            && c.same_registration(&wanted)
-            && now - c.seen_at < HOST_HEARTBEAT_SECS
-            && c.seen_at <= now
-        {
-            return Ok(false);
-        }
         let value = serde_json::to_string(&wanted).map_err(storage_err)?;
         self.set_setting(&key, &value, now).await?;
         Ok(true)
@@ -269,8 +349,38 @@ impl PrismClient {
             .collect())
     }
 
+    /// Records one probe of `machine`'s `/health` (in memory only).
+    pub fn note_host_probe(&self, machine: &str, answered: bool, now: i64) {
+        self.liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note(machine, answered, now);
+    }
+
+    /// `machine`'s liveness as this process's probes found it.
+    pub fn host_state(&self, machine: &str, now: i64) -> HostState {
+        self.liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state(machine, now)
+    }
+
+    /// Since when `machine` hasn't answered this process's probes, if it
+    /// doesn't now.
+    pub fn host_failing_since(&self, machine: &str) -> Option<i64> {
+        self.liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .failing_since(machine)
+    }
+
+    /// Whether requests may be left to `host`: it runs requests and is live.
+    pub fn host_live(&self, host: &HostEntry, now: i64) -> bool {
+        host.runs_requests && self.host_state(&host.machine, now) == HostState::Live
+    }
+
     /// The claim a new request for `target` is written with: `host:<machine>`
-    /// when a live registered host answers to it ([`HostEntry::alive`]),
+    /// when a live registered host answers to it ([`PrismClient::host_live`]),
     /// else none.
     pub(crate) async fn claim_for_target(
         &self,
@@ -280,7 +390,7 @@ impl PrismClient {
         Ok(self
             .host_for_target(target)
             .await?
-            .filter(|h| h.alive(now))
+            .filter(|h| self.host_live(h, now))
             .map(|h| host_claim(&h.machine)))
     }
 
@@ -302,30 +412,136 @@ impl PrismClient {
         self.claim_for_target(&machine, now).await
     }
 
-    /// The leader says it leads: written when the worker changed or the
-    /// last beat is [`HOST_HEARTBEAT_SECS`] old. Returns whether it wrote.
-    pub async fn beat_leader(&self, worker: &str, now: i64) -> Result<bool, PrismError> {
-        if let Some(beat) = self.leader_beat().await?
-            && beat.worker == worker
-            && (0..HOST_HEARTBEAT_SECS).contains(&(now - beat.seen_at))
+    /// The leader marks that `worker` (this replica) leads: written only when
+    /// the mark names another worker or node, so once per change of
+    /// leader, never as a heartbeat. Returns whether it wrote.
+    pub async fn mark_leader(&self, worker: &str, now: i64) -> Result<bool, PrismError> {
+        let node = self.node().await?;
+        if let Some(mark) = self.leader_mark().await?
+            && mark.worker == worker
+            && mark.node.eq_ignore_ascii_case(&node)
         {
             return Ok(false);
         }
-        let beat = LeaderBeat {
+        let mark = LeaderMark {
             worker: worker.to_string(),
-            seen_at: now,
+            node,
+            since: now,
         };
-        let value = serde_json::to_string(&beat).map_err(storage_err)?;
+        let value = serde_json::to_string(&mark).map_err(storage_err)?;
         self.set_setting(LEADER_SETTING, &value, now).await?;
         Ok(true)
     }
 
-    /// The leader's last heartbeat this replica has.
-    pub async fn leader_beat(&self) -> Result<Option<LeaderBeat>, PrismError> {
+    /// The leader's mark as this replica has it.
+    pub async fn leader_mark(&self) -> Result<Option<LeaderMark>, PrismError> {
         Ok(self
             .get_setting(LEADER_SETTING)
             .await?
             .and_then(|v| serde_json::from_str(&v).ok()))
+    }
+
+    /// Whether this replica has synced with the leader since `since` (unix
+    /// seconds), from Rocky's own peer status, without a write: the leader
+    /// took the role after `since`, or this replica's link to the leader's
+    /// node is open or exchanged since then. When this replica doesn't
+    /// peer with the leader's node at all (it syncs through another
+    /// replica), the mark alone counts. False without a mark.
+    pub async fn leader_synced_since(&self, since: i64) -> Result<bool, PrismError> {
+        let Some(mark) = self.leader_mark().await? else {
+            return Ok(false);
+        };
+        if mark.since >= since {
+            return Ok(true);
+        }
+        let status = self.rocky_status().await?;
+        let peer = status
+            .peers()
+            .into_iter()
+            .find(|p| p.device.key().to_hex().eq_ignore_ascii_case(&mark.node));
+        Ok(match peer {
+            None => true,
+            Some(p) => {
+                p.connected
+                    || p.last_exchange
+                        .is_some_and(|at| at.unix_micros() / 1_000_000 >= since)
+            }
+        })
+    }
+
+    /// The leader marks `machine` as down since `since`, once it has been
+    /// down a while: what lets any later leader forget a host gone for a
+    /// week. Written once per outage, never refreshed. Returns whether it
+    /// wrote.
+    pub async fn mark_host_down(&self, machine: &str, since: i64) -> Result<bool, PrismError> {
+        if self.host_down_since(machine).await?.is_some() {
+            return Ok(false);
+        }
+        self.set_setting(
+            &format!("{HOST_DOWN_PREFIX}{machine}"),
+            &since.to_string(),
+            since,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Since when the leader marked `machine` down, if it did.
+    pub async fn host_down_since(&self, machine: &str) -> Result<Option<i64>, PrismError> {
+        Ok(self
+            .get_setting(&format!("{HOST_DOWN_PREFIX}{machine}"))
+            .await?
+            .and_then(|v| v.trim().parse().ok()))
+    }
+
+    /// The leader forgets `machine`: its registration and down mark go, so
+    /// nothing is addressed to it and nobody adds it as a peer any more, and
+    /// its node is kept as retired until the root holder's `make-admins`
+    /// demotes it, which ends its identity and devices
+    /// ([`PrismClient::retired_hosts`]). Rocky lets nobody unlink an admin's
+    /// device, and only the root key demotes. A few writes, once per
+    /// retired host.
+    pub async fn retire_host(&self, machine: &str, node: &str, now: i64) -> Result<(), PrismError> {
+        if !node.is_empty() {
+            self.set_setting(&format!("{HOST_RETIRED_PREFIX}{machine}"), node, now)
+                .await?;
+        }
+        self.delete_setting(&format!("{HOST_SETTING_PREFIX}{machine}"))
+            .await?;
+        self.clear_host_down(machine).await?;
+        Ok(())
+    }
+
+    /// The retired hosts whose devices wait to be demoted and unlinked:
+    /// `(machine, node)`.
+    pub async fn retired_hosts(&self) -> Result<Vec<(String, String)>, PrismError> {
+        Ok(self
+            .list_settings()
+            .await?
+            .into_iter()
+            .filter_map(|row| {
+                row.key
+                    .strip_prefix(HOST_RETIRED_PREFIX)
+                    .map(|m| (m.to_string(), row.value.trim().to_string()))
+            })
+            .collect())
+    }
+
+    /// Done with a retired host: its device is unlinked.
+    pub async fn clear_retired(&self, machine: &str) -> Result<bool, PrismError> {
+        self.delete_setting(&format!("{HOST_RETIRED_PREFIX}{machine}"))
+            .await
+    }
+
+    /// Clears `machine`'s down mark (it answers again, or it is forgotten).
+    /// Writes nothing when there is none.
+    pub async fn clear_host_down(&self, machine: &str) -> Result<bool, PrismError> {
+        if self.host_down_since(machine).await?.is_none() {
+            return Ok(false);
+        }
+        self.delete_setting(&format!("{HOST_DOWN_PREFIX}{machine}"))
+            .await?;
+        Ok(true)
     }
 
     /// The unfinished requests of `table` that `claim` holds, oldest first.
@@ -365,14 +581,21 @@ impl PrismClient {
     /// The host acknowledges a request it holds as it picks it up: its
     /// `claimed_at` moves past `requested_at` (to `now`, or one second past
     /// `requested_at` on a host whose clock is behind). Unacknowledged after
-    /// [`HOST_ACK_GRACE_SECS`], a device may take it over. True while the
-    /// host still holds it, unfinished.
+    /// [`HOST_ACK_GRACE_SECS`], a device may take it over. A request it
+    /// acknowledged before `retry_before` (the claim timeout ago: it crashed
+    /// or failed mid-run) is acknowledged afresh, so the host runs it again
+    /// and the leader keeps its hands off for another claim timeout.
+    ///
+    /// True when the host should run it now: it still holds it, unfinished,
+    /// and it was unacknowledged or acknowledged before `retry_before`.
+    /// False for one it acknowledged since (running, or tried recently).
     pub async fn acknowledge_held(
         &self,
         table: crate::RequestTable,
         request_id: &str,
         claim: &str,
         now: i64,
+        retry_before: i64,
     ) -> Result<bool, PrismError> {
         let Some(held) = self
             .held_requests(table, claim)
@@ -382,8 +605,11 @@ impl PrismClient {
         else {
             return Ok(false);
         };
-        if !held.acknowledged() {
-            let at = now.max(held.requested_at + 1);
+        if held.acknowledged() && held.claimed_at >= retry_before {
+            return Ok(false);
+        }
+        let at = now.max(held.requested_at + 1);
+        {
             let _guard = self.alerts_lock.lock().await;
             self.exec_one(
                 &format!(
@@ -400,8 +626,8 @@ impl PrismClient {
 
     /// A device that can't reach the workers takes over a `host:` claim:
     /// only when the host hasn't acknowledged it and it was written before
-    /// `unacknowledged_before`, or when `host_stale` (the holder's heartbeat
-    /// is older than [`HOST_STALE_SECS`]). True when `claim` now holds it.
+    /// `unacknowledged_before`, or when `host_stale` (the holder doesn't
+    /// answer the device's probe). True when `claim` now holds it.
     /// The device then launches into the same T3 with the same request-keyed
     /// `clientRequestId` the host would have, so it runs once.
     pub async fn take_over_host_claim(
@@ -439,15 +665,27 @@ impl PrismClient {
             .any(|h| h.request_id == request_id))
     }
 
-    /// The leader takes back every unfinished request `host:<machine>`
+    /// The leader takes back the unfinished requests `host:<machine>`
     /// holds: they become unclaimed, and the leader's ordinary pass claims
-    /// and runs them. For a host whose heartbeat went stale. Returns how
-    /// many it released; writes nothing when there are none.
-    pub async fn release_host_claims(&self, machine: &str) -> Result<usize, PrismError> {
+    /// and runs them. For a host that is down, runs no requests, or isn't
+    /// registered. A request the host acknowledged at or after
+    /// `acknowledged_since` (less than the claim timeout ago) stays with
+    /// it: it may be launching it right now. Returns how many it released;
+    /// writes nothing when there are none.
+    pub async fn release_host_claims(
+        &self,
+        machine: &str,
+        acknowledged_since: i64,
+    ) -> Result<usize, PrismError> {
         let claim = host_claim(machine);
         let mut released = 0;
         for table in HOST_TABLES {
-            let held = self.held_requests(table, &claim).await?.len();
+            let held = self
+                .held_requests(table, &claim)
+                .await?
+                .iter()
+                .filter(|h| !(h.acknowledged() && h.claimed_at >= acknowledged_since))
+                .count();
             if held == 0 {
                 continue;
             }
@@ -455,10 +693,11 @@ impl PrismClient {
             self.exec_one(
                 &format!(
                     "UPDATE {} SET claimed_by = NULL, claimed_at = NULL \
-                     WHERE claimed_by = ? AND done_at IS NULL",
+                     WHERE claimed_by = ? AND done_at IS NULL \
+                     AND NOT (claimed_at > requested_at AND claimed_at >= ?)",
                     table.name()
                 ),
-                params![claim.clone()],
+                params![claim.clone(), acknowledged_since],
             )
             .await?;
             released += held;
@@ -532,6 +771,29 @@ mod tests {
         for t in ["", "auto", "cluster", "david-mm", "@"] {
             assert!(!h.answers_to(t), "{t}");
         }
+    }
+
+    /// Live after an answer, until it is [`HOST_STALE_SECS`] old; down only
+    /// once this process has probed that long without one; unknown before.
+    #[test]
+    fn liveness_comes_from_this_process_probes_alone() {
+        let mut l = HostLiveness::default();
+        assert_eq!(l.state("mb", 1000), HostState::Unknown);
+        l.note("mb", false, 1000);
+        assert_eq!(
+            l.state("mb", 1000 + HOST_STALE_SECS - 1),
+            HostState::Unknown
+        );
+        assert_eq!(l.state("mb", 1000 + HOST_STALE_SECS), HostState::Down);
+        assert_eq!(l.failing_since("mb"), Some(1000));
+        l.note("mb", true, 1200);
+        assert_eq!(l.state("mb", 1200), HostState::Live);
+        assert_eq!(l.failing_since("mb"), None);
+        assert_eq!(l.state("mb", 1200 + HOST_STALE_SECS), HostState::Live);
+        l.note("mb", false, 1230);
+        assert_eq!(l.failing_since("mb"), Some(1230));
+        assert_eq!(l.state("mb", 1200 + HOST_STALE_SECS + 1), HostState::Down);
+        assert_eq!(l.state("tp", 5000), HostState::Unknown);
     }
 
     #[test]

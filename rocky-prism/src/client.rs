@@ -95,6 +95,10 @@ pub struct PrismClient {
     pub(crate) assistant_lock: tokio::sync::Mutex<()>,
     /// Serialises this process's publication writes (publications.rs).
     pub(crate) publications_lock: tokio::sync::Mutex<()>,
+    /// What this process's probes of the hosts' `/health` found
+    /// ([`crate::hosts::HostLiveness`]): kept in memory only, since every
+    /// replicated write costs every replica, phones included.
+    pub(crate) liveness: std::sync::Mutex<crate::hosts::HostLiveness>,
 }
 
 impl PrismClient {
@@ -228,6 +232,7 @@ impl PrismClient {
             placement_usage_changed: tokio::sync::watch::channel(()).0,
             assistant_lock: tokio::sync::Mutex::new(()),
             publications_lock: tokio::sync::Mutex::new(()),
+            liveness: std::sync::Mutex::default(),
         }
     }
 
@@ -432,7 +437,7 @@ impl PrismClient {
         let me = self.db.me().await.map_err(storage_err)?;
         if !me.admin {
             return Err(PrismError::InvalidInput(
-                "this device is not a Rocky admin; promote on one that is (pod 0)".into(),
+                "this device is not a Rocky admin; promote on an admin replica".into(),
             ));
         }
         let listed = match self.members().await? {
@@ -487,7 +492,7 @@ impl PrismClient {
         let me = self.db.me().await.map_err(storage_err)?;
         if !me.admin {
             return Err(PrismError::InvalidInput(
-                "this device is not a Rocky admin; demote on one that is (pod 0)".into(),
+                "this device is not a Rocky admin; demote on an admin replica".into(),
             ));
         }
         let listed = match self.members().await? {

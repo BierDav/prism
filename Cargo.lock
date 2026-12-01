@@ -1844,6 +1844,7 @@ dependencies = [
  "rocky-sdk",
  "rocky-tcp",
  "rquickjs",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

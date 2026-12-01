@@ -19,11 +19,14 @@
 //! A request for a machine running `prism host` is written claimed as
 //! `host:<machine>` (`rocky_prism::hosts`). The device takes such a claim
 //! over only when the host hasn't acknowledged it within
-//! [`rocky_prism::HOST_ACK_GRACE_SECS`] (the device waits that long first),
-//! or when the host's heartbeat is stale, and only for a machine it has an
-//! MCP session with. It launches into that host's T3 with the same
-//! request-keyed `clientRequestId` the host would, so T3 starts one thread
-//! even if the host ran it too.
+//! [`rocky_prism::HOST_ACK_GRACE_SECS`] (the device waits that long first,
+//! inside the request: the phone's call may block up to a minute during an
+//! outage, which is accepted for now), or when the host doesn't answer the
+//! device's probe of its `/health`, and only for a machine it has an MCP
+//! session with. It launches into that host's T3 with the same
+//! request-keyed `clientRequestId` the host would. T3 scopes that key to the
+//! MCP session, and the device's session is not the host's, so the claim
+//! rules (the acknowledgement and the grace) are what keep the two apart.
 
 use crate::agents::{process_agent_message, process_agent_request};
 use crate::approvals::process_approval_answer;
@@ -130,6 +133,8 @@ pub struct Direct {
     clock: Clock,
     /// How long it waits for a host to acknowledge a request it holds.
     host_grace: std::time::Duration,
+    /// Probes the hosts' `/health` when it must know whether one is up.
+    http: reqwest::Client,
 }
 
 fn storage(err: PrismError) -> String {
@@ -199,6 +204,10 @@ impl Direct {
             approvals,
             clock,
             host_grace: std::time::Duration::from_secs(HOST_ACK_GRACE_SECS as u64),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(3))
+                .build()
+                .map_err(|err| format!("HTTP client: {err}"))?,
         })
     }
 
@@ -210,16 +219,41 @@ impl Direct {
     }
 
     /// Whether `machine`'s host is not alive: unregistered, running no
-    /// requests, or with a stale heartbeat.
+    /// requests, or not answering its `/health`. A recent answer to this
+    /// device's own probe counts; otherwise it probes now (twice at most),
+    /// keeping the result in memory. Nothing is written.
     async fn host_stale(&self, machine: &str) -> Result<bool, String> {
         let now = (self.clock)();
-        Ok(!self
+        let Some(host) = self
             .client
             .hosts()
             .await
             .map_err(storage)?
-            .iter()
-            .any(|h| h.machine == machine && h.alive(now)))
+            .into_iter()
+            .find(|h| h.machine == machine)
+        else {
+            return Ok(true);
+        };
+        if !host.runs_requests {
+            return Ok(true);
+        }
+        if self.client.host_live(&host, now) {
+            return Ok(false);
+        }
+        for _ in 0..2 {
+            if crate::host::probe_host(&self.http, &host).await {
+                self.client.note_host_probe(machine, true, now);
+                return Ok(false);
+            }
+        }
+        self.client.note_host_probe(machine, false, now);
+        Ok(true)
+    }
+
+    /// Probes the host a request for `target` would go to, so it is written
+    /// pre-claimed for it when it is up: for a device about to write one.
+    pub async fn probe_target(&self, target: &str) {
+        crate::host::probe_target(&self.client, &self.http, target, (self.clock)()).await;
     }
 
     /// Whether `holder` acknowledged the request (or no longer holds it).

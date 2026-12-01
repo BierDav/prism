@@ -387,6 +387,100 @@ pub fn stale_admins(members: &[rocky_prism::RockyMember]) -> Vec<String> {
         .collect()
 }
 
+/// The admins among `members` with a device whose node is in `retired`
+/// (hex): hosts the leader forgot (`rocky_prism::PrismClient::retire_host`).
+/// They are demoted first, since Rocky lets nobody unlink an admin's device,
+/// and then unlinked. Never the owner.
+pub fn retired_admins(members: &[rocky_prism::RockyMember], retired: &[String]) -> Vec<String> {
+    members
+        .iter()
+        .filter(|m| {
+            m.admin
+                && !m.owner
+                && m.devices
+                    .iter()
+                    .any(|d| retired.iter().any(|r| r.eq_ignore_ascii_case(&d.node)))
+        })
+        .map(|m| m.person.clone())
+        .collect()
+}
+
+/// Finishes the hosts the leader forgot (`PrismClient::retire_host`) once
+/// they are demoted: a device no member holds any more is gone (ending an
+/// admin ends its identity, devices and all), and one a non-admin still
+/// holds is unlinked here. Either way it stops being a peer everywhere and
+/// its retired mark is cleared. One still an admin (the demotion hasn't
+/// landed yet) waits for the next run. Returns the machines it finished.
+pub async fn finish_retired_hosts(client: &rocky_prism::PrismClient) -> Vec<String> {
+    let retired = match client.retired_hosts().await {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("prism-worker: reading retired hosts failed: {err}");
+            return Vec::new();
+        }
+    };
+    let members = match client.members().await {
+        Ok(rocky_prism::Members::Listed(m)) => m,
+        _ => return Vec::new(),
+    };
+    let mut done = Vec::new();
+    for (machine, node) in retired {
+        let holder = members
+            .iter()
+            .find(|m| m.devices.iter().any(|d| d.node.eq_ignore_ascii_case(&node)));
+        let gone = match holder {
+            None => true,
+            Some(m) if m.admin => false,
+            Some(_) => matches!(
+                client.unlink_node(&node).await,
+                Ok(rocky_prism::Unlink::Unlinked | rocky_prism::Unlink::UnknownDevice)
+            ),
+        };
+        if !gone {
+            eprintln!(
+                "prism-worker: rocky: retired host {machine} is still an admin; the next run finishes it"
+            );
+            continue;
+        }
+        if let Err(err) = client.clear_retired(&machine).await {
+            eprintln!("prism-worker: clearing retired host {machine} failed: {err}");
+            continue;
+        }
+        println!("prism-worker: rocky: retired host {machine} ({node}) is gone from the mesh");
+        done.push(machine);
+    }
+    done
+}
+
+/// [`admin_candidates`] less the retired hosts' persons, and [`stale_admins`]
+/// plus [`retired_admins`]: whom `make-admins` promotes and whom it demotes.
+pub(crate) fn promotions_and_demotions(
+    members: &[rocky_prism::RockyMember],
+    retired: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let gone_by_retirement = retired_admins(members, retired);
+    let retired_people: Vec<&str> = members
+        .iter()
+        .filter(|m| {
+            m.devices
+                .iter()
+                .any(|d| retired.iter().any(|r| r.eq_ignore_ascii_case(&d.node)))
+        })
+        .map(|m| m.person.as_str())
+        .collect();
+    let promote = admin_candidates(members)
+        .into_iter()
+        .filter(|p| !retired_people.contains(&p.as_str()))
+        .collect();
+    let mut demote = stale_admins(members);
+    for p in gone_by_retirement {
+        if !demote.contains(&p) {
+            demote.push(p);
+        }
+    }
+    (promote, demote)
+}
+
 /// `GET /v1/rocky/admins` → `{self: {person, node, admin, owner}, pending:
 /// [person], stale: [person]}`: whether this worker is an admin, and (on an
 /// admin) the pods and hosts that still wait for the root holder, and the
@@ -399,11 +493,15 @@ pub async fn get_rocky_admins(State(state): State<AppState>, headers: HeaderMap)
         Ok(me) => me,
         Err(err) => return unavailable("rocky admin status", err),
     };
+    let retired: Vec<String> = match state.client.retired_hosts().await {
+        Ok(r) => r.into_iter().map(|(_, node)| node).collect(),
+        Err(err) => return unavailable("retired hosts", err),
+    };
     let (pending, stale) = match state.client.members().await {
-        Ok(rocky_prism::Members::Listed(members)) => (
-            json!(admin_candidates(&members)),
-            json!(stale_admins(&members)),
-        ),
+        Ok(rocky_prism::Members::Listed(members)) => {
+            let (promote, demote) = promotions_and_demotions(&members, &retired);
+            (json!(promote), json!(demote))
+        }
         Ok(rocky_prism::Members::NotAdmin) => (serde_json::Value::Null, serde_json::Value::Null),
         Err(err) => return unavailable("rocky members", err),
     };
@@ -440,8 +538,9 @@ struct AdminsBody {
 /// `POST /v1/rocky/admins` `{root, people?}` → `{promotions: [{person,
 /// outcome, error?}], demotions: [...]}`: makes live worker pods and
 /// `prism host`s Rocky admins with the root key, and (without `people`)
-/// ends the admin standing of those gone. Only an admin device can (pod 0,
-/// or any pod or host already promoted); another answers 403 `not_admin`
+/// ends the admin standing of those gone. Only an admin replica can (the
+/// one that created the database, or any pod or host already promoted);
+/// another answers 403 `not_admin`
 /// rather than pass the root key on. The admin token (from
 /// `PRISM_EVENT_KEY`) lets a caller ask; the root key is the real gate.
 pub async fn post_rocky_admins(
@@ -466,15 +565,21 @@ pub async fn post_rocky_admins(
             "invalid",
         );
     };
-    let (people, gone) = if req.people.is_empty() {
+    let retired = match state.client.retired_hosts().await {
+        Ok(r) => r,
+        Err(err) => return unavailable("retired hosts", err),
+    };
+    let retired_nodes: Vec<String> = retired.iter().map(|(_, node)| node.clone()).collect();
+    let everyone = req.people.is_empty();
+    let (people, gone) = if everyone {
         match state.client.members().await {
             Ok(rocky_prism::Members::Listed(members)) => {
-                (admin_candidates(&members), stale_admins(&members))
+                promotions_and_demotions(&members, &retired_nodes)
             }
             Ok(rocky_prism::Members::NotAdmin) => {
                 return error(
                     StatusCode::FORBIDDEN,
-                    "This worker is not a Rocky admin; promote on pod 0.",
+                    "This worker is not a Rocky admin; promote on an admin replica.",
                     "not_admin",
                 );
             }
@@ -501,9 +606,16 @@ pub async fn post_rocky_admins(
             p.person, p.outcome
         );
     }
+    // The hosts the leader forgot: demoted above (which ends an admin's
+    // identity and its devices with it), or unlinked now.
+    let unlinked = if everyone {
+        finish_retired_hosts(&state.client).await
+    } else {
+        Vec::new()
+    };
     (
         StatusCode::OK,
-        Json(json!({ "promotions": promotions, "demotions": demotions })),
+        Json(json!({ "promotions": promotions, "demotions": demotions, "unlinked": unlinked })),
     )
         .into_response()
 }
@@ -524,7 +636,7 @@ fn promotion_error(err: rocky_prism::PrismError) -> Response {
 /// one-shot (a Job like `deploy/jobs/rocky-make-admins.yaml`, or a shell
 /// with the root from sops). Reads the root key phrase from
 /// `PRISM_ROOT_FILE` and the admin token from `PRISM_EVENT_KEY(_FILE)`,
-/// asks the worker (an admin, pod 0, on its internal port 8081) to promote
+/// asks the worker (an admin replica, on its internal port 8081) to promote
 /// `people`, or every live pod and host that isn't an admin yet (and to
 /// demote the gone ones), and prints the outcome. The root key is sent to
 /// that worker for the one call and never printed.

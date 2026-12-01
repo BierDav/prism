@@ -770,13 +770,25 @@ impl PrismClient {
         &self,
         stale_before: i64,
     ) -> Result<Vec<ApprovalAnswerRow>, PrismError> {
+        self.claimable_approval_answers_for(stale_before, "").await
+    }
+
+    /// [`PrismClient::claimable_approval_answers`], plus the rows `own` (a `host:` or `device:`
+    /// claim) claimed before `stale_before` and never finished: a runner
+    /// that crashed mid-answer retries its own claims after the claim
+    /// timeout. Others' `host:` and `device:` claims stay theirs.
+    pub async fn claimable_approval_answers_for(
+        &self,
+        stale_before: i64,
+        own: &str,
+    ) -> Result<Vec<ApprovalAnswerRow>, PrismError> {
         let mut rows = self
             .db
             .query(
                 "SELECT request_id, approval_id, message, signature, requested_by, requested_at, claimed_by, claimed_at, done_at, error
-                 FROM approval_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%'))
+                 FROM approval_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%') OR (claimed_at < ? AND claimed_by = ?))
                  ORDER BY requested_at ASC",
-                params![stale_before],
+                params![stale_before, stale_before, own],
             )
             .await
             .map_err(storage_err)?;
@@ -999,13 +1011,25 @@ impl PrismClient {
         &self,
         stale_before: i64,
     ) -> Result<Vec<QuestionAnswerRow>, PrismError> {
+        self.claimable_question_answers_for(stale_before, "").await
+    }
+
+    /// [`PrismClient::claimable_question_answers`], plus the rows `own` (a `host:` or `device:`
+    /// claim) claimed before `stale_before` and never finished: a runner
+    /// that crashed mid-answer retries its own claims after the claim
+    /// timeout. Others' `host:` and `device:` claims stay theirs.
+    pub async fn claimable_question_answers_for(
+        &self,
+        stale_before: i64,
+        own: &str,
+    ) -> Result<Vec<QuestionAnswerRow>, PrismError> {
         let mut rows = self
             .db
             .query(
                 "SELECT request_id, question_id, answers_json, requested_by, requested_at, claimed_by, claimed_at, done_at, error
-                 FROM question_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%'))
+                 FROM question_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%') OR (claimed_at < ? AND claimed_by = ?))
                  ORDER BY requested_at ASC",
-                params![stale_before],
+                params![stale_before, stale_before, own],
             )
             .await
             .map_err(storage_err)?;
