@@ -265,7 +265,7 @@ final class PrismStore: ObservableObject {
             self.replica = replica
             let client = replica.client(device: device, waitSeconds: 20, prismUrl: "https://prism.quickme.at")
             self.client = client
-            log("replica open, syncing with \(config.peers.count) worker(s)")
+            log("replica open, syncing with \(config.peers.count) configured peer(s) and registered hosts")
             if reportsPresence && !device.isEmpty {
                 let monitor = PresenceMonitor { present, reason, lastInputAt in
                     try await client.reportPresence(present: present, reason: reason, lastInputAt: lastInputAt)

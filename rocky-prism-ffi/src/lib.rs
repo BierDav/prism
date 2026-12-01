@@ -195,6 +195,7 @@ pub async fn open_replica(directory: String, dial: bool) -> Result<Arc<Replica>,
         Ok(Arc::new(Replica {
             client: RwLock::new(Some(Arc::new(client))),
             attachment,
+            peer_sync: None,
         }))
     })
     .await
@@ -231,17 +232,27 @@ pub async fn open_provisioned_replica(
         let attachment = device_attachment().await?;
         let network = rocky_sdk::Network::Borrowed(attachment.transport());
         let opened = async {
-            let (client, _) =
-                PrismClient::open_invited_with_peers(directory, provisioning, Some(network), peers)
-                    .await?;
+            let (client, _) = PrismClient::open_invited_with_peers(
+                directory,
+                provisioning,
+                Some(network),
+                peers.clone(),
+            )
+            .await?;
+            let _ = client.sync_host_peers(&peers).await;
             Ok::<_, PrismError>(client)
         }
         .await;
         match opened {
-            Ok(client) => Ok(Arc::new(Replica {
-                client: RwLock::new(Some(Arc::new(client))),
-                attachment: Some(attachment),
-            })),
+            Ok(client) => {
+                let client = Arc::new(client);
+                let peer_sync = spawn_host_peer_sync(Arc::clone(&client), peers);
+                Ok(Arc::new(Replica {
+                    client: RwLock::new(Some(client)),
+                    attachment: Some(attachment),
+                    peer_sync: Some(peer_sync),
+                }))
+            }
             Err(err) => {
                 attachment.close().await;
                 Err(err.into())
@@ -251,11 +262,38 @@ pub async fn open_provisioned_replica(
     .await
 }
 
+/// Keeps Rocky's local peer list in sync with registered hosts (`settings`
+/// changes), while keeping `configured_peers`. Write-free; aborted on shutdown.
+fn spawn_host_peer_sync(
+    client: Arc<PrismClient>,
+    configured_peers: Vec<String>,
+) -> tokio::task::AbortHandle {
+    RUNTIME
+        .spawn(async move {
+            let Ok(mut events) = client.observe(Some(vec!["settings".to_string()])).await else {
+                return;
+            };
+            while events.next().await.is_ok() {
+                let _ = client.sync_host_peers(&configured_peers).await;
+            }
+        })
+        .abort_handle()
+}
+
 /// A local Rocky replica of Prism's database.
 #[derive(uniffi::Object)]
 pub struct Replica {
     client: RwLock<Option<Arc<PrismClient>>>,
     attachment: Option<rocky_tcp::Attachment>,
+    peer_sync: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for Replica {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.peer_sync {
+            handle.abort();
+        }
+    }
 }
 
 impl Replica {
@@ -271,6 +309,9 @@ impl Replica {
     /// `close`: the Kotlin object's `close()` is AutoCloseable's, which frees
     /// the handle.)
     pub async fn shutdown(&self) -> Result<(), ReplicaError> {
+        if let Some(handle) = &self.peer_sync {
+            handle.abort();
+        }
         let Some(mut client) = self.client.write().await.take() else {
             return Ok(());
         };

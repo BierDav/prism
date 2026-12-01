@@ -600,8 +600,15 @@ address). The lists, by device:
 - **Dev hosts**: `PRISM_HOST_PEERS(_FILE)` seeds the first peers; after that
   every host and every worker adds every registered host's contact itself
   ("prism host").
-- **Phone and Macs**: the workers' `wss://` contacts (`rocky_peers`,
-  `rocky.peers`). They only dial, and the workers list them dial-only.
+- **Phone and Macs**: configured peers (`rocky_peers`, `rocky.peers`, which may
+  list workers' `wss://` contacts and/or seed host contacts) plus every
+  registered `prism host`'s `tcp://<NetBird IP>:7411` contact from `settings`
+  (`PrismClient::sync_host_peers`, run on open and whenever `settings` changes).
+  Newly registered hosts are added automatically and forgotten/retired hosts are
+  dropped, while configured peers stay until removed from config, with no
+  replicated writes. They only dial; hosts do not need to list dial-only devices
+  in their own peer lists because Rocky accepts inbound live links from any
+  enrolled member and syncs bidirectionally over them.
 
 A contact changes only with the device's node (a new replica) or its
 address.

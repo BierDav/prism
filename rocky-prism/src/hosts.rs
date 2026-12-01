@@ -422,6 +422,15 @@ pub struct HostWait {
     pub oldest: i64,
 }
 
+/// What one pass of [`PrismClient::sync_host_peers`] changed in Rocky's
+/// local peer list (never writes to the replicated database).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostPeerSync {
+    pub added: usize,
+    pub removed: usize,
+    pub total: usize,
+}
+
 impl PrismClient {
     /// Registers this host. Writes only when the registration changed
     /// (contact, node, aliases, health URL, or whether it runs requests),
@@ -496,6 +505,111 @@ impl PrismClient {
             .filter(|h| !h.node.eq_ignore_ascii_case(&own))
             .map(|h| h.contact)
             .collect())
+    }
+
+    /// Reconciles Rocky's local peer list with `configured_peers` (e.g. worker
+    /// `wss://` contacts or seed host contacts) plus every registered host's
+    /// contact in `settings` (`prism.host.<machine>`):
+    /// - adds any newly registered host (and updates a host whose contact
+    ///   changed, e.g. a new NetBird IP),
+    /// - drops peers that are neither in `configured_peers` nor registered
+    ///   (forgotten/retired hosts), unless the desired set is empty,
+    /// - keeps all `configured_peers` until removed from config,
+    /// - writes nothing to Rocky's replicated history.
+    pub async fn sync_host_peers(
+        &self,
+        configured_peers: &[String],
+    ) -> Result<HostPeerSync, PrismError> {
+        let own_hex = self.own_node().await?.to_hex().to_lowercase();
+        let mut desired: BTreeMap<String, String> = BTreeMap::new();
+        for contact in configured_peers {
+            let trimmed = contact.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(node) = crate::enroll::contact_node(trimmed)
+                && let Ok(key) = serde_json::from_value::<rocky_sdk::PublicKey>(node)
+            {
+                let hex = key.to_hex().to_lowercase();
+                if hex != own_hex {
+                    desired.insert(hex, trimmed.to_string());
+                }
+            }
+        }
+        for host in self.hosts().await? {
+            let trimmed = host.contact.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(node) = crate::enroll::contact_node(trimmed)
+                && let Ok(key) = serde_json::from_value::<rocky_sdk::PublicKey>(node)
+            {
+                let hex = key.to_hex().to_lowercase();
+                if hex != own_hex {
+                    desired.insert(hex, trimmed.to_string());
+                }
+            }
+        }
+
+        let current_peers: BTreeMap<String, rocky_sdk::DeviceId> = self
+            .rocky_status()
+            .await?
+            .peers()
+            .into_iter()
+            .map(|p| (p.device.key().to_hex().to_lowercase(), p.device))
+            .collect();
+
+        let mut added = 0usize;
+        for (hex, contact) in &desired {
+            let already_applied = self
+                .applied_peer_contacts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(hex)
+                .is_some_and(|c| c == contact);
+            if already_applied {
+                continue;
+            }
+            match self.db.add_peer(contact).await {
+                Ok(_) => {
+                    added += 1;
+                    self.applied_peer_contacts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(hex.clone(), contact.clone());
+                }
+                Err(err) if Self::is_revoked_contact_error(&err) => {}
+                Err(err) => {
+                    return Err(PrismError::InvalidInput(format!(
+                        "could not add a peer: {err}"
+                    )));
+                }
+            }
+        }
+
+        let mut removed = 0usize;
+        if !desired.is_empty() {
+            let mut to_remove: BTreeMap<String, rocky_sdk::DeviceId> = BTreeMap::new();
+            for (hex, device) in &current_peers {
+                if !desired.contains_key(hex) {
+                    to_remove.insert(hex.clone(), *device);
+                }
+            }
+            for (hex, device) in to_remove {
+                self.db.remove_peer(device).await.map_err(storage_err)?;
+                self.applied_peer_contacts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&hex);
+                removed += 1;
+            }
+        }
+
+        Ok(HostPeerSync {
+            added,
+            removed,
+            total: desired.len(),
+        })
     }
 
     /// Records one probe of `machine`'s `/health` (in memory only): a

@@ -671,3 +671,273 @@ fn aliases_must_be_the_configs_and_never_the_workers_targets() {
         assert!(rocky_prism::alias_refusal(bad, &known).is_some(), "{bad}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_host_peers_adds_new_hosts_drops_forgotten_keeps_configured_and_writes_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (a, b, c, d) = (
+        loopback().await,
+        loopback().await,
+        loopback().await,
+        loopback().await,
+    );
+    let pod0 = PrismClient::open_or_create(
+        dir.path().join("pod0").display().to_string(),
+        Some(Network::Borrowed(a.transport())),
+    )
+    .await
+    .expect("create");
+    let host_a = join(&dir.path().join("host-a"), &pod0, "host-a", &b).await;
+    let host_b = join(&dir.path().join("host-b"), &pod0, "host-b", &c).await;
+    let phone = join(&dir.path().join("phone"), &pod0, "david-pixel", &d).await;
+
+    let worker_contact = pod0.contact().await.expect("worker contact");
+    let configured = vec![worker_contact.clone()];
+
+    // Register host_a on phone's local replica view (via pod0 -> phone sync).
+    let entry_a = HostEntry {
+        machine: "david-mb".into(),
+        aliases: vec![],
+        contact: host_a.contact().await.expect("contact a"),
+        node: host_a.node().await.expect("node a"),
+        health: "http://100.64.0.1:7412/health".into(),
+        dns_name: String::new(),
+        registered_at: NOW,
+        runs_requests: true,
+    };
+    let entry_b = HostEntry {
+        machine: "david-tp".into(),
+        aliases: vec![],
+        contact: host_b.contact().await.expect("contact b"),
+        node: host_b.node().await.expect("node b"),
+        health: "http://100.64.0.2:7412/health".into(),
+        dns_name: String::new(),
+        registered_at: NOW,
+        runs_requests: true,
+    };
+    pod0.register_host(&entry_a, NOW).await.expect("reg a");
+    wait_until("phone sees host_a registration", || async {
+        phone
+            .hosts()
+            .await
+            .is_ok_and(|h| h.iter().any(|x| x.machine == "david-mb"))
+    })
+    .await;
+
+    let sync1 = phone.sync_host_peers(&configured).await.expect("sync1");
+    assert!(sync1.added >= 1, "{sync1:?}");
+    assert_eq!(sync1.total, 2, "worker + host_a: {sync1:?}");
+
+    // Second pass with no changes: no peer churn and zero replicated writes.
+    let before = phone.list_settings().await.expect("settings before");
+    let sync_idle = phone.sync_host_peers(&configured).await.expect("sync idle");
+    assert_eq!(sync_idle.added, 0);
+    assert_eq!(sync_idle.removed, 0);
+    assert_eq!(sync_idle.total, 2);
+    assert_eq!(phone.list_settings().await.expect("settings after"), before);
+
+    // A new host registers: phone adds it while keeping worker + host_a.
+    pod0.register_host(&entry_b, NOW + 1).await.expect("reg b");
+    wait_until("phone sees host_b registration", || async {
+        phone
+            .hosts()
+            .await
+            .is_ok_and(|h| h.iter().any(|x| x.machine == "david-tp"))
+    })
+    .await;
+    let sync2 = phone.sync_host_peers(&configured).await.expect("sync2");
+    assert_eq!(sync2.added, 1);
+    assert_eq!(sync2.removed, 0);
+    assert_eq!(sync2.total, 3, "worker + host_a + host_b: {sync2:?}");
+
+    // host_a is forgotten/retired: phone drops it, keeping worker + host_b.
+    pod0.retire_host("david-mb", &entry_a.node, NOW + 2)
+        .await
+        .expect("retire a");
+    wait_until("phone sees host_a retired", || async {
+        phone
+            .hosts()
+            .await
+            .is_ok_and(|h| !h.iter().any(|x| x.machine == "david-mb"))
+    })
+    .await;
+    let sync3 = phone.sync_host_peers(&configured).await.expect("sync3");
+    assert_eq!(sync3.added, 0);
+    assert_eq!(sync3.removed, 1);
+    assert_eq!(sync3.total, 2, "worker + host_b: {sync3:?}");
+
+    // Workers removed from config: phone drops worker, keeping host_b.
+    let sync4 = phone.sync_host_peers(&[]).await.expect("sync4");
+    assert_eq!(sync4.added, 0);
+    assert_eq!(sync4.removed, 1);
+    assert_eq!(sync4.total, 1, "host_b only: {sync4:?}");
+
+    phone.close().await.expect("close phone");
+    host_b.close().await.expect("close b");
+    host_a.close().await.expect("close a");
+    pod0.close().await.expect("close pod0");
+    d.close().await;
+    c.close().await;
+    b.close().await;
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn app_syncs_approval_and_agent_request_through_two_hosts_without_workers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (a, b, c, d) = (
+        loopback().await,
+        loopback().await,
+        loopback().await,
+        loopback().await,
+    );
+    let pod0 = PrismClient::open_or_create(
+        dir.path().join("pod0").display().to_string(),
+        Some(Network::Borrowed(a.transport())),
+    )
+    .await
+    .expect("create");
+    let host_a = join(&dir.path().join("host-a"), &pod0, "david-mb", &b).await;
+    let host_b = join(&dir.path().join("host-b"), &pod0, "david-tp", &c).await;
+    let phone = join(&dir.path().join("phone"), &pod0, "david-pixel", &d).await;
+
+    // Hosts peer with each other (NOT with phone: Rocky accepts inbound live
+    // links from any enrolled member).
+    host_a
+        .add_peers(vec![host_b.contact().await.expect("contact b")])
+        .await
+        .expect("a->b");
+    host_b
+        .add_peers(vec![host_a.contact().await.expect("contact a")])
+        .await
+        .expect("b->a");
+
+    let entry_a = HostEntry {
+        machine: "david-mb".into(),
+        aliases: vec![],
+        contact: host_a.contact().await.expect("contact a"),
+        node: host_a.node().await.expect("node a"),
+        health: "http://100.64.0.1:7412/health".into(),
+        dns_name: String::new(),
+        registered_at: NOW,
+        runs_requests: true,
+    };
+    let entry_b = HostEntry {
+        machine: "david-tp".into(),
+        aliases: vec![],
+        contact: host_b.contact().await.expect("contact b"),
+        node: host_b.node().await.expect("node b"),
+        health: "http://100.64.0.2:7412/health".into(),
+        dns_name: String::new(),
+        registered_at: NOW,
+        runs_requests: true,
+    };
+    host_a.register_host(&entry_a, NOW).await.expect("reg a");
+    host_b.register_host(&entry_b, NOW).await.expect("reg b");
+    wait_until("phone learns both hosts", || async {
+        phone.hosts().await.is_ok_and(|h| h.len() == 2)
+    })
+    .await;
+
+    // Remove workers from phone's peers and shut down pod0 completely.
+    let synced = phone.sync_host_peers(&[]).await.expect("sync hosts only");
+    assert_eq!(synced.total, 2, "only the two hosts: {synced:?}");
+    pod0.close().await.expect("close pod0");
+    a.close().await;
+
+    // 1. Agent request: phone writes it -> host_b receives and completes it -> phone sees outcome.
+    phone
+        .request_agent(
+            "req-agent-1",
+            "do",
+            "david-tp",
+            "hello mesh",
+            "",
+            "",
+            "david-pixel",
+            NOW + 10,
+        )
+        .await
+        .expect("request agent");
+    wait_until("host_b sees agent request", || async {
+        host_b
+            .request_outcome(RequestTable::AgentRequests, "req-agent-1")
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    })
+    .await;
+    host_b
+        .claim_agent_request("req-agent-1", "host:david-tp", NOW + 11, NOW)
+        .await
+        .expect("claim agent request");
+    host_b
+        .finish_agent_request(
+            "req-agent-1",
+            "host:david-tp",
+            NOW + 11,
+            "thread-1",
+            "https://t3/thread-1",
+            "",
+        )
+        .await
+        .expect("finish agent request");
+    wait_until("phone sees agent outcome", || async {
+        phone
+            .request_outcome(RequestTable::AgentRequests, "req-agent-1")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|o| o.done_at)
+            .is_some()
+    })
+    .await;
+
+    // 2. Approval answer: phone writes it -> host_a receives and completes it -> phone sees outcome.
+    phone
+        .request_approval_answer(
+            "req-approval-1",
+            "appr-1",
+            "allow",
+            "sig",
+            "david-pixel",
+            NOW + 12,
+        )
+        .await
+        .expect("request approval answer");
+    wait_until("host_a sees approval answer", || async {
+        host_a
+            .request_outcome(RequestTable::ApprovalAnswers, "req-approval-1")
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    })
+    .await;
+    host_a
+        .claim_approval_answer("req-approval-1", "host:david-mb", NOW + 13, NOW)
+        .await
+        .expect("claim approval answer");
+    host_a
+        .finish_approval_answer("req-approval-1", "host:david-mb", NOW + 13, "")
+        .await
+        .expect("finish approval answer");
+    wait_until("phone sees approval outcome", || async {
+        phone
+            .request_outcome(RequestTable::ApprovalAnswers, "req-approval-1")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|o| o.done_at)
+            .is_some()
+    })
+    .await;
+
+    phone.close().await.expect("close phone");
+    host_b.close().await.expect("close b");
+    host_a.close().await.expect("close a");
+    d.close().await;
+    c.close().await;
+    b.close().await;
+}

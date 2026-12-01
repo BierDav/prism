@@ -105,6 +105,10 @@ pub struct PrismClient {
     /// ([`crate::hosts::HostLiveness`]): kept in memory only, since every
     /// replicated write costs every replica, phones included.
     pub(crate) liveness: std::sync::Mutex<crate::hosts::HostLiveness>,
+    /// Peer contacts already applied via [`PrismClient::sync_host_peers`]
+    /// (`node_hex -> contact`), in memory only so unchanged peer sets skip
+    /// redundant `add_peer` calls.
+    pub(crate) applied_peer_contacts: std::sync::Mutex<BTreeMap<String, String>>,
 }
 
 impl PrismClient {
@@ -239,6 +243,7 @@ impl PrismClient {
             assistant_lock: tokio::sync::Mutex::new(()),
             publications_lock: tokio::sync::Mutex::new(()),
             liveness: std::sync::Mutex::default(),
+            applied_peer_contacts: std::sync::Mutex::default(),
         }
     }
 
@@ -348,9 +353,13 @@ impl PrismClient {
         Ok(self.own_node().await?.to_hex())
     }
 
-    async fn own_node(&self) -> Result<rocky_sdk::PublicKey, PrismError> {
+    pub(crate) async fn own_node(&self) -> Result<rocky_sdk::PublicKey, PrismError> {
         let me = self.db.me().await.map_err(storage_err)?;
         Ok(me.device.key())
+    }
+
+    pub(crate) fn is_revoked_contact_error(err: &rocky_sdk::Error) -> bool {
+        err.to_string().contains(REVOKED_CONTACT)
     }
 
     /// Adds the peers this device syncs with, as peer contacts. A contact
