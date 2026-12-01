@@ -246,9 +246,16 @@ impl People {
         let current = self.get(id).await?;
         let source = contact_source(&current).cloned().unwrap_or(Value::Null);
         // The caller's etag when it gave one (Google refuses a stale one), else the one just read.
+        let now = current["etag"].as_str().unwrap_or("").to_string();
         let etag = match person.remove("etag") {
-            Some(Value::String(e)) if !e.is_empty() => e,
-            _ => current["etag"].as_str().unwrap_or("").to_string(),
+            // A change made on what the caller read: refused if the contact changed since.
+            Some(Value::String(e)) if !e.is_empty() && e != now => {
+                return Err(Refusal::new(
+                    StatusCode::CONFLICT,
+                    "the contact changed since it was read (its etag differs): read it again and make the change on that",
+                ));
+            }
+            _ => now,
         };
         person.insert("etag".into(), Value::String(etag));
         person.insert("metadata".into(), json!({"sources": [source]}));
@@ -368,7 +375,9 @@ const HOME_COUNTRY: &str = "43";
 /// [number]'s digits with its country code: "+43 660 1", "0043 660 1" and
 /// "0660 1" are all "436601".
 fn international(number: &str) -> String {
-    let t = number.trim();
+    // "+43 (0)660 …": the trunk 0 in brackets isn't dialled with the country.
+    let t = number.trim().replace("(0)", "");
+    let t = t.as_str();
     let d: String = t.chars().filter(char::is_ascii_digit).collect();
     if t.starts_with('+') {
         d
@@ -397,9 +406,18 @@ pub fn matches(p: &Value, q: &str) -> bool {
     {
         let whole = international(q);
         return p["phoneNumbers"].as_array().into_iter().flatten().any(|n| {
-            let raw = n["value"].as_str().unwrap_or("");
+            // Google's E.164 form when it could read the number.
+            let raw = n["canonicalForm"]
+                .as_str()
+                .filter(|c| !c.is_empty())
+                .or(n["value"].as_str())
+                .unwrap_or("");
             let d: String = raw.chars().filter(char::is_ascii_digit).collect();
-            (whole.len() >= 9 && international(raw) == whole) || d.contains(&qd)
+            if whole.len() >= 9 {
+                international(raw) == whole
+            } else {
+                d.contains(&qd)
+            }
         });
     }
     let mut hay: Vec<String> = Vec::new();
@@ -681,6 +699,18 @@ mod tests {
             international("+1 312 555 0123")
         );
         assert_eq!(international("0043 660 1"), international("0660 1"));
+        assert_eq!(
+            international("+43 (0)660 1234567"),
+            international("+43 660 1234567")
+        );
+        let longer = json!({"phoneNumbers": [{"value": "+43 660 12345678"}]});
+        assert!(
+            !matches(&longer, "+43 660 1234567"),
+            "a whole number isn't part of a longer one"
+        );
+        let canonical = json!({"phoneNumbers": [{"value": "0660/123 45 67", "canonicalForm": "+436601234567"}]});
+        assert!(matches(&canonical, "+43 660 1234567"));
+        assert!(matches(&canonical, "123 45"));
         assert_eq!(hits("Alex Krassnigg"), Vec::<String>::new());
         assert_eq!(hits("").len(), 2);
 
@@ -735,6 +765,14 @@ mod tests {
         assert_eq!(
             last,
             r#"update c1:updateContact nicknames {"etag":"e-c1","metadata":{"sources":[{"etag":"s-c1","id":"c1","type":"CONTACT"}]},"nicknames":[{"value":"Alex"},{"value":"Xandi"}]}"#
+        );
+        assert_eq!(
+            people
+                .update("c1", &json!({"etag": "stale", "nicknames": []}))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::CONFLICT
         );
         assert_eq!(
             people

@@ -452,8 +452,9 @@ The worker keeps the paths that outside callers use:
   `people/`); `GET /v1/contacts?q=` keeps those whose names, nicknames,
   numbers or addresses hold all the words. `POST` takes a `Person`, `PATCH`
   replaces the fields it gives (the worker reads the etag unless given).
-  JSON errors `{error}`: `403` another machine, `503` no Gmail token or one
-  without the contacts scope, `424` a write Google failed (it may have
+  JSON errors `{error}`: `403` another machine, `409` a `PATCH` whose etag
+  is no longer the contact's, `503` no Gmail token or one without the
+  contacts scope, `424` a write Google failed (it may have
   happened: check before retrying, which the client doesn't do for 4xx)
 - `GET /health`, `GET /v1/health` (`503` only while the replica is
   incomplete; it reads nothing, so a busy database never delays it)
