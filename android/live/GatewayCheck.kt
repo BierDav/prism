@@ -60,7 +60,7 @@ private val tools = listOf(
     object : AssistantTool(Tools.MATRIX_EDIT, "Change the text of a Matrix message the owner sent.",
         required = listOf(stringParam("room", "The room ID"), stringParam("event_id", "The message's event ID"), stringParam("text", "The whole new text"))) {
         override suspend fun run(args: Args): ToolOutput {
-            edited.add(args.string("event_id") to args.string("text"))
+            edited.add(args.string("room") + " " + args.string("event_id") to args.string("text"))
             return ToolOutput("Edited the message in Anna Berger to: ${args.string("text")}")
         }
     },
@@ -90,7 +90,7 @@ fun main(): Unit = runBlocking {
     check(sent.size == 1 && "6" in sent[0].second, "the message went out without asking: $sent")
 
     turn("Actually make it 7")
-    check(edited.size == 1 && "7" in edited[0].second && sent.size == 1, "the message was edited in place: $edited")
+    check(edited.size == 1 && edited[0].first == "!anna:q.at \$e1" && "7" in edited[0].second && sent.size == 1, "the message was edited in place: $edited")
     check(history.size > 6, "the conversation kept its turns (${history.size} messages)")
     check(Harness.decode(Harness.encode(history)).size == history.size, "the conversation survives storage")
 

@@ -231,10 +231,10 @@ internal fun matrixTools(matrix: MatrixClient): List<AssistantTool> = listOf(
             val room = matrix.room(args.string("room"))
             val text = args.string("text")
             val event = matrix.send(room.id, text)
-            // Google Messages has no edits: an SMS stays as sent.
+            // Google Messages has no edits: an SMS or RCS message stays as sent.
             if (Lookup.network(room).startsWith("Google Messages")) {
                 return ToolOutput(
-                    "Sent as an SMS to ${room.name} (room ${room.id}). An SMS can't be edited: send a correction as a new message.",
+                    "Sent through Google Messages (SMS or RCS) to ${room.name} (room ${room.id}). It can't be edited there: send a correction as a new message.",
                     MessageCard(MessageCard.MATRIX, room.name, room.id, text, at = System.currentTimeMillis()),
                 )
             }
