@@ -46,7 +46,6 @@
          Disturb (and the ring channel's bypass of it, RingActivity.kt). The
          runtime ones Prism grants itself as the Device Owner. -->
     <uses-permission android:name="android.permission.CALL_PHONE" />
-    <uses-permission android:name="android.permission.SEND_SMS" />
     <uses-permission android:name="android.permission.READ_SMS" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.READ_CALENDAR" />
