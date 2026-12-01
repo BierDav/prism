@@ -121,7 +121,8 @@ pub struct LeaderMark {
 }
 
 /// The request tables a host's claims can hold.
-pub const HOST_TABLES: [crate::RequestTable; 4] = [
+pub const HOST_TABLES: [crate::RequestTable; 5] = [
+    crate::RequestTable::AlertActions,
     crate::RequestTable::AgentRequests,
     crate::RequestTable::AgentMessages,
     crate::RequestTable::ApprovalAnswers,
@@ -159,6 +160,28 @@ pub struct HostEntry {
     /// one is a mesh member only: nothing is pre-claimed for it.
     #[serde(default)]
     pub runs_requests: bool,
+    /// This version owns its MCP scans and can run host-claimed fixes and questions.
+    #[serde(default)]
+    pub scans_t3: bool,
+    /// This version scans and answers approvals with its local client session.
+    #[serde(default)]
+    pub scans_approvals: bool,
+}
+
+/// The routing fields in the published device config, with no T3 credentials.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RoutingConfig {
+    cluster_machine: String,
+    ssh_runners: Vec<String>,
+    machines: std::collections::BTreeMap<String, RoutingMachine>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RoutingMachine {
+    aliases: Vec<String>,
+    t3: Option<bool>,
 }
 
 impl HostEntry {
@@ -178,6 +201,8 @@ impl HostEntry {
             && self.health == other.health
             && self.dns_name == other.dns_name
             && self.runs_requests == other.runs_requests
+            && self.scans_t3 == other.scans_t3
+            && self.scans_approvals == other.scans_approvals
     }
 }
 
@@ -595,6 +620,107 @@ impl PrismClient {
             .map(|h| host_claim(&h.machine)))
     }
 
+    pub async fn approval_answer_host(&self, id: &str) -> Result<Option<HostEntry>, PrismError> {
+        let Some(row) = self.get_open_approval(id).await? else {
+            return Ok(None);
+        };
+        Ok(self
+            .host_for_target(&row.machine)
+            .await?
+            .filter(|h| h.scans_approvals))
+    }
+
+    pub async fn question_answer_host(&self, id: &str) -> Result<Option<HostEntry>, PrismError> {
+        let Some(row) = self.get_open_question(id).await? else {
+            return Ok(None);
+        };
+        let machine = if row.host.is_empty() {
+            &row.client
+        } else {
+            &row.host
+        };
+        Ok(self.host_for_target(machine).await?.filter(|h| h.scans_t3))
+    }
+
+    /// The fix's execution host, using the same target and SSH runner
+    /// order as T3. The shared writer needs only the public routing config.
+    pub async fn alert_action_host(
+        &self,
+        row: &crate::AlertRow,
+    ) -> Result<Option<HostEntry>, PrismError> {
+        let cfg: RoutingConfig = self
+            .get_setting("t3.config")
+            .await?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let alert = row.alert();
+        let label = normalize_target(alert.label("machine"));
+        let target = if label.is_empty() || label == "cluster" {
+            &cfg.cluster_machine
+        } else {
+            &label
+        };
+        let hosts = self.hosts().await?;
+        let find = |name: &str| {
+            hosts
+                .iter()
+                .find(|h| h.answers_to(name) && h.scans_t3 && h.runs_requests)
+        };
+        match cfg
+            .machines
+            .iter()
+            .find(|(name, m)| *name == target || m.aliases.contains(target))
+        {
+            Some((_, m)) if m.t3 == Some(false) => {
+                let mut runners = cfg.ssh_runners.iter();
+                Ok(if cfg.ssh_runners.is_empty() {
+                    find(&cfg.cluster_machine)
+                } else {
+                    runners.find_map(|r| find(r))
+                }
+                .cloned())
+            }
+            machine => Ok(find(machine.map_or(target, |(name, _)| name)).cloned()),
+        }
+    }
+
+    /// Redirects a row written by a client that did not have a host route.
+    /// A worker that already claimed the row may have reached T3.
+    pub async fn handoff_unclaimed(
+        &self,
+        table: crate::RequestTable,
+        request_id: &str,
+        machine: &str,
+    ) -> Result<(), PrismError> {
+        let _guard = self.alerts_lock.lock().await;
+        self.exec_one(
+            &format!(
+                "UPDATE {} SET claimed_by = ?, claimed_at = requested_at \
+                WHERE request_id = ? AND claimed_by IS NULL AND done_at IS NULL",
+                table.name()
+            ),
+            params![host_claim(machine), request_id],
+        )
+        .await
+    }
+
+    /// Publishes an auto selection and assigns it to the host in one write.
+    pub async fn handoff_agent_selection(
+        &self,
+        request_id: &str,
+        worker: &str,
+        machine: &str,
+        target: &str,
+        project_id: &str,
+    ) -> Result<(), PrismError> {
+        let _guard = self.alerts_lock.lock().await;
+        self.exec_one(
+            "UPDATE agent_requests SET target = ?, project_id = ?, claimed_by = ?, claimed_at = requested_at
+             WHERE request_id = ? AND claimed_by = ? AND done_at IS NULL",
+            params![target, project_id, host_claim(machine), request_id, worker],
+        ).await
+    }
+
     /// The claim a follow-up or stop for `agent_id` is written with: the
     /// agent's T3 machine (`client`) when it is a live registered host.
     pub(crate) async fn claim_for_agent(
@@ -806,6 +932,7 @@ impl PrismClient {
         now: i64,
         retry_before: i64,
     ) -> Result<bool, PrismError> {
+        let _guard = self.alerts_lock.lock().await;
         let Some(held) = self
             .held_requests(table, claim)
             .await?
@@ -818,18 +945,15 @@ impl PrismClient {
             return Ok(false);
         }
         let at = now.max(held.requested_at + 1);
-        {
-            let _guard = self.alerts_lock.lock().await;
-            self.exec_one(
-                &format!(
-                    "UPDATE {} SET claimed_at = ? \
-                     WHERE request_id = ? AND claimed_by = ? AND done_at IS NULL",
-                    table.name()
-                ),
-                params![at, request_id, claim],
-            )
-            .await?;
-        }
+        self.exec_one(
+            &format!(
+                "UPDATE {} SET claimed_at = ? \
+                 WHERE request_id = ? AND claimed_by = ? AND claimed_at = ? AND done_at IS NULL",
+                table.name()
+            ),
+            params![at, request_id, claim, held.claimed_at],
+        )
+        .await?;
         Ok(true)
     }
 
@@ -887,7 +1011,12 @@ impl PrismClient {
     ) -> Result<usize, PrismError> {
         let claim = host_claim(machine);
         let mut released = 0;
-        for table in HOST_TABLES {
+        // Fixes and answers assigned to a scanner stay with it. An
+        // acknowledgement can still be in transit when probes fail.
+        for table in [
+            crate::RequestTable::AgentRequests,
+            crate::RequestTable::AgentMessages,
+        ] {
             let held = self
                 .held_requests(table, &claim)
                 .await?

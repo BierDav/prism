@@ -240,6 +240,7 @@ pub struct T3Hub {
     cfg: Arc<Config>,
     secrets: Secrets,
     clients: Mutex<BTreeMap<String, Arc<McpClient>>>,
+    local_machine: Option<String>,
 }
 
 /// A launched thread.
@@ -256,6 +257,25 @@ impl T3Hub {
             cfg,
             secrets,
             clients: Mutex::new(BTreeMap::new()),
+            local_machine: None,
+        }
+    }
+
+    pub(crate) fn local_only(mut self, machine: String) -> Self {
+        self.local_machine = Some(machine);
+        self
+    }
+
+    /// Old rows may have reached this host through another T3's link.
+    pub(crate) fn thread_route<'a>(
+        &'a self,
+        host: &str,
+        client: &'a str,
+        via: &'a str,
+    ) -> (&'a str, &'a str) {
+        match self.local_machine.as_deref() {
+            Some(machine) if machine.eq_ignore_ascii_case(host) => (machine, ""),
+            _ => (client, via),
         }
     }
 
@@ -267,6 +287,13 @@ impl T3Hub {
         tool: &str,
         mut args: Value,
     ) -> Result<Value, T3Error> {
+        if let Some(local) = &self.local_machine
+            && (local != machine || !environment_id.is_empty())
+        {
+            return Err(T3Error::unavailable(format!(
+                "This Prism host only uses T3 on {local}."
+            )));
+        }
         let client = self.client(machine)?;
         if !environment_id.is_empty()
             && let Some(obj) = args.as_object_mut()
@@ -285,8 +312,16 @@ impl T3Hub {
             }
             let url = format!("{}/mcp", s.origin.trim_end_matches('/'));
             let tok = s.token.clone();
+            let key = if self.is_cluster_client(&s.machine) {
+                if self.endpoint(&s.machine).is_some() {
+                    continue;
+                }
+                String::new()
+            } else {
+                s.machine.clone()
+            };
             clients.insert(
-                s.machine.clone(),
+                key,
                 Arc::new(McpClient::new(url, Box::new(move || tok.clone()))),
             );
         }
@@ -496,12 +531,13 @@ impl T3Hub {
     }
 
     fn has_client(&self, machine: &str) -> bool {
+        let key = if self.is_cluster_client(machine) {
+            ""
+        } else {
+            machine
+        };
         self.endpoint(machine).is_some()
-            || self
-                .clients
-                .lock()
-                .expect("clients lock")
-                .contains_key(machine)
+            || self.clients.lock().expect("clients lock").contains_key(key)
     }
 
     fn client(&self, machine: &str) -> Result<Arc<McpClient>, T3Error> {
@@ -598,6 +634,11 @@ impl T3Hub {
                 workspace: m.workspace.clone(),
                 ..Target::default()
             });
+        }
+        if let Some(local) = &self.local_machine {
+            return Err(T3Error::unavailable(format!(
+                "This Prism host only uses T3 on {local}."
+            )));
         }
         let explicit = !m.via.is_empty();
         let candidates = if explicit {

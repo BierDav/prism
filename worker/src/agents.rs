@@ -233,6 +233,32 @@ pub async fn process_agent_request(
             pick_machine(client, cfg, secrets, now).await
         };
     }
+    if req.claimed_by.is_none() && !rocky_prism::held_elsewhere(worker) {
+        let machine = if target_name == CLUSTER_TARGET {
+            &cfg.cluster_machine
+        } else {
+            &target_name
+        };
+        if let Some(host) = client
+            .host_for_target(machine)
+            .await
+            .map_err(|e| e.to_string())?
+            && host.scans_t3
+            && host.runs_requests
+            && client.host_state(&host.machine, now) != rocky_prism::HostState::Down
+        {
+            return client
+                .handoff_agent_selection(
+                    &req.request_id,
+                    worker,
+                    &host.machine,
+                    &target_name,
+                    &project_id,
+                )
+                .await
+                .map_err(|e| e.to_string());
+        }
+    }
     let title = agent_title(&req.task, req.request_text.trim(), &target_name);
     let prompt = format!(
         "{LAUNCH_PROMPT_PREFIX}\nTask: {}\n\n{}",
@@ -409,9 +435,10 @@ async fn send_one_message(
         "prism:message:{}",
         sha256_hex(&format!("{}:{}", req.requested_by, req.request_id))
     );
+    let (source, via) = t3.thread_route(&agent.host, &agent.client, &agent.environment_id);
     t3.call(
-        &agent.client,
-        &agent.environment_id,
+        source,
+        via,
         "t3_thread_send",
         json!({
             "threadId": agent.thread_id,
@@ -453,9 +480,10 @@ async fn stop_agent(
         "prism:stop:{}",
         sha256_hex(&format!("{}:{}", req.requested_by, req.request_id))
     );
+    let (source, via) = t3.thread_route(&agent.host, &agent.client, &agent.environment_id);
     t3.call(
-        &agent.client,
-        &agent.environment_id,
+        source,
+        via,
         "t3_thread_interrupt",
         json!({
             "threadId": agent.thread_id,
@@ -469,48 +497,54 @@ async fn stop_agent(
 }
 
 /// Watches due agents, refreshes `agent_activity`, and pushes `agent.finished`.
-pub async fn watch_agents(
-    client: &PrismClient,
-    t3: &T3Hub,
-    pusher: &Pusher,
-    now: i64,
-) -> Result<(), String> {
-    watch_agents_where(client, t3, pusher, now, |_| true).await
-}
+/// Poll deadlines are local. Only changes to an agent go into Rocky.
+#[derive(Default)]
+pub(crate) struct AgentWatcher(std::sync::Mutex<BTreeMap<String, i64>>);
 
-/// [`watch_agents`] for the agents whose T3 is `machine` only: what a
-/// `prism host` watches while the cluster is away. Another machine's
-/// agents are left alone (it can't reach them, and writing their next check
-/// would only race the machine that can).
-pub async fn watch_agents_on(
-    client: &PrismClient,
-    t3: &T3Hub,
-    pusher: &Pusher,
-    now: i64,
-    machine: &str,
-) -> Result<(), String> {
-    watch_agents_where(client, t3, pusher, now, |a| a.client == machine).await
-}
-
-async fn watch_agents_where(
-    client: &PrismClient,
-    t3: &T3Hub,
-    pusher: &Pusher,
-    now: i64,
-    keep: impl Fn(&AgentRow) -> bool,
-) -> Result<(), String> {
-    let agents = client.due_agents(now).await.map_err(|e| e.to_string())?;
-    for mut agent in agents.into_iter().filter(|a| keep(a)) {
-        if let Err(err) = check_agent(client, t3, pusher, &mut agent, now).await {
-            eprintln!(
-                "prism-worker: agent watcher failed for {}: {err}",
-                agent.thread_id
-            );
-            agent.next_check = now + ACTIVE_POLL_SECS;
-            let _ = client.save_agent(&agent).await;
+impl AgentWatcher {
+    pub(crate) async fn scan(
+        &self,
+        client: &PrismClient,
+        t3: &T3Hub,
+        pusher: &Pusher,
+        now: i64,
+        keep: impl Fn(&AgentRow) -> bool,
+    ) -> Result<(), String> {
+        let agents = client.due_agents(now).await.map_err(|e| e.to_string())?;
+        let due = {
+            let mut deadlines = self.0.lock().expect("agent poll deadlines");
+            deadlines.retain(|_, at| *at > now);
+            agents
+                .into_iter()
+                .filter(|a| keep(a) && !deadlines.contains_key(&a.thread_id))
+                .collect::<Vec<_>>()
+        };
+        for mut agent in due {
+            let next = match check_agent(client, t3, pusher, &mut agent, now).await {
+                Ok(next) => next,
+                Err(err) => {
+                    eprintln!(
+                        "prism-worker: agent watcher failed for {}: {err}",
+                        agent.thread_id
+                    );
+                    now + ACTIVE_POLL_SECS
+                }
+            };
+            self.0
+                .lock()
+                .expect("agent poll deadlines")
+                .insert(agent.thread_id, next);
         }
+        Ok(())
     }
-    Ok(())
+}
+
+pub(crate) fn agent_host(agent: &AgentRow) -> &str {
+    if agent.host.is_empty() {
+        &agent.client
+    } else {
+        &agent.host
+    }
 }
 
 async fn check_agent(
@@ -519,11 +553,13 @@ async fn check_agent(
     pusher: &Pusher,
     agent: &mut AgentRow,
     now: i64,
-) -> Result<(), String> {
+) -> Result<i64, String> {
+    let before = agent.clone();
+    let (source, via) = t3.thread_route(&agent.host, &agent.client, &agent.environment_id);
     let raw = t3
         .call(
-            &agent.client,
-            &agent.environment_id,
+            source,
+            via,
             "t3_thread_read",
             json!({
                 "threadId": agent.thread_id,
@@ -599,36 +635,38 @@ async fn check_agent(
         agent.run_status = status.to_string();
         agent.updated_at = now;
     }
-    if !is_terminal_status(status) {
+    let next = if !is_terminal_status(status) {
         agent.state = "active".into();
         agent.terminal_run.clear();
         agent.terminal_seen = 0;
-        agent.next_check = now + ACTIVE_POLL_SECS;
-        return client.save_agent(agent).await.map_err(|e| e.to_string());
-    }
-    if latest.is_empty() || latest == agent.reported_run {
+        Some(now + ACTIVE_POLL_SECS)
+    } else if latest.is_empty() || latest == agent.reported_run {
         if agent.state == "active" && now - agent.updated_at < 120 {
-            agent.next_check = now + ACTIVE_POLL_SECS;
-            return client.save_agent(agent).await.map_err(|e| e.to_string());
+            Some(now + ACTIVE_POLL_SECS)
+        } else {
+            if agent.state == "active" {
+                agent.state = "idle".into();
+                agent.updated_at = now;
+            } else if now - agent.updated_at > FORGET_IDLE_SECS {
+                agent.state = "done".into();
+            }
+            Some(now + IDLE_POLL_SECS)
         }
-        if agent.state == "active" {
-            agent.state = "idle".into();
-            agent.updated_at = now;
-        } else if now - agent.updated_at > FORGET_IDLE_SECS {
-            agent.state = "done".into();
-        }
-        agent.next_check = now + IDLE_POLL_SECS;
-        return client.save_agent(agent).await.map_err(|e| e.to_string());
-    }
-    if agent.terminal_run != latest {
+    } else if agent.terminal_run != latest {
         agent.terminal_run = latest.to_string();
         agent.terminal_seen = now;
-        agent.next_check = now + SETTLE_DELAY_SECS;
-        return client.save_agent(agent).await.map_err(|e| e.to_string());
-    }
-    if now - agent.terminal_seen < SETTLE_DELAY_SECS {
-        agent.next_check = agent.terminal_seen + SETTLE_DELAY_SECS;
-        return client.save_agent(agent).await.map_err(|e| e.to_string());
+        Some(now + SETTLE_DELAY_SECS)
+    } else if now - agent.terminal_seen < SETTLE_DELAY_SECS {
+        Some(agent.terminal_seen + SETTLE_DELAY_SECS)
+    } else {
+        None
+    };
+    if let Some(next) = next {
+        if *agent != before {
+            agent.next_check = next;
+            client.save_agent(agent).await.map_err(|e| e.to_string())?;
+        }
+        return Ok(next);
     }
 
     let final_text = read
@@ -683,7 +721,7 @@ async fn check_agent(
         ..Notification::default()
     };
     let _ = pusher.deliver(client, &[n], now).await;
-    Ok(())
+    Ok(agent.next_check)
 }
 
 /// What the reminder of an expiring paired session says: a machine that
@@ -712,9 +750,11 @@ pub async fn expiry_reminders(
     pusher: &Pusher,
     secrets: &Secrets,
     now: i64,
+    owned: &std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
     let day = now / 86_400;
-    if let Some(raw) = secrets("T3_TOKEN_EXPIRES_AT")
+    if !owned.contains(&cfg.cluster_machine)
+        && let Some(raw) = secrets("T3_TOKEN_EXPIRES_AT")
         && let Ok(expiry) = raw.trim().parse::<i64>()
         && expiry > 0
         && expiry - now < 7 * 86_400
@@ -734,7 +774,7 @@ pub async fn expiry_reminders(
     }
     let sessions = client.list_t3_sessions().await.map_err(|e| e.to_string())?;
     for s in sessions {
-        if s.expires_at == 0 || s.expires_at - now > 5 * 86_400 {
+        if owned.contains(&s.machine) || s.expires_at == 0 || s.expires_at - now > 5 * 86_400 {
             continue;
         }
         let date = chrono::DateTime::<chrono::Utc>::from_timestamp(s.expires_at, 0)
@@ -753,90 +793,80 @@ pub async fn expiry_reminders(
     Ok(())
 }
 
-/// Refreshes the replicated `machines` table (config only; host metrics are
-/// served directly from ClickHouse by `GET /v1/machines/metrics`) and
-/// `projects` catalog from reachable T3 hosts.
-pub async fn refresh_machines_and_projects(
+/// Publishes one machine's metadata from the common config.
+pub(crate) async fn refresh_machine(
     client: &PrismClient,
     cfg: &Config,
+    name: &str,
+    now: i64,
+) -> Result<(), rocky_prism::PrismError> {
+    let Some(m) = cfg.machines.get(name) else {
+        return Ok(());
+    };
+    let has_t3 = m.has_t3();
+    let status = json!({
+        "name": name,
+        "aliases": m.aliases,
+        "description": m.description,
+        "t3": has_t3,
+        "reachable": has_t3,
+        "t3WebOrigin": if has_t3 { cfg.t3_web_origin(name) } else { String::new() },
+    });
+    client
+        .upsert_machine(&MachineRow {
+            name: name.into(),
+            status_json: status.to_string(),
+            metrics_json: String::new(),
+            updated_at: now,
+        })
+        .await
+}
+
+/// A failed or invalid reply leaves the last catalogue available.
+pub(crate) async fn refresh_machine_projects(
+    client: &PrismClient,
     t3: &T3Hub,
-    _secrets: &Secrets,
+    machine: &str,
     now: i64,
 ) -> Result<(), String> {
-    for (name, m) in &cfg.machines {
-        let has_t3 = m.has_t3();
-        let status = json!({
-            "name": name,
-            "aliases": m.aliases,
-            "description": m.description,
-            "t3": has_t3,
-            "reachable": has_t3,
-            "t3WebOrigin": if has_t3 { cfg.t3_web_origin(name) } else { String::new() },
-        });
-        let _ = client
-            .upsert_machine(&MachineRow {
-                name: name.clone(),
-                status_json: status.to_string(),
-                metrics_json: String::new(),
-                updated_at: now,
-            })
-            .await;
-    }
-
-    // The apps' placement view and models rank the cluster machine's models.
-    if !cfg.cluster_machine.is_empty()
-        && client
-            .get_setting("cluster_machine")
-            .await
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some(cfg.cluster_machine.as_str())
-    {
-        let _ = client
-            .set_setting("cluster_machine", &cfg.cluster_machine, now)
-            .await;
-    }
-
-    // Refresh project catalog from direct T3 machines.
-    let mut projects_by_id: BTreeMap<String, ProjectRow> = BTreeMap::new();
-    for machine in t3.direct_machines().await {
-        if let Ok(val) = t3.call(&machine, "", "t3_project_list", json!({})).await
-            && let Some(arr) = val.get("projects").and_then(Value::as_array)
-        {
-            for p in arr {
-                let id = p.get("id").and_then(Value::as_str).unwrap_or("");
-                let name = p
-                    .get("title")
-                    .or_else(|| p.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if id.is_empty() || name.is_empty() {
-                    continue;
-                }
-                let pid = format!("host:{machine}/{id}");
-                projects_by_id.insert(
-                    pid.clone(),
-                    ProjectRow {
-                        project_id: pid,
-                        name: name.to_string(),
-                        icon_json: p
-                            .get("projectIcon")
-                            .map(|v| v.to_string())
-                            .unwrap_or_default(),
-                        machines_json: json!([machine]).to_string(),
-                        repository: false,
-                        updated_at: now,
-                    },
-                );
-            }
+    let val = t3
+        .call(machine, "", "t3_project_list", json!({}))
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(projects) = val.get("projects").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let mut rows = BTreeMap::new();
+    for p in projects {
+        let id = p.get("id").and_then(Value::as_str).unwrap_or("");
+        let name = p
+            .get("title")
+            .or_else(|| p.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if id.is_empty() || name.is_empty() {
+            continue;
         }
+        let pid = format!("host:{machine}/{id}");
+        rows.insert(
+            pid.clone(),
+            ProjectRow {
+                project_id: pid,
+                name: name.into(),
+                icon_json: p
+                    .get("projectIcon")
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                machines_json: json!([machine]).to_string(),
+                repository: false,
+                updated_at: now,
+            },
+        );
     }
-    if !projects_by_id.is_empty() {
-        let rows: Vec<ProjectRow> = projects_by_id.into_values().collect();
-        let _ = client.replace_projects(&rows).await;
-    }
-    Ok(())
+    client
+        .replace_machine_projects(machine, &rows.into_values().collect::<Vec<_>>())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

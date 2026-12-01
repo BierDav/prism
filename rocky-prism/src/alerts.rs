@@ -1467,6 +1467,7 @@ impl PrismClient {
                 "The request ID is too long.".into(),
             ));
         }
+        let _guard = self.alerts_lock.lock().await;
         if !req.request_id.is_empty()
             && let Some(existing) = self.alert_action(&req.request_id).await?
         {
@@ -1478,6 +1479,11 @@ impl PrismClient {
             .ok_or(PrismError::NotFound)?;
         check_action(&row, &req.kind, &instruction)?;
 
+        let claim = self
+            .alert_action_host(&row)
+            .await?
+            .map(|h| crate::host_claim(&h.machine));
+        let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
         let req_id_in = req.request_id.clone();
         let req_alert = req.alert.clone();
         let req_kind = req.kind.clone();
@@ -1492,8 +1498,8 @@ impl PrismClient {
                     req_id_in
                 };
                 tx.execute(
-                    "INSERT INTO alert_actions (id, request_id, alert, kind, instruction, requested_by, requested_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    params![id, request_id.clone(), req_alert, req_kind, instruction, req_by, now],
+                    "INSERT INTO alert_actions (id, request_id, alert, kind, instruction, requested_by, requested_at, claimed_by, claimed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![id, request_id.clone(), req_alert, req_kind, instruction, req_by, now, claimed_by, claimed_at],
                 )
                 .await?;
                 Ok::<_, rocky_sdk::Error>(request_id)
@@ -1513,6 +1519,14 @@ impl PrismClient {
             .alert_actions_where("WHERE request_id = ?", params![request_id])
             .await?
             .pop())
+    }
+
+    pub async fn held_alert_actions(
+        &self,
+        claim: &str,
+    ) -> Result<Vec<AlertActionView>, PrismError> {
+        self.alert_actions_where("WHERE claimed_by = ? AND done_at IS NULL", params![claim])
+            .await
     }
 
     /// Requests no worker finished: unclaimed, or claimed before
@@ -1550,31 +1564,8 @@ impl PrismClient {
         now: i64,
         stale_before: i64,
     ) -> Result<bool, PrismError> {
-        let worker_owned = worker.to_owned();
-        let request_id_owned = request_id.to_owned();
-        self.db
-            .write(async move |tx| {
-                tx.execute(
-                    "UPDATE alert_actions SET claimed_by = ?, claimed_at = ? \
-                     WHERE request_id = ? AND done_at IS NULL \
-                     AND (claimed_by IS NULL OR claimed_by = ? \
-                     OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%'))",
-                    params![
-                        worker_owned.clone(),
-                        now,
-                        request_id_owned,
-                        worker_owned,
-                        stale_before
-                    ],
-                )
-                .await
-            })
+        self.claim_request("alert_actions", request_id, worker, now, stale_before)
             .await
-            .map_err(storage_err)?;
-        Ok(self
-            .alert_action(request_id)
-            .await?
-            .is_some_and(|a| a.done_at.is_none() && a.claimed_by.as_deref() == Some(worker)))
     }
 
     /// Marks a request this worker claimed as done with its outcome.
