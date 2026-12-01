@@ -1713,7 +1713,8 @@ impl PrismClient {
     /// ([`PrismClient::queue_push`]) in one transaction: a crash can't save
     /// the agent's reported run without its push, or the other way round.
     /// The outbox loop (`prism_worker::push::Pusher::deliver_pending`) is
-    /// the one path that posts it, recording its key before it posts.
+    /// the one path that posts it, at least once: the row goes only with
+    /// the record of its post ([`PrismClient::settle_push`]).
     pub async fn save_agent_with_push(
         &self,
         agent: &crate::AgentRow,
@@ -1759,7 +1760,7 @@ impl PrismClient {
 
     /// The pending-push row to write for `n`: none when it is pending or
     /// pushed already.
-    async fn pending_push_row(
+    pub(crate) async fn pending_push_row(
         &self,
         n: &Notification,
     ) -> Result<Option<(String, String)>, PrismError> {
@@ -1785,11 +1786,32 @@ impl PrismClient {
         Ok(out)
     }
 
-    /// Forgets a pending push once the leader posted it or found it stale.
-    pub async fn forget_pending_push(&self, key: &str) -> Result<(), PrismError> {
-        self.delete_setting(&format!("{PENDING_PUSH_PREFIX}{key}"))
+    /// The leader settled the pending push `key` (posted it, or dropped it):
+    /// its key is recorded ([`PrismClient::record_push`]) and its outbox row
+    /// goes, in one transaction, so a crash leaves both or neither: the row
+    /// stays until its push is settled.
+    pub async fn settle_push(&self, key: &str, now: i64) -> Result<(), PrismError> {
+        let key = key.to_owned();
+        let row = format!("{PENDING_PUSH_PREFIX}{key}");
+        self.db
+            .write(async move |tx| {
+                tx.execute(
+                    "DELETE FROM pushes WHERE at < ?",
+                    params![now - PUSH_KEEP_SECS],
+                )
+                .await?;
+                let id = tx.next_id("pushes").await?;
+                tx.execute(
+                    "INSERT INTO pushes (id, key, at) VALUES (?, ?, ?)",
+                    params![id, key, now],
+                )
+                .await?;
+                tx.execute("DELETE FROM settings WHERE key = ?", params![row])
+                    .await
+            })
             .await
-            .map(drop)
+            .map_err(storage_err)?;
+        Ok(())
     }
 
     /// Records that the leader posted (or dropped) the push `key`, and forgets
@@ -1869,7 +1891,7 @@ pub fn check_action(row: &AlertRow, kind: &str, instruction: &str) -> Result<(),
 }
 
 /// Replaces setting `key` inside a transaction.
-async fn set_setting_tx(
+pub(crate) async fn set_setting_tx(
     tx: &mut rocky_sdk::Transaction,
     key: &str,
     value: &str,

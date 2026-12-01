@@ -74,14 +74,17 @@ answering host to acknowledge it. If the host's probe gets no answer, the
 device can take over an unacknowledged request immediately. For an
 acknowledged request, it requires two failed probes and two minutes
 without Rocky activity from the host's node. An inconclusive probe leaves
-an acknowledged request with the host.
+an acknowledged request with the host. It never takes over a request
+whose launch the host started (its launch record, docs/worker.md "Launch
+records"): only the host looks for that thread.
 
 The device needs an MCP session with the target machine (otherwise the
 call answers `202` with the reason). It takes the claim as `device:<name>`
 and launches into the host's T3 with the same request-keyed
 `clientRequestId` the host uses. T3 scopes that key to each MCP session.
-If the phone never receives the acknowledgement from a host that has
-already started the request, both sessions can still launch a thread.
+If the phone never receives the acknowledgement (or the launch record) from
+a host that has already started the request, both sessions can still
+launch a thread.
 
 A device with no sessions yet, or none for the target machine, leaves the
 request to the workers and answers `202` with the reason in `detail`. So does

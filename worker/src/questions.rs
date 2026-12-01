@@ -290,6 +290,14 @@ pub async fn process_question_answer(
     else {
         return Err("Not found.".into());
     };
+    // Prism's own question: whether to launch a request again whose launch
+    // never reported back (`rocky_prism::launches`). No T3 asked it.
+    if let Some(answer) = rocky_prism::relaunch_answer(&q.question_id, &req.answers_json) {
+        return client
+            .answer_relaunch(&q.question_id, answer?, now)
+            .await
+            .map_err(|e| e.to_string());
+    }
     let input: serde_json::Map<String, Value> = serde_json::from_str(&req.answers_json)
         .map_err(|_| "Answers are strings or lists of strings.".to_string())?;
     let request: PendingRequest = serde_json::from_str(&q.payload).unwrap_or_default();
