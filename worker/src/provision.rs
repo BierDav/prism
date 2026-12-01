@@ -11,7 +11,7 @@ use std::time::Duration;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
-const USAGE: &str = "usage: prism-worker [link-owner <owner contact> [peer contact...]]";
+const USAGE: &str = "usage: prism-worker [link-owner <owner contact> [peer contact...] | host | make-admins <worker url> [person...]]";
 
 /// The marker `link-owner` leaves in [`next_dir`] once the owner approved the link.
 const LINKED: &str = "prism-linked";
@@ -28,6 +28,10 @@ pub async fn command(args: &[String]) -> Option<Result<(), Failure>> {
         [] => return None,
         ["help" | "-h" | "--help"] => print(USAGE.into()),
         ["link-owner", owner, peers @ ..] => link_owner_command(owner, peers).await,
+        ["host"] => crate::host::main().await,
+        ["make-admins", worker, people @ ..] => {
+            crate::admin::make_admins_command(worker, people).await
+        }
         _ => Err(USAGE.into()),
     };
     Some(done)
@@ -437,7 +441,7 @@ async fn auto_join(
 /// across restarts. On 2026-11-27, `PEERS` still held contacts from before the
 /// Rocky beta.4 upgrade (contact version 3), and every restarted worker
 /// crash-looped on "unsupported contact version".
-async fn add_configured_peers(client: &PrismClient, peers: Vec<String>) -> u32 {
+pub(crate) async fn add_configured_peers(client: &PrismClient, peers: Vec<String>) -> u32 {
     let mut added = 0;
     for (i, contact) in peers.into_iter().enumerate() {
         match client.add_peers(vec![contact]).await {
@@ -448,7 +452,7 @@ async fn add_configured_peers(client: &PrismClient, peers: Vec<String>) -> u32 {
     added
 }
 
-async fn open_from(
+pub(crate) async fn open_from(
     data_dir: String,
     network: Network,
     secret: impl Fn(&str) -> Option<String>,

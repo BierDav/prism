@@ -1,0 +1,82 @@
+# One-shot: makes every prism worker pod and every `prism host` a Rocky
+# admin (owner decision of 2026-12-01), so each replica seals and compacts
+# its own history and none fills up while the cluster or a host is away.
+# Not part of deploy/kustomization.yaml, so Argo CD never runs it; apply it
+# by hand after a pod or a dev host joins, and delete it and its Secret
+# afterwards. Running it again changes nothing for those already promoted.
+#
+# It reads the database's root key phrase (pod 0's prism-root.key, from the
+# replica that created the database) from the short-lived Secret
+# prism-rocky-root and passes it, inside the cluster only, to pod 0 for one
+# call: POST /v1/rocky/admins, which promotes every member whose invitation
+# is labelled prism-worker-* or prism-host-* and isn't an admin yet. Pod 0
+# lends the key to Rocky for that call and never stores, logs or answers it.
+# The Job's log lists each person and its outcome, never the root.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: prism-rocky-make-admins
+  namespace: monitoring
+  labels:
+    app: prism-rocky-make-admins
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app: prism-rocky-make-admins
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        # The Secret files belong to this group (mode 0440), so the
+        # non-root user reads them.
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: make-admins
+          # The image the workers run (deploy/kustomization.yaml's digest).
+          image: ghcr.io/bierdav/prism-worker@sha256:REPLACE_WITH_WORKER_DIGEST
+          args:
+            - make-admins
+            - http://prism-worker-0.prism-worker.monitoring.svc.cluster.local.:8080
+          env:
+            - name: PRISM_ROOT_FILE
+              value: /secrets/root/root
+            # The admin token derives from the event key, as for `prism` in
+            # a worker pod.
+            - name: PRISM_EVENT_KEY_FILE
+              value: /secrets/events/PRISM_EVENT_KEY
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: root
+              mountPath: /secrets/root
+              readOnly: true
+            - name: events
+              mountPath: /secrets/events
+              readOnly: true
+      volumes:
+        - name: root
+          secret:
+            secretName: prism-rocky-root
+            defaultMode: 0440
+        - name: events
+          secret:
+            secretName: prism-events
+            defaultMode: 0440
