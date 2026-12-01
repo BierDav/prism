@@ -26,6 +26,42 @@ pub const MAX_ANDROID_APK_BYTES: u64 = 200 << 20;
 const DEFAULT_ANDROID_PACKAGE: &str = "at.quickme.prism";
 const READ_CHUNK: usize = 64 << 10;
 
+/// Where an APK a publisher uploads is kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ApkStore {
+    /// On this server's data volume, `stored_on` naming it: a worker pod,
+    /// or a `prism host` once every serving worker can fetch from hosts.
+    #[default]
+    Local,
+    /// A `prism host` during the rollout (`PRISM_HOST_APK_STORE`, default
+    /// `relay`): the upload goes on to the workers (`PRISM_HOST_CLUSTER_URL`)
+    /// as it came, so `stored_on` names a pod. A worker older than the host
+    /// relay resolves `stored_on` only as a pod and would answer a phone
+    /// 404 for an APK stored on a host.
+    Relay,
+}
+
+impl ApkStore {
+    pub fn from_env(env: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        match env("PRISM_HOST_APK_STORE").as_deref().map(str::trim) {
+            None | Some("" | "relay") => Ok(Self::Relay),
+            Some("local") => Ok(Self::Local),
+            Some(other) => Err(format!(
+                "PRISM_HOST_APK_STORE is relay or local, not {other:?}"
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for ApkStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Local => "APK uploads stored here",
+            Self::Relay => "APK uploads passed on to the workers",
+        })
+    }
+}
+
 fn error(status: StatusCode, message: impl Into<String>, code: &str) -> Response {
     (
         status,
@@ -547,6 +583,11 @@ pub async fn put_release(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    if state.apk_store == ApkStore::Relay
+        && let Some(cluster) = &state.host_cluster_url
+    {
+        return relay_upload(cluster, &headers, &q, body).await;
+    }
     let raw_code = q.get("versionCode").map(String::as_str).unwrap_or("");
     let version_code: i64 = match raw_code.parse() {
         Ok(v) if v > 0 => v,
@@ -635,6 +676,59 @@ pub async fn put_release(
         rel.uploaded_by
     );
     (StatusCode::CREATED, Json(rel)).into_response()
+}
+
+/// Passes a publisher's upload on to the workers unchanged (its token, its
+/// query, its body as it streams in) and answers what they answered: they
+/// check it and store it, as they did before hosts served the API.
+async fn relay_upload(
+    cluster: &str,
+    headers: &HeaderMap,
+    q: &BTreeMap<String, String>,
+    body: Body,
+) -> Response {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(q)
+        .finish();
+    let http = match reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30 * 60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(http) => http,
+        Err(err) => return unavailable(err),
+    };
+    let mut req = http
+        .put(format!("{cluster}/v1/android/release?{query}"))
+        .body(reqwest::Body::wrap_stream(body.into_data_stream()));
+    for name in [header::AUTHORIZATION, header::CONTENT_LENGTH] {
+        if let Some(value) = headers.get(&name) {
+            req = req.header(name, value);
+        }
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
+            let bytes = resp.bytes().await.unwrap_or_default();
+            println!("prism-worker: passed an Android upload on to the workers: {status}");
+            let mut out = (status, bytes).into_response();
+            if let Some(content_type) = content_type {
+                out.headers_mut().insert(header::CONTENT_TYPE, content_type);
+            }
+            out
+        }
+        Err(err) => {
+            eprintln!("prism-worker: could not pass an Android upload on to the workers: {err}");
+            error(
+                StatusCode::BAD_GATEWAY,
+                "The workers did not take the upload; try again.",
+                "relay_failed",
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -987,7 +1081,7 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
     #[tokio::test]
-    async fn a_host_and_workers_fetch_each_others_apks() {
+    async fn a_host_storing_apks_and_the_workers_fetch_each_others() {
         let dir = tempfile::tempdir().unwrap();
         let link = rocky_tcp::Options::new(([127, 0, 0, 1], 0).into())
             .start()
@@ -1011,13 +1105,17 @@ mod tests {
                 })),
         );
         let ingress = crate::testutil::serve(worker.clone()).await;
+        // A host that stores what is uploaded to it (PRISM_HOST_APK_STORE=local,
+        // once every serving worker fetches from hosts).
         let host = crate::host_api::host_router(
             state(&client, &dir.path().join("host"), "david-mm-linz")
                 .await
-                .with_host_api(&ingress),
+                .with_host_api(&ingress)
+                .with_apk_store(ApkStore::Local),
             crate::host::HealthAnswer {
                 machine: "david-mm-linz".into(),
             },
+            crate::host_api::TraefikAccess::default(),
         );
         let host_url = crate::testutil::serve(host.clone()).await;
         client
@@ -1052,5 +1150,74 @@ mod tests {
         let (status, _, bytes) = get(&worker, "/v1/android/release.apk").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(bytes, v11);
+    }
+
+    /// Review finding 4: during the rollout a host passes an upload on to
+    /// the workers, so the release row's `stored_on` names a pod, which a
+    /// worker older than the host relay (it resolves `stored_on` only as a
+    /// pod, through its peers) still serves; the host serves it through the
+    /// workers.
+    #[tokio::test]
+    async fn a_host_passes_uploads_on_so_older_workers_still_serve_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(
+            PrismClient::open_or_create(dir.path().join("db").display().to_string(), None)
+                .await
+                .unwrap(),
+        );
+        let ingress_worker =
+            router(state(&client, &dir.path().join("worker1"), "prism-worker-1").await);
+        let ingress = crate::testutil::serve(ingress_worker.clone()).await;
+        let peer = ingress.clone();
+        // As an old worker: the pod that stores it, through its peers only.
+        let old_worker = router(
+            state(&client, &dir.path().join("worker0"), "prism-worker-0")
+                .await
+                .with_peer_http(Arc::new(move |node| {
+                    (node == "prism-worker-1").then(|| peer.clone())
+                })),
+        );
+        let host_state = crate::host_api::host_state(
+            Arc::clone(&client),
+            "david-mm-linz",
+            &dir.path().join("host"),
+            crate::config::Config {
+                android_publishers: vec!["builder".into()],
+                ..Default::default()
+            },
+            &ingress,
+            |k: &str| (k == "PRISM_EVENT_KEY").then(|| String::from_utf8(KEY.to_vec()).unwrap()),
+        );
+        assert_eq!(host_state.apk_store, ApkStore::Relay, "a host relays by default");
+        let host = crate::host_api::host_router(
+            host_state,
+            crate::host::HealthAnswer {
+                machine: "david-mm-linz".into(),
+            },
+            crate::host_api::TraefikAccess::default(),
+        );
+
+        let v10 = apk("from the host");
+        let q = format!("versionCode=10&versionName=1.0%20beta&sha256={}", sha(&v10));
+        let (status, row) = put(&host, "builder", &q, v10.clone(), None).await;
+        assert_eq!(status, StatusCode::CREATED, "{row}");
+        assert_eq!(row["versionName"], "1.0 beta", "{row}");
+        let rel = client
+            .get_android_release(DEFAULT_ANDROID_PACKAGE)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rel.stored_on, "prism-worker-1");
+        assert!(!dir.path().join("host").exists(), "the host keeps no copy");
+        for (who, app) in [("the old worker", &old_worker), ("the host", &host)] {
+            let (status, _, bytes) = get(app, "/v1/android/release.apk").await;
+            assert_eq!(status, StatusCode::OK, "{who}");
+            assert_eq!(bytes, v10, "{who}");
+        }
+        // The workers' answers come back as they are: a refusal, too.
+        let (status, _) = put(&host, "builder", &q, v10.clone(), None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = put(&host, "not-a-publisher", &q, v10, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

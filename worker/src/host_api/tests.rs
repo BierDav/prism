@@ -66,6 +66,7 @@ async fn the_host_serves_the_api_to_everyone_and_admin_to_loopback_only() {
         HealthAnswer {
             machine: "david-mb".into(),
         },
+        TraefikAccess::with_token("edge-token"),
     );
     let machine = machine_token(KEY, "david-tp").expect("token");
     let admin = admin_token(KEY).expect("admin");
@@ -88,9 +89,40 @@ async fn the_host_serves_the_api_to_everyone_and_admin_to_loopback_only() {
         call(&app, "GET", "/v1/health", None, netbird).await,
         (StatusCode::OK, json!({"ok": true}))
     );
-    let (status, traefik) = call(&app, "GET", "/traefik", None, netbird).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(traefik["http"]["routers"].is_object(), "{traefik}");
+    // /traefik names every publication and its backend: the edge's token
+    // over NetBird (a machine token is not it), or loopback.
+    for token in [None, Some(machine.as_str()), Some("edge-token-not")] {
+        let (status, body) = call(&app, "GET", "/traefik", token, netbird).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{token:?}");
+        assert_eq!(body["code"], "traefik_token");
+    }
+    for (token, peer) in [(Some("edge-token"), netbird), (None, local)] {
+        let (status, traefik) = call(&app, "GET", "/traefik", token, peer).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(traefik["http"]["routers"].is_object(), "{traefik}");
+    }
+    let unconfigured = host_router(
+        host_state(
+            Arc::clone(&client),
+            "david-mb",
+            dir.path(),
+            Config::parse("{}").expect("cfg"),
+            "",
+            env(&vars),
+        ),
+        HealthAnswer {
+            machine: "david-mb".into(),
+        },
+        TraefikAccess::default(),
+    );
+    assert_eq!(
+        call(&unconfigured, "GET", "/traefik", Some("anything"), netbird)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED,
+        "without a configured token only loopback reads it"
+    );
+    drop(unconfigured);
 
     // Admin routes: refused to a NetBird peer even with the admin token, and
     // to a request that carries no peer; answered on loopback.
@@ -151,32 +183,29 @@ async fn the_host_serves_the_api_to_everyone_and_admin_to_loopback_only() {
         .expect("close");
 }
 
-/// The explicit config and the replicated fallback both work without
-/// depending on the fleet files on the machine running the test.
+/// Review finding 1: only fleet's local file configures a host. A config
+/// some replica published in `settings` (it could name any publisher or
+/// publication policy) is never read: without the file every configured
+/// feature is off, and an APK upload with a machine token the replicated
+/// config would allow is refused.
 #[tokio::test]
-async fn the_host_reads_its_config_from_fleet_then_the_replica() {
+async fn the_host_reads_its_config_from_fleet_only() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let client = PrismClient::open_or_create(dir.path().join("db").display().to_string(), None)
-        .await
-        .expect("open");
-    let (_, source) = published_config(&client).await.expect("defaults");
-    assert_eq!(source, ConfigSource::Defaults);
-
+    let client = Arc::new(
+        PrismClient::open_or_create(dir.path().join("db").display().to_string(), None)
+            .await
+            .expect("open"),
+    );
     let published = json!({
+        "android_publishers": ["david-tp"],
         "publish": {"machines": {"david-tp": "100.64.0.7"}},
+        "devices": {"phone": {"key": "ssh-ed25519 AAAA"}},
         "usage_url": "http://clickhouse.observability.svc:8123",
-        "placement_log_url": "http://clickhouse.observability.svc:8123",
-        "telemetry_url": "http://victoria.svc/api/v1/write",
     });
     client
         .set_setting(crate::direct::CONFIG_SETTING, &published.to_string(), 1)
         .await
         .expect("publish");
-    let (cfg, source) = published_config(&client).await.expect("published");
-    assert_eq!(source, ConfigSource::Published);
-    assert_eq!(cfg.publish.machines["david-tp"], "100.64.0.7");
-    assert!(cfg.usage_url.is_empty() && cfg.placement_log_url.is_empty());
-    assert!(cfg.telemetry_url.is_empty());
 
     let file = dir.path().join("config.json");
     std::fs::write(
@@ -185,38 +214,115 @@ async fn the_host_reads_its_config_from_fleet_then_the_replica() {
     )
     .expect("write");
     let vars = [("PRISM_HOST_CONFIG", file.display().to_string())];
-    let (cfg, source) = host_config(&client, env(&vars)).await.expect("file");
+    let (cfg, source) = host_config(env(&vars)).expect("file");
     assert_eq!(source, ConfigSource::File(file.display().to_string()));
     assert_eq!(cfg.usage_url, "https://clickhouse.quickme.at");
-    assert!(cfg.publish.machines.is_empty());
+    assert!(cfg.publish.machines.is_empty() && cfg.android_publishers.is_empty());
     let vars = [("PRISM_HOST_CONFIG", "/nonexistent/config.json".to_string())];
-    assert!(host_config(&client, env(&vars)).await.is_err());
-    client.close().await.expect("close");
+    assert!(host_config(env(&vars)).is_err());
+    if !Path::new(DEFAULT_HOST_CONFIG).exists() {
+        let (cfg, source) = host_config(env(&[])).expect("defaults");
+        assert_eq!(source, ConfigSource::Defaults);
+        assert!(cfg.android_publishers.is_empty() && cfg.devices.is_empty());
+        assert!(cfg.publish.machines.is_empty() && cfg.usage_url.is_empty());
+    }
+
+    // A host without the file: david-tp's upload is refused, although the
+    // replicated config names it a publisher.
+    let key = String::from_utf8(KEY.to_vec()).expect("utf8");
+    let key_vars = [("PRISM_EVENT_KEY", key)];
+    let app = host_router(
+        host_state(
+            Arc::clone(&client),
+            "david-mm-linz",
+            dir.path(),
+            Config::parse("{}").expect("defaults"),
+            "",
+            env(&key_vars),
+        ),
+        HealthAnswer {
+            machine: "david-mm-linz".into(),
+        },
+        TraefikAccess::default(),
+    );
+    let tp = machine_token(KEY, "david-tp").expect("token");
+    let (status, _) = call(
+        &app,
+        "PUT",
+        "/v1/android/release?versionCode=1&sha256=00",
+        Some(&tp),
+        Some(false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    drop(app);
+    Arc::try_unwrap(client)
+        .ok()
+        .expect("one holder")
+        .close()
+        .await
+        .expect("close");
 }
 
-/// The primary IPv4 address is often reachable locally even when NetBird's
-/// address is routed only for other peers. UDP connect selects the address
-/// without sending a packet; verify a full TCP round-trip (macOS firewalls or
-/// VPN routes can accept a local SYN without delivering traffic).
-fn netbird_like_address() -> Option<Ipv4Addr> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("192.0.2.1:9").ok()?;
-    let std::net::IpAddr::V4(ip) = socket.local_addr().ok()?.ip() else {
-        return None;
-    };
-    if ip.is_loopback() {
-        return None;
+/// A non-loopback IPv4 address of this machine that a TCP round-trip over
+/// it works on, as a NetBird address does for the host's peers: the first
+/// interface address that passes (a macOS firewall or a VPN route may
+/// accept a local SYN without delivering anything), else why none did.
+fn netbird_like_address() -> Result<Ipv4Addr, String> {
+    let mut tried = Vec::new();
+    for ip in interface_addresses() {
+        match round_trip(ip) {
+            Ok(()) => return Ok(ip),
+            Err(err) => tried.push(format!("{ip}: {err}")),
+        }
     }
-    let listener = std::net::TcpListener::bind((ip, 0)).ok()?;
-    let addr = listener.local_addr().ok()?;
-    let mut client = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
-    client.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
-    client.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
-    let (mut server, _) = listener.accept().ok()?;
-    std::io::Write::write_all(&mut server, b"ok").ok()?;
+    Err(if tried.is_empty() {
+        "this machine has no non-loopback IPv4 address".into()
+    } else {
+        format!("no TCP round-trip over {}", tried.join("; "))
+    })
+}
+
+fn interface_addresses() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    // SAFETY: getifaddrs' list is read and freed here only.
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return out;
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null() && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_INET {
+                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                if !ip.is_loopback() && !ip.is_unspecified() && !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(head);
+    }
+    out
+}
+
+fn round_trip(ip: Ipv4Addr) -> std::io::Result<()> {
+    let listener = std::net::TcpListener::bind((ip, 0))?;
+    let addr = listener.local_addr()?;
+    let mut client = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
+    client.set_read_timeout(Some(Duration::from_secs(1)))?;
+    client.set_write_timeout(Some(Duration::from_secs(1)))?;
+    let (mut server, _) = listener.accept()?;
+    std::io::Write::write_all(&mut server, b"ok")?;
     let mut buf = [0u8; 2];
-    std::io::Read::read_exact(&mut client, &mut buf).ok()?;
-    (buf == *b"ok").then_some(ip)
+    std::io::Read::read_exact(&mut client, &mut buf)?;
+    if buf == *b"ok" {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("garbled"))
+    }
 }
 
 async fn wait_until<F, Fut>(what: &str, mut done: F)
@@ -297,25 +403,29 @@ async fn a_host_takes_the_machines_checks_and_the_leader_pushes_them() {
     );
     let netbird = netbird_like_address();
     let mut binds = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
-    binds.extend(netbird.map(|ip| SocketAddr::from((ip, 0))));
+    binds.extend(netbird.iter().map(|ip| SocketAddr::from((*ip, 0))));
+    let answer = HealthAnswer {
+        machine: "david-mb".into(),
+    };
     let served = serve_api(
         &binds,
-        host_router(
-            state,
-            HealthAnswer {
-                machine: "david-mb".into(),
-            },
-        ),
+        host_router(state, answer.clone(), TraefikAccess::default()),
+        health_router(answer),
     )
     .await
     .expect("serve");
     let loopback = format!("http://{}", served.addrs[0]);
     // Another fleet host comes over NetBird; without such an address here,
-    // over loopback (the admin check below then needs one and is skipped).
+    // over loopback, and the real-socket admin refusal below is skipped,
+    // which the output says.
     let remote = match served.addrs.get(1) {
         Some(addr) => format!("http://{addr}"),
         None => {
-            eprintln!("no non-loopback IPv4 address here: the remote calls use loopback");
+            eprintln!(
+                "SKIPPED: the real-socket admin refusal over a non-loopback address ({}); \
+                 the remote calls use loopback",
+                netbird.as_ref().err().map_or("", String::as_str)
+            );
             loopback.clone()
         }
     };
@@ -432,20 +542,39 @@ async fn a_host_takes_the_machines_checks_and_the_leader_pushes_them() {
     );
     assert_eq!(ntfy.posts.lock().expect("posts").len(), 2, "one push each");
 
-    // The admin routes: refused over the NetBird-like address, answered on
-    // loopback.
+    // The admin routes: refused over the NetBird-like address, whenever
+    // this machine has one, even claiming to be forwarded from loopback;
+    // answered on loopback.
     let admin = admin_token(KEY).expect("admin");
-    if served.addrs.len() > 1 {
-        let res = http
-            .get(format!("{remote}/v1/machines"))
-            .header("X-Forwarded-For", "127.0.0.1")
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .expect("machines");
-        assert_eq!(res.status(), reqwest::StatusCode::FORBIDDEN);
-        let body: Value = res.json().await.expect("json");
-        assert_eq!(body["code"], "loopback_only");
+    if netbird.is_ok() {
+        for (method, path) in [
+            (reqwest::Method::GET, "/v1/machines"),
+            (reqwest::Method::POST, "/v1/rocky/invite"),
+            (reqwest::Method::GET, "/traefik"),
+        ] {
+            let res = http
+                .request(method.clone(), format!("{remote}{path}"))
+                .header("X-Forwarded-For", "127.0.0.1")
+                .header("Forwarded", "for=127.0.0.1")
+                .bearer_auth(&admin)
+                .send()
+                .await
+                .expect("admin call");
+            assert!(
+                matches!(
+                    res.status(),
+                    reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::UNAUTHORIZED
+                ),
+                "{method} {path}: {}",
+                res.status()
+            );
+            let body: Value = res.json().await.expect("json");
+            assert!(
+                body["code"] == "loopback_only" || body["code"] == "traefik_token",
+                "{method} {path}: {body}"
+            );
+        }
+        eprintln!("checked: admin routes refused over {remote} on a real socket");
     }
     let res = http
         .get(format!("{loopback}/v1/machines"))

@@ -484,8 +484,20 @@ impl PrismClient {
 
     // --- T3 Sessions ---
 
+    /// Stores `machine`'s session, unless it is the one stored already (a
+    /// host registers the same session again and again; `paired_at` alone
+    /// changes nothing): every write stays in every replica's history.
     pub async fn upsert_t3_session(&self, row: &T3SessionRow) -> Result<(), PrismError> {
         let _guard = self.alerts_lock.lock().await;
+        let stored = self.t3_session_rows(&row.machine).await?;
+        if let [only] = stored.as_slice()
+            && (T3SessionRow {
+                paired_at: row.paired_at,
+                ..only.clone()
+            }) == *row
+        {
+            return Ok(());
+        }
         let row = row.clone();
         self.db
             .write(async move |tx| {
@@ -517,6 +529,32 @@ impl PrismClient {
         Ok(())
     }
 
+    async fn t3_session_rows(&self, machine: &str) -> Result<Vec<T3SessionRow>, PrismError> {
+        let mut rows = self
+            .db
+            .query(
+                "SELECT machine, origin, token, environment_id, label, access, paired_at, expires_at
+                 FROM t3_sessions WHERE machine = ?",
+                params![machine.to_string()],
+            )
+            .await
+            .map_err(storage_err)?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().await.map_err(storage_err)? {
+            out.push(T3SessionRow {
+                machine: col_str(&r, "machine"),
+                origin: col_str(&r, "origin"),
+                token: col_str(&r, "token"),
+                environment_id: col_str(&r, "environment_id"),
+                label: col_str(&r, "label"),
+                access: col_str(&r, "access"),
+                paired_at: col_i64(&r, "paired_at"),
+                expires_at: col_i64(&r, "expires_at"),
+            });
+        }
+        Ok(out)
+    }
+
     pub async fn list_t3_sessions(&self) -> Result<Vec<T3SessionRow>, PrismError> {
         let mut rows = self
             .db
@@ -544,11 +582,36 @@ impl PrismClient {
         Ok(by_machine.into_values().collect())
     }
 
+    /// Stores `machine`'s client session, unless it is the one stored
+    /// already (see [`Self::upsert_t3_session`]).
     pub async fn upsert_t3_client_session(
         &self,
         row: &T3ClientSessionRow,
     ) -> Result<(), PrismError> {
         let _guard = self.alerts_lock.lock().await;
+        let mut rows = self
+            .db
+            .query(
+                "SELECT machine, origin, token, environment_id, expires_at
+                 FROM t3_client_sessions WHERE machine = ?",
+                params![row.machine.clone()],
+            )
+            .await
+            .map_err(storage_err)?;
+        let mut stored = Vec::new();
+        while let Some(r) = rows.next().await.map_err(storage_err)? {
+            stored.push(T3ClientSessionRow {
+                machine: col_str(&r, "machine"),
+                origin: col_str(&r, "origin"),
+                token: col_str(&r, "token"),
+                environment_id: col_str(&r, "environment_id"),
+                expires_at: col_i64(&r, "expires_at"),
+            });
+        }
+        drop(rows);
+        if stored.as_slice() == std::slice::from_ref(row) {
+            return Ok(());
+        }
         let row = row.clone();
         self.db
             .write(async move |tx| {

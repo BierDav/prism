@@ -49,7 +49,15 @@ enum First<'a> {
     Join(&'a str),
 }
 
+/// How long a report with running threads counts: its host refreshes it
+/// every [`HOST_SEEN_REFRESH_SECS`] while they run, so a host that went
+/// away stops counting them within this on every replica.
 const PLACEMENT_FRESH_REPORT_SECS: i64 = 3 * 60;
+/// How long a report without running threads counts. Nothing in it needs
+/// evicting (it adds no load), so an idle host refreshes it only every
+/// [`HOST_IDLE_REFRESH_SECS`], and an idle mesh writes ~nothing: its
+/// catalog stays known for up to this long after its T3 went away.
+const PLACEMENT_IDLE_FRESH_REPORT_SECS: i64 = 12 * 60 * 60;
 /// How often an account with unchanged usage gets a new burn-rate sample.
 const PLACEMENT_SAMPLE_EVERY_SECS: i64 = 5 * 60;
 const PLACEMENT_DAY_REPORT_SECS: i64 = 24 * 60 * 60;
@@ -836,10 +844,15 @@ impl PrismClient {
         // transaction outgrows Rocky's statement quota or write timeout.
         let acks = self.new_move_acks(&machine, &req.moves).await?;
         self.write_move_acks(&machine, &acks, now_unix).await?;
-        // Every write here replicates to every worker, phone and Mac, and a
-        // replica refuses reads and new rows while it applies synced changes
-        // (`Incomplete`). So an unchanged report rewrites nothing, and only
-        // refreshes `seen_at` in place once it is HOST_SEEN_REFRESH_SECS old.
+        // Every write here replicates to every worker, phone and Mac, stays
+        // in Rocky's history, and a replica refuses reads and new rows while
+        // it applies synced changes (`Incomplete`). So an unchanged report
+        // rewrites nothing, and only refreshes `seen_at` in place: every
+        // HOST_SEEN_REFRESH_SECS while it has running threads (every replica
+        // drops a vanished host's running threads by that age, even when the
+        // server that took its reports vanished with it, as a sleeping
+        // laptop's own `prism host` does), every HOST_IDLE_REFRESH_SECS when
+        // it has none, so an idle T3 adds nothing.
         // Only running threads are stored: they are all the fleet-wide load
         // counts, and a host keeps every idle profile thread it ever ran
         // (hundreds), which would rewrite them all on every start and stop
@@ -864,7 +877,14 @@ impl PrismClient {
             s.environment_id == req.environment_id && same_threads(&s.threads, &threads)
         });
         let changed_models = same_threads.filter(|s| s.models_json != models_json);
-        let refresh = same_threads.filter(|s| now_unix - s.seen_at >= HOST_SEEN_REFRESH_SECS);
+        let refresh = same_threads.filter(|s| {
+            let every = if s.threads.is_empty() {
+                HOST_IDLE_REFRESH_SECS
+            } else {
+                HOST_SEEN_REFRESH_SECS
+            };
+            now_unix - s.seen_at >= every
+        });
         if same_threads.is_none() || changed_models.is_some() || refresh.is_some() {
             let machine_w = machine.clone();
             let env_id_w = req.environment_id.clone();
@@ -974,9 +994,8 @@ impl PrismClient {
         usage: &UsageByAccount,
         fresh_report: bool,
     ) -> Result<PlacementSyncResponse, PrismError> {
-        // 2. Load fresh reports (< 3m) for fleet-wide running counts and optionId fallbacks.
-        let fresh_since = now_unix - PLACEMENT_FRESH_REPORT_SECS;
-        let fresh_hosts = self.hosts_since(fresh_since).await?;
+        // 2. Load fresh reports for fleet-wide running counts and optionId fallbacks.
+        let fresh_hosts = self.fresh_hosts(now_unix).await?;
         let fresh_threads = self.running_threads_for_hosts(&fresh_hosts).await?;
 
         let mut running_by_account: BTreeMap<String, i32> = BTreeMap::new();
@@ -1365,12 +1384,10 @@ impl PrismClient {
         let day_hosts = self
             .hosts_since(now_unix - PLACEMENT_DAY_REPORT_SECS)
             .await?;
-        let fresh_since = now_unix - PLACEMENT_FRESH_REPORT_SECS;
-
-        let fresh_hosts: Vec<HostReport> = day_hosts
+        let fresh_hosts = self.fresh_hosts(now_unix).await?;
+        let fresh_reports: BTreeSet<(&str, &str)> = fresh_hosts
             .iter()
-            .filter(|h| h.seen_at >= fresh_since)
-            .cloned()
+            .map(|h| (h.name.as_str(), h.report.as_str()))
             .collect();
         let running_by_account = self.running_threads_for_hosts(&fresh_hosts).await?;
 
@@ -1386,7 +1403,9 @@ impl PrismClient {
         let snapshot = self.usage_snapshot().await?.unwrap_or_default();
 
         for host in &day_hosts {
-            if host.name == cluster_machine && host.seen_at >= fresh_since {
+            if host.name == cluster_machine
+                && fresh_reports.contains(&(host.name.as_str(), host.report.as_str()))
+            {
                 let mut cm = BTreeMap::new();
                 for m in &host.models {
                     let reading = snapshot
@@ -2823,6 +2842,39 @@ impl PrismClient {
         Ok(out)
     }
 
+    /// The reports that count now: each host's latest, when it is younger
+    /// than [`PLACEMENT_FRESH_REPORT_SECS`], or younger than
+    /// [`PLACEMENT_IDLE_FRESH_REPORT_SECS`] and without running threads.
+    async fn fresh_hosts(&self, now_unix: i64) -> Result<Vec<HostReport>, PrismError> {
+        let hosts = self
+            .hosts_since(now_unix - PLACEMENT_IDLE_FRESH_REPORT_SECS)
+            .await?;
+        let fresh_since = now_unix - PLACEMENT_FRESH_REPORT_SECS;
+        if hosts.iter().all(|h| h.seen_at >= fresh_since) {
+            return Ok(hosts);
+        }
+        let mut running = BTreeSet::new();
+        let mut rows = self
+            .db
+            .query(
+                "SELECT host, report FROM threads WHERE running != 0",
+                params![],
+            )
+            .await
+            .map_err(storage_err)?;
+        while let Some(row) = rows.next().await.map_err(storage_err)? {
+            let host: String = row.get("host").map_err(storage_err)?;
+            let report: String = row.get("report").map_err(storage_err)?;
+            running.insert((host, report));
+        }
+        Ok(hosts
+            .into_iter()
+            .filter(|h| {
+                h.seen_at >= fresh_since || !running.contains(&(h.name.clone(), h.report.clone()))
+            })
+            .collect())
+    }
+
     /// Counts running threads per account, taking each host's threads only from
     /// the report `hosts` resolved to.
     async fn running_threads_for_hosts(
@@ -2976,9 +3028,13 @@ struct HostReport {
     models: Vec<PlacementSyncModel>,
 }
 
-/// How often an unchanged host report refreshes its `seen_at`. Reports count
-/// as fresh for PLACEMENT_FRESH_REPORT_SECS (3 minutes).
+/// How often an unchanged host report with running threads refreshes its
+/// `seen_at`. Such reports count as fresh for PLACEMENT_FRESH_REPORT_SECS
+/// (3 minutes).
 const HOST_SEEN_REFRESH_SECS: i64 = 60;
+/// How often an unchanged report without running threads refreshes it,
+/// well inside PLACEMENT_IDLE_FRESH_REPORT_SECS.
+const HOST_IDLE_REFRESH_SECS: i64 = 6 * 60 * 60;
 /// Move acknowledgements stored per write transaction: two statements each,
 /// well inside Rocky's 256 statements and its 5-second write timeout.
 const MOVE_ACKS_PER_WRITE: usize = 64;
@@ -3481,13 +3537,63 @@ mod tests {
         let mut changed = req.clone();
         changed.threads[0].running = false;
         client
-            .sync_placement("host-a".into(), changed, NOW + 70)
+            .sync_placement("host-a".into(), changed.clone(), NOW + 70)
             .await
             .expect("changed");
         let after = host_rows(&client).await;
         assert_eq!(after.len(), 1);
         assert_ne!(after[0].0, first[0].0);
         assert_eq!(after[0].1, NOW + 70);
+
+        // Nothing runs now: an unchanged idle report writes nothing for
+        // hours (an idle mesh's history stays put), and it still counts,
+        // with its catalog and no load.
+        for at in [NOW + 130, NOW + 70 + 3600, NOW + 70 + 5 * 3600] {
+            client
+                .sync_placement("host-a".into(), changed.clone(), at)
+                .await
+                .expect("idle");
+            assert_eq!(host_rows(&client).await, after, "at +{}", at - NOW);
+            let fresh = client.fresh_hosts(at).await.expect("fresh");
+            assert_eq!(fresh.len(), 1, "at +{}", at - NOW);
+            assert!(
+                client
+                    .running_threads_for_hosts(&fresh)
+                    .await
+                    .expect("running")
+                    .is_empty()
+            );
+        }
+        let at = NOW + 70 + HOST_IDLE_REFRESH_SECS;
+        client
+            .sync_placement("host-a".into(), changed, at)
+            .await
+            .expect("idle refresh");
+        assert_eq!(host_rows(&client).await, vec![(after[0].0.clone(), at)]);
+        assert!(
+            client
+                .fresh_hosts(at + PLACEMENT_IDLE_FRESH_REPORT_SECS + 1)
+                .await
+                .expect("fresh")
+                .is_empty(),
+            "an idle host gone for half a day no longer counts"
+        );
+
+        // A report with running threads stops counting three minutes after
+        // its last refresh, wherever it is read.
+        client
+            .sync_placement("host-a".into(), req, at + 10)
+            .await
+            .expect("running again");
+        assert_eq!(client.fresh_hosts(at + 10).await.expect("fresh").len(), 1);
+        assert!(
+            client
+                .fresh_hosts(at + 10 + PLACEMENT_FRESH_REPORT_SECS + 1)
+                .await
+                .expect("fresh")
+                .is_empty(),
+            "its running threads are evicted"
+        );
     }
 
     async fn open() -> (tempfile::TempDir, PrismClient) {

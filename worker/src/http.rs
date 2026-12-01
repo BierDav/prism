@@ -43,6 +43,8 @@ pub struct AppState {
     pub peer_http: Option<PeerHttp>,
     /// On a host, the worker ingress for APKs still stored on a pod.
     pub host_cluster_url: Option<String>,
+    /// Where an uploaded APK goes (`crate::android::ApkStore`).
+    pub apk_store: crate::android::ApkStore,
     /// Reads the T3 credentials the config names (`prism machines`).
     pub secrets: crate::t3::Secrets,
     /// Whether this worker's replica can serve (`/ready`); ready unless set.
@@ -71,6 +73,7 @@ impl AppState {
             node: "local".into(),
             peer_http: None,
             host_cluster_url: None,
+            apk_store: crate::android::ApkStore::Local,
             secrets: Arc::new(crate::auth::secret),
             eligible: watch::channel(Eligibility::Ready).1,
             placement_log: None,
@@ -125,6 +128,11 @@ impl AppState {
 
     pub fn with_node(mut self, node: impl Into<String>) -> Self {
         self.node = node.into();
+        self
+    }
+
+    pub(crate) fn with_apk_store(mut self, store: crate::android::ApkStore) -> Self {
+        self.apk_store = store;
         self
     }
 
@@ -210,6 +218,108 @@ pub fn api_routes() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(crate::telemetry::MAX_BODY + 1)),
         )
         .route("/v1/machines/metrics", get(get_machine_metrics))
+        .layer(axum::middleware::from_fn_with_state(
+            Replays::default(),
+            dedupe_replays,
+        ))
+}
+
+/// The `Idempotency-Key` a client sends with a POST it may resend after a
+/// timeout (`prism run`'s report): the answers this server gave, by
+/// caller (a hash of its `Authorization`), path and key, kept in memory
+/// for [`REPLAY_KEEP`]. A resend gets the first answer again instead of
+/// running twice; one that arrives while the first still runs waits for
+/// it. Nothing is written for it: the cache is this process's alone, which
+/// is enough, since the client resends only to the server that may have
+/// taken the request (it fails over to another only when the connection
+/// failed before anything was sent).
+#[derive(Clone, Default)]
+pub struct Replays(Arc<std::sync::Mutex<std::collections::HashMap<String, ReplayEntry>>>);
+
+type ReplayEntry = (std::time::Instant, Arc<tokio::sync::OnceCell<Answered>>);
+
+#[derive(Clone)]
+pub(crate) struct Answered {
+    status: StatusCode,
+    content_type: Option<axum::http::HeaderValue>,
+    body: Bytes,
+}
+
+const REPLAY_KEEP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const REPLAY_MAX: usize = 4096;
+const REPLAY_BODY_MAX: usize = 64 << 10;
+pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
+
+pub async fn dedupe_replays(
+    State(replays): State<Replays>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use sha2::Digest;
+    let key = request
+        .headers()
+        .get(IDEMPOTENCY_KEY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && k.len() <= 128)
+        .map(str::to_owned);
+    let Some(key) = key.filter(|_| request.method() == axum::http::Method::POST) else {
+        return next.run(request).await;
+    };
+    let caller = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .map(|v| v.as_bytes().to_vec())
+        .unwrap_or_default();
+    let scope = format!(
+        "{}\0{}\0{key}",
+        hex::encode(sha2::Sha256::digest(&caller)),
+        request.uri().path()
+    );
+    let cell = {
+        let mut map = replays
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        map.retain(|_, (at, _)| now.duration_since(*at) < REPLAY_KEEP);
+        (map.len() < REPLAY_MAX || map.contains_key(&scope)).then(|| {
+            Arc::clone(&map.entry(scope.clone()).or_insert_with(|| (now, Arc::default())).1)
+        })
+    };
+    let Some(cell) = cell else {
+        return next.run(request).await;
+    };
+    let answered = cell
+        .get_or_init(|| async move {
+            let (parts, body) = next.run(request).await.into_parts();
+            Answered {
+                status: parts.status,
+                content_type: parts.headers.get(axum::http::header::CONTENT_TYPE).cloned(),
+                body: axum::body::to_bytes(body, REPLAY_BODY_MAX)
+                    .await
+                    .unwrap_or_default(),
+            }
+        })
+        .await
+        .clone();
+    // Not taken (try again, too many): the next resend runs it again.
+    if answered.status.is_server_error() || answered.status == StatusCode::TOO_MANY_REQUESTS {
+        let mut map = replays
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.get(&scope).is_some_and(|(_, c)| Arc::ptr_eq(c, &cell)) {
+            map.remove(&scope);
+        }
+    }
+    let mut response = (answered.status, answered.body).into_response();
+    if let Some(content_type) = answered.content_type {
+        response
+            .headers_mut()
+            .insert(axum::http::header::CONTENT_TYPE, content_type);
+    }
+    response
 }
 
 /// The owner's admin routes (the admin token, `crate::admin`): a worker
@@ -341,7 +451,7 @@ async fn alerts_cluster(
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -745,6 +855,71 @@ mod tests {
     use http_body_util::BodyExt;
     use rocky_prism::PlacementSyncResponse;
     use tower::ServiceExt;
+
+    /// A POST resent with its `Idempotency-Key` gets the first answer and
+    /// runs once, even while the first still runs; another caller's key, a
+    /// request without one, and a resend after 503 run again.
+    #[tokio::test]
+    async fn a_resent_post_with_its_key_runs_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&runs);
+        let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failing = Arc::clone(&fail_next);
+        let app = Router::new()
+            .route(
+                "/v1/events",
+                post(move || {
+                    let counted = Arc::clone(&counted);
+                    let failing = Arc::clone(&failing);
+                    async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                        if failing.swap(false, Ordering::SeqCst) {
+                            return (StatusCode::SERVICE_UNAVAILABLE, "try again".to_string());
+                        }
+                        (StatusCode::ACCEPTED, format!("{{\"run\":{n}}}"))
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Replays::default(),
+                dedupe_replays,
+            ));
+        let send = |auth: &'static str, key: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut req = Request::builder()
+                    .method("POST")
+                    .uri("/v1/events")
+                    .header("authorization", auth);
+                if let Some(key) = key {
+                    req = req.header(IDEMPOTENCY_KEY, key);
+                }
+                let res = app
+                    .oneshot(req.body(Body::empty()).expect("req"))
+                    .await
+                    .expect("response");
+                let status = res.status();
+                let body = res.into_body().collect().await.expect("body").to_bytes();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let (a, b) = tokio::join!(send("Bearer m1", Some("k1")), send("Bearer m1", Some("k1")));
+        assert_eq!(a, (StatusCode::ACCEPTED, r#"{"run":1}"#.into()));
+        assert_eq!(b, a, "the concurrent resend waited for the first");
+        assert_eq!(send("Bearer m1", Some("k1")).await, a, "a later resend");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(send("Bearer m2", Some("k1")).await.1, r#"{"run":2}"#, "another caller");
+        assert_eq!(send("Bearer m1", None).await.1, r#"{"run":3}"#, "no key");
+        fail_next.store(true, Ordering::SeqCst);
+        assert_eq!(send("Bearer m1", Some("k2")).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            send("Bearer m1", Some("k2")).await,
+            (StatusCode::ACCEPTED, r#"{"run":5}"#.into()),
+            "not taken the first time: run again"
+        );
+    }
 
     #[tokio::test]
     async fn ready_follows_the_replica_and_health_does_not() {

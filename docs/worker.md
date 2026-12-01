@@ -763,7 +763,10 @@ settings are environment variables:
 | `PRISM_HOST_BIND` | The Rocky TCP listener (default: the host's NetBird address and `127.0.0.1`, port 7411). An explicit value selects one bind address. A wildcard such as `0.0.0.0:7411` requires an explicit value and logs a warning. |
 | `PRISM_HOST_NETBIRD_ADDRESS` | Override the detected NetBird IPv4 address for the default binds and advertised addresses. |
 | `PRISM_HOST_ADVERTISE` | The contact's address (default `tcp://<NetBird address>:<port>`, an address so no peer depends on NetBird's DNS). |
-| `PRISM_HOST_HEALTH_BIND` | HTTP API listeners, including `GET /health` (default: this host's NetBird address and `127.0.0.1`, port 7412). Accepts a comma-separated list. An explicit wildcard binds every interface and logs a warning. |
+| `PRISM_HOST_HEALTH_BIND` | HTTP API listeners, including `GET /health` (default: this host's NetBird address and `127.0.0.1`, port 7412). Accepts a comma-separated list. An explicit wildcard binds every interface, logs a warning, and serves `/health` only unless `PRISM_HOST_API_WILDCARD=1`. |
+| `PRISM_HOST_API_WILDCARD` | Set to `1` to serve the HTTP API on an explicit wildcard `PRISM_HOST_HEALTH_BIND` (default: wildcard serves `/health` only). |
+| `PRISM_HOST_TRAEFIK_TOKEN(_FILE)` | Shared-secret bearer token required for `GET /traefik` over non-loopback interfaces (loopback is always allowed). Without it, `GET /traefik` is loopback-only. |
+| `PRISM_HOST_APK_STORE` | Where uploaded APKs are stored: `relay` (default during rollout, passes uploads to `PRISM_HOST_CLUSTER_URL` so `stored_on` names a worker pod) or `local` (stored on this host once every serving worker can relay from hosts). |
 | `PRISM_HOST_CONFIG` | The HTTP API settings file (default `/etc/prism/config.json`). |
 | `PRISM_EVENT_KEY(_FILE)` | The worker event key from fleet. Machine tokens and admin tokens work on both servers. |
 | `PRISM_HOST_HEALTH_URL` | The health URL it registers for others to probe (default `http://<NetBird address>:7412/health`; the `<machine>.netbird.cloud` name is registered beside it for people to read only). |
@@ -784,11 +787,18 @@ readiness. The cluster still serves the `/rocky/<pod>` links,
 Alertmanager's webhook and pod readiness.
 
 A host serves the admin API only when both ends of the TCP connection use
-loopback addresses. The same admin token is required for pairing, machines,
-account limits, Rocky contact, invitations, peers, members, unlink, link
-requests, link approval and admin promotion. Run these commands on a dev
-host using `http://127.0.0.1:7412`, or keep using the worker pod during
-rollout. An admin request to the NetBird listener gets 403.
+loopback addresses. Any local reverse proxy in front of the listener must
+exclude the admin paths, because proxied connections arrive from loopback. The
+same admin token is required for pairing, machines, account limits, Rocky
+contact, invitations, peers, members, unlink, link requests, link approval and
+admin promotion. Run these commands on a dev host using
+`http://127.0.0.1:7412`, or keep using the worker pod during rollout. An admin
+request to the NetBird listener gets 403. `prism publish` rejects the local
+Prism API's own ports as a target.
+
+`GET /traefik` requires the bearer token configured in
+`PRISM_HOST_TRAEFIK_TOKEN(_FILE)` on non-loopback listeners (loopback is always
+allowed; without a token, `GET /traefik` is loopback-only).
 
 Fleet provides the event key (`PRISM_EVENT_KEY_FILE`) and `/etc/prism/config.json`
 using the same JSON schema as the worker's `/config/config.json`, with URLs
@@ -813,7 +823,7 @@ reachable from the dev hosts:
     "auth_url": "http://100.64.x.x:4180",
     "sign_in_url": "https://auth.quickme.at/"
   },
-  "android_publishers": ["david-server"],
+  "android_publishers": ["david-mm-linz"],
   "devices": { "phone": { "key": "ssh-ed25519 ..." } },
   "metrics_url": "https://clickhouse.quickme.at",
   "metrics_user": "prism",
@@ -826,20 +836,32 @@ reachable from the dev hosts:
 
 It keeps publication, machine and publisher settings aligned with the workers;
 omit optional URLs (`metrics_url`, `usage_url`, `placement_log_url`,
-`telemetry_url`) when not enabled. Without `/etc/prism/config.json` the API
-reads the workers' published device config at startup. That supports
-publications and device metadata. APK uploads, telemetry forwarding, and
-ClickHouse logging and usage require `/etc/prism/config.json`. APK files live
-under `PRISM_HOST_DATA`. A server missing the file fetches from its registered
-host or the existing worker ingress and verifies the size and SHA-256 before
-caching it.
+`telemetry_url`) when not enabled. Only local fleet config is trusted: the host
+never loads publisher allowlists, publication policy or server connections from
+replicated Rocky settings. Without `/etc/prism/config.json`, those features stay
+off (safe defaults) and the host logs it once at startup until fleet renders the
+file and the host restarts.
+
+APK files live under `PRISM_HOST_DATA`. A server missing a file fetches it from
+the registered host or the existing worker ingress and verifies the size and
+SHA-256 before caching it. Rollout order for APK uploads:
+1. Deploy updated worker images that can relay APKs from `prism host` peers.
+2. While any older worker still serves phones, keep `PRISM_HOST_APK_STORE=relay`
+   (the default): host uploads are forwarded unchanged to
+   `PRISM_HOST_CLUSTER_URL` so `stored_on` names a worker pod that older workers
+   can resolve.
+3. Once every serving worker supports host relay, set
+   `PRISM_HOST_APK_STORE=local` on dev hosts to store uploads locally.
 
 Fleet opens TCP 7412 on each dev host's NetBird interface and renders
-`/etc/prism/client.json`:
+`/etc/prism/client.json`. During transition, include both `"url"` (used by older
+readers such as fleet's `render-secrets.py` for T3's `placementSource`) and
+`"urls"` (the ordered failover list used by `prism`):
 
 - Dev hosts (local host API):
   ```json
   {
+    "url": "http://127.0.0.1:7412",
     "urls": ["http://127.0.0.1:7412"],
     "token_file": "/run/secrets/prism-token"
   }
@@ -847,6 +869,7 @@ Fleet opens TCP 7412 on each dev host's NetBird interface and renders
 - Other fleet machines (dev hosts' NetBird addresses in preferred order):
   ```json
   {
+    "url": "http://100.64.x.1:7412",
     "urls": ["http://100.64.x.1:7412", "http://100.64.x.2:7412"],
     "token_file": "/run/secrets/prism-token"
   }

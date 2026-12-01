@@ -153,6 +153,28 @@ pub fn target_addr(target: &str) -> Result<(String, SocketAddr), String> {
     ))
 }
 
+/// Prism's own ports on a dev host: Rocky (7411) and the host API (7412).
+pub const PRISM_PORTS: [u16; 2] = [7411, 7412];
+
+/// Refuses to publish Prism itself: its host API answers admin requests
+/// to loopback connections, and the forwarder connects over loopback, so
+/// publishing it would hand its admin routes to the internet. `ports` are
+/// the ports of the local API URLs the client uses, beside [`PRISM_PORTS`].
+pub fn refuse_prism_target(target: &str, ports: &[u16]) -> Result<(), String> {
+    let spec = target.trim_start_matches("http://").trim_end_matches('/');
+    let port = if spec.bytes().all(|b| b.is_ascii_digit()) {
+        spec.parse::<u16>().ok()
+    } else {
+        spec.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
+    };
+    match port {
+        Some(port) if PRISM_PORTS.contains(&port) || ports.contains(&port) => Err(format!(
+            "{target} is Prism's own API (port {port}); prism publish never publishes it"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// A DNS label from `raw` (the working directory's name by default).
 pub fn sanitize_name(raw: &str) -> String {
     let mut out = String::new();
@@ -448,6 +470,10 @@ pub fn run(args: &[String], mut client: Client) -> i32 {
             return 2;
         }
     };
+    if let Err(err) = refuse_prism_target(&o.target, &client.local_ports()) {
+        eprintln!("prism: {err}");
+        return 2;
+    }
     catch_signals();
     // This loop does its own retrying, for as long as the process runs.
     client.retry = Vec::new();
@@ -744,6 +770,17 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn prism_itself_is_never_published() {
+        for target in ["7412", "localhost:7412", "127.0.0.1:7411", "http://[::1]:7412/", "100.64.0.7:7412"] {
+            assert!(refuse_prism_target(target, &[]).is_err(), "{target}");
+        }
+        assert!(refuse_prism_target("17412", &[17412]).is_err(), "the client's own local API");
+        for target in ["3000", "localhost:8080", "127.0.0.1:47000"] {
+            assert_eq!(refuse_prism_target(target, &[17412]), Ok(()), "{target}");
+        }
     }
 
     #[test]

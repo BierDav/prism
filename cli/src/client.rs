@@ -80,16 +80,7 @@ impl ClientConfig {
     fn loopback_url(&self) -> &str {
         self.urls
             .iter()
-            .find(|url| {
-                reqwest::Url::parse(url).is_ok_and(|url| match url.host_str() {
-                    Some("localhost") => true,
-                    Some(host) => host
-                        .trim_matches(['[', ']'])
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback()),
-                    None => false,
-                })
-            })
+            .find(|url| reqwest::Url::parse(url).is_ok_and(|url| is_loopback_url(&url)))
             .map_or(LOCAL_HOST_API, String::as_str)
     }
 }
@@ -213,37 +204,73 @@ impl Client {
         Ok(client)
     }
 
-    /// Sends a request and returns the answer's body.
-    pub fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Vec<u8>, String> {
-        self.send_to(method, path, body).map(|(_, data)| data)
+    /// The ports of the loopback URLs this client calls: the local Prism
+    /// API, which `prism publish` must never publish.
+    pub fn local_ports(&self) -> Vec<u16> {
+        self.urls
+            .iter()
+            .filter_map(|url| reqwest::Url::parse(url).ok())
+            .filter(is_loopback_url)
+            .filter_map(|url| url.port_or_known_default())
+            .collect()
     }
 
+    /// Sends a request and returns the answer's body.
+    pub fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Vec<u8>, String> {
+        self.send_to(method, path, body, None).map(|(_, data)| data)
+    }
+
+    /// Sends a request to the first URL that takes the connection and
+    /// returns which one answered, and its body.
+    ///
+    /// It moves on to the next URL only when the connection failed before
+    /// any byte of the request was sent (refused, unreachable, no DNS, a
+    /// connect timeout): then no server can have it. It follows no
+    /// redirect: a redirect is answered as a refusal, never followed to
+    /// another address. After anything else (a timeout once sent, a broken
+    /// connection, an answer of 429 or 5xx) the request may have been taken,
+    /// so it is resent only to that same server, and only when a resend is
+    /// harmless: GET, PUT and DELETE, and a POST that carries an
+    /// `Idempotency-Key` (`key`) the server dedupes. Any other POST is
+    /// resent only after 429 or 503, which say it was not taken.
     fn send_to(
         &self,
         method: &str,
         path: &str,
         body: Option<&Value>,
+        key: Option<&str>,
     ) -> Result<(&str, Vec<u8>), String> {
-        let mut builder = reqwest::blocking::Client::builder().timeout(self.timeout);
+        let mut builder = reqwest::blocking::Client::builder()
+            .timeout(self.timeout)
+            .redirect(reqwest::redirect::Policy::none());
         if self.urls.len() > 1 {
             builder = builder.connect_timeout(Duration::from_secs(3));
         }
         let http = builder.build().map_err(|err| err.to_string())?;
         let payload = body.map(Value::to_string).unwrap_or_default();
         let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+        let resendable = key.is_some()
+            || matches!(
+                method,
+                reqwest::Method::GET
+                    | reqwest::Method::HEAD
+                    | reqwest::Method::PUT
+                    | reqwest::Method::DELETE
+            );
         let mut pinned = None;
         for delay in self.retry.iter().copied().map(Some).chain([None]) {
             let mut last = String::new();
             for base in pinned.map_or(&self.urls[..], std::slice::from_ref) {
                 let target = format!("{base}{path}");
-                let result = http
+                let mut request = http
                     .request(method.clone(), &target)
                     .header("Authorization", format!("Bearer {}", self.token))
                     .header("Content-Type", "application/json")
-                    .header("User-Agent", "prism-client")
-                    .body(payload.clone())
-                    .send();
-                match result {
+                    .header("User-Agent", "prism-client");
+                if let Some(key) = key {
+                    request = request.header("Idempotency-Key", key);
+                }
+                match request.body(payload.clone()).send() {
                     Ok(resp) => {
                         let status = resp.status().as_u16();
                         let mut data = Vec::new();
@@ -255,15 +282,23 @@ impl Client {
                             return Err(self.refusal(status, &data));
                         }
                         last = format!("Prism answered {status}");
+                        if !resendable && status != 429 && status != 503 {
+                            return Err(format!("{last}; not sent again, it may have been taken"));
+                        }
                     }
+                    // Nothing was sent: the next URL.
                     Err(err) if err.is_connect() => {
                         last = go_request_error(&method, &target, &err);
                         continue;
                     }
-                    Err(err) => last = go_request_error(&method, &target, &err),
+                    Err(err) => {
+                        last = go_request_error(&method, &target, &err);
+                        if !resendable {
+                            return Err(format!("{last}; not sent again, it may have been taken"));
+                        }
+                    }
                 }
-                // The server may already have applied this request. Keep
-                // the existing retry behavior on that server alone.
+                // That server may have taken it: only it gets it again.
                 pinned = Some(base);
                 break;
             }
@@ -297,22 +332,32 @@ impl Client {
 
     /// The machine the token belongs to (`GET /v1/ping`).
     pub fn ping(&self) -> Result<(&str, String), String> {
-        let (base, data) = self.send_to("GET", "/v1/ping", None)?;
+        let (base, data) = self.send_to("GET", "/v1/ping", None, None)?;
         let out = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
         Ok((base, text(&out, "machine")))
     }
 
-    /// Sends one check result and returns the event's state.
+    /// Sends one check result and returns the event's state. It carries an
+    /// `Idempotency-Key` of its own, so a resend after a timeout is answered
+    /// from the first one (a server older than the key takes the same report
+    /// again, which changes nothing either: an event's state is the latest
+    /// report's).
     pub fn report(&self, report: &EventReport) -> Result<String, String> {
         let body = serde_json::to_value(report).map_err(|e| e.to_string())?;
-        let out = self.json("POST", "/v1/events", Some(&body))?;
+        let key = idempotency_key();
+        let (_, data) = self.send_to("POST", "/v1/events", Some(&body), Some(&key))?;
+        let out: Value = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
         Ok(text(&out, "state"))
     }
 
     /// Notifies the owner's phone and Macs (`POST /v1/notify`): `{id, title,
-    /// body, url, urgency}`; the id makes a retry send nothing new.
+    /// body, url, urgency}`; the id makes a resend send nothing new, and is
+    /// its `Idempotency-Key` too.
     pub fn notify(&self, notification: &Value) -> Result<Value, String> {
-        self.json("POST", "/v1/notify", Some(notification))
+        let id = text(notification, "id");
+        let key = (!id.is_empty()).then_some(id.as_str());
+        let (_, data) = self.send_to("POST", "/v1/notify", Some(notification), key)?;
+        serde_json::from_slice(&data).map_err(|err| err.to_string())
     }
 
     /// Registers this machine's T3 client session from `t3 session issue`
@@ -343,6 +388,31 @@ impl Client {
         self.send("PUT", "/v1/t3/client-session", Some(&body))
             .map(|_| ())
     }
+}
+
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    match url.host_str() {
+        Some("localhost") => true,
+        Some(host) => host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
+}
+
+/// A fresh key for one request and its resends: 128 random bits.
+fn idempotency_key() -> String {
+    let mut raw = [0u8; 16];
+    let random = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut raw));
+    if random.is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        raw.copy_from_slice(&(nanos ^ (u128::from(std::process::id()) << 96)).to_le_bytes());
+    }
+    hex::encode(raw)
 }
 
 pub fn text(v: &Value, key: &str) -> String {

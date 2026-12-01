@@ -1909,7 +1909,8 @@ pub async fn main() -> Result<(), Failure> {
         );
     }
     // The host API (P10 step 3) on /health's listeners, `/health` included.
-    let (cfg, source) = crate::host_api::host_config(&client, env).await?;
+    let (cfg, source) = crate::host_api::host_config(env)?;
+    let apk_store = crate::android::ApkStore::from_env(env)?;
     let state = crate::host_api::host_state(
         Arc::clone(&client),
         &settings.machine,
@@ -1917,28 +1918,47 @@ pub async fn main() -> Result<(), Failure> {
         cfg,
         &settings.cluster_url,
         env,
-    );
+    )
+    .with_apk_store(apk_store);
+    let traefik = crate::host_api::TraefikAccess::from_env(env);
+    let api_on_wildcard = env("PRISM_HOST_API_WILDCARD").as_deref() == Some("1");
     eprintln!(
-        "prism-worker: host API on {:?} (admin routes on loopback only), {source}{}",
+        "prism-worker: host API on {:?} (admin routes on loopback only), {source}{}{}; {}; {}",
         settings.health_binds,
         if state.event_key.is_none() {
             "; no PRISM_EVENT_KEY(_FILE): machine-token routes answer 503"
         } else {
             ""
-        }
+        },
+        if settings.health_binds.iter().any(|b| b.ip().is_unspecified()) && !api_on_wildcard {
+            "; the wildcard bind serves /health only (PRISM_HOST_API_WILDCARD=1 serves the API there)"
+        } else {
+            ""
+        },
+        if traefik.configured() {
+            "GET /traefik with the edge's token or on loopback"
+        } else {
+            "GET /traefik on loopback only (no PRISM_HOST_TRAEFIK_TOKEN(_FILE))"
+        },
+        apk_store,
     );
     let usage = state.usage.clone();
     let (eligible_tx, eligible) = tokio::sync::watch::channel(crate::lease::Eligibility::Unknown);
-    let api = crate::host_api::serve_api(
-        &settings.health_binds,
-        crate::host_api::host_router(
-            state.with_eligibility(eligible),
-            HealthAnswer {
-                machine: settings.machine.clone(),
-            },
-        ),
-    )
-    .await?;
+    let health_answer = HealthAnswer {
+        machine: settings.machine.clone(),
+    };
+    let api_router = crate::host_api::host_router(
+        state.with_eligibility(eligible),
+        health_answer.clone(),
+        traefik,
+    );
+    let wildcard_router = if api_on_wildcard {
+        api_router.clone()
+    } else {
+        health_router(health_answer)
+    };
+    let api =
+        crate::host_api::serve_api(&settings.health_binds, api_router, wildcard_router).await?;
     let (stop_probe, probe_stop) = tokio::sync::watch::channel(false);
     let probe_client = Arc::clone(&client);
     let health_probe = tokio::spawn(crate::health::watch_replica(
@@ -4096,6 +4116,75 @@ mod tests {
                 .expect("view")
                 .seen_since(&mm_node, now() - HOST_STALE_SECS)
         );
+        // A connected T3 on david-mb sends unchanged placement reports and
+        // repeats its identical MCP and client session registrations every
+        // 15 seconds: seed them once before measuring so only repeats run
+        // during IDLE_WINDOW.
+        let t3_host = Arc::clone(&hosts[0].0);
+        let t3_placement = rocky_prism::PlacementSyncRequest {
+            v: 1,
+            environment_id: "env-mb".into(),
+            models: vec![],
+            threads: vec![],
+            moves: vec![],
+        };
+        let t3_mcp_origin = host_t3_url.clone();
+        let t3_mcp_session = move |paired_at| rocky_prism::T3SessionRow {
+            machine: "david-mb".into(),
+            origin: t3_mcp_origin.clone(),
+            token: "t3-mcp-token".into(),
+            environment_id: "env-mb".into(),
+            label: "david-mb".into(),
+            access: "full".into(),
+            paired_at,
+            expires_at: start + 86_400,
+        };
+        let t3_client_session = rocky_prism::T3ClientSessionRow {
+            machine: "david-mb".into(),
+            origin: host_t3_url.clone(),
+            token: "t3-client-token".into(),
+            environment_id: "env-mb".into(),
+            expires_at: start + 86_400,
+        };
+        t3_host
+            .sync_placement("david-mb".into(), t3_placement.clone(), now())
+            .await
+            .expect("seed placement");
+        t3_host
+            .upsert_t3_session(&t3_mcp_session(now()))
+            .await
+            .expect("seed t3 session");
+        t3_host
+            .upsert_t3_client_session(&t3_client_session)
+            .await
+            .expect("seed t3 client session");
+        let t3_repeats = Arc::new(AtomicUsize::new(0));
+        tasks.push(tokio::spawn({
+            let t3_host = Arc::clone(&t3_host);
+            let now = Arc::clone(&now);
+            let t3_repeats = Arc::clone(&t3_repeats);
+            async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(15));
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    let at = now();
+                    t3_host
+                        .sync_placement("david-mb".into(), t3_placement.clone(), at)
+                        .await
+                        .expect("repeat placement");
+                    t3_host
+                        .upsert_t3_session(&t3_mcp_session(at))
+                        .await
+                        .expect("repeat t3 session");
+                    t3_host
+                        .upsert_t3_client_session(&t3_client_session)
+                        .await
+                        .expect("repeat t3 client session");
+                    t3_repeats.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
         // Let the replicas sync what that wrote, then measure.
         tokio::time::sleep(Duration::from_secs(15)).await;
         let dirs: Vec<PathBuf> = ["pod0", "david-mb", "david-tp"]
@@ -4112,6 +4201,7 @@ mod tests {
                 leader_t3.thread_lists.load(Ordering::Relaxed),
                 host_t3.thread_lists.load(Ordering::Relaxed),
                 reconciles.load(Ordering::Relaxed),
+                t3_repeats.load(Ordering::Relaxed),
             )
         };
         let activity_before = activity();
@@ -4125,6 +4215,10 @@ mod tests {
         assert!(
             activity_after.2 > activity_before.2,
             "Alertmanager reconciliations"
+        );
+        assert!(
+            activity_after.3 > activity_before.3,
+            "connected T3 unchanged placement reports and repeated session registrations"
         );
         let after: Vec<i64> = dirs.iter().map(|d| retained_bytes(d)).collect();
         let grown: Vec<i64> = before.iter().zip(&after).map(|(b, a)| a - b).collect();
