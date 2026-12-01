@@ -182,7 +182,7 @@ impl Client {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     let mut data = Vec::new();
-                    let _ = resp.take(64 << 10).read_to_end(&mut data);
+                    let _ = resp.take(16 << 20).read_to_end(&mut data);
                     if status < 300 {
                         return Ok(data);
                     }

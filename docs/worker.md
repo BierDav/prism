@@ -443,6 +443,18 @@ The worker keeps the paths that outside callers use:
   unreachable, `504` after 10 s, `503` until configured).
 - `POST /v1/publications`, `PUT|DELETE /v1/publications/{id}`: `prism
   publish` creates, renews and ends a publication (machine token, "Publications")
+- `GET|POST /v1/contacts`, `GET|PATCH|DELETE /v1/contacts/{id}`: `prism
+  contacts`, the owner's Google Contacts for agents (machine token of a dev
+  host, one in `publish.machines`; worker/src/contacts.rs). The worker asks
+  Google's People API (`PRISM_PEOPLE_URL`, Google's by default) with the
+  token of the Gmail account linked in QuickMe (docs/quickme.md). A contact
+  is the People API's `Person` with `id` (its `resourceName` without
+  `people/`); `GET /v1/contacts?q=` keeps those whose names, nicknames,
+  numbers or addresses hold all the words. `POST` takes a `Person`, `PATCH`
+  replaces the fields it gives (the worker reads the etag unless given).
+  JSON errors `{error}`: `403` another machine, `503` no Gmail token or one
+  without the contacts scope, `424` a write Google failed (it may have
+  happened: check before retrying, which the client doesn't do for 4xx)
 - `GET /health`, `GET /v1/health` (`503` only while the replica is
   incomplete; it reads nothing, so a busy database never delays it)
 

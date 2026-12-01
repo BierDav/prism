@@ -8,6 +8,7 @@
 //! subcommands (pubkey, self-test, sign, preview) on to the app.
 
 mod client;
+mod contacts;
 mod devices;
 mod flags;
 mod publish;
@@ -36,6 +37,14 @@ const USAGE: &str = r#"Usage:
       prism notify --urgency ring: ring the owner's phone.
   prism ping
       Check that the Prism server accepts this machine's token.
+  prism contacts list|search <words>|get <id>|create <json|->|update <id> <json|->|delete <id>
+  prism contacts nickname <id> add|remove <name>
+      The owner's Google Contacts (dev hosts only), as JSON: a contact is
+      Google's People API Person with its "id". create and update take a
+      Person (fields: names, nicknames, phoneNumbers, emailAddresses,
+      organizations, birthdays, addresses, biographies, relations, urls,
+      userDefined); update replaces the fields given. A nickname is how the
+      owner calls someone ("Alex"): the assistant picks that contact for it.
   prism publish [--name NAME] [--title TEXT] [--for DURATION] [--keep-host] [--authenticated] [--json] [HOST:]PORT
       Publish a local service at https://NAME.quickme.at/ and the short
       link https://quickme.at/<code> for as long as this process runs
@@ -128,6 +137,15 @@ fn dispatch(argv: &[String], env: Env) -> i32 {
             match pinged {
                 Ok((url, machine)) => {
                     println!("Prism at {url} accepts this token as {machine}.");
+                    0
+                }
+                Err(err) => fail(err),
+            }
+        }
+        "contacts" => {
+            match Client::from_env(env).and_then(|c| contacts::run(args, &c, std::io::stdin())) {
+                Ok(out) => {
+                    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
                     0
                 }
                 Err(err) => fail(err),
