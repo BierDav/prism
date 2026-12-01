@@ -5,7 +5,6 @@
 
 use crate::config::Config;
 use crate::health::Eligibility;
-use crate::host::NetbirdRoute;
 use crate::http::PeerHttp;
 use crate::lease::{LeaseClient, LeaseConfig};
 use crate::mesh::{Election, Health, Timing};
@@ -397,19 +396,34 @@ impl LeaderWork {
         run_alert_action(&self.client, &self.t3, &self.pusher, &self.now, req).await
     }
 
-    /// Pulls active alerts from every configured Alertmanager replica, pairs
-    /// each replica's `/api/v2/alerts` with its own `/api/v2/status` uptime,
-    /// unions the active alerts, and reconciles missing episodes only when
-    /// every replica answered and is past the uptime guard.
+    /// Pulls alerts from every configured Alertmanager replica, pairs each
+    /// replica's `/api/v2/alerts` (active, silenced, and inhibited) with its
+    /// own `/api/v2/status` uptime and `cluster.name` identity, unions active
+    /// alerts to open new episodes and all present alerts to keep existing open
+    /// episodes open, and reconciles missing episodes only with verified
+    /// coverage across >=2 distinct replicas. Any failure invalidates coverage
+    /// and resets `missing_since`.
     pub async fn reconcile(&self) -> Result<(), String> {
         let urls = self.cfg.alertmanager_urls();
         if urls.is_empty() {
             return Ok(());
         }
+        #[derive(Deserialize, Default)]
+        struct ClusterStatus {
+            #[serde(default)]
+            name: String,
+        }
         #[derive(Deserialize)]
         struct Status {
             #[serde(default)]
             uptime: String,
+            #[serde(default)]
+            cluster: ClusterStatus,
+        }
+        #[derive(Deserialize, Default)]
+        struct AlertStatus {
+            #[serde(default)]
+            state: String,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -420,18 +434,25 @@ impl LeaderWork {
             starts_at: String,
             #[serde(default)]
             ends_at: String,
+            #[serde(default)]
+            status: AlertStatus,
         }
         let now = (self.now)();
-        let mut union: BTreeMap<String, AmAlert> = BTreeMap::new();
+        let mut active_union: BTreeMap<String, AmAlert> = BTreeMap::new();
+        let mut present_fingerprints: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut seen_identities: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         let mut answered = 0usize;
         let mut all_answered = true;
         let mut all_trusted = true;
+        let mut all_distinct_identities = true;
         let mut last_err = String::new();
 
         for base in &urls {
             let current: Vec<Current> = match self
                 .get_json(&format!(
-                    "{base}/api/v2/alerts?active=true&silenced=false&inhibited=false"
+                    "{base}/api/v2/alerts?active=true&silenced=true&inhibited=true"
                 ))
                 .await
             {
@@ -458,34 +479,50 @@ impl LeaderWork {
             if !replica_trusted {
                 all_trusted = false;
             }
+            let identity = status.cluster.name.trim().to_string();
+            if identity.is_empty() || !seen_identities.insert(identity) {
+                all_distinct_identities = false;
+            }
             for alert in current {
                 if alert.labels.is_empty() || parse_time(&alert.starts_at).is_none() {
+                    let _ = self.client.invalidate_alert_coverage().await;
                     return Err(
                         "Alertmanager returned an alert without labels or a valid startsAt".into(),
                     );
                 }
                 let fp = label_fingerprint(&alert.labels);
-                union.entry(fp).or_insert_with(|| AmAlert {
-                    labels: Some(alert.labels),
-                    annotations: alert.annotations,
-                    starts_at: alert.starts_at,
-                    ends_at: alert.ends_at,
-                    status: "firing".into(),
-                });
+                present_fingerprints.insert(fp.clone());
+                let is_active = alert.status.state.is_empty()
+                    || alert.status.state.eq_ignore_ascii_case("active");
+                if is_active {
+                    active_union.entry(fp).or_insert_with(|| AmAlert {
+                        labels: Some(alert.labels),
+                        annotations: alert.annotations,
+                        starts_at: alert.starts_at,
+                        ends_at: alert.ends_at,
+                        status: "firing".into(),
+                    });
+                }
             }
         }
         if answered == 0 {
+            let _ = self.client.invalidate_alert_coverage().await;
             return Err(last_err);
         }
-        let alerts: Vec<AmAlert> = union.into_values().collect();
-        // Pull may end episodes only when at least two per-replica URLs are
-        // configured and every listed replica answered with trusted uptime in
-        // this same round (verified coverage). With a single/load-balanced URL,
-        // pull starts episodes only and the webhook ends them.
-        let trusted = urls.len() >= 2 && all_answered && all_trusted;
+        let alerts: Vec<AmAlert> = active_union.into_values().collect();
+        // Pull may end episodes only when at least two distinct per-replica
+        // URLs are configured, every listed replica answered with trusted
+        // uptime and distinct `cluster.name` identity in this same round.
+        let trusted = urls.len() >= 2 && all_answered && all_trusted && all_distinct_identities;
         let ended = self
             .client
-            .record_alert_snapshot(&alerts, trusted, self.cfg.reconcile_grace_seconds, now)
+            .record_alert_snapshot(
+                &alerts,
+                &present_fingerprints,
+                trusted,
+                self.cfg.reconcile_grace_seconds,
+                now,
+            )
             .await
             .map_err(|e| e.to_string())?;
         for key in ended {
@@ -528,28 +565,36 @@ impl LeaderWork {
     }
 
     /// Works while `leading` is true; stops at once when it turns false.
-    pub async fn run_while_leading(self, mut health: Health) {
+    pub async fn run_while_leading(self, mut health: Health, idle: watch::Sender<bool>) {
         loop {
             if health.leading(true).await.is_err() {
                 return;
             }
+            idle.send_replace(false);
             tokio::select! {
                 _ = self.lead() => {}
                 _ = health.leading(false) => {}
             }
+            idle.send_replace(true);
         }
     }
 
     /// Works while the Kubernetes Lease `leading` channel is true.
-    async fn run_while_lease_leading(self, mut leading: watch::Receiver<bool>) {
+    async fn run_while_lease_leading(
+        self,
+        mut leading: watch::Receiver<bool>,
+        idle: watch::Sender<bool>,
+    ) {
         loop {
             if leading.wait_for(|v| *v).await.is_err() {
                 return;
             }
+            idle.send_replace(false);
             tokio::select! {
                 _ = self.lead() => {}
                 _ = leading.wait_for(|v| !*v) => {}
             }
+            idle.send_replace(true);
         }
     }
 
@@ -774,7 +819,7 @@ impl Leader {
         let mut tasks = Vec::new();
         let (eligible_tx, eligible) = watch::channel(Eligibility::Unknown);
         let probed = Arc::clone(&work.client);
-        let (_, health) = Health::new();
+        let (candidate, health) = Health::new();
         tasks.push(tokio::spawn(crate::health::watch_replica(
             move || {
                 let client = Arc::clone(&probed);
@@ -784,6 +829,7 @@ impl Leader {
             crate::health::PROBE_EVERY,
             stop_rx.clone(),
         )));
+        let (idle_tx, mut idle_rx) = watch::channel(true);
         let leading_rx = match lease {
             Some(cfg) => {
                 let client = LeaseClient::new(cfg)?;
@@ -791,6 +837,7 @@ impl Leader {
                 tasks.push(tokio::spawn(crate::lease::campaign_with_mesh_switch(
                     client,
                     Some(Arc::clone(&work.client)),
+                    Some(idle_rx),
                     leading_tx,
                     eligible.clone(),
                     stop_rx.clone(),
@@ -802,6 +849,7 @@ impl Leader {
                 let (leading_tx, leading_rx) = watch::channel(false);
                 let mut stop_rx = stop_rx.clone();
                 let prism = Arc::clone(&work.client);
+                let identity = work.worker.clone();
                 tasks.push(tokio::spawn(async move {
                     let mut ticker = tokio::time::interval(Duration::from_secs(5));
                     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -812,10 +860,30 @@ impl Leader {
                                 break;
                             }
                             _ = ticker.tick() => {
-                                if let Ok(mesh_on) = prism.mesh_leader_enabled().await {
-                                    let want = !mesh_on;
-                                    if *leading_tx.borrow() != want {
-                                        leading_tx.send_replace(want);
+                                match prism.mesh_leader_state().await {
+                                    Ok(state) if state.leader == rocky_prism::MESH_LEADER_LEASE => {
+                                        let want = state.epoch_acked();
+                                        if *leading_tx.borrow() != want {
+                                            leading_tx.send_replace(want);
+                                        }
+                                    }
+                                    Ok(state) => {
+                                        if *leading_tx.borrow() {
+                                            leading_tx.send_replace(false);
+                                        }
+                                        let _ = idle_rx.wait_for(|&is_idle| is_idle).await;
+                                        let _ = prism
+                                            .ack_mesh_idle(
+                                                state.epoch,
+                                                &identity,
+                                                Utc::now().timestamp(),
+                                            )
+                                            .await;
+                                    }
+                                    Err(_) => {
+                                        if *leading_tx.borrow() {
+                                            leading_tx.send_replace(false);
+                                        }
                                     }
                                 }
                             }
@@ -837,7 +905,27 @@ impl Leader {
                 stop_rx.clone(),
             )));
         }
-        tasks.push(tokio::spawn(work.run_while_lease_leading(leading_rx)));
+        let mut health_leading = leading_rx.clone();
+        let mut health_stop = stop_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let is_leading = *health_leading.borrow_and_update();
+                candidate.send_replace(crate::mesh::Candidacy::from_leading(is_leading));
+                tokio::select! {
+                    biased;
+                    _ = async { let _ = health_stop.wait_for(|s| *s).await; } => break,
+                    changed = health_leading.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            candidate.send_replace(crate::mesh::Candidacy::default());
+        }));
+        tasks.push(tokio::spawn(
+            work.run_while_lease_leading(leading_rx, idle_tx),
+        ));
         Ok(Self {
             stop,
             tasks,
@@ -857,25 +945,18 @@ impl Leader {
 
     pub(crate) fn start_probing(
         work: LeaderWork,
-        worker_url: PeerHttp,
+        _worker_url: PeerHttp,
         probe_every: Duration,
         timing: Timing,
     ) -> Self {
         let (stop, stop_rx) = watch::channel(false);
         let (eligible_tx, eligible) = watch::channel(Eligibility::Unknown);
+        let (idle_tx, idle_rx) = watch::channel(true);
         let probed = Arc::clone(&work.client);
         let (candidate, health) = Health::new();
-        let route = if work.host {
-            NetbirdRoute::Interface
-        } else {
-            NetbirdRoute::Node
-        };
         let election = Election {
             client: Arc::clone(&work.client),
-            cfg: Arc::clone(&work.cfg),
             own: work.worker.clone(),
-            worker_url,
-            route,
             timing,
         };
         let mut tasks = vec![
@@ -888,7 +969,7 @@ impl Leader {
                 probe_every,
                 stop_rx.clone(),
             )),
-            tokio::spawn(election.run(candidate, eligible.clone(), stop_rx.clone())),
+            tokio::spawn(election.run(candidate, eligible.clone(), idle_rx, stop_rx.clone())),
         ];
         if work.cfg.refreshes_quickme(&work.worker) {
             let client = Arc::clone(&work.client);
@@ -902,7 +983,9 @@ impl Leader {
                 stop_rx,
             )));
         }
-        tasks.push(tokio::spawn(work.run_while_leading(health.clone())));
+        tasks.push(tokio::spawn(
+            work.run_while_leading(health.clone(), idle_tx),
+        ));
         Self {
             stop,
             tasks,
@@ -1242,24 +1325,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mixed_mesh_fails_over_and_waits_before_preempting() {
+    async fn host_to_host_fenced_handoff_and_quickme_refresher() {
         use axum::{Json, Router, routing::get};
         let rig = rig().await;
-        let names = [
-            "prism-worker-0",
-            "prism-worker-1",
-            "david-server",
-            "david-mb",
-        ];
-        let mut urls = BTreeMap::new();
-        let mut listeners = Vec::new();
-        for name in names {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            urls.insert(
-                name.into(),
-                format!("http://{}/health", listener.local_addr().unwrap()),
-            );
-            listeners.push(listener);
+        let host_a = "david-server";
+        let host_b = "david-mb";
+        // Register both hosts on the local Rocky node (same rig client in test).
+        let node = rig.client.node().await.expect("node");
+        for name in [host_a, host_b] {
+            let entry = rocky_prism::HostEntry {
+                machine: name.into(),
+                contact: format!("rocky://peer/{name}"),
+                node: node.clone(),
+                registered_at: NOW,
+                ..Default::default()
+            };
+            rig.client
+                .set_setting(
+                    &format!("{}{name}", rocky_prism::HOST_SETTING_PREFIX),
+                    &serde_json::to_string(&entry).expect("json"),
+                    NOW,
+                )
+                .await
+                .expect("register host");
         }
         let refreshes = Arc::new(AtomicI64::new(0));
         let quickme = serve(Router::new()
@@ -1273,14 +1361,12 @@ mod tests {
             .route("/oidc/me", get(|| async { Json(json!({"sub":"owner"})) })))
             .await;
         let mut cfg = (*rig.cfg).clone();
-        cfg.mesh_precedence = names.map(str::to_string).to_vec();
-        cfg.mesh_worker_health = urls;
-        cfg.quickme_refresher = "david-server".into();
+        cfg.quickme_refresher = host_b.into();
         cfg.quickme_url = quickme;
         rig.client
-            .set_mesh_leader_enabled(true, NOW)
+            .set_mesh_leader(host_a, true, NOW)
             .await
-            .expect("mesh leader enabled");
+            .expect("set initial mesh leader");
         rig.client
             .set_setting(
                 crate::quickme::SESSION_SETTING,
@@ -1298,37 +1384,16 @@ mod tests {
                 Arc::new(|_| None),
                 Duration::from_millis(75),
                 Timing {
-                    every: Duration::from_millis(100),
-                    stale: Duration::from_millis(500),
-                    down: Duration::from_millis(500),
-                    unknown_down: Duration::from_secs(600),
-                    preempt_after: Duration::from_secs(2),
+                    every: Duration::from_millis(50),
                 },
             )
         };
-        let mut leaders = Vec::new();
-        let mut servers = Vec::new();
-        let health_route = |name: &'static str, mut_health: Health| {
-            Router::new().route(
-                "/health",
-                get(move || {
-                    let health = mut_health.clone();
-                    async move { Json(health.answer(name.into())) }
-                }),
-            )
-        };
-        for (name, listener) in names.into_iter().zip(listeners) {
-            let leader = start(name);
-            let app = health_route(name, leader.health.clone());
-            servers.push(tokio::spawn(async move {
-                axum::serve(listener, app).await.unwrap()
-            }));
-            leaders.push(leader);
-        }
-        async fn leads(leader: &Leader) {
-            tokio::time::timeout(Duration::from_secs(5), leader.health.clone().leading(true))
+        let leader_a = start(host_a);
+        let leader_b = start(host_b);
+        async fn leads(leader: &Leader, want: bool) {
+            tokio::time::timeout(Duration::from_secs(5), leader.health.clone().leading(want))
                 .await
-                .expect("leader chosen")
+                .expect("leader state")
                 .expect("election running");
         }
         async fn marked(client: &PrismClient, want: &str) {
@@ -1348,74 +1413,58 @@ mod tests {
             .await
             .expect("leader mark");
         }
-        leads(&leaders[0]).await;
-        marked(&rig.client, names[0]).await;
-        for leader in &leaders[1..] {
-            assert!(!leader.health.answer(String::new()).leading);
-        }
+        leads(&leader_a, true).await;
+        marked(&rig.client, host_a).await;
+        assert!(!leader_b.health.answer(String::new()).leading);
+        // Named QuickMe refresher (host_b) refreshes independently even while not leading.
         tokio::time::timeout(Duration::from_secs(5), async {
             while refreshes.load(Ordering::SeqCst) != 1 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .expect("a follower refreshes independently");
+        .expect("named refresher runs independently");
 
-        let old_server = servers.remove(0);
-        old_server.abort();
-        let _ = old_server.await;
-        leaders.remove(0).shutdown().await;
-        leads(&leaders[0]).await;
-        marked(&rig.client, names[1]).await;
-        assert!(
-            leaders[1..]
-                .iter()
-                .all(|l| !l.health.answer(String::new()).leading)
-        );
-
-        let endpoint = cfg.mesh_worker_health[names[0]]
-            .parse::<reqwest::Url>()
-            .unwrap();
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", endpoint.port().unwrap()))
+        // Graceful handoff host A -> host B: host A stops and acks, then host B starts.
+        rig.client
+            .set_mesh_leader(host_b, false, NOW + 10)
             .await
-            .expect("restart worker 0");
-        let returned = start(names[0]);
-        let app = health_route(names[0], returned.health.clone());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert!(!returned.health.answer(names[0].into()).leading);
-        assert!(leaders[0].health.answer(names[1].into()).leading);
-        leads(&returned).await;
-        marked(&rig.client, names[0]).await;
-        assert!(
-            leaders
-                .iter()
-                .all(|l| !l.health.answer(String::new()).leading)
-        );
+            .expect("switch to host B");
+        leads(&leader_a, false).await;
+        leads(&leader_b, true).await;
+        marked(&rig.client, host_b).await;
         assert_eq!(refreshes.load(Ordering::SeqCst), 1);
-        returned.shutdown().await;
-        server.abort();
-        servers.remove(0).abort();
-        leaders.remove(0).shutdown().await;
-        leads(&leaders[0]).await;
-        marked(&rig.client, names[2]).await;
-        assert!(!leaders[1].health.answer(names[3].into()).leading);
-        for leader in leaders {
-            leader.shutdown().await;
-        }
+
+        leader_a.shutdown().await;
+        leader_b.shutdown().await;
     }
 
     #[tokio::test]
     async fn an_unreachable_t3_does_not_hold_up_alert_pushes() {
         let rig = rig().await;
-        rig.clock.store(Utc::now().timestamp(), Ordering::SeqCst);
+        let now = Utc::now().timestamp();
+        rig.clock.store(now, Ordering::SeqCst);
+        let entry = rocky_prism::HostEntry {
+            machine: "local".into(),
+            contact: "rocky://peer/local".into(),
+            node: rig.client.node().await.expect("node"),
+            registered_at: now,
+            ..Default::default()
+        };
         rig.client
-            .set_mesh_leader_enabled(true, Utc::now().timestamp())
+            .set_setting(
+                &format!("{}local", rocky_prism::HOST_SETTING_PREFIX),
+                &serde_json::to_string(&entry).expect("json"),
+                now,
+            )
             .await
-            .expect("mesh leader enabled");
+            .expect("register local host");
+        rig.client
+            .set_mesh_leader("local", true, now)
+            .await
+            .expect("mesh leader set");
         rig.t3.stalled.store(true, Ordering::SeqCst);
-        let mut work = rig.work("local");
-        Arc::make_mut(&mut work.cfg).mesh_precedence = vec!["local".into()];
+        let work = rig.work("local");
         let leader = Leader::start(work, Arc::new(|_| None));
         // Let the first scan reach the stalled T3, then an alert fires.
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1450,7 +1499,9 @@ mod tests {
             make_alert("WebhookFirst"),
         ]));
         let uptime = Arc::new(Mutex::new("2026-11-01T00:00:00Z".to_string()));
-        let am =
+        let serve_am = |cluster_name: &'static str,
+                        uptime: Arc<Mutex<String>>,
+                        active: Arc<Mutex<Vec<Value>>>| async move {
             serve(
                 Router::new()
                     .route(
@@ -1458,7 +1509,10 @@ mod tests {
                         get({
                             let uptime = Arc::clone(&uptime);
                             move || async move {
-                                Json(json!({"uptime": uptime.lock().unwrap().as_str()}))
+                                Json(json!({
+                                    "uptime": uptime.lock().unwrap().as_str(),
+                                    "cluster": {"name": cluster_name},
+                                }))
                             }
                         }),
                     )
@@ -1469,15 +1523,18 @@ mod tests {
                             move |OriginalUri(uri): OriginalUri| async move {
                                 assert_eq!(
                                     uri.query(),
-                                    Some("active=true&silenced=false&inhibited=false")
+                                    Some("active=true&silenced=true&inhibited=true")
                                 );
                                 Json(active.lock().unwrap().clone())
                             }
                         }),
                     ),
             )
-            .await;
-        Arc::make_mut(&mut rig.cfg).alertmanager_urls = vec![am.clone(), am];
+            .await
+        };
+        let am1 = serve_am("am-0", Arc::clone(&uptime), Arc::clone(&active)).await;
+        let am2 = serve_am("am-1", Arc::clone(&uptime), Arc::clone(&active)).await;
+        Arc::make_mut(&mut rig.cfg).alertmanager_urls = vec![am1, am2];
         let work = rig.work("prism-worker-0");
         rig.fire("WebhookFirst").await;
         work.reconcile().await.expect("initial pull");
@@ -1614,12 +1671,17 @@ mod tests {
         })]));
         let up1 = Arc::new(Mutex::new("2026-11-01T00:00:00Z".to_string()));
         let up2 = Arc::new(Mutex::new("2026-11-01T00:00:00Z".to_string()));
-        let make_am = |alerts: Arc<Mutex<Vec<Value>>>, uptime: Arc<Mutex<String>>| {
+        let make_am = |cluster_name: &'static str,
+                       alerts: Arc<Mutex<Vec<Value>>>,
+                       uptime: Arc<Mutex<String>>| {
             Router::new()
                 .route(
                     "/api/v2/status",
                     get(move || async move {
-                        Json(json!({"uptime": uptime.lock().unwrap().as_str()}))
+                        Json(json!({
+                            "uptime": uptime.lock().unwrap().as_str(),
+                            "cluster": {"name": cluster_name},
+                        }))
                     }),
                 )
                 .route(
@@ -1627,8 +1689,8 @@ mod tests {
                     get(move || async move { Json(alerts.lock().unwrap().clone()) }),
                 )
         };
-        let url1 = serve(make_am(Arc::clone(&a1), Arc::clone(&up1))).await;
-        let url2 = serve(make_am(Arc::clone(&a2), Arc::clone(&up2))).await;
+        let url1 = serve(make_am("am-0", Arc::clone(&a1), Arc::clone(&up1))).await;
+        let url2 = serve(make_am("am-1", Arc::clone(&a2), Arc::clone(&up2))).await;
         Arc::make_mut(&mut rig.cfg).alertmanager_urls = vec![url1, url2];
         let work = rig.work("prism-worker-0");
         work.reconcile().await.expect("union pull");
@@ -1701,6 +1763,167 @@ mod tests {
                 .list_alerts(AlertFilter::Open)
                 .await
                 .expect("open")
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn alertmanager_findings_5_6_7_8() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        use std::sync::Mutex;
+        let mut rig = rig().await;
+        let alerts = Arc::new(Mutex::new(vec![json!({
+            "labels": {"alertname": "DiskFull", "severity": "warning"},
+            "annotations": {"summary": "disk full"},
+            "startsAt": "2026-11-21T10:00:00Z",
+            "endsAt": "2026-11-21T10:05:00Z",
+            "status": {"state": "active"},
+        })]));
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let id2 = Arc::new(Mutex::new("am-1".to_string()));
+        let make_am = |id: Arc<Mutex<String>>,
+                       alerts: Arc<Mutex<Vec<Value>>>,
+                       fail: Arc<std::sync::atomic::AtomicBool>| {
+            Router::new()
+                .route(
+                    "/api/v2/status",
+                    get({
+                        let fail = Arc::clone(&fail);
+                        move || {
+                            let id = Arc::clone(&id);
+                            let fail = Arc::clone(&fail);
+                            async move {
+                                if fail.load(Ordering::SeqCst) {
+                                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                                }
+                                Ok(Json(json!({
+                                    "uptime": "2026-11-01T00:00:00Z",
+                                    "cluster": {"name": id.lock().unwrap().as_str()},
+                                })))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/api/v2/alerts",
+                    get({
+                        let fail = Arc::clone(&fail);
+                        move || {
+                            let alerts = Arc::clone(&alerts);
+                            let fail = Arc::clone(&fail);
+                            async move {
+                                if fail.load(Ordering::SeqCst) {
+                                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                                }
+                                Ok(Json(alerts.lock().unwrap().clone()))
+                            }
+                        }
+                    }),
+                )
+        };
+        let url1 = serve(make_am(
+            Arc::new(Mutex::new("am-0".into())),
+            Arc::clone(&alerts),
+            Arc::clone(&fail),
+        ))
+        .await;
+        let url2 = serve(make_am(
+            Arc::clone(&id2),
+            Arc::clone(&alerts),
+            Arc::clone(&fail),
+        ))
+        .await;
+        Arc::make_mut(&mut rig.cfg).alertmanager_urls = vec![url1, url2];
+        let work = rig.work("prism-worker-0");
+        work.reconcile().await.expect("open DiskFull");
+        assert_eq!(
+            rig.client
+                .list_alerts(AlertFilter::Open)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Finding 5: resolved webhook is ignored when multi-replica pull is configured.
+        let resolved_wh = json!({"status": "resolved", "alerts": [{
+            "labels": {"alertname": "DiskFull", "severity": "warning"},
+            "startsAt": "2026-11-21T10:00:00Z",
+        }]});
+        rig.client
+            .record_alert_webhook_with_options(resolved_wh.to_string().as_bytes(), NOW + 10, true)
+            .await
+            .expect("webhook ignored");
+        assert_eq!(
+            rig.client
+                .list_alerts(AlertFilter::Open)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Finding 8: silenced alert keeps existing open episode open without opening a new one.
+        *alerts.lock().unwrap() = vec![
+            json!({
+                "labels": {"alertname": "DiskFull", "severity": "warning"},
+                "startsAt": "2026-11-21T10:00:00Z",
+                "status": {"state": "suppressed"},
+            }),
+            json!({
+                "labels": {"alertname": "SilencedNew", "severity": "warning"},
+                "startsAt": "2026-11-21T10:01:00Z",
+                "status": {"state": "suppressed"},
+            }),
+        ];
+        work.reconcile().await.expect("silenced presence");
+        rig.clock.fetch_add(600, Ordering::SeqCst);
+        work.reconcile().await.expect("silenced stays open");
+        let open = rig.client.list_alerts(AlertFilter::Open).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].name, "DiskFull");
+
+        // Finding 7: duplicate cluster.name prevents ending alerts.
+        alerts.lock().unwrap().clear();
+        *id2.lock().unwrap() = "am-0".into();
+        work.reconcile().await.expect("dup id 1");
+        rig.clock.fetch_add(600, Ordering::SeqCst);
+        work.reconcile().await.expect("dup id 2");
+        assert_eq!(
+            rig.client
+                .list_alerts(AlertFilter::Open)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Finding 6: total failure resets missing_since so grace restarts fresh.
+        *id2.lock().unwrap() = "am-1".into();
+        work.reconcile().await.expect("mark missing");
+        fail.store(true, Ordering::SeqCst);
+        assert!(work.reconcile().await.is_err());
+        fail.store(false, Ordering::SeqCst);
+        rig.clock.fetch_add(600, Ordering::SeqCst);
+        work.reconcile()
+            .await
+            .expect("grace restarted after total failure");
+        assert_eq!(
+            rig.client
+                .list_alerts(AlertFilter::Open)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        rig.clock.fetch_add(600, Ordering::SeqCst);
+        work.reconcile().await.expect("ends after fresh grace");
+        assert_eq!(
+            rig.client
+                .list_alerts(AlertFilter::Open)
+                .await
+                .unwrap()
                 .len(),
             0
         );

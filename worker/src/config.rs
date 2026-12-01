@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 
 pub const CLUSTER_TARGET: &str = "cluster";
 pub const WORKER_NAMES: [&str; 3] = ["prism-worker-0", "prism-worker-1", "prism-worker-2"];
-const HOST_NAMES: [&str; 4] = ["david-server", "david-mb", "david-mm-linz", "david-tp"];
 const DEFAULT_CONFIG_PATH: &str = "/config/config.json";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -143,21 +142,15 @@ pub struct Config {
     pub t3_workspace: String,
     #[serde(default)]
     pub alertmanager_url: String,
-    /// Per-replica Alertmanager base URLs. When at least two per-replica URLs
-    /// are listed, every replica is polled and its `/api/v2/alerts` is paired
-    /// with its own `/api/v2/status` uptime; pull may end episodes only with
-    /// verified coverage across all replicas. Falls back to `alertmanager_url`
-    /// when empty (start-only).
+    /// Per-replica Alertmanager base URLs. When at least two distinct
+    /// per-replica URLs are listed, every replica is polled and its
+    /// `/api/v2/alerts` is paired with its own `/api/v2/status` uptime and
+    /// `cluster.name` identity; pull may end episodes only with verified
+    /// coverage across all replicas. Falls back to `alertmanager_url` when
+    /// empty (start-only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alertmanager_urls: Vec<String>,
-    /// Highest precedence first for registered hosts in mesh mode. An empty
-    /// list uses the default host order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mesh_precedence: Vec<String>,
-    /// Overrides the health endpoint for a named worker (e.g. in tests).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub mesh_worker_health: BTreeMap<String, String>,
-    /// Only this node refreshes QuickMe, independently of mesh leadership.
+    /// Only this node refreshes QuickMe, independently of leadership.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub quickme_refresher: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -311,14 +304,6 @@ impl Config {
         }
     }
 
-    pub fn mesh_precedence(&self) -> Vec<&str> {
-        if self.mesh_precedence.is_empty() {
-            HOST_NAMES.to_vec()
-        } else {
-            self.mesh_precedence.iter().map(String::as_str).collect()
-        }
-    }
-
     pub fn refreshes_quickme(&self, node: &str) -> bool {
         if self.quickme_refresher.is_empty() {
             node == WORKER_NAMES[0]
@@ -328,38 +313,35 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), String> {
-        for url in &self.alertmanager_urls {
-            if !url::Url::parse(url.trim()).is_ok_and(|url| {
-                matches!(url.scheme(), "http" | "https")
-                    && url.host().is_some()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-            }) {
+        let mut seen_am = std::collections::BTreeSet::new();
+        for raw in &self.alertmanager_urls {
+            let Ok(url) = url::Url::parse(raw.trim()) else {
+                return Err(
+                    "alertmanager_urls must contain HTTP(S) URLs without credentials".into(),
+                );
+            };
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
                 return Err(
                     "alertmanager_urls must contain HTTP(S) URLs without credentials".into(),
                 );
             }
-        }
-        let mut candidates = std::collections::BTreeSet::new();
-        for candidate in &self.mesh_precedence {
-            if !is_valid_machine_name(candidate) || !candidates.insert(candidate) {
-                return Err("mesh_precedence must contain distinct node names".into());
+            let normalized = format!(
+                "{}://{}:{}{}",
+                url.scheme().to_ascii_lowercase(),
+                url.host_str().unwrap_or_default().to_ascii_lowercase(),
+                url.port_or_known_default().unwrap_or(0),
+                url.path().trim_end_matches('/'),
+            );
+            if !seen_am.insert(normalized) {
+                return Err("alertmanager_urls must not contain duplicate URLs".into());
             }
         }
         if !self.quickme_refresher.is_empty() && !is_valid_machine_name(&self.quickme_refresher) {
             return Err("quickme_refresher must be a node name".into());
-        }
-        for (worker, url) in &self.mesh_worker_health {
-            if !is_valid_machine_name(worker)
-                || !url::Url::parse(url).is_ok_and(|url| {
-                    matches!(url.scheme(), "http" | "https")
-                        && url.host().is_some()
-                        && url.username().is_empty()
-                        && url.password().is_none()
-                })
-            {
-                return Err("mesh_worker_health must map node names to HTTP(S) health URLs".into());
-            }
         }
         let mut names: BTreeMap<&str, &str> = BTreeMap::from([(CLUSTER_TARGET, CLUSTER_TARGET)]);
         for (name, m) in &self.machines {
@@ -510,6 +492,7 @@ mod tests {
             r#"{"machines": {"a": {"aliases": ["cluster"]}}}"#,
             r#"{"cluster_machine": "nope"}"#,
             r#"{"machines": {"a": {"via": "a"}}}"#,
+            r#"{"alertmanager_urls": ["http://AM-0:9093/", "http://am-0:9093"]}"#,
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }

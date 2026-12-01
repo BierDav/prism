@@ -255,65 +255,47 @@ answers with the instructions it derives.
 
 ### Mesh leadership
 
-Mesh leadership is switched on by a single replicated Rocky setting
-(`mesh.enabled`, toggled live via the admin route
-`PUT /v1/rocky/mesh-leader {"enabled": true}` on loopback with the admin
-token), not by per-node files or ConfigMaps. Until `mesh.enabled` is `"true"`,
-worker pods lead via the Kubernetes `Lease` (`prism-worker-leader`) and
-`prism host` processes never lead.
+Mesh leadership is controlled by one replicated Rocky setting, `mesh.leader`,
+with a value of either `"lease"` (the default: cluster workers lead through the
+Kubernetes `Lease` `prism-worker-leader`) or a registered `prism host`'s
+machine name. A monotonically increasing `mesh.epoch` is bumped on every
+change. There is no automatic host election or failover: only the named host
+ever does leader work in mesh mode, and if it dies the owner switches by hand.
+
+Switch-on and handoff are fenced with acknowledgements (`mesh.idle = {epoch,
+by}`):
+- **lease → host**: the Lease-holding worker keeps holding and renewing the
+  Lease (so no other worker can acquire it), stops all leader work as soon as
+  it sees `mesh.leader != "lease"`, and then writes `mesh.idle` for that epoch.
+  A worker that newly acquires the Lease completes one sync round with its
+  Rocky peers and re-reads the switch before doing any leader work. Any read
+  error on the switch fails closed (no leader work) on both workers and hosts.
+- **host → lease** and **host A → host B**: the previous leader stops all
+  leader work, then writes `mesh.idle` for the new epoch. The new leader starts
+  only after seeing an ack for the current epoch.
+- **Registration check**: a named host leads only when it has a current,
+  non-retired host registration matching its local Rocky node identity.
+- **Force**: `PUT /v1/rocky/mesh-leader {"leader": "...", "force": true}`
+  writes `mesh.idle` immediately to skip the ack wait. Use `force: true` **only
+  when you know the old leader is down**.
 
 Switch-on order:
-1. Roll out the new worker image to all worker pods (the StatefulSet uses
-   `OnDelete`, so restart each pod onto the new image).
+1. Roll out the new worker image to all worker pods. **Deploy note (QuickMe
+   rollout)**: because the StatefulSet uses `OnDelete`, delete all three worker
+   pods together for this upgrade (a short Prism outage) so no old Lease-based
+   QuickMe refresher runs alongside the new named `quickme_refresher`.
 2. Roll out the new `prism` binary to all dev hosts via `fleet`.
-3. Enable mesh leadership live in Rocky:
-   `PUT /v1/rocky/mesh-leader {"enabled": true}` (using the admin token on
-   loopback in a worker pod).
+3. Switch leadership live via the admin route on loopback in a worker pod
+   (using the admin token):
+   `PUT /v1/rocky/mesh-leader {"leader": "david-server"}`.
 
-Every node re-reads `mesh.enabled` each round: a Lease-holding worker stops all
-leader duties and releases the Lease as soon as it sees it on, and hosts start
-electing only after seeing it. In mesh mode, **only registered `prism host`s
-lead** — worker pods only follow (serve HTTP and replicate). A retired or
-unregistered host is excluded from candidacy.
-
-Set the same `mesh_precedence` list on all hosts, highest priority first.
-The default is `david-server`, `david-mb`, `david-mm-linz`, then `david-tp`.
 The same leader loop numbers alerts, pulls Alertmanager, posts ntfy pushes,
 handles requests and `auto` picks, activates weekly account windows, watches
 Fork Kit and CI, runs subscriptions, expires and announces publications, and
-publishes `t3.config`.
-
-Every candidate reads `alert_numbers` and `alerts` every 5 seconds and
-advertises its verdict on `/health`. An incomplete replica steps down on
-the first such verdict and needs three successful reads to return. Busy
-reads keep the last verdict. Workers return 503 from `/ready` while
-incomplete so webhooks reach a worker that can store them.
-
-Candidates probe each other's registered NetBird `/health` URLs every 10
-seconds. Health includes `machine`, `leading` and `eligibleForSeconds` (null
-when ineligible). A missed probe preserves the last observation for 60 seconds,
-or while Rocky has fresh evidence it heard from that candidate. An explicit
-ineligible response takes effect immediately. A candidate that stays `Unknown`
-for longer than 10 minutes while this node has a working NetBird route (proven
-by another `/health` answer or recent Rocky traffic) and Rocky has heard
-nothing from it is treated as down so a removed peer cannot block failover.
-
-A healthy incumbent gives way to a higher-priority node after that node
-has been continuously eligible for two minutes. A returning higher-ranked
-challenger starts duties only after observing the incumbent's `/health` say
-`leading: false` or confirming it down, preventing overlap on one-way
-recovery. If the incumbent goes offline, the first eligible candidate takes
-over, normally within 90 seconds. A partition can elect a leader on each side.
-Both sides keep their work and converge on the higher-priority leader when
-probes work again. Notifications are reserved in Rocky before posting. Two
-isolated leaders can each reserve and post. Retrying a failed post uses the
-existing pending queue.
-
-The leader writes `mesh.leader` with `holder`, `node` and `since` when the
-holder or its Rocky node changes (bypassing the 60 s anti-oscillation cooldown
-on a genuine leadership acquisition). Probes and steady leadership write no
-heartbeat. Replicas can still read the older `prism.leader` mark before a
-new leader publishes the new key.
+publishes `t3.config`. The leader writes `prism.leader` with `holder`, `node`
+and `since` when the holder or its Rocky node changes (bypassing the 60 s
+anti-oscillation cooldown on a genuine leadership acquisition). Probes and
+steady leadership write no heartbeat.
 
 The leader claims a request by setting `claimed_by` and `claimed_at`, and
 acts only when the claim is its own. A request a former leader claimed but
@@ -416,26 +398,31 @@ a subscription, even while it can't reach the workers.
 
 ### Alertmanager
 
-With `alertmanager_urls` (a list of per-replica base URLs; falls back to
-`alertmanager_url` when empty) configured, the leader polls every replica's
-`GET /api/v2/alerts?active=true&silenced=false&inhibited=false` and pairs it
-with that same replica's `GET /api/v2/status` uptime every 15 seconds. Active
-alerts are unioned across all answering replicas and may always **start**
-episodes. Both webhook and pull canonicalize `startsAt` (UTC, millisecond
-precision) and keep an already-open episode even if Alertmanager repopulates it
-with a fresh `startsAt` across a restart. Numbering and pushing run on their
-own two-second timer.
+With `alertmanager_urls` (a list of distinct per-replica base URLs, validated
+against normalized duplicates; falls back to `alertmanager_url` when empty)
+configured, the leader polls every replica's
+`GET /api/v2/alerts?active=true&silenced=true&inhibited=true` and pairs it with
+that same replica's `GET /api/v2/status` uptime and `cluster.name` identity
+every 15 seconds. Active, unsilenced alerts are unioned across all answering
+replicas and may always **start** episodes; silenced or inhibited alerts keep
+existing open episodes open without opening new ones. Both webhook and pull
+canonicalize `startsAt` (UTC, millisecond precision) and keep an already-open
+episode even if Alertmanager repopulates it with a fresh `startsAt` across a
+restart. Numbering and pushing run on their own two-second timer.
 
 Pull may **end** episodes as `gone` only with **verified coverage**:
-`alertmanager_urls` lists at least two per-replica URLs, every listed replica
-answered in the same round, each replica's `/api/v2/status` reports at least 30
-minutes of uptime, and none lists the alert for the grace period (default 180
-seconds). The absence grace period starts only on a complete, trusted absence
-and resets whenever coverage is lost. With a single/load-balanced URL, pull
-never ends episodes — the webhook does. In verified-coverage pull mode, a
-resolved webhook only ends an episode if the trusted union does not list it.
-Local host checks, Fork Kit, CI and subscription alerts keep their own
-resolution paths. Alertmanager's webhook stays available during the rollout.
+`alertmanager_urls` lists at least two distinct per-replica URLs, every listed
+replica answered in the same round with a distinct non-empty `cluster.name`
+identity, each replica's `/api/v2/status` reports at least 30 minutes of
+uptime, and none lists the alert for the grace period (default 180 seconds).
+Any round where a replica fails, times out, or returns a malformed response
+(including a total failure) invalidates coverage and resets `missing_since` for
+every pending episode. While multi-replica pull is configured (`alertmanager_urls`
+has at least two URLs), webhook handlers ignore `resolved` notifications
+entirely and only open or refresh episodes; closing comes solely from the
+leader's pull. With a single/load-balanced URL, pull never ends episodes — the
+webhook does. Local host checks, Fork Kit, CI and subscription alerts keep
+their own resolution paths.
 
 ## HTTP on prism.quickme.at
 
@@ -522,8 +509,8 @@ worker serves them to the admin token, `admin:<hex HMAC-SHA256(event key,
 - `GET /v1/rocky/admins`, `POST /v1/rocky/admins` `{root, people?}`:
   promotes worker pods and `prism host`s to Rocky admins ("Admin
   promotion").
-- `GET /v1/rocky/mesh-leader`, `PUT /v1/rocky/mesh-leader` `{"enabled": bool}`:
-  reads or toggles the replicated `mesh.enabled` switch live.
+- `GET /v1/rocky/mesh-leader`, `PUT /v1/rocky/mesh-leader` `{"leader": "lease" | "<machine>", "force"?: bool}`:
+  reads or switches the replicated `mesh.leader` / `mesh.epoch` setting live.
 
 Every other `/v1/*` route the phone and Mac use today becomes a read or a
 request row.

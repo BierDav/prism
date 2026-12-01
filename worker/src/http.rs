@@ -230,9 +230,7 @@ async fn worker_health(
     if node == state.node {
         return Ok(Json(state.mesh_health.answer(node)));
     }
-    if !crate::config::WORKER_NAMES.contains(&node.as_str())
-        && !state.cfg.mesh_worker_health.contains_key(&node)
-    {
+    if !crate::config::WORKER_NAMES.contains(&node.as_str()) {
         return Err(StatusCode::NOT_FOUND);
     }
     let origin = state
@@ -349,9 +347,10 @@ async fn alerts_cluster(
     if length == 0 || length > MAX_WEBHOOK_BYTES || body.len() > MAX_WEBHOOK_BYTES {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
+    let ignore_resolved = state.cfg.alertmanager_urls().len() >= 2;
     match state
         .client
-        .record_alert_webhook(&body, (state.now_fn)())
+        .record_alert_webhook_with_options(&body, (state.now_fn)(), ignore_resolved)
         .await
     {
         Ok(()) => StatusCode::OK.into_response(),

@@ -481,20 +481,22 @@ pub(crate) fn promotions_and_demotions(
     (promote, demote)
 }
 
-/// `GET /v1/rocky/mesh-leader` → `{"enabled": bool}`: whether replicated mesh
-/// leadership is currently enabled for registered hosts.
+/// `GET /v1/rocky/mesh-leader` → `{"leader": "...", "epoch": N, "idle": ...}`:
+/// returns the replicated mesh leadership state.
 pub async fn get_mesh_leader(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_admin(&state, &headers) {
         return resp;
     }
-    match state.client.mesh_leader_enabled().await {
-        Ok(enabled) => (StatusCode::OK, Json(json!({ "enabled": enabled }))).into_response(),
+    match state.client.mesh_leader_state().await {
+        Ok(mesh) => (StatusCode::OK, Json(mesh)).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }
 
-/// `PUT /v1/rocky/mesh-leader` `{"enabled": bool}` → `{"enabled": bool}`:
-/// toggles replicated mesh leadership live across workers and hosts.
+/// `PUT /v1/rocky/mesh-leader` `{"leader": "lease" | "<machine>", "force"?: bool}`:
+/// switches the named mesh leader, bumping `mesh.epoch`. When `force: true`,
+/// writes `mesh.idle` immediately so the new leader does not wait for a dead
+/// previous leader.
 pub async fn put_mesh_leader(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -503,12 +505,23 @@ pub async fn put_mesh_leader(
     if let Err(resp) = require_admin(&state, &headers) {
         return resp;
     }
-    let Some(enabled) = body.get("enabled").and_then(serde_json::Value::as_bool) else {
-        return (StatusCode::BAD_REQUEST, "enabled (bool) is required").into_response();
+    let Some(leader) = body.get("leader").and_then(serde_json::Value::as_str) else {
+        return (StatusCode::BAD_REQUEST, "leader (string) is required").into_response();
     };
+    if leader != rocky_prism::MESH_LEADER_LEASE && !crate::auth::is_valid_machine_name(leader) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "leader must be \"lease\" or a valid machine name",
+        )
+            .into_response();
+    }
+    let force = body
+        .get("force")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let now = (state.now_fn)();
-    match state.client.set_mesh_leader_enabled(enabled, now).await {
-        Ok(()) => (StatusCode::OK, Json(json!({ "enabled": enabled }))).into_response(),
+    match state.client.set_mesh_leader(leader, force, now).await {
+        Ok(mesh) => (StatusCode::OK, Json(mesh)).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }

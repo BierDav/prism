@@ -4031,15 +4031,10 @@ mod tests {
         )
         .await;
         let worker_health = FakeHealth::start("prism-worker-0").await;
-        pod0.set_mesh_leader_enabled(true, now())
-            .await
-            .expect("mesh leader enabled");
         let cfg = Arc::new(
             crate::config::Config::parse(
                 &serde_json::json!({
                     "push": {"url": ntfy_url, "topic": "prism-test"},
-                    "mesh_precedence": ["prism-worker-0", "david-mb", "david-tp"],
-                    "mesh_worker_health": {"prism-worker-0": worker_health.url},
                     "alertmanager_url": alertmanager_url,
                     "cluster_machine": "david-server",
                     "machines": {"david-server": {"t3_url": t3_url}},
@@ -4053,15 +4048,16 @@ mod tests {
             "T3_ACCESS_TOKEN" => Some("t3-token".into()),
             _ => None,
         });
-        let leader = crate::leader::Leader::start(
+        let leader = crate::leader::Leader::start_lease(
             crate::leader::LeaderWork::new(
                 Arc::clone(&pod0),
                 Arc::clone(&cfg),
                 "prism-worker-0".into(),
                 Arc::clone(&secrets),
             ),
-            Arc::new(|_| None),
-        );
+            None,
+        )
+        .expect("lease leader");
         worker_health.publish(&leader);
         let followers: Vec<_> = hosts
             .iter()

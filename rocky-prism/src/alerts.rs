@@ -911,6 +911,19 @@ impl PrismClient {
         body: &[u8],
         now: i64,
     ) -> Result<(), AlertWebhookError> {
+        self.record_alert_webhook_with_options(body, now, false)
+            .await
+    }
+
+    /// Like [`PrismClient::record_alert_webhook`], but when `ignore_resolved`
+    /// is true (multi-replica Alertmanager pull is configured), `resolved`
+    /// notifications are ignored so closing comes only from the leader's pull.
+    pub async fn record_alert_webhook_with_options(
+        &self,
+        body: &[u8],
+        now: i64,
+        ignore_resolved: bool,
+    ) -> Result<(), AlertWebhookError> {
         #[derive(Deserialize)]
         struct Payload<'a> {
             #[serde(default, deserialize_with = "nullable")]
@@ -951,6 +964,9 @@ impl PrismClient {
             let row = self.current_alert(&fingerprint).await?;
             match status.as_str() {
                 "resolved" => {
+                    if ignore_resolved {
+                        continue;
+                    }
                     let still_in_trusted_union = self
                         .trusted_alert_union
                         .read()
@@ -986,19 +1002,21 @@ impl PrismClient {
         Ok(())
     }
 
-    /// Records a complete snapshot of the active Alertmanager alerts using
-    /// the same episode keys as the webhook. Alertmanager extends endsAt
-    /// routinely, so seeing a known episode by pull does not rewrite it.
+    /// Records a snapshot of Alertmanager alerts: `active` alerts (active and
+    /// unsilenced) may open new episodes, while `present_fingerprints` (active,
+    /// silenced, and inhibited fingerprints) keeps existing open episodes from
+    /// being marked missing.
     pub async fn record_alert_snapshot(
         &self,
-        alerts: &[AmAlert],
+        active: &[AmAlert],
+        present_fingerprints: &BTreeSet<String>,
         trusted: bool,
         grace_secs: i64,
         now: i64,
     ) -> Result<Vec<String>, PrismError> {
         let _guard = self.alerts_lock.lock().await;
-        let mut present = BTreeSet::new();
-        for alert in alerts {
+        let mut present = present_fingerprints.clone();
+        for alert in active {
             if alert.is_host_event() || alert.is_worker_episode() {
                 continue;
             }
@@ -1026,6 +1044,23 @@ impl PrismClient {
             .expect("trusted_alert_union") = if trusted { Some(present.clone()) } else { None };
         self.reconcile_alerts_locked(&present, trusted, grace_secs, now)
             .await
+    }
+
+    /// Invalidates Alertmanager coverage and resets `missing_since` on every
+    /// open episode (called when any replica fails, times out, or returns a
+    /// malformed response, including a total failure).
+    pub async fn invalidate_alert_coverage(&self) -> Result<(), PrismError> {
+        let _guard = self.alerts_lock.lock().await;
+        *self
+            .trusted_alert_union
+            .write()
+            .expect("trusted_alert_union") = None;
+        for row in self.alert_rows().await? {
+            if row.is_open() && row.missing_since != 0 {
+                self.set_alert_missing(&row.key, 0).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Keeps one episode per fork open until a later sync succeeds. A retry

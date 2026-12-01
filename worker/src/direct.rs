@@ -101,8 +101,7 @@ pub fn device_config(cfg: &Config) -> String {
         m.t3_token.clear();
     }
     c.alertmanager_url.clear();
-    c.mesh_precedence.clear();
-    c.mesh_worker_health.clear();
+    c.alertmanager_urls.clear();
     c.quickme_refresher.clear();
     c.quickme_url.clear();
     c.secret_files.clear();
