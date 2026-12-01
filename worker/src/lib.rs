@@ -11,6 +11,7 @@ pub mod approvals;
 pub mod auth;
 mod ci_watch;
 pub mod config;
+pub mod contacts;
 pub mod direct;
 mod fork_kit;
 pub mod health;

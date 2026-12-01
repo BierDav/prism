@@ -20,7 +20,7 @@ once connects what the account links:
 | What | Where |
 |---|---|
 | Prism's client | Logto application `quickmeprism`, type Native (public, PKCE), redirect `at.quickme.prism://quickme/callback`, `alwaysIssueRefreshToken`; refresh tokens rotate on every use (14 days sliding, at most a year) |
-| Gmail | social connector `quickmegmail` (OAuth 2.0, target `gmail`, scope `openid email profile https://mail.google.com/`, offline, token storage), link-only: linked in the Account Center, not a sign-in button |
+| Gmail | social connector `quickmegmail` (OAuth 2.0, target `gmail`, scope `openid email profile https://mail.google.com/ https://www.googleapis.com/auth/contacts`, offline, token storage; the contacts scope since December 2026, for `prism contacts` and the assistant: a Gmail linked before needs linking again, and the People API enabled in the client's Google Cloud project), link-only: linked in the Account Center, not a sign-in button |
 | Microsoft | social connector `quickmemicrosoft` (OIDC, target `microsoft`, authority `common`, scope `openid email profile offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send`, token storage), also a sign-in button; Entra app "QuickMe" `c53b20ed-1f03-44ab-9c83-1c9e2e004c8c` in the owner's directory |
 | Linking | `https://auth.quickme.at/account/security` (Logto's Account Center) |
 | A linked account's current token | `GET https://auth.quickme.at/api/my-account/identities/{target}/access-token` with a QuickMe access token of `quickmeprism` that has the `identities` scope: `{access_token, expires_in, scope, token_type}`. Logto refreshes the provider's token itself when it has expired. 404: not linked or no token stored |
