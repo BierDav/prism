@@ -13,3 +13,12 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 [[profile.ci.overrides]]
 filter = "binary_id(rocky-prism-ffi::api) | binary_id(rocky-prism::enroll) | binary_id(rocky-prism::dial_only) | binary_id(rocky-prism-ffi::provisioned) | binary_id(rocky-prism-ffi::direct) | binary_id(rocky-prism::placement)"
 priority = 50
+
+# The idle-mesh tests run real time on purpose: they wait for the down mark
+# (about 2 minutes) and then measure several minutes of idle history, longer
+# than the claim timeout. Give them 12 minutes instead of 5 and start them
+# first.
+[[profile.ci.overrides]]
+filter = "test(/idle_mesh/)"
+slow-timeout = { period = "60s", terminate-after = 12 }
+priority = 100
