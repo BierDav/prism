@@ -13,7 +13,8 @@ The version code must grow with every build the phone installs: by default
 it is the commit's time (seconds, fits Android's int until 2038), the name
 1.0-<short commit>, with -dirty for uncommitted changes. The toolchain reads
 them from version.module-template.yaml only, so this writes them there for
-the build and puts the file back afterwards.
+the build and puts the file back afterwards. Google's Home APIs SDK goes into
+the local Maven repository first (home_sdk.py).
 """
 
 import argparse
@@ -58,6 +59,9 @@ def build(version_code=None, version_name=None):
         "    versionCode: %d\n"
         "    versionName: \"%s\"\n" % (version_code, version_name)
     )
+    sys.path.insert(0, ANDROID)
+    import home_sdk
+    home_sdk.main()
     log("building", version_name, "(%d)" % version_code)
     try:
         with open(VERSION_FILE, "w") as f:
