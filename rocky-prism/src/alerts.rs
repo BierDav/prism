@@ -60,6 +60,11 @@ const MAX_REQUEST_ID_BYTES: usize = 200;
 
 /// A push undelivered for this long is dropped instead of flooding the phone.
 pub const PUSH_STALE_SECS: i64 = 60 * 60;
+/// The `settings` key prefix of the pushes hosts leave for the leader
+/// ([`PrismClient::queue_push`]).
+pub const PENDING_PUSH_PREFIX: &str = "prism.push.pending.";
+/// A pending push older than this is dropped unposted, however current.
+pub const PENDING_PUSH_MAX_AGE_SECS: i64 = 24 * 60 * 60;
 /// ntfy keeps a week; the leader remembers posted keys a bit longer.
 pub const PUSH_KEEP_SECS: i64 = 8 * 24 * 60 * 60;
 
@@ -1694,6 +1699,40 @@ impl PrismClient {
             out.insert(row.get::<String>("key").map_err(storage_err)?);
         }
         Ok(out)
+    }
+
+    /// Leaves a push for the leader to post: what a `prism host` does with
+    /// the pushes the leader's code makes on it (`prism_worker::push`). The
+    /// row is the notification itself, kept in the replicated `settings`
+    /// table as [`PENDING_PUSH_PREFIX`]`<key>`, so it reaches the leader
+    /// whenever the host and the cluster sync, and survives restarts on
+    /// both sides. Written once per key.
+    pub async fn queue_push(&self, n: &Notification, now: i64) -> Result<(), PrismError> {
+        let value = serde_json::to_string(n).map_err(storage_err)?;
+        self.set_setting(&format!("{PENDING_PUSH_PREFIX}{}", n.key), &value, now)
+            .await
+    }
+
+    /// The pushes hosts left for the leader ([`PrismClient::queue_push`]),
+    /// oldest first.
+    pub async fn pending_pushes(&self) -> Result<Vec<Notification>, PrismError> {
+        let mut out: Vec<Notification> = self
+            .list_settings()
+            .await?
+            .into_iter()
+            .filter(|row| row.key.starts_with(PENDING_PUSH_PREFIX))
+            .filter_map(|row| serde_json::from_str::<Notification>(&row.value).ok())
+            .filter(|n| !n.key.is_empty())
+            .collect();
+        out.sort_by(|a, b| a.time.cmp(&b.time).then_with(|| a.key.cmp(&b.key)));
+        Ok(out)
+    }
+
+    /// Forgets a pending push once the leader posted it or found it stale.
+    pub async fn forget_pending_push(&self, key: &str) -> Result<(), PrismError> {
+        self.delete_setting(&format!("{PENDING_PUSH_PREFIX}{key}"))
+            .await
+            .map(drop)
     }
 
     /// Records that the leader posted (or dropped) the push `key`, and forgets

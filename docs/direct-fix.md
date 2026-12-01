@@ -58,14 +58,22 @@ however busy the database is, since a busy leader still runs the request:
   claim, so nothing runs twice once the workers are back; the finished row,
   the agent and the closed approval sync to them then.
 
-A request for a dev host that runs `prism host` is different: it is written
-already claimed as `host:<machine>` (docs/worker.md, "prism host"). That
-covers a new agent for that host (unless its project is `auto`) and a
-follow-up or stop for an agent on it. Like `device:`, a `host:` claim is
-never reclaimed, by a worker or by a device. The device never runs such a
-request itself. The host runs it, with or without the cluster, and its
-outcome reaches the device by sync; until then the call answers `202`
-pending.
+A request for a dev host that runs `prism host` is different: while the
+host's heartbeat is fresh it is written already claimed as
+`host:<machine>` (docs/worker.md, "prism host"). That covers a new agent for
+that host (unless its project is `auto`) and a follow-up or stop for an
+agent on it. The host acknowledges the request as it picks it up and runs
+it, with or without the cluster, and its outcome reaches the device by sync.
+The workers' ordinary claims skip `host:` as they skip `device:`.
+
+During an outage the phone syncs with neither the workers nor the hosts, so
+the host may never see the request. The device then waits up to a minute
+for the host to acknowledge it, and if it doesn't, takes the claim over as
+`device:<name>` and runs it itself; when the host's heartbeat is stale it
+takes it over at once. It does so only for a machine it has an MCP session
+with (otherwise the call answers `202` with the reason). The device launches
+into that host's T3 with the same request-keyed `clientRequestId` the host
+uses, so T3 starts one thread even if the host ran it too.
 
 A device with no sessions yet, or none for the target machine, leaves the
 request to the workers and answers `202` with the reason in `detail`. So does

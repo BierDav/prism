@@ -15,6 +15,15 @@
 //! (`rocky_prism::DEVICE_CLAIM_PREFIX`), which no worker reclaims, and runs
 //! it with the code the leader runs, its own sessions standing in for the
 //! workers'. The finished row syncs to the workers once they are back.
+//!
+//! A request for a machine running `prism host` is written claimed as
+//! `host:<machine>` (`rocky_prism::hosts`). The device takes such a claim
+//! over only when the host hasn't acknowledged it within
+//! [`rocky_prism::HOST_ACK_GRACE_SECS`] (the device waits that long first),
+//! or when the host's heartbeat is stale, and only for a machine it has an
+//! MCP session with. It launches into that host's T3 with the same
+//! request-keyed `clientRequestId` the host would, so T3 starts one thread
+//! even if the host ran it too.
 
 use crate::agents::{process_agent_message, process_agent_request};
 use crate::approvals::process_approval_answer;
@@ -24,7 +33,10 @@ use crate::magic::AUTO_CHOICE;
 use crate::push::Pusher;
 use crate::questions::process_question_answer;
 use crate::t3::{Secrets, T3Hub};
-use rocky_prism::{DEVICE_CLAIM_PREFIX, PrismClient, PrismError, T3ClientSessionRow};
+use rocky_prism::{
+    DEVICE_CLAIM_PREFIX, HOST_ACK_GRACE_SECS, HOST_CLAIM_PREFIX, PrismClient, PrismError,
+    RequestTable, T3ClientSessionRow,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -116,6 +128,8 @@ pub struct Direct {
     secrets: Secrets,
     approvals: Vec<T3ClientSessionRow>,
     clock: Clock,
+    /// How long it waits for a host to acknowledge a request it holds.
+    host_grace: std::time::Duration,
 }
 
 fn storage(err: PrismError) -> String {
@@ -184,7 +198,99 @@ impl Direct {
             secrets,
             approvals,
             clock,
+            host_grace: std::time::Duration::from_secs(HOST_ACK_GRACE_SECS as u64),
         })
+    }
+
+    /// Waits `grace` (instead of [`HOST_ACK_GRACE_SECS`]) for a host to
+    /// acknowledge a request before taking it over: for tests.
+    pub fn with_host_grace(mut self, grace: std::time::Duration) -> Self {
+        self.host_grace = grace;
+        self
+    }
+
+    /// Whether `machine`'s host is not alive: unregistered, running no
+    /// requests, or with a stale heartbeat.
+    async fn host_stale(&self, machine: &str) -> Result<bool, String> {
+        let now = (self.clock)();
+        Ok(!self
+            .client
+            .hosts()
+            .await
+            .map_err(storage)?
+            .iter()
+            .any(|h| h.machine == machine && h.alive(now)))
+    }
+
+    /// Whether `holder` acknowledged the request (or no longer holds it).
+    async fn acknowledged(
+        &self,
+        table: RequestTable,
+        holder: &str,
+        request_id: &str,
+    ) -> Result<bool, String> {
+        Ok(self
+            .client
+            .held_requests(table, holder)
+            .await
+            .map_err(storage)?
+            .iter()
+            .find(|h| h.request_id == request_id)
+            .is_none_or(|h| h.acknowledged()))
+    }
+
+    /// Takes over a request `host:<machine>` holds, when this device may:
+    /// it has an MCP session with that machine, and the host's heartbeat is
+    /// stale or the host hasn't acknowledged the request after the grace
+    /// (waited out here, watching for the acknowledgement). True when this
+    /// device now holds it; false when the host has it in hand.
+    async fn take_over(
+        &self,
+        table: RequestTable,
+        request_id: &str,
+        holder: &str,
+        requested_at: i64,
+    ) -> Result<bool, String> {
+        let Some(machine) = holder.strip_prefix(HOST_CLAIM_PREFIX) else {
+            return Ok(false);
+        };
+        if !self.machines().iter().any(|m| m == machine) {
+            return Err(format!(
+                "this device has no T3 session with {machine}, so the request waits for its prism host."
+            ));
+        }
+        let mut stale = self.host_stale(machine).await?;
+        if !stale {
+            // The host may pick it up yet: give it the grace from when the
+            // request was written, watching for its acknowledgement.
+            let waited = ((self.clock)() - requested_at).max(0) as u64;
+            let left = self
+                .host_grace
+                .saturating_sub(std::time::Duration::from_secs(waited));
+            let deadline = tokio::time::Instant::now() + left;
+            loop {
+                if self.acknowledged(table, holder, request_id).await? {
+                    // In the host's hands, unless it went stale since.
+                    stale = self.host_stale(machine).await?;
+                    if !stale {
+                        return Ok(false);
+                    }
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500).min(left)).await;
+            }
+        }
+        let now = (self.clock)();
+        // The grace has passed (waited out above): every unacknowledged
+        // request written before now qualifies.
+        let before = now.max(requested_at + 1);
+        self.client
+            .take_over_host_claim(table, request_id, &self.claimer, now, before, stale)
+            .await
+            .map_err(storage)
     }
 
     /// The machines this device can launch on directly.
@@ -231,19 +337,30 @@ impl Direct {
         Ok(true)
     }
 
-    /// Launches an agent request.
+    /// Launches an agent request, or takes it over from a `prism host` that
+    /// doesn't run it ([`Direct::take_over`]).
     pub async fn agent_request(&self, request_id: &str) -> Result<bool, String> {
-        let now = (self.clock)();
         let Some(req) = self
             .client
-            .claimable_agent_requests(i64::MAX)
+            .unfinished_agent_request(request_id)
             .await
             .map_err(storage)?
-            .into_iter()
-            .find(|r| r.request_id == request_id)
         else {
             return Ok(false);
         };
+        let holder = req.claimed_by.clone().unwrap_or_default();
+        let held_by_host = holder.starts_with(HOST_CLAIM_PREFIX);
+        if !held_by_host
+            && !self
+                .client
+                .claimable_agent_requests(i64::MAX)
+                .await
+                .map_err(storage)?
+                .iter()
+                .any(|r| r.request_id == request_id)
+        {
+            return Ok(false);
+        }
         // Picking the project asks the workers' text generation, which the
         // published config leaves out. Claimed here, the request would end
         // in that error, or, if the device never finished it, stay its own
@@ -255,12 +372,22 @@ impl Direct {
                 "picking the project needs the workers, so the request waits for them.".into(),
             );
         }
-        if !self
-            .client
-            .claim_agent_request(request_id, &self.claimer, now, self.stale_before(now))
-            .await
-            .map_err(storage)?
-        {
+        let claimed = if held_by_host {
+            self.take_over(
+                RequestTable::AgentRequests,
+                request_id,
+                &holder,
+                req.requested_at,
+            )
+            .await?
+        } else {
+            let now = (self.clock)();
+            self.client
+                .claim_agent_request(request_id, &self.claimer, now, self.stale_before(now))
+                .await
+                .map_err(storage)?
+        };
+        if !claimed {
             return Ok(false);
         }
         process_agent_request(
@@ -270,35 +397,51 @@ impl Direct {
             &self.pusher,
             &self.secrets,
             &self.claimer,
-            now,
+            (self.clock)(),
             &req,
         )
         .await?;
         Ok(true)
     }
 
-    /// Sends a follow-up, or stops an agent.
+    /// Sends a follow-up, or stops an agent; takes it over from a `prism
+    /// host` that doesn't ([`Direct::take_over`]).
     pub async fn agent_message(&self, request_id: &str) -> Result<bool, String> {
-        let now = (self.clock)();
         let Some(req) = self
             .client
-            .claimable_agent_messages(i64::MAX)
+            .unfinished_agent_message(request_id)
             .await
             .map_err(storage)?
-            .into_iter()
-            .find(|r| r.request_id == request_id)
         else {
             return Ok(false);
         };
-        if !self
-            .client
-            .claim_agent_message(request_id, &self.claimer, now, self.stale_before(now))
-            .await
-            .map_err(storage)?
-        {
+        let holder = req.claimed_by.clone().unwrap_or_default();
+        let claimed = if holder.starts_with(HOST_CLAIM_PREFIX) {
+            self.take_over(
+                RequestTable::AgentMessages,
+                request_id,
+                &holder,
+                req.requested_at,
+            )
+            .await?
+        } else {
+            let now = (self.clock)();
+            self.client
+                .claimable_agent_messages(i64::MAX)
+                .await
+                .map_err(storage)?
+                .iter()
+                .any(|r| r.request_id == request_id)
+                && self
+                    .client
+                    .claim_agent_message(request_id, &self.claimer, now, self.stale_before(now))
+                    .await
+                    .map_err(storage)?
+        };
+        if !claimed {
             return Ok(false);
         }
-        process_agent_message(&self.client, &self.hub, &self.claimer, now, &req).await?;
+        process_agent_message(&self.client, &self.hub, &self.claimer, (self.clock)(), &req).await?;
         Ok(true)
     }
 

@@ -220,10 +220,12 @@ prism-worker: rocky status: alerts [...], blockers [...]; replica 912 MiB
 ```
 
 What loses or holds back writes also gets a line of its own
-(`replica_trouble`): a committed write Rocky dropped on replay
-(`WriteDropped`), and a replica that lost a compaction race or waits to
+(`replica_trouble`): a committed write of this replica that Rocky dropped on
+replay (`WriteDropped`; an admin sees every node's drops, but each node
+reports its own), and a replica that lost a compaction race or waits to
 start again from a seal (`LostCompaction`, `SealRebootstrap`). A `prism
-host` reports the same as its machine check `prism-host-replica`.
+host` reports the same through its machine check `prism-host-replica`
+("prism host").
 
 Rocky reports these only through its status, and a replica that never
 sealed went unnoticed until its history passed a gigabyte and transactions
@@ -585,16 +587,24 @@ Without an invitation the worker opens or creates a database of its own
 invitation and without a joined replica it stops with an error, since a
 database of its own would sync with nobody.
 
-### Peer routes: a config value, not part of the provisioning
+### Peers: contacts, apart from the invitation
 
-A Rocky provisioning carries routes, but only the routes of the device that
-minted it: the root, which never runs. Rocky also pins the node a route
-leads to, and holds one route per transport kind (rocky-tcp is `tcp` for
-both `wss://` and `host:port`). So a provisioning can't name the workers.
-Peers are therefore a separate, public config value: one contact per worker,
-`wss://` for phones and Macs and in-cluster for workers. A contact is fixed by
-the worker's provisioning and address. Scaling out means provisioning the new
-pod and adding its contact to the lists.
+An invitation lets a device join, but names no one to sync with afterwards.
+Rocky syncs only with the peer contacts it lists (`PrismClient::add_peers`;
+a contact is `rocky://peer/...`, pinning the node it leads to and its
+address). The lists, by device:
+
+- **Workers**: `PRISM_WORKER_PEERS(_FILE)` on every start, the same list for
+  every pod. A pod that joins by itself registers its in-cluster contact with
+  pod 0 (`POST /v1/rocky/peers`), so scaling out needs no edit to the list.
+- **Dev hosts**: `PRISM_HOST_PEERS(_FILE)` seeds the first peers; after that
+  every host and every worker adds every registered host's contact itself
+  ("prism host").
+- **Phone and Macs**: the workers' `wss://` contacts (`rocky_peers`,
+  `rocky.peers`). They only dial, and the workers list them dial-only.
+
+A contact changes only with the device's node (a new replica) or its
+address.
 
 ### Not done yet
 
@@ -630,17 +640,22 @@ they time out. Before sealing worked, a replica's history passed a gigabyte.
   handles. Past that Rocky answers `Backpressure`: it refuses local commits
   and incoming sync until history is pruned.
 - **Pruning.** Only compaction prunes, and it runs only on admin and issuer
-  replicas.
+  replicas. On beta.15 Rocky compacts by itself only after member changes
+  (revocations, key epochs) and schema publications; Prism never asks it to.
 
 Every worker pod and every `prism host` is promoted to a trusted admin
-("Admin promotion"): each seals and compacts its own history, so no replica
-fills up while the cluster or a host is away.
+("Admin promotion"), so each seals its own history while the cluster or a
+host is away. A host never compacts on its own: it keeps the history a
+winning cluster seal can merge, and only watches its replica against the
+retention limit (`PRISM_HOST_COMPACT_PERCENT`, "prism host"). Partition
+tests (`worker/src/host.rs`) cover a host and pod 0 sealing apart, with and
+without pod 0 compacting: every write written on either side is on both
+after the merge, and a passing seal rebootstrap shows in the replicas'
+trouble until it clears.
 
-`docs/rocky-sealing-rollout.md` and `deploy/jobs/rocky-coordinate.yaml`
-describe the earlier coordinated setup and no longer apply: the
-`coordinate` command, the `/v1/rocky/trust`, `/v1/rocky/coordinate` and
-`/v1/rocky/seal` routes and the `PRISM_ROCKY_COORDINATOR_*` variables are
-gone.
+The earlier coordinated sealing (the `coordinate` command, the
+`/v1/rocky/trust`, `/v1/rocky/coordinate` and `/v1/rocky/seal` routes, the
+`PRISM_ROCKY_COORDINATOR_*` variables and its one-shot Job) is gone.
 
 ## Admin promotion
 
@@ -649,26 +664,36 @@ Rocky admin. Which members those are comes from their invitation labels,
 `prism-worker-*` and `prism-host-*` (`ADMIN_LABEL_PREFIXES`,
 `worker/src/admin.rs`). The phone and the Macs stay ordinary members.
 
-Making an admin takes the database's root key (the 24-word phrase in pod 0's
-`prism-root.key`), and only an admin device can ask Rocky to do it. The
-worker serves two admin routes for this (admin token only, like the other
-admin routes):
+Only members with a live (linked) device are promoted. A replaced pod or
+host (its PVC or data directory rebuilt) leaves a person with no device,
+and such admins are demoted again, so rebuilds don't fill Rocky's 32 admin
+places. The owner and the asking device's own person are never demoted.
+
+Making or ending an admin takes the database's root key (the 24-word phrase
+in pod 0's `prism-root.key`), and only an admin device can ask Rocky to do
+it. The worker serves two routes for this on its internal edge port (8081,
+`PRISM_WORKER_EDGE_BIND`), which no ingress exposes, so the root key never
+passes through prism.quickme.at. They take the admin token, derived from
+`PRISM_EVENT_KEY`; the root key is the real gate.
 
 | Route | Does |
 | --- | --- |
-| `GET /v1/rocky/admins` | `{self: {person, node, admin, owner}, pending}`: this worker's own standing, and (on an admin) the persons of the pods and hosts that aren't admins yet; `pending` is `null` on a worker that can't list the members. |
-| `POST /v1/rocky/admins` `{root, people?}` | Promotes `people` (hex person keys), or without them every pending pod and host. Answers `{promotions: [{person, outcome, error?}]}`, `outcome` being `promoted`, `alreadyAdmin`, `unknownPerson` or `refused` (with Rocky's `error`). One refusal doesn't stop the others. A text that isn't a root key phrase is `400`; a worker that isn't an admin answers `403` `not_admin`. |
+| `GET /v1/rocky/admins` | `{self: {person, node, admin, owner}, pending, stale}`: this worker's own standing, and (on an admin) the persons of the live pods and hosts that aren't admins yet and of the gone ones that still are; both are `null` on a worker that can't list the members. |
+| `POST /v1/rocky/admins` `{root, people?}` | Promotes `people` (hex person keys), or without them every pending pod and host, and then demotes every stale one. Answers `{promotions, demotions}`, each `[{person, outcome, error?}]`, `outcome` being `promoted`, `alreadyAdmin`, `demoted`, `notAdmin`, `unknownPerson` or `refused` (with Rocky's `error`). One refusal doesn't stop the others. A text that isn't a root key phrase is `400`; a worker that isn't an admin answers `403` `not_admin`. |
 
-`prism-worker make-admins <worker url> [person...]` calls the `POST` route.
-It reads the root key phrase from `PRISM_ROOT_FILE` and derives the admin
-token from `PRISM_EVENT_KEY(_FILE)`, prints the answer, and fails if the
-worker answers an error or refuses a promotion.
+`prism-worker make-admins <worker url> [person...]` calls the `POST` route
+(`http://<pod>:8081`). It reads the root key phrase from `PRISM_ROOT_FILE`
+and derives the admin token from `PRISM_EVENT_KEY(_FILE)`, prints the
+answer, and fails if the worker answers an error or refuses a promotion or
+demotion.
 
 `deploy/jobs/rocky-make-admins.yaml` runs it once against pod 0, with the
 root key from a short-lived Secret, `prism-rocky-root`. It is not part of
 `deploy/kustomization.yaml`, so Argo CD never runs it. Apply it by hand after
-a pod or a dev host joins (set the worker image digest first), then delete
-the Job and the Secret. Running it again changes nothing for those already
+a pod or a dev host joins, filling in the worker image digest; the file's
+header has the commands. The Secret is created owned by the Job, so
+Kubernetes deletes both ten minutes after the Job ends, whether it
+succeeded or not. Running it again changes nothing for those already
 promoted.
 
 The root key is never stored, logged or returned. The worker lends it to
@@ -686,14 +711,15 @@ place. Prism's replicated threads and requests carry the messages between
 the hosts and you, so the hosts keep working while the cluster is down, with
 no central service in between.
 
-`prism host` takes no arguments. The CLI has no Rocky in it, so it runs
-`prism-worker host` in its place (`PRISM_WORKER`, default `prism-worker` on
-`PATH`). Its settings are environment variables:
+`prism host` takes no arguments; `prism host check` prints the host's check
+("Its own health"). The CLI has no Rocky in it, so it runs `prism-worker
+host` in its place (`PRISM_WORKER`, default `prism-worker` on `PATH`). Its
+settings are environment variables:
 
 | Variable | Use |
 | --- | --- |
 | `PRISM_HOST_MACHINE` | Required: this machine, fleet's host name (a DNS label). |
-| `PRISM_HOST_ALIASES` | Other names requests may use for it, separated by commas or spaces. |
+| `PRISM_HOST_ALIASES` | Other names requests may use for it, separated by commas or spaces. `cluster`, `auto` and the machine's own name are refused at start; only aliases the workers' published config lists for this machine are registered (the others are logged and left out). |
 | `PRISM_HOST_DATA` | The replica's directory (default `./local/prism-host`). |
 | `PRISM_HOST_INVITATION(_FILE)` | The invitation for the first start, labelled `prism-host-<machine>` ("Enrollment from fleet"). |
 | `PRISM_HOST_PEERS(_FILE)` | Contacts to dial on every start, separated by whitespace: the workers' and other hosts'. |
@@ -703,6 +729,7 @@ no central service in between.
 | `PRISM_HOST_T3_ORIGIN` | This host's T3 (default `http://127.0.0.1:3773`). |
 | `PRISM_HOST_T3_TOKEN(_FILE)` | A full-access T3 MCP session: launches, follow-ups, stops, questions. |
 | `PRISM_HOST_T3_CLIENT_TOKEN(_FILE)`, `PRISM_HOST_T3_ENVIRONMENT` | A T3 client API session and its environment ID, for approvals. |
+| `PRISM_HOST_COMPACT_PERCENT`, `PRISM_HOST_RETENTION_BYTES`, `PRISM_HOST_RETENTION_HANDLES` | When the replica counts as under retention pressure: its files at 75% (default) of 64 MiB (default; 65,536 handles), Rocky's limits. |
 | `PRISM_ROCKY_STATUS_EVERY` | As for a worker ("Rocky's own status"). |
 
 ### The replica and the mesh
@@ -713,17 +740,23 @@ and without a joined replica it stops with an error. Its rocky-tcp listener
 is on the host's NetBird address.
 
 Every minute the host registers itself in the replicated `settings` table as
-`prism.host.<machine>`: its machine name, aliases, Rocky contact and node.
-The row is written only when it changed. Rocky syncs only with the peers it
-lists, so every host and every worker adds the contact of every registered
-host it hasn't added yet, once a minute. Only the first peers come from
+`prism.host.<machine>`: its machine name, aliases, Rocky contact and node,
+whether it runs requests (it has a T3 MCP session), when it first registered
+(`registeredAt`) and its heartbeat (`seenAt`). The row is written when it
+changed or when the heartbeat is a minute old, not on every tick. A host
+whose heartbeat is older than five minutes counts as gone. The leader
+forgets a host gone for a week (retired, renamed, a new data directory).
+Rocky syncs only with the peers it lists, so every host and every worker
+adds the contact of every registered host it hasn't added yet, once a
+minute. Only the first peers come from
 `PRISM_HOST_PEERS`; the hosts find each other through the replica, and the
 replicas keep syncing with each other while the cluster is unreachable.
 
 ### Requests for a host: `host:<machine>`
 
-A request addressed to a registered host is written already claimed as
-`host:<machine>`, with `claimed_at` set:
+A request addressed to a live registered host (one that runs requests and
+whose heartbeat is fresh) is written already claimed as `host:<machine>`,
+with `claimed_at` equal to `requested_at`:
 
 - a new agent whose target is the host's name or one of its aliases (any
   case, with or without `@`), unless its project is `auto`: picking the
@@ -731,42 +764,73 @@ A request addressed to a registered host is written already claimed as
   leader's;
 - a follow-up or stop for an agent whose T3 is a registered host.
 
-Neither the leader nor a device ever reclaims a `host:` claim, however old;
-they skip it as they skip `device:` (docs/direct-fix.md). Only that host runs
-the request, exactly once, whether the cluster is reachable or not. A request
-for a host that is down waits for it. A launch run again (its finish lost in
-a merge) returns the same thread, as T3 keys launches by the request.
-
 Every two seconds the host runs the requests it holds, oldest first: new
-agents, then follow-ups and stops. It runs them with the leader's code and
-the published config, with only its own T3 reachable, through its MCP
-session. Without `PRISM_HOST_T3_TOKEN` it runs none and logs that requests
-wait.
+agents, then follow-ups and stops. It acknowledges each as it picks it up
+(`claimed_at` moves past `requested_at`), then runs it with the leader's
+code and the published config, with only its own T3 reachable, through its
+MCP session. A host without `PRISM_HOST_T3_TOKEN` registers as running no
+requests, so nothing is claimed for it.
+
+The leader's ordinary claims skip `host:` as they skip `device:`. Three
+things take one over:
+
+- **The leader**, for a host whose heartbeat went stale (or that runs no
+  requests, or isn't registered): it releases the host's claims, and its
+  ordinary pass runs them through its own config.
+- **A device** that can't reach the workers, when the host hasn't
+  acknowledged the request within a minute (the device waits that long), or
+  at once when the host's heartbeat is stale (docs/direct-fix.md).
+- Whoever runs it launches into the same T3 with the same request-keyed
+  `clientRequestId`, so T3 starts one thread even when two of them ran it,
+  or when a host crashed between the launch and recording the finish.
+
+While requests have waited ten minutes for a live host, the leader keeps
+that machine's check `prism-host-requests` failing (warning); it resolves
+by itself once none do.
 
 ### While the cluster is away
 
-The host probes `<cluster>/health` every 15 seconds. The cluster counts as
-away after three failed probes in a row, and back at the first success.
+The host probes `<cluster>/health` every 15 seconds (`Handover` in
+`worker/src/host.rs`, the one place to change once the leader role moves off
+the cluster). The cluster counts as away after three failed probes in a row,
+and back after three answers in a row.
 
-While it is away, the host runs the leader's T3 scans for its own T3 only,
-every 30 seconds: approvals (with the client session), the agents'
-questions, and the agents whose T3 is this machine. It leaves other machines'
-agents alone. Once the cluster answers again, the leader scans and the host
-stops.
+From the moment the cluster is away, the host runs the leader's T3 scans for
+its own T3 only, every 30 seconds: approvals (with the client session), the
+agents' questions, the agents whose T3 is this machine, and the owner's
+answers to approvals and questions on its T3 (claimed as `host:<machine>`
+with the leader's guard; T3 takes each answer once). It leaves other
+machines' alone. It hands the scans back only once the cluster is back and
+the leader's heartbeat in the replica (`prism.leader`, written about once a
+minute by whichever replica leads) is newer than the moment the host took
+over.
 
-The cluster-only duties stay paused on a host: alert numbering,
-reconciliation, the machines catalogue and ntfy pushes. The host's pusher
-posts and records nothing, so the leader still posts what it finds
-unrecorded when it is back.
+Alert numbering, reconciliation and the machines catalogue stay the
+leader's. Only the leader posts to ntfy: the host's pusher writes each push
+it makes as a pending-push row in the replica (`prism.push.pending.<key>` in
+`settings`), with the cluster up or not. The leader posts each one once it
+sees it, if what it announces still holds (an approval or question still
+open, an agent not done, at most a day old), records its key so it never
+goes out twice, and drops the row. So "Agent started" for a host's launch
+arrives whether the cluster was up or came back later.
 
 ### Its own health: `prism-host-replica`
 
-Every minute the host reports its replica's trouble ("Rocky's own status")
-as its machine's check `prism-host-replica`, severity warning: failing while
-Rocky holds a dropped write, a lost compaction race or a pending seal
-rebootstrap, resolved once it doesn't. On start it logs whether it is a Rocky
-admin. A host that isn't can't seal or compact its own history; promote it
-("Admin promotion").
+Every minute the host checks its replica ("Rocky's own status") and keeps
+the result in `prism-host-check.json` in its data directory, never in the
+replica, which may be the one refusing writes. It fails while:
+
+- Rocky dropped a committed write of this replica (other nodes report their
+  own): for an hour after it was first reported, after which the host
+  acknowledges it in Rocky so its alert ends;
+- the replica lost a compaction race or waits for a seal rebootstrap;
+- the replica's files are under retention pressure.
+
+`prism host check` prints it and exits 1 while it fails, or when the host
+hasn't written it for five minutes. fleet runs it as the machine check
+`prism run prism-host-replica -- prism host check`. On start the host logs
+whether it is a Rocky admin. A host that isn't can't seal its own history;
+promote it ("Admin promotion").
 
 ## Network
 

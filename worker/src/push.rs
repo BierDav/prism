@@ -1,9 +1,17 @@
 //! The ntfy wake-up (Go's `push.go`). Only the leader posts. The phone wakes
 //! up, syncs over Rocky and shows the notification from its replica; the
 //! message is the same JSON the apps read today.
+//!
+//! A `prism host` runs the leader's code with a [`Pusher::deferred`]: each
+//! push it makes becomes a pending-push row in the replica
+//! ([`PrismClient::queue_push`]), which the leader delivers whenever it sees
+//! it ([`Pusher::deliver_pending`]), after checking that what it announces
+//! still holds.
 
 use crate::t3::Secrets;
-use rocky_prism::{Notification, PUSH_STALE_SECS, PrismClient, PrismError};
+use rocky_prism::{
+    Notification, PENDING_PUSH_MAX_AGE_SECS, PUSH_STALE_SECS, PrismClient, PrismError,
+};
 use serde_json::json;
 use std::time::Duration;
 
@@ -22,9 +30,9 @@ pub struct Pusher {
     topic: String,
     secrets: Secrets,
     http: reqwest::Client,
-    /// Posts and records nothing (a `prism host`): pushes are the cluster's
-    /// duty, and a key recorded here would keep the leader from posting it.
-    paused: bool,
+    /// Leaves each push for the leader instead of posting it (a `prism
+    /// host`): only the leader posts, and it re-checks each one first.
+    deferred: bool,
 }
 
 impl Pusher {
@@ -37,16 +45,18 @@ impl Pusher {
                 .timeout(Duration::from_secs(15))
                 .build()
                 .expect("reqwest client"),
-            paused: false,
+            deferred: false,
         }
     }
 
-    /// A pusher that posts and records nothing: what a `prism host` runs
-    /// the leader's code with. Push through ntfy pauses while the cluster
-    /// is away, and the leader still posts what it finds unrecorded.
-    pub fn paused(secrets: Secrets) -> Self {
+    /// A pusher that leaves every push for the leader as a pending-push row
+    /// ([`PrismClient::queue_push`]): what a `prism host` runs the leader's
+    /// code with, whether or not the cluster is up. Nothing is lost when the
+    /// host makes a transition the leader never sees as new, and nothing is
+    /// posted twice: the leader records each key it posts.
+    pub fn deferred(secrets: Secrets) -> Self {
         Self {
-            paused: true,
+            deferred: true,
             ..Self::new("", "", secrets)
         }
     }
@@ -84,10 +94,16 @@ impl Pusher {
         notifications: &[Notification],
         now: i64,
     ) -> Result<usize, PushError> {
-        if notifications.is_empty() || self.paused {
+        if notifications.is_empty() {
             return Ok(0);
         }
         let sent = client.pushed_keys().await?;
+        if self.deferred {
+            for n in notifications.iter().filter(|n| !sent.contains(&n.key)) {
+                client.queue_push(n, now).await?;
+            }
+            return Ok(0);
+        }
         let token = (self.secrets)("PRISM_PUSH_TOKEN");
         let mut posted = 0;
         for n in notifications {
@@ -104,4 +120,64 @@ impl Pusher {
         }
         Ok(posted)
     }
+}
+
+impl Pusher {
+    /// The leader delivers what hosts left ([`Pusher::deferred`]), oldest
+    /// first. Each is posted only if its key isn't recorded yet and what it
+    /// announces still holds ([`still_current`]); either way its key is
+    /// recorded (so it never goes out twice, and a stale one never goes
+    /// out) and its row forgotten. Returns how many it posted.
+    pub async fn deliver_pending(
+        &self,
+        client: &PrismClient,
+        now: i64,
+    ) -> Result<usize, PushError> {
+        let pending = client.pending_pushes().await?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let sent = client.pushed_keys().await?;
+        let token = (self.secrets)("PRISM_PUSH_TOKEN");
+        let mut posted = 0;
+        for n in &pending {
+            if !sent.contains(&n.key) {
+                if let Some(token) = token.as_deref()
+                    && !self.deferred
+                    && still_current(client, n, now).await?
+                {
+                    self.publish(token, n).await?;
+                    posted += 1;
+                }
+                client.record_push(&n.key, now).await?;
+            }
+            client.forget_pending_push(&n.key).await?;
+        }
+        Ok(posted)
+    }
+}
+
+/// Whether a pending push still announces something true at `now`: at most
+/// [`PENDING_PUSH_MAX_AGE_SECS`] old, and for a condition, the condition
+/// still holds: an approval or a question still open, an agent still
+/// running. Pushes of events that ended something (closed, finished) stay
+/// true.
+pub async fn still_current(
+    client: &PrismClient,
+    n: &Notification,
+    now: i64,
+) -> Result<bool, PrismError> {
+    if now - n.time > PENDING_PUSH_MAX_AGE_SECS {
+        return Ok(false);
+    }
+    let id = n.key.split_once(':').map(|(_, id)| id).unwrap_or_default();
+    Ok(match n.kind.as_str() {
+        "approval.pending" => client.get_open_approval(id).await?.is_some(),
+        "agent.question" => client.get_open_question(&n.question_id).await?.is_some(),
+        "agent.started" => client
+            .get_agent(&n.agent_id)
+            .await?
+            .is_some_and(|a| a.state != "done"),
+        _ => true,
+    })
 }

@@ -1214,7 +1214,7 @@ impl PrismClient {
         let claim = if project_id == crate::hosts::AUTO_PROJECT {
             None
         } else {
-            self.claim_for_target(target).await?
+            self.claim_for_target(target, now).await?
         };
         let _guard = self.alerts_lock.lock().await;
         // The same request ID (a device retrying) is written once.
@@ -1252,6 +1252,18 @@ impl PrismClient {
             params![stale_before],
         )
         .await
+    }
+
+    /// The unfinished agent request `request_id`, whoever holds it.
+    pub async fn unfinished_agent_request(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<AgentRequestRow>, PrismError> {
+        Ok(self
+            .agent_requests_where("done_at IS NULL AND request_id = ?", params![request_id])
+            .await?
+            .into_iter()
+            .next())
     }
 
     /// The unfinished agent requests `claim` holds (a host's, `crate::hosts`).
@@ -1373,7 +1385,7 @@ impl PrismClient {
     ) -> Result<(), PrismError> {
         // An agent on a `prism host` machine gets its follow-ups and stops
         // from that host only (`crate::hosts`).
-        let claim = self.claim_for_agent(agent_id).await?;
+        let claim = self.claim_for_agent(agent_id, now).await?;
         let _guard = self.alerts_lock.lock().await;
         // The same request ID (a device retrying) is written once.
         if self.request_exists("agent_messages", request_id).await? {
@@ -1408,6 +1420,18 @@ impl PrismClient {
             params![stale_before],
         )
         .await
+    }
+
+    /// The unfinished follow-up or stop `request_id`, whoever holds it.
+    pub async fn unfinished_agent_message(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<AgentMessageRow>, PrismError> {
+        Ok(self
+            .agent_messages_where("done_at IS NULL AND request_id = ?", params![request_id])
+            .await?
+            .into_iter()
+            .next())
     }
 
     /// The unfinished follow-ups and stops `claim` holds (a host's).

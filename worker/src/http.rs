@@ -195,10 +195,6 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/rocky/members", get(crate::admin::get_rocky_members))
         .route("/v1/rocky/unlink", post(crate::admin::post_rocky_unlink))
         .route(
-            "/v1/rocky/admins",
-            get(crate::admin::get_rocky_admins).post(crate::admin::post_rocky_admins),
-        )
-        .route(
             "/v1/rocky/link-requests",
             get(crate::admin::get_rocky_link_requests),
         )
