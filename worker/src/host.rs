@@ -132,6 +132,10 @@ const NETBIRD_WAIT: Duration = Duration::from_secs(5);
 /// NetBird's interface, whose address [`netbird_address`] prefers: `wt0` on
 /// Linux, `utun100` on macOS (NetBird's defaults; Tailscale also hands out
 /// addresses in 100.64.0.0/10, on `tailscale0` or another `utun`).
+/// Where NetBird uses another interface (a phone, a custom `utun`),
+/// [`NetbirdRoute::Interface`] never counts its route as up, so a no-route
+/// probe stays `Unknown` there: the safe side, an acknowledged request is
+/// then never taken over on it.
 #[cfg(target_os = "macos")]
 pub const NETBIRD_INTERFACE: &str = "utun100";
 #[cfg(not(target_os = "macos"))]
@@ -1984,7 +1988,17 @@ async fn forward_rocky(
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (mut local, _) = accepted?;
+                // A failed accept (an aborted handshake, too many open
+                // files) must not end the listener for good: log it and go
+                // on, pausing briefly so a lasting error can't spin.
+                let mut local = match accepted {
+                    Ok((local, _)) => local,
+                    Err(error) => {
+                        eprintln!("prism-worker: host: Rocky NetBird listener: accept failed: {error}");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                };
                 connections.spawn(async move {
                     if let Ok(mut rocky) = tokio::net::TcpStream::connect(upstream).await {
                         let _ = tokio::io::copy_bidirectional(&mut local, &mut rocky).await;
