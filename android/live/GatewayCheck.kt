@@ -1,6 +1,6 @@
 // The assistant harness (assistant/Harness.kt) against the real gateway on a
 // plain JVM: Koog's tool loop end to end, with the real weather tool (Open-
-// Meteo) and contacts and SMS tools that only record what they were asked.
+// Meteo) and contacts and Matrix tools that only record what they were asked.
 // Not part of `./kotlin test` (it needs the network and a key, and Koog's
 // -jvm artifacts, where the app has the -android ones); run it by hand:
 //
@@ -31,6 +31,7 @@ import kotlin.system.exitProcess
 import kotlinx.coroutines.runBlocking
 
 private val sent = ArrayList<Pair<String, String>>()
+private val edited = ArrayList<Pair<String, String>>()
 
 private val tools = listOf(
     object : AssistantTool(Tools.WEATHER, "Current weather and forecast for a place, or for where the phone is.",
@@ -48,13 +49,19 @@ private val tools = listOf(
             return ToolOutput(if (found.isEmpty()) "No contact matches \"$q\"." else found.joinToString("\n") { "${it.name}: ${it.number} (${it.label})" }, ContactsCard(found))
         }
     },
-    object : AssistantTool(Tools.SEND_SMS, "Send an SMS now (no confirmation). `to` is a number or a contact's name.",
-        required = listOf(stringParam("to", "Number or contact name"), stringParam("text", "The message"))) {
+    object : AssistantTool(Tools.MATRIX_SEND, "Send a Matrix message right away (no confirmation) to a room or person. Returns the event ID, which matrix_edit needs.",
+        required = listOf(stringParam("room", "The room's or person's name, or the room ID"), stringParam("text", "The message"))) {
         override suspend fun run(args: Args): ToolOutput {
-            val to = args.string("to")
             val text = args.string("text")
-            sent.add(to to text)
-            return ToolOutput("Sent to Anna Berger (+43 660 1234567). SMS can't be edited.", MessageCard(MessageCard.SMS, "Anna Berger", "+436601234567", text))
+            sent.add(args.string("room") to text)
+            return ToolOutput("Sent to Anna Berger (room !anna:q.at, event \$e1). It can be edited with matrix_edit.", MessageCard(MessageCard.MATRIX, "Anna Berger", "!anna:q.at", text, eventId = "\$e1"))
+        }
+    },
+    object : AssistantTool(Tools.MATRIX_EDIT, "Change the text of a Matrix message the owner sent.",
+        required = listOf(stringParam("room", "The room ID"), stringParam("event_id", "The message's event ID"), stringParam("text", "The whole new text"))) {
+        override suspend fun run(args: Args): ToolOutput {
+            edited.add(args.string("event_id") to args.string("text"))
+            return ToolOutput("Edited the message in Anna Berger to: ${args.string("text")}")
         }
     },
 )
@@ -64,7 +71,7 @@ fun main(): Unit = runBlocking {
     val harness = Harness(
         Gateway(System.getenv("ASSISTANT_URL") ?: "https://ai.quickme.at", key, System.getenv("ASSISTANT_MODEL") ?: "agy-pro/gemini-4-neon", "gateway-check"),
         tools,
-        systemPrompt = { SystemPrompt.build(SystemPrompt.Context("Tuesday, 24 November 2026, 18:15", "Europe/Vienna", "gateway-check")) },
+        systemPrompt = { SystemPrompt.build(SystemPrompt.Context("Tuesday, 24 November 2026, 18:15", "Europe/Vienna", "gateway-check", matrix = true)) },
     )
     var history: List<Message> = emptyList()
     val events = ArrayList<Event>()
@@ -80,10 +87,10 @@ fun main(): Unit = runBlocking {
     check(events.last() is Event.Answer, "an answer came after it")
 
     turn("Text Anna that I'll be there at 6")
-    check(sent.size == 1 && "6" in sent[0].second, "the SMS went out without asking: $sent")
+    check(sent.size == 1 && "6" in sent[0].second, "the message went out without asking: $sent")
 
     turn("Actually make it 7")
-    check(sent.size == 2 && "7" in sent[1].second, "a correction was sent (SMS can't be edited): $sent")
+    check(edited.size == 1 && "7" in edited[0].second && sent.size == 1, "the message was edited in place: $edited")
     check(history.size > 6, "the conversation kept its turns (${history.size} messages)")
     check(Harness.decode(Harness.encode(history)).size == history.size, "the conversation survives storage")
 

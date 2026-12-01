@@ -12,6 +12,7 @@ import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.ThreadCard
 import at.quickme.prism.assistant.core.ThreadListCard
 import at.quickme.prism.assistant.core.ThreadMessage
+import at.quickme.prism.assistant.core.Lookup
 import at.quickme.prism.assistant.core.ToolArgumentException
 import at.quickme.prism.assistant.core.Tools
 import java.text.DateFormat
@@ -230,6 +231,13 @@ internal fun matrixTools(matrix: MatrixClient): List<AssistantTool> = listOf(
             val room = matrix.room(args.string("room"))
             val text = args.string("text")
             val event = matrix.send(room.id, text)
+            // Google Messages has no edits: an SMS stays as sent.
+            if (Lookup.network(room).startsWith("Google Messages")) {
+                return ToolOutput(
+                    "Sent as an SMS to ${room.name} (room ${room.id}). An SMS can't be edited: send a correction as a new message.",
+                    MessageCard(MessageCard.MATRIX, room.name, room.id, text, at = System.currentTimeMillis()),
+                )
+            }
             return ToolOutput(
                 "Sent to ${room.name} (room ${room.id}, event $event). It can be edited with matrix_edit.",
                 MessageCard(MessageCard.MATRIX, room.name, room.id, text, eventId = event, at = System.currentTimeMillis()),
@@ -243,6 +251,9 @@ internal fun matrixTools(matrix: MatrixClient): List<AssistantTool> = listOf(
     ) {
         override suspend fun run(args: Args): ToolOutput {
             val room = matrix.room(args.string("room"))
+            if (Lookup.network(room).startsWith("Google Messages")) {
+                throw ToolArgumentException("${room.name} is an SMS chat (Google Messages), where a sent message can't be edited: send a correction as a new message")
+            }
             val event = args.string("event_id")
             val text = args.string("text")
             matrix.edit(room.id, event, text)
