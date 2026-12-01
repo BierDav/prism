@@ -106,13 +106,14 @@ impl Election {
         let mut ticker = tokio::time::interval(self.timing.every);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut local = Candidacy::default();
-        let mut led_before = false;
+        let mut led_epoch: Option<u64> = None;
         loop {
             let ready = *eligible.borrow_and_update() == crate::health::Eligibility::Ready;
             if ready {
                 if local.since.is_none() {
                     local.since = Some(Instant::now());
                     health.send_replace(local);
+                    ticker.reset_immediately();
                 }
             } else if local.since.is_some() {
                 local = Candidacy::default();
@@ -152,11 +153,11 @@ impl Election {
                             local.leading = false;
                             health.send_replace(local);
                         }
-                        if led_before {
+                        if led_epoch.is_some_and(|e| state.epoch > e) {
                             let _ = leader_idle.wait_for(|&idle| idle).await;
                             let now = chrono::Utc::now().timestamp();
                             match self.client.ack_mesh_idle(state.epoch, &self.own, now).await {
-                                Ok(_) => led_before = false,
+                                Ok(_) => led_epoch = None,
                                 Err(err) => eprintln!(
                                     "prism-worker: {} could not write mesh.idle ack for epoch {}: {err}",
                                     self.own, state.epoch
@@ -184,7 +185,7 @@ impl Election {
                         );
                         local.leading = want;
                         if want {
-                            led_before = true;
+                            led_epoch = Some(state.epoch);
                         }
                         health.send_replace(local);
                     }

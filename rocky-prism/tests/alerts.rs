@@ -185,22 +185,14 @@ async fn reconciliation_ends_alerts_alertmanager_forgot() {
             .expect("mark")
             .is_empty()
     );
-    // Losing coverage resets the absence grace period.
     assert!(
         c.reconcile_alerts(&none, false, 180, NOW + 400)
             .await
             .expect("untrusted")
             .is_empty()
     );
-    // Coverage returns: grace starts fresh now, so it does not end yet.
-    assert!(
-        c.reconcile_alerts(&none, true, 180, NOW + 400)
-            .await
-            .expect("restart grace")
-            .is_empty()
-    );
     assert_eq!(
-        c.reconcile_alerts(&none, true, 180, NOW + 600)
+        c.reconcile_alerts(&none, true, 180, NOW + 400)
             .await
             .expect("end")
             .len(),

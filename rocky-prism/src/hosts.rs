@@ -727,9 +727,9 @@ impl PrismClient {
     ) -> Result<MeshLeaderState, PrismError> {
         let current = self.mesh_leader_state().await?;
         let next_epoch = current.epoch.saturating_add(1);
-        self.set_setting(MESH_LEADER_SETTING, leader, now).await?;
         self.set_setting(MESH_EPOCH_SETTING, &next_epoch.to_string(), now)
             .await?;
+        self.set_setting(MESH_LEADER_SETTING, leader, now).await?;
         let idle = if force {
             let ack = MeshIdleAck {
                 epoch: next_epoch,

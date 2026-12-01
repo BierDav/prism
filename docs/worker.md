@@ -398,31 +398,10 @@ a subscription, even while it can't reach the workers.
 
 ### Alertmanager
 
-With `alertmanager_urls` (a list of distinct per-replica base URLs, validated
-against normalized duplicates; falls back to `alertmanager_url` when empty)
-configured, the leader polls every replica's
-`GET /api/v2/alerts?active=true&silenced=true&inhibited=true` and pairs it with
-that same replica's `GET /api/v2/status` uptime and `cluster.name` identity
-every 15 seconds. Active, unsilenced alerts are unioned across all answering
-replicas and may always **start** episodes; silenced or inhibited alerts keep
-existing open episodes open without opening new ones. Both webhook and pull
-canonicalize `startsAt` (UTC, millisecond precision) and keep an already-open
-episode even if Alertmanager repopulates it with a fresh `startsAt` across a
-restart. Numbering and pushing run on their own two-second timer.
-
-Pull may **end** episodes as `gone` only with **verified coverage**:
-`alertmanager_urls` lists at least two distinct per-replica URLs, every listed
-replica answered in the same round with a distinct non-empty `cluster.name`
-identity, each replica's `/api/v2/status` reports at least 30 minutes of
-uptime, and none lists the alert for the grace period (default 180 seconds).
-Any round where a replica fails, times out, or returns a malformed response
-(including a total failure) invalidates coverage and resets `missing_since` for
-every pending episode. While multi-replica pull is configured (`alertmanager_urls`
-has at least two URLs), webhook handlers ignore `resolved` notifications
-entirely and only open or refresh episodes; closing comes solely from the
-leader's pull. With a single/load-balanced URL, pull never ends episodes — the
-webhook does. Local host checks, Fork Kit, CI and subscription alerts keep
-their own resolution paths.
+Alerts still arrive via the `POST /alerts/cluster` webhook and reconcile against
+`alertmanager_url` as on `main`. Moving alerts out of Prism's leader logic onto
+the cluster's authenticated alerts API is tracked for a follow-up PR. Local host
+checks, Fork Kit, CI and subscription alerts keep their own resolution paths.
 
 ## HTTP on prism.quickme.at
 
@@ -1155,9 +1134,8 @@ and take over requests.
 
 | Host config | Values |
 | --- | --- |
-| `mesh_precedence` | Identical on pods and hosts. Start with workers first, then move david-server and the other hosts ahead of workers after they can lead. |
 | `quickme_refresher`, `quickme_url` | `david-server` for the rollout, with the QuickMe origin if different from the default. |
-| `alertmanager_url` | `https://alertmanager.quickme.at` on hosts. The worker's internal URL can stay in its config. |
+| `alertmanager_url` | Worker's internal Alertmanager URL (alerts move to the cluster alerts API in a follow-up). |
 | `push.url`, `push.topic` | `https://ntfy.quickme.at` and `prism-events` (defaults). |
 | `text_generation.url`, `text_generation.model` | `https://ai.quickme.at/v1` and the model for project selection. |
 | `metrics_url`, `usage_url`, `metrics_user` | The host-reachable ClickHouse HTTP endpoints and `telemetry_reader`. |

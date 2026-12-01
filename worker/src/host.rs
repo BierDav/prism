@@ -4012,18 +4012,11 @@ mod tests {
                     "/api/v2/alerts",
                     get({
                         let reconciles = Arc::clone(&reconciles);
-                        let starts_at = chrono::Utc::now().to_rfc3339();
                         move || {
                             let reconciles = Arc::clone(&reconciles);
-                            let starts_at = starts_at.clone();
                             async move {
                                 reconciles.fetch_add(1, Ordering::Relaxed);
-                                Json(json!([{
-                                    "labels": {"alertname": "SteadyAlert"},
-                                    "startsAt": starts_at,
-                                    "endsAt": (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339(),
-                                    "status": {"state": "active"},
-                                }]))
+                                Json(json!([]))
                             }
                         }
                     }),
@@ -4119,7 +4112,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(200);
         loop {
             let alerted = alert().await.is_some_and(|a| a.id > 0);
-            let pushed = ntfy.posts.lock().expect("posts").len() == 2;
+            let pushed = !ntfy.posts.lock().expect("posts").is_empty();
             let marked = pod0.host_down_since("david-mm").await.ok().flatten();
             if alerted && pushed && marked == Some(start - 7200) {
                 break;

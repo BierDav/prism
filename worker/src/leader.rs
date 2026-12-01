@@ -12,11 +12,11 @@ use crate::push::Pusher;
 use crate::t3::{Secrets, T3Hub};
 use chrono::Utc;
 use rocky_prism::{
-    ACTION_FIX, AlertActionOutcome, AlertActionView, AmAlert, Notification, PrismClient,
-    PrismError, check_action, label_fingerprint, parse_time,
+    ACTION_FIX, AlertActionOutcome, AlertActionView, Notification, PrismClient, PrismError,
+    check_action, label_fingerprint, parse_time,
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -396,133 +396,39 @@ impl LeaderWork {
         run_alert_action(&self.client, &self.t3, &self.pusher, &self.now, req).await
     }
 
-    /// Pulls alerts from every configured Alertmanager replica, pairs each
-    /// replica's `/api/v2/alerts` (active, silenced, and inhibited) with its
-    /// own `/api/v2/status` uptime and `cluster.name` identity, unions active
-    /// alerts to open new episodes and all present alerts to keep existing open
-    /// episodes open, and reconciles missing episodes only with verified
-    /// coverage across >=2 distinct replicas. Any failure invalidates coverage
-    /// and resets `missing_since`.
     pub async fn reconcile(&self) -> Result<(), String> {
-        let urls = self.cfg.alertmanager_urls();
-        if urls.is_empty() {
+        let base = self.cfg.alertmanager_url.trim_end_matches('/');
+        if base.is_empty() {
             return Ok(());
-        }
-        #[derive(Deserialize, Default)]
-        struct ClusterStatus {
-            #[serde(default)]
-            name: String,
         }
         #[derive(Deserialize)]
         struct Status {
             #[serde(default)]
             uptime: String,
-            #[serde(default)]
-            cluster: ClusterStatus,
-        }
-        #[derive(Deserialize, Default)]
-        struct AlertStatus {
-            #[serde(default)]
-            state: String,
         }
         #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
         struct Current {
+            #[serde(default)]
             labels: BTreeMap<String, String>,
-            #[serde(default)]
-            annotations: BTreeMap<String, String>,
-            starts_at: String,
-            #[serde(default)]
-            ends_at: String,
-            #[serde(default)]
-            status: AlertStatus,
         }
+        let status: Status = self
+            .get_json(&format!("{base}/api/v2/status"))
+            .await
+            .map_err(|err| format!("alertmanager status: {err}"))?;
+        let current: Vec<Current> = self
+            .get_json(&format!("{base}/api/v2/alerts"))
+            .await
+            .map_err(|err| format!("alertmanager alerts: {err}"))?;
+        let present: BTreeSet<String> = current
+            .iter()
+            .map(|a| label_fingerprint(&a.labels))
+            .collect();
         let now = (self.now)();
-        let mut active_union: BTreeMap<String, AmAlert> = BTreeMap::new();
-        let mut present_fingerprints: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::new();
-        let mut seen_identities: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::new();
-        let mut answered = 0usize;
-        let mut all_answered = true;
-        let mut all_trusted = true;
-        let mut all_distinct_identities = true;
-        let mut last_err = String::new();
-
-        for base in &urls {
-            let current: Vec<Current> = match self
-                .get_json(&format!(
-                    "{base}/api/v2/alerts?active=true&silenced=true&inhibited=true"
-                ))
-                .await
-            {
-                Ok(c) => c,
-                Err(err) => {
-                    eprintln!("prism-worker: alertmanager alerts ({base}): {err}");
-                    last_err = format!("alertmanager alerts ({base}): {err}");
-                    all_answered = false;
-                    continue;
-                }
-            };
-            let status: Status = match self.get_json(&format!("{base}/api/v2/status")).await {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("prism-worker: alertmanager status ({base}): {err}");
-                    last_err = format!("alertmanager status ({base}): {err}");
-                    all_answered = false;
-                    continue;
-                }
-            };
-            answered += 1;
-            let replica_trusted = parse_time(&status.uptime)
-                .is_some_and(|up| now - up >= self.cfg.reconcile_uptime_seconds);
-            if !replica_trusted {
-                all_trusted = false;
-            }
-            let identity = status.cluster.name.trim().to_string();
-            if identity.is_empty() || !seen_identities.insert(identity) {
-                all_distinct_identities = false;
-            }
-            for alert in current {
-                if alert.labels.is_empty() || parse_time(&alert.starts_at).is_none() {
-                    let _ = self.client.invalidate_alert_coverage().await;
-                    return Err(
-                        "Alertmanager returned an alert without labels or a valid startsAt".into(),
-                    );
-                }
-                let fp = label_fingerprint(&alert.labels);
-                present_fingerprints.insert(fp.clone());
-                let is_active = alert.status.state.is_empty()
-                    || alert.status.state.eq_ignore_ascii_case("active");
-                if is_active {
-                    active_union.entry(fp).or_insert_with(|| AmAlert {
-                        labels: Some(alert.labels),
-                        annotations: alert.annotations,
-                        starts_at: alert.starts_at,
-                        ends_at: alert.ends_at,
-                        status: "firing".into(),
-                    });
-                }
-            }
-        }
-        if answered == 0 {
-            let _ = self.client.invalidate_alert_coverage().await;
-            return Err(last_err);
-        }
-        let alerts: Vec<AmAlert> = active_union.into_values().collect();
-        // Pull may end episodes only when at least two distinct per-replica
-        // URLs are configured, every listed replica answered with trusted
-        // uptime and distinct `cluster.name` identity in this same round.
-        let trusted = urls.len() >= 2 && all_answered && all_trusted && all_distinct_identities;
+        let trusted = parse_time(&status.uptime)
+            .is_some_and(|up| now - up >= self.cfg.reconcile_uptime_seconds);
         let ended = self
             .client
-            .record_alert_snapshot(
-                &alerts,
-                &present_fingerprints,
-                trusted,
-                self.cfg.reconcile_grace_seconds,
-                now,
-            )
+            .reconcile_alerts(&present, trusted, self.cfg.reconcile_grace_seconds, now)
             .await
             .map_err(|e| e.to_string())?;
         for key in ended {
@@ -532,7 +438,7 @@ impl LeaderWork {
     }
 
     async fn lead_reconciliation(&self) {
-        if self.cfg.alertmanager_urls().is_empty() {
+        if self.cfg.alertmanager_url.trim().is_empty() {
             return;
         }
         let mut ticker = tokio::time::interval(RECONCILE_EVERY);
@@ -1478,455 +1384,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         leader.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn polling_and_webhooks_share_episodes_and_restarts_do_not_end_alerts() {
-        use axum::{Json, Router, extract::OriginalUri, routing::get};
-        use std::sync::Mutex;
-        let mut rig = rig().await;
-        let make_alert = |name| {
-            json!({
-                "labels": {"alertname": name, "severity": "critical"},
-                "annotations": {"summary": "test alert"},
-                "startsAt": "2026-11-21T10:00:00+00:00",
-                "endsAt": "2026-11-21T10:05:00Z",
-                "status": {"state": "active"},
-            })
-        };
-        let active = Arc::new(Mutex::new(vec![
-            make_alert("Pulled"),
-            make_alert("WebhookFirst"),
-        ]));
-        let uptime = Arc::new(Mutex::new("2026-11-01T00:00:00Z".to_string()));
-        let serve_am = |cluster_name: &'static str,
-                        uptime: Arc<Mutex<String>>,
-                        active: Arc<Mutex<Vec<Value>>>| async move {
-            serve(
-                Router::new()
-                    .route(
-                        "/api/v2/status",
-                        get({
-                            let uptime = Arc::clone(&uptime);
-                            move || async move {
-                                Json(json!({
-                                    "uptime": uptime.lock().unwrap().as_str(),
-                                    "cluster": {"name": cluster_name},
-                                }))
-                            }
-                        }),
-                    )
-                    .route(
-                        "/api/v2/alerts",
-                        get({
-                            let active = Arc::clone(&active);
-                            move |OriginalUri(uri): OriginalUri| async move {
-                                assert_eq!(
-                                    uri.query(),
-                                    Some("active=true&silenced=true&inhibited=true")
-                                );
-                                Json(active.lock().unwrap().clone())
-                            }
-                        }),
-                    ),
-            )
-            .await
-        };
-        let am1 = serve_am("am-0", Arc::clone(&uptime), Arc::clone(&active)).await;
-        let am2 = serve_am("am-1", Arc::clone(&uptime), Arc::clone(&active)).await;
-        Arc::make_mut(&mut rig.cfg).alertmanager_urls = vec![am1, am2];
-        let work = rig.work("prism-worker-0");
-        rig.fire("WebhookFirst").await;
-        work.reconcile().await.expect("initial pull");
-        work.tick_alerts().await.expect("number and push");
-        let alerts = rig
-            .client
-            .list_alerts(AlertFilter::Open)
-            .await
-            .expect("list");
-        assert_eq!(alerts.len(), 2);
-        assert!(alerts.iter().all(|a| a.id > 0));
-        assert_eq!(rig.posts().len(), 2);
-        async fn pulled_payload(client: &PrismClient) -> String {
-            client
-                .alert_rows()
-                .await
-                .expect("rows")
-                .into_iter()
-                .find(|row| row.alert().name() == "Pulled")
-                .expect("pulled episode")
-                .payload
-        }
-        let before = pulled_payload(&rig.client).await;
-        active.lock().unwrap()[0]["endsAt"] = json!("2026-11-21T10:10:00Z");
-        work.reconcile().await.expect("repeat pull");
-        assert_eq!(pulled_payload(&rig.client).await, before);
-        rig.fire("Pulled").await;
-        work.tick_alerts().await.expect("skip duplicate pushes");
-        assert_eq!(
-            rig.client
-                .list_alerts(AlertFilter::All)
-                .await
-                .expect("list")
-                .len(),
-            2
-        );
-        assert_eq!(rig.posts().len(), 2);
-
-        let previous = std::mem::take(&mut *active.lock().unwrap());
-        *uptime.lock().unwrap() = chrono::DateTime::from_timestamp(NOW, 0)
-            .unwrap()
-            .to_rfc3339();
-        work.reconcile().await.expect("mark missing during restart");
-        rig.clock.fetch_add(600, Ordering::SeqCst);
-        work.reconcile().await.expect("restart still untrusted");
-        assert_eq!(
-            rig.client
-                .list_alerts(AlertFilter::Open)
-                .await
-                .expect("open")
-                .len(),
-            2
-        );
-        let mut repopulated = previous.clone();
-        repopulated[0]["startsAt"] = json!("2026-11-21T10:06:00Z");
-        *active.lock().unwrap() = repopulated;
-        work.reconcile()
-            .await
-            .expect("untrusted restart repopulates");
-        assert_eq!(
-            rig.client
-                .list_alerts(AlertFilter::All)
-                .await
-                .expect("list")
-                .len(),
-            2,
-            "a repost during an Alertmanager restart keeps its existing open episode"
-        );
-        // Keep the new startsAt through the trust transition: once uptime
-        // recovers, the ongoing episode must NOT split into a new one.
-        rig.clock.fetch_add(3600, Ordering::SeqCst);
-        work.reconcile()
-            .await
-            .expect("trusted after restart keeps episode");
-        assert_eq!(
-            rig.client
-                .list_alerts(AlertFilter::All)
-                .await
-                .expect("list")
-                .len(),
-            2,
-            "recovering trust after a restart must not split an ongoing episode"
-        );
-        active.lock().unwrap().remove(0);
-        work.reconcile().await.expect("mark missing after expiry");
-        assert_eq!(
-            rig.client
-                .list_alerts(AlertFilter::Open)
-                .await
-                .expect("grace")
-                .len(),
-            2
-        );
-        rig.clock.fetch_add(600, Ordering::SeqCst);
-        work.reconcile().await.expect("end expired");
-        work.tick_alerts().await.expect("push the end");
-        let rows = rig
-            .client
-            .list_alerts(AlertFilter::All)
-            .await
-            .expect("list");
-        assert_eq!(
-            rows.iter().find(|r| r.name == "Pulled").unwrap().state,
-            "gone"
-        );
-        assert_eq!(
-            rows.iter()
-                .find(|r| r.name == "WebhookFirst")
-                .unwrap()
-                .state,
-            "open"
-        );
-        assert_eq!(rig.posts().len(), 3);
-    }
-
-    #[tokio::test]
-    async fn per_replica_alertmanager_unions_and_guards_resolution() {
-        use axum::{Json, Router, routing::get};
-        use std::sync::Mutex;
-        let mut rig = rig().await;
-        let a1 = Arc::new(Mutex::new(vec![json!({
-            "labels": {"alertname": "OnlyOnA", "severity": "warning"},
-            "annotations": {"summary": "from replica A"},
-            "startsAt": "2026-11-21T10:00:00.123Z",
-            "endsAt": "2026-11-21T10:05:00Z",
-            "status": {"state": "active"},
-        })]));
-        let a2 = Arc::new(Mutex::new(vec![json!({
-            "labels": {"alertname": "OnlyOnB", "severity": "warning"},
-            "annotations": {"summary": "from replica B"},
-            "startsAt": "2026-11-21T10:00:00.123987654+00:00",
-            "endsAt": "2026-11-21T10:05:00Z",
-            "status": {"state": "active"},
-        })]));
-        let up1 = Arc::new(Mutex::new("2026-11-01T00:00:00Z".to_string()));
-        let up2 = Arc::new(Mutex::new("2026-11-01T00:00:00Z".to_string()));
-        let make_am = |cluster_name: &'static str,
-                       alerts: Arc<Mutex<Vec<Value>>>,
-                       uptime: Arc<Mutex<String>>| {
-            Router::new()
-                .route(
-                    "/api/v2/status",
-                    get(move || async move {
-                        Json(json!({
-                            "uptime": uptime.lock().unwrap().as_str(),
-                            "cluster": {"name": cluster_name},
-                        }))
-                    }),
-                )
-                .route(
-                    "/api/v2/alerts",
-                    get(move || async move { Json(alerts.lock().unwrap().clone()) }),
-                )
-        };
-        let url1 = serve(make_am("am-0", Arc::clone(&a1), Arc::clone(&up1))).await;
-        let url2 = serve(make_am("am-1", Arc::clone(&a2), Arc::clone(&up2))).await;
-        Arc::make_mut(&mut rig.cfg).alertmanager_urls = vec![url1, url2];
-        let work = rig.work("prism-worker-0");
-        work.reconcile().await.expect("union pull");
-        let open = rig
-            .client
-            .list_alerts(AlertFilter::Open)
-            .await
-            .expect("open");
-        assert_eq!(open.len(), 2, "unions alerts from both replicas");
-
-        // Webhook with nanosecond precision for OnlyOnA must match the ms pull key.
-        let wh = json!({"status": "firing", "alerts": [{
-            "labels": {"alertname": "OnlyOnA", "severity": "warning"},
-            "annotations": {"summary": "from replica A"},
-            "startsAt": "2026-11-21T10:00:00.123456789+00:00",
-            "endsAt": "0001-01-01T00:00:00Z",
-        }]});
-        rig.client
-            .record_alert_webhook(wh.to_string().as_bytes(), NOW)
-            .await
-            .expect("webhook");
-        assert_eq!(
-            rig.client
-                .list_alerts(AlertFilter::All)
-                .await
-                .expect("all")
-                .len(),
-            2,
-            "canonical startsAt deduplicates pull (ms) and webhook (ns)"
-        );
-
-        // If replica 2 is untrusted (restarted) and alerts disappear, end nothing.
-        a1.lock().unwrap().clear();
-        a2.lock().unwrap().clear();
-        *up2.lock().unwrap() = chrono::DateTime::from_timestamp(NOW, 0)
-            .unwrap()
-            .to_rfc3339();
-        work.reconcile().await.expect("mark missing");
-        rig.clock.fetch_add(600, Ordering::SeqCst);
-        work.reconcile()
-            .await
-            .expect("untrusted replica blocks end");
-        assert_eq!(
-            rig.client
-                .list_alerts(AlertFilter::Open)
-                .await
-                .expect("open")
-                .len(),
-            2,
-            "an untrusted replica prevents ending any alert"
-        );
-
-        // Once both replicas are trusted, the absence grace period starts fresh
-        // (incomplete/untrusted polls never count toward grace) and ends after grace.
-        rig.clock.fetch_add(3600, Ordering::SeqCst);
-        work.reconcile().await.expect("all trusted -> mark missing");
-        assert_eq!(
-            rig.client
-                .list_alerts(AlertFilter::Open)
-                .await
-                .expect("open")
-                .len(),
-            2,
-            "grace period starts only once all replicas are trusted"
-        );
-        rig.clock.fetch_add(600, Ordering::SeqCst);
-        work.reconcile().await.expect("all trusted -> end");
-        assert_eq!(
-            rig.client
-                .list_alerts(AlertFilter::Open)
-                .await
-                .expect("open")
-                .len(),
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn alertmanager_findings_5_6_7_8() {
-        use axum::{Json, Router, http::StatusCode, routing::get};
-        use std::sync::Mutex;
-        let mut rig = rig().await;
-        let alerts = Arc::new(Mutex::new(vec![json!({
-            "labels": {"alertname": "DiskFull", "severity": "warning"},
-            "annotations": {"summary": "disk full"},
-            "startsAt": "2026-11-21T10:00:00Z",
-            "endsAt": "2026-11-21T10:05:00Z",
-            "status": {"state": "active"},
-        })]));
-        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let id2 = Arc::new(Mutex::new("am-1".to_string()));
-        let make_am = |id: Arc<Mutex<String>>,
-                       alerts: Arc<Mutex<Vec<Value>>>,
-                       fail: Arc<std::sync::atomic::AtomicBool>| {
-            Router::new()
-                .route(
-                    "/api/v2/status",
-                    get({
-                        let fail = Arc::clone(&fail);
-                        move || {
-                            let id = Arc::clone(&id);
-                            let fail = Arc::clone(&fail);
-                            async move {
-                                if fail.load(Ordering::SeqCst) {
-                                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
-                                }
-                                Ok(Json(json!({
-                                    "uptime": "2026-11-01T00:00:00Z",
-                                    "cluster": {"name": id.lock().unwrap().as_str()},
-                                })))
-                            }
-                        }
-                    }),
-                )
-                .route(
-                    "/api/v2/alerts",
-                    get({
-                        let fail = Arc::clone(&fail);
-                        move || {
-                            let alerts = Arc::clone(&alerts);
-                            let fail = Arc::clone(&fail);
-                            async move {
-                                if fail.load(Ordering::SeqCst) {
-                                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
-                                }
-                                Ok(Json(alerts.lock().unwrap().clone()))
-                            }
-                        }
-                    }),
-                )
-        };
-        let url1 = serve(make_am(
-            Arc::new(Mutex::new("am-0".into())),
-            Arc::clone(&alerts),
-            Arc::clone(&fail),
-        ))
-        .await;
-        let url2 = serve(make_am(
-            Arc::clone(&id2),
-            Arc::clone(&alerts),
-            Arc::clone(&fail),
-        ))
-        .await;
-        Arc::make_mut(&mut rig.cfg).alertmanager_urls = vec![url1, url2];
-        let work = rig.work("prism-worker-0");
-        work.reconcile().await.expect("open DiskFull");
-        assert_eq!(
-            rig.client
-                .list_alerts(AlertFilter::Open)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        // Finding 5: resolved webhook is ignored when multi-replica pull is configured.
-        let resolved_wh = json!({"status": "resolved", "alerts": [{
-            "labels": {"alertname": "DiskFull", "severity": "warning"},
-            "startsAt": "2026-11-21T10:00:00Z",
-        }]});
-        rig.client
-            .record_alert_webhook_with_options(resolved_wh.to_string().as_bytes(), NOW + 10, true)
-            .await
-            .expect("webhook ignored");
-        assert_eq!(
-            rig.client
-                .list_alerts(AlertFilter::Open)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        // Finding 8: silenced alert keeps existing open episode open without opening a new one.
-        *alerts.lock().unwrap() = vec![
-            json!({
-                "labels": {"alertname": "DiskFull", "severity": "warning"},
-                "startsAt": "2026-11-21T10:00:00Z",
-                "status": {"state": "suppressed"},
-            }),
-            json!({
-                "labels": {"alertname": "SilencedNew", "severity": "warning"},
-                "startsAt": "2026-11-21T10:01:00Z",
-                "status": {"state": "suppressed"},
-            }),
-        ];
-        work.reconcile().await.expect("silenced presence");
-        rig.clock.fetch_add(600, Ordering::SeqCst);
-        work.reconcile().await.expect("silenced stays open");
-        let open = rig.client.list_alerts(AlertFilter::Open).await.unwrap();
-        assert_eq!(open.len(), 1);
-        assert_eq!(open[0].name, "DiskFull");
-
-        // Finding 7: duplicate cluster.name prevents ending alerts.
-        alerts.lock().unwrap().clear();
-        *id2.lock().unwrap() = "am-0".into();
-        work.reconcile().await.expect("dup id 1");
-        rig.clock.fetch_add(600, Ordering::SeqCst);
-        work.reconcile().await.expect("dup id 2");
-        assert_eq!(
-            rig.client
-                .list_alerts(AlertFilter::Open)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        // Finding 6: total failure resets missing_since so grace restarts fresh.
-        *id2.lock().unwrap() = "am-1".into();
-        work.reconcile().await.expect("mark missing");
-        fail.store(true, Ordering::SeqCst);
-        assert!(work.reconcile().await.is_err());
-        fail.store(false, Ordering::SeqCst);
-        rig.clock.fetch_add(600, Ordering::SeqCst);
-        work.reconcile()
-            .await
-            .expect("grace restarted after total failure");
-        assert_eq!(
-            rig.client
-                .list_alerts(AlertFilter::Open)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        rig.clock.fetch_add(600, Ordering::SeqCst);
-        work.reconcile().await.expect("ends after fresh grace");
-        assert_eq!(
-            rig.client
-                .list_alerts(AlertFilter::Open)
-                .await
-                .unwrap()
-                .len(),
-            0
-        );
     }
 
     /// The workers are gone: the phone runs its own requests in T3 with its

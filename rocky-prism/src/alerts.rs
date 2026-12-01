@@ -214,22 +214,6 @@ fn parse_time_nanos(value: &str) -> Option<i128> {
     Some(t.timestamp() as i128 * 1_000_000_000 + t.timestamp_subsec_nanos() as i128)
 }
 
-/// Canonicalizes an Alertmanager `startsAt` timestamp to UTC with millisecond
-/// precision in one RFC 3339 spelling (`YYYY-MM-DDTHH:MM:SS.mmmZ`), so pull
-/// (which emits milliseconds) and webhooks (which keep finer precision or
-/// different offsets) derive identical episode keys even before syncing.
-pub fn canonical_starts_at(value: &str) -> String {
-    let trimmed = value.trim();
-    let Ok(t) = DateTime::parse_from_rfc3339(trimmed) else {
-        return trimmed.to_owned();
-    };
-    if t.year() < 2000 {
-        return trimmed.to_owned();
-    }
-    t.with_timezone(&chrono::Utc)
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
-
 /// `#42`, or "" for an unnumbered episode.
 pub fn alert_id(number: i64) -> String {
     if number <= 0 {
@@ -708,10 +692,6 @@ impl AlertRow {
         v
     }
 
-    fn same_episode(&self, start: &str) -> bool {
-        self.episode == start || canonical_starts_at(&self.episode) == canonical_starts_at(start)
-    }
-
     /// The earliest trustworthy start of the episode, in nanoseconds: its
     /// start, bounded by when it was received.
     fn episode_ref(&self) -> Option<i128> {
@@ -911,19 +891,6 @@ impl PrismClient {
         body: &[u8],
         now: i64,
     ) -> Result<(), AlertWebhookError> {
-        self.record_alert_webhook_with_options(body, now, false)
-            .await
-    }
-
-    /// Like [`PrismClient::record_alert_webhook`], but when `ignore_resolved`
-    /// is true (multi-replica Alertmanager pull is configured), `resolved`
-    /// notifications are ignored so closing comes only from the leader's pull.
-    pub async fn record_alert_webhook_with_options(
-        &self,
-        body: &[u8],
-        now: i64,
-        ignore_resolved: bool,
-    ) -> Result<(), AlertWebhookError> {
         #[derive(Deserialize)]
         struct Payload<'a> {
             #[serde(default, deserialize_with = "nullable")]
@@ -964,100 +931,19 @@ impl PrismClient {
             let row = self.current_alert(&fingerprint).await?;
             match status.as_str() {
                 "resolved" => {
-                    if ignore_resolved {
-                        continue;
-                    }
-                    let still_in_trusted_union = self
-                        .trusted_alert_union
-                        .read()
-                        .expect("trusted_alert_union")
-                        .as_ref()
-                        .is_some_and(|set| set.contains(&fingerprint));
-                    if !still_in_trusted_union
-                        && let Some(row) = row
+                    if let Some(row) = row
                         && row.is_open()
                         && row.resolution_applies(&alert)
                     {
                         self.end_alert(&row.key, ALERT_RESOLVED, now).await?;
                     }
                 }
-                "firing" => {
-                    if row.as_ref().is_some_and(|row| {
-                        // Keep an already-open episode even if Alertmanager
-                        // repopulates with a fresh start time across a restart
-                        // (same continuity rule as pull).
-                        row.is_open() && !row.same_episode(&alert.starts_at)
-                    }) {
-                        continue;
-                    }
-                    self.fire(&fingerprint, row, &alert, &raw, now).await?;
-                }
+                "firing" => self.fire(&fingerprint, row, &alert, &raw, now).await?,
                 _ => {
                     return Err(AlertWebhookError::Invalid(
                         "alert status must be firing or resolved",
                     ));
                 }
-            }
-        }
-        Ok(())
-    }
-
-    /// Records a snapshot of Alertmanager alerts: `active` alerts (active and
-    /// unsilenced) may open new episodes, while `present_fingerprints` (active,
-    /// silenced, and inhibited fingerprints) keeps existing open episodes from
-    /// being marked missing.
-    pub async fn record_alert_snapshot(
-        &self,
-        active: &[AmAlert],
-        present_fingerprints: &BTreeSet<String>,
-        trusted: bool,
-        grace_secs: i64,
-        now: i64,
-    ) -> Result<Vec<String>, PrismError> {
-        let _guard = self.alerts_lock.lock().await;
-        let mut present = present_fingerprints.clone();
-        for alert in active {
-            if alert.is_host_event() || alert.is_worker_episode() {
-                continue;
-            }
-            let labels = alert
-                .labels
-                .as_ref()
-                .ok_or_else(|| storage_err("missing labels"))?;
-            let fingerprint = label_fingerprint(labels);
-            present.insert(fingerprint.clone());
-            let row = self.current_alert(&fingerprint).await?;
-            if row.as_ref().is_some_and(|row| {
-                // Keep an already-open episode even if Alertmanager repopulates
-                // with a fresh start time across a restart and stays active after
-                // uptime recovers.
-                row.is_open() || (row.same_episode(&alert.starts_at) && row.state != ALERT_GONE)
-            }) {
-                continue;
-            }
-            let raw = serde_json::to_string(alert).map_err(storage_err)?;
-            self.fire(&fingerprint, row, alert, &raw, now).await?;
-        }
-        *self
-            .trusted_alert_union
-            .write()
-            .expect("trusted_alert_union") = if trusted { Some(present.clone()) } else { None };
-        self.reconcile_alerts_locked(&present, trusted, grace_secs, now)
-            .await
-    }
-
-    /// Invalidates Alertmanager coverage and resets `missing_since` on every
-    /// open episode (called when any replica fails, times out, or returns a
-    /// malformed response, including a total failure).
-    pub async fn invalidate_alert_coverage(&self) -> Result<(), PrismError> {
-        let _guard = self.alerts_lock.lock().await;
-        *self
-            .trusted_alert_union
-            .write()
-            .expect("trusted_alert_union") = None;
-        for row in self.alert_rows().await? {
-            if row.is_open() && row.missing_since != 0 {
-                self.set_alert_missing(&row.key, 0).await?;
             }
         }
         Ok(())
@@ -1204,20 +1090,21 @@ impl PrismClient {
         raw: &str,
         now: i64,
     ) -> Result<(), PrismError> {
-        let episode = canonical_starts_at(&alert.starts_at);
+        let episode = alert.starts_at.as_str();
         if let Some(row) = &row {
-            let same_episode = row.same_episode(&episode);
-            if !same_episode
+            if row.episode != episode
                 && let (Some(reference), Some(start)) =
-                    (row.episode_ref(), parse_time_nanos(&episode))
+                    (row.episode_ref(), parse_time_nanos(episode))
                 && start < reference
             {
                 return Ok(()); // A delayed retry of an older episode.
             }
-            if same_episode && (row.state == ALERT_RESOLVED || row.state == ALERT_DISMISSED) {
+            if row.episode == episode
+                && (row.state == ALERT_RESOLVED || row.state == ALERT_DISMISSED)
+            {
                 return Ok(()); // A firing retry must not resurrect an ended episode.
             }
-            if same_episode && row.state != ALERT_GONE {
+            if row.episode == episode && row.state != ALERT_GONE {
                 if row.payload == raw && row.missing_since == 0 {
                     return Ok(());
                 }
@@ -1227,14 +1114,11 @@ impl PrismClient {
                 self.end_alert(&row.key, ALERT_RESOLVED, now).await?;
             }
         }
-        let existing_key = row
-            .as_ref()
-            .filter(|r| r.same_episode(&episode))
-            .map(|r| r.key.clone());
-        let is_same_key = existing_key.is_some();
-        let key = existing_key.unwrap_or_else(|| alert_key(fingerprint, &episode));
+        let key = alert_key(fingerprint, episode);
         let fields = AlertFields::of(alert);
+        let is_same_key = row.as_ref().is_some_and(|r| r.key == key);
         let fingerprint = fingerprint.to_owned();
+        let episode = episode.to_owned();
         let raw = raw.to_owned();
         self.db
             .write(async move |tx| {
@@ -1525,17 +1409,6 @@ impl PrismClient {
         now: i64,
     ) -> Result<Vec<String>, PrismError> {
         let _guard = self.alerts_lock.lock().await;
-        self.reconcile_alerts_locked(present, trusted, grace_secs, now)
-            .await
-    }
-
-    async fn reconcile_alerts_locked(
-        &self,
-        present: &BTreeSet<String>,
-        trusted: bool,
-        grace_secs: i64,
-        now: i64,
-    ) -> Result<Vec<String>, PrismError> {
         let mut ended = Vec::new();
         for row in self.alert_rows().await? {
             if !row.is_open() || row.alert().is_host_event() || row.alert().is_worker_episode() {
@@ -1547,19 +1420,12 @@ impl PrismClient {
                 }
                 continue;
             }
-            if !trusted {
-                // Coverage is incomplete or untrusted: reset any in-progress
-                // absence grace period and never start one.
-                if row.missing_since != 0 {
-                    self.set_alert_missing(&row.key, 0).await?;
-                }
-                continue;
-            }
             if row.missing_since == 0 {
                 self.set_alert_missing(&row.key, now).await?;
                 continue;
             }
-            if now - row.missing_since < grace_secs
+            if !trusted
+                || now - row.missing_since < grace_secs
                 || (row.received_at > 0 && now - row.received_at < grace_secs)
             {
                 continue;

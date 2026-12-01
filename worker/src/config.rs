@@ -142,14 +142,6 @@ pub struct Config {
     pub t3_workspace: String,
     #[serde(default)]
     pub alertmanager_url: String,
-    /// Per-replica Alertmanager base URLs. When at least two distinct
-    /// per-replica URLs are listed, every replica is polled and its
-    /// `/api/v2/alerts` is paired with its own `/api/v2/status` uptime and
-    /// `cluster.name` identity; pull may end episodes only with verified
-    /// coverage across all replicas. Falls back to `alertmanager_url` when
-    /// empty (start-only).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub alertmanager_urls: Vec<String>,
     /// Only this node refreshes QuickMe, independently of leadership.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub quickme_refresher: String,
@@ -287,23 +279,6 @@ impl Config {
         }
     }
 
-    pub fn alertmanager_urls(&self) -> Vec<&str> {
-        if !self.alertmanager_urls.is_empty() {
-            self.alertmanager_urls
-                .iter()
-                .map(|u| u.trim().trim_end_matches('/'))
-                .filter(|u| !u.is_empty())
-                .collect()
-        } else {
-            let single = self.alertmanager_url.trim().trim_end_matches('/');
-            if single.is_empty() {
-                Vec::new()
-            } else {
-                vec![single]
-            }
-        }
-    }
-
     pub fn refreshes_quickme(&self, node: &str) -> bool {
         if self.quickme_refresher.is_empty() {
             node == WORKER_NAMES[0]
@@ -313,33 +288,6 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), String> {
-        let mut seen_am = std::collections::BTreeSet::new();
-        for raw in &self.alertmanager_urls {
-            let Ok(url) = url::Url::parse(raw.trim()) else {
-                return Err(
-                    "alertmanager_urls must contain HTTP(S) URLs without credentials".into(),
-                );
-            };
-            if !matches!(url.scheme(), "http" | "https")
-                || url.host().is_none()
-                || !url.username().is_empty()
-                || url.password().is_some()
-            {
-                return Err(
-                    "alertmanager_urls must contain HTTP(S) URLs without credentials".into(),
-                );
-            }
-            let normalized = format!(
-                "{}://{}:{}{}",
-                url.scheme().to_ascii_lowercase(),
-                url.host_str().unwrap_or_default().to_ascii_lowercase(),
-                url.port_or_known_default().unwrap_or(0),
-                url.path().trim_end_matches('/'),
-            );
-            if !seen_am.insert(normalized) {
-                return Err("alertmanager_urls must not contain duplicate URLs".into());
-            }
-        }
         if !self.quickme_refresher.is_empty() && !is_valid_machine_name(&self.quickme_refresher) {
             return Err("quickme_refresher must be a node name".into());
         }
@@ -492,7 +440,6 @@ mod tests {
             r#"{"machines": {"a": {"aliases": ["cluster"]}}}"#,
             r#"{"cluster_machine": "nope"}"#,
             r#"{"machines": {"a": {"via": "a"}}}"#,
-            r#"{"alertmanager_urls": ["http://AM-0:9093/", "http://am-0:9093"]}"#,
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }

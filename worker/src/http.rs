@@ -347,10 +347,9 @@ async fn alerts_cluster(
     if length == 0 || length > MAX_WEBHOOK_BYTES || body.len() > MAX_WEBHOOK_BYTES {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
-    let ignore_resolved = state.cfg.alertmanager_urls().len() >= 2;
     match state
         .client
-        .record_alert_webhook_with_options(&body, (state.now_fn)(), ignore_resolved)
+        .record_alert_webhook(&body, (state.now_fn)())
         .await
     {
         Ok(()) => StatusCode::OK.into_response(),

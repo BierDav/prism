@@ -105,11 +105,6 @@ pub struct PrismClient {
     /// ([`crate::hosts::HostLiveness`]): kept in memory only, since every
     /// replicated write costs every replica, phones included.
     pub(crate) liveness: std::sync::Mutex<crate::hosts::HostLiveness>,
-    /// Latest verified-coverage Alertmanager active fingerprint union (when
-    /// polling >=2 per-replica URLs and every replica answered with trusted
-    /// uptime). In verified-coverage mode, a resolved webhook only ends an
-    /// episode if the trusted union does not list it.
-    pub(crate) trusted_alert_union: std::sync::RwLock<Option<BTreeSet<String>>>,
 }
 
 impl PrismClient {
@@ -244,7 +239,6 @@ impl PrismClient {
             assistant_lock: tokio::sync::Mutex::new(()),
             publications_lock: tokio::sync::Mutex::new(()),
             liveness: std::sync::Mutex::default(),
-            trusted_alert_union: std::sync::RwLock::new(None),
         }
     }
 
