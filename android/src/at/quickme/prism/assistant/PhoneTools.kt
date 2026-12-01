@@ -308,7 +308,7 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
                     return ToolOutput("Added $name to Google Contacts [contact ${GooglePeople.id(made)}].")
                 }
                 // A change goes to the contact meant exactly: its ID, or its whole name or nickname.
-                val id = if (Regex("^c[0-9a-zA-Z]+$").matches(target)) target else {
+                val id = if (GooglePeople.isId(target)) target else {
                     val found = contacts.exactly(target, PhoneIndex.peopleNow(c))
                     found.singleOrNull()?.resource ?: throw ToolArgumentException(
                         if (found.isEmpty()) "No contact is called exactly \"$target\": find it with find_contacts and give its ID."

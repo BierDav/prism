@@ -70,6 +70,12 @@ internal fun googlePeopleChecks() {
     val gone = GooglePeople.change(first, removePhone = "0660 1234567", removeEmail = "ALEX@example.com")
     check(gone?.fields == "phoneNumbers,emailAddresses" && gone.body["phoneNumbers"]!!.jsonArray.isEmpty() && gone.body["emailAddresses"]!!.jsonArray.isEmpty(), "removing the last number and address sends them empty: ${gone?.body}")
     check(GooglePeople.change(first, removePhone = "+43 1 999") == null, "removing a number it hasn't: nothing")
+    val two = Json.parseToJsonElement("""{"etag": "e", "phoneNumbers": [{"value": "+1 212 555 0100"}, {"value": "+1 312 555 0100"}]}""").jsonObject
+    val one = GooglePeople.change(two, removePhone = "+1 212 555 0100")?.body?.get("phoneNumbers")?.jsonArray?.map { it.jsonObject["value"]!!.jsonPrimitive.content }
+    check(one == listOf("+1 312 555 0100"), "removing a number keeps another with the same last digits: $one")
+    check(GooglePeople.sameNumber("+43 (0)660 1234567", "0660 1234567") && !GooglePeople.sameNumber("+43 660 1234567", "+43 660 12345678"), "whole numbers")
+    check(GooglePeople.isId("c123") && !GooglePeople.isId("coach") && !GooglePeople.isId("c"), "a contact's ID, not a nickname")
+    check("sources=READ_SOURCE_TYPE_CONTACT" in GooglePeople.connectionsUrl(null), "contacts only, not the profiles")
 
     check(failed == 0, "google people: all passed")
     if (failed > 0) error("$failed google people checks failed")

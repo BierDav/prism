@@ -40,7 +40,13 @@ internal object GoogleContacts {
     fun kept(c: Context): Pair<List<JsonObject>, Long>? =
         file(c).takeIf { it.exists() }?.let { f -> runCatching { GooglePeople.decode(f.readText()) }.getOrNull() }
 
-    /** Reads every contact from Google and keeps them. */
+    /** Keeps [all] in the file, as read at [at]. */
+    fun keep(c: Context, all: List<JsonObject>, at: Long) {
+        runCatching { file(c).writeText(GooglePeople.encode(all, at)) }
+            .onFailure { Log.w(TAG, "contacts not kept (${it.javaClass.simpleName})") }
+    }
+
+    /** Reads every contact from Google (the caller keeps them). */
     suspend fun read(c: Context): List<JsonObject> {
         val h = headers(c)
         val all = ArrayList<JsonObject>()
@@ -55,21 +61,19 @@ internal object GoogleContacts {
             all += people
             page = next
         } while (page != null && all.size < 50_000)
-        runCatching { file(c).writeText(GooglePeople.encode(all, System.currentTimeMillis())) }
-            .onFailure { Log.w(TAG, "contacts not kept (${it.javaClass.simpleName})") }
         return all
     }
 
     /** One contact as Google has it now (with its etag). */
     suspend fun get(c: Context, id: String): JsonObject = try {
-        Json.parseToJsonElement(Http.get("${GooglePeople.BASE}/people/$id?personFields=${GooglePeople.FIELDS}&sources=READ_SOURCE_TYPE_CONTACT", headers(c))).jsonObject
+        Json.parseToJsonElement(Http.get("${GooglePeople.BASE}/people/$id?personFields=${GooglePeople.FIELDS}&${GooglePeople.CONTACT_ONLY}", headers(c))).jsonObject
     } catch (e: HttpException) {
         throw said(e)
     }
 
     suspend fun create(c: Context, body: JsonObject): JsonObject = try {
         Json.parseToJsonElement(
-            Http.request("POST", "${GooglePeople.BASE}/people:createContact?personFields=${GooglePeople.FIELDS}", body.toString(), headers(c)),
+            Http.request("POST", "${GooglePeople.BASE}/people:createContact?personFields=${GooglePeople.FIELDS}&${GooglePeople.CONTACT_ONLY}", body.toString(), headers(c)),
         ).jsonObject
     } catch (e: HttpException) {
         throw said(e)
@@ -80,7 +84,7 @@ internal object GoogleContacts {
         Json.parseToJsonElement(
             Http.request(
                 "POST",
-                "${GooglePeople.BASE}/people/$id:updateContact?updatePersonFields=${change.fields}&personFields=${GooglePeople.FIELDS}",
+                "${GooglePeople.BASE}/people/$id:updateContact?updatePersonFields=${change.fields}&personFields=${GooglePeople.FIELDS}&${GooglePeople.CONTACT_ONLY}",
                 change.body.toString(),
                 headers(c) + ("X-HTTP-Method-Override" to "PATCH"),
             ),

@@ -25,9 +25,12 @@ object GooglePeople {
     /** What the assistant reads of a contact. */
     const val FIELDS = "names,nicknames,phoneNumbers,emailAddresses,memberships,metadata"
 
+    /** Contacts only: not what the linked Google profiles say of them. */
+    const val CONTACT_ONLY = "sources=READ_SOURCE_TYPE_CONTACT"
+
     /** The URL of one page of the owner's contacts. */
     fun connectionsUrl(pageToken: String?): String =
-        "$BASE/people/me/connections?personFields=$FIELDS&pageSize=1000" +
+        "$BASE/people/me/connections?personFields=$FIELDS&$CONTACT_ONLY&pageSize=1000" +
             (pageToken?.let { "&pageToken=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: "")
 
     /** One page: its contacts as the API gave them, and the next page's token. */
@@ -39,6 +42,27 @@ object GooglePeople {
 
     private fun JsonObject.list(key: String): List<JsonObject> = (this[key] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
     private fun JsonObject.str(key: String): String = (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
+
+    /** Whether [s] is a contact's ID ("c" and digits), not a name or nickname ("coach"). */
+    fun isId(s: String): Boolean = Regex("^c[0-9]+$").matches(s.trim())
+
+    /** The owner's country, for numbers written without one ("0660 …"). */
+    private const val HOME_COUNTRY = "43"
+
+    /** [number]'s digits with its country code: "+43 660 1", "0043 660 1", "+43 (0)660 1" and "0660 1" are all "436601". */
+    fun international(number: String): String {
+        val t = number.trim().replace("(0)", "")
+        val d = t.filter { it.isDigit() }
+        return when {
+            t.startsWith("+") -> d
+            d.startsWith("00") -> d.drop(2)
+            d.startsWith("0") -> HOME_COUNTRY + d.drop(1)
+            else -> d
+        }
+    }
+
+    /** Whether [a] and [b] are the same whole number (not merely the same last digits). */
+    fun sameNumber(a: String, b: String): Boolean = international(a).let { it.isNotEmpty() && it == international(b) }
 
     /** A contact's ID: its resource name without "people/". */
     fun id(p: JsonObject): String = p.str("resourceName").removePrefix("people/")
@@ -125,7 +149,9 @@ object GooglePeople {
         if (changed) body["nicknames"] = JsonArray(nicks)
         // Numbers and addresses: removed, then added; the field goes in whole (empty too) when it changed.
         var numbers = values("phoneNumbers")
-        removePhone?.trim()?.takeIf { it.isNotEmpty() }?.let { gone -> numbers = numbers.filterNot { PhoneNumbers.same(it.str("value"), gone) } }
+        removePhone?.trim()?.takeIf { it.isNotEmpty() }?.let { gone ->
+            numbers = numbers.filterNot { sameNumber(it.str("canonicalForm").ifEmpty { it.str("value") }, gone) }
+        }
         addPhone?.trim()?.takeIf { it.isNotEmpty() }?.let { phone ->
             if (numbers.none { PhoneNumbers.same(it.str("value"), phone) }) numbers = numbers + buildJsonObject { put("value", phone) }
         }

@@ -176,17 +176,24 @@ internal object PhoneIndex {
     /** The owner's Google Contacts, starred ones first (GoogleContacts.kt), read now and kept. */
     private suspend fun readPeople(c: Context): List<Lookup.Person> {
         val started = System.currentTimeMillis()
-        val list = GooglePeople.people(GoogleContacts.read(c))
-        // Older than a change made meanwhile: kept, but read again at the next refresh.
-        people = list to if (changedAt >= started) 0L else System.currentTimeMillis()
+        val raw = GoogleContacts.read(c)
+        val list = GooglePeople.people(raw)
         Log.i(TAG, "${list.size} Google contacts read in ${System.currentTimeMillis() - started}ms")
+        // Begun before a change the assistant made: older than what is kept, so neither
+        // kept nor written; the next refresh reads again (peopleChanged left it due).
+        if (changedAt >= started) return people?.first ?: list
+        people = list to System.currentTimeMillis()
+        GoogleContacts.keep(c, raw, System.currentTimeMillis())
         return list
     }
 
-    /** The contacts as kept, else read from Google now (at most 15 s); Google's error says why when it can't. */
+    /**
+     * The contacts as kept, else read from Google now: only a tool's call
+     * waits for that, once, before anything was ever read (the lookup ahead
+     * of a turn never does). Google's error says why when it can't.
+     */
     suspend fun peopleNow(c: Context): List<Lookup.Person> =
-        kept(c.applicationContext) ?: withTimeoutOrNull(15_000) { readPeople(c.applicationContext) }
-            ?: throw IllegalStateException("Google Contacts didn't answer in time; try again in a moment")
+        kept(c.applicationContext) ?: readPeople(c.applicationContext)
 
     /** The assistant changed or added [changed] (as Google answered): in use at once, all read again soon. */
     fun peopleChanged(c: Context, changed: Lookup.Person?) {
