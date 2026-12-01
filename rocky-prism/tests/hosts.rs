@@ -532,7 +532,7 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
         ]
     );
     let device = "device:david-pixel";
-    let take = |id: &'static str, now: i64, stale: bool| {
+    let take = |id: &'static str, now: i64, down_holder: Option<&'static str>| {
         let client = &client;
         async move {
             client
@@ -542,18 +542,18 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
                     device,
                     now,
                     now - HOST_ACK_GRACE_SECS,
-                    stale,
+                    down_holder,
                 )
                 .await
                 .expect("take over")
         }
     };
     // Within the grace: the host may yet pick r2 up.
-    assert!(!take("r2", NOW + 10, false).await);
+    assert!(!take("r2", NOW + 10, None).await);
     // After it: an unacknowledged request is the device's; an acknowledged
     // one stays the host's.
-    assert!(take("r2", NOW + HOST_ACK_GRACE_SECS + 1, false).await);
-    assert!(!take("r1", NOW + 9_999, false).await);
+    assert!(take("r2", NOW + HOST_ACK_GRACE_SECS + 1, None).await);
+    assert!(!take("r1", NOW + 9_999, None).await);
     assert_eq!(
         held(RequestTable::AgentRequests).await,
         [("r1".to_string(), true), ("r3".to_string(), false)]
@@ -602,8 +602,10 @@ async fn a_stale_host_gets_nothing_and_loses_what_it_holds() {
         held(RequestTable::AgentRequests).await,
         [("r1".to_string(), true)]
     );
-    // A device may take over even an acknowledged claim of a down host.
-    assert!(take("r1", later, true).await);
+    // A device may take over even an acknowledged claim of a host that is
+    // down to it (its probes failed and Rocky heard nothing from it).
+    assert!(!take("r1", later, Some("host:another")).await);
+    assert!(take("r1", later, Some("host:david-tp")).await);
     assert_eq!(
         client
             .release_host_claims("david-tp", NOW + 2)

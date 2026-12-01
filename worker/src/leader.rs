@@ -452,7 +452,7 @@ impl LeaderWork {
         }
     }
 
-    async fn lead_requests(&self) {
+    pub(crate) async fn lead_requests(&self) {
         let mut ticker = tokio::time::interval(TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_reconcile: Option<tokio::time::Instant> = None;
@@ -487,7 +487,7 @@ impl LeaderWork {
         }
     }
 
-    async fn lead_scans(&self) {
+    pub(crate) async fn lead_scans(&self) {
         let mut ticker = tokio::time::interval(SCAN_EVERY);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -1383,6 +1383,7 @@ mod tests {
             &rig.client,
             &reqwest::Client::new(),
             "",
+            crate::host::NetbirdRoute::Node,
             rig.clock.load(Ordering::SeqCst),
         )
         .await
@@ -1591,6 +1592,152 @@ mod tests {
             outcome(&rig, "h4").await.claimed_by.as_deref(),
             Some("host:david-server")
         );
+    }
+
+    #[tokio::test]
+    async fn a_phone_needs_failed_probes_and_rocky_silence_for_an_acknowledged_host_claim() {
+        use rocky_prism::{HOST_STALE_SECS, RequestTable, host_claim};
+        let rig = rig().await;
+        rig.work("prism-worker-0")
+            .tick()
+            .await
+            .expect("publish config");
+        let health = register_host(&rig).await;
+        let direct = phone(&rig, Duration::ZERO).await;
+        let holder = host_claim("david-server");
+        rig.client
+            .request_agent(
+                "acked",
+                "do",
+                "david-server",
+                "x",
+                "",
+                "",
+                "david-phone",
+                NOW,
+            )
+            .await
+            .expect("request");
+        assert!(
+            rig.client
+                .acknowledge_held(RequestTable::AgentRequests, "acked", &holder, NOW + 1, NOW)
+                .await
+                .expect("host acknowledges before T3 launch")
+        );
+        rig.clock.store(NOW + HOST_STALE_SECS + 1, Ordering::SeqCst);
+        set_host_health(
+            &rig,
+            "david-server",
+            "http://david-server.invalid:7412/health",
+        )
+        .await;
+        assert!(!direct.agent_request("acked").await.expect("unknown health"));
+        let held = outcome(&rig, "acked").await;
+        assert_eq!(held.claimed_by.as_deref(), Some(holder.as_str()));
+        assert!(held.done_at.is_none());
+        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 0);
+
+        health.set(false);
+        set_host_health(&rig, "david-server", &health.url).await;
+        assert!(
+            direct
+                .agent_request("acked")
+                .await
+                .expect("failed probes, Rocky silence")
+        );
+        let finished = outcome(&rig, "acked").await;
+        assert_eq!(finished.claimed_by.as_deref(), Some("device:david-phone"));
+        assert!(
+            finished.done_at.is_some() && finished.error.is_empty(),
+            "{finished:?}"
+        );
+        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_missing_netbird_route_counts_as_down_only_with_a_working_netbird_route() {
+        use crate::host::{Reach, note_round};
+        use rocky_prism::{HOST_STALE_SECS, HostState, Probe};
+        let rig = rig().await;
+        let work = rig.work("prism-worker-0");
+        let _health = register_host(&rig).await;
+        let _other = register_machine(&rig, "david-mm").await;
+        rig.client
+            .request_agent(
+                "removed",
+                "do",
+                "david-server",
+                "x",
+                "",
+                "",
+                "david-phone",
+                NOW,
+            )
+            .await
+            .expect("request");
+        let no_route = ("david-server".into(), Reach::NoRoute { netbird: true });
+        let answered = ("david-mm".into(), Reach::Probe(Probe::Answered));
+        let at = |secs: i64| rig.clock.store(NOW + secs, Ordering::SeqCst);
+        let first = HOST_STALE_SECS + 1;
+        at(first);
+        note_round(
+            &rig.client,
+            std::slice::from_ref(&no_route),
+            true,
+            NOW + first,
+        );
+        assert_eq!(rig.client.host_failing_since("david-server"), None);
+
+        let next = first + HOST_STALE_SECS;
+        at(next);
+        note_round(
+            &rig.client,
+            &[no_route.clone(), answered.clone()],
+            false,
+            NOW + next,
+        );
+        work.tick()
+            .await
+            .expect("local NetBird interface has no address");
+        assert_eq!(
+            rig.client.host_state("david-server", NOW + next),
+            HostState::Unknown
+        );
+        assert_eq!(
+            outcome(&rig, "removed").await.claimed_by.as_deref(),
+            Some("host:david-server")
+        );
+
+        // The interface comes up and the other peer answers. Later a
+        // reply from the previous round also suffices.
+        let restored = next + 30;
+        at(restored);
+        note_round(
+            &rig.client,
+            std::slice::from_ref(&no_route),
+            true,
+            NOW + restored,
+        );
+        assert_eq!(
+            rig.client.host_failing_since("david-server"),
+            Some(NOW + restored)
+        );
+        at(restored + HOST_STALE_SECS);
+        note_round(
+            &rig.client,
+            &[no_route, answered],
+            true,
+            NOW + restored + HOST_STALE_SECS,
+        );
+        work.tick()
+            .await
+            .expect("take back the removed host's request");
+        let finished = outcome(&rig, "removed").await;
+        assert!(
+            finished.done_at.is_some() && finished.error.is_empty(),
+            "{finished:?}"
+        );
+        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 1);
     }
 
     fn pushed_kinds(rig: &Rig) -> Vec<String> {
@@ -1906,59 +2053,79 @@ mod tests {
         assert_eq!(host.run_held().await.expect("run"), 0);
     }
 
-    /// Review 3, item 1: a host whose health URL stops resolving (NetBird's
-    /// DNS, say) is never down on that account: its probes say nothing, so
-    /// the leader never takes back what it holds, never marks it down and
-    /// never forgets it, however long it lasts, while another host answers.
     #[tokio::test]
-    async fn a_host_whose_name_does_not_resolve_is_never_down() {
+    async fn an_unknown_host_is_forgotten_after_thirty_days_if_another_answers() {
         let rig = rig().await;
         let work = rig.work("prism-worker-0");
-        let at = |secs: i64| {
-            rig.clock.store(NOW + secs, Ordering::SeqCst);
-        };
+        let at = |secs: i64| rig.clock.store(NOW + secs, Ordering::SeqCst);
         let _health = register_host(&rig).await;
-        let _other = register_machine(&rig, "david-mm").await;
+        let other = register_machine(&rig, "david-mm").await;
         rig.client
             .request_agent("u1", "do", "david-server", "x", "", "", "david-phone", NOW)
             .await
             .expect("request");
-        assert_eq!(
-            outcome(&rig, "u1").await.claimed_by.as_deref(),
-            Some("host:david-server")
-        );
-        // Its registration now names a host nothing resolves.
         set_host_health(
             &rig,
             "david-server",
             "http://david-server.invalid:7412/health",
         )
         .await;
-        for secs in [
-            60,
-            121,
-            600,
-            3601,
-            7200,
-            crate::host::HOST_FORGET_SECS + 7200,
-        ] {
+        for secs in [60, 121, 7200] {
             at(secs);
-            probe_hosts(&rig).await;
+            assert_eq!(probe_hosts(&rig).await, 1);
             work.tick().await.expect("tick");
-            // Live while its last answer is recent, then unknown, never down.
             let state = rig.client.host_state("david-server", NOW + secs);
-            if secs > 120 {
-                assert_eq!(state, rocky_prism::HostState::Unknown, "at {secs}");
-            }
             assert_ne!(state, rocky_prism::HostState::Down, "at {secs}");
             assert_eq!(
                 outcome(&rig, "u1").await.claimed_by.as_deref(),
                 Some("host:david-server"),
-                "taken back at {secs}"
             );
         }
-        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 0);
+        assert_eq!(
+            rig.client
+                .host_down_since("david-server")
+                .await
+                .expect("mark"),
+            Some(NOW + 60)
+        );
+        let before = crate::host::HOST_FORGET_SECS + 59;
+        at(before);
+        assert_eq!(probe_hosts(&rig).await, 1);
+        work.tick().await.expect("tick before thirty days");
         assert_eq!(rig.client.hosts().await.expect("hosts").len(), 2);
+
+        // An outage affecting all peers cannot retire anything.
+        other.set(false);
+        at(before + rocky_prism::HOST_STALE_SECS + 1);
+        assert_eq!(probe_hosts(&rig).await, 0);
+        work.tick().await.expect("tick without a live host");
+        assert_eq!(rig.client.hosts().await.expect("hosts").len(), 2);
+        let alerts = rig
+            .client
+            .list_alerts(AlertFilter::Open)
+            .await
+            .expect("alerts");
+        let warning = alerts
+            .iter()
+            .find(|a| a.check == crate::host::REQUESTS_CHECK)
+            .expect("request still waiting");
+        assert!(warning.output.contains("still assigned"));
+        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 0);
+
+        other.set(true);
+        assert_eq!(probe_hosts(&rig).await, 1);
+        work.tick().await.expect("retire");
+        work.tick().await.expect("tick again");
+        assert_eq!(
+            rig.client.host_state(
+                "david-server",
+                NOW + before + rocky_prism::HOST_STALE_SECS + 1
+            ),
+            rocky_prism::HostState::Unknown
+        );
+        let hosts = rig.client.hosts().await.expect("hosts");
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].machine, "david-mm");
         assert_eq!(
             rig.client
                 .host_down_since("david-server")
@@ -1966,13 +2133,11 @@ mod tests {
                 .expect("mark"),
             None
         );
-        let after = rig.client.list_settings().await.expect("settings");
+        let finished = outcome(&rig, "u1").await;
         assert!(
-            !after
-                .iter()
-                .any(|row| row.key.starts_with("prism.down.")
-                    || row.key.starts_with("prism.retired.")),
-            "no down or retired mark: {after:?}"
+            finished.done_at.is_some() && finished.error.is_empty(),
+            "{finished:?}"
         );
+        assert_eq!(rig.t3.launches.lock().expect("launches").len(), 1);
     }
 }
