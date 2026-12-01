@@ -665,6 +665,7 @@ pub struct HostWork {
     /// this process's memory: after [`HOST_RUN_RETRIES`] retries the request
     /// is finished as failed.
     failures: std::sync::Mutex<BTreeMap<String, u32>>,
+    agent_watch: crate::agents::AgentWatchState,
 }
 
 /// The leader's code as this host runs it: the published config with only
@@ -691,6 +692,7 @@ impl HostWork {
             dns_name: String::new(),
             refused: Default::default(),
             failures: Default::default(),
+            agent_watch: Default::default(),
         }
     }
 
@@ -977,9 +979,15 @@ impl HostWork {
         if let Err(err) = self.answer_questions(&r, now).await {
             eprintln!("prism-worker: host question answers failed: {err}");
         }
-        if let Err(err) =
-            crate::agents::watch_agents_on(&self.client, &r.hub, &r.pusher, now, &self.machine)
-                .await
+        if let Err(err) = crate::agents::watch_agents_on(
+            &self.client,
+            &r.hub,
+            &r.pusher,
+            &self.agent_watch,
+            now,
+            &self.machine,
+        )
+        .await
         {
             eprintln!("prism-worker: host agent watcher failed: {err}");
         }
@@ -2884,7 +2892,16 @@ mod tests {
             .await
             .expect("get")
             .expect("other");
-        assert!(own.next_check > 0, "its own agent was checked");
+        assert!(
+            work.agent_watch.next_check("t-own") > 0,
+            "its own agent was checked (in-memory schedule)"
+        );
+        assert_eq!(
+            work.agent_watch.next_check("t-other"),
+            0,
+            "another machine's agent is left alone"
+        );
+        assert_eq!(own.next_check, 0, "failed check does not rewrite agent row");
         assert_eq!(other.next_check, 0, "another machine's agent is left alone");
         // The host posts nothing itself: what it would push waits for the
         // leader as pending pushes, all about its own agent.
