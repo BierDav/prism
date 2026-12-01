@@ -2651,6 +2651,16 @@ mod tests {
             })
             .await;
         }
+        // The promotions are member changes, after which Rocky compacts on
+        // every admin; wait until every replica reads and reports nothing.
+        wait_until("every replica settles after the promotions", || async {
+            let mut settled = pod0.ping().await.is_ok() && trouble(&pod0).await.is_empty();
+            for (host, _) in &hosts {
+                settled &= host.ping().await.is_ok() && trouble(host).await.is_empty();
+            }
+            settled
+        })
+        .await;
         (pod0, hosts, root)
     }
 
