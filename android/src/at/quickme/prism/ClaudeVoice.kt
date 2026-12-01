@@ -27,7 +27,6 @@ import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.provider.ContactsContract
 import android.util.Log
 import at.quickme.prism.core.ClaudeSpeech
 import at.quickme.prism.core.Cleanup
@@ -382,27 +381,19 @@ internal class ClaudeVoice(
         @Volatile private var cachedNames: Pair<Long, List<String>>? = null
 
         /**
-         * The contacts' names, starred and frequent ones first, for the
-         * recognizer (it takes about 1 KB of them) and the cleanup. Read at
-         * most every ten minutes; none without the contacts permission.
+         * The owner's Google Contacts' names and nicknames, starred ones
+         * first, for the recognizer (it takes about 1 KB of them) and the
+         * cleanup (assistant/PhoneIndex.kt keeps them; the phone's own
+         * contact list isn't read). Taken at most every ten minutes.
          */
         fun names(context: Context): List<String> {
             val now = System.currentTimeMillis()
             cachedNames?.let { (at, list) -> if (now - at < 600_000) return list }
-            if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return emptyList()
             val names = LinkedHashSet<String>()
-            fun read(uri: android.net.Uri, sort: String?) {
-                try {
-                    context.contentResolver.query(uri, arrayOf(ContactsContract.Contacts.DISPLAY_NAME_PRIMARY), null, null, sort)?.use { c ->
-                        while (c.moveToNext()) c.getString(0)?.trim()?.takeIf { it.length in 2..60 }?.let { names += it }
-                    }
-                } catch (e: RuntimeException) {
-                    Log.w(TAG, "could not read contacts", e)
-                }
+            for (p in at.quickme.prism.assistant.PhoneIndex.people(context)) {
+                (listOf(p.name) + p.nicknames).map { it.trim() }.filter { it.length in 2..60 }.forEach { names += it }
             }
-            read(ContactsContract.Contacts.CONTENT_STREQUENT_URI, null)
-            read(ContactsContract.Contacts.CONTENT_URI, ContactsContract.Contacts.DISPLAY_NAME_PRIMARY)
-            return names.toList().also { cachedNames = now to it }
+            return names.toList().also { if (it.isNotEmpty()) cachedNames = now to it }
         }
     }
 }

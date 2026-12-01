@@ -18,6 +18,7 @@ import kotlinx.serialization.json.longOrNull
 object Tools {
     const val WEATHER = "get_weather"
     const val FIND_CONTACTS = "find_contacts"
+    const val CONTACT_SAVE = "contact_save"
     const val CALL = "call_phone"
     // No tools any more (texts, SMS too, go through Matrix: the Google
     // Messages bridge); kept for older conversations' rows and SMS cards.
@@ -87,6 +88,7 @@ object Tools {
         return when (tool) {
             WEATHER -> s("place")?.let { "Checking the weather in $it" } ?: "Checking the weather here"
             FIND_CONTACTS -> s("query")?.let { "Looking up $it" } ?: "Looking up contacts"
+            CONTACT_SAVE -> (s("add_nickname")?.let { "Calling ${s("contact") ?: "them"} \"$it\"" }) ?: s("contact")?.let { "Updating $it" } ?: s("name")?.let { "Adding $it" } ?: "Saving a contact"
             CALL -> s("to")?.let { "Calling $it" } ?: "Calling"
             SEND_SMS -> s("to")?.let { "Texting $it" } ?: "Sending a text"
             READ_SMS -> s("contact")?.let { "Reading texts with $it" } ?: "Reading recent texts"
@@ -154,7 +156,7 @@ object Tools {
     /** What [tool] is about in a word or two, for a folded turn's summary ("Flashlight, Weather"). */
     fun noun(tool: String): String = when (tool) {
         WEATHER -> "Weather"
-        FIND_CONTACTS -> "Contacts"
+        FIND_CONTACTS, CONTACT_SAVE -> "Contacts"
         CALL -> "Call"
         SEND_SMS, READ_SMS -> "SMS"
         MATRIX_ROOMS, MATRIX_READ, MATRIX_SEND, MATRIX_EDIT -> "Matrix"
@@ -183,6 +185,7 @@ object Tools {
     fun symbol(tool: String): String = when (tool) {
         WEATHER -> "partly_cloudy_day"
         FIND_CONTACTS -> "person_search"
+        CONTACT_SAVE -> "person_edit"
         CALL -> "call"
         SEND_SMS, READ_SMS -> "sms"
         MATRIX_ROOMS, MATRIX_READ, MATRIX_SEND, MATRIX_EDIT -> "forum"
