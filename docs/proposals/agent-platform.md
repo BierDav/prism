@@ -230,7 +230,9 @@ else is a new service.
 
 **Superseded in part by P10:** the `prism-worker` pods above go away. Their
 duties move to the `prism host` mesh; the cluster keeps only services Prism
-consumes. The design for that is the slice "Prism leaves the cluster".
+consumes. The design is "Prism leaves the cluster (P10)" below; the
+`prism host` there also serves Prism's HTTP API, holds the mesh leader's
+lease and, on david-server, the owner's device.
 
 ### Decisions
 
@@ -275,6 +277,8 @@ consumes. The design for that is the slice "Prism leaves the cluster".
    `prism host` runs the same scans for its own T3, so new approvals still
    appear during an outage.
    Cluster-only duties (alert numbering, push through ntfy) pause.
+   (Superseded by P10: the mesh leader numbers alerts and posts pushes; only
+   what needs a cluster service pauses. See "Prism leaves the cluster".)
    **Seals and pruning (researched, owner decision of 2026-12-01):** Rocky
    seals have no quorum; competing seals resolve by precedence (Owner >
    Trusted > Issuer, then the lowest id), and only an admin or issuer seals
@@ -330,6 +334,181 @@ consumes. The design for that is the slice "Prism leaves the cluster".
 - **Deferred:** Windows (13), the Tauri puppet (18), agents on the real
   phone's virtual displays (19).
 
+### Prism leaves the cluster (P10)
+
+Design of 2026-12-01. It builds on `prism host` as Prism PR #56 adds it: a
+replica with a NetBird listener on every dev host, requests pre-claimed as
+`host:<machine>`, every worker pod and host a Rocky admin. Nothing here is
+implemented yet. Every device holds the same replica, so an entry point or a
+duty can move from the workers to the hosts on its own while the rest stays
+where it is. That is what keeps the slices small.
+
+#### What the workers do today
+
+From `worker/src/*`, Prism's `deploy/` and selfhosted-platform's manifests
+(Prism `main` at 3ba66b1, PR #56 at 40f74e8):
+
+| # | Duty | Code and configuration | Runs on |
+| --- | --- | --- | --- |
+| 1 | Choosing the leader: Kubernetes Lease `prism-worker-leader`, renewed every 3 s, 15 s long; only a pod whose replica reads `alerts` and `alert_numbers` campaigns. | `lease.rs`, `health.rs`; Role in `deploy/worker.yaml` | every pod |
+| 2 | Numbering alert episodes (`#42`), every 2 s. | `leader.rs` `tick`, `assign_alert_numbers` in `rocky-prism/src/alerts.rs` | leader |
+| 3 | Alertmanager's webhook `POST /alerts/cluster`, bearer token `prism-alerts`. Alertmanager posts to `prism-worker-http.monitoring.svc`, not through the Ingress. | `http.rs`; `manifests/alerting/alertmanager-config.yaml` | any ready pod |
+| 4 | Reconciling with Alertmanager every 60 s (`/api/v2/status`, `/api/v2/alerts`): ends alerts Alertmanager no longer has. | `leader.rs` `reconcile`; `alertmanager_url` in `prism-config.json` | leader |
+| 5 | Pushes to ntfy topic `prism-events`: alert fired and ended, agent and thread finished, questions, approvals, publications, app release and settings, subscriptions, expiry reminders. An outbox (`pushed_keys`); an event older than an hour is recorded without being posted. | `push.rs`, `leader.rs`; token `prism-push` (ntfy user `prism-server`) | leader |
+| 6 | T3 scans every 30 s over every T3 host: agents, questions, finished threads, approvals, the machine and project catalogue, credential expiry reminders, pruning after 7 days. Other hosts are reached with the `t3_sessions` fleet registers hourly (`traits/agent-host/prism-approvals.nix`), david-server with `alerting-t3`. | `leader.rs` `tick_scans`, `agents.rs`, `questions.rs`, `threads.rs`, `approvals.rs` | leader |
+| 7 | Running requests: alert fixes, new agents, follow-ups and stops, approval and question answers. Claimed with `claimed_by`, claimed again after 5 minutes; `device:` and (PR #56) `host:` claims are skipped. | `leader.rs` `tick`, `agents.rs`, `approvals.rs`, `questions.rs` | leader |
+| 8 | Choosing project and machine for `auto`: text generation through `cliproxy.ai-gateway.svc:8317` (key `prism-text-generation`), host load from ClickHouse. | `magic.rs` | leader |
+| 9 | Starting each account's weekly window: a prompt through the gateway, usage from ClickHouse. | `activate.rs`, `usage.rs` | leader |
+| 10 | Fork Kit checks (15 min) and watched CI workflows (5 min) on GitHub; they open and end `ForkKitSyncFailed` and `CiWorkflowFailed`. | `fork_kit.rs`, `ci_watch.rs`; token `prism-fork-kit` | leader |
+| 11 | Refreshing the owner's QuickMe session every minute. Only one holder may refresh: each refresh rotates the refresh token. | `quickme.rs`; `hostAliases` to edge-https-internal | leader |
+| 12 | The owner's subscriptions (QuickJS scripts, `mail.search` over IMAP and JMAP), every 15 s. | `subscriptions/` | leader |
+| 13 | Publications: `POST/PUT/DELETE /v1/publications` (machine token, any pod); pushes and expiry (leader); `GET /traefik` on port 8081, which edge Traefik's HTTP provider polls every 5 s. | `publications.rs`; selfhosted-platform `values/traefik.yaml` | any pod, leader |
+| 14 | Publishing the devices' T3 config (`t3.config`) and trimming the profiles' padding once. | `direct.rs`, `leader.rs` | leader |
+| 15 | `prism.quickme.at` and `prism-events.quickme.at` (Ingress in `deploy/worker.yaml`): the apps' Rocky links (`/rocky/<pod>`, forwarded between pods); T3's placement sync and stream (`placementSource` in fleet's `agents/profiles/full.nix`); `/v1/events`, `/v1/ping`, `/v1/notify` for `prism run`, `report`, `notify` and `ring` on every fleet host (`/etc/prism/client.json`, trait `prism-client`); T3 session registrations; publications; the APK download (phone, TV `flaty-linz`) and upload (david-mm-linz, `android/publish.py`); phone settings; the phone's metrics; health. | `http.rs`, `rocky_route.rs`, `android.rs`, `android_settings.rs`, `telemetry.rs` | any pod |
+| 16 | Admin routes for the admin token (derived from the event key `prism-events`): pair, machines, account limits, Rocky contact, invite, peers, members, unlink, link requests, and (PR #56) admins. Called through `kubectl exec` or a port-forward. | `admin.rs`, `pairing.rs` | any pod; invitations on pod 0 |
+| 17 | Enrollment and the owner: pod 0 created the database, holds the owner's person and the root phrase (`prism-root.key` on its volume), and issues every invitation; pods 1, 2 join it by themselves. | `provision.rs`, `admin.rs`; `docs/rocky-v72-migration.md` | pod 0 |
+| 18 | Rocky's status in the log (every 30 min in the cluster), and approving members' checkpoints that Rocky holds back (`UnlistedCheckpoint`). | `rocky_status.rs`, `rocky-prism/src/client.rs` | every pod; approvals on an admin |
+| 19 | Sealing and pruning history: every pod is an admin (PR #56). | Rocky | every pod |
+| 20 | Writes to cluster services: placement decisions into ClickHouse `observability.placement_decisions` as `prism_phone` (whichever pod answers a sync); the phone's metrics passed on to ClickHouse's remote write; ntfy. Reads: ClickHouse PromQL and SQL as `telemetry_reader`, Alertmanager. Outside the cluster: GitHub, QuickMe tokens, mail servers, the T3 hosts. | `placement_log.rs`, `telemetry.rs`, `metrics.rs`, `usage.rs` | any pod, leader |
+| 21 | APK files on each pod's volume, fetched from another pod when missing. | `android.rs` | every pod |
+
+Not there today: no Gitea or other webhook (Fork Kit and the CI watch poll
+GitHub); no Matrix mirror (selfhosted-platform's README names
+`matrix_alerts`, which the worker doesn't read); the Jobs in `deploy/jobs/`
+run only by hand.
+
+#### Where each duty goes
+
+| # | P10 home | While the cluster is gone |
+| --- | --- | --- |
+| 1 | The mesh leader, chosen inside Rocky (below). | Works. |
+| 2 | The mesh leader. | Works, for host checks. |
+| 3, 4 | **Pull.** The leader reads `GET /api/v2/alerts?active=true&silenced=false&inhibited=false` every 15 s from `alertmanager.quickme.at` (NetBird only), starts an episode for each new label set and ends the ones that are gone, with the guards `reconcile` has today (Alertmanager's uptime, the grace period). The webhook receiver goes; Alertmanager keeps one receiver without configs. | No cluster alerts: Alertmanager is gone. |
+| 5 | The leader posts to `https://ntfy.quickme.at` (already public) with the `prism-server` token from fleet. | Paused. The outbox posts what is less than an hour old once ntfy is back. |
+| 6 | **Each host scans its own T3, always** (PR #56 does that only while the cluster is away). The leader no longer scans other hosts, so `alerting-t3` and the scan's use of `t3_sessions` end. | Works. |
+| 7 | **Pre-claimed by whoever writes the request.** PR #56 covers new agents, follow-ups and stops. Added: approval and question answers go to the host whose T3 holds them; an alert fix goes to the host that runs it today (the alert's `machine`, else `cluster_machine`; machines without T3 through an `ssh_runners` host). The leader keeps only `auto` and hands it on by rewriting the claim to `host:<machine>`. | Works. |
+| 8 | The leader, through `https://ai.quickme.at/v1` with fleet's gateway client key (`sops/agents.yaml`, already on the dev hosts), load from `clickhouse.quickme.at`. | Machine by load from the replica's last readings; project = that machine's configured workspace. |
+| 9 | The leader, through `ai.quickme.at`. | Paused. |
+| 10 | The leader; GitHub token from fleet. | Works (GitHub is outside). |
+| 11 | **Not a leader duty:** david-server's host refreshes, named in the config (`quickme_refresher`). Moving it is a config change. | Paused: QuickMe (Logto) runs in the cluster. |
+| 12 | The leader. The script's `fetch` also refuses loopback and the host's LAN. | Works; QuickMe mail accounts wait. |
+| 13 | `prism publish` asks its own host (loopback). The leader pushes and expires. Every host answers `GET /traefik`; edge Traefik polls a Service `prism-hosts` in `edge` without a selector, whose EndpointSlice lists the dev hosts' NetBird addresses. A poll that hits a host that is down fails, and Traefik keeps its last routes until the next poll 5 s later. | No publications: the edge is in the cluster. |
+| 14 | The leader. | Works. |
+| 15 | **Removed.** Every `prism host` serves the HTTP API on its NetBird address (port 7412) and on loopback. On the dev hosts the CLI and T3 use loopback; the other fleet hosts (every one runs NetBird) list the dev hosts' NetBird URLs, and the CLI tries the next one when a connection fails. The phone and the Macs sync Rocky with the hosts' contacts (`tcp://<NetBird address>:7411`, addresses rather than names, so no device depends on NetBird's DNS). The phone and the TV download APKs from the hosts over NetBird; david-mm-linz uploads to its own host. The phone sends its metrics straight to `telemetry.quickme.at/write`, which already admits it. | Works. NetBird's control plane is api.netbird.io. |
+| 16 | On loopback only, on every host, for the same admin token. `prism pair`, `machines` and `account-limit` run on a dev host. | Works. |
+| 17 | **The owner's device moves to david-server's `prism host`**, by `prism-worker link-owner` (approved on pod 0) and the swap pod 0 did in the v72 migration. The root phrase moves to fleet's `sops/prism-rocky.yaml` as `root-phrase`, readable by the owner's admin keys only; it replaces the obsolete v71 `root` there. The owner's person phrase (derived from the root, enough to sign invitations and links, not to make admins) goes to `sops/prism/owner.yaml`, readable by david-server and the admins. Any admin host issues invitations (fleet asks david-server's, which is always on); a joiner needs the issuer online only while it redeems. | Works. |
+| 18 | Every host logs its status and reports `prism-host-replica` (PR #56); admins approve checkpoints. | Works. |
+| 19 | Every host seals, and prunes itself under retention pressure (below). | Works. |
+| 20 | Each host writes its own placement decisions through `clickhouse.quickme.at`; the phone writes its metrics itself. | Lost while away; they are a log. |
+| 21 | Each host's data directory, fetched from another host when missing (the existing peer fetch, with host URLs). | Works. |
+
+Secrets and config move to fleet's sops (P5):
+
+| From the cluster | To fleet |
+| --- | --- |
+| `prism-events` (event key) | `sops/prism/mesh.yaml` `event-key`; dev hosts and admins |
+| `prism-push` (ntfy `prism-server`) | `sops/prism/mesh.yaml` `push-token` |
+| `observability-clickhouse` `reader-password` | `sops/prism/mesh.yaml` `clickhouse-reader` |
+| `prism-telemetry` (`prism_phone`) | `sops/telemetry/prism-phone.yaml`, also encrypted to the dev hosts |
+| `prism-text-generation` | the gateway client key already in `sops/agents.yaml` |
+| `prism-fork-kit` | `sops/prism/mesh.yaml` `github-token` |
+| `prism-worker` (`PEERS`) | `PRISM_HOST_PEERS`, rendered by fleet |
+| `prism-root.key` on pod 0's volume | `sops/prism-rocky.yaml` `root-phrase`; admins only |
+| `prism-alerts`, `alerting-t3` | dropped (pull; each host's own T3 session) |
+| ConfigMap `prism-config` | `/etc/prism/config.json` on the dev hosts, rendered by fleet, with the NetBird-only and public hostnames instead of `*.svc.cluster.local` |
+
+What stays in the cluster as a service Prism consumes: ntfy, Alertmanager
+and vmalert, ClickHouse, CLIProxy, Gitea, QuickMe and `publish-auth`, edge
+Traefik. shizuku-bootstrap and the Google Messages bridge talk to the phone
+through ntfy and never used the workers. The Rocky coordinator stays unused.
+New in the cluster: two NetBird-only hostnames (the pattern of
+`manifests/edge/netbird-hosts.yaml` with the dev hosts' `ipAllowList`) and
+the `prism-hosts` Service. Plain configuration, no Prism code.
+
+Public entry points without a Prism pod: `prism.quickme.at` and
+`prism-events.quickme.at` go. No webhook is left; Alertmanager is polled. A
+future webhook polls first; if one must push, it gets a NetBird-only
+Ingress to `prism-hosts`. Publication links keep working through the edge,
+which already sends their traffic to the publishing host over NetBird.
+
+#### The mesh leader
+
+- **Candidates:** the `prism host`s whose replica reads (the eligibility
+  check of `health.rs`). The phone and the Mac app never lead.
+- **Precedence:** a list in the config, david-server, david-mb,
+  david-mm-linz, david-tp. david-server is a server that doesn't sleep;
+  david-mb is nearly always on.
+- **Lease row:** the setting `mesh.leader`, `{holder, since, expiresAt}`. The
+  holder renews every 20 s for 60 s. A host takes the lease when it has
+  expired in its replica, or when it outranks the holder and has been
+  eligible for 2 minutes, so a flapping host doesn't take it back and forth.
+  A host leads while its replica names it and the lease hasn't run out, and
+  stops 45 s after its own last renewal by its own clock, as the Kubernetes
+  Lease does today. Renewals are about 4,300 small transactions a day.
+- **Not partition safe, by choice.** Both sides of a partition can lead.
+  When they meet again Rocky's order leaves one row, and the eligible host
+  with the highest precedence leads within a minute. Every leader duty
+  stays correct when it runs twice, or only duplicates:
+  - alert numbers: two episodes can get one number; it belongs to the
+    earlier row, as in a handover today (`alert_numbers` in the schema);
+  - pushes: a notification can be posted twice, the outbox syncs later;
+  - `auto` requests: both leaders can hand one request to different hosts,
+    so two agents start; rare, and visible to the owner;
+  - subscriptions: a due one runs on both sides and can notify twice;
+  - Fork Kit: a sync workflow is dispatched twice and runs twice.
+  The one duty that must not run twice, QuickMe's refresh, isn't the
+  leader's.
+- **Rejected:** the Kubernetes Lease (P10); the Rocky coordinator (voters in
+  the cluster, and every move so far reset the stores); a consensus
+  protocol between the hosts (a new component, P2); choosing by probes
+  without a row (devices would see no single answer to "who leads").
+
+#### Failure and sealing
+
+- **Sealing.** Rocky beta.15 seals without a quorum: of two seals of one
+  tip, the one with higher authority wins, Owner over Trusted over Issuer,
+  then the lowest seal ID (`TipAuthority`, `rocky-credentials/src/tips.rs`).
+  After step 11 of slice 2b the Owner is david-server's host; the other
+  hosts are Trusted admins. Every admin seals routinely. A host compacts
+  (prunes) only under retention pressure (PR #56: never on beta.15, which
+  cannot compact from Prism; once Rocky exposes compaction behind finalized
+  seals and `set_retention_limits`, above a configurable share of the limit),
+  so a host normally keeps the history a winning seal from another admin can
+  merge, and still never needs another replica to stay under 64 MiB and
+  65,536 handles of history.
+- **After a partition** a host whose compaction followed the losing seal
+  reports `LostCompaction` or `SealRebootstrap` and refuses reads until it
+  syncs with an admin; `prism-host-replica` fails meanwhile and resolves
+  itself.
+- **Credentials** last 180 days and renew at every sync with any admin, so
+  no device depends on the owner's device for them.
+- **The owner's device down:** nothing stops; other admins seal, invite and
+  renew. Making an admin needs the root phrase (sops, by hand) and any
+  admin host. Lost for good: an admin unlinks it and invites the owner's
+  person again (`Invite::for_identity`); the new device joins on another
+  host with the person phrase from sops.
+- **The leading host down:** its lease runs out after 60 s and the next
+  eligible host leads. Pushes less than an hour old still go out.
+- **The cluster down:** hosts run requests and scans and number host
+  checks; pushes, cluster alerts, publications, QuickMe, ClickHouse and the
+  gateway's duties pause. Models through the bypass (decision 6).
+- **No host up, the cluster up:** Alertmanager holds the current alerts and
+  the leader picks them up when a host returns, but an episode that starts
+  and ends in between never reaches Prism, and nothing is pushed. Accepted;
+  four hosts make it rare.
+- **Only the phone up:** it reads its replica as last synced, writes answers
+  and requests (pre-claimed to their host), which run when that host
+  returns, and gets no pushes and no new alerts. It stays an ordinary
+  member (decision of 2026-12-01): it doesn't seal or prune, and it refuses
+  writes only once its history reaches the limit. Its own writes are small;
+  step 12 of slice 2b measures them. If the phone alone would reach the
+  limit within seven days, it becomes an admin as well.
+- **Retention.** Prism's own retention is unchanged (requests, approvals and
+  questions 7 days). The cluster's restic copy of the pods' volumes ends.
+  The replica lives on four hosts, the phone and the Macs; losing all of
+  them loses Prism's history, as was accepted at the phase 7 cutover. No
+  separate backup.
+
 ### Development slices
 
 1. **Gateway bypass.** Replace the drilled local CLIProxy in fleet with
@@ -365,11 +544,83 @@ consumes. The design for that is the slice "Prism leaves the cluster".
    audible word on 20 questions. Then warm Claude Code in the phone's container, started on
    the press, streaming into speech, phone tools through `prism-tool`.
    Measured against the baseline; Koog and A2UI go when the target is met.
-2b. **Prism leaves the cluster (P10).** Every worker duty moves to the
-   `prism host` mesh (leader chosen inside the mesh, not by a Kubernetes
-   Lease); the owner identity and root key move to fleet's secrets; the
-   cluster keeps only consumed services. Verified by scaling the worker pods
-   to zero: requests, approvals, pushes and alerts keep working.
+2b. **Prism leaves the cluster (P10)**, as designed in "Prism leaves the
+   cluster". It starts once slice 2 is rolled out (every dev host runs
+   `prism host` and is an admin). Each step ships and is verified on its
+   own; the workers keep running beside the hosts until the last one.
+   1. **Secrets and config in fleet.** The sops entries in the table above,
+      the root phrase copied from pod 0, `/etc/prism/config.json` on the dev
+      hosts. Nothing reads them yet. Verified: a machine token that `prism
+      token` derives on a dev host from fleet's event key passes `prism ping`
+      against the workers, and the person the root phrase derives is the
+      owner pod 0 names (`GET /v1/rocky/admins`).
+   2. **NetBird-only endpoints in the cluster.** `alertmanager.quickme.at`
+      (`/api/v2/alerts`, `/api/v2/status`) and `clickhouse.quickme.at` (SQL
+      and PromQL) for the dev hosts' addresses. Verified from each dev host:
+      the alert list, a PromQL and an SQL query as `telemetry_reader`, an
+      insert as `prism_phone`; refused from the phone's address and from the
+      internet.
+   3. **The host's HTTP API.** `prism host` serves the worker's routes on
+      its NetBird address, port 7412, and on loopback; admin routes on
+      loopback only. fleet opens 7412 on the NetBird interface. Verified on
+      each host: `prism ping`, then a failing and a passing `prism run`,
+      which open and end an alert the workers push to the phone.
+   4. **Clients use the hosts.** `/etc/prism/client.json` lists URLs:
+      loopback on the dev hosts, the dev hosts' NetBird URLs on the others;
+      the CLI tries them in order. T3's `placementSource` is loopback.
+      Verified: each host logs its T3's placement syncs; `prism run` on
+      ccs-oracle-1 still reports with david-server's host stopped; `prism
+      publish` on david-tp still gets its link.
+   5. **The mesh leader.** The lease row and precedence in workers and
+      hosts alike; the Kubernetes Lease goes. The workers come first in the
+      precedence at first, then the hosts. QuickMe's refresh moves to
+      david-server. Verified: `mesh.leader` names david-server; a new alert is
+      numbered and pushed; an `auto` agent starts; with david-server's host
+      stopped, david-mb leads within 90 s; only david-server logs QuickMe
+      refreshes.
+   6. **Each host scans its own T3.** Always, and the leader no longer scans
+      other hosts; approval and question answers and alert fixes are
+      pre-claimed for their host. Verified: an approval on david-tp reaches
+      the phone and approving it runs on david-tp; a question is answered;
+      `agent.finished` and `thread.finished` are pushed; then `alerting-t3`
+      is removed from selfhosted-platform.
+   7. **Alerts by pull.** The leader polls Alertmanager; selfhosted-platform
+      drops the webhook receiver and its token mount. Verified: a test alert
+      posted to Alertmanager with a short `endsAt` is numbered and pushed
+      within 30 s and ends when it expires; an Alertmanager restart ends no
+      live alert.
+   8. **Publications through the hosts.** The `prism-hosts` Service and
+      edge Traefik's provider pointed at it. Verified: publications from
+      david-mb and david-tp, the short link's redirect, an `--authenticated`
+      one; with one host stopped the routes stay.
+   9. **APK, settings and telemetry.** Uploads go to david-mm-linz's host;
+      the phone and the TV update from the hosts; the phone writes its
+      metrics to `telemetry.quickme.at`. Verified: a published release
+      reaches the phone and the TV; the phone's metrics arrive in
+      ClickHouse.
+   10. **The apps sync with the hosts.** The phone's `rocky_peers` and the
+       Macs' peers are the hosts' contacts; the hosts list the devices'
+       contacts; the apps add newly registered hosts by themselves. Verified:
+       with the workers removed from the phone's peers, an approval and an
+       agent request make the round trip.
+   11. **The owner to david-server.** `link-owner` on david-server's host,
+       approved on pod 0, then the swap. Verified: `GET /v1/rocky/admins` on
+       david-server says `owner`; a test device joins with an invitation from
+       david-server; `make-admins` runs from a host; checkpoints are approved.
+   12. **Workers to zero, then out of GitOps.** First `replicas: 0` in
+       Prism's `deploy/` for two days. Verified: requests, approvals, pushes
+       and alerts (a test alert in Alertmanager and a failing `prism run`),
+       publications and an APK update all work; replica sizes stay flat; a
+       drill with every `prism host` stopped for an hour, the phone writing
+       answers and requests, then the hosts back, measures the phone's growth
+       and runs what it wrote. Then selfhosted-platform's
+       `scripts/retire.sh` retires `prism` (the Ingress, so the DNS names
+       `prism.quickme.at` and `prism-events.quickme.at`, the volumes after the
+       grace period), the Sealed Secrets and `prism-config` go, the worker
+       nodes are unlinked from Rocky, and Prism drops `deploy/`, the image
+       workflow and the worker-only code (Kubernetes Lease, `/rocky/<pod>`
+       forwarding, the webhook, the telemetry pass-through). Verified again
+       after Argo CD has synced, and both names no longer resolve.
 4. **Spaces and `http` tunnels**, then PR preview links (stories 1-5).
 5. **macOS slots and `window` tunnels.**
 
