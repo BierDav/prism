@@ -579,9 +579,11 @@ chosen without one.
    on every dev host; requests addressed to a host are pre-claimed as
    `host:<machine>`; every pod and host is a Rocky admin. Verified by blocking
    `prism.quickme.at` on two hosts: a request written on one runs on the
-   other, and nothing runs twice. Status: implemented in Prism PR #56 (local
-   acceptance test passes); fleet rollout and the live acceptance test
-   follow.
+   other, and nothing runs twice. Status: Prism PR #56 squash-merged as 75303ed
+   (local acceptance test passes; idle growth 0 bytes/hour on every
+   replica); fleet rollout and the live acceptance test in progress. Slice 2b
+   runs in parallel streams from here (2026-12-01): steps 3-4, 5+7, 6 and 10
+   as separate Prism PRs, step 1 with the fleet rollout.
 3. **Quick questions.** First Koog's baseline: end of speech to the first
    audible word on 20 questions. Then warm Claude Code in the phone's container, started on
    the press, streaming into speech, phone tools through `prism-tool`.
