@@ -124,10 +124,22 @@ impl People {
             )
         })?;
         let status = resp.status();
-        let data: Value = resp.json().await.unwrap_or(Value::Null);
+        let read: Result<Value, _> = resp.json().await;
         if status.is_success() {
-            return Ok(data);
+            // A delete answers `{}`; anything else must come whole.
+            return match read {
+                Ok(v) if v.is_object() => Ok(v),
+                _ if write => Err(Refusal::new(
+                    StatusCode::FAILED_DEPENDENCY,
+                    "Google's answer to the change was cut off: it may have happened; check the contacts before trying again",
+                )),
+                _ => Err(Refusal::new(
+                    StatusCode::BAD_GATEWAY,
+                    "Google's answer was cut off; try again",
+                )),
+            };
         }
+        let data = read.unwrap_or(Value::Null);
         let said = data["error"]["message"].as_str().unwrap_or("").to_string();
         Err(match status.as_u16() {
             401 | 403
@@ -200,6 +212,9 @@ impl People {
                 None,
             )
             .await?;
+        if contact_source(&body).is_none() {
+            return Err(Refusal::new(StatusCode::NOT_FOUND, "no such contact"));
+        }
         Ok(with_id(&body))
     }
 
@@ -227,10 +242,16 @@ impl People {
             .filter(|f| person.contains_key(*f))
             .collect();
         let mask = names.join(",");
-        if !person.contains_key("etag") {
-            let current = self.get(id).await?;
-            person.insert("etag".into(), current["etag"].clone());
-        }
+        // Google wants the contact's source (with its etag) in the change.
+        let current = self.get(id).await?;
+        let mut source = contact_source(&current).cloned().unwrap_or(Value::Null);
+        let etag = match person.remove("etag") {
+            Some(Value::String(e)) if !e.is_empty() => e,
+            _ => current["etag"].as_str().unwrap_or("").to_string(),
+        };
+        source["etag"] = Value::String(etag.clone());
+        person.insert("etag".into(), Value::String(etag));
+        person.insert("metadata".into(), json!({"sources": [source]}));
         let body = self
             .call(
                 reqwest::Method::PATCH,
@@ -260,13 +281,26 @@ impl People {
 /// A contact's ID ("c123", or its resource name "people/c123") checked.
 fn resource_id(id: &str) -> Result<&str, Refusal> {
     let id = id.trim().strip_prefix("people/").unwrap_or(id.trim());
-    if id.is_empty() || id.len() > 100 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    // A saved contact's ID is "c…"; "me" or a Google profile's ID isn't one.
+    if !id.starts_with('c')
+        || id.len() < 2
+        || id.len() > 100
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
         return Err(Refusal::new(
             StatusCode::BAD_REQUEST,
             format!("{id:?} is not a contact's ID"),
         ));
     }
     Ok(id)
+}
+
+/// [p]'s source of type CONTACT: what makes it a saved contact.
+fn contact_source(p: &Value) -> Option<&Value> {
+    p["metadata"]["sources"]
+        .as_array()?
+        .iter()
+        .find(|s| s["type"] == "CONTACT")
 }
 
 /// The contact with `id` added.
@@ -334,6 +368,23 @@ pub fn matches(p: &Value, q: &str) -> bool {
     let wanted = words(q);
     if wanted.is_empty() {
         return true;
+    }
+    // A number as one: "+43 660 1234567" by its last nine digits.
+    let qd: String = q.chars().filter(char::is_ascii_digit).collect();
+    if qd.len() >= 4
+        && q.chars()
+            .all(|c| c.is_ascii_digit() || " +-/()".contains(c))
+    {
+        let tail = &qd[qd.len().saturating_sub(9)..];
+        return p["phoneNumbers"].as_array().into_iter().flatten().any(|n| {
+            let d: String = n["value"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect();
+            d.ends_with(tail) || (d.len() >= 4 && tail.ends_with(&d[d.len().saturating_sub(9)..]))
+        });
     }
     let mut hay: Vec<String> = Vec::new();
     for (list, key) in [
@@ -498,6 +549,7 @@ mod tests {
     fn person(id: &str, name: &str, nick: &str, number: &str) -> Value {
         json!({
             "resourceName": format!("people/{id}"), "etag": format!("e-{id}"),
+            "metadata": {"sources": [{"type": "CONTACT", "id": id, "etag": format!("s-{id}")}]},
             "names": [{"displayName": name}],
             "nicknames": if nick.is_empty() { json!([]) } else { json!([{"value": nick}]) },
             "phoneNumbers": [{"value": number}],
@@ -556,10 +608,13 @@ mod tests {
                     move |AxPath(rest): AxPath<String>, AxQuery(q): AxQuery<HashMap<String, String>>, Json(b): Json<Value>| {
                         let seen = s3.clone();
                         async move {
+                            if b["metadata"]["sources"][0]["type"] != "CONTACT" {
+                                return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "person.metadata.sources is required"}}))).into_response();
+                            }
                             seen.lock().unwrap().push(format!("update {rest} {} {b}", q["updatePersonFields"]));
                             let mut p = b.clone();
                             p["resourceName"] = json!("people/c1");
-                            Json(p)
+                            Json(p).into_response()
                         }
                     },
                 ),
@@ -598,6 +653,10 @@ mod tests {
         assert_eq!(hits("alex"), ["c1"]);
         assert_eq!(hits("Krassnigg christoph"), ["c2"]);
         assert_eq!(hits("7654321"), ["c2"]);
+        assert_eq!(hits("+43 660 1234567"), ["c1"]);
+        assert_eq!(hits("0660 1234567"), ["c1"]);
+        assert_eq!(hits("+43 664 7654321"), ["c2"]);
+        assert!(hits("+43 660 7654321").is_empty());
         assert_eq!(hits("Alex Krassnigg"), Vec::<String>::new());
         assert_eq!(hits("").len(), 2);
 
@@ -607,10 +666,13 @@ mod tests {
             people.get("c7").await.unwrap_err().status,
             StatusCode::NOT_FOUND
         );
-        assert_eq!(
-            people.get("../me").await.unwrap_err().status,
-            StatusCode::BAD_REQUEST
-        );
+        for bad in ["../me", "me", "people/me", "117"] {
+            assert_eq!(
+                people.get(bad).await.unwrap_err().status,
+                StatusCode::BAD_REQUEST,
+                "{bad}"
+            );
+        }
 
         // A missing scope says how to grant it.
         let scope = people.get("c403").await.unwrap_err();
@@ -648,7 +710,7 @@ mod tests {
         let last = seen.lock().unwrap().last().cloned().unwrap();
         assert_eq!(
             last,
-            r#"update c1:updateContact nicknames {"etag":"e-c1","nicknames":[{"value":"Alex"},{"value":"Xandi"}]}"#
+            r#"update c1:updateContact nicknames {"etag":"e-c1","metadata":{"sources":[{"etag":"e-c1","id":"c1","type":"CONTACT"}]},"nicknames":[{"value":"Alex"},{"value":"Xandi"}]}"#
         );
         assert_eq!(
             people

@@ -64,6 +64,20 @@ pub fn nicknames(contact: &Value, add: bool, name: &str) -> Option<Value> {
 }
 
 pub fn run(args: &[String], client: &Client, stdin: impl Read) -> Result<Value, String> {
+    // A change goes out once: a lost answer must not make a second contact.
+    let writer = client.clone().once();
+    // A refusal (4xx but 424) changed nothing; anything else may have.
+    let unknown = |e: String| {
+        if e.starts_with("Prism rejected the request (4")
+            && !e.starts_with("Prism rejected the request (424)")
+        {
+            e
+        } else {
+            format!(
+                "{e} (the change may or may not have happened: check with prism contacts get or search before trying again)"
+            )
+        }
+    };
     let arg = |i: usize| {
         args.get(i)
             .map(String::as_str)
@@ -77,19 +91,23 @@ pub fn run(args: &[String], client: &Client, stdin: impl Read) -> Result<Value, 
             None,
         ),
         (Some("get"), 2) => client.json("GET", &id_path(arg(1)?)?, None),
-        (Some("create"), 2) => client.json("POST", "/v1/contacts", Some(&body(arg(1)?, stdin)?)),
-        (Some("update"), 3) => {
-            client.json("PATCH", &id_path(arg(1)?)?, Some(&body(arg(2)?, stdin)?))
-        }
+        (Some("create"), 2) => writer
+            .json("POST", "/v1/contacts", Some(&body(arg(1)?, stdin)?))
+            .map_err(unknown),
+        (Some("update"), 3) => writer
+            .json("PATCH", &id_path(arg(1)?)?, Some(&body(arg(2)?, stdin)?))
+            .map_err(unknown),
         (Some("delete"), 2) => {
-            client.send("DELETE", &id_path(arg(1)?)?, None)?;
+            writer
+                .send("DELETE", &id_path(arg(1)?)?, None)
+                .map_err(unknown)?;
             Ok(json!({"deleted": arg(1)?}))
         }
         (Some("nickname"), n) if n >= 4 && (args[2] == "add" || args[2] == "remove") => {
             let path = id_path(arg(1)?)?;
             let contact = client.json("GET", &path, None)?["contact"].clone();
             match nicknames(&contact, args[2] == "add", &args[3..].join(" ")) {
-                Some(patch) => client.json("PATCH", &path, Some(&patch)),
+                Some(patch) => writer.json("PATCH", &path, Some(&patch)).map_err(unknown),
                 None => Ok(json!({"contact": contact})),
             }
         }

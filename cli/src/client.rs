@@ -74,6 +74,7 @@ fn client_config(env: Env) -> Result<(String, ClientConfig), String> {
 }
 
 /// Reports check results of this machine to Prism's event API.
+#[derive(Clone)]
 pub struct Client {
     pub url: String,
     pub token: String,
@@ -189,7 +190,14 @@ impl Client {
                     if status < 500 && status != 429 {
                         return Err(self.refusal(status, &data));
                     }
-                    format!("Prism answered {status}")
+                    // What the worker said, when it said something (a JSON error).
+                    match serde_json::from_slice::<Value>(&data)
+                        .ok()
+                        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+                    {
+                        Some(said) => format!("Prism answered {status}: {said}"),
+                        None => format!("Prism answered {status}"),
+                    }
                 }
                 Err(err) => go_request_error(&method, &target, &err),
             };
@@ -213,6 +221,12 @@ impl Client {
             "Prism rejected the request ({status}): {}",
             String::from_utf8_lossy(data).trim()
         )
+    }
+
+    /// This client without retries: for a change that must not happen twice.
+    pub fn once(mut self) -> Self {
+        self.retry.clear();
+        self
     }
 
     /// Sends a request and decodes the JSON answer.
