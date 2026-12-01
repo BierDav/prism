@@ -47,6 +47,35 @@ pub(crate) fn contact_node(contact: &str) -> Result<serde_json::Value, PrismErro
     }
 }
 
+/// Builds a dial-only peer contact (`tcp://127.0.0.1:9`) for `node` in the
+/// same Rocky database as `base_contact`. Used by admin hosts so they list
+/// ordinary member devices (phones, Macs) that dial in without manual config.
+pub(crate) fn dial_only_contact(
+    base_contact: &str,
+    node: &rocky_sdk::PublicKey,
+) -> Result<String, PrismError> {
+    let encoded = base_contact
+        .trim()
+        .strip_prefix(CONTACT_PREFIX)
+        .ok_or_else(|| invalid("not a peer contact (rocky://peer/...)"))?;
+    let bytes = BASE64URL_NOPAD
+        .decode(encoded.as_bytes())
+        .map_err(|err| invalid(format!("invalid peer contact: {err}")))?;
+    let mut record: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|err| invalid(format!("invalid peer contact: {err}")))?;
+    let obj = record
+        .as_object_mut()
+        .ok_or_else(|| invalid("invalid peer contact: not an object"))?;
+    obj.insert(
+        "node".into(),
+        serde_json::to_value(node).map_err(storage_err)?,
+    );
+    obj.insert("routes".into(), serde_json::json!(["tcp://127.0.0.1:9"]));
+    obj.insert("issuer".into(), serde_json::Value::Bool(false));
+    let encoded = BASE64URL_NOPAD.encode(&serde_json::to_vec(&record).map_err(storage_err)?);
+    Ok(format!("{CONTACT_PREFIX}{encoded}"))
+}
+
 /// Persists `key`'s 24-word phrase inside `directory` so future opens can
 /// supply it to `Configuration::identity`.
 pub(crate) fn save_identity(directory: &Path, key: &IdentityKey) -> Result<(), PrismError> {

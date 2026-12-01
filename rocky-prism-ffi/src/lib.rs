@@ -195,6 +195,7 @@ pub async fn open_replica(directory: String, dial: bool) -> Result<Arc<Replica>,
         Ok(Arc::new(Replica {
             client: RwLock::new(Some(Arc::new(client))),
             attachment,
+            peer_sync: std::sync::Mutex::new(None),
         }))
     })
     .await
@@ -219,8 +220,9 @@ async fn device_attachment() -> Result<rocky_tcp::Attachment, ReplicaError> {
 /// Opens this device's enrolled replica in `directory`: installed from
 /// `provisioning` (`prism-device-v1:...`, minted by fleet with
 /// `prism-worker provision`) on the first open, reused afterwards. `peers`
-/// are the workers' `wss://` contacts (`prism-worker peer`); the replica
-/// syncs with them on its own.
+/// are the configured contacts (hosts and/or workers); the replica syncs with
+/// them and automatically adds registered hosts from `settings`
+/// (`prism.host.<machine>`) and drops forgotten/retired ones.
 #[uniffi::export]
 pub async fn open_provisioned_replica(
     directory: String,
@@ -230,6 +232,7 @@ pub async fn open_provisioned_replica(
     on_runtime(async move {
         let attachment = device_attachment().await?;
         let network = rocky_sdk::Network::Borrowed(attachment.transport());
+        let configured_peers = peers.clone();
         let opened = async {
             let (client, _) =
                 PrismClient::open_invited_with_peers(directory, provisioning, Some(network), peers)
@@ -238,10 +241,29 @@ pub async fn open_provisioned_replica(
         }
         .await;
         match opened {
-            Ok(client) => Ok(Arc::new(Replica {
-                client: RwLock::new(Some(Arc::new(client))),
-                attachment: Some(attachment),
-            })),
+            Ok(client) => {
+                let client = Arc::new(client);
+                let mut applied = std::collections::BTreeMap::new();
+                let _ = client.sync_host_peers(&configured_peers, &mut applied).await;
+                let sync_client = Arc::clone(&client);
+                let peer_sync = RUNTIME.spawn(async move {
+                    let Ok(mut events) =
+                        sync_client.observe(Some(vec!["settings".to_string()])).await
+                    else {
+                        return;
+                    };
+                    while events.next().await.is_ok() {
+                        let _ = sync_client
+                            .sync_host_peers(&configured_peers, &mut applied)
+                            .await;
+                    }
+                });
+                Ok(Arc::new(Replica {
+                    client: RwLock::new(Some(client)),
+                    attachment: Some(attachment),
+                    peer_sync: std::sync::Mutex::new(Some(peer_sync)),
+                }))
+            }
             Err(err) => {
                 attachment.close().await;
                 Err(err.into())
@@ -256,6 +278,20 @@ pub async fn open_provisioned_replica(
 pub struct Replica {
     client: RwLock<Option<Arc<PrismClient>>>,
     attachment: Option<rocky_tcp::Attachment>,
+    peer_sync: std::sync::Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for Replica {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .peer_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
+    }
 }
 
 impl Replica {
@@ -271,6 +307,14 @@ impl Replica {
     /// `close`: the Kotlin object's `close()` is AutoCloseable's, which frees
     /// the handle.)
     pub async fn shutdown(&self) -> Result<(), ReplicaError> {
+        if let Some(handle) = self
+            .peer_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
         let Some(mut client) = self.client.write().await.take() else {
             return Ok(());
         };

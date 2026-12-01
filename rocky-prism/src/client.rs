@@ -380,6 +380,23 @@ impl PrismClient {
         Ok(added)
     }
 
+    /// Removes `device` from this replica's local peer list. Local only:
+    /// writes nothing to Rocky's replicated history.
+    pub async fn remove_peer(&self, device: rocky_sdk::DeviceId) -> Result<(), PrismError> {
+        self.db.remove_peer(device).await.map_err(storage_err)
+    }
+
+    /// The devices currently in this replica's local peer list.
+    pub async fn peer_devices(&self) -> Result<Vec<rocky_sdk::DeviceId>, PrismError> {
+        Ok(self
+            .rocky_status()
+            .await?
+            .peers()
+            .iter()
+            .map(|p| p.device)
+            .collect())
+    }
+
     /// Every member and their devices, as Rocky lists them. Rocky lists them
     /// only to an admin; any other device gets [`Members::NotAdmin`].
     pub async fn members(&self) -> Result<Members, PrismError> {

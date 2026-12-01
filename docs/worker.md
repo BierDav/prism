@@ -598,10 +598,14 @@ address). The lists, by device:
   every pod. A pod that joins by itself registers its in-cluster contact with
   pod 0 (`POST /v1/rocky/peers`), so scaling out needs no edit to the list.
 - **Dev hosts**: `PRISM_HOST_PEERS(_FILE)` seeds the first peers; after that
-  every host and every worker adds every registered host's contact itself
-  ("prism host").
-- **Phone and Macs**: the workers' `wss://` contacts (`rocky_peers`,
-  `rocky.peers`). They only dial, and the workers list them dial-only.
+  every host and every worker adds every registered host's contact and every
+  ordinary member device's dial-only contact itself (`keep_mesh`).
+- **Phone and Macs**: `rocky_peers` / `rocky.peers` seed the configured peers
+  (hosts' `tcp://<NetBird address>:7411` contacts, and any worker `wss://`
+  contacts kept alongside until removed from config). On open and whenever
+  `settings` changes, `rocky-prism-ffi` automatically adds newly registered
+  hosts (`prism.host.<machine>`) and drops forgotten/retired ones, with no
+  Rocky writes. They only dial, and the hosts and workers list them dial-only.
 
 A contact changes only with the device's node (a new replica) or its
 address.
