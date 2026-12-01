@@ -777,7 +777,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1926,7 +1926,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2140,7 +2140,7 @@ dependencies = [
 [[package]]
 name = "rocky-core"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.15#f8dbf9c67fa1173da95312f650fefba485cd673e"
+source = "git+https://github.com/BierDav/rocky?rev=32a90054bc0633eea0bb4beae3e21a539d331634#32a90054bc0633eea0bb4beae3e21a539d331634"
 dependencies = [
  "serde",
  "serde_bytes",
@@ -2152,7 +2152,7 @@ dependencies = [
 [[package]]
 name = "rocky-credentials"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.15#f8dbf9c67fa1173da95312f650fefba485cd673e"
+source = "git+https://github.com/BierDav/rocky?rev=32a90054bc0633eea0bb4beae3e21a539d331634#32a90054bc0633eea0bb4beae3e21a539d331634"
 dependencies = [
  "bip39",
  "chacha20poly1305",
@@ -2172,7 +2172,7 @@ dependencies = [
 [[package]]
 name = "rocky-platform"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.15#f8dbf9c67fa1173da95312f650fefba485cd673e"
+source = "git+https://github.com/BierDav/rocky?rev=32a90054bc0633eea0bb4beae3e21a539d331634#32a90054bc0633eea0bb4beae3e21a539d331634"
 dependencies = [
  "futures-util",
  "getrandom 0.2.17",
@@ -2230,7 +2230,7 @@ dependencies = [
 [[package]]
 name = "rocky-sdk"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.15#f8dbf9c67fa1173da95312f650fefba485cd673e"
+source = "git+https://github.com/BierDav/rocky?rev=32a90054bc0633eea0bb4beae3e21a539d331634#32a90054bc0633eea0bb4beae3e21a539d331634"
 dependencies = [
  "data-encoding",
  "futures-core",
@@ -2253,7 +2253,7 @@ dependencies = [
 [[package]]
 name = "rocky-secure"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.15#f8dbf9c67fa1173da95312f650fefba485cd673e"
+source = "git+https://github.com/BierDav/rocky?rev=32a90054bc0633eea0bb4beae3e21a539d331634#32a90054bc0633eea0bb4beae3e21a539d331634"
 dependencies = [
  "chacha20poly1305",
  "p2panda-core",
@@ -2274,7 +2274,7 @@ dependencies = [
 [[package]]
 name = "rocky-sqlite"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.15#f8dbf9c67fa1173da95312f650fefba485cd673e"
+source = "git+https://github.com/BierDav/rocky?rev=32a90054bc0633eea0bb4beae3e21a539d331634#32a90054bc0633eea0bb4beae3e21a539d331634"
 dependencies = [
  "cc",
  "js-sys",
@@ -2287,7 +2287,7 @@ dependencies = [
 [[package]]
 name = "rocky-sqlite-opfs"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.15#f8dbf9c67fa1173da95312f650fefba485cd673e"
+source = "git+https://github.com/BierDav/rocky?rev=32a90054bc0633eea0bb4beae3e21a539d331634#32a90054bc0633eea0bb4beae3e21a539d331634"
 dependencies = [
  "js-sys",
  "rsqlite-vfs",
@@ -2301,7 +2301,7 @@ dependencies = [
 [[package]]
 name = "rocky-storage"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.15#f8dbf9c67fa1173da95312f650fefba485cd673e"
+source = "git+https://github.com/BierDav/rocky?rev=32a90054bc0633eea0bb4beae3e21a539d331634#32a90054bc0633eea0bb4beae3e21a539d331634"
 dependencies = [
  "rocky-core",
  "rocky-platform",
@@ -2315,7 +2315,7 @@ dependencies = [
 [[package]]
 name = "rocky-tcp"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.15#f8dbf9c67fa1173da95312f650fefba485cd673e"
+source = "git+https://github.com/BierDav/rocky?rev=32a90054bc0633eea0bb4beae3e21a539d331634#32a90054bc0633eea0bb4beae3e21a539d331634"
 dependencies = [
  "futures-util",
  "rocky-core",
@@ -2409,7 +2409,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2813,7 +2813,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
