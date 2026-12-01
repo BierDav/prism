@@ -195,22 +195,18 @@ pub async fn open_replica(directory: String, dial: bool) -> Result<Arc<Replica>,
         Ok(Arc::new(Replica {
             client: RwLock::new(Some(Arc::new(client))),
             attachment,
+            peer_sync: std::sync::Mutex::new(None),
         }))
     })
     .await
 }
 
-/// The route a phone or a Mac advertises: nobody dials it (`prism-worker
-/// peer -` mints the workers' contact for it with the same placeholder).
-const DIAL_ONLY: &str = "tcp://127.0.0.1:9";
-
-/// A phone's or a Mac's network: it dials the workers' routes
-/// (`wss://prism.quickme.at/rocky/<pod>`, docs/worker.md) and syncs over the
-/// links it opens. Rocky refuses an attachment that accepts nothing as a
-/// device's network, so it listens on loopback, where no one else reaches it.
+/// A phone's or a Mac's network: it only dials, the hosts' `tcp://` contacts
+/// and the workers' `wss://` routes (docs/worker.md), and syncs over the
+/// links it opens. A dial-only attachment advertises no route, so no peer
+/// learns one for it or tries to dial it.
 async fn device_attachment() -> Result<rocky_tcp::Attachment, ReplicaError> {
-    rocky_tcp::Options::new(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
-        .advertise(DIAL_ONLY)
+    rocky_tcp::Options::dialer()
         .start()
         .await
         .map_err(|err| ReplicaError::Storage(format!("starting rocky-tcp: {err}")))
@@ -219,8 +215,11 @@ async fn device_attachment() -> Result<rocky_tcp::Attachment, ReplicaError> {
 /// Opens this device's enrolled replica in `directory`: installed from
 /// `provisioning` (`prism-device-v1:...`, minted by fleet with
 /// `prism-worker provision`) on the first open, reused afterwards. `peers`
-/// are the workers' `wss://` contacts (`prism-worker peer`); the replica
-/// syncs with them on its own.
+/// are the configured contacts (hosts and/or workers). Before it returns, the
+/// replica adds one contact per node: a host's current registration, else
+/// the configured contact, so a host that moved keeps its new address across
+/// restarts. While open, it adds newly registered hosts by itself
+/// ([`rocky_prism::HostPeerSync`]); it never removes a peer.
 #[uniffi::export]
 pub async fn open_provisioned_replica(
     directory: String,
@@ -230,18 +229,29 @@ pub async fn open_provisioned_replica(
     on_runtime(async move {
         let attachment = device_attachment().await?;
         let network = rocky_sdk::Network::Borrowed(attachment.transport());
-        let opened = async {
-            let (client, _) =
-                PrismClient::open_invited_with_peers(directory, provisioning, Some(network), peers)
-                    .await?;
-            Ok::<_, PrismError>(client)
-        }
-        .await;
-        match opened {
-            Ok(client) => Ok(Arc::new(Replica {
-                client: RwLock::new(Some(Arc::new(client))),
-                attachment: Some(attachment),
-            })),
+        match PrismClient::open_invited(directory, provisioning, Some(network)).await {
+            Ok(client) => {
+                let client = Arc::new(client);
+                let mut sync = rocky_prism::HostPeerSync::new(peers);
+                // The configured contacts aren't applied blindly: a stale one
+                // would replace a moved host's registered route.
+                match sync.reconcile(&client).await {
+                    Ok(report) => {
+                        for skipped in report.skipped {
+                            eprintln!("prism: skipped a peer: {skipped}");
+                        }
+                    }
+                    // The watcher tries again.
+                    Err(err) => eprintln!("prism: adding the peers failed: {err}"),
+                }
+                let watched = Arc::clone(&client);
+                let peer_sync = RUNTIME.spawn(async move { sync.run(&watched).await });
+                Ok(Arc::new(Replica {
+                    client: RwLock::new(Some(client)),
+                    attachment: Some(attachment),
+                    peer_sync: std::sync::Mutex::new(Some(peer_sync)),
+                }))
+            }
             Err(err) => {
                 attachment.close().await;
                 Err(err.into())
@@ -256,11 +266,51 @@ pub async fn open_provisioned_replica(
 pub struct Replica {
     client: RwLock<Option<Arc<PrismClient>>>,
     attachment: Option<rocky_tcp::Attachment>,
+    peer_sync: std::sync::Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for Replica {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .peer_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
+    }
 }
 
 impl Replica {
     async fn client(&self) -> Result<Arc<PrismClient>, ReplicaError> {
         self.client.read().await.clone().ok_or(ReplicaError::Closed)
+    }
+
+    /// The routes this replica dials each peer at, by node (lowercase hex).
+    /// Not exported to the apps: for the tests.
+    #[doc(hidden)]
+    pub async fn peer_routes(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>, ReplicaError> {
+        let client = self.client().await?;
+        on_runtime(async move { Ok(client.peer_routes().await?) }).await
+    }
+
+    /// The nodes (hex) this replica lists as peers. Not exported to the
+    /// apps: for the tests.
+    #[doc(hidden)]
+    pub async fn peer_nodes(&self) -> Result<Vec<String>, ReplicaError> {
+        let client = self.client().await?;
+        on_runtime(async move {
+            Ok(client
+                .peer_devices()
+                .await?
+                .into_iter()
+                .map(|device| device.key().to_hex())
+                .collect())
+        })
+        .await
     }
 }
 
@@ -271,6 +321,14 @@ impl Replica {
     /// `close`: the Kotlin object's `close()` is AutoCloseable's, which frees
     /// the handle.)
     pub async fn shutdown(&self) -> Result<(), ReplicaError> {
+        if let Some(handle) = self
+            .peer_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
         let Some(mut client) = self.client.write().await.take() else {
             return Ok(());
         };

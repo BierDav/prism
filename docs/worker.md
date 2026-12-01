@@ -600,8 +600,33 @@ address). The lists, by device:
 - **Dev hosts**: `PRISM_HOST_PEERS(_FILE)` seeds the first peers; after that
   every host and every worker adds every registered host's contact itself
   ("prism host").
-- **Phone and Macs**: the workers' `wss://` contacts (`rocky_peers`,
-  `rocky.peers`). They only dial, and the workers list them dial-only.
+- **Phone and Macs**: `rocky_peers` / `rocky.peers` (hosts' `tcp://<NetBird
+  address>:7411` contacts and, until they are taken out, the workers'
+  `wss://` contacts). While the replica is open, `rocky-prism`'s
+  `HostPeerSync` adds every registered host (`prism.host.<machine>`) as it
+  registers. It keeps one contact per node: a host's current registration
+  wins over a configured contact for the same node, at every open too, so a
+  host that moved keeps its new address across restarts even while the
+  configuration still names the old one. A changed registration is added
+  again, and Rocky replaces that node's route.
+
+  It only adds; it never removes a peer. The peer the device joined through,
+  peers added by hand, peers Rocky learned on its own, and retired or
+  forgotten hosts all stay. A retired host's peer only costs failed dials
+  under Rocky's backoff; cleaning those up is a later change (or remove the
+  peer by hand). A failed add that Rocky marks retryable (`Busy`, a conflict)
+  is tried again after a backoff (1 s, doubling to a minute); only a contact
+  Rocky refuses for good is skipped, until it changes. Peer changes are local
+  settings, never Rocky's replicated history, and an idle replica reads and
+  writes nothing.
+
+  The apps only dial (`rocky_tcp::Options::dialer()`), advertising no route,
+  so no host or worker has a route to them and none tries to dial them; their
+  links carry the sync both ways. Workers and hosts skip an app's old contact
+  (route `tcp://127.0.0.1:9`, from before the apps only dialed) in
+  `PRISM_WORKER_PEERS` / `PRISM_HOST_PEERS`, so those entries can go.
+  Rocky offers no way to drop just that route from a peer it already saved:
+  `remove_peer` would also keep the app from being learned again.
 
 A contact changes only with the device's node (a new replica) or its
 address.
@@ -613,9 +638,6 @@ address.
   sets up profiles on the phone, or the leader (phase 2) seeds them once.
 - Revoking a device needs the root key and a running device. There is no
   command for it yet.
-- A rocky-tcp node needs a transport that accepts connections. A dial-only
-  attachment (`Options::dialer()`) is refused as a node's network, so the
-  apps need a listening or external attachment.
 
 ## Sealing
 

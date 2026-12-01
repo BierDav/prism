@@ -450,10 +450,21 @@ async fn auto_join(
 /// keeps a worker from starting. Rocky keeps the peers it already knows
 /// across restarts. On 2026-11-27, `PEERS` still held contacts from before the
 /// Rocky beta.4 upgrade (contact version 3), and every restarted worker
-/// crash-looped on "unsupported contact version".
+/// crash-looped on "unsupported contact version". An app's old contact
+/// (route `tcp://127.0.0.1:9`) is skipped: the apps only dial.
 pub(crate) async fn add_configured_peers(client: &PrismClient, peers: Vec<String>) -> u32 {
     let mut added = 0;
     for (i, contact) in peers.into_iter().enumerate() {
+        // A phone's or a Mac's old contact: the apps dial the workers and
+        // hosts, and need no entry here.
+        if rocky_prism::enroll::is_legacy_app_contact(&contact) {
+            eprintln!(
+                "prism-worker: skipping configured peer {i}: an app's old dial-only contact \
+                 ({}); the apps dial, drop it from PRISM_WORKER_PEERS",
+                rocky_prism::enroll::LEGACY_APP_ROUTE
+            );
+            continue;
+        }
         match client.add_peers(vec![contact]).await {
             Ok(n) => added += n,
             Err(err) => eprintln!("prism-worker: skipping configured peer {i}: {err}"),
@@ -752,5 +763,68 @@ mod tests {
         .expect("a stale contact is skipped");
         worker.close().await.expect("close");
         other.close().await.expect("close");
+    }
+
+    /// An app's contact from before the apps only dialed (route
+    /// `tcp://127.0.0.1:9`) in `PRISM_WORKER_PEERS` is not added.
+    #[tokio::test]
+    async fn an_apps_old_dial_only_contact_is_not_added() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pod0 = open_from(
+            dir.path().join("pod0").display().to_string(),
+            loopback().await,
+            env(BTreeMap::new()),
+        )
+        .await
+        .expect("pod0");
+        let old_app = rocky_tcp::Options::new(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .advertise(rocky_prism::enroll::LEGACY_APP_ROUTE)
+            .start()
+            .await
+            .expect("old app attachment");
+        let app = PrismClient::open_invited(
+            dir.path().join("app").display().to_string(),
+            pod0.invite(Some("david-pixel")).await.expect("invite app"),
+            Some(Network::Borrowed(old_app.transport())),
+        )
+        .await
+        .expect("app");
+        let app_contact = app.contact().await.expect("app contact");
+        assert!(rocky_prism::enroll::is_legacy_app_contact(&app_contact));
+        let vars = BTreeMap::from([(
+            "PRISM_WORKER_INVITATION",
+            pod0.invite(Some("prism-worker-1")).await.expect("invite"),
+        )]);
+        let worker = open_from(
+            dir.path().join("worker").display().to_string(),
+            loopback().await,
+            env(vars),
+        )
+        .await
+        .expect("worker");
+        // (Rocky may still learn the app from pod 0 on its own: what it
+        // learns is not the configuration's doing.)
+        assert_eq!(
+            add_configured_peers(&worker, vec![app_contact.clone()]).await,
+            0,
+            "the app's old contact is skipped"
+        );
+        assert_eq!(
+            worker
+                .add_peers(vec![app_contact])
+                .await
+                .expect("add_peers"),
+            0,
+            "add_peers skips it too"
+        );
+        assert_eq!(
+            add_configured_peers(&worker, vec![pod0.contact().await.expect("contact")]).await,
+            1,
+            "a reachable contact is still added"
+        );
+        for client in [worker, app, pod0] {
+            client.close().await.expect("close");
+        }
+        old_app.close().await;
     }
 }

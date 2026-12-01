@@ -648,10 +648,12 @@ chosen without one.
       reaches the phone and the TV; the phone's metrics arrive in
       ClickHouse.
    10. **The apps sync with the hosts.** The phone's `rocky_peers` and the
-       Macs' peers are the hosts' contacts; the hosts list the devices'
-       contacts; the apps add newly registered hosts by themselves. Verified:
-       with the workers removed from the phone's peers, an approval and an
-       agent request make the round trip.
+       Macs' peers are the hosts' contacts; the apps only dial
+       (`Options::dialer()`), so the hosts list no contact for them; the apps
+       add newly registered hosts by themselves (`HostPeerSync`, add-only:
+       retired hosts stay as peers until a later change cleans them up).
+       Verified: with the worker that issued the invitation offline, an
+       approval and an agent request make the round trip through the hosts.
    11. **The owner to david-server.** `link-owner` on david-server's host,
        approved on pod 0, then the swap. Verified: `GET /v1/rocky/admins` on
        david-server says `owner`; a test device joins with an invitation from

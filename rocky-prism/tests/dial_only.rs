@@ -1,5 +1,6 @@
-//! Phones and Macs only dial: the workers can't reach them. Rows still flow
-//! from one such device to another through a worker.
+//! Phones and Macs only dial (`Options::dialer()`): they advertise no route,
+//! so nobody can reach them. Rows still flow from one such device to another
+//! through a worker, and the worker lists no route for either.
 
 use rocky_prism::{PrismClient, PrismError, PutPlacementProfileRequest};
 use rocky_sdk::Network;
@@ -68,20 +69,21 @@ async fn wait_for(client: &PrismClient, expected: &[&str]) {
     }
 }
 
-async fn unreachable() -> rocky_tcp::Attachment {
-    rocky_tcp::Options::new(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .advertise("tcp://127.0.0.1:9")
+/// An app's network, as `rocky-prism-ffi` opens it: it only dials and
+/// advertises no route.
+async fn dialer() -> rocky_tcp::Attachment {
+    rocky_tcp::Options::dialer()
         .start()
         .await
-        .expect("rocky-tcp on loopback")
+        .expect("rocky-tcp dialer")
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rows_flow_between_dial_only_devices_through_a_worker() {
     let dir = tempfile::tempdir().expect("tempdir");
     let attach_w = loopback().await;
-    let attach_a = unreachable().await;
-    let attach_b = unreachable().await;
+    let attach_a = dialer().await;
+    let attach_b = dialer().await;
     let worker = PrismClient::open_or_create(
         dir.path().join("w").display().to_string(),
         Some(Network::Borrowed(attach_w.transport())),
@@ -98,6 +100,16 @@ async fn rows_flow_between_dial_only_devices_through_a_worker() {
     wait_for(&client_b, &["from-a"]).await;
     put_profile(&client_b, "from-b").await;
     wait_for(&client_a, &["from-a", "from-b"]).await;
+
+    let routes = worker.peer_routes().await.expect("worker's peer routes");
+    for client in [&client_a, &client_b] {
+        let node = client.node().await.expect("node").to_lowercase();
+        let dialable = routes.get(&node).cloned().unwrap_or_default();
+        assert!(
+            dialable.is_empty(),
+            "the worker has a route for a dial-only device: {dialable:?}"
+        );
+    }
 
     for client in [worker, client_a, client_b] {
         client.close().await.expect("close");

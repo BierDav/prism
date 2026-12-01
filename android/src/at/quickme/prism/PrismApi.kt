@@ -225,7 +225,7 @@ object PrismApi {
     fun status(c: Context): String = when {
         Sample.on(c) -> "sample mode"
         Settings.rockyProvisioning(c).isEmpty() -> "not provisioned (rocky_provisioning)"
-        opened != null -> "open, syncing with ${PrismReplica.peers(Settings.rockyPeers(c)).size} worker(s)"
+        opened != null -> "open, syncing with ${PrismReplica.peers(Settings.rockyPeers(c)).size} peer(s)"
         failure == null -> "closed while nothing needs it (screen off, not charging); opens again on use"
         else -> failure ?: "not open yet"
     }

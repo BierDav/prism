@@ -19,9 +19,9 @@ Where things come from:
 Prism's alerts, agents, questions and approvals are the phone's own replica of
 Prism's Rocky database (docs/prism-api.md, "Identity and enrollment"):
 `rocky_provisioning` is the phone's provisioning (`prism-worker provision
-david-pixel`, a secret in sops) and `rocky_peers` the workers' contacts
-(`prism-worker peer`, one per line). Each worker lists the phone in its
-`PEERS` with the route `127.0.0.1:9`.
+david-pixel`, a secret in sops) and `rocky_peers` the hosts' and/or workers'
+contacts (one per line). The phone only dials; no worker or host needs a
+contact for it (an old `127.0.0.1:9` entry in `PEERS` is skipped).
 
 Every value comes from fleet (`hosts/prism-phone.nix` and sops). None is ever
 on a command line, in logcat or in a file on the phone.
