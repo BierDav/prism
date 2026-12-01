@@ -335,9 +335,14 @@ else is a new service.
      cluster and the direct credential files are gone.
    Then remove the drill users and the block from both hosts. Ordinary hosts
    render byte-identical configs without an override (test).
-2. **`prism host` mesh.** A decentralized version of the @grok bot: you
-   address a dev host from wherever you are, and that host's own agent answers
-   in place, with no central service in between. Replica plus NetBird listener
+2. **`prism host` mesh.** A decentralized version of xAI's Grok Bot. Grok
+   Bot runs always-on AI teammates on a computer in xAI's cloud: a chief of
+   staff orchestrates specialist bots, they pass work in shared threads, and
+   pull the owner in only for approvals and judgment calls. Here every dev
+   host's orchestrator (its T3 and agents) is such a bot, running on the
+   owner's own hosts; Prism's replicated threads and requests are how they
+   talk to each other and to the owner, so they keep working without the
+   cluster and no central service sits in between. Replica plus NetBird listener
    on every dev host; requests addressed to a host are pre-claimed as
    `host:<machine>`; every pod and host is a Rocky admin. Verified by blocking
    `prism.quickme.at` on two hosts: a request written on one runs on the
