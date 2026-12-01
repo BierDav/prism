@@ -15,7 +15,6 @@ object ScreenContext {
         val app: String,
         val pkg: String,
         val url: String = "",
-        val title: String = "",
         val chat: String = "",
         val roomId: String = "",
     )
@@ -31,10 +30,10 @@ object ScreenContext {
     private val ROOM_TITLES = setOf("roomToolbarTitleView", "room_toolbar_title", "timeline_toolbar_title", "room-title")
 
     /**
-     * What [nodes] (the app's structure), [webUri] (its AssistContent's page)
-     * and [title] (the window's) say is open in [pkg], named [app].
+     * What [nodes] (the app's structure) and [webUri] (its AssistContent's
+     * page) say is open in [pkg], named [app].
      */
-    fun read(app: String, pkg: String, webUri: String?, title: String, nodes: List<Node>): Under {
+    fun read(app: String, pkg: String, webUri: String?, nodes: List<Node>): Under {
         val browser = pkg in FIREFOX || pkg in CHROME
         val url = when {
             !webUri.isNullOrBlank() && (webUri.startsWith("http://") || webUri.startsWith("https://")) -> webUri
@@ -43,7 +42,7 @@ object ScreenContext {
             else -> ""
         }
         val chat = if (pkg in ELEMENT) nodes.firstOrNull { it.id in ROOM_TITLES && it.text.isNotBlank() }?.text?.trim().orEmpty() else ""
-        return Under(app, pkg, url = url, title = title.takeIf { browser && it.isNotBlank() && it != app }.orEmpty(), chat = chat)
+        return Under(app, pkg, url = url, chat = chat)
     }
 
     /** A URL bar's text as a URL: "example.com/a" → "https://example.com/a"; a search term stays out. */
@@ -54,13 +53,10 @@ object ScreenContext {
         return "https://$t"
     }
 
-    /** [u] for the model's context, one line: "Under the overlay: Firefox, showing https://… ("Title")." */
+    /** [u] for the model's context, one line: "Under the overlay the owner has Firefox open, showing https://…" */
     fun describe(u: Under): String = buildString {
         append("Under the overlay the owner has ").append(u.app.ifBlank { u.pkg }).append(" open")
-        if (u.url.isNotEmpty()) {
-            append(", showing ").append(u.url)
-            if (u.title.isNotEmpty()) append(" (\"").append(u.title).append("\")")
-        }
+        if (u.url.isNotEmpty()) append(", showing ").append(u.url)
         if (u.chat.isNotEmpty()) {
             append(", in the chat \"").append(u.chat).append("\"")
             if (u.roomId.isNotEmpty()) append(" (Matrix room ").append(u.roomId).append(")")

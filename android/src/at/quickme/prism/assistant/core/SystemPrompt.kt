@@ -81,7 +81,7 @@ object SystemPrompt {
         appendLine()
         appendLine("Now: ${c.now} (${c.timeZone}).")
         if (c.battery.isNotEmpty()) appendLine("Battery: ${c.battery}.")
-        if (c.screen.isNotEmpty() && !c.background) appendLine(c.screen)
+        if (c.screen.isNotEmpty()) appendLine(c.screen)
         if (c.call.isNotEmpty()) {
             appendLine(c.call + " Keep answers short. Placing a call, or starting playback (play, next, previous, toggle), now needs the owner's tap on a show_ui confirmation first: the tool refuses and says how to ask. set_volume without a stream changes the call's volume (the ringer's while it rings).")
         }

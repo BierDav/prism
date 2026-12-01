@@ -6,7 +6,6 @@ import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
@@ -29,15 +28,12 @@ class PrismAssistantService : VoiceInteractionService() {
         super.onReady()
         // The app on the screen's view structure and AssistContent (what is
         // open under the overlay: core/ScreenContext.kt), which Android sends
-        // with "Use text from screen" on: Prism switches it on itself (it may
-        // write secure settings). Its screenshot too, which Android sends only
-        // with Settings › Apps › Default apps › Digital assistant › Use
-        // screenshot on (it then also flashes the screen's edges: Prism is no
-        // preinstalled assistant). The overlay's "Screen" attaches it
-        // (assistant/PhoneScreenCapture.kt).
+        // with "Use text from screen" on (Android's default). Its screenshot
+        // too, which Android sends only with Settings › Apps › Default apps ›
+        // Digital assistant › Use screenshot on. Either flashes the screen's
+        // edges: Prism is no preinstalled assistant. The overlay's "Screen"
+        // attaches the screenshot (assistant/PhoneScreenCapture.kt).
         setDisabledShowContext(0)
-        runCatching { Settings.Secure.putInt(contentResolver, "assist_structure_enabled", 1) }
-            .onFailure { Log.w("PrismAssistant", "Could not switch on the screen's text for the assistant", it) }
         enableInvocationEffect()
         buds.start()
     }
@@ -129,16 +125,11 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         val pkg = structure.activityComponent?.packageName ?: return
         if (pkg == context.packageName) return
         val nodes = ArrayList<ScreenContext.Node>()
-        var title = ""
-        for (w in 0 until structure.windowNodeCount) {
-            val window = structure.getWindowNodeAt(w)
-            if (title.isEmpty()) title = window.title?.toString().orEmpty()
-            collect(window.rootViewNode, nodes)
-        }
+        for (w in 0 until structure.windowNodeCount) collect(structure.getWindowNodeAt(w).rootViewNode, nodes)
         val app = runCatching {
             context.packageManager.getApplicationLabel(context.packageManager.getApplicationInfo(pkg, 0)).toString()
         }.getOrDefault(pkg)
-        under = ScreenContext.read(app, pkg, state.assistContent?.webUri?.toString(), title, nodes)
+        under = ScreenContext.read(app, pkg, state.assistContent?.webUri?.toString(), nodes)
     }
 
     /** The structure's views, depth first, at most 3000 (an app's whole screen is far fewer). */

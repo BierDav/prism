@@ -16,29 +16,29 @@ private fun check(ok: Boolean, what: String) {
 
 internal fun screenContextChecks() {
     // --- Browsers ---
-    val firefox = ScreenContext.read("Firefox", "org.mozilla.firefox", "https://example.com/a?b=1", "Example – Firefox", emptyList())
-    check(firefox.url == "https://example.com/a?b=1" && firefox.title == "Example – Firefox", "Firefox's page from its AssistContent")
-    val bar = ScreenContext.read("Firefox", "org.mozilla.firefox", null, "", listOf(Node("mozac_browser_toolbar_url_view", "example.com/news")))
+    val firefox = ScreenContext.read("Firefox", "org.mozilla.firefox", "https://example.com/a?b=1", emptyList())
+    check(firefox.url == "https://example.com/a?b=1", "Firefox's page from its AssistContent")
+    val bar = ScreenContext.read("Firefox", "org.mozilla.firefox", null, listOf(Node("mozac_browser_toolbar_url_view", "example.com/news")))
     check(bar.url == "https://example.com/news", "else from its URL bar: ${bar.url}")
-    val chrome = ScreenContext.read("Chrome", "com.android.chrome", null, "", listOf(Node("url_bar", "https://orf.at/")))
+    val chrome = ScreenContext.read("Chrome", "com.android.chrome", null, listOf(Node("url_bar", "https://orf.at/")))
     check(chrome.url == "https://orf.at/", "Chrome's URL bar")
-    val search = ScreenContext.read("Firefox", "org.mozilla.firefox", null, "", listOf(Node("mozac_browser_toolbar_url_view", "weather graz")))
+    val search = ScreenContext.read("Firefox", "org.mozilla.firefox", null, listOf(Node("mozac_browser_toolbar_url_view", "weather graz")))
     check(search.url.isEmpty(), "a search typed in the bar is no URL")
-    val web = ScreenContext.read("Firefox", "org.mozilla.firefox", "content://x", "", listOf(Node(webDomain = "news.ycombinator.com")))
+    val web = ScreenContext.read("Firefox", "org.mozilla.firefox", "content://x", listOf(Node(webDomain = "news.ycombinator.com")))
     check(web.url == "https://news.ycombinator.com", "a web view's domain when nothing better; no content:// page")
-    val other = ScreenContext.read("Maps", "com.google.android.apps.maps", "https://maps.app", "Maps", listOf(Node("url_bar", "x.com")))
-    check(other.url == "https://maps.app" && other.title.isEmpty(), "an app's own web page, no URL bar guessing outside browsers")
+    val other = ScreenContext.read("Maps", "com.google.android.apps.maps", "https://maps.app", listOf(Node("url_bar", "x.com")))
+    check(other.url == "https://maps.app", "an app's own web page, no URL bar guessing outside browsers")
     check(ScreenContext.url("http://a.b") == "http://a.b" && ScreenContext.url("localhost") == null, "URLs from a bar's text")
 
     // --- Element ---
-    val element = ScreenContext.read("Element", "im.vector.app", null, "", listOf(Node("roomToolbarTitleView", "Familie Bieregger "), Node("composerEditText", "hi")))
+    val element = ScreenContext.read("Element", "im.vector.app", null, listOf(Node("roomToolbarTitleView", "Familie Bieregger "), Node("composerEditText", "hi")))
     check(element.chat == "Familie Bieregger", "Element's open chat")
-    val elementX = ScreenContext.read("Element X", "io.element.android.x", null, "", emptyList())
+    val elementX = ScreenContext.read("Element X", "io.element.android.x", null, emptyList())
     check(elementX.chat.isEmpty(), "Element X says no chat")
 
     // --- What the model reads ---
     check(
-        ScreenContext.describe(firefox) == "Under the overlay the owner has Firefox open, showing https://example.com/a?b=1 (\"Example – Firefox\"). \"This page\", \"this chat\" or \"this\" mean it.",
+        ScreenContext.describe(firefox) == "Under the overlay the owner has Firefox open, showing https://example.com/a?b=1. \"This page\", \"this chat\" or \"this\" mean it.",
         "a page: ${ScreenContext.describe(firefox)}",
     )
     check(
