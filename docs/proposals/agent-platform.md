@@ -13,8 +13,8 @@ using, and keep working when a dev host or the whole cluster is down. Roughly
 
 - **P1 Free for commercial use.** Everything reused must be free for the
   owner's commercial products (this ruled out StackBlitz/WebContainers).
-- **P2 Few components, monolithic.** Prism is the monolith: workers in the
-  cluster, the `prism` CLI on every host, the apps. Add libraries and tools,
+- **P2 Few components, monolithic.** Prism is the monolith: `prism host` on
+  every dev host, the `prism` CLI, the apps. Add libraries and tools,
   not services. No patchwork ("Fleckenteppich") of small services.
 - **P3 Reuse, then rewrite, then fork.** Reuse existing projects as they are.
   If they don't fit, write new code (cheap with agents). Fork only as the last
@@ -32,6 +32,14 @@ using, and keep working when a dev host or the whole cluster is down. Roughly
   images; debug bridges bound to localhost.
 - **P9 Existing features are not sacred.** If a Prism feature (for example
   the A2UI cards) stands in the way of a simpler design, rework or remove it.
+- **P10 Prism is client-only (owner decision of 2026-12-01).** Prism runs no
+  workers in the cluster. It runs on the owner's own devices (the dev hosts,
+  Macs and the phone, meshed over NetBird) and consumes the cluster's services
+  like any other client: ClickHouse, mail, ntfy, Alertmanager, Gitea, the
+  CLIProxy gateway. When the cluster is gone, Prism keeps working and only
+  those services are missing. Duties the workers have today (the leader's
+  scans, push, alert numbering, webhooks, the public endpoint, enrollment and
+  the root key) move to the mesh; see "Prism leaves the cluster" below.
 
 ## User stories
 
@@ -220,6 +228,10 @@ Watch                mic and speech; relays through the phone, no own state
 New moving parts: `prism host` (an existing binary in a new mode). Nothing
 else is a new service.
 
+**Superseded in part by P10:** the `prism-worker` pods above go away. Their
+duties move to the `prism host` mesh; the cluster keeps only services Prism
+consumes. The design for that is the slice "Prism leaves the cluster".
+
 ### Decisions
 
 1. **Lobby and claiming.** A task starts on the device that started it.
@@ -353,6 +365,11 @@ else is a new service.
    audible word on 20 questions. Then warm Claude Code in the phone's container, started on
    the press, streaming into speech, phone tools through `prism-tool`.
    Measured against the baseline; Koog and A2UI go when the target is met.
+2b. **Prism leaves the cluster (P10).** Every worker duty moves to the
+   `prism host` mesh (leader chosen inside the mesh, not by a Kubernetes
+   Lease); the owner identity and root key move to fleet's secrets; the
+   cluster keeps only consumed services. Verified by scaling the worker pods
+   to zero: requests, approvals, pushes and alerts keep working.
 4. **Spaces and `http` tunnels**, then PR preview links (stories 1-5).
 5. **macOS slots and `window` tunnels.**
 
