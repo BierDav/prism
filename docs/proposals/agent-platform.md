@@ -139,10 +139,10 @@ Resilience
   `27dfd00ce` ("remove coordinator finality from the core"), and no Prism
   code uses the coordinator any more. The "Sealing" section of
   `docs/worker.md` still describes the old coordinated sealing and is out of
-  date. So Prism itself doesn't depend on where the voters run; how seals and
-  history pruning work without the cluster still needs checking (replicas
-  refuse writes at 512 MiB of retained history). The leading worker is chosen
-  by a Kubernetes Lease.
+  date. So Prism itself doesn't depend on where the voters run. Seals and
+  history pruning need an admin or issuer: a replica refuses writes once
+  it holds 64 MiB or 65,536 handles of retained history, and only pod 0 was an
+  admin (see Decision 5). The leading worker is chosen by a Kubernetes Lease.
 - Fleet owns the gateway URL and client key in every harness config
   (`fleet/agents/profiles/lib.nix`, rendered by `apply-config.sh` into
   `~/.claude/settings.json`, `~/.config/claude-t3/settings.json`,
@@ -262,10 +262,16 @@ else is a new service.
    leader's scans of T3 (`worker/src/leader.rs`, `tick_scans`); each
    `prism host` runs the same scans for its own T3, so new approvals still
    appear during an outage.
-   Cluster-only duties (alert numbering, push through ntfy) pause. Open
-   research: how seals and history pruning work in Rocky beta.14 without the
-   cluster, since a replica refuses writes at 512 MiB of retained history.
-   A bad result stops slice 2 until it is solved.
+   Cluster-only duties (alert numbering, push through ntfy) pause.
+   **Seals and pruning (researched, owner decision of 2026-12-01):** Rocky
+   seals have no quorum; competing seals resolve by precedence (Owner >
+   Trusted > Issuer, then the lowest id), and only an admin or issuer seals
+   and prunes. A replica refuses local writes and incoming sync once it
+   retains 64 MiB or 65,536 handles of history (about 28 MiB a day today), so
+   a replica that cannot prune fills up within 2-3 days of an outage. Every
+   worker pod and every `prism host` is therefore promoted to a trusted Rocky
+   admin (`prism-worker make-admins`, root key lent for that one call), so
+   any replica can seal and prune on its own.
 6. **Gateway.** CLIProxy stays unmodified in the cluster. For a long outage,
    a bypass by hand on a dev host (owner decision of 2026-12-01):
    - **Switch:** `fleet-gateway use direct` (in fleet, which owns every
@@ -329,11 +335,15 @@ else is a new service.
      cluster and the direct credential files are gone.
    Then remove the drill users and the block from both hosts. Ordinary hosts
    render byte-identical configs without an override (test).
-2. **`prism host` mesh.** Replica plus NetBird listener on every dev host;
-   requests addressed to a host are pre-claimed as `host:<machine>`.
-   Verified by blocking `prism.quickme.at` on two hosts: a request written on
-   one runs on the other, and nothing runs twice. Starts with the seal and
-   history research.
+2. **`prism host` mesh.** A decentralized version of the @grok bot: you
+   address a dev host from wherever you are, and that host's own agent answers
+   in place, with no central service in between. Replica plus NetBird listener
+   on every dev host; requests addressed to a host are pre-claimed as
+   `host:<machine>`; every pod and host is a Rocky admin. Verified by blocking
+   `prism.quickme.at` on two hosts: a request written on one runs on the
+   other, and nothing runs twice. Status: implemented in Prism PR #56 (local
+   acceptance test passes); fleet rollout and the live acceptance test
+   follow.
 3. **Quick questions.** First Koog's baseline: end of speech to the first
    audible word on 20 questions. Then warm Claude Code in the phone's container, started on
    the press, streaming into speech, phone tools through `prism-tool`.
