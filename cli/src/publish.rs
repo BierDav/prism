@@ -415,6 +415,19 @@ pub fn classify(err: &str) -> Answer {
     }
 }
 
+/// Classifies a `POST /v1/publications` failure using its delivery outcome:
+/// creation is retried only after a pre-send connection failure or 429
+/// (`Delivery::NotSent`), never after a 5xx or post-send error where the
+/// publication may already have been created.
+fn classify_create(err: &crate::client::RequestError) -> Answer {
+    match err.delivery {
+        crate::client::Delivery::Uncertain => Answer::Refused(err.message.clone()),
+        crate::client::Delivery::NotSent | crate::client::Delivery::Refused => {
+            classify(&err.message)
+        }
+    }
+}
+
 /// Sleeps `d` in short steps; false when a signal came.
 fn pause(d: Duration) -> bool {
     let until = Instant::now() + d;
@@ -555,7 +568,7 @@ pub fn run(args: &[String], mut client: Client) -> i32 {
                 "authenticated": o.authenticated, "forSeconds": o.for_seconds,
                 "resumes": resumes,
             });
-            match client.json("POST", "/v1/publications", Some(&body)) {
+            match client.json_with_outcome("POST", "/v1/publications", Some(&body)) {
                 Ok(p) => {
                     failures = 0;
                     if o.authenticated
@@ -586,7 +599,7 @@ pub fn run(args: &[String], mut client: Client) -> i32 {
                     ));
                     held = Some(h);
                 }
-                Err(err) => match classify(&err) {
+                Err(err) => match classify_create(&err) {
                     Answer::Refused(err) => return crate::fail(err),
                     Answer::Taken(_) if !resumes.is_empty() => {
                         // Stopped or ended meanwhile: a new one, with a new code.
@@ -606,7 +619,10 @@ pub fn run(args: &[String], mut client: Client) -> i32 {
                     }
                     Answer::Gone | Answer::Offline(_) => {
                         failures += 1;
-                        note.say(format!("Prism is unreachable ({err}); trying again"));
+                        note.say(format!(
+                            "Prism is unreachable ({}); trying again",
+                            err.message
+                        ));
                         if !pause(backoff(failures)) {
                             continue;
                         }
@@ -928,5 +944,69 @@ mod tests {
         ));
         assert_eq!(backoff(1), Duration::from_secs(2));
         assert_eq!(backoff(9), Duration::from_secs(30));
+
+        // Creation retries only after a pre-send connect failure or 429
+        // (Delivery::NotSent), never after a 5xx or post-send error
+        // (Delivery::Uncertain) where the publication may have committed.
+        let uncertain_503 = crate::client::RequestError {
+            message: "Prism answered 503; not sent again, it may have been taken".into(),
+            delivery: crate::client::Delivery::Uncertain,
+        };
+        assert_eq!(
+            classify_create(&uncertain_503),
+            Answer::Refused(uncertain_503.message.clone())
+        );
+        let rate_limited = crate::client::RequestError {
+            message: "Prism answered 429".into(),
+            delivery: crate::client::Delivery::NotSent,
+        };
+        assert!(matches!(classify_create(&rate_limited), Answer::Offline(_)));
+        let connect_failed = crate::client::RequestError {
+            message: "Post \"http://127.0.0.1:7412/v1/publications\": connection refused".into(),
+            delivery: crate::client::Delivery::NotSent,
+        };
+        assert!(matches!(
+            classify_create(&connect_failed),
+            Answer::Offline(_)
+        ));
+    }
+
+    #[test]
+    fn post_503_is_uncertain_and_429_is_not_sent() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        std::thread::spawn(move || {
+            for mut c in server.incoming().flatten() {
+                let n = hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf);
+                let status = if n == 0 {
+                    "503 Service Unavailable"
+                } else {
+                    "429 Too Many Requests"
+                };
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        let mut client = Client::new(&format!("http://{addr}"), "tok");
+        client.retry = vec![];
+        let err_503 = client
+            .json_with_outcome("POST", "/v1/publications", Some(&json!({"name": "demo"})))
+            .unwrap_err();
+        assert_eq!(err_503.delivery, crate::client::Delivery::Uncertain);
+        assert!(matches!(classify_create(&err_503), Answer::Refused(_)));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let err_429 = client
+            .json_with_outcome("POST", "/v1/publications", Some(&json!({"name": "demo"})))
+            .unwrap_err();
+        assert_eq!(err_429.delivery, crate::client::Delivery::NotSent);
+        assert!(matches!(classify_create(&err_429), Answer::Offline(_)));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

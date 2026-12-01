@@ -765,9 +765,8 @@ settings are environment variables:
 | `PRISM_HOST_BIND` | The Rocky TCP listener (default: the host's NetBird address and `127.0.0.1`, port 7411). An explicit value selects one bind address. A wildcard such as `0.0.0.0:7411` requires an explicit value and logs a warning. |
 | `PRISM_HOST_NETBIRD_ADDRESS` | Override the detected NetBird IPv4 address for the default binds and advertised addresses. |
 | `PRISM_HOST_ADVERTISE` | The contact's address (default `tcp://<NetBird address>:<port>`, an address so no peer depends on NetBird's DNS). |
-| `PRISM_HOST_HEALTH_BIND` | HTTP API listeners, including `GET /health` (default: this host's NetBird address and `127.0.0.1`, port 7412). Accepts a comma-separated list. An explicit wildcard binds every interface, logs a warning, and serves `/health` only unless `PRISM_HOST_API_WILDCARD=1`. |
-| `PRISM_HOST_API_WILDCARD` | Set to `1` to serve the HTTP API on an explicit wildcard `PRISM_HOST_HEALTH_BIND` (default: wildcard serves `/health` only). |
-| `PRISM_HOST_TRAEFIK_TOKEN(_FILE)` | Shared-secret bearer token required for `GET /traefik` over non-loopback interfaces (loopback is always allowed). Without it, `GET /traefik` is loopback-only. |
+| `PRISM_HOST_HEALTH_BIND` | HTTP API listeners, including `GET /health` (default: this host's NetBird address and `127.0.0.1`, port 7412). Accepts a comma-separated list. An explicit wildcard binds every interface, logs a warning, and always serves `/health` only. |
+| `PRISM_HOST_TRAEFIK_TOKEN(_FILE)` | Shared-secret bearer token required for `GET /traefik` on every listener. Without it, `GET /traefik` returns 401. |
 | `PRISM_HOST_APK_STORE` | Where uploaded APKs are stored: `relay` (default during rollout, passes uploads to `PRISM_HOST_CLUSTER_URL` so `stored_on` names a worker pod) or `local` (stored on this host once every serving worker can relay from hosts). |
 | `PRISM_HOST_CONFIG` | The HTTP API settings file (default `/etc/prism/config.json`). Its `machines.<name>.prism_url` entries are the only addresses this host fetches other hosts' APKs from. |
 | `PRISM_EVENT_KEY(_FILE)` | The worker event key from fleet. Machine tokens and admin tokens work on both servers. |

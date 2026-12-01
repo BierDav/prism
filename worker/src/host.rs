@@ -1921,7 +1921,6 @@ pub async fn main() -> Result<(), Failure> {
     )
     .with_apk_store(apk_store);
     let traefik = crate::host_api::TraefikAccess::from_env(env);
-    let api_on_wildcard = env("PRISM_HOST_API_WILDCARD").as_deref() == Some("1");
     eprintln!(
         "prism-worker: host API on {:?} (admin routes on loopback only), {source}{}{}; {}; {}",
         settings.health_binds,
@@ -1934,16 +1933,15 @@ pub async fn main() -> Result<(), Failure> {
             .health_binds
             .iter()
             .any(|b| b.ip().is_unspecified())
-            && !api_on_wildcard
         {
-            "; the wildcard bind serves /health only (PRISM_HOST_API_WILDCARD=1 serves the API there)"
+            "; the wildcard bind serves /health only"
         } else {
             ""
         },
         if traefik.configured() {
-            "GET /traefik with the edge's token or on loopback"
+            "GET /traefik requires PRISM_HOST_TRAEFIK_TOKEN"
         } else {
-            "GET /traefik on loopback only (no PRISM_HOST_TRAEFIK_TOKEN(_FILE))"
+            "GET /traefik disabled (no PRISM_HOST_TRAEFIK_TOKEN(_FILE))"
         },
         apk_store,
     );
@@ -1957,11 +1955,7 @@ pub async fn main() -> Result<(), Failure> {
         health_answer.clone(),
         traefik,
     );
-    let wildcard_router = if api_on_wildcard {
-        api_router.clone()
-    } else {
-        health_router(health_answer)
-    };
+    let wildcard_router = health_router(health_answer);
     let api =
         crate::host_api::serve_api(&settings.health_binds, api_router, wildcard_router).await?;
     let (stop_probe, probe_stop) = tokio::sync::watch::channel(false);

@@ -1903,6 +1903,70 @@ impl PrismClient {
         Ok(())
     }
 
+    /// Replaces a JSON setting only if no existing row for `key` has a higher
+    /// `$.generation` than `generation`, checked atomically inside the write
+    /// transaction. Prevents a former Lease holder from overwriting its
+    /// successor's snapshot.
+    pub(crate) async fn set_setting_if_generation(
+        &self,
+        key: &str,
+        value: &str,
+        generation: u64,
+        now: i64,
+    ) -> Result<(), PrismError> {
+        let _guard = self.alerts_lock.lock().await;
+        let key = key.to_owned();
+        let value = value.to_owned();
+        let gen_i64 = generation as i64;
+        self.db
+            .write(async move |tx| {
+                tx.execute(
+                    "DELETE FROM settings WHERE key = ? \
+                     AND COALESCE(CAST(json_extract(value, '$.generation') AS INTEGER), 0) <= ?",
+                    params![key.clone(), gen_i64],
+                )
+                .await?;
+                let id = tx.next_id("settings").await?;
+                tx.execute(
+                    "INSERT INTO settings (id, key, value, updated_at) \
+                     SELECT ?, ?, ?, ? \
+                     WHERE NOT EXISTS ( \
+                         SELECT 1 FROM settings WHERE key = ? \
+                         AND COALESCE(CAST(json_extract(value, '$.generation') AS INTEGER), 0) > ? \
+                     )",
+                    params![id, key.clone(), value, now, key, gen_i64],
+                )
+                .await
+            })
+            .await
+            .map_err(storage_err)?;
+        Ok(())
+    }
+
+    /// Reads a generation-fenced JSON setting, preferring the highest
+    /// `$.generation` and then the most recent `updated_at`.
+    pub(crate) async fn get_setting_by_generation(
+        &self,
+        key: &str,
+    ) -> Result<Option<String>, PrismError> {
+        let mut rows = self
+            .db
+            .query(
+                "SELECT value FROM settings WHERE key = ? \
+                 ORDER BY COALESCE(CAST(json_extract(value, '$.generation') AS INTEGER), 0) DESC, \
+                          updated_at DESC \
+                 LIMIT 1",
+                params![key],
+            )
+            .await
+            .map_err(storage_err)?;
+        Ok(rows
+            .next()
+            .await
+            .map_err(storage_err)?
+            .map(|r| col_str(&r, "value")))
+    }
+
     /// Removes setting `key`; true when there was one.
     pub async fn delete_setting(&self, key: &str) -> Result<bool, PrismError> {
         let _guard = self.alerts_lock.lock().await;

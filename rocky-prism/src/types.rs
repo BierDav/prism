@@ -215,6 +215,11 @@ pub struct PlacementUsageSnapshot {
     /// When a worker wrote it (unix seconds).
     #[serde(default)]
     pub at: i64,
+    /// Lease generation of the leader that wrote this snapshot (0 for legacy
+    /// unversioned snapshots). A stale writer with a lower generation cannot
+    /// overwrite a successor's snapshot.
+    #[serde(default)]
+    pub generation: u64,
     /// Readings per model, keyed `<instanceId>/<model>`.
     #[serde(default)]
     pub models: BTreeMap<String, PlacementUsageReading>,
@@ -228,8 +233,24 @@ pub struct PlacementUsageSnapshot {
 pub struct PlacementUsageReading {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<PlacementWindow>,
+    /// When `session` was observed (unix seconds). Falls back to `snapshot.at`
+    /// when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_at: Option<i64>,
+    /// Latest known future reset for `session` when another reading in the
+    /// same jitter window had a later reset than `session.resets_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_latest_reset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weekly: Option<PlacementWindow>,
+    /// When `weekly` was observed (unix seconds). Falls back to `snapshot.at`
+    /// when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_at: Option<i64>,
+    /// Latest known future reset for `weekly` when another reading in the
+    /// same jitter window had a later reset than `weekly.resets_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_latest_reset: Option<String>,
     /// Why the workers skip the model though its host offers it (the gateway
     /// turned its account off).
     #[serde(default, skip_serializing_if = "Option::is_none")]

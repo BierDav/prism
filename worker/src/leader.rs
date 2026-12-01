@@ -391,21 +391,24 @@ impl LeaderWork {
         resp.json().await.map_err(|e| e.to_string())
     }
 
-    /// Works while `leading` is true; stops at once when it turns false.
-    /// Only while it leads does this worker write the apps' usage snapshot
-    /// (`PrismClient::set_usage_writer`): one writer, never two in turn.
-    pub async fn run_while_leading(self, mut leading: watch::Receiver<bool>) {
+    /// Works while `leading` is `Some(generation)`; stops at once when it
+    /// turns `None` or changes generation. Only while it leads does this
+    /// worker write the apps' usage snapshot
+    /// (`PrismClient::set_usage_writer_generation`): one writer, fenced by
+    /// Lease generation.
+    pub async fn run_while_leading(self, mut leading: watch::Receiver<Option<u64>>) {
         loop {
-            if leading.wait_for(|l| *l).await.is_err() {
-                self.client.set_usage_writer(false);
+            if leading.wait_for(|l| l.is_some()).await.is_err() {
+                self.client.set_usage_writer_generation(None);
                 return;
             }
-            self.client.set_usage_writer(true);
+            let generation = *leading.borrow();
+            self.client.set_usage_writer_generation(generation);
             tokio::select! {
                 _ = self.lead() => {}
-                _ = leading.wait_for(|l| !*l) => {}
+                _ = leading.wait_for(|l| *l != generation) => {}
             }
-            self.client.set_usage_writer(false);
+            self.client.set_usage_writer_generation(None);
         }
     }
 
@@ -646,7 +649,7 @@ impl Leader {
         let leading_rx = match lease {
             Some(cfg) => {
                 let client = LeaseClient::new(cfg)?;
-                let (leading_tx, leading_rx) = watch::channel(false);
+                let (leading_tx, leading_rx) = watch::channel(None);
                 tasks.push(tokio::spawn(campaign(
                     client,
                     leading_tx,
@@ -657,11 +660,11 @@ impl Leader {
             }
             None => {
                 eprintln!("prism-worker: not in a cluster; leading without a lease");
-                let (leading_tx, leading_rx) = watch::channel(true);
+                let (leading_tx, leading_rx) = watch::channel(Some(1));
                 let mut stop_rx = stop_rx.clone();
                 tasks.push(tokio::spawn(async move {
                     let _ = stop_rx.wait_for(|s| *s).await;
-                    leading_tx.send_replace(false);
+                    leading_tx.send_replace(None);
                 }));
                 leading_rx
             }

@@ -144,14 +144,16 @@ impl LeaseClient {
         Ok((status, body))
     }
 
-    /// Takes or renews the lease. Ok(true) when this worker holds it now.
-    pub async fn acquire(&self) -> Result<bool, String> {
+    /// Takes or renews the lease. `Ok(Some(generation))` when this worker
+    /// holds it now (`generation = leaseTransitions + 1`), `Ok(None)` when
+    /// another worker holds it.
+    pub async fn acquire(&self) -> Result<Option<u64>, String> {
         self.acquire_with_patience(Duration::ZERO).await
     }
 
     /// Like `acquire`, but someone else's lease, or a released one, counts
     /// as held until `patience` past its expiry.
-    pub async fn acquire_with_patience(&self, patience: Duration) -> Result<bool, String> {
+    pub async fn acquire_with_patience(&self, patience: Duration) -> Result<Option<u64>, String> {
         let now = Utc::now();
         let ttl_secs = self.cfg.ttl.as_secs().max(1) as i64;
         let (status, mut lease) = self.send(self.http.get(self.url(true))).await?;
@@ -172,8 +174,8 @@ impl LeaseClient {
                 .send(self.http.post(self.url(false)).json(&body))
                 .await?;
             return match status {
-                200..=299 => Ok(true),
-                409 => Ok(false), // Another worker created it first.
+                200..=299 => Ok(Some(1)),
+                409 => Ok(None), // Another worker created it first.
                 s => Err(format!("creating the lease: HTTP {s}")),
             };
         }
@@ -200,22 +202,25 @@ impl LeaseClient {
             renewed.is_some_and(|t| t + chrono::Duration::seconds(duration) + extra > now)
         };
         if !ours && !holder.is_empty() && live(chrono::Duration::zero()) {
-            return Ok(false);
+            return Ok(None);
         }
         if !ours && !patience.is_zero() && live(patience) {
-            return Ok(false);
+            return Ok(None);
         }
         let transitions = spec
             .get("leaseTransitions")
             .and_then(Value::as_i64)
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(0);
+        let next_transitions = if ours { transitions } else { transitions + 1 };
+        let generation = (next_transitions + 1) as u64;
         let mut new_spec = spec.as_object().cloned().unwrap_or_default();
         new_spec.insert("holderIdentity".into(), self.cfg.identity.clone().into());
         new_spec.insert("leaseDurationSeconds".into(), ttl_secs.into());
         new_spec.insert("renewTime".into(), micro_time(now).into());
         if !ours {
             new_spec.insert("acquireTime".into(), micro_time(now).into());
-            new_spec.insert("leaseTransitions".into(), (transitions + 1).into());
+            new_spec.insert("leaseTransitions".into(), next_transitions.into());
         }
         lease["spec"] = Value::Object(new_spec);
         // metadata.resourceVersion stays: a concurrent update answers 409.
@@ -223,8 +228,8 @@ impl LeaseClient {
             .send(self.http.put(self.url(true)).json(&lease))
             .await?;
         match status {
-            200..=299 => Ok(true),
-            409 => Ok(false),
+            200..=299 => Ok(Some(generation)),
+            409 => Ok(None),
             s => Err(format!("updating the lease: HTTP {s}")),
         }
     }
@@ -256,11 +261,12 @@ impl LeaseClient {
     }
 }
 
-/// Campaigns until `stop` turns true, publishing whether this worker leads,
-/// while `eligible` allows it.
+/// Campaigns until `stop` turns true, publishing this worker's active Lease
+/// generation (`Some(gen)` while leading, `None` otherwise), while `eligible`
+/// allows it.
 pub async fn campaign(
     client: LeaseClient,
-    leading: watch::Sender<bool>,
+    leading: watch::Sender<Option<u64>>,
     mut eligible: watch::Receiver<Eligibility>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -268,16 +274,16 @@ pub async fn campaign(
     let mut valid_until: Option<Instant> = None;
     let mut ticker = tokio::time::interval(cfg.renew);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let step_down = |leading: &watch::Sender<bool>, reason: &str| {
-        if *leading.borrow() {
+    let step_down = |leading: &watch::Sender<Option<u64>>, reason: &str| {
+        if leading.borrow().is_some() {
             eprintln!("prism-worker: stopped leading ({reason})");
-            leading.send_replace(false);
+            leading.send_replace(None);
         }
     };
     let mut watching = true;
     loop {
         let expiry = match valid_until {
-            Some(until) if *leading.borrow() => Some(until),
+            Some(until) if leading.borrow().is_some() => Some(until),
             _ => None,
         };
         tokio::select! {
@@ -295,7 +301,7 @@ pub async fn campaign(
         }
         let eligibility = *eligible.borrow_and_update();
         if eligibility == Eligibility::Incomplete {
-            if *leading.borrow() {
+            if leading.borrow().is_some() {
                 step_down(&leading, "this replica is incomplete");
                 valid_until = None;
                 if let Err(err) = client.release().await {
@@ -306,7 +312,7 @@ pub async fn campaign(
         }
         // Not known to be ready: keep a lease it holds, take a free one only
         // once a ready worker had time to.
-        let patience = if eligibility == Eligibility::Unknown && !*leading.borrow() {
+        let patience = if eligibility == Eligibility::Unknown && leading.borrow().is_none() {
             cfg.ttl
         } else {
             Duration::ZERO
@@ -314,29 +320,32 @@ pub async fn campaign(
         let started = Instant::now();
         // A renewal that would end after the lease could be valid cannot keep it.
         let deadline = match valid_until {
-            Some(until) if *leading.borrow() => {
+            Some(until) if leading.borrow().is_some() => {
                 until.saturating_duration_since(started).min(cfg.renew)
             }
             _ => cfg.renew,
         };
         match tokio::time::timeout(deadline, client.acquire_with_patience(patience)).await {
-            Ok(Ok(true)) => {
+            Ok(Ok(Some(generation))) => {
                 valid_until = Some(started + cfg.ttl.saturating_sub(cfg.margin));
-                if !*leading.borrow() {
-                    eprintln!("prism-worker: leading as {}", cfg.identity);
-                    leading.send_replace(true);
+                if *leading.borrow() != Some(generation) {
+                    eprintln!(
+                        "prism-worker: leading as {} (generation {generation})",
+                        cfg.identity
+                    );
+                    leading.send_replace(Some(generation));
                 }
             }
-            Ok(Ok(false)) => step_down(&leading, "another worker holds the lease"),
+            Ok(Ok(None)) => step_down(&leading, "another worker holds the lease"),
             Ok(Err(err)) => eprintln!("prism-worker: could not renew the leader lease: {err}"),
             Err(_) => eprintln!("prism-worker: renewing the leader lease timed out"),
         }
-        if *leading.borrow() && valid_until.is_none_or(|until| Instant::now() >= until) {
+        if leading.borrow().is_some() && valid_until.is_none_or(|until| Instant::now() >= until) {
             step_down(&leading, "the lease could not be renewed in time");
         }
     }
-    if *leading.borrow() {
-        leading.send_replace(false);
+    if leading.borrow().is_some() {
+        leading.send_replace(None);
         if let Err(err) = client.release().await {
             eprintln!("prism-worker: could not release the leader lease: {err}");
         }
@@ -363,7 +372,7 @@ mod tests {
     }
 
     struct Candidate {
-        leading: watch::Receiver<bool>,
+        leading: watch::Receiver<Option<u64>>,
         stop: watch::Sender<bool>,
         eligible: watch::Sender<Eligibility>,
         task: tokio::task::JoinHandle<()>,
@@ -374,7 +383,7 @@ mod tests {
     }
 
     fn start_as(cfg: LeaseConfig, eligibility: Eligibility) -> Candidate {
-        let (leading_tx, leading) = watch::channel(false);
+        let (leading_tx, leading) = watch::channel(None);
         let (stop, stop_rx) = watch::channel(false);
         let (eligible, eligible_rx) = watch::channel(eligibility);
         let client = LeaseClient::new(cfg).expect("client");
@@ -404,7 +413,7 @@ mod tests {
             Eligibility::Incomplete,
         );
         tokio::time::sleep(Duration::from_millis(800)).await;
-        assert!(!*a.leading.borrow());
+        assert!(a.leading.borrow().is_none());
         assert_eq!(fake.holder(), None, "it never created or took the lease");
         a.stop.send_replace(true);
         a.task.await.expect("stopped");
@@ -424,7 +433,7 @@ mod tests {
         // Ready again, A doesn't take a live lease back.
         a.eligible.send_replace(Eligibility::Ready);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(!*a.leading.borrow());
+        assert!(a.leading.borrow().is_none());
         for c in [a, b] {
             c.stop.send_replace(true);
             c.task.await.expect("stopped");
@@ -443,7 +452,7 @@ mod tests {
         first.task.await.expect("stopped");
         let mut ready = start(config(&api, &token, "prism-worker-2"));
         becomes(&mut ready.leading, true, Duration::from_secs(1)).await;
-        assert!(!*unknown.leading.borrow());
+        assert!(unknown.leading.borrow().is_none());
         // Alone, the unknown worker takes the lease once it has been left
         // for ttl (2 s) past its expiry.
         ready.stop.send_replace(true);
@@ -461,8 +470,8 @@ mod tests {
         unknown.task.await.expect("stopped");
     }
 
-    async fn becomes(rx: &mut watch::Receiver<bool>, want: bool, within: Duration) {
-        tokio::time::timeout(within, rx.wait_for(|l| *l == want))
+    async fn becomes(rx: &mut watch::Receiver<Option<u64>>, want: bool, within: Duration) {
+        tokio::time::timeout(within, rx.wait_for(|l| l.is_some() == want))
             .await
             .unwrap_or_else(|_| panic!("leading did not become {want} within {within:?}"))
             .expect("campaign alive");
@@ -478,17 +487,19 @@ mod tests {
 
         let mut a = start(config(&api, &token, "prism-worker-0"));
         becomes(&mut a.leading, true, Duration::from_secs(2)).await;
+        let gen_a = *a.leading.borrow();
         let mut b = start(config(&api, &token, "prism-worker-1"));
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(*a.leading.borrow());
-        assert!(!*b.leading.borrow(), "only one worker leads");
+        assert_eq!(gen_a, Some(1));
+        assert!(b.leading.borrow().is_none(), "only one worker leads");
         assert_eq!(fake.holder().as_deref(), Some("prism-worker-0"));
 
         // A shuts down and releases: B takes over well before the lease expires.
         a.stop.send_replace(true);
         a.task.await.expect("a stopped");
-        assert!(!*a.leading.borrow());
+        assert!(a.leading.borrow().is_none());
         becomes(&mut b.leading, true, Duration::from_millis(1000)).await;
+        assert_eq!(*b.leading.borrow(), Some(2));
         assert_eq!(fake.holder().as_deref(), Some("prism-worker-1"));
         let transitions =
             fake.lease.lock().expect("lease").as_ref().expect("lease")["spec"]["leaseTransitions"]

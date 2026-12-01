@@ -121,11 +121,11 @@ pub struct PrismClient {
     /// and since when, in memory: a change skips the snapshot's rate limit
     /// only once it held for [`USAGE_STATE_SETTLE_SECS`].
     usage_states: std::sync::Mutex<BTreeMap<String, (UsageState, i64)>>,
-    /// Whether this process writes the apps' usage snapshot: only the leader
-    /// does ([`PrismClient::set_usage_writer`]). Every other worker and every
-    /// host only reads it, so servers whose hosts read an account
-    /// differently never take turns rewriting it.
-    usage_writer: std::sync::atomic::AtomicBool,
+    /// Active Lease generation for writing the apps' usage snapshot (0 when
+    /// this process is not the leader). Only the leader sets a non-zero
+    /// generation ([`PrismClient::set_usage_writer_generation`]); every other
+    /// worker and every host only reads it.
+    usage_writer: std::sync::atomic::AtomicU64,
     placement_usage_changed: tokio::sync::watch::Sender<()>,
     /// Serialises this process's writes of assistant conversations.
     pub(crate) assistant_lock: tokio::sync::Mutex<()>,
@@ -267,7 +267,7 @@ impl PrismClient {
             host_usage: std::sync::Mutex::default(),
             usage_states: std::sync::Mutex::default(),
             placement_usage_changed: tokio::sync::watch::channel(()).0,
-            usage_writer: std::sync::atomic::AtomicBool::new(false),
+            usage_writer: std::sync::atomic::AtomicU64::new(0),
             assistant_lock: tokio::sync::Mutex::new(()),
             publications_lock: tokio::sync::Mutex::new(()),
             liveness: std::sync::Mutex::default(),
@@ -820,12 +820,17 @@ impl PrismClient {
         self.placement_usage_changed.subscribe()
     }
 
-    /// Makes this process the one that writes the apps' usage snapshot
-    /// (`true`), or one that only reads it. The leader sets it while it
-    /// leads; hosts and the other workers never do.
-    pub fn set_usage_writer(&self, writer: bool) {
+    /// Sets the Lease generation with which this process writes the apps'
+    /// usage snapshot (`Some(gen)` while leading, `None` otherwise).
+    pub fn set_usage_writer_generation(&self, generation: Option<u64>) {
         self.usage_writer
-            .store(writer, std::sync::atomic::Ordering::SeqCst);
+            .store(generation.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Makes this process the one that writes the apps' usage snapshot
+    /// (`true`, generation 1), or one that only reads it (`false`).
+    pub fn set_usage_writer(&self, writer: bool) {
+        self.set_usage_writer_generation(writer.then_some(1));
     }
 
     /// Re-ranks a connected host without writing its cached report back over a newer one.
@@ -909,14 +914,12 @@ impl PrismClient {
             s.environment_id == req.environment_id && same_threads(&s.threads, &threads)
         });
         let changed_models = same_threads.filter(|s| s.models_json != models_json);
-        let refresh = same_threads.filter(|s| {
-            let every = if s.threads.is_empty() {
-                HOST_IDLE_REFRESH_SECS
-            } else {
-                HOST_SEEN_REFRESH_SECS
-            };
-            now_unix - s.seen_at >= every
-        });
+        // Keep the 60-second refresh through the mixed-worker rollout so old
+        // beta.21 workers (whose freshness window is 3 minutes) do not drop an
+        // idle host's catalog. Once every worker recognizes
+        // PLACEMENT_IDLE_FRESH_REPORT_SECS, idle reports can switch to
+        // HOST_IDLE_REFRESH_SECS (6 hours).
+        let refresh = same_threads.filter(|s| now_unix - s.seen_at >= HOST_SEEN_REFRESH_SECS);
         if same_threads.is_none() || changed_models.is_some() || refresh.is_some() {
             let machine_w = machine.clone();
             let env_id_w = req.environment_id.clone();
@@ -1062,7 +1065,11 @@ impl PrismClient {
                         let key = model_key(&m.instance_id, &m.model);
                         let reading = PlacementUsageReading {
                             session: m.session.clone(),
+                            session_at: m.session.as_ref().map(|_| now_unix),
+                            session_latest_reset: None,
                             weekly: m.weekly.clone(),
+                            weekly_at: m.weekly.as_ref().map(|_| now_unix),
+                            weekly_latest_reset: None,
                             blocked: None,
                         };
                         let by_machine = cache.entry(key).or_default();
@@ -1083,16 +1090,23 @@ impl PrismClient {
             cache
                 .iter()
                 .map(|(key, by_machine)| {
-                    let worst = |pick: fn(&PlacementUsageReading) -> Option<&PlacementWindow>| {
-                        by_machine
-                            .values()
-                            .filter_map(|(_, r)| pick(r))
-                            .fold(None, |a, b| worst_window(a, Some(b), now_time))
-                            .cloned()
-                    };
+                    let sessions: Vec<&PlacementWindow> = by_machine
+                        .values()
+                        .filter_map(|(_, r)| r.session.as_ref())
+                        .collect();
+                    let weeklies: Vec<&PlacementWindow> = by_machine
+                        .values()
+                        .filter_map(|(_, r)| r.weekly.as_ref())
+                        .collect();
+                    let (session, session_latest_reset) = merge_windows(&sessions, &[], now_time);
+                    let (weekly, weekly_latest_reset) = merge_windows(&weeklies, &[], now_time);
                     let reading = PlacementUsageReading {
-                        session: worst(|r| r.session.as_ref()),
-                        weekly: worst(|r| r.weekly.as_ref()),
+                        session,
+                        session_at: None,
+                        session_latest_reset,
+                        weekly,
+                        weekly_at: None,
+                        weekly_latest_reset,
                         blocked: None,
                     };
                     (key.clone(), reading)
@@ -1100,14 +1114,15 @@ impl PrismClient {
                 .collect()
         };
         // The leader's snapshot counts beside this server's own readings,
-        // the worse of each window ([`worst_window`]), so every server ranks
-        // an account alike once the snapshot synced to it, whatever its own
-        // hosts read.
+        // anchored to the latest reset ([`merge_windows`]), so every server
+        // ranks an account alike once the snapshot synced to it, whatever its
+        // own hosts read.
         let snapshot = self.usage_snapshot().await.ok().flatten();
-        let writer = self.usage_writer.load(std::sync::atomic::Ordering::SeqCst);
+        let writer = self.usage_writer.load(std::sync::atomic::Ordering::SeqCst) != 0;
 
         // Prefer this host's own optionIds.
         let mut host_models: BTreeMap<String, PlacementHostModel> = BTreeMap::new();
+        let mut host_anchors: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
         for m in &req.models {
             let k = model_key(&m.instance_id, &m.model);
             if let Some(r) = &m.reasoning
@@ -1124,7 +1139,9 @@ impl PrismClient {
                 }),
                 now_time,
             );
-            host_models.insert(k, usage_readings(m, usage, shared.as_ref(), now_time));
+            let (hm, anchors) = usage_readings_with_anchors(m, usage, shared.as_ref(), now_time);
+            host_models.insert(k.clone(), hm);
+            host_anchors.insert(k, anchors);
         }
 
         // 3. Record session samples for burn rate, in memory. Every host
@@ -1159,7 +1176,7 @@ impl PrismClient {
         // Best effort: the apps' copy of these readings. A busy replica only
         // delays it to a later sync.
         let _ = self
-            .store_usage_snapshot(&host_models, &loads, now_unix)
+            .store_usage_snapshot(&host_models, &host_anchors, &loads, now_unix)
             .await;
 
         // 5. Rank all profiles for this host, each with the profiles it
@@ -1468,9 +1485,11 @@ impl PrismClient {
             {
                 let mut cm = BTreeMap::new();
                 for m in &host.models {
-                    let reading = snapshot
+                    let raw_reading = snapshot
                         .models
                         .get(&format!("{}/{}", m.instance_id, m.model));
+                    let reading =
+                        raw_reading.map(|r| snapshot_reading(r, snapshot.at, false, now_time));
                     cm.insert(
                         model_key(&m.instance_id, &m.model),
                         PlacementHostModel {
@@ -1478,12 +1497,14 @@ impl PrismClient {
                                 .blocked
                                 .clone()
                                 .filter(|b| !b.is_empty())
-                                .or_else(|| reading.and_then(|r| r.blocked.clone()))
+                                .or_else(|| raw_reading.and_then(|r| r.blocked.clone()))
                                 .or_else(|| m.blocked.clone()),
                             session: reading
+                                .as_ref()
                                 .and_then(|r| r.session.clone())
                                 .or_else(|| m.session.clone()),
                             weekly: reading
+                                .as_ref()
                                 .and_then(|r| r.weekly.clone())
                                 .or_else(|| m.weekly.clone()),
                         },
@@ -3013,62 +3034,115 @@ impl PrismClient {
     /// The readings and burn rates the workers ranked with last, for the apps.
     pub async fn usage_snapshot(&self) -> Result<Option<PlacementUsageSnapshot>, PrismError> {
         Ok(self
-            .get_setting(SETTING_PLACEMENT_USAGE)
+            .get_setting_by_generation(SETTING_PLACEMENT_USAGE)
             .await?
             .and_then(|raw| serde_json::from_str(&raw).ok()))
     }
 
-    /// On the leader only ([`PrismClient::set_usage_writer`]): merges this
-    /// sync's readings (whole percents, already the worst of this server's
-    /// and the snapshot's) and the leader's burn rates into the apps'
-    /// snapshot. A window still counts at least what the snapshot holds until
-    /// its reset ([`floor_counts`]). Writes only when something changed,
-    /// and then at most every `USAGE_SNAPSHOT_EVERY_SECS` unless a window ran
-    /// out or came back, or the gateway turned an account off or on, which
-    /// changes what the apps should show at once, and only once that held
-    /// for [`USAGE_STATE_SETTLE_SECS`] on the leader.
+    /// On the leader only ([`PrismClient::set_usage_writer_generation`]):
+    /// merges this sync's measured readings (unrounded, so 99.5% never falsely
+    /// exhausts an account) and the leader's burn rates into the apps'
+    /// snapshot, fenced by the active Lease generation. Each window tracks
+    /// its own observation time so an unrelated write never revives an
+    /// expired minimum. Writes only when something materially changed
+    /// (whole-percent rounding or an exhaustion-threshold crossing), and then
+    /// at most every `USAGE_SNAPSHOT_EVERY_SECS` unless a window ran out or
+    /// came back, or the gateway turned an account off or on, and only once
+    /// that held for [`USAGE_STATE_SETTLE_SECS`] on the leader.
     async fn store_usage_snapshot(
         &self,
         host_models: &BTreeMap<String, PlacementHostModel>,
+        host_anchors: &BTreeMap<String, (Option<String>, Option<String>)>,
         loads: &BTreeMap<String, PlacementLoad>,
         now_unix: i64,
     ) -> Result<(), PrismError> {
-        if !self.usage_writer.load(std::sync::atomic::Ordering::SeqCst) {
+        let generation = self.usage_writer.load(std::sync::atomic::Ordering::SeqCst);
+        if generation == 0 {
             return Ok(());
         }
         let old = self.usage_snapshot().await?.unwrap_or_default();
+        if old.generation > generation {
+            return Ok(());
+        }
         let now_time = DateTime::from_timestamp(now_unix, 0).unwrap_or_else(Utc::now);
         let mut next = old.clone();
+        next.generation = generation;
         for (k, h) in host_models {
             let key = k.replace('\0', "/");
             // Only the workers' own block: the apps see the host's in its report.
             let blocked = h.blocked.clone().filter(|b| b == GATEWAY_DISABLED);
+            let (s_anchor, w_anchor) = host_anchors
+                .get(k)
+                .map(|(s, w)| (s.as_deref(), w.as_deref()))
+                .unwrap_or((None, None));
             if h.session.is_some() || h.weekly.is_some() || blocked.is_some() {
                 let before = old.models.get(&key);
-                let window =
-                    |w: Option<&PlacementWindow>, floor: Option<&PlacementWindow>, length: i64| {
-                        let w = w.map(whole_percent);
-                        let floor = floor.filter(|f| floor_counts(f, old.at, length, now_time));
-                        worst_window(w.as_ref(), floor, now_time).cloned()
+                let merge_one =
+                    |fresh: Option<&PlacementWindow>,
+                     fresh_anchor: Option<&str>,
+                     prev: Option<&PlacementWindow>,
+                     prev_at: Option<i64>,
+                     prev_anchor: Option<&str>,
+                     length: i64|
+                     -> (Option<PlacementWindow>, Option<i64>, Option<String>) {
+                        let prev_obs = prev_at.unwrap_or(old.at);
+                        let floor = prev.filter(|f| floor_counts(f, prev_obs, length, now_time));
+                        let floor_anchor = prev_anchor
+                            .filter(|_| floor.is_some())
+                            .filter(|a| anchor_counts(a, prev_obs, length, now_time));
+                        let mut cands = Vec::new();
+                        if let Some(w) = fresh {
+                            cands.push(w);
+                        }
+                        if let Some(f) = floor {
+                            cands.push(f);
+                        }
+                        let mut anchors = Vec::new();
+                        if let Some(a) = fresh_anchor {
+                            anchors.push(a);
+                        }
+                        if let Some(a) = floor_anchor {
+                            anchors.push(a);
+                        }
+                        let (winner, latest_reset) = merge_windows(&cands, &anchors, now_time);
+                        let obs_at = match (&winner, fresh, floor) {
+                            (None, _, _) => None,
+                            (Some(w), Some(f), _) if w == f => Some(now_unix),
+                            (Some(_), _, Some(_)) => Some(prev_obs),
+                            (Some(_), _, None) => Some(now_unix),
+                        };
+                        (winner, obs_at, latest_reset)
                     };
+                let (session, session_at, session_latest_reset) = merge_one(
+                    h.session.as_ref(),
+                    s_anchor,
+                    before.and_then(|b| b.session.as_ref()),
+                    before.and_then(|b| b.session_at),
+                    before.and_then(|b| b.session_latest_reset.as_deref()),
+                    SESSION_WINDOW_SECS,
+                );
+                let (weekly, weekly_at, weekly_latest_reset) = merge_one(
+                    h.weekly.as_ref(),
+                    w_anchor,
+                    before.and_then(|b| b.weekly.as_ref()),
+                    before.and_then(|b| b.weekly_at),
+                    before.and_then(|b| b.weekly_latest_reset.as_deref()),
+                    WEEKLY_WINDOW_SECS,
+                );
                 next.models.insert(
                     key,
                     PlacementUsageReading {
-                        session: window(
-                            h.session.as_ref(),
-                            before.and_then(|b| b.session.as_ref()),
-                            SESSION_WINDOW_SECS,
-                        ),
-                        weekly: window(
-                            h.weekly.as_ref(),
-                            before.and_then(|b| b.weekly.as_ref()),
-                            WEEKLY_WINDOW_SECS,
-                        ),
+                        session,
+                        session_at,
+                        session_latest_reset,
+                        weekly,
+                        weekly_at,
+                        weekly_latest_reset,
                         blocked,
                     },
                 );
-            } else if let Some(old) = next.models.get_mut(&key) {
-                old.blocked = None;
+            } else if let Some(old_entry) = next.models.get_mut(&key) {
+                old_entry.blocked = None;
             }
         }
         next.burn = loads
@@ -3097,7 +3171,7 @@ impl PrismClient {
                         && now_unix - since >= USAGE_STATE_SETTLE_SECS)
             })
         };
-        if next == old {
+        if snapshots_equivalent(&old, &next) {
             return Ok(());
         }
         if !ran_out_or_back && now_unix - old.at < USAGE_SNAPSHOT_EVERY_SECS {
@@ -3105,7 +3179,7 @@ impl PrismClient {
         }
         next.at = now_unix;
         let raw = serde_json::to_string(&next).map_err(storage_err)?;
-        self.set_setting(SETTING_PLACEMENT_USAGE, &raw, now_unix)
+        self.set_setting_if_generation(SETTING_PLACEMENT_USAGE, &raw, generation, now_unix)
             .await
     }
 }
@@ -3123,8 +3197,9 @@ struct HostReport {
 /// `seen_at`. Such reports count as fresh for PLACEMENT_FRESH_REPORT_SECS
 /// (3 minutes).
 const HOST_SEEN_REFRESH_SECS: i64 = 60;
-/// How often an unchanged report without running threads refreshes it,
-/// well inside PLACEMENT_IDLE_FRESH_REPORT_SECS.
+/// How often an unchanged report without running threads will refresh once
+/// every worker recognizes PLACEMENT_IDLE_FRESH_REPORT_SECS.
+#[allow(dead_code)]
 const HOST_IDLE_REFRESH_SECS: i64 = 6 * 60 * 60;
 /// Move acknowledgements stored per write transaction: two statements each,
 /// well inside Rocky's 256 statements and its 5-second write timeout.
@@ -3157,29 +3232,36 @@ struct StoredReport {
 /// its window resets: usage only grows until then, and a host may report
 /// nothing or 0% for an account the gateway stopped reading. A model whose
 /// account the gateway turned off is blocked ([`GATEWAY_DISABLED`]).
-fn usage_readings(
+fn usage_readings_with_anchors(
     m: &PlacementSyncModel,
     usage: &UsageByAccount,
     shared: Option<&PlacementUsageReading>,
     now: DateTime<Utc>,
-) -> PlacementHostModel {
+) -> (PlacementHostModel, (Option<String>, Option<String>)) {
     let account = usage.get(account_of(&m.model));
     let fresh = account.is_some_and(|u| now.timestamp() - u.observed_at <= USAGE_FRESH_SECS);
     let window = |ch: Option<&PlacementWindow>,
                   host: Option<&PlacementWindow>,
                   other: Option<&PlacementWindow>,
+                  other_anchor: Option<&str>,
                   length: i64| {
         if fresh && let Some(ch) = ch {
-            return Some(ch.clone());
+            return (Some(ch.clone()), None);
         }
-        // This host's reading and the others' (which include it after a
-        // stored report, and the leader's snapshot): the worst of them, so
-        // every host's sync agrees. An older ClickHouse reading is a floor
-        // until its window resets.
-        let reported = worst_window(host, other, now);
-        let floor =
-            ch.filter(|w| account.is_some_and(|u| floor_counts(w, u.observed_at, length, now)));
-        worst_window(reported, floor, now).cloned()
+        let mut cands = Vec::new();
+        if let Some(w) = host {
+            cands.push(w);
+        }
+        if let Some(w) = other {
+            cands.push(w);
+        }
+        if let Some(w) =
+            ch.filter(|w| account.is_some_and(|u| floor_counts(w, u.observed_at, length, now)))
+        {
+            cands.push(w);
+        }
+        let anchors: Vec<&str> = other_anchor.into_iter().collect();
+        merge_windows(&cands, &anchors, now)
     };
     let blocked = m
         .blocked
@@ -3191,30 +3273,58 @@ fn usage_readings(
                 .then(|| GATEWAY_DISABLED.to_string())
         })
         .or_else(|| m.blocked.clone());
-    PlacementHostModel {
-        blocked,
-        session: window(
-            account.and_then(|u| u.session.as_ref()),
-            m.session.as_ref(),
-            shared.and_then(|s| s.session.as_ref()),
-            SESSION_WINDOW_SECS,
-        ),
-        weekly: window(
-            account.and_then(|u| u.weekly.as_ref()),
-            m.weekly.as_ref(),
-            shared.and_then(|s| s.weekly.as_ref()),
-            WEEKLY_WINDOW_SECS,
-        ),
+    let (session, session_anchor) = window(
+        account.and_then(|u| u.session.as_ref()),
+        m.session.as_ref(),
+        shared.and_then(|s| s.session.as_ref()),
+        shared.and_then(|s| s.session_latest_reset.as_deref()),
+        SESSION_WINDOW_SECS,
+    );
+    let (weekly, weekly_anchor) = window(
+        account.and_then(|u| u.weekly.as_ref()),
+        m.weekly.as_ref(),
+        shared.and_then(|s| s.weekly.as_ref()),
+        shared.and_then(|s| s.weekly_latest_reset.as_deref()),
+        WEEKLY_WINDOW_SECS,
+    );
+    (
+        PlacementHostModel {
+            blocked,
+            session,
+            weekly,
+        },
+        (session_anchor, weekly_anchor),
+    )
+}
+
+/// Whether two windows are equivalent for snapshot write suppression: same
+/// reset, same display-rounded percent, and on the same side of the 100%
+/// exhaustion threshold (so 99.5% -> 100.0% is never suppressed).
+fn windows_equivalent(a: Option<&PlacementWindow>, b: Option<&PlacementWindow>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.resets_at == b.resets_at
+                && a.used_percent.round() == b.used_percent.round()
+                && (a.used_percent >= 100.0) == (b.used_percent >= 100.0)
+        }
+        _ => false,
     }
 }
 
-/// A window rounded to whole percents, so the snapshot changes only when the
-/// apps would show a different number.
-fn whole_percent(w: &PlacementWindow) -> PlacementWindow {
-    PlacementWindow {
-        used_percent: w.used_percent.round(),
-        resets_at: w.resets_at.clone(),
+fn snapshots_equivalent(old: &PlacementUsageSnapshot, next: &PlacementUsageSnapshot) -> bool {
+    if old.burn != next.burn || old.models.len() != next.models.len() {
+        return false;
     }
+    old.models.iter().all(|(k, a)| {
+        next.models.get(k).is_some_and(|b| {
+            windows_equivalent(a.session.as_ref(), b.session.as_ref())
+                && windows_equivalent(a.weekly.as_ref(), b.weekly.as_ref())
+                && a.session_latest_reset == b.session_latest_reset
+                && a.weekly_latest_reset == b.weekly_latest_reset
+                && a.blocked == b.blocked
+        })
+    })
 }
 
 /// [`PrismClient::host_usage`]: per model key, each machine's last reading
@@ -3234,34 +3344,55 @@ fn usage_state(r: Option<&PlacementUsageReading>) -> UsageState {
     (full, r.is_some_and(|r| r.blocked.is_some()))
 }
 
-/// The one of two readings of a window that counts, the same whichever
-/// comes first. The raw resets are compared first, before anything is
-/// normalised: a reading whose reset is known and ahead beats one without
-/// (or one whose reset passed, which reads as 0%), and of two whose resets
-/// are more than [`RESET_JITTER_SECS`] apart the later window wins, even at
-/// 0% (a window that reset early). Within one window the higher percent
-/// wins (usage only grows until the reset), then the later reset, then the
-/// raw percent. Callers apply [`live_used`] to the winner afterwards.
-fn worst_window<'a>(
-    a: Option<&'a PlacementWindow>,
-    b: Option<&'a PlacementWindow>,
+/// Merges candidate readings of a window by anchoring to the latest known
+/// future reset across `candidates` and `anchors`. Only readings whose future
+/// reset is within [`RESET_JITTER_SECS`] of that latest reset participate;
+/// among them, the highest `live_used` wins (tie-breaking by later `resets_at`,
+/// then higher raw `used_percent`). Returns the winning window and, if the
+/// latest reset was strictly later than the winner's own `resets_at`, that
+/// latest reset string so readers apply the same anchor.
+fn merge_windows(
+    candidates: &[&PlacementWindow],
+    anchors: &[&str],
     now: DateTime<Utc>,
-) -> Option<&'a PlacementWindow> {
-    let (a, b) = match (a, b) {
-        (Some(a), Some(b)) => (a, b),
-        (a, b) => return a.or(b),
-    };
-    let reset = |w: &PlacementWindow| parse_placement_time(&w.resets_at).filter(|t| *t > now);
+) -> (Option<PlacementWindow>, Option<String>) {
+    let mut max_reset: Option<(DateTime<Utc>, &str)> = None;
+    for s in candidates
+        .iter()
+        .map(|w| w.resets_at.as_str())
+        .chain(anchors.iter().copied())
+    {
+        if let Some(t) = parse_placement_time(s).filter(|t| *t > now)
+            && max_reset.is_none_or(|(best, _)| t > best)
+        {
+            max_reset = Some((t, s));
+        }
+    }
     let used = |w: &PlacementWindow| live_used(Some(w), now).map_or(0.0, |w| w.used_percent);
-    let window = match (reset(a), reset(b)) {
-        (Some(ra), Some(rb)) if (ra - rb).num_seconds().abs() > RESET_JITTER_SECS => ra.cmp(&rb),
-        (ra, rb) => ra.is_some().cmp(&rb.is_some()),
+    let cmp_in_window = |a: &&PlacementWindow, b: &&PlacementWindow| {
+        used(a)
+            .total_cmp(&used(b))
+            .then_with(|| a.resets_at.cmp(&b.resets_at))
+            .then(a.used_percent.total_cmp(&b.used_percent))
     };
-    let order = window
-        .then(used(a).total_cmp(&used(b)))
-        .then_with(|| a.resets_at.cmp(&b.resets_at))
-        .then(a.used_percent.total_cmp(&b.used_percent));
-    Some(if order.is_lt() { b } else { a })
+    let winner = if let Some((max_r, _)) = max_reset {
+        candidates
+            .iter()
+            .copied()
+            .filter(|w| {
+                parse_placement_time(&w.resets_at)
+                    .is_some_and(|r| r > now && (max_r - r).num_seconds() <= RESET_JITTER_SECS)
+            })
+            .max_by(cmp_in_window)
+    } else {
+        candidates.iter().copied().max_by(cmp_in_window)
+    };
+    let latest_reset = max_reset.and_then(|(_, max_s)| {
+        winner
+            .filter(|w| w.resets_at != max_s)
+            .map(|_| max_s.to_string())
+    });
+    (winner.cloned(), latest_reset)
 }
 
 /// Whether a window read at `read_at` (a snapshot's write, a ClickHouse
@@ -3276,36 +3407,67 @@ fn floor_counts(w: &PlacementWindow, read_at: i64, length: i64, now: DateTime<Ut
     })
 }
 
-/// A model's reading in the leader's snapshot written at `at`, as it counts
-/// at `now`: a window with a known reset as a floor ([`floor_counts`]). One
-/// without a reset never ends by itself, so it counts only on a server that
-/// doesn't write the snapshot (`writer` false), and only while the snapshot
-/// is at most twice the window old. The leader reads it from its own hosts:
-/// counted back, a reading without a reset could never come down.
+fn anchor_counts(resets_at: &str, read_at: i64, length: i64, now: DateTime<Utc>) -> bool {
+    parse_placement_time(resets_at).is_some_and(|reset| {
+        reset > now
+            && reset.timestamp() - read_at <= 2 * length
+            && now.timestamp() - read_at <= 2 * length
+    })
+}
+
+/// A model's reading in the leader's snapshot written at `snapshot_at`, as it
+/// counts at `now`: each window expires by its own observation time
+/// (`session_at` / `weekly_at`, falling back to `snapshot_at` for legacy
+/// snapshots). A window without a reset never ends by itself, so it counts
+/// only on a server that doesn't write the snapshot (`writer` false), and
+/// only while at most twice the window old.
 fn snapshot_reading(
     r: &PlacementUsageReading,
-    at: i64,
+    snapshot_at: i64,
     writer: bool,
     now: DateTime<Utc>,
 ) -> PlacementUsageReading {
-    let window = |w: &Option<PlacementWindow>, length: i64| {
-        w.clone().filter(|w| {
-            if parse_placement_time(&w.resets_at).is_some() {
-                floor_counts(w, at, length, now)
-            } else {
-                !writer && (0..=2 * length).contains(&(now.timestamp() - at))
-            }
-        })
-    };
+    let window =
+        |w: &Option<PlacementWindow>, obs_at: Option<i64>, anchor: &Option<String>, length: i64| {
+            let read_at = obs_at.unwrap_or(snapshot_at);
+            let kept = w.clone().filter(|w| {
+                if parse_placement_time(&w.resets_at).is_some() {
+                    floor_counts(w, read_at, length, now)
+                } else {
+                    !writer && (0..=2 * length).contains(&(now.timestamp() - read_at))
+                }
+            });
+            let kept_anchor = anchor
+                .clone()
+                .filter(|_| kept.is_some())
+                .filter(|a| anchor_counts(a, read_at, length, now));
+            (kept, kept_anchor)
+        };
+    let (session, session_latest_reset) = window(
+        &r.session,
+        r.session_at,
+        &r.session_latest_reset,
+        SESSION_WINDOW_SECS,
+    );
+    let (weekly, weekly_latest_reset) = window(
+        &r.weekly,
+        r.weekly_at,
+        &r.weekly_latest_reset,
+        WEEKLY_WINDOW_SECS,
+    );
     PlacementUsageReading {
-        session: window(&r.session, SESSION_WINDOW_SECS),
-        weekly: window(&r.weekly, WEEKLY_WINDOW_SECS),
+        session,
+        session_at: None,
+        session_latest_reset,
+        weekly,
+        weekly_at: None,
+        weekly_latest_reset,
         blocked: None,
     }
 }
 
 /// This server's readings of a model and the leader's snapshot of it,
-/// merged per window ([`worst_window`]): the same on every server with the
+/// merged per window ([`merge_windows`]): the same on every server with the
 /// same inputs, whichever it holds locally.
 fn merged_usage(
     local: Option<&PlacementUsageReading>,
@@ -3318,9 +3480,45 @@ fn merged_usage(
     let Some(local) = local else {
         return Some(snapshot);
     };
+    let merge_pair = |a: Option<&PlacementWindow>,
+                      a_anchor: Option<&str>,
+                      b: Option<&PlacementWindow>,
+                      b_anchor: Option<&str>| {
+        let mut cands = Vec::new();
+        if let Some(w) = a {
+            cands.push(w);
+        }
+        if let Some(w) = b {
+            cands.push(w);
+        }
+        let mut anchors = Vec::new();
+        if let Some(s) = a_anchor {
+            anchors.push(s);
+        }
+        if let Some(s) = b_anchor {
+            anchors.push(s);
+        }
+        merge_windows(&cands, &anchors, now)
+    };
+    let (session, session_latest_reset) = merge_pair(
+        local.session.as_ref(),
+        local.session_latest_reset.as_deref(),
+        snapshot.session.as_ref(),
+        snapshot.session_latest_reset.as_deref(),
+    );
+    let (weekly, weekly_latest_reset) = merge_pair(
+        local.weekly.as_ref(),
+        local.weekly_latest_reset.as_deref(),
+        snapshot.weekly.as_ref(),
+        snapshot.weekly_latest_reset.as_deref(),
+    );
     Some(PlacementUsageReading {
-        session: worst_window(local.session.as_ref(), snapshot.session.as_ref(), now).cloned(),
-        weekly: worst_window(local.weekly.as_ref(), snapshot.weekly.as_ref(), now).cloned(),
+        session,
+        session_at: None,
+        session_latest_reset,
+        weekly,
+        weekly_at: None,
+        weekly_latest_reset,
         blocked: None,
     })
 }
@@ -3745,31 +3943,37 @@ mod tests {
         assert_ne!(after[0].0, first[0].0);
         assert_eq!(after[0].1, NOW + 70);
 
-        // Nothing runs now: an unchanged idle report writes nothing for
-        // hours (an idle mesh's history stays put), and it still counts,
-        // with its catalog and no load.
-        for at in [NOW + 130, NOW + 70 + 3600, NOW + 70 + 5 * 3600] {
-            client
-                .sync_placement("host-a".into(), changed.clone(), at)
-                .await
-                .expect("idle");
-            assert_eq!(host_rows(&client).await, after, "at +{}", at - NOW);
-            let fresh = client.fresh_hosts(at).await.expect("fresh");
-            assert_eq!(fresh.len(), 1, "at +{}", at - NOW);
-            assert!(
-                client
-                    .running_threads_for_hosts(&fresh)
-                    .await
-                    .expect("running")
-                    .is_empty()
-            );
-        }
-        let at = NOW + 70 + HOST_IDLE_REFRESH_SECS;
+        // Nothing runs now: during the mixed-worker rollout, an unchanged
+        // idle report still refreshes seen_at in place every
+        // HOST_SEEN_REFRESH_SECS (60s) so old beta.21 workers don't drop its
+        // catalog after 3 minutes, without rewriting the row id.
+        let at_before_refresh = NOW + 70 + HOST_SEEN_REFRESH_SECS - 1;
+        client
+            .sync_placement("host-a".into(), changed.clone(), at_before_refresh)
+            .await
+            .expect("idle before refresh");
+        assert_eq!(host_rows(&client).await, after, "no refresh before 60s");
+
+        let at = NOW + 70 + HOST_SEEN_REFRESH_SECS;
         client
             .sync_placement("host-a".into(), changed, at)
             .await
             .expect("idle refresh");
         assert_eq!(host_rows(&client).await, vec![(after[0].0.clone(), at)]);
+        // Even without further reports, an upgraded reader keeps an idle
+        // host's catalog for PLACEMENT_IDLE_FRESH_REPORT_SECS.
+        let fresh = client
+            .fresh_hosts(at + 5 * 3600)
+            .await
+            .expect("fresh while idle");
+        assert_eq!(fresh.len(), 1);
+        assert!(
+            client
+                .running_threads_for_hosts(&fresh)
+                .await
+                .expect("running")
+                .is_empty()
+        );
         assert!(
             client
                 .fresh_hosts(at + PLACEMENT_IDLE_FRESH_REPORT_SECS + 1)
@@ -4270,8 +4474,11 @@ mod tests {
                 last + 1799 - NOW
             );
         }
+        // During the mixed-worker rollout, each 30-minute sync refreshes
+        // seen_at (since 1800s >= HOST_SEEN_REFRESH_SECS) so old beta.21
+        // workers keep the catalog.
         assert!(
-            writes.len() as i64 <= 1 + 24 * 3600 / HOST_IDLE_REFRESH_SECS,
+            writes.len() as i64 <= 1 + 24 * 3600 / 1800,
             "host-a's report was written at {writes:?}"
         );
         // host-a's T3 went away: its catalog counts until its report is
@@ -4384,6 +4591,7 @@ mod tests {
         let resets = rfc3339(NOW + 3 * 3600);
         let theirs = PlacementUsageSnapshot {
             at: NOW,
+            generation: 1,
             models: BTreeMap::from([(
                 "agy-pooled/agy-pro/claude-opus-5-5".to_string(),
                 PlacementUsageReading {
@@ -4391,8 +4599,7 @@ mod tests {
                         used_percent: 100.0,
                         resets_at: resets.clone(),
                     }),
-                    weekly: None,
-                    blocked: None,
+                    ..PlacementUsageReading::default()
                 },
             )]),
             burn: BTreeMap::new(),
@@ -4489,6 +4696,7 @@ mod tests {
     fn pooled_snapshot(at: i64, used: f64, resets_at: &str) -> PlacementUsageSnapshot {
         PlacementUsageSnapshot {
             at,
+            generation: 1,
             models: BTreeMap::from([(
                 POOLED.to_string(),
                 PlacementUsageReading {
@@ -4496,8 +4704,8 @@ mod tests {
                         used_percent: used,
                         resets_at: resets_at.into(),
                     }),
-                    weekly: None,
-                    blocked: None,
+                    session_at: Some(at),
+                    ..PlacementUsageReading::default()
                 },
             )]),
             burn: BTreeMap::new(),
@@ -4669,17 +4877,20 @@ mod tests {
             resets_at: rfc3339(at),
         };
         let (a, b) = (w(100.0, NOW + 3600), w(40.0, NOW + 3600 + 120));
-        assert_eq!(worst_window(Some(&a), Some(&b), now), Some(&a));
-        assert_eq!(worst_window(Some(&b), Some(&a), now), Some(&a));
+        assert_eq!(merge_windows(&[&a, &b], &[], now).0.as_ref(), Some(&a));
+        assert_eq!(merge_windows(&[&b, &a], &[], now).0.as_ref(), Some(&a));
         let (a, b) = (w(100.0, NOW + 3600), w(0.0, NOW + 5 * 3600));
-        assert_eq!(worst_window(Some(&a), Some(&b), now), Some(&b));
-        assert_eq!(worst_window(Some(&b), Some(&a), now), Some(&b));
+        assert_eq!(merge_windows(&[&a, &b], &[], now).0.as_ref(), Some(&b));
+        assert_eq!(merge_windows(&[&b, &a], &[], now).0.as_ref(), Some(&b));
         let expired = w(100.0, NOW - 1);
         let none = PlacementWindow {
             used_percent: 3.0,
             resets_at: String::new(),
         };
-        assert_eq!(worst_window(Some(&expired), Some(&none), now), Some(&none));
+        assert_eq!(
+            merge_windows(&[&expired, &none], &[], now).0.as_ref(),
+            Some(&none)
+        );
         assert!(floor_counts(&a, NOW - 3600, SESSION_WINDOW_SECS, now));
         assert!(!floor_counts(&a, NOW - 11 * 3600, SESSION_WINDOW_SECS, now));
         assert!(!floor_counts(&expired, NOW - 60, SESSION_WINDOW_SECS, now));
@@ -4915,6 +5126,265 @@ mod tests {
             ]
         );
         client.close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn stale_lease_generation_cannot_overwrite_successors_snapshot() {
+        let (_dir, client) = open().await;
+        let successor = PlacementUsageSnapshot {
+            at: NOW,
+            generation: 2,
+            models: BTreeMap::from([(
+                POOLED.to_string(),
+                PlacementUsageReading {
+                    session: Some(PlacementWindow {
+                        used_percent: 80.0,
+                        resets_at: rfc3339(NOW + 3600),
+                    }),
+                    session_at: Some(NOW),
+                    ..PlacementUsageReading::default()
+                },
+            )]),
+            burn: BTreeMap::new(),
+        };
+        let raw_gen2 = serde_json::to_string(&successor).unwrap();
+        client
+            .set_setting_if_generation(SETTING_PLACEMENT_USAGE, &raw_gen2, 2, NOW)
+            .await
+            .unwrap();
+
+        // A stale leader from generation 1 attempts to write with a newer timestamp.
+        let stale = PlacementUsageSnapshot {
+            at: NOW + 600,
+            generation: 1,
+            models: BTreeMap::from([(
+                POOLED.to_string(),
+                PlacementUsageReading {
+                    session: Some(PlacementWindow {
+                        used_percent: 10.0,
+                        resets_at: rfc3339(NOW + 3600),
+                    }),
+                    session_at: Some(NOW + 600),
+                    ..PlacementUsageReading::default()
+                },
+            )]),
+            burn: BTreeMap::new(),
+        };
+        let raw_gen1 = serde_json::to_string(&stale).unwrap();
+        client
+            .set_setting_if_generation(SETTING_PLACEMENT_USAGE, &raw_gen1, 1, NOW + 600)
+            .await
+            .unwrap();
+
+        let got = client.usage_snapshot().await.unwrap().unwrap();
+        assert_eq!(got.generation, 2);
+        assert_eq!(
+            got.models[POOLED].session.as_ref().unwrap().used_percent,
+            80.0
+        );
+    }
+
+    #[tokio::test]
+    async fn ninety_nine_point_five_percent_does_not_falsely_exhaust_account() {
+        let (_dir, client) = open().await;
+        client.set_usage_writer_generation(Some(1));
+        let resets = rfc3339(NOW + 3 * 3600);
+        let w995 = PlacementWindow {
+            used_percent: 99.5,
+            resets_at: resets.clone(),
+        };
+        let w996 = PlacementWindow {
+            used_percent: 99.6,
+            resets_at: resets.clone(),
+        };
+        let w100 = PlacementWindow {
+            used_percent: 100.0,
+            resets_at: resets.clone(),
+        };
+        // Sub-percent jitter below 100% is suppressed, but crossing 100% is not.
+        assert!(windows_equivalent(Some(&w995), Some(&w996)));
+        assert!(!windows_equivalent(Some(&w995), Some(&w100)));
+
+        let mut host_models = BTreeMap::new();
+        host_models.insert(
+            model_key("agy-pooled", "agy-pro/claude-opus-5-5"),
+            PlacementHostModel {
+                blocked: None,
+                session: Some(w995.clone()),
+                weekly: None,
+            },
+        );
+        client
+            .store_usage_snapshot(&host_models, &BTreeMap::new(), &BTreeMap::new(), NOW)
+            .await
+            .unwrap();
+        let snap = client.usage_snapshot().await.unwrap().unwrap();
+        let stored = snap.models[POOLED].session.as_ref().unwrap();
+        assert_eq!(stored.used_percent, 99.5);
+        assert_eq!(
+            usage_state(Some(&snap.models[POOLED])),
+            ([false, false], false)
+        );
+    }
+
+    #[test]
+    fn three_overlapping_reset_times_converge_to_same_ranking() {
+        let now = DateTime::from_timestamp(NOW, 0).unwrap();
+        let w = |used: f64, mins: i64| PlacementWindow {
+            used_percent: used,
+            resets_at: rfc3339(NOW + 3600 + mins * 60),
+        };
+        // 8 minutes apart in sequence (RESET_JITTER_SECS = 10 min):
+        // A is 16m before C (> 10m), while B is 8m from both A and C.
+        let a = w(100.0, 0);
+        let b = w(99.0, 8);
+        let c = w(0.0, 16);
+
+        let (leader_win, leader_anchor) = merge_windows(&[&a, &b, &c], &[], now);
+        assert_eq!(leader_win.as_ref(), Some(&b));
+        assert_eq!(leader_anchor.as_deref(), Some(c.resets_at.as_str()));
+
+        let snap_reading = PlacementUsageReading {
+            session: leader_win.clone(),
+            session_at: Some(NOW),
+            session_latest_reset: leader_anchor.clone(),
+            ..PlacementUsageReading::default()
+        };
+        // Every follower holding any of A, B, or C converges to B (99%).
+        for local_win in [&a, &b, &c] {
+            let local = PlacementUsageReading {
+                session: Some(local_win.clone()),
+                ..PlacementUsageReading::default()
+            };
+            let merged = merged_usage(Some(&local), Some(snap_reading.clone()), now).unwrap();
+            assert_eq!(
+                merged.session.as_ref().map(|w| w.used_percent),
+                Some(99.0),
+                "follower with {}% should converge to 99%",
+                local_win.used_percent
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_snapshot_write_does_not_revive_expired_window() {
+        let (_dir, client) = open().await;
+        client.set_usage_writer_generation(Some(1));
+        let model_a = model_key("inst", "model-a");
+        let model_b = model_key("inst", "model-b");
+        let mut hm = BTreeMap::new();
+        hm.insert(
+            model_a.clone(),
+            PlacementHostModel {
+                blocked: None,
+                session: Some(PlacementWindow {
+                    used_percent: 85.0,
+                    // Reset is far ahead, but observation will be > 2*5h old at NOW + 11h.
+                    resets_at: rfc3339(NOW + 12 * 3600),
+                }),
+                weekly: None,
+            },
+        );
+        client
+            .store_usage_snapshot(&hm, &BTreeMap::new(), &BTreeMap::new(), NOW)
+            .await
+            .unwrap();
+
+        // 11 hours later, model B writes to the snapshot; model A is untouched.
+        let later = NOW + 11 * 3600;
+        let mut hm_b = BTreeMap::new();
+        hm_b.insert(
+            model_b.clone(),
+            PlacementHostModel {
+                blocked: None,
+                session: Some(PlacementWindow {
+                    used_percent: 20.0,
+                    resets_at: rfc3339(later + 3600),
+                }),
+                weekly: None,
+            },
+        );
+        client
+            .store_usage_snapshot(&hm_b, &BTreeMap::new(), &BTreeMap::new(), later)
+            .await
+            .unwrap();
+
+        let snap = client.usage_snapshot().await.unwrap().unwrap();
+        assert_eq!(snap.at, later);
+        let now_later = DateTime::from_timestamp(later, 0).unwrap();
+        let read_a = snapshot_reading(&snap.models["inst/model-a"], snap.at, false, now_later);
+        assert!(
+            read_a.session.is_none(),
+            "model-a's window must stay expired by its own session_at despite model-b writing at `later`"
+        );
+        let read_b = snapshot_reading(&snap.models["inst/model-b"], snap.at, false, now_later);
+        assert_eq!(read_b.session.as_ref().map(|w| w.used_percent), Some(20.0));
+    }
+
+    #[tokio::test]
+    async fn idle_host_refreshes_seen_at_every_60s_during_rollout() {
+        let (_dir, client) = open().await;
+        let req = PlacementSyncRequest {
+            v: 1,
+            environment_id: "env-1".into(),
+            models: vec![PlacementSyncModel {
+                instance_id: "inst".into(),
+                model: "m1".into(),
+                label: "M1".into(),
+                driver: "d".into(),
+                provider: "p".into(),
+                hidden: false,
+                blocked: None,
+                reasoning: None,
+                session: None,
+                weekly: None,
+            }],
+            threads: vec![],
+            moves: vec![],
+        };
+        client
+            .sync_placement("host-a".into(), req.clone(), NOW)
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .stored_report("host-a")
+                .await
+                .unwrap()
+                .unwrap()
+                .seen_at,
+            NOW
+        );
+
+        // At +59s, no refresh yet.
+        client
+            .sync_placement("host-a".into(), req.clone(), NOW + 59)
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .stored_report("host-a")
+                .await
+                .unwrap()
+                .unwrap()
+                .seen_at,
+            NOW
+        );
+
+        // At +60s, idle host refreshes seen_at so old beta.21 workers keep its catalog.
+        client
+            .sync_placement("host-a".into(), req, NOW + 60)
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .stored_report("host-a")
+                .await
+                .unwrap()
+                .unwrap()
+                .seen_at,
+            NOW + 60
+        );
     }
 }
 

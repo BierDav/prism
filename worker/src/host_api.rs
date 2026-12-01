@@ -197,13 +197,13 @@ async fn traefik_only(
         (Some(want), Some(got)) => crate::http::constant_time_eq(want.as_bytes(), got.as_bytes()),
         _ => false,
     };
-    if token_ok || over_loopback(&request) {
+    if token_ok {
         return next.run(request).await;
     }
     (
         StatusCode::UNAUTHORIZED,
         Json(json!({
-            "error": "GET /traefik needs the edge's token (PRISM_HOST_TRAEFIK_TOKEN) or loopback.",
+            "error": "GET /traefik needs the edge's token (PRISM_HOST_TRAEFIK_TOKEN).",
             "code": "traefik_token",
         })),
     )
@@ -219,9 +219,8 @@ pub struct Served {
 
 /// Serves `router` on each of `binds` in one task of its own, with each
 /// connection's peer address for [`loopback_only`]. A wildcard bind (only
-/// ever an explicit `PRISM_HOST_HEALTH_BIND`) serves `wildcard` instead:
-/// `/health` alone unless `PRISM_HOST_API_WILDCARD=1` asked for the API on
-/// every interface too. Fails unless every one binds.
+/// ever an explicit `PRISM_HOST_HEALTH_BIND`) always serves `wildcard`
+/// (`/health` alone). Fails unless every one binds.
 pub async fn serve_api(
     binds: &[SocketAddr],
     router: Router,

@@ -98,6 +98,35 @@ pub struct Client {
     pub plain_refusals: bool,
 }
 
+/// Whether a failed request may have reached a server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// Failed before any byte was sent (pre-send connect failure) or rejected
+    /// before writing (429): safe to retry a non-idempotent POST.
+    NotSent,
+    /// Rejected by the server with a 4xx refusal (other than 429).
+    Refused,
+    /// Bytes may have been delivered (5xx, timeout after send, broken
+    /// connection, or unreadable 2xx body): do not resend a POST.
+    Uncertain,
+}
+
+/// A failed HTTP request together with whether it may have been delivered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestError {
+    pub message: String,
+    pub delivery: Delivery,
+}
+
+impl RequestError {
+    fn new(delivery: Delivery, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            delivery,
+        }
+    }
+}
+
 /// One check result (Go's `EventReport`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EventReport {
@@ -217,7 +246,9 @@ impl Client {
 
     /// Sends a request and returns the answer's body.
     pub fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Vec<u8>, String> {
-        self.send_to(method, path, body, None).map(|(_, data)| data)
+        self.send_to(method, path, body, None)
+            .map(|(_, data)| data)
+            .map_err(|err| err.message)
     }
 
     /// Sends a request to the first URL that takes the connection and
@@ -246,16 +277,19 @@ impl Client {
         path: &str,
         body: Option<&Value>,
         key: Option<&str>,
-    ) -> Result<(&str, Vec<u8>), String> {
+    ) -> Result<(&str, Vec<u8>), RequestError> {
         let mut builder = reqwest::blocking::Client::builder()
             .timeout(self.timeout)
             .redirect(reqwest::redirect::Policy::none());
         if self.urls.len() > 1 {
             builder = builder.connect_timeout(Duration::from_secs(3));
         }
-        let http = builder.build().map_err(|err| err.to_string())?;
+        let http = builder
+            .build()
+            .map_err(|err| RequestError::new(Delivery::NotSent, err.to_string()))?;
         let payload = body.map(Value::to_string).unwrap_or_default();
-        let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|e| RequestError::new(Delivery::NotSent, e.to_string()))?;
         let resendable = matches!(
             method,
             reqwest::Method::GET
@@ -265,7 +299,7 @@ impl Client {
         );
         let mut pinned = None;
         for delay in self.retry.iter().copied().map(Some).chain([None]) {
-            let mut last = String::new();
+            let mut last = RequestError::new(Delivery::NotSent, String::new());
             for base in pinned.map_or(&self.urls[..], std::slice::from_ref) {
                 let target = format!("{base}{path}");
                 let mut request = http
@@ -285,23 +319,41 @@ impl Client {
                             return Ok((base, data));
                         }
                         if status < 500 && status != 429 {
-                            return Err(self.refusal(status, &data));
+                            return Err(RequestError::new(
+                                Delivery::Refused,
+                                self.refusal(status, &data),
+                            ));
                         }
-                        last = format!("Prism answered {status}");
-                        if !resendable && status != 429 {
-                            return Err(format!("{last}; not sent again, it may have been taken"));
+                        let msg = format!("Prism answered {status}");
+                        if status == 429 {
+                            last = RequestError::new(Delivery::NotSent, msg);
+                        } else {
+                            if !resendable {
+                                return Err(RequestError::new(
+                                    Delivery::Uncertain,
+                                    format!("{msg}; not sent again, it may have been taken"),
+                                ));
+                            }
+                            last = RequestError::new(Delivery::Uncertain, msg);
                         }
                     }
                     // Nothing was sent: the next URL.
                     Err(err) if err.is_connect() => {
-                        last = go_request_error(&method, &target, &err);
+                        last = RequestError::new(
+                            Delivery::NotSent,
+                            go_request_error(&method, &target, &err),
+                        );
                         continue;
                     }
                     Err(err) => {
-                        last = go_request_error(&method, &target, &err);
+                        let msg = go_request_error(&method, &target, &err);
                         if !resendable {
-                            return Err(format!("{last}; not sent again, it may have been taken"));
+                            return Err(RequestError::new(
+                                Delivery::Uncertain,
+                                format!("{msg}; not sent again, it may have been taken"),
+                            ));
                         }
+                        last = RequestError::new(Delivery::Uncertain, msg);
                     }
                 }
                 // That server may have taken it: only it gets it again.
@@ -330,15 +382,30 @@ impl Client {
         )
     }
 
+    /// Sends a request and decodes the JSON answer, preserving whether a
+    /// failed request may have been delivered.
+    pub fn json_with_outcome(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, RequestError> {
+        let (_, data) = self.send_to(method, path, body, None)?;
+        serde_json::from_slice(&data)
+            .map_err(|err| RequestError::new(Delivery::Uncertain, err.to_string()))
+    }
+
     /// Sends a request and decodes the JSON answer.
     pub fn json(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
-        let data = self.send(method, path, body)?;
-        serde_json::from_slice(&data).map_err(|err| err.to_string())
+        self.json_with_outcome(method, path, body)
+            .map_err(|err| err.message)
     }
 
     /// The machine the token belongs to (`GET /v1/ping`).
     pub fn ping(&self) -> Result<(&str, String), String> {
-        let (base, data) = self.send_to("GET", "/v1/ping", None, None)?;
+        let (base, data) = self
+            .send_to("GET", "/v1/ping", None, None)
+            .map_err(|err| err.message)?;
         let out = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
         Ok((base, text(&out, "machine")))
     }
@@ -350,7 +417,9 @@ impl Client {
     pub fn report(&self, report: &EventReport) -> Result<String, String> {
         let body = serde_json::to_value(report).map_err(|e| e.to_string())?;
         let key = idempotency_key();
-        let (_, data) = self.send_to("POST", "/v1/events", Some(&body), Some(&key))?;
+        let (_, data) = self
+            .send_to("POST", "/v1/events", Some(&body), Some(&key))
+            .map_err(|err| err.message)?;
         let out: Value = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
         Ok(text(&out, "state"))
     }
@@ -362,7 +431,9 @@ impl Client {
     pub fn notify(&self, notification: &Value) -> Result<Value, String> {
         let id = text(notification, "id");
         let key = (!id.is_empty()).then_some(id.as_str());
-        let (_, data) = self.send_to("POST", "/v1/notify", Some(notification), key)?;
+        let (_, data) = self
+            .send_to("POST", "/v1/notify", Some(notification), key)
+            .map_err(|err| err.message)?;
         serde_json::from_slice(&data).map_err(|err| err.to_string())
     }
 

@@ -89,14 +89,21 @@ async fn the_host_serves_the_api_to_everyone_and_admin_to_loopback_only() {
         call(&app, "GET", "/v1/health", None, netbird).await,
         (StatusCode::OK, json!({"ok": true}))
     );
-    // /traefik names every publication and its backend: the edge's token
-    // over NetBird (a machine token is not it), or loopback.
-    for token in [None, Some(machine.as_str()), Some("edge-token-not")] {
-        let (status, body) = call(&app, "GET", "/traefik", token, netbird).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{token:?}");
+    // /traefik names every publication and its backend: requires the edge's
+    // bearer token on every listener (including loopback; a machine token is
+    // not it).
+    for (token, peer) in [
+        (None, netbird),
+        (Some(machine.as_str()), netbird),
+        (Some("edge-token-not"), netbird),
+        (None, local),
+        (Some(machine.as_str()), local),
+    ] {
+        let (status, body) = call(&app, "GET", "/traefik", token, peer).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{token:?} {peer:?}");
         assert_eq!(body["code"], "traefik_token");
     }
-    for (token, peer) in [(Some("edge-token"), netbird), (None, local)] {
+    for (token, peer) in [(Some("edge-token"), netbird), (Some("edge-token"), local)] {
         let (status, traefik) = call(&app, "GET", "/traefik", token, peer).await;
         assert_eq!(status, StatusCode::OK);
         assert!(traefik["http"]["routers"].is_object(), "{traefik}");
@@ -115,13 +122,15 @@ async fn the_host_serves_the_api_to_everyone_and_admin_to_loopback_only() {
         },
         TraefikAccess::default(),
     );
-    assert_eq!(
-        call(&unconfigured, "GET", "/traefik", Some("anything"), netbird)
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED,
-        "without a configured token only loopback reads it"
-    );
+    for peer in [netbird, local] {
+        assert_eq!(
+            call(&unconfigured, "GET", "/traefik", Some("anything"), peer)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED,
+            "without a configured token /traefik is refused on every listener"
+        );
+    }
     drop(unconfigured);
 
     // Admin routes: refused to a NetBird peer even with the admin token, and
