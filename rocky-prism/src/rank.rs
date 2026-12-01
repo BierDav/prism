@@ -237,7 +237,7 @@ fn format_percent(v: f64) -> String {
 
 /// How long before a limit runs out, at the current pace, a running thread is
 /// interrupted and compacted so it can move before the limit is hit.
-pub const PLACEMENT_PREEMPT_LEAD_SECS: i64 = 15 * 60;
+pub const PLACEMENT_PREEMPT_LEAD_SECS: i64 = 5 * 60;
 
 fn resets_within_wait(window: &PlacementWindow, now: DateTime<Utc>) -> bool {
     parse_placement_time(&window.resets_at)
