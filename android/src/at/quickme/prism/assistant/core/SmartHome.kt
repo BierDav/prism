@@ -118,7 +118,9 @@ object SmartHome {
         // "all lights", "every light", "the lights everywhere": a kind and no place.
         val w = words(query)
         val rest = w - GROUP_WORDS.keys - setOf("the", "my", "in", "of", "all", "every", "alle")
-        return if (rest.isEmpty()) w.any { it in setOf("all", "every", "alle") } else rest.joinToString(" ") in WHOLE
+        val all = w.any { it in setOf("all", "every", "alle") }
+        // Without "all", only "everywhere" makes it the home: "House lights" stays a device's name.
+        return (all && (rest.isEmpty() || rest.joinToString(" ") in WHOLE)) || rest.joinToString(" ") in setOf("everywhere", "überall")
     }
 
     private val WHOLE = setOf("all", "everything", "home", "house", "the house", "the home", "whole home", "whole house", "everywhere", "alles", "überall")

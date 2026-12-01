@@ -57,7 +57,7 @@ internal fun smartHomeChecks() {
         listOf("all lights", "all the lights", "every light", "lights everywhere", "alle Lampen").all { SmartHome.wholeHome(it) },
         "a kind in the whole home",
     )
-    check(!SmartHome.wholeHome("kitchen lights") && !SmartHome.wholeHome("lights") && !SmartHome.wholeHome("all kitchen lights"), "a kind in a room isn't the home")
+    check(!SmartHome.wholeHome("kitchen lights") && !SmartHome.wholeHome("lights") && !SmartHome.wholeHome("all kitchen lights") && !SmartHome.wholeHome("House lights"), "a kind in a room, or a device's name, isn't the home")
     check(SmartHome.label(devices[1]) == "Ceiling light (light, Kitchen)", "a device's label")
     check(SmartHome.label(devices[4]) == "Relax (scene)", "a label without a room")
 

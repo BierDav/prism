@@ -40,7 +40,7 @@ private fun pick(things: List<GoogleHome.Thing>, target: String, kind: String?):
     val devices = SmartHome.find(target, things.map { it.info })
     val found = things.filter { t -> devices.any { it.id == t.info.id } }
     // A device of another kind than asked for ("kitchen" the speaker for the kitchen lights) gives way to the room.
-    val ofKindFound = if (kind != null) ofKind(found, kind) else found
+    val ofKindFound = if (named != null) ofKind(found, named) else found
     if (exactRoom == null && found.isNotEmpty() && !(ofKindFound.isEmpty() && SmartHome.room(target, rooms) != null)) {
         val narrowed = ofKindFound.ifEmpty { found }
         if (narrowed.size == 1) return Picked(narrowed, single = true, where = narrowed[0].info.name)
