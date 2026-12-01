@@ -78,13 +78,17 @@ const USAGE: &str = r#"Usage:
       uses (percent used, 1-100), until TIME (RFC 3339) or until cleared.
       "Stop with 30% of the session left" is --session 70.
 
-Settings come from /etc/prism/client.json ({"url": …, "token_file": …}),
-or PRISM_CLIENT_CONFIG, PRISM_URL, PRISM_TOKEN and PRISM_TOKEN_FILE.
+Settings come from /etc/prism/client.json ({"urls": […], "token_file": …}).
+The old single "url" still works. PRISM_CLIENT_CONFIG, PRISM_URL,
+PRISM_TOKEN and PRISM_TOKEN_FILE override the file or its values.
+The client tries URLs in order on connection failures. Publish uses the
+local host API (default http://127.0.0.1:7412).
 Severity is info, warning (default) or critical.
 
 pair, machines and account-limit need PRISM_EVENT_KEY (or
-PRISM_EVENT_KEY_FILE): run them in a prism-worker pod. They call the worker
-at PRISM_URL, default http://127.0.0.1:8080.
+PRISM_EVENT_KEY_FILE): run them on a dev host with the loopback URL in
+client.json, or in a prism-worker pod (default http://127.0.0.1:8080).
+PRISM_URL can override the address.
 
 On a Mac, prism pubkey | self-test | sign | preview run the Prism app
 (PRISM_APP, default /Applications/Prism.app/Contents/MacOS/Prism).
@@ -124,16 +128,16 @@ fn dispatch(argv: &[String], env: Env) -> i32 {
         "notify" => notify_command(args, env, None),
         "ring" => notify_command(args, env, Some("ring")),
         "ping" => {
-            let pinged = Client::from_env(env).and_then(|c| c.ping().map(|m| (c.url, m)));
-            match pinged {
-                Ok((url, machine)) => {
-                    println!("Prism at {url} accepts this token as {machine}.");
-                    0
-                }
+            match Client::from_env(env).and_then(|c| {
+                let (url, machine) = c.ping()?;
+                println!("Prism at {url} accepts this token as {machine}.");
+                Ok(())
+            }) {
+                Ok(()) => 0,
                 Err(err) => fail(err),
             }
         }
-        "publish" => match Client::from_env(env) {
+        "publish" => match Client::publish_from_env(env) {
             Ok(client) => publish::run(args, client),
             Err(err) => fail(err),
         },

@@ -209,7 +209,10 @@ fn ping_report_and_register_t3() {
     ]);
     assert_eq!(dispatch(&s(&["prism", "ping"]), &e), 0);
     let c = Client::from_env(&e).unwrap();
-    assert_eq!(c.ping().as_deref(), Ok("david-mb"));
+    assert_eq!(
+        c.ping().map(|(_, machine)| machine).as_deref(),
+        Ok("david-mb")
+    );
     assert_eq!(
         dispatch(
             &s(&[
@@ -291,6 +294,59 @@ fn ping_report_and_register_t3() {
 }
 
 #[test]
+fn the_cli_uses_the_second_url_when_the_first_refuses_connections() {
+    let (url, seen) = serve(Arc::new(events));
+    let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused = format!("http://{}", unavailable.local_addr().unwrap());
+    drop(unavailable);
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("client.json");
+    std::fs::write(&config, json!({"urls": [refused, url]}).to_string()).unwrap();
+    let e = env(vec![
+        ("PRISM_CLIENT_CONFIG", config.display().to_string()),
+        ("PRISM_TOKEN", TOKEN.into()),
+    ]);
+    let client = Client::from_env(&e).unwrap();
+    assert_eq!(client.ping(), Ok((url.as_str(), "david-mb".into())));
+    assert_eq!(
+        dispatch(&s(&["prism", "run", "backup", "--", "false"]), &e),
+        1
+    );
+    assert_eq!(
+        dispatch(&s(&["prism", "run", "backup", "--", "true"]), &e),
+        0
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[1].body["status"], "failed");
+    assert_eq!(seen[2].body["status"], "ok");
+}
+
+#[test]
+fn an_http_error_keeps_retries_on_the_answering_url() {
+    let (backup, seen) = serve(Arc::new(events));
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("client.json");
+    let e = env(vec![
+        ("PRISM_CLIENT_CONFIG", config.display().to_string()),
+        ("PRISM_TOKEN", TOKEN.into()),
+    ]);
+    for (status, attempts, error) in [
+        (403, 1, "Prism rejected the request (403): denied"),
+        (429, 2, "Prism answered 429"),
+        (503, 2, "Prism answered 503"),
+    ] {
+        let (first, requests) = serve(Arc::new(move |_| (status, "denied".into())));
+        std::fs::write(&config, json!({"urls": [first, backup]}).to_string()).unwrap();
+        let mut client = Client::from_env(&e).unwrap();
+        client.retry = vec![Duration::ZERO];
+        assert_eq!(client.ping(), Err(error.into()));
+        assert_eq!(requests.lock().unwrap().len(), attempts);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn server_errors_are_retried_and_refusals_are_not() {
     let calls = Arc::new(Mutex::new(0));
     let counter = Arc::clone(&calls);
@@ -305,7 +361,7 @@ fn server_errors_are_retried_and_refusals_are_not() {
     }));
     let mut c = Client::new(&url, "t");
     c.retry = vec![Duration::from_millis(1), Duration::from_millis(1)];
-    assert_eq!(c.ping().as_deref(), Ok("m"));
+    assert_eq!(c.ping().map(|(_, machine)| machine).as_deref(), Ok("m"));
     assert_eq!(*calls.lock().unwrap(), 3);
     *calls.lock().unwrap() = -10;
     assert_eq!(c.ping(), Err("Prism answered 503".into()));

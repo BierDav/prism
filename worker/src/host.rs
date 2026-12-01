@@ -22,6 +22,10 @@
 //!   host answered it lately ([`judge_no_route`]: NetBird drops a deleted
 //!   peer that way), and a host Rocky heard from recently is never down to
 //!   the leader.
+//! - **HTTP API**: the same listeners serve the worker's API beside
+//!   `/health` (P10 step 3, [`crate::host_api`]): what machines, T3 and the
+//!   devices call on prism.quickme.at, and the admin routes on loopback
+//!   only.
 //! - **Requests**: agent requests and follow-ups addressed to this machine
 //!   are written already claimed as `host:<machine>` while it answers its
 //!   probes; this host acknowledges each as it picks it up and runs it
@@ -1515,34 +1519,6 @@ pub fn health_router(answer: HealthAnswer) -> axum::Router {
     )
 }
 
-/// Serves [`health_router`] on each of `binds` (the NetBird address and
-/// loopback, by default) in one task of its own. Fails unless every one
-/// binds.
-pub async fn serve_health(
-    binds: &[SocketAddr],
-    answer: HealthAnswer,
-) -> Result<tokio::task::JoinHandle<()>, Failure> {
-    let mut listeners = Vec::new();
-    for bind in binds {
-        listeners.push(
-            tokio::net::TcpListener::bind(bind)
-                .await
-                .map_err(|err| format!("binding /health on {bind}: {err}"))?,
-        );
-    }
-    Ok(tokio::spawn(async move {
-        let serves = listeners.into_iter().map(|listener| {
-            let router = health_router(answer.clone());
-            async move {
-                if let Err(err) = axum::serve(listener, router).await {
-                    eprintln!("prism-worker: host /health stopped: {err}");
-                }
-            }
-        });
-        futures_util::future::join_all(serves).await;
-    }))
-}
-
 /// One probe of `host`'s `/health`:
 ///
 /// - [`Probe::Answered`]: it answered as that machine.
@@ -1885,7 +1861,7 @@ pub async fn main() -> Result<(), Failure> {
         .filter(|b| b.ip().is_unspecified())
     {
         eprintln!(
-            "prism-worker: host: /health listens on every interface ({bind}), as PRISM_HOST_HEALTH_BIND says"
+            "prism-worker: host: HTTP listens on every interface ({bind}), as PRISM_HOST_HEALTH_BIND says"
         );
     }
     if settings.bind.ip().is_unspecified() {
@@ -1932,13 +1908,49 @@ pub async fn main() -> Result<(), Failure> {
              as running no requests, so the workers keep running this machine's"
         );
     }
-    let health = serve_health(
+    // The host API (P10 step 3) on /health's listeners, `/health` included.
+    let (cfg, source) = crate::host_api::host_config(&client, env).await?;
+    let state = crate::host_api::host_state(
+        Arc::clone(&client),
+        &settings.machine,
+        Path::new(&settings.data_dir),
+        cfg,
+        &settings.cluster_url,
+        env,
+    );
+    eprintln!(
+        "prism-worker: host API on {:?} (admin routes on loopback only), {source}{}",
+        settings.health_binds,
+        if state.event_key.is_none() {
+            "; no PRISM_EVENT_KEY(_FILE): machine-token routes answer 503"
+        } else {
+            ""
+        }
+    );
+    let usage = state.usage.clone();
+    let (eligible_tx, eligible) = tokio::sync::watch::channel(crate::lease::Eligibility::Unknown);
+    let api = crate::host_api::serve_api(
         &settings.health_binds,
-        HealthAnswer {
-            machine: settings.machine.clone(),
-        },
+        crate::host_api::host_router(
+            state.with_eligibility(eligible),
+            HealthAnswer {
+                machine: settings.machine.clone(),
+            },
+        ),
     )
     .await?;
+    let (stop_probe, probe_stop) = tokio::sync::watch::channel(false);
+    let probe_client = Arc::clone(&client);
+    let health_probe = tokio::spawn(crate::health::watch_replica(
+        move || {
+            let client = Arc::clone(&probe_client);
+            async move { client.leader_ready().await }
+        },
+        eligible_tx,
+        crate::health::PROBE_EVERY,
+        probe_stop,
+    ));
+    let usage = usage.map(|usage| tokio::spawn(async move { usage.observe().await }));
     if let Some(every) = crate::rocky_status::interval(
         std::env::var(crate::rocky_status::EVERY_ENV)
             .ok()
@@ -1968,8 +1980,14 @@ pub async fn main() -> Result<(), Failure> {
         task.abort();
         let _ = task.await;
     }
-    health.abort();
-    let _ = health.await;
+    api.task.abort();
+    let _ = api.task.await;
+    stop_probe.send_replace(true);
+    let _ = health_probe.await;
+    if let Some(usage) = usage {
+        usage.abort();
+        let _ = usage.await;
+    }
     if let Ok(client) = Arc::try_unwrap(client) {
         let _ = client.close().await;
     }
@@ -2015,7 +2033,7 @@ async fn forward_rocky(
 /// on T3 for minutes), the scans while it has them, the cluster probe and
 /// handover, its registration and check, and the mesh (probes of the other
 /// hosts, their contacts as peers). `/health` runs apart
-/// ([`serve_health`]).
+/// ([`crate::host_api::serve_api`]).
 async fn run(
     work: Arc<HostWork>,
     cluster_url: &str,

@@ -15,6 +15,7 @@ pub mod direct;
 mod fork_kit;
 pub mod health;
 pub mod host;
+pub mod host_api;
 pub mod http;
 pub mod leader;
 pub mod lease;

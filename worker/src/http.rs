@@ -37,10 +37,12 @@ pub struct AppState {
     pub alerts_token: Option<String>,
     pub cfg: Arc<Config>,
     pub data_dir: PathBuf,
-    /// This worker's node name (the pod name).
+    /// The pod name for a worker or the machine name for a host.
     pub node: String,
     /// Another worker's HTTP base URL by node name, to fetch an APK it stores.
     pub peer_http: Option<PeerHttp>,
+    /// On a host, the worker ingress for APKs still stored on a pod.
+    pub host_cluster_url: Option<String>,
     /// Reads the T3 credentials the config names (`prism machines`).
     pub secrets: crate::t3::Secrets,
     /// Whether this worker's replica can serve (`/ready`); ready unless set.
@@ -68,6 +70,7 @@ impl AppState {
             data_dir: PathBuf::from("./local/prism"),
             node: "local".into(),
             peer_http: None,
+            host_cluster_url: None,
             secrets: Arc::new(crate::auth::secret),
             eligible: watch::channel(Eligibility::Ready).1,
             placement_log: None,
@@ -115,6 +118,11 @@ impl AppState {
         self
     }
 
+    pub(crate) fn with_host_api(mut self, cluster_url: &str) -> Self {
+        self.host_cluster_url = Some(cluster_url.trim_end_matches('/').to_string());
+        self
+    }
+
     pub fn with_node(mut self, node: impl Into<String>) -> Self {
         self.node = node.into();
         self
@@ -126,16 +134,31 @@ impl AppState {
     }
 }
 
+/// The worker's router: the routes only a worker pod serves (its liveness
+/// and readiness probes, the apps' `/rocky/<pod>` links, Alertmanager's
+/// webhook), then [`api_routes`] and [`admin_routes`], which `prism host`
+/// serves as well (`crate::host_api`).
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
-        .route("/v1/health", get(v1_health))
         .route("/rocky/{node}", get(rocky_upgrade))
         .route(
             "/alerts/cluster",
             post(alerts_cluster).layer(DefaultBodyLimit::max(MAX_WEBHOOK_BYTES + 1)),
         )
+        .merge(api_routes())
+        .merge(admin_routes())
+        .with_state(state)
+}
+
+/// The routes every Prism server answers, a worker pod or a `prism host`:
+/// the machines' (machine token: events, ping, notify, T3 sessions,
+/// placement, publications, APK uploads, phone settings), the devices'
+/// (`/v1/health`, APK downloads, the phone's metrics, host metrics).
+pub fn api_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/health", get(v1_health))
         .route(
             "/v1/placement/sync",
             post(placement_sync).layer(DefaultBodyLimit::max(MAX_SYNC_BODY_BYTES + 1)),
@@ -186,9 +209,15 @@ pub fn router(state: AppState) -> Router {
             post(crate::telemetry::post_write)
                 .layer(DefaultBodyLimit::max(crate::telemetry::MAX_BODY + 1)),
         )
+        .route("/v1/machines/metrics", get(get_machine_metrics))
+}
+
+/// The owner's admin routes (the admin token, `crate::admin`): a worker
+/// serves them on its HTTP port, a `prism host` on loopback only.
+pub fn admin_routes() -> Router<AppState> {
+    Router::new()
         .route("/v1/t3/pair", post(crate::admin::post_pair))
         .route("/v1/machines", get(crate::admin::get_machines))
-        .route("/v1/machines/metrics", get(get_machine_metrics))
         .route("/v1/rocky/contact", get(crate::admin::get_rocky_contact))
         .route("/v1/rocky/invite", post(crate::admin::post_rocky_invite))
         .route("/v1/rocky/peers", post(crate::admin::post_rocky_peers))
@@ -206,7 +235,6 @@ pub fn router(state: AppState) -> Router {
             "/v1/placement/account-limits/{account}",
             put(crate::admin::put_account_limit).delete(crate::admin::delete_account_limit),
         )
-        .with_state(state)
 }
 
 async fn health() -> StatusCode {
@@ -378,9 +406,15 @@ pub(crate) async fn run_placement_sync(
             .refresh_placement(machine.to_string(), req, now, &usage)
             .await
     };
-    let body_len = body_len.unwrap_or(0);
     match result {
         Ok(resp) => {
+            if state.host_cluster_url.is_some()
+                && let Some(bytes) = body_len
+            {
+                eprintln!(
+                    "prism-worker: placement sync for {machine} ({threads} threads, {models} models, {acks} move acks, {bytes} bytes)"
+                );
+            }
             if let Some(log) = &state.placement_log {
                 log.record_sync(machine, now, &resp);
             }
@@ -390,6 +424,7 @@ pub(crate) async fn run_placement_sync(
             if let Some(log) = &state.placement_log {
                 log.record_failure(machine, now, &err.to_string());
             }
+            let body_len = body_len.unwrap_or(0);
             eprintln!(
                 "prism-worker: placement sync failed for {machine} ({threads} threads, {models} models, {acks} move acks, {body_len} bytes): {err}",
             );

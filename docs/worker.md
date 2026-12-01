@@ -397,7 +397,8 @@ The worker keeps the paths that outside callers use:
   cluster sets `PRISM_ALERTS_TOKEN(_FILE)` (the `prism-alerts` Sealed
   Secret), which the webhook carries as a bearer token (Alertmanager's
   `http_config.authorization.credentials_file`).
-- `POST /v1/placement/sync`: T3 hosts (machine token)
+- `POST /v1/placement/sync` and `GET /v1/placement/stream` (WebSocket):
+  T3 hosts (machine token)
 - `POST /v1/events`, `GET /v1/ping`: `prism run` host check events and its
   token check (machine token; 202 and plain-text errors, as in Go)
 - `POST /v1/notify`: `prism notify` and `prism ring` (machine token;
@@ -762,7 +763,9 @@ settings are environment variables:
 | `PRISM_HOST_BIND` | The Rocky TCP listener (default: the host's NetBird address and `127.0.0.1`, port 7411). An explicit value selects one bind address. A wildcard such as `0.0.0.0:7411` requires an explicit value and logs a warning. |
 | `PRISM_HOST_NETBIRD_ADDRESS` | Override the detected NetBird IPv4 address for the default binds and advertised addresses. |
 | `PRISM_HOST_ADVERTISE` | The contact's address (default `tcp://<NetBird address>:<port>`, an address so no peer depends on NetBird's DNS). |
-| `PRISM_HOST_HEALTH_BIND` | Where it serves `GET /health` (default: this host's NetBird address and `127.0.0.1`, port 7412; a comma-separated list; a wildcard such as `0.0.0.0:7412` only when set here, with a warning; P10 step 3 puts the host API on this port). |
+| `PRISM_HOST_HEALTH_BIND` | HTTP API listeners, including `GET /health` (default: this host's NetBird address and `127.0.0.1`, port 7412). Accepts a comma-separated list. An explicit wildcard binds every interface and logs a warning. |
+| `PRISM_HOST_CONFIG` | The HTTP API settings file (default `/etc/prism/config.json`). |
+| `PRISM_EVENT_KEY(_FILE)` | The worker event key from fleet. Machine tokens and admin tokens work on both servers. |
 | `PRISM_HOST_HEALTH_URL` | The health URL it registers for others to probe (default `http://<NetBird address>:7412/health`; the `<machine>.netbird.cloud` name is registered beside it for people to read only). |
 | `PRISM_HOST_CLUSTER_URL` | The cluster it probes (default `https://prism.quickme.at`). |
 | `PRISM_HOST_T3_ORIGIN` | This host's T3 (default `http://127.0.0.1:3773`). |
@@ -770,6 +773,90 @@ settings are environment variables:
 | `PRISM_HOST_T3_CLIENT_TOKEN(_FILE)`, `PRISM_HOST_T3_ENVIRONMENT` | A T3 client API session and its environment ID, for approvals. |
 | `PRISM_HOST_COMPACT_PERCENT`, `PRISM_HOST_RETENTION_BYTES`, `PRISM_HOST_RETENTION_HANDLES` | When the replica counts as under retention pressure: its files at 75% (default) of 64 MiB (default; 65,536 handles), Rocky's limits. |
 | `PRISM_ROCKY_STATUS_EVERY` | As for a worker ("Rocky's own status"). |
+
+### HTTP API and client rollout
+
+On port 7412 a host serves the machine and device routes listed under
+"HTTP on prism.quickme.at", including placement sync and stream, public APK
+downloads, phone settings updates and remote write. Its peers still get
+`{machine}` from `GET /health`. The app's `GET /v1/health` reflects replica
+readiness. The cluster still serves the `/rocky/<pod>` links,
+Alertmanager's webhook and pod readiness.
+
+A host serves the admin API only when both ends of the TCP connection use
+loopback addresses. The same admin token is required for pairing, machines,
+account limits, Rocky contact, invitations, peers, members, unlink, link
+requests, link approval and admin promotion. Run these commands on a dev
+host using `http://127.0.0.1:7412`, or keep using the worker pod during
+rollout. An admin request to the NetBird listener gets 403.
+
+Fleet provides the event key (`PRISM_EVENT_KEY_FILE`) and `/etc/prism/config.json`
+using the same JSON schema as the worker's `/config/config.json`, with URLs
+reachable from the dev hosts:
+
+```json
+{
+  "cluster_machine": "david-server",
+  "netbird_domain": "netbird.cloud",
+  "t3_web_port": 3774,
+  "machines": {
+    "david-server": { "aliases": ["server"], "t3_url": "http://100.64.x.x:3773", "t3_token": "T3_TOKEN_DAVID_SERVER" }
+  },
+  "publish": {
+    "machines": { "david-tp": "100.64.x.x" },
+    "domain": "quickme.at",
+    "short_host": "quickme.at",
+    "port_min": 47000,
+    "port_max": 47099,
+    "max_seconds": 604800,
+    "reserved": ["prism", "auth"],
+    "auth_url": "http://100.64.x.x:4180",
+    "sign_in_url": "https://auth.quickme.at/"
+  },
+  "android_publishers": ["david-server"],
+  "devices": { "phone": { "key": "ssh-ed25519 ..." } },
+  "metrics_url": "https://clickhouse.quickme.at",
+  "metrics_user": "prism",
+  "usage_url": "https://clickhouse.quickme.at",
+  "placement_log_url": "https://clickhouse.quickme.at",
+  "telemetry_url": "https://metrics.quickme.at/api/v1/write",
+  "telemetry_user": "prism"
+}
+```
+
+It keeps publication, machine and publisher settings aligned with the workers;
+omit optional URLs (`metrics_url`, `usage_url`, `placement_log_url`,
+`telemetry_url`) when not enabled. Without `/etc/prism/config.json` the API
+reads the workers' published device config at startup. That supports
+publications and device metadata. APK uploads, telemetry forwarding, and
+ClickHouse logging and usage require `/etc/prism/config.json`. APK files live
+under `PRISM_HOST_DATA`. A server missing the file fetches from its registered
+host or the existing worker ingress and verifies the size and SHA-256 before
+caching it.
+
+Fleet opens TCP 7412 on each dev host's NetBird interface and renders
+`/etc/prism/client.json`:
+
+- Dev hosts (local host API):
+  ```json
+  {
+    "urls": ["http://127.0.0.1:7412"],
+    "token_file": "/run/secrets/prism-token"
+  }
+  ```
+- Other fleet machines (dev hosts' NetBird addresses in preferred order):
+  ```json
+  {
+    "urls": ["http://100.64.x.1:7412", "http://100.64.x.2:7412"],
+    "token_file": "/run/secrets/prism-token"
+  }
+  ```
+
+The legacy single `"url"` key still works. Set the dev hosts' T3
+`placementSource` to `http://127.0.0.1:7412` and keep its machine token. The
+host logs each successful placement sync it receives. The pod leader continues
+to push the alerts opened or ended by hosts. Health probes and Traefik polls
+perform no replicated writes.
 
 ### The replica and the mesh
 
@@ -1037,7 +1124,8 @@ process is the forwarder the edge reaches.
    the dev hosts' NetBird interface), and forwards each connection to the
    service. It answers everything under `/.well-known/prism-publish/` itself
    (its nonce, or 404) and closes the connection, never forwarding it.
-2. It asks for the publication (`POST /v1/publications`, machine token).
+2. It asks its local Prism host for the publication over loopback
+   (`POST /v1/publications`, machine token).
    Only the machines in `publish.machines` may publish, each from the
    NetBird address configured there (100.64.0.0/10 only, so a publication
    can never route into the cluster), and never a name in `publish.reserved`
@@ -1049,7 +1137,9 @@ process is the forwarder the edge reaches.
 3. Edge Traefik polls `GET /traefik` on the workers' internal port
    (`PRISM_WORKER_EDGE_BIND`, default `:8081`, the `prism-worker-edge`
    Service; no Ingress routes it) every 5 seconds, its HTTP provider
-   (selfhosted-platform's `values/traefik.yaml`). It routes `Host(<name>.<domain>)`
+   (selfhosted-platform's `values/traefik.yaml`). Each host also serves
+   the same `GET /traefik` document on port 7412 for the later edge cutover.
+   The edge routes `Host(<name>.<domain>)`
    at priority 2, so every Ingress of the cluster outranks a publication and a
    name that belongs to a service just doesn't reach the process. The short
    link is a 302 at priority 1000 on `short_host` (`Path(/<code>)`), above the
