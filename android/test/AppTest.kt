@@ -32,6 +32,7 @@ class AppTest {
     @Test fun audio() = audioChecks()
     @Test fun callGuard() = callGuardChecks()
     @Test fun screenContext() = screenContextChecks()
+    @Test fun smartHome() = smartHomeChecks()
 
     /** The remote-write body, decoded by the reference snappy too (remote_write_decode.py) where python3 has it. */
     @Test
