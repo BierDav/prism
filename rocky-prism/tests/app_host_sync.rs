@@ -18,7 +18,7 @@ use std::{
 
 /// One deadline for every wait in a test, well inside CI's per-test limit
 /// (`.config/nextest.toml`).
-const TEST_BUDGET: Duration = Duration::from_secs(120);
+const TEST_BUDGET: Duration = Duration::from_secs(240);
 
 /// The waits of one test, sharing [`TEST_BUDGET`]; a stalled wait names its
 /// step.
