@@ -201,17 +201,12 @@ pub async fn open_replica(directory: String, dial: bool) -> Result<Arc<Replica>,
     .await
 }
 
-/// The route a phone or a Mac advertises: nobody dials it (`prism-worker
-/// peer -` mints the workers' contact for it with the same placeholder).
-const DIAL_ONLY: &str = "tcp://127.0.0.1:9";
-
-/// A phone's or a Mac's network: it dials the workers' routes
-/// (`wss://prism.quickme.at/rocky/<pod>`, docs/worker.md) and syncs over the
-/// links it opens. Rocky refuses an attachment that accepts nothing as a
-/// device's network, so it listens on loopback, where no one else reaches it.
+/// A phone's or a Mac's network: it only dials, the hosts' `tcp://` contacts
+/// and the workers' `wss://` routes (docs/worker.md), and syncs over the
+/// links it opens. A dial-only attachment advertises no route, so no peer
+/// learns one for it or tries to dial it.
 async fn device_attachment() -> Result<rocky_tcp::Attachment, ReplicaError> {
-    rocky_tcp::Options::new(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
-        .advertise(DIAL_ONLY)
+    rocky_tcp::Options::dialer()
         .start()
         .await
         .map_err(|err| ReplicaError::Storage(format!("starting rocky-tcp: {err}")))
@@ -220,9 +215,9 @@ async fn device_attachment() -> Result<rocky_tcp::Attachment, ReplicaError> {
 /// Opens this device's enrolled replica in `directory`: installed from
 /// `provisioning` (`prism-device-v1:...`, minted by fleet with
 /// `prism-worker provision`) on the first open, reused afterwards. `peers`
-/// are the configured contacts (hosts and/or workers); the replica syncs with
-/// them and automatically adds registered hosts from `settings`
-/// (`prism.host.<machine>`) and drops forgotten/retired ones.
+/// are the configured contacts (hosts and/or workers). The replica dials
+/// them and every registered host, and keeps that list in step with the
+/// hosts' registrations while it is open ([`rocky_prism::HostPeerSync`]).
 #[uniffi::export]
 pub async fn open_provisioned_replica(
     directory: String,
@@ -232,32 +227,26 @@ pub async fn open_provisioned_replica(
     on_runtime(async move {
         let attachment = device_attachment().await?;
         let network = rocky_sdk::Network::Borrowed(attachment.transport());
-        let configured_peers = peers.clone();
+        let configured = peers.clone();
         let opened = async {
-            let (client, _) =
-                PrismClient::open_invited_with_peers(directory, provisioning, Some(network), peers)
-                    .await?;
+            let (client, _) = PrismClient::open_invited_with_peers(
+                directory.clone(),
+                provisioning,
+                Some(network),
+                peers,
+            )
+            .await?;
             Ok::<_, PrismError>(client)
         }
         .await;
         match opened {
             Ok(client) => {
                 let client = Arc::new(client);
-                let mut applied = std::collections::BTreeMap::new();
-                let _ = client.sync_host_peers(&configured_peers, &mut applied).await;
-                let sync_client = Arc::clone(&client);
-                let peer_sync = RUNTIME.spawn(async move {
-                    let Ok(mut events) =
-                        sync_client.observe(Some(vec!["settings".to_string()])).await
-                    else {
-                        return;
-                    };
-                    while events.next().await.is_ok() {
-                        let _ = sync_client
-                            .sync_host_peers(&configured_peers, &mut applied)
-                            .await;
-                    }
-                });
+                // After the open, which clears the directory for a new
+                // invitation: the record belongs to this replica.
+                let sync = rocky_prism::HostPeerSync::new(&directory, configured);
+                let watched = Arc::clone(&client);
+                let peer_sync = RUNTIME.spawn(async move { sync.run(&watched).await });
                 Ok(Arc::new(Replica {
                     client: RwLock::new(Some(client)),
                     attachment: Some(attachment),
@@ -297,6 +286,22 @@ impl Drop for Replica {
 impl Replica {
     async fn client(&self) -> Result<Arc<PrismClient>, ReplicaError> {
         self.client.read().await.clone().ok_or(ReplicaError::Closed)
+    }
+
+    /// The nodes (hex) this replica lists as peers. Not exported to the
+    /// apps: for the tests.
+    #[doc(hidden)]
+    pub async fn peer_nodes(&self) -> Result<Vec<String>, ReplicaError> {
+        let client = self.client().await?;
+        on_runtime(async move {
+            Ok(client
+                .peer_devices()
+                .await?
+                .into_iter()
+                .map(|device| device.key().to_hex())
+                .collect())
+        })
+        .await
     }
 }
 

@@ -3,6 +3,7 @@ pub mod assistant;
 pub mod client;
 pub mod enroll;
 pub mod events;
+pub mod host_peers;
 pub mod hosts;
 pub mod phase3;
 pub mod presence;
@@ -21,6 +22,7 @@ pub use client::{
 };
 pub use enroll::is_valid_device_name;
 pub use events::*;
+pub use host_peers::{HOST_PEERS_FILE, HostPeerSync, PEER_USABLE_SECS, PeerSyncReport};
 pub use hosts::*;
 pub use phase3::*;
 pub use presence::*;

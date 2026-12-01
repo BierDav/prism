@@ -598,14 +598,23 @@ address). The lists, by device:
   every pod. A pod that joins by itself registers its in-cluster contact with
   pod 0 (`POST /v1/rocky/peers`), so scaling out needs no edit to the list.
 - **Dev hosts**: `PRISM_HOST_PEERS(_FILE)` seeds the first peers; after that
-  every host and every worker adds every registered host's contact and every
-  ordinary member device's dial-only contact itself (`keep_mesh`).
-- **Phone and Macs**: `rocky_peers` / `rocky.peers` seed the configured peers
-  (hosts' `tcp://<NetBird address>:7411` contacts, and any worker `wss://`
-  contacts kept alongside until removed from config). On open and whenever
-  `settings` changes, `rocky-prism-ffi` automatically adds newly registered
-  hosts (`prism.host.<machine>`) and drops forgotten/retired ones, with no
-  Rocky writes. They only dial, and the hosts and workers list them dial-only.
+  every host and every worker adds every registered host's contact itself
+  ("prism host").
+- **Phone and Macs**: `rocky_peers` / `rocky.peers` (hosts' `tcp://<NetBird
+  address>:7411` contacts and, until they are taken out, the workers'
+  `wss://` contacts). While the replica is open, `rocky-prism`'s
+  `HostPeerSync` keeps the list in step with the registrations: it adds every
+  registered host (`prism.host.<machine>`) as it registers and removes a host
+  it added once the host retires or is forgotten, and a contact it added once
+  it is taken out of the configuration. Either goes only while a peer that
+  stays is usable (connected, or exchanged in the last 15 minutes), so the
+  device never drops its last way in. It removes only peers it added itself, recorded in
+  `prism-host-peers.json` next to the replica, never in Rocky's history: the
+  peer the device joined through, peers added by hand and peers Rocky learned
+  on its own stay. (Rocky's `remove_peer` also keeps a peer from being learned
+  again, across restarts.) The apps only dial (`rocky_tcp::Options::dialer()`),
+  advertising no route, so no host lists a contact for them and none tries to
+  dial them; their links carry the sync both ways.
 
 A contact changes only with the device's node (a new replica) or its
 address.
@@ -617,9 +626,6 @@ address.
   sets up profiles on the phone, or the leader (phase 2) seeds them once.
 - Revoking a device needs the root key and a running device. There is no
   command for it yet.
-- A rocky-tcp node needs a transport that accepts connections. A dial-only
-  attachment (`Options::dialer()`) is refused as a node's network, so the
-  apps need a listening or external attachment.
 
 ## Sealing
 

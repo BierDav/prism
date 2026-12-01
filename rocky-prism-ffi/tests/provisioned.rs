@@ -77,3 +77,101 @@ async fn provisioned_replicas_sync_through_a_worker() {
     worker.close().await.expect("close worker");
     attach_w.close().await;
 }
+
+/// What the open app does by itself (review blocker 3): it subscribes to
+/// `settings` before it reads the registrations, adds a host that registers
+/// while it is open and removes it once the host retires. With no configured
+/// peers, the peer it joined through stays throughout.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_app_follows_the_hosts_registrations() {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let attach_w = rocky_tcp::Options::new(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .websocket()
+        .start()
+        .await
+        .expect("worker attachment");
+    let attach_h1 = rocky_tcp::Options::new(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .start()
+        .await
+        .expect("host attachment");
+    let worker = PrismClient::open_or_create(
+        dir.path().join("w").display().to_string(),
+        Some(Network::Borrowed(attach_w.transport())),
+    )
+    .await
+    .expect("worker");
+    let worker_node = worker.node().await.expect("node").to_lowercase();
+    let phone_inv = worker.invite(Some("david-pixel")).await.expect("invite");
+    let h1_inv = worker.invite(Some("prism-host-h1")).await.expect("invite");
+
+    let phone_dir = dir.path().join("phone");
+    let phone = open_provisioned_replica(phone_dir.display().to_string(), phone_inv, Vec::new())
+        .await
+        .expect("open provisioned");
+    let peers = |phone: Arc<Replica>| async move {
+        phone
+            .peer_nodes()
+            .await
+            .expect("peers")
+            .into_iter()
+            .map(|n| n.to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    let added = || rocky_prism::HostPeerSync::new(&phone_dir, Vec::new()).added_hosts();
+    let wait = |step: &'static str, ok: bool| {
+        assert!(Instant::now() < deadline, "stalled at step {step:?}");
+        ok
+    };
+
+    let h1 = PrismClient::open_invited(
+        dir.path().join("h1").display().to_string(),
+        h1_inv,
+        Some(Network::Borrowed(attach_h1.transport())),
+    )
+    .await
+    .expect("h1");
+    let h1_node = h1.node().await.expect("node");
+    h1.register_host(
+        &rocky_prism::HostEntry {
+            machine: "h1".into(),
+            contact: h1.contact().await.expect("contact"),
+            node: h1_node.clone(),
+            runs_requests: true,
+            ..rocky_prism::HostEntry::default()
+        },
+        100,
+    )
+    .await
+    .expect("register h1");
+    let h1_node = h1_node.to_lowercase();
+
+    while !wait(
+        "the app adds h1",
+        added() == vec![h1_node.clone()] && peers(phone.clone()).await.contains(&h1_node),
+    ) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    worker
+        .retire_host("h1", &h1_node, 300)
+        .await
+        .expect("retire h1");
+    while !wait(
+        "the app removes h1",
+        added().is_empty() && !peers(phone.clone()).await.contains(&h1_node),
+    ) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let left = peers(phone.clone()).await;
+    assert!(
+        left.contains(&worker_node),
+        "the invitation's peer stays: {left:?}"
+    );
+
+    phone.shutdown().await.expect("shutdown phone");
+    h1.close().await.expect("close h1");
+    worker.close().await.expect("close worker");
+    attach_h1.close().await;
+    attach_w.close().await;
+}

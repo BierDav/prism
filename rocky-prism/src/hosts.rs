@@ -425,13 +425,6 @@ pub fn held_elsewhere(claimed_by: &str) -> bool {
     claimed_by.starts_with(DEVICE_CLAIM_PREFIX) || claimed_by.starts_with(HOST_CLAIM_PREFIX)
 }
 
-/// Result of [`PrismClient::sync_host_peers`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PeerSyncReport {
-    pub added: usize,
-    pub removed: usize,
-}
-
 /// A request one host holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldRequest {
@@ -530,108 +523,6 @@ impl PrismClient {
             .filter(|h| !h.node.eq_ignore_ascii_case(&own))
             .map(|h| h.contact)
             .collect())
-    }
-
-    /// Reconciles this replica's local Rocky peer list with `configured_peers`
-    /// (e.g. worker `wss://` contacts or seed host contacts from config) plus
-    /// every currently registered host in `settings` (`prism.host.<machine>`).
-    ///
-    /// - Newly registered hosts (and hosts whose contact changed) are added.
-    /// - Forgotten or retired hosts (no longer in `hosts()` and not in
-    ///   `configured_peers`) are removed from Rocky's local peer list.
-    /// - `configured_peers` are always kept until removed from config.
-    /// - Purely local: writes nothing to Rocky's replicated history.
-    pub async fn sync_host_peers(
-        &self,
-        configured_peers: &[String],
-        applied_hosts: &mut BTreeMap<String, String>,
-    ) -> Result<PeerSyncReport, PrismError> {
-        let own = self.node().await?;
-        let own_json = serde_json::to_value(self.own_node_key().await?).map_err(storage_err)?;
-        let mut configured_nodes = std::collections::HashSet::new();
-        for contact in configured_peers {
-            if let Ok(node) = crate::enroll::contact_node(contact)
-                && node != own_json
-            {
-                configured_nodes.insert(node);
-            }
-        }
-
-        let hosts = self.hosts().await?;
-        let mut desired_nodes = std::collections::HashSet::new();
-        let mut desired_by_node: BTreeMap<String, String> = BTreeMap::new();
-        for host in hosts {
-            if host.node.eq_ignore_ascii_case(&own) {
-                continue;
-            }
-            if let Ok(node_json) = crate::enroll::contact_node(&host.contact)
-                && node_json != own_json
-            {
-                desired_nodes.insert(node_json);
-                desired_by_node.insert(host.node.to_lowercase(), host.contact);
-            }
-        }
-
-        let mut report = PeerSyncReport::default();
-
-        // Add new or changed host contacts.
-        for (node_hex, contact) in &desired_by_node {
-            if applied_hosts.get(node_hex) == Some(contact) {
-                continue;
-            }
-            if self.add_peers(vec![contact.clone()]).await? > 0 {
-                report.added += 1;
-            }
-            applied_hosts.insert(node_hex.clone(), contact.clone());
-        }
-        applied_hosts.retain(|node_hex, _| desired_by_node.contains_key(node_hex));
-
-        // Drop peers that are neither in configured_peers nor in registered hosts.
-        for device in self.peer_devices().await? {
-            let node_json = serde_json::to_value(device.key()).map_err(storage_err)?;
-            if !configured_nodes.contains(&node_json) && !desired_nodes.contains(&node_json) {
-                self.remove_peer(device).await?;
-                report.removed += 1;
-            }
-        }
-
-        Ok(report)
-    }
-
-    /// Dial-only contacts (`tcp://127.0.0.1:9`) for every ordinary (non-admin)
-    /// member device in Rocky's member list (phones and Macs). Returns an empty
-    /// list on non-admin replicas. Purely local: writes nothing to Rocky.
-    pub async fn member_device_contacts(&self) -> Result<Vec<String>, PrismError> {
-        let people = match self.db.people().await {
-            Ok(people) => people,
-            Err(err) if err.to_string().contains("permission") || err.to_string().contains("denied") => {
-                return Ok(Vec::new());
-            }
-            Err(_) => return Ok(Vec::new()),
-        };
-        let own = self.own_node_key().await?;
-        let base = self.contact().await?;
-        let mut out = Vec::new();
-        for person in people {
-            if person.admin {
-                continue;
-            }
-            for device in person.devices {
-                let pk = device.id.key();
-                if pk == own {
-                    continue;
-                }
-                if let Ok(contact) = crate::enroll::dial_only_contact(&base, &pk) {
-                    out.push(contact);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    async fn own_node_key(&self) -> Result<rocky_sdk::PublicKey, PrismError> {
-        let me = self.db.me().await.map_err(storage_err)?;
-        Ok(me.device.key())
     }
 
     /// Records one probe of `machine`'s `/health` (in memory only): a

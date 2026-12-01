@@ -1467,23 +1467,17 @@ async fn forget_host(client: &PrismClient, host: &HostEntry, now: i64) -> bool {
     true
 }
 
-/// Adds every registered host's contact and every ordinary member device's
-/// dial-only contact this replica doesn't list yet (`known`): run by every
-/// host and every worker, so the mesh needs no list kept by hand and devices
-/// (phones, Macs) can sync directly with hosts. Write-free when nothing
-/// changed. Returns how many it added.
+/// Adds every registered host's contact this replica doesn't list yet
+/// (`known`): run by every host and every worker, so the mesh needs no
+/// list kept by hand. Returns how many it added.
 pub async fn keep_mesh(client: &PrismClient, known: &mut BTreeSet<String>) -> usize {
-    let mut contacts = match client.mesh_contacts().await {
+    let contacts = match client.mesh_contacts().await {
         Ok(c) => c,
         Err(err) => {
             eprintln!("prism-worker: reading the mesh's hosts failed: {err}");
-            Vec::new()
+            return 0;
         }
     };
-    match client.member_device_contacts().await {
-        Ok(devices) => contacts.extend(devices),
-        Err(err) => eprintln!("prism-worker: reading member devices failed: {err}"),
-    }
     let mut added = 0;
     for contact in contacts {
         if known.contains(&contact) {
@@ -1494,7 +1488,7 @@ pub async fn keep_mesh(client: &PrismClient, known: &mut BTreeSet<String>) -> us
                 added += n as usize;
                 known.insert(contact);
             }
-            Err(err) => eprintln!("prism-worker: adding a mesh peer contact failed: {err}"),
+            Err(err) => eprintln!("prism-worker: adding a mesh host's contact failed: {err}"),
         }
     }
     added
