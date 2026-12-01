@@ -244,37 +244,8 @@ impl PrismClient {
         let _guard = self.alerts_lock.lock().await;
         let r = row.clone();
         self.db
-            .write(async move |tx| {
-                tx.execute(
-                    "DELETE FROM thread_finishes WHERE thread_id = ?",
-                    params![r.thread_id.clone()],
-                )
-                .await?;
-                let id = tx.next_id("thread_finishes").await?;
-                tx.execute(
-                    &format!(
-                        "INSERT INTO thread_finishes (id, {FINISH_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                    ),
-                    params![
-                        id,
-                        r.thread_id,
-                        r.environment_id,
-                        r.host,
-                        r.client,
-                        r.via,
-                        r.title,
-                        r.run_id,
-                        r.state,
-                        r.status,
-                        r.body,
-                        r.finished_at,
-                        r.updated_at
-                    ],
-                )
-                .await
-            })
+            .write(async move |tx| save_thread_finish_tx(tx, &r).await)
             .await
-            .map(drop)
             .map_err(storage_err)
     }
 
@@ -301,6 +272,42 @@ impl PrismClient {
             .map(drop)
             .map_err(storage_err)
     }
+}
+
+/// Replaces the thread's row inside a transaction.
+pub(crate) async fn save_thread_finish_tx(
+    tx: &mut rocky_sdk::Transaction,
+    r: &ThreadFinishRow,
+) -> Result<(), rocky_sdk::Error> {
+    let r = r.clone();
+    tx.execute(
+        "DELETE FROM thread_finishes WHERE thread_id = ?",
+        params![r.thread_id.clone()],
+    )
+    .await?;
+    let id = tx.next_id("thread_finishes").await?;
+    tx.execute(
+        &format!(
+            "INSERT INTO thread_finishes (id, {FINISH_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ),
+        params![
+            id,
+            r.thread_id,
+            r.environment_id,
+            r.host,
+            r.client,
+            r.via,
+            r.title,
+            r.run_id,
+            r.state,
+            r.status,
+            r.body,
+            r.finished_at,
+            r.updated_at
+        ],
+    )
+    .await
+    .map(drop)
 }
 
 #[cfg(test)]

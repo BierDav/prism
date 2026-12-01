@@ -58,10 +58,16 @@
 //! Whoever runs it launches with the same request-keyed `clientRequestId`.
 //! T3 scopes that key to the MCP session it arrives on (and a call
 //! forwarded through a T3 link arrives re-keyed), so it deduplicates only
-//! the retries of one runner; the claim rules above are what keep two
-//! runners apart. A request whose project is "auto" is not pre-claimed:
-//! picking the project takes the workers' text generation, which a host
-//! doesn't have.
+//! the retries of one runner; a runner that takes over or retries a request
+//! first looks for the earlier launch's thread by the request marker in its
+//! first message (`prism_worker::t3::retry_since`), and the claim rules
+//! above keep two runners apart otherwise. A request whose project is
+//! "auto" is not pre-claimed: picking the project takes the workers' text
+//! generation, which a host doesn't have; the leader hands it on.
+//!
+//! Approval and question answers and alert fixes are pre-claimed too, for
+//! a live host whose `/health` says it scans that itself ([`SCAN_T3`],
+//! [`PrismClient::host_serves`]).
 
 use crate::alerts::{DEVICE_CLAIM_PREFIX, HOST_CLAIM_PREFIX};
 use crate::client::{PrismClient, storage_err};
@@ -160,13 +166,18 @@ pub struct HostEntry {
     /// one is a mesh member only: nothing is pre-claimed for it.
     #[serde(default)]
     pub runs_requests: bool,
-    /// This version owns its MCP scans and can run host-claimed fixes and questions.
-    #[serde(default)]
-    pub scans_t3: bool,
-    /// This version scans and answers approvals with its local client session.
-    #[serde(default)]
-    pub scans_approvals: bool,
 }
+
+/// What a host's `/health` says it scans and answers itself, beside its
+/// name (`prism_worker::host::HealthAnswer::scans`): its T3 (questions,
+/// agents, finished threads, projects, and the fixes, questions and agents
+/// routed to it) with [`SCAN_T3`], its approvals with [`SCAN_APPROVALS`].
+/// Read from the probe that answered, never from the replica: a host rolled
+/// back to a binary without them answers without them on its next probe,
+/// and nothing replicated has to change.
+pub const SCAN_T3: &str = "t3";
+/// See [`SCAN_T3`].
+pub const SCAN_APPROVALS: &str = "approvals";
 
 /// The routing fields in the published device config, with no T3 credentials.
 #[derive(Default, Deserialize)]
@@ -201,8 +212,6 @@ impl HostEntry {
             && self.health == other.health
             && self.dns_name == other.dns_name
             && self.runs_requests == other.runs_requests
-            && self.scans_t3 == other.scans_t3
-            && self.scans_approvals == other.scans_approvals
     }
 }
 
@@ -261,6 +270,8 @@ pub struct HostLiveness {
     /// Since when each machine hasn't answered: the first probe after its
     /// last answer (or the first ever) that didn't, whatever it found.
     silent: BTreeMap<String, i64>,
+    /// What each machine's last answer said it scans ([`SCAN_T3`]).
+    scans: BTreeMap<String, Vec<String>>,
 }
 
 impl HostLiveness {
@@ -302,6 +313,22 @@ impl HostLiveness {
 
     fn silent_since(&self, machine: &str) -> Option<i64> {
         self.silent.get(machine).copied()
+    }
+
+    fn judged(&self, machine: &str) -> bool {
+        self.answered.contains_key(machine)
+            || self.failing.contains_key(machine)
+            || self.silent.contains_key(machine)
+    }
+
+    fn note_scans(&mut self, machine: &str, scans: &[String]) {
+        self.scans.insert(machine.to_string(), scans.to_vec());
+    }
+
+    fn scans(&self, machine: &str, scan: &str) -> bool {
+        self.scans
+            .get(machine)
+            .is_some_and(|s| s.iter().any(|x| x == scan))
     }
 
     /// Whether a machine other than `machine` answered at or after `since`.
@@ -565,6 +592,53 @@ impl PrismClient {
         Ok(RockyView::from_status(&self.rocky_status().await?, now))
     }
 
+    /// Records what `machine`'s answered probe said it scans itself
+    /// ([`SCAN_T3`], [`SCAN_APPROVALS`]), in memory only.
+    pub fn note_host_scans(&self, machine: &str, scans: &[String]) {
+        self.liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note_scans(machine, scans);
+    }
+
+    /// Whether `machine`'s last answered probe said it scans `scan` itself.
+    /// Says nothing about whether it is live now ([`PrismClient::host_state`]).
+    pub fn host_scans(&self, machine: &str, scan: &str) -> bool {
+        self.liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .scans(machine, scan)
+    }
+
+    /// Whether some registered host that runs requests has had no probe
+    /// from this process yet: a leader that just took over, before its
+    /// first probe round (at most [`HOST_PROBE_EVERY_SECS`]). Until then it
+    /// can't tell where an unclaimed answer, fix or agent goes, and the
+    /// leader before it may have handed it to a host in a write that hasn't
+    /// reached this replica yet, so the leader leaves unclaimed requests
+    /// alone: it never runs one itself that a live host may run.
+    pub async fn hosts_unjudged(&self) -> Result<bool, PrismError> {
+        let hosts = self.hosts().await?;
+        let liveness = self
+            .liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(hosts
+            .iter()
+            .any(|h| h.runs_requests && !liveness.judged(&h.machine)))
+    }
+
+    /// Whether `scan` work (an answer, a fix, a selected `auto` agent) may
+    /// be routed to `host` now: it is live to this process and its last
+    /// answer says it does `scan` itself; for [`SCAN_T3`] it also runs
+    /// requests. Answers and fixes are routed only this way, so a host that
+    /// is down, unknown, or runs an older binary never gets one.
+    pub fn host_serves(&self, host: &HostEntry, scan: &str, now: i64) -> bool {
+        self.host_state(&host.machine, now) == HostState::Live
+            && self.host_scans(&host.machine, scan)
+            && (scan != SCAN_T3 || host.runs_requests)
+    }
+
     /// `machine`'s liveness as this process's probes found it.
     pub fn host_state(&self, machine: &str, now: i64) -> HostState {
         self.liveness
@@ -620,17 +694,29 @@ impl PrismClient {
             .map(|h| host_claim(&h.machine)))
     }
 
-    pub async fn approval_answer_host(&self, id: &str) -> Result<Option<HostEntry>, PrismError> {
+    /// The host an answer to approval `id` is routed to: the live host of
+    /// the approval's machine that answers approvals itself.
+    pub async fn approval_answer_host(
+        &self,
+        id: &str,
+        now: i64,
+    ) -> Result<Option<HostEntry>, PrismError> {
         let Some(row) = self.get_open_approval(id).await? else {
             return Ok(None);
         };
         Ok(self
             .host_for_target(&row.machine)
             .await?
-            .filter(|h| h.scans_approvals))
+            .filter(|h| self.host_serves(h, SCAN_APPROVALS, now)))
     }
 
-    pub async fn question_answer_host(&self, id: &str) -> Result<Option<HostEntry>, PrismError> {
+    /// The host an answer to question `id` is routed to: the live host of
+    /// the T3 the question is on that scans its T3 itself.
+    pub async fn question_answer_host(
+        &self,
+        id: &str,
+        now: i64,
+    ) -> Result<Option<HostEntry>, PrismError> {
         let Some(row) = self.get_open_question(id).await? else {
             return Ok(None);
         };
@@ -639,14 +725,21 @@ impl PrismClient {
         } else {
             &row.host
         };
-        Ok(self.host_for_target(machine).await?.filter(|h| h.scans_t3))
+        Ok(self
+            .host_for_target(machine)
+            .await?
+            .filter(|h| self.host_serves(h, SCAN_T3, now)))
     }
 
-    /// The fix's execution host, using the same target and SSH runner
-    /// order as T3. The shared writer needs only the public routing config.
+    /// The host a fix runs on, as T3 picks it (the alert's `machine`, else
+    /// `cluster_machine`; for a machine without T3 an `ssh_runners` host),
+    /// among the live hosts that scan their T3 themselves: for a machine
+    /// without T3 the first such runner. None leaves the fix to the leader.
+    /// The shared writer needs only the public routing config.
     pub async fn alert_action_host(
         &self,
         row: &crate::AlertRow,
+        now: i64,
     ) -> Result<Option<HostEntry>, PrismError> {
         let cfg: RoutingConfig = self
             .get_setting("t3.config")
@@ -664,22 +757,19 @@ impl PrismClient {
         let find = |name: &str| {
             hosts
                 .iter()
-                .find(|h| h.answers_to(name) && h.scans_t3 && h.runs_requests)
+                .find(|h| h.answers_to(name) && self.host_serves(h, SCAN_T3, now))
         };
         match cfg
             .machines
             .iter()
             .find(|(name, m)| *name == target || m.aliases.contains(target))
         {
-            Some((_, m)) if m.t3 == Some(false) => {
-                let mut runners = cfg.ssh_runners.iter();
-                Ok(if cfg.ssh_runners.is_empty() {
-                    find(&cfg.cluster_machine)
-                } else {
-                    runners.find_map(|r| find(r))
-                }
-                .cloned())
+            Some((_, m)) if m.t3 == Some(false) => Ok(if cfg.ssh_runners.is_empty() {
+                find(&cfg.cluster_machine)
+            } else {
+                cfg.ssh_runners.iter().find_map(|r| find(r))
             }
+            .cloned()),
             machine => Ok(find(machine.map_or(target, |(name, _)| name)).cloned()),
         }
     }
@@ -998,9 +1088,11 @@ impl PrismClient {
     }
 
     /// The leader takes back the unfinished requests `host:<machine>`
-    /// holds: they become unclaimed, and the leader's ordinary pass claims
-    /// and runs them. For a host that is down, runs no requests, or isn't
-    /// registered. A request the host acknowledged at or after
+    /// holds in `tables` (fixes and answers as well as agents and
+    /// follow-ups): they become unclaimed, and the leader's ordinary pass
+    /// routes them again (only to a live host, so never back to this one
+    /// while it is down) or runs them itself. For a host that is down, runs
+    /// no requests, or isn't registered. A request the host acknowledged at or after
     /// `acknowledged_since` (less than the claim timeout ago) stays with
     /// it: it may be launching it right now. Returns how many it released;
     /// writes nothing when there are none.
@@ -1008,15 +1100,11 @@ impl PrismClient {
         &self,
         machine: &str,
         acknowledged_since: i64,
+        tables: &[crate::RequestTable],
     ) -> Result<usize, PrismError> {
         let claim = host_claim(machine);
         let mut released = 0;
-        // Fixes and answers assigned to a scanner stay with it. An
-        // acknowledgement can still be in transit when probes fail.
-        for table in [
-            crate::RequestTable::AgentRequests,
-            crate::RequestTable::AgentMessages,
-        ] {
+        for &table in tables {
             let held = self
                 .held_requests(table, &claim)
                 .await?

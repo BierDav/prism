@@ -157,7 +157,13 @@ pub async fn run_agent_requests(
         .claimable_agent_requests(now - claim_timeout)
         .await
         .map_err(|e| e.to_string())?;
+    // A leader that hasn't probed every host yet leaves unclaimed requests
+    // alone ([`rocky_prism::PrismClient::hosts_unjudged`]).
+    let unjudged = client.hosts_unjudged().await.map_err(|e| e.to_string())?;
     for req in items {
+        if unjudged && req.claimed_by.is_none() {
+            continue;
+        }
         if !client
             .claim_agent_request(&req.request_id, worker, now, now - claim_timeout)
             .await
@@ -243,9 +249,7 @@ pub async fn process_agent_request(
             .host_for_target(machine)
             .await
             .map_err(|e| e.to_string())?
-            && host.scans_t3
-            && host.runs_requests
-            && client.host_state(&host.machine, now) != rocky_prism::HostState::Down
+            && client.host_serves(&host, rocky_prism::SCAN_T3, now)
         {
             return client
                 .handoff_agent_selection(
@@ -302,6 +306,13 @@ pub async fn process_agent_request(
             &client_req_id,
             model,
             &project_id,
+            crate::t3::retry_since(
+                req.requested_at,
+                req.claimed_by.as_deref(),
+                req.claimed_at,
+                worker,
+                now,
+            ),
         )
         .await
     {
@@ -506,7 +517,6 @@ impl AgentWatcher {
         &self,
         client: &PrismClient,
         t3: &T3Hub,
-        pusher: &Pusher,
         now: i64,
         keep: impl Fn(&AgentRow) -> bool,
     ) -> Result<(), String> {
@@ -520,7 +530,7 @@ impl AgentWatcher {
                 .collect::<Vec<_>>()
         };
         for mut agent in due {
-            let next = match check_agent(client, t3, pusher, &mut agent, now).await {
+            let next = match check_agent(client, t3, &mut agent, now).await {
                 Ok(next) => next,
                 Err(err) => {
                     eprintln!(
@@ -550,7 +560,6 @@ pub(crate) fn agent_host(agent: &AgentRow) -> &str {
 async fn check_agent(
     client: &PrismClient,
     t3: &T3Hub,
-    pusher: &Pusher,
     agent: &mut AgentRow,
     now: i64,
 ) -> Result<i64, String> {
@@ -681,7 +690,6 @@ async fn check_agent(
     agent.state = "idle".into();
     agent.updated_at = now;
     agent.next_check = now + IDLE_POLL_SECS;
-    client.save_agent(agent).await.map_err(|e| e.to_string())?;
 
     let display_title = if agent.title.is_empty() {
         &agent.kind
@@ -720,7 +728,13 @@ async fn check_agent(
         thread_id: agent.thread_id.clone(),
         ..Notification::default()
     };
-    let _ = pusher.deliver(client, &[n], now).await;
+    // The reported run and its push in one write: the leader's outbox
+    // (`Pusher::deliver_pending`) is the one path that posts it, whoever
+    // scanned the agent.
+    client
+        .save_agent_with_push(agent, &n, now)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(agent.next_check)
 }
 
@@ -750,11 +764,9 @@ pub async fn expiry_reminders(
     pusher: &Pusher,
     secrets: &Secrets,
     now: i64,
-    owned: &std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
     let day = now / 86_400;
-    if !owned.contains(&cfg.cluster_machine)
-        && let Some(raw) = secrets("T3_TOKEN_EXPIRES_AT")
+    if let Some(raw) = secrets("T3_TOKEN_EXPIRES_AT")
         && let Ok(expiry) = raw.trim().parse::<i64>()
         && expiry > 0
         && expiry - now < 7 * 86_400
@@ -774,7 +786,7 @@ pub async fn expiry_reminders(
     }
     let sessions = client.list_t3_sessions().await.map_err(|e| e.to_string())?;
     for s in sessions {
-        if owned.contains(&s.machine) || s.expires_at == 0 || s.expires_at - now > 5 * 86_400 {
+        if s.expires_at == 0 || s.expires_at - now > 5 * 86_400 {
             continue;
         }
         let date = chrono::DateTime::<chrono::Utc>::from_timestamp(s.expires_at, 0)
@@ -1060,6 +1072,7 @@ mod tests {
             "k1",
             Some(json!({"instanceId": "placement", "model": "coding"})),
             "",
+            None,
         )
         .await
         .unwrap();

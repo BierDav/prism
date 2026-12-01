@@ -181,6 +181,14 @@ pub struct Config {
     pub devices: BTreeMap<String, DeviceConfig>,
     #[serde(default)]
     pub publish: PublishConfig,
+    /// Set only in the config the leader publishes to the hosts and devices
+    /// ([`crate::direct::device_config`]), by a leader that leaves each
+    /// host's T3 to its `prism host` (P10 step 6). A host scans its own T3,
+    /// and says so in `/health`, only while the published config has it: a
+    /// leader rolled back to an older binary republishes the config without
+    /// it, and the hosts leave the scans and the catalogue to it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_scans: bool,
 }
 
 impl Config {

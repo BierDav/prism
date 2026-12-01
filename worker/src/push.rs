@@ -189,6 +189,10 @@ impl Pusher {
         client: &PrismClient,
         now: i64,
     ) -> Result<usize, PushError> {
+        // Only the leader posts: a host's deferred pusher leaves the outbox.
+        if self.deferred {
+            return Ok(0);
+        }
         let pending = client.pending_pushes().await?;
         if pending.is_empty() {
             return Ok(0);
@@ -207,8 +211,7 @@ impl Pusher {
                 // Recorded by someone, and not a post of ours that failed.
                 None if sent.contains(&n.key) => false,
                 None => {
-                    let post =
-                        token.is_some() && !self.deferred && still_current(client, n, now).await?;
+                    let post = token.is_some() && still_current(client, n, now).await?;
                     client.record_push(&n.key, now).await?;
                     post
                 }

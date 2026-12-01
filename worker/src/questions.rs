@@ -200,10 +200,16 @@ pub async fn run_question_answers(
         .claimable_question_answers(now - claim_timeout)
         .await
         .map_err(|e| e.to_string())?;
+    // A leader that hasn't probed every host yet leaves unclaimed requests
+    // alone ([`rocky_prism::PrismClient::hosts_unjudged`]).
+    let unjudged = client.hosts_unjudged().await.map_err(|e| e.to_string())?;
     for item in items {
+        if unjudged && item.claimed_by.is_none() {
+            continue;
+        }
         if item.claimed_by.is_none()
             && let Some(host) = client
-                .question_answer_host(&item.question_id)
+                .question_answer_host(&item.question_id, now)
                 .await
                 .map_err(|e| e.to_string())?
         {
