@@ -342,16 +342,13 @@ static HEALTH: std::sync::Mutex<Option<(String, std::time::Instant, bool)>> =
 
 /// Probes the `prism host` a request for `target` would go to, when this
 /// device can't tell yet whether it is up, so the request is written
-/// pre-claimed for a live host (`rocky_prism::hosts`). At most two seconds,
-/// and only for a registered host running requests; nothing is written.
+/// pre-claimed for a live host (`rocky_prism::hosts`). One probe of at most
+/// `prism_worker::host::HOST_PROBE_TIMEOUT` (two seconds, name lookup
+/// included; every prober uses it), and only for a registered host running
+/// requests; nothing is written.
 async fn probe_host_for(client: &PrismClient, target: &str) {
-    static HTTP: std::sync::LazyLock<Option<reqwest::Client>> = std::sync::LazyLock::new(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(2))
-            .build()
-            .ok()
-    });
+    static HTTP: std::sync::LazyLock<Option<reqwest::Client>> =
+        std::sync::LazyLock::new(|| prism_worker::host::probe_client().ok());
     if let Some(http) = HTTP.as_ref() {
         prism_worker::host::probe_target(client, http, target, now_unix()).await;
     }

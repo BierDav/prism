@@ -228,6 +228,7 @@ pub struct FakeT3 {
     /// More threads `t3_thread_list` lists, as T3 lists them (`status`
     /// filtered by the call's `statuses`), newest change first.
     pub listed: Arc<Mutex<Vec<Value>>>,
+    pub thread_lists: Arc<std::sync::atomic::AtomicUsize>,
     /// What `t3_thread_read` answers per thread.
     pub reads: Arc<Mutex<BTreeMap<String, Value>>>,
 }
@@ -285,6 +286,8 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
         }]}),
         "t3_environment_links" => json!({"links": []}),
         "t3_thread_list" => {
+            f.thread_lists
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let statuses: Vec<&str> = args["statuses"]
                 .as_array()
                 .map(|a| a.iter().filter_map(Value::as_str).collect())

@@ -38,6 +38,8 @@ pub struct Pusher {
     /// tried again with a backoff and dropped after
     /// [`PENDING_PUSH_GIVE_UP_SECS`], so one message ntfy refuses never
     /// holds up the rest, and an ntfy that is down a while loses nothing.
+    /// Lost with the process: a restart or failover during a backoff drops
+    /// that push ([`Pusher::deliver_pending`]).
     failing: std::sync::Mutex<std::collections::BTreeMap<String, Failing>>,
 }
 
@@ -174,6 +176,12 @@ impl Pusher {
     ///   longer holds, or once its posts have failed for
     ///   [`PENDING_PUSH_GIVE_UP_SECS`]: an ntfy that is down for minutes
     ///   loses nothing.
+    /// - The retry state (`failing`) lives in this process's memory only;
+    ///   the key is recorded already. If this leader restarts or the role
+    ///   fails over while a push waits for its next try, the next leader
+    ///   finds the key recorded and forgets the row unposted: that push is
+    ///   lost. At most once, by design: nothing about a push's retries is
+    ///   written to the replica.
     ///
     /// Returns how many it posted.
     pub async fn deliver_pending(

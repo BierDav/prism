@@ -19,7 +19,11 @@
 //! [`HOST_PROBE_EVERY_SECS`], a device on demand. Nothing about liveness is
 //! written to the replica. A host registers its health URL with its NetBird
 //! *address*, so no probe depends on NetBird's DNS; a probe that can't
-//! resolve or route to it says nothing ([`Probe::Unknown`]). A host is
+//! resolve or route to it says nothing ([`Probe::Unknown`]), except a probe
+//! that found no route to a NetBird address while the prober's own NetBird
+//! works and another host answered it lately: NetBird drops a peer it
+//! deleted from every map at once, so that is a failure
+//! (`prism_worker::host::judge_no_route`). A host is
 //! **live** to this process when it runs requests and answered a probe at
 //! most [`HOST_STALE_SECS`] ago, and **down** to its probes once this
 //! process has probed for that long, every probe since its last answer a
@@ -45,8 +49,11 @@
 //!   ([`PrismClient::release_host_claims`]) and runs it as before, except a
 //!   request the host acknowledged less than the claim timeout ago.
 //! - A device that can't reach the workers takes over a `host:` claim the
-//!   host didn't acknowledge within [`HOST_ACK_GRACE_SECS`], or whose host
-//!   doesn't answer its probe ([`PrismClient::take_over_host_claim`]).
+//!   host didn't acknowledge within [`HOST_ACK_GRACE_SECS`], or at once when
+//!   the host doesn't answer its probe; one the host acknowledged only when
+//!   the host is down to it (its probes reached it and failed, and Rocky
+//!   heard nothing from its node lately), never on probes that said nothing
+//!   ([`PrismClient::take_over_host_claim`]).
 //!
 //! Whoever runs it launches with the same request-keyed `clientRequestId`.
 //! T3 scopes that key to the MCP session it arrives on (and a call
@@ -185,7 +192,9 @@ pub enum HostState {
     Down,
     /// Not probed long enough to say (a replica that just started, or a
     /// device that never probed it), or a probe since its last answer said
-    /// nothing ([`Probe::Unknown`]: its URL didn't resolve or route).
+    /// nothing ([`Probe::Unknown`]: its URL didn't resolve or route). The
+    /// leader can forget one after a month without an answer or Rocky
+    /// activity (`prism_worker::host::lead_hosts`).
     Unknown,
 }
 
@@ -198,8 +207,9 @@ pub enum Probe {
     /// it didn't answer as that machine: evidence it is down.
     Failed,
     /// The probe never got to try: the URL's name didn't resolve, this
-    /// machine has no route to it, or there is no URL. No evidence either
-    /// way, and it never counts toward down.
+    /// machine has no route to it (unless that counts as a failure, see the
+    /// module docs), or there is no URL. No evidence either way, and it
+    /// never counts toward down.
     Unknown,
 }
 
@@ -223,6 +233,9 @@ pub struct HostLiveness {
     /// last answer failed (unset while it answers, and after a probe that
     /// said nothing).
     failing: BTreeMap<String, i64>,
+    /// Since when each machine hasn't answered: the first probe after its
+    /// last answer (or the first ever) that didn't, whatever it found.
+    silent: BTreeMap<String, i64>,
 }
 
 impl HostLiveness {
@@ -231,12 +244,15 @@ impl HostLiveness {
             Probe::Answered => {
                 self.answered.insert(machine.to_string(), now);
                 self.failing.remove(machine);
+                self.silent.remove(machine);
             }
             Probe::Failed => {
                 self.failing.entry(machine.to_string()).or_insert(now);
+                self.silent.entry(machine.to_string()).or_insert(now);
             }
             Probe::Unknown => {
                 self.failing.remove(machine);
+                self.silent.entry(machine.to_string()).or_insert(now);
             }
         }
     }
@@ -257,6 +273,17 @@ impl HostLiveness {
 
     fn failing_since(&self, machine: &str) -> Option<i64> {
         self.failing.get(machine).copied()
+    }
+
+    fn silent_since(&self, machine: &str) -> Option<i64> {
+        self.silent.get(machine).copied()
+    }
+
+    /// Whether a machine other than `machine` answered at or after `since`.
+    fn other_answered_since(&self, machine: &str, since: i64) -> bool {
+        self.answered
+            .iter()
+            .any(|(m, at)| m != machine && *at >= since)
     }
 }
 
@@ -530,6 +557,24 @@ impl PrismClient {
             .failing_since(machine)
     }
 
+    /// Since when `machine` hasn't answered this process's probes, whatever
+    /// they found (failed or said nothing), if it doesn't now.
+    pub fn host_silent_since(&self, machine: &str) -> Option<i64> {
+        self.liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .silent_since(machine)
+    }
+
+    /// Whether this process's probes found a host other than `machine`
+    /// answering at or after `since`: proof its own way into NetBird works.
+    pub fn other_host_answered_since(&self, machine: &str, since: i64) -> bool {
+        self.liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .other_answered_since(machine, since)
+    }
+
     /// Whether requests may be left to `host`: it runs requests and is live.
     pub fn host_live(&self, host: &HostEntry, now: i64) -> bool {
         host.runs_requests && self.host_state(&host.machine, now) == HostState::Live
@@ -617,9 +662,8 @@ impl PrismClient {
         Ok(self.rocky_view(now).await?.heard_since(&mark.node, since))
     }
 
-    /// The leader marks `machine` as down since `since`, once it has been
-    /// down a while: what lets any later leader forget a host gone for a
-    /// month. Written once per outage, never refreshed. Returns whether it
+    /// The leader records when `machine` stopped answering so any later
+    /// leader can forget a host gone for a month. Written once per outage, never refreshed. Returns whether it
     /// wrote.
     pub async fn mark_host_down(&self, machine: &str, since: i64) -> Result<bool, PrismError> {
         if self.host_down_since(machine).await?.is_some() {
@@ -790,11 +834,16 @@ impl PrismClient {
     }
 
     /// A device that can't reach the workers takes over a `host:` claim:
-    /// only when the host hasn't acknowledged it and it was written before
-    /// `unacknowledged_before`, or when `host_stale` (the holder doesn't
-    /// answer the device's probe). True when `claim` now holds it.
-    /// The device then launches into the same T3 with the same request-keyed
-    /// `clientRequestId` the host would have, so it runs once.
+    /// when the host hasn't acknowledged it and it was written before
+    /// `unacknowledged_before` (the grace has passed, or the host doesn't
+    /// answer the device's probe), or, acknowledged or not, when
+    /// the current holder matches `down_holder`: the device's probes failed
+    /// and Rocky saw no activity from the node lately. A host that acknowledged a
+    /// request may be launching it right now (a launch can wait on T3 for
+    /// minutes), so a probe that said nothing never lets a device take an
+    /// acknowledged one. True when `claim` now holds it. The device then
+    /// launches into the same T3 with the same request-keyed
+    /// `clientRequestId` the host would have.
     pub async fn take_over_host_claim(
         &self,
         table: crate::RequestTable,
@@ -802,7 +851,7 @@ impl PrismClient {
         claim: &str,
         now: i64,
         unacknowledged_before: i64,
-        host_stale: bool,
+        down_holder: Option<&str>,
     ) -> Result<bool, PrismError> {
         {
             let _guard = self.alerts_lock.lock().await;
@@ -810,16 +859,10 @@ impl PrismClient {
                 &format!(
                     "UPDATE {} SET claimed_by = ?, claimed_at = ? \
                      WHERE request_id = ? AND done_at IS NULL AND claimed_by LIKE 'host:%' \
-                     AND (? = 1 OR (claimed_at <= requested_at AND requested_at < ?))",
+                     AND (claimed_by = ? OR (claimed_at <= requested_at AND requested_at < ?))",
                     table.name()
                 ),
-                params![
-                    claim,
-                    now,
-                    request_id,
-                    i64::from(host_stale),
-                    unacknowledged_before
-                ],
+                params![claim, now, request_id, down_holder, unacknowledged_before],
             )
             .await?;
         }
@@ -989,6 +1032,28 @@ mod tests {
         assert_eq!(l.state("mb", 10_200 + HOST_STALE_SECS), HostState::Down);
         assert_eq!(Probe::from(true), Probe::Answered);
         assert_eq!(Probe::from(false), Probe::Failed);
+    }
+
+    /// What lets the leader forget a host whose probes never say anything,
+    /// and what tells a prober its own way into NetBird works.
+    #[test]
+    fn liveness_keeps_since_when_a_host_is_silent_and_who_else_answered() {
+        let mut l = HostLiveness::default();
+        assert_eq!(l.silent_since("mb"), None);
+        l.note("mb", Probe::Unknown, 100);
+        l.note("mb", Probe::Failed, 130);
+        l.note("mb", Probe::Unknown, 160);
+        assert_eq!(l.silent_since("mb"), Some(100), "whatever the probes found");
+        assert_eq!(l.failing_since("mb"), None);
+        assert!(!l.other_answered_since("mb", 0), "nobody answered");
+        l.note("tp", Probe::Answered, 150);
+        assert!(l.other_answered_since("mb", 150));
+        assert!(!l.other_answered_since("mb", 151));
+        assert!(!l.other_answered_since("tp", 0), "only others count");
+        l.note("mb", Probe::Answered, 200);
+        assert_eq!(l.silent_since("mb"), None);
+        l.note("mb", Probe::Failed, 230);
+        assert_eq!(l.silent_since("mb"), Some(230));
     }
 
     #[test]

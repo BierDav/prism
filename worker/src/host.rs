@@ -4,7 +4,8 @@
 //!
 //! - **Replica**: a Rocky replica of Prism's database, joined once with an
 //!   invitation (`PRISM_HOST_INVITATION(_FILE)`) like a worker pod, with a
-//!   rocky-tcp listener on the host's NetBird address.
+//!   rocky-tcp listener on the host's NetBird address and on loopback by
+//!   default. A wildcard requires an explicit `PRISM_HOST_BIND`.
 //! - **Mesh**: the host registers its contact, node and health URL in the
 //!   replica, written only when one of them changes (`rocky_prism::hosts`);
 //!   every host and every worker adds every registered host's contact
@@ -16,8 +17,11 @@
 //!   ([`watch_hosts`]), a device probes on demand, and each keeps what it
 //!   found in memory. Nothing about liveness is written to the replica:
 //!   every replicated write costs every replica, phones included. A probe
-//!   that couldn't try (no DNS, no route) says nothing, and a host Rocky
-//!   heard from recently is never down to the leader.
+//!   that couldn't try (no DNS, no route) says nothing, except "no route" to
+//!   a NetBird address while the prober's own NetBird works and another
+//!   host answered it lately ([`judge_no_route`]: NetBird drops a deleted
+//!   peer that way), and a host Rocky heard from recently is never down to
+//!   the leader.
 //! - **Requests**: agent requests and follow-ups addressed to this machine
 //!   are written already claimed as `host:<machine>` while it answers its
 //!   probes; this host acknowledges each as it picks it up and runs it
@@ -25,7 +29,9 @@
 //!   ([`HostWork::run_held`]). If it doesn't acknowledge within a minute, a
 //!   device that can't reach the workers runs it; if it stops answering,
 //!   the leader takes back what it hasn't acknowledged in the last claim
-//!   timeout ([`lead_hosts`]). A request it acknowledged and didn't finish
+//!   timeout ([`lead_hosts`]). A device takes over one the host acknowledged
+//!   only when the host is down to it, never on probes that said nothing
+//!   ([`crate::direct`]). A request it acknowledged and didn't finish
 //!   (it crashed, or the run failed) it runs again once the claim timeout
 //!   has passed, as it does its own claims of answers.
 //! - **Scans**: while the cluster is unreachable ([`Handover`]) the host
@@ -78,8 +84,14 @@ const SCAN_EVERY: Duration = Duration::from_secs(30);
 const PROBE_EVERY: Duration = Duration::from_secs(15);
 /// How often it checks its registration, its mesh peers and its check.
 const MESH_EVERY: Duration = Duration::from_secs(60);
-/// How long one probe of a host's `/health` may take.
-const HOST_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one probe of a host's `/health` may take in all (name lookup,
+/// connect and answer), whoever probes: the workers and the hosts every
+/// [`HOST_PROBE_EVERY_SECS`], a device before it writes a request or takes
+/// one over (its caller waits that long at most). Every prober's HTTP
+/// client uses it too, so no client's own timeout differs. A probe that
+/// times out connecting or waiting counts as failed, one lookup that does
+/// as unknown.
+pub const HOST_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the leader waits before it marks a host down in the replica
 /// (once per outage), so the forget clock survives a change of leader.
 const HOST_DOWN_MARK_SECS: i64 = 60 * 60;
@@ -117,6 +129,17 @@ pub const HOST_RUN_RETRIES: u32 = 6;
 pub const NO_NETBIRD: &str = "no NetBird address";
 /// How often `prism host` looks for its NetBird address while it waits.
 const NETBIRD_WAIT: Duration = Duration::from_secs(5);
+/// NetBird's interface, whose address [`netbird_address`] prefers: `wt0` on
+/// Linux, `utun100` on macOS (NetBird's defaults; Tailscale also hands out
+/// addresses in 100.64.0.0/10, on `tailscale0` or another `utun`).
+/// Where NetBird uses another interface (a phone, a custom `utun`),
+/// [`NetbirdRoute::Interface`] never counts its route as up, so a no-route
+/// probe stays `Unknown` there: the safe side, an acknowledged request is
+/// then never taken over on it.
+#[cfg(target_os = "macos")]
+pub const NETBIRD_INTERFACE: &str = "utun100";
+#[cfg(not(target_os = "macos"))]
+pub const NETBIRD_INTERFACE: &str = "wt0";
 /// The secret name the host's T3 MCP token goes by in its runner config.
 const MCP_SECRET: &str = "PRISM_HOST_T3_MCP";
 
@@ -193,7 +216,10 @@ pub struct HostSettings {
     pub machine: String,
     pub aliases: Vec<String>,
     pub data_dir: String,
+    /// The Rocky mesh listener, on NetBird by default.
     pub bind: SocketAddr,
+    /// The Rocky attachment's loopback listener for the default bind.
+    pub rocky_loopback: Option<SocketAddr>,
     pub advertise: String,
     /// Where it serves `/health` ([`serve_health`]): its NetBird address and
     /// loopback, unless `PRISM_HOST_HEALTH_BIND` says otherwise.
@@ -209,7 +235,9 @@ pub struct HostSettings {
 
 impl HostSettings {
     /// `PRISM_HOST_MACHINE` (required: fleet's host name), `PRISM_HOST_DATA`,
-    /// `PRISM_HOST_BIND` (default 0.0.0.0:7411), `PRISM_HOST_ADVERTISE`
+    /// `PRISM_HOST_BIND` (default the NetBird address and 127.0.0.1, port
+    /// 7411; a single address when set, including an explicit wildcard),
+    /// `PRISM_HOST_ADVERTISE`
     /// (default tcp://<NetBird address>:<port>), `PRISM_HOST_HEALTH_BIND`
     /// (comma-separated; default the NetBird address and 127.0.0.1, port
     /// 7412; a wildcard such as 0.0.0.0 only when set here),
@@ -270,14 +298,25 @@ impl HostSettings {
         let need = |what: &str| {
             netbird.ok_or_else(|| {
                 format!(
-                    "{NO_NETBIRD}: {what} defaults to this machine's NetBird address (100.64.0.0/10),                      and it has none; start NetBird, or set it"
+                    "{NO_NETBIRD}: {what} defaults to this machine's NetBird address \
+                     (100.64.0.0/10), and it has none; start NetBird, or set it"
                 )
             })
         };
-        let bind: SocketAddr = get("PRISM_HOST_BIND")
-            .unwrap_or_else(|| "0.0.0.0:7411".into())
-            .parse()
-            .map_err(|err| format!("PRISM_HOST_BIND: {err}"))?;
+        let (bind, rocky_loopback) = match get("PRISM_HOST_BIND") {
+            Some(b) => (
+                b.trim()
+                    .parse::<SocketAddr>()
+                    .map_err(|err| format!("PRISM_HOST_BIND: {err}"))?,
+                None,
+            ),
+            None => {
+                let ip = need("PRISM_HOST_BIND")?;
+                let loopback = (ip != Ipv4Addr::LOCALHOST)
+                    .then_some(SocketAddr::from((Ipv4Addr::LOCALHOST, HOST_ROCKY_PORT)));
+                (SocketAddr::from((ip, HOST_ROCKY_PORT)), loopback)
+            }
+        };
         let advertise = match get("PRISM_HOST_ADVERTISE") {
             Some(a) => a,
             None => format!("tcp://{}:{}", need("PRISM_HOST_ADVERTISE")?, bind.port()),
@@ -332,6 +371,7 @@ impl HostSettings {
             machine,
             aliases,
             bind,
+            rocky_loopback,
             advertise,
             health_binds,
             health_url,
@@ -339,15 +379,32 @@ impl HostSettings {
     }
 }
 
-/// This machine's NetBird IPv4 address (the first in 100.64.0.0/10 on any
-/// interface), or `None` while NetBird is down.
+/// The port of a host's rocky-tcp listener by default.
+pub const HOST_ROCKY_PORT: u16 = 7411;
+
+/// Whether `ip` is in NetBird's range, 100.64.0.0/10 (which Tailscale's
+/// CGNAT range shares).
+pub fn in_netbird_range(ip: Ipv4Addr) -> bool {
+    ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 0x40
+}
+
+/// This machine's NetBird IPv4 address, or `None` while NetBird is down:
+/// the address in 100.64.0.0/10 on NetBird's interface
+/// ([`NETBIRD_INTERFACE`]), else the first in that range on any interface
+/// (a NetBird with another interface name; Tailscale's would match too).
 pub fn netbird_address() -> Option<Ipv4Addr> {
-    let mut found = None;
+    let (preferred, fallback) = netbird_addresses();
+    preferred.or(fallback)
+}
+
+fn netbird_addresses() -> (Option<Ipv4Addr>, Option<Ipv4Addr>) {
+    let mut preferred = None;
+    let mut fallback = None;
     // SAFETY: getifaddrs' list is read and freed here only.
     unsafe {
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut head) != 0 {
-            return None;
+            return (None, None);
         }
         let mut cur = head;
         while !cur.is_null() {
@@ -355,16 +412,25 @@ pub fn netbird_address() -> Option<Ipv4Addr> {
             if !ifa.ifa_addr.is_null() && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_INET {
                 let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
                 let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                if ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 0x40 {
-                    found = Some(ip);
-                    break;
+                if in_netbird_range(ip) {
+                    if !ifa.ifa_name.is_null()
+                        && is_netbird_interface(std::ffi::CStr::from_ptr(ifa.ifa_name).to_bytes())
+                    {
+                        preferred = Some(ip);
+                        break;
+                    }
+                    fallback.get_or_insert(ip);
                 }
             }
             cur = ifa.ifa_next;
         }
         libc::freeifaddrs(head);
     }
-    found
+    (preferred, fallback)
+}
+
+fn is_netbird_interface(name: &[u8]) -> bool {
+    name == NETBIRD_INTERFACE.as_bytes() || cfg!(target_os = "linux") && name == b"nb-wt0"
 }
 
 /// Whether the cluster answers, from probes of `<cluster>/health`: away
@@ -1145,8 +1211,10 @@ impl HostWork {
 /// replica's own probes of their `/health` ([`watch_hosts`]), which write
 /// nothing, with Rocky's own view as a veto ([`rocky_prism::RockyView`]).
 /// A host counts as **down** only on positive evidence: its probes have
-/// failed for [`HOST_STALE_SECS`] (each one reached its address and failed;
-/// a name that didn't resolve or a missing route says nothing, see
+/// failed for [`HOST_STALE_SECS`] (each one reached its address and failed,
+/// or found no route to its NetBird address while this prober's NetBird
+/// worked and another host answered, see [`judge_no_route`]; a name that
+/// didn't resolve or any other missing route says nothing, see
 /// [`probe_host`]) **and** Rocky heard nothing from its node in that time,
 /// directly or through a relayed health report, and has no link to it open.
 /// While this replica can't read Rocky's status, nothing is down.
@@ -1159,9 +1227,15 @@ impl HostWork {
 /// - It marks a host down in the replica once this replica has seen it down
 ///   for [`HOST_DOWN_MARK_SECS`] (one write per outage, cleared when it
 ///   answers again, which also takes back a retired mark naming its node).
+///   A host whose probes say nothing ([`HostState::Unknown`]: no name, no
+///   route from here) gets the same mark once it hasn't answered for
+///   [`HOST_DOWN_MARK_SECS`] and Rocky heard nothing from it for
+///   [`HOST_STALE_SECS`]; nothing it holds is taken back on that account,
+///   but a host gone for good is forgotten in the end.
 /// - It forgets a host ([`forget_host`]) only when all of these hold: it is
-///   down now and has been for [`HOST_DOWN_MARK_SECS`] in this replica's own
-///   probes; its down mark is over [`HOST_FORGET_SECS`] old; Rocky has heard
+///   down now, or its probes have said nothing all along, and it hasn't
+///   answered for [`HOST_DOWN_MARK_SECS`] in this replica's own probes; its
+///   down mark is over [`HOST_FORGET_SECS`] old; Rocky has heard
 ///   nothing from its node for all of [`HOST_FORGET_SECS`]; this replica's
 ///   own view isn't broken (it exchanged with some peer in the last
 ///   [`rocky_prism::PEER_VIEW_SECS`]); and another registered host answers
@@ -1191,10 +1265,10 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
         .filter(|h| client.host_state(&h.machine, now) == HostState::Live)
         .map(|h| h.machine.as_str())
         .collect();
-    // Rocky's view, read once a tick and only while some host's probes
-    // fail: a local status read, nothing written.
+    // Read Rocky's view once per tick when a host may be down or due for
+    // retirement.
     let mut view: Option<Option<rocky_prism::RockyView>> = None;
-    // The hosts down now, with why.
+    // Hosts whose claims can be released, with the reason.
     let mut down: BTreeMap<String, String> = BTreeMap::new();
     for host in &hosts {
         match client.host_state(&host.machine, now) {
@@ -1212,8 +1286,20 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
                     );
                 }
             }
-            HostState::Unknown => {}
-            HostState::Down => {
+            state @ (HostState::Unknown | HostState::Down) => {
+                // Unknown: its probes say nothing (or haven't for long). It
+                // is never down for that, but one that hasn't answered for
+                // an hour gets the down mark too, so a host gone for good
+                // whose probes only ever say nothing is forgotten in time.
+                let since = match state {
+                    HostState::Down => client
+                        .host_failing_since(&host.machine)
+                        .unwrap_or(now - HOST_STALE_SECS),
+                    _ => match client.host_silent_since(&host.machine) {
+                        Some(since) if now - since >= HOST_DOWN_MARK_SECS => since,
+                        _ => continue,
+                    },
+                };
                 if view.is_none() {
                     view = Some(match client.rocky_view(now).await {
                         Ok(v) => Some(v),
@@ -1232,32 +1318,32 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
                 if view.seen_since(&host.node, now - HOST_STALE_SECS) {
                     continue;
                 }
-                let failing = client
-                    .host_failing_since(&host.machine)
-                    .unwrap_or(now - HOST_STALE_SECS);
-                down.insert(
-                    host.machine.clone(),
-                    format!(
-                        "its health probes have failed for {} s and Rocky heard nothing from it",
-                        now - failing
-                    ),
-                );
-                if now - failing < HOST_DOWN_MARK_SECS {
+                if state == HostState::Down {
+                    down.insert(
+                        host.machine.clone(),
+                        format!(
+                            "its health probes have failed for {} s and Rocky heard nothing from it",
+                            now - since
+                        ),
+                    );
+                }
+                if now - since < HOST_DOWN_MARK_SECS {
                     continue;
                 }
-                if let Err(err) = client.mark_host_down(&host.machine, failing).await {
+                if let Err(err) = client.mark_host_down(&host.machine, since).await {
                     eprintln!(
                         "prism-worker: marking host {} down failed: {err}",
                         host.machine
                     );
                 }
                 let marked = client.host_down_since(&host.machine).await.ok().flatten();
-                if marked.is_some_and(|since| now - since > HOST_FORGET_SECS)
+                if marked.is_some_and(|since| now - since >= HOST_FORGET_SECS)
                     && !view.seen_since(&host.node, now - HOST_FORGET_SECS)
                     && !view.broken()
                     && live.iter().any(|m| *m != host.machine)
+                    && forget_host(client, host, now).await
                 {
-                    forget_host(client, host, now).await;
+                    down.insert(host.machine.clone(), "its registration was retired".into());
                 }
             }
         }
@@ -1308,9 +1394,7 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
                     "{} request(s) wait for prism host on {}, the oldest since {oldest}",
                     wait.requests, wait.machine,
                 ),
-                output: format!(
-                    "It answers its health probes (down after {HOST_STALE_SECS} s without), but it hasn't finished them: check `prism host` and its T3 there."
-                ),
+                output: REQUESTS_WAIT_TEXT.into(),
                 severity: "warning".into(),
                 ..HostEventReport::default()
             };
@@ -1341,6 +1425,9 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
     }
 }
 
+/// Keep the text stable as probes change while requests are still waiting.
+const REQUESTS_WAIT_TEXT: &str = "The requests are still assigned to the host. Check `prism host`, its Rocky replica, and its T3.";
+
 /// Forgets a host gone for [`HOST_FORGET_SECS`] ([`lead_hosts`] says when)
 /// ([`PrismClient::retire_host`]): its registration and down mark go, so
 /// nothing is addressed to it and no replica adds it as a peer again, and
@@ -1350,13 +1437,13 @@ pub async fn lead_hosts(client: &PrismClient, now: i64) {
 /// being a peer everywhere and frees its admin place), and clears the mark
 /// ([`crate::admin::finish_retired_hosts`]). A host that never became an
 /// admin is unlinked here at once.
-async fn forget_host(client: &PrismClient, host: &HostEntry, now: i64) {
+async fn forget_host(client: &PrismClient, host: &HostEntry, now: i64) -> bool {
     if let Err(err) = client.retire_host(&host.machine, &host.node, now).await {
         eprintln!(
             "prism-worker: forgetting host {} failed: {err}",
             host.machine
         );
-        return;
+        return false;
     }
     let unlinked = !host.node.is_empty()
         && matches!(
@@ -1377,6 +1464,7 @@ async fn forget_host(client: &PrismClient, host: &HostEntry, now: i64) {
             ": the next make-admins run demotes it and unlinks its device"
         }
     );
+    true
 }
 
 /// Adds every registered host's contact this replica doesn't list yet
@@ -1464,41 +1552,75 @@ pub async fn serve_health(
 ///   didn't resolve (NetBird's DNS, say, or a registration from before
 ///   hosts registered addresses), or no route from here. Never evidence of
 ///   down.
+///
+/// "No route" is always Unknown here; [`probe_hosts`] and [`probe_judged`]
+/// judge it ([`judge_no_route`]). At most [`HOST_PROBE_TIMEOUT`] in all.
 pub async fn probe_host(http: &reqwest::Client, host: &HostEntry) -> Probe {
-    let Ok(url) = url::Url::parse(&host.health) else {
-        return Probe::Unknown;
-    };
-    if let Some(url::Host::Domain(name)) = url.host() {
-        let port = url.port_or_known_default().unwrap_or(80);
-        let resolved =
-            match tokio::time::timeout(HOST_PROBE_TIMEOUT, tokio::net::lookup_host((name, port)))
-                .await
-            {
-                Ok(Ok(mut addrs)) => addrs.next().is_some(),
-                _ => false,
-            };
-        if !resolved {
-            return Probe::Unknown;
-        }
-    }
-    let resp = match http.get(url).timeout(HOST_PROBE_TIMEOUT).send().await {
-        Ok(resp) => resp,
-        Err(err) if no_route(&err) => return Probe::Unknown,
-        Err(_) => return Probe::Failed,
-    };
-    if !resp.status().is_success() {
-        return Probe::Failed;
-    }
-    match resp.json::<HealthAnswer>().await {
-        Ok(a) if a.machine.eq_ignore_ascii_case(&host.machine) => Probe::Answered,
-        _ => Probe::Failed,
+    match reach_host(http, host).await {
+        Reach::Probe(probe) => probe,
+        Reach::NoRoute { .. } => Probe::Unknown,
     }
 }
 
+/// What one probe found, before a missing route is judged
+/// ([`judge_no_route`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    Probe(Probe),
+    /// This machine had no route to the host's address: `EHOSTUNREACH` or
+    /// `ENETUNREACH` (113 and 101 on Linux, 65 and 51 on macOS; Rust's
+    /// `HostUnreachable` and `NetworkUnreachable`). `netbird` when that
+    /// address is in NetBird's range.
+    NoRoute {
+        netbird: bool,
+    },
+}
+
+/// One probe of `host`'s `/health`, at most [`HOST_PROBE_TIMEOUT`] in all
+/// whatever `http`'s own timeout ([`probe_host`] says what each outcome
+/// means).
+async fn reach_host(http: &reqwest::Client, host: &HostEntry) -> Reach {
+    let deadline = tokio::time::Instant::now() + HOST_PROBE_TIMEOUT;
+    let Ok(url) = url::Url::parse(&host.health) else {
+        return Reach::Probe(Probe::Unknown);
+    };
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return Reach::Probe(Probe::Unknown);
+    }
+    let netbird = matches!(url.host(), Some(url::Host::Ipv4(ip)) if in_netbird_range(ip));
+    if let Some(url::Host::Domain(name)) = url.host() {
+        let port = url.port_or_known_default().unwrap_or(80);
+        let Ok(Ok(mut addrs)) =
+            tokio::time::timeout_at(deadline, tokio::net::lookup_host((name, port))).await
+        else {
+            return Reach::Probe(Probe::Unknown);
+        };
+        if addrs.next().is_none() {
+            return Reach::Probe(Probe::Unknown);
+        }
+    }
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    // The request's timeout covers the body too, and overrides the
+    // client's: the probe's deadline is the one that counts.
+    let resp = match http.get(url).timeout(left).send().await {
+        Ok(resp) => resp,
+        Err(err) if no_route(&err) => return Reach::NoRoute { netbird },
+        Err(_) => return Reach::Probe(Probe::Failed),
+    };
+    if !resp.status().is_success() {
+        return Reach::Probe(Probe::Failed);
+    }
+    Reach::Probe(match resp.json::<HealthAnswer>().await {
+        Ok(a) if a.machine.eq_ignore_ascii_case(&host.machine) => Probe::Answered,
+        _ => Probe::Failed,
+    })
+}
+
 /// Whether a request failed because this machine has no route to the
-/// address (its network or NetBird is down), rather than at the host.
-fn no_route(err: &reqwest::Error) -> bool {
-    let mut source = std::error::Error::source(err);
+/// address (its network or NetBird is down, or NetBird no longer has a peer
+/// there), rather than at the host.
+fn no_route(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = Some(err);
     while let Some(e) = source {
         if let Some(io) = e.downcast_ref::<std::io::Error>() {
             return matches!(
@@ -1511,13 +1633,57 @@ fn no_route(err: &reqwest::Error) -> bool {
     false
 }
 
+/// What a probe that found no route to a host says. A failure
+/// ([`Probe::Failed`]) only when all of these hold, else nothing
+/// ([`Probe::Unknown`]):
+///
+/// - the address is NetBird's (`netbird`);
+/// - this prober's own way into NetBird is up (`route_up`,
+///   [`NetbirdRoute::up`]);
+/// - another host answered this prober within the last probe round
+///   (`others_answered`), so its NetBird reaches peers.
+///
+/// NetBird answers "no route" at once for a peer it deleted, or one the
+/// prober's network map no longer lists; without this, such a host would
+/// never be down and what it holds never taken back. A live host is still
+/// safe: the leader also needs Rocky to have heard nothing from it.
+fn judge_no_route(netbird: bool, route_up: bool, others_answered: bool) -> Probe {
+    if netbird && route_up && others_answered {
+        Probe::Failed
+    } else {
+        Probe::Unknown
+    }
+}
+
+/// How a prober reaches NetBird, for [`judge_no_route`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetbirdRoute {
+    /// Through its own NetBird interface (a `prism host`, a device): up
+    /// while that interface has an address.
+    Interface,
+    /// Through the machine it runs on: a worker pod has no NetBird interface
+    /// of its own, its node routes NetBird's range. Up as far as the pod can
+    /// tell; another host answering is what shows it works.
+    Node,
+}
+
+impl NetbirdRoute {
+    fn up(self) -> bool {
+        match self {
+            NetbirdRoute::Interface => netbird_addresses().0.is_some(),
+            NetbirdRoute::Node => true,
+        }
+    }
+}
+
 /// Probes every registered host but `own` at once and records each answer
-/// in this process's memory ([`PrismClient::note_host_probe`]). Writes
-/// nothing to the replica. Returns how many answered.
+/// in this process's memory ([`note_round`]). Writes nothing to the
+/// replica. Returns how many answered.
 pub async fn probe_hosts(
     client: &PrismClient,
     http: &reqwest::Client,
     own: &str,
+    route: NetbirdRoute,
     now: i64,
 ) -> usize {
     let hosts = match client.hosts().await {
@@ -1530,13 +1696,73 @@ pub async fn probe_hosts(
     let probes = hosts
         .iter()
         .filter(|h| h.machine != own)
-        .map(|h| async move { (h.machine.clone(), probe_host(http, h).await) });
+        .map(|h| async move { (h.machine.clone(), reach_host(http, h).await) });
+    let round = futures_util::future::join_all(probes).await;
+    // Looks for the interface only when a probe found no route.
+    let route_up = round
+        .iter()
+        .any(|(_, r)| matches!(r, Reach::NoRoute { netbird: true }))
+        && route.up();
+    note_round(client, &round, route_up, now)
+}
+
+/// Records one round of probes at `now` ([`PrismClient::note_host_probe`]):
+/// the answers and failures first, then each missing route as
+/// [`judge_no_route`] says, another host's answer in this round or the
+/// last ([`HOST_PROBE_EVERY_SECS`]) counting. Returns how many answered.
+pub(crate) fn note_round(
+    client: &PrismClient,
+    round: &[(String, Reach)],
+    route_up: bool,
+    now: i64,
+) -> usize {
     let mut answered = 0;
-    for (machine, probe) in futures_util::future::join_all(probes).await {
-        client.note_host_probe(&machine, probe, now);
-        answered += usize::from(probe == Probe::Answered);
+    for (machine, reach) in round {
+        if let Reach::Probe(probe) = reach {
+            client.note_host_probe(machine, *probe, now);
+            answered += usize::from(*probe == Probe::Answered);
+        }
+    }
+    for (machine, reach) in round {
+        if let Reach::NoRoute { netbird } = reach {
+            let others = client.other_host_answered_since(machine, now - HOST_PROBE_EVERY_SECS);
+            client.note_host_probe(machine, judge_no_route(*netbird, route_up, others), now);
+        }
     }
     answered
+}
+
+/// One probe of `host` by a process that probes on demand (a device),
+/// judged like a round's ([`judge_no_route`], another host's answer within
+/// [`HOST_PROBE_EVERY_SECS`] counting), and recorded. At most
+/// [`HOST_PROBE_TIMEOUT`].
+pub(crate) async fn probe_judged(
+    client: &PrismClient,
+    http: &reqwest::Client,
+    host: &HostEntry,
+    route: NetbirdRoute,
+    now: i64,
+) -> Probe {
+    let probe = match reach_host(http, host).await {
+        Reach::Probe(probe) => probe,
+        Reach::NoRoute { netbird } => judge_no_route(
+            netbird,
+            netbird && route.up(),
+            client.other_host_answered_since(&host.machine, now - HOST_PROBE_EVERY_SECS),
+        ),
+    };
+    client.note_host_probe(&host.machine, probe, now);
+    probe
+}
+
+/// An HTTP client for probing hosts: its timeouts are the probe's own
+/// ([`HOST_PROBE_TIMEOUT`]).
+pub fn probe_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(HOST_PROBE_TIMEOUT)
+        .timeout(HOST_PROBE_TIMEOUT)
+        .build()
 }
 
 /// Probes the host `target` names when this process can't tell whether it
@@ -1550,19 +1776,16 @@ pub async fn probe_target(client: &PrismClient, http: &reqwest::Client, target: 
     if !host.runs_requests || client.host_state(&host.machine, now) == HostState::Live {
         return;
     }
-    let probe = probe_host(http, &host).await;
-    client.note_host_probe(&host.machine, probe, now);
+    probe_judged(client, http, &host, NetbirdRoute::Interface, now).await;
 }
 
 /// The mesh as every worker and every host keeps it, in its own task:
 /// every [`HOST_PROBE_EVERY_SECS`] it probes every registered host but
-/// `own` ([`probe_hosts`]), and every [`MESH_EVERY`] it adds their contacts
-/// as peers ([`keep_mesh`]). Neither writes to the replica.
-pub async fn watch_hosts(client: Arc<PrismClient>, own: String, now: Clock) {
-    let http = reqwest::Client::builder()
-        .timeout(HOST_PROBE_TIMEOUT)
-        .build()
-        .expect("reqwest client");
+/// `own` ([`probe_hosts`], reaching NetBird by `route`), and every
+/// [`MESH_EVERY`] it adds their contacts as peers ([`keep_mesh`]). Neither
+/// writes to the replica.
+pub async fn watch_hosts(client: Arc<PrismClient>, own: String, route: NetbirdRoute, now: Clock) {
+    let http = probe_client().expect("reqwest client");
     let mut known = BTreeSet::new();
     let mut probes = tokio::time::interval(Duration::from_secs(HOST_PROBE_EVERY_SECS as u64));
     let mut mesh = tokio::time::interval(MESH_EVERY);
@@ -1572,7 +1795,7 @@ pub async fn watch_hosts(client: Arc<PrismClient>, own: String, now: Clock) {
     loop {
         tokio::select! {
             _ = probes.tick() => {
-                probe_hosts(&client, &http, &own, now()).await;
+                probe_hosts(&client, &http, &own, route, now()).await;
             }
             _ = mesh.tick() => {
                 let added = keep_mesh(&client, &mut known).await;
@@ -1665,10 +1888,27 @@ pub async fn main() -> Result<(), Failure> {
             "prism-worker: host: /health listens on every interface ({bind}), as PRISM_HOST_HEALTH_BIND says"
         );
     }
-    let attachment = rocky_tcp::Options::new(settings.bind)
+    if settings.bind.ip().is_unspecified() {
+        eprintln!(
+            "prism-worker: host: Rocky listens on every interface ({}), as PRISM_HOST_BIND says",
+            settings.bind
+        );
+    }
+    let rocky_bind = settings.rocky_loopback.unwrap_or(settings.bind);
+    let attachment = rocky_tcp::Options::new(rocky_bind)
         .advertise(settings.advertise.clone())
         .start()
-        .await?;
+        .await
+        .map_err(|err| format!("binding Rocky on {rocky_bind}: {err}"))?;
+    let netbird_listener = if settings.rocky_loopback.is_some() {
+        Some(
+            tokio::net::TcpListener::bind(settings.bind)
+                .await
+                .map_err(|err| format!("binding Rocky on {}: {err}", settings.bind))?,
+        )
+    } else {
+        None
+    };
     let network = rocky_sdk::Network::Borrowed(attachment.transport());
     let client = Arc::new(open_replica(&settings.data_dir, network, env).await?);
     let status = client.admin_status().await?;
@@ -1716,7 +1956,18 @@ pub async fn main() -> Result<(), Failure> {
     work.retention = settings.retention;
     work.health = settings.health_url.clone();
     work.dns_name = settings.dns_name.clone();
+    let netbird_task = netbird_listener.map(|listener| {
+        tokio::spawn(async move {
+            if let Err(err) = forward_rocky(listener, rocky_bind).await {
+                eprintln!("prism-worker: host: Rocky NetBird listener stopped: {err}");
+            }
+        })
+    });
     let stopped = run(Arc::new(work), &settings.cluster_url, stop).await;
+    if let Some(task) = netbird_task {
+        task.abort();
+        let _ = task.await;
+    }
     health.abort();
     let _ = health.await;
     if let Ok(client) = Arc::try_unwrap(client) {
@@ -1724,6 +1975,39 @@ pub async fn main() -> Result<(), Failure> {
     }
     attachment.close().await;
     stopped
+}
+
+/// Rocky accepts one TCP bind per attachment. Forward the NetBird listener
+/// to loopback so both addresses serve the same replica and local clients
+/// can still reach it when the NetBird route goes away.
+async fn forward_rocky(
+    listener: tokio::net::TcpListener,
+    upstream: SocketAddr,
+) -> std::io::Result<()> {
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                // A failed accept (an aborted handshake, too many open
+                // files) must not end the listener for good: log it and go
+                // on, pausing briefly so a lasting error can't spin.
+                let mut local = match accepted {
+                    Ok((local, _)) => local,
+                    Err(error) => {
+                        eprintln!("prism-worker: host: Rocky NetBird listener: accept failed: {error}");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                };
+                connections.spawn(async move {
+                    if let Ok(mut rocky) = tokio::net::TcpStream::connect(upstream).await {
+                        let _ = tokio::io::copy_bidirectional(&mut local, &mut rocky).await;
+                    }
+                });
+            }
+            _ = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
 }
 
 /// The host's loops until `stop` resolves, each in its own task so a slow
@@ -1754,6 +2038,7 @@ async fn run(
         tokio::spawn(watch_hosts(
             Arc::clone(&work.client),
             work.machine.clone(),
+            NetbirdRoute::Interface,
             Arc::clone(&work.now),
         )),
     ];
@@ -1940,6 +2225,11 @@ mod tests {
         let s = HostSettings::from_env(env(&machine), NB).expect("settings");
         assert_eq!(s.health_url, "http://100.64.0.9:7412/health");
         assert_eq!(s.advertise, "tcp://100.64.0.9:7411");
+        assert_eq!(s.bind.to_string(), "100.64.0.9:7411");
+        assert_eq!(
+            s.rocky_loopback.expect("loopback").to_string(),
+            "127.0.0.1:7411"
+        );
         assert_eq!(s.dns_name, "david-mb.netbird.cloud");
         let binds: Vec<String> = s.health_binds.iter().map(ToString::to_string).collect();
         assert_eq!(binds, ["100.64.0.9:7412", "127.0.0.1:7412"]);
@@ -1957,10 +2247,11 @@ mod tests {
         // No NetBird: an error `prism host` waits on, unless everything
         // that needs the address is set.
         let err = HostSettings::from_env(env(&machine), None).expect_err("no NetBird");
-        assert!(err.starts_with(NO_NETBIRD), "{err}");
+        assert!(err.starts_with(NO_NETBIRD) && !err.contains("  "), "{err}");
         let s = HostSettings::from_env(
             env(&[
                 ("PRISM_HOST_MACHINE", "david-mb"),
+                ("PRISM_HOST_BIND", "10.0.0.5:7411"),
                 ("PRISM_HOST_ADVERTISE", "tcp://10.0.0.5:7411"),
                 ("PRISM_HOST_HEALTH_BIND", "10.0.0.5:7412, 127.0.0.1:7412"),
                 ("PRISM_HOST_HEALTH_URL", "http://10.0.0.5:7412/health"),
@@ -1973,12 +2264,15 @@ mod tests {
         let s = HostSettings::from_env(
             env(&[
                 ("PRISM_HOST_MACHINE", "david-mb"),
+                ("PRISM_HOST_BIND", "0.0.0.0:7411"),
                 ("PRISM_HOST_HEALTH_BIND", "0.0.0.0:7412"),
             ]),
             NB,
         )
         .expect("wildcard");
         assert!(s.health_binds[0].ip().is_unspecified());
+        assert!(s.bind.ip().is_unspecified());
+        assert!(s.rocky_loopback.is_none());
         assert_eq!(s.health_url, "http://100.64.0.9:7412/health");
         assert!(
             HostSettings::from_env(
@@ -1990,6 +2284,69 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_replica_joins_and_syncs_through_the_second_rocky_listener() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback bind");
+        let contact = format!("tcp://{}", listener.local_addr().expect("loopback address"));
+        let upstream = rocky_tcp::Options::new(([127, 0, 0, 1], 0).into())
+            .advertise(contact)
+            .start()
+            .await
+            .expect("Rocky attachment");
+        let relay = tokio::spawn(forward_rocky(
+            listener,
+            upstream.local_addr().expect("Rocky address"),
+        ));
+        let node = PrismClient::open_or_create(
+            dir.path().join("owner").display().to_string(),
+            rocky_sdk::Network::Borrowed(upstream.transport()).into(),
+        )
+        .await
+        .expect("open owner");
+        let other_link = loopback().await;
+        let other = join_host(dir.path(), &node, "david-mb", &other_link).await;
+        node.set_setting("test.loopback", "synced", 1)
+            .await
+            .expect("write");
+        wait_until("loopback replica syncs", || async {
+            other
+                .get_setting("test.loopback")
+                .await
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("synced")
+        })
+        .await;
+        close_arc(other).await;
+        other_link.close().await;
+        node.close().await.expect("close");
+        relay.abort();
+        let _ = relay.await;
+        upstream.close().await;
+    }
+
+    #[test]
+    fn only_a_netbird_address_with_a_working_route_and_another_answer_fails_on_no_route() {
+        for errno in [libc::EHOSTUNREACH, libc::ENETUNREACH] {
+            assert!(no_route(&std::io::Error::from_raw_os_error(errno)));
+        }
+        assert!(!no_route(&std::io::Error::from_raw_os_error(
+            libc::ECONNREFUSED
+        )));
+        assert_eq!(judge_no_route(true, true, true), Probe::Failed);
+        assert_eq!(judge_no_route(false, true, true), Probe::Unknown);
+        assert_eq!(judge_no_route(true, false, true), Probe::Unknown);
+        assert_eq!(judge_no_route(true, true, false), Probe::Unknown);
+        assert!(is_netbird_interface(NETBIRD_INTERFACE.as_bytes()));
+        assert!(!is_netbird_interface(b"tailscale0"));
+        #[cfg(target_os = "linux")]
+        assert!(is_netbird_interface(b"nb-wt0"));
     }
 
     /// `/health` answers the machine name and nothing else: no node key.
@@ -2040,7 +2397,12 @@ mod tests {
             probe_host(&http, &host(&format!("http://{closed}/health"))).await,
             Probe::Failed
         );
-        for unknown in ["", "not a url", "http://david-mb.invalid:7412/health"] {
+        for unknown in [
+            "",
+            "not a url",
+            "tcp://127.0.0.1:7412",
+            "http://david-mb.invalid:7412/health",
+        ] {
             assert_eq!(
                 probe_host(&http, &host(unknown)).await,
                 Probe::Unknown,
@@ -2317,7 +2679,14 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         // david-mb's mesh task probes david-tp's /health (nothing written).
         assert_eq!(
-            probe_hosts(&mb, &reqwest::Client::new(), "david-mb", now).await,
+            probe_hosts(
+                &mb,
+                &reqwest::Client::new(),
+                "david-mb",
+                NetbirdRoute::Interface,
+                now
+            )
+            .await,
             1
         );
         mb.request_agent(
@@ -3417,7 +3786,10 @@ mod tests {
             let at = start + i * 30;
             clock.store(at, Ordering::SeqCst);
             // The leader, every tick.
-            assert_eq!(probe_hosts(&pod0, &http, "", at).await, 3);
+            assert_eq!(
+                probe_hosts(&pod0, &http, "", NetbirdRoute::Node, at).await,
+                3
+            );
             pod0.mark_leader("prism-worker-0", at).await.expect("mark");
             lead_hosts(&pod0, at).await;
             pusher.deliver_pending(&pod0, at).await.expect("pushes");
@@ -3427,7 +3799,14 @@ mod tests {
                 work.register().await.expect("register");
                 keep_mesh(&work.client, known).await;
                 work.report_replica().await.expect("check");
-                probe_hosts(&work.client, &http, &work.machine, at).await;
+                probe_hosts(
+                    &work.client,
+                    &http,
+                    &work.machine,
+                    NetbirdRoute::Interface,
+                    at,
+                )
+                .await;
                 work.client
                     .leader_synced_since(at - 60)
                     .await
@@ -3479,10 +3858,10 @@ mod tests {
     }
 
     /// Review 3, item 8: the idle mesh with its real tasks, in real time.
-    /// Pod 0 leads with the leader's full [`crate::leader::LeaderWork::tick`]
-    /// every two seconds and probes the hosts with [`watch_hosts`]; david-mb
-    /// and david-tp run `prism host`'s own tasks ([`run`]: requests, scans,
-    /// handover, registration, mesh). david-ws answers its probes but its
+    /// Pod 0 runs the leader's request and scan loops, reconciles with
+    /// Alertmanager and probes the hosts. david-mb and david-tp run the
+    /// host loops, including the T3 scans because their worker HTTP route is
+    /// down. david-ws answers its probes but its
     /// replica never gets the request written for it an hour ago (Rocky
     /// partitioned it, say; here it runs no replica at all), so the request
     /// waits unacknowledged, the leader rightly leaves it (the host is
@@ -3497,7 +3876,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_idle_mesh_with_its_real_tasks_adds_almost_nothing_per_hour() {
         use crate::testutil::{FakeHealth, FakeNtfy, FakeT3, serve};
-        const IDLE_WINDOW: Duration = Duration::from_secs(180);
+        use axum::{Json, Router, routing::get};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const IDLE_WINDOW: Duration = Duration::from_secs(360);
         const BUDGET_PER_HOUR: i64 = 50 * 1024;
         let dir = tempfile::tempdir().expect("tempdir");
         let a = loopback().await;
@@ -3505,10 +3887,14 @@ mod tests {
         let (pod0, mut hosts, _) = admin_mesh(dir.path(), &a, &machines).await;
         let pod0 = Arc::new(pod0);
         let now: Clock = Arc::new(|| chrono::Utc::now().timestamp());
-        let t3 = FakeT3::default();
-        let t3_url = serve(t3.router()).await;
-        // The cluster answers, so the hosts leave the scans to the leader.
+        let leader_t3 = FakeT3::default();
+        let t3_url = serve(leader_t3.router()).await;
+        let host_t3 = FakeT3::default();
+        let host_t3_url = serve(host_t3.router()).await;
+        // The worker still leads, but its health endpoint is unreachable
+        // from the hosts, so they scan their own T3s during the partition.
         let cluster = FakeHealth::start("cluster").await;
+        cluster.set(false);
         let cluster_url = cluster.url.trim_end_matches("/health").to_string();
         let mut works = Vec::new();
         let mut healths = Vec::new();
@@ -3518,7 +3904,7 @@ mod tests {
                 Arc::clone(client),
                 machine,
                 HostT3 {
-                    origin: t3_url.clone(),
+                    origin: host_t3_url.clone(),
                     mcp_token: Some("t3-token".into()),
                     ..HostT3::default()
                 },
@@ -3578,10 +3964,30 @@ mod tests {
         .expect("request");
         let ntfy = FakeNtfy::default();
         let ntfy_url = serve(ntfy.router()).await;
+        let reconciles = Arc::new(AtomicUsize::new(0));
+        let alertmanager_url = serve(
+            Router::new()
+                .route(
+                    "/api/v2/status",
+                    get(|| async { Json(json!({"uptime": "2020-01-01T00:00:00Z"})) }),
+                )
+                .route(
+                    "/api/v2/alerts",
+                    get({
+                        let reconciles = Arc::clone(&reconciles);
+                        move || async move {
+                            reconciles.fetch_add(1, Ordering::Relaxed);
+                            Json(json!([]))
+                        }
+                    }),
+                ),
+        )
+        .await;
         let cfg = Arc::new(
             crate::config::Config::parse(
                 &serde_json::json!({
                     "push": {"url": ntfy_url, "topic": "prism-test"},
+                    "alertmanager_url": alertmanager_url,
                     "cluster_machine": "david-server",
                     "machines": {"david-server": {"t3_url": t3_url}},
                 })
@@ -3603,19 +4009,16 @@ mod tests {
         let mut tasks = vec![
             tokio::spawn({
                 let leader = Arc::clone(&leader);
-                async move {
-                    let mut ticker = tokio::time::interval(Duration::from_secs(2));
-                    loop {
-                        ticker.tick().await;
-                        if let Err(err) = leader.tick().await {
-                            eprintln!("idle mesh: leader tick: {err}");
-                        }
-                    }
-                }
+                async move { leader.lead_requests().await }
+            }),
+            tokio::spawn({
+                let leader = Arc::clone(&leader);
+                async move { leader.lead_scans().await }
             }),
             tokio::spawn(watch_hosts(
                 Arc::clone(&pod0),
                 String::new(),
+                NetbirdRoute::Node,
                 Arc::clone(&now),
             )),
         ];
@@ -3652,7 +4055,7 @@ mod tests {
         };
         // The down mark waits for two minutes of Rocky hearing nothing from
         // david-mm, so this takes longer than [`wait_until`]'s deadline.
-        let deadline = std::time::Instant::now() + Duration::from_secs(400);
+        let deadline = std::time::Instant::now() + Duration::from_secs(200);
         loop {
             let alerted = alert().await.is_some_and(|a| a.id > 0);
             let pushed = !ntfy.posts.lock().expect("posts").is_empty();
@@ -3686,7 +4089,25 @@ mod tests {
         let settings_before = pod0.list_settings().await.expect("settings");
         let alert_before = alert().await.expect("alert");
         let posts_before = ntfy.posts.lock().expect("posts").len();
+        let activity = || {
+            (
+                leader_t3.thread_lists.load(Ordering::Relaxed),
+                host_t3.thread_lists.load(Ordering::Relaxed),
+                reconciles.load(Ordering::Relaxed),
+            )
+        };
+        let activity_before = activity();
         tokio::time::sleep(IDLE_WINDOW).await;
+        let activity_after = activity();
+        assert!(activity_after.0 > activity_before.0, "leader T3 scans");
+        assert!(
+            activity_after.1 > activity_before.1,
+            "host T3 scans during outage"
+        );
+        assert!(
+            activity_after.2 > activity_before.2,
+            "Alertmanager reconciliations"
+        );
         let after: Vec<i64> = dirs.iter().map(|d| retained_bytes(d)).collect();
         let grown: Vec<i64> = before.iter().zip(&after).map(|(b, a)| a - b).collect();
         let per_hour: Vec<i64> = grown
