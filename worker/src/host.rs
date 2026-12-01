@@ -39,7 +39,7 @@
 //! - **History**: the host is a Rocky admin like every worker pod (the root
 //!   holder promotes it: `prism-worker make-admins`, [`crate::admin`]), so it
 //!   seals during an outage. Prism never asks Rocky to compact on a host
-//!   (Rocky beta.15's routine seal doesn't compact either), but Rocky itself
+//!   (Rocky beta.16's routine seal doesn't compact either), but Rocky itself
 //!   compacts on every admin after member changes, such as a promotion or
 //!   demotion; the host watches its replica against [`HostRetention`].
 //! - **Its check**: the host keeps its replica's trouble in a file in its
@@ -118,7 +118,7 @@ pub struct HostT3 {
 }
 
 /// When the host's replica counts as under retention pressure: its files
-/// reach `percent` of `bytes`. Rocky beta.15 offers no production call to
+/// reach `percent` of `bytes`. Rocky beta.16 offers no production call to
 /// compact or to read its retention limits, so the host only watches and
 /// reports; the same thresholds are what it hands Rocky once Rocky prunes
 /// on every replica (`set_retention_limits`). Rocky's defaults: 64 MiB and

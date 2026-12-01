@@ -558,7 +558,7 @@ impl PrismClient {
     }
 
     /// How close this replica's releasable history is to Rocky's retention
-    /// limits ([`RetentionPressure`]), from Rocky's tip status (beta.15:
+    /// limits ([`RetentionPressure`]), from Rocky's tip status (beta.16:
     /// `test-support` only; a host measures its files instead).
     #[cfg(feature = "test-support")]
     pub async fn retention_pressure(&self) -> Result<RetentionPressure, PrismError> {
@@ -577,7 +577,7 @@ impl PrismClient {
     }
 
     /// Seals the followed tip now (an admin device). Rocky seals on its own
-    /// as history grows; tests seal at a chosen moment. Rocky beta.15 offers
+    /// as history grows; tests seal at a chosen moment. Rocky beta.16 offers
     /// it with its `test-support` feature only.
     #[cfg(feature = "test-support")]
     pub async fn seal_now(&self) -> Result<(), PrismError> {
@@ -585,7 +585,7 @@ impl PrismClient {
     }
 
     /// Compacts this replica's history behind its seals (an admin device).
-    /// Rocky beta.15 offers it with its `test-support` feature only, so no
+    /// Rocky beta.16 offers it with its `test-support` feature only, so no
     /// production replica asks for it; tests use it for the worst case.
     #[cfg(feature = "test-support")]
     pub async fn compact_history(&self) -> Result<(), PrismError> {

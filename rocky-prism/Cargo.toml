@@ -24,7 +24,7 @@ tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [features]
 # Rocky's test fixtures (seal and compact on demand, its tip status), for
-# Prism's tests only: Rocky beta.15 offers them to tests alone.
+# Prism's tests only: Rocky beta.16 offers them to tests alone.
 test-support = ["rocky-sdk/test-support"]
 
 [dev-dependencies]

@@ -619,7 +619,7 @@ address.
 
 ## Sealing
 
-Prism pins Rocky v0.1.0-beta.15 (the workspace `Cargo.toml`). Sealing is
+Prism pins Rocky v0.1.0-beta.16 (the workspace `Cargo.toml`). Sealing is
 Rocky's own work there; there is no coordinator and nothing in Prism to
 configure.
 
@@ -640,7 +640,7 @@ they time out. Before sealing worked, a replica's history passed a gigabyte.
   handles. Past that Rocky answers `Backpressure`: it refuses local commits
   and incoming sync until history is pruned.
 - **Pruning.** Only compaction prunes, and it runs only on admin and issuer
-  replicas. On beta.15 Rocky compacts by itself only after member changes
+  replicas. On beta.16 Rocky compacts by itself only after member changes
   (revocations, key epochs) and schema publications; Prism never asks it to.
 
 Every worker pod and every `prism host` is promoted to a trusted admin
@@ -779,7 +779,7 @@ one over). Each keeps what it found in its own memory
 the host for two minutes without an answer, and **unknown** before (a
 worker that just started takes nothing back yet).
 
-Rocky's own per-peer status couldn't stand in for the probes on beta.15:
+Rocky's own per-peer status couldn't stand in for the probes on beta.16:
 its last exchange moves only when a link opens or an inbound sync runs, and
 an idle link has no keepalive, so a host that lost power can look connected
 for long. It does serve the handover (below), where only a recent exchange

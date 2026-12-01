@@ -21,7 +21,7 @@
 //! requests and answered a probe at most [`HOST_STALE_SECS`] ago, and
 //! **down** once this process has probed for that long without an answer
 //! ([`HostState`]). Rocky's own per-peer status can't stand in for it on
-//! beta.15: `PeerStatus::last_exchange` moves only when a link opens or an
+//! beta.16: `PeerStatus::last_exchange` moves only when a link opens or an
 //! inbound sync runs, and an idle link has no keepalive, so a host that
 //! lost power can look connected for long.
 //!
