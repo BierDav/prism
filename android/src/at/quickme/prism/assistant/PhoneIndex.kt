@@ -144,13 +144,16 @@ internal object PhoneIndex {
     fun matrixClient(c: Context): MatrixClient {
         val app = c.applicationContext
         // Signed in through MAS (MatrixAuth), else the settings.
-        val homeserver = MatrixAuth.homeserver(app)
-        val token = if (MatrixAuth.signedIn(app)) MasMatrixToken(app) else FixedMatrixToken(Settings.matrixAccessToken(app))
+        val session = MatrixAuth.session(app)
+        val homeserver = session?.homeserver ?: Settings.matrixHomeserver(app)
+        val deviceId = session?.deviceId
+        val token = if (deviceId != null) MasMatrixToken(app, deviceId) else FixedMatrixToken(Settings.matrixAccessToken(app))
         return MatrixClient(
             homeserver, token,
             known = { rooms(app) },
             read = { roomsRead(app, homeserver, it) },
             chatsOf = { name -> chatsOf(app, name) },
+            crypto = deviceId?.let { MatrixCrypto(app, it) },
         )
     }
 

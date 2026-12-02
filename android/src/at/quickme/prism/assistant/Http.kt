@@ -13,7 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /** An HTTP answer that wasn't 2xx: its [status] and what the server said. */
-class HttpException(val status: Int, message: String) : IOException(message)
+class HttpException(val status: Int, message: String, val responseBody: String = "") : IOException(message)
 
 object Http {
     private const val CONNECT_MS = 15_000
@@ -43,7 +43,7 @@ object Http {
             }
             val status = c.responseCode
             val text = (if (status in 200..299) c.inputStream else c.errorStream)?.use { it.readBytes().decodeToString() }.orEmpty()
-            if (status !in 200..299) throw HttpException(status, "HTTP $status: ${text.take(300)}")
+            if (status !in 200..299) throw HttpException(status, "HTTP $status: ${text.take(300)}", text.take(4_096))
             text
         } finally {
             c.disconnect()

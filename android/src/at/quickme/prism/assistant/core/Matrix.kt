@@ -33,7 +33,11 @@ object Matrix {
     )
 
     /** A text message in a room, edits applied. */
-    data class Message(val eventId: String, val sender: String, val senderName: String, val text: String, val at: Long, val edited: Boolean = false)
+    data class Message(val eventId: String, val sender: String, val senderName: String, val text: String, val at: Long, val edited: Boolean = false, val decrypted: Boolean = true)
+
+    /** The Matrix error code from a failed response, if it was a Matrix error. */
+    fun errorCode(body: String): String? =
+        runCatching { (Json.parseToJsonElement(body) as? JsonObject)?.str("errcode") }.getOrNull()
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
 

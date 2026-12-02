@@ -23,6 +23,7 @@ ktor-client-okhttp = { module = "io.ktor:ktor-client-okhttp", version.ref = "kto
 ktor-client-darwin = { module = "io.ktor:ktor-client-darwin", version.ref = "ktor" }
 # The Rocky replica's bindings (gobley's generated code): JNA and atomicfu.
 jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }
+matrix-sdk = { module = "org.matrix.rustcomponents:sdk-android", version = "26.11.17" }
 atomicfu = { module = "org.jetbrains.kotlinx:atomicfu", version = "0.33.0" }
 
 # android/

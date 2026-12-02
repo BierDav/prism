@@ -81,16 +81,15 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** Runtime permissions as the Device Owner grants them to itself. */
 internal object Grants {
-    private val RESTRICTED = setOf(Manifest.permission.READ_SMS)
+    private val RESTRICTED = setOf(Manifest.permission.READ_SMS, Manifest.permission.READ_CALL_LOG)
 
     /** Grants what is missing of [permissions]; throws with what is still missing. */
     fun require(c: Context, vararg permissions: String) {
         val missing = permissions.filter { c.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isEmpty()) return
         if (Dpc.owner(c)) {
-            // READ_SMS (the Google Messages bridge's metadata: Gmessages.kt) is
-            // hard-restricted: granted only once the installer (Prism updates
-            // itself) exempts it.
+            // Android grants these permissions only when the installer has allowlisted them.
+            // Prism is also its own installer on the enrolled phone.
             for (p in missing) if (p in RESTRICTED) runCatching {
                 c.packageManager.addWhitelistedRestrictedPermission(c.packageName, p, PackageManager.FLAG_PERMISSION_WHITELIST_INSTALLER)
             }
@@ -163,6 +162,20 @@ internal class Contacts(private val c: Context) {
         val q = query.trim()
         return all.filter { p -> p.nicknames.any { it.equals(q, ignoreCase = true) } }
             .ifEmpty { all.filter { it.name.equals(q, ignoreCase = true) } }
+    }
+
+    /** A history search uses every number of the one contact, or a number given directly. */
+    suspend fun callHistoryTarget(query: String): Pair<String, List<String>> {
+        PhoneNumbers.normalize(query)?.let { return query to listOf(it) }
+        val matches = if (GooglePeople.isId(query)) people().filter { it.resource == query } else matching(query)
+        val person = matches.singleOrNull() ?: throw ToolArgumentException(
+            if (matches.isEmpty()) "No Google contact matches \"$query\"."
+            else "Several Google contacts match \"$query\": " +
+                matches.take(8).joinToString(", ") { "${it.name} [${it.resource}]" } + ". Ask which contact.",
+        )
+        val numbers = person.numbers.mapNotNull { PhoneNumbers.normalize(it.number) }.distinct()
+        if (numbers.isEmpty()) throw ToolArgumentException("${person.name} has no phone number in Google Contacts.")
+        return person.name to numbers
     }
 
     /** The numbers of the contacts [query] means. */
@@ -266,7 +279,7 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
                 val list = found.flatMap { p -> p.numbers.map { ContactEntry(p.name, it.number, it.label) } }
                 val rooms = PhoneIndex.rooms(c).orEmpty()
                 val text = found.joinToString("\n") { p ->
-                    val chats = Lookup.chats(p, rooms, sendable = false)
+                    val chats = Lookup.chats(p, rooms)
                     p.name + " [contact ${p.resource}]" +
                         (if (p.nicknames.isEmpty()) "" else " (nicknames: " + p.nicknames.joinToString(", ") + ")") + ": " +
                         p.numbers.joinToString(", ") { "${it.number} (${it.label})" }.ifEmpty { "no number" } +
@@ -343,6 +356,7 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
                 return ToolOutput("Calling $name ($number).", CallCard(name, number))
             }
         },
+        callHistoryTool(c, contacts),
         object : AssistantTool(
             Tools.ALARM,
             "Set an alarm in the clock app (no confirmation).",

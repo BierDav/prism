@@ -16,11 +16,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import at.quickme.prism.assistant.Http
 import at.quickme.prism.assistant.HttpException
+import at.quickme.prism.assistant.MatrixCrypto
 import at.quickme.prism.assistant.MatrixToken
 import at.quickme.prism.assistant.core.Matrix
 import at.quickme.prism.core.MasOidc
 import at.quickme.prism.core.OAuth
 import at.quickme.prism.core.Pkce
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -163,24 +165,24 @@ internal object MatrixAuth {
         Accounts.notice = "Signed in to Matrix" + (if (userId.isNotEmpty()) " as $userId." else ".")
     }
 
-    /** A usable access token (refreshed first when it is about to expire), or null when signed out. */
-    suspend fun accessToken(c: Context): String? = lock.withLock {
-        val s = session(c) ?: return@withLock null
-        if (s.expiresAt == 0L || s.expiresAt - System.currentTimeMillis() > EARLY_MS || s.refreshToken.isEmpty()) {
-            s.accessToken
-        } else {
+    /** A usable session for this device, refreshed before its access token expires. */
+    suspend fun activeSession(c: Context, deviceId: String): Session? = lock.withLock {
+        val s = session(c)?.takeIf { it.deviceId == deviceId } ?: return@withLock null
+        if (s.expiresAt != 0L && s.expiresAt - System.currentTimeMillis() <= EARLY_MS && s.refreshToken.isNotEmpty()) {
             refresh(c, s)
+        } else {
+            s
         }
     }
 
-    /** The homeserver refused [stale]: a newer token (another call may have refreshed already), or null when the session is gone. */
-    suspend fun refreshed(c: Context, stale: String): String? = lock.withLock {
-        val s = session(c) ?: return@withLock null
-        if (s.accessToken != stale) s.accessToken else if (s.refreshToken.isEmpty()) null else refresh(c, s)
+    /** The homeserver refused [stale]: return the new token for the same device, if possible. */
+    suspend fun refreshed(c: Context, deviceId: String, stale: String): String? = lock.withLock {
+        val s = session(c)?.takeIf { it.deviceId == deviceId } ?: return@withLock null
+        if (s.accessToken != stale) s.accessToken else if (s.refreshToken.isEmpty()) null else refresh(c, s)?.accessToken
     }
 
     /** Under [lock]. MAS rotates the refresh token too. */
-    private suspend fun refresh(c: Context, s: Session): String? {
+    private suspend fun refresh(c: Context, s: Session): Session? {
         val tokens = try {
             OAuth.tokens(Http.postForm(s.tokenEndpoint, OAuth.refresh(s.clientId, s.refreshToken)))
         } catch (e: HttpException) {
@@ -188,6 +190,7 @@ internal object MatrixAuth {
             if (e.status in 400..401 && ("invalid_grant" in error || "invalid_client" in error)) {
                 Log.w(TAG, "the session ended (${if ("invalid_grant" in error) "invalid_grant" else "invalid_client"})")
                 save(c, null)
+                Accounts.scope.launch { MatrixCrypto.forget(c.applicationContext, s.deviceId) }
                 Accounts.error = "Matrix's sign-in has ended. Connect Matrix again on the Phone tab."
                 return null
             }
@@ -199,7 +202,7 @@ internal object MatrixAuth {
             expiresAt = expiry(tokens.expiresIn),
         )
         save(c, next)
-        return next.accessToken
+        return next
     }
 
     private fun expiry(expiresIn: Long): Long = if (expiresIn > 0) System.currentTimeMillis() + expiresIn * 1000 else 0L
@@ -209,6 +212,7 @@ internal object MatrixAuth {
         val app = c.applicationContext
         Accounts.run("Signing out of Matrix…") {
             val s = lock.withLock { session(app).also { save(app, null) } }
+            if (s != null) MatrixCrypto.forget(app, s.deviceId)
             if (s != null && s.revocationEndpoint.isNotEmpty()) {
                 runCatching {
                     Http.postForm(s.revocationEndpoint, OAuth.form(listOf("token" to s.refreshToken, "token_type_hint" to "refresh_token", "client_id" to s.clientId)))
@@ -220,11 +224,11 @@ internal object MatrixAuth {
 }
 
 /** The assistant's Matrix token from MAS (MatrixAuth), refreshed as needed. */
-internal class MasMatrixToken(private val app: Context) : MatrixToken {
-    override val available: Boolean get() = MatrixAuth.signedIn(app)
+internal class MasMatrixToken(private val app: Context, private val deviceId: String) : MatrixToken {
+    override val available: Boolean get() = MatrixAuth.session(app)?.deviceId == deviceId
 
     override suspend fun current(): String =
-        MatrixAuth.accessToken(app) ?: throw IllegalStateException("Matrix isn't signed in any more. Connect Matrix on Prism's Phone tab.")
+        MatrixAuth.activeSession(app, deviceId)?.accessToken ?: throw IllegalStateException("Matrix isn't signed in any more. Connect Matrix on Prism's Phone tab.")
 
-    override suspend fun refreshed(stale: String): String? = MatrixAuth.refreshed(app, stale)
+    override suspend fun refreshed(stale: String): String? = MatrixAuth.refreshed(app, deviceId, stale)
 }

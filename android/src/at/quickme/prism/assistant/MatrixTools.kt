@@ -18,6 +18,7 @@ import at.quickme.prism.assistant.core.Tools
 import java.text.DateFormat
 import java.util.Date
 import java.util.UUID
+import kotlinx.serialization.json.JsonObject
 
 /** Where [MatrixClient] gets its access token. */
 interface MatrixToken {
@@ -50,6 +51,7 @@ class MatrixClient(
     private val known: () -> List<Matrix.Room>? = { null },
     private val read: (List<Matrix.Room>) -> Unit = {},
     private val chatsOf: (String) -> List<Matrix.Room> = { emptyList() },
+    private val crypto: MatrixCrypto? = null,
 ) {
     constructor(homeserver: String, token: String) : this(homeserver, FixedMatrixToken(token))
 
@@ -131,46 +133,38 @@ class MatrixClient(
         }
     }
 
-    /**
-     * Prism sends and reads plain events only: an end-to-end encrypted room
-     * is refused. Asked of the homeserver each time (a room can turn
-     * encryption on at any moment); a room it can't vouch for is refused too.
-     */
-    private suspend fun requirePlain(roomId: String) {
-        val encrypted = try {
-            get(Matrix.encryptionPath(roomId))
-            true
-        } catch (e: HttpException) {
-            // Only Matrix's own "no such state" means unencrypted; any other
-            // 404 (an endpoint it doesn't know) proves nothing.
-            if (e.status == 404 && "M_NOT_FOUND" in e.message.orEmpty()) false
-            else throw IllegalStateException("Matrix didn't say whether that room is encrypted (HTTP ${e.status})")
-        }
-        if (encrypted) throw ToolArgumentException("That room is end-to-end encrypted; Prism can't read or send there yet.")
+    /** A room may turn on encryption after its entry in the local room list was read. */
+    private suspend fun encrypted(roomId: String): Boolean = try {
+        get(Matrix.encryptionPath(roomId))
+        true
+    } catch (e: HttpException) {
+        // Only Matrix's "no such state" proves this is an unencrypted room.
+        if (e.status == 404 && Matrix.errorCode(e.responseBody) == "M_NOT_FOUND") false
+        else throw IllegalStateException("Matrix didn't say whether that room is encrypted (HTTP ${e.status})")
     }
+
+    private fun crypto() = crypto ?: throw ToolArgumentException(
+        "This room is end-to-end encrypted. Connect Matrix through QuickMe on Prism's Phone tab to use it.",
+    )
 
     suspend fun messages(roomId: String, limit: Int): List<Matrix.Message> {
         requireSetUp()
-        requirePlain(roomId)
+        if (encrypted(roomId)) return crypto().messages(roomId, limit)
         val body = get(Matrix.messagesPath(roomId, limit * 2))
         return Matrix.decodeMessages(body, Matrix.decodeNames(body)).takeLast(limit)
     }
 
     /** Sends [text] to [roomId]; the new event's ID. */
-    suspend fun send(roomId: String, text: String): String {
-        requireSetUp()
-        requirePlain(roomId)
-        return Matrix.eventId(
-            request("PUT", Matrix.base(homeserver) + Matrix.sendPath(roomId, "prism-" + UUID.randomUUID()), Matrix.text(text).toString()),
-        )
-    }
+    suspend fun send(roomId: String, text: String): String = sendContent(roomId, Matrix.text(text))
 
     /** Replaces the text of [eventId] (one of the owner's) in [roomId] with [text]. */
-    suspend fun edit(roomId: String, eventId: String, text: String): String {
+    suspend fun edit(roomId: String, eventId: String, text: String): String = sendContent(roomId, Matrix.edit(eventId, text))
+
+    private suspend fun sendContent(roomId: String, content: JsonObject): String {
         requireSetUp()
-        requirePlain(roomId)
+        if (encrypted(roomId)) return crypto().send(roomId, content)
         return Matrix.eventId(
-            request("PUT", Matrix.base(homeserver) + Matrix.sendPath(roomId, "prism-" + UUID.randomUUID()), Matrix.edit(eventId, text).toString()),
+            request("PUT", Matrix.base(homeserver) + Matrix.sendPath(roomId, "prism-" + UUID.randomUUID()), content.toString()),
         )
     }
 
@@ -197,7 +191,7 @@ internal fun matrixTools(matrix: MatrixClient): List<AssistantTool> = listOf(
             val shown = rooms.take(20)
             return ToolOutput(
                 shown.joinToString("\n") { "${it.name} (${it.id})" + if (it.direct) ", direct chat" else "" },
-                ThreadListCard(MessageCard.MATRIX, shown.map { ThreadMessage(it.name, if (it.direct) "Direct chat" else "Room", it.lastActive) }),
+                ThreadListCard(MessageCard.MATRIX, shown.map { ThreadMessage(it.name, if (it.direct) "Direct chat" else "Room", it.lastActive, address = it.id) }),
             )
         }
     },
@@ -213,11 +207,14 @@ internal fun matrixTools(matrix: MatrixClient): List<AssistantTool> = listOf(
             val msgs = matrix.messages(room.id, (args.optInt("limit") ?: 15).coerceIn(1, 50))
             if (msgs.isEmpty()) return ToolOutput("No messages in ${room.name}.")
             val time = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+            val missingKeys = if (msgs.any { !it.decrypted }) {
+                "\nSome keys are missing. On Prism's Phone tab under QuickMe → Matrix, restore keys using the recovery key from your Matrix client."
+            } else ""
             return ToolOutput(
                 "${room.name} (${room.id}), oldest first:\n" + msgs.joinToString("\n") {
                     "[${time.format(Date(it.at))}] ${if (it.sender == me) "Me" else it.senderName}: ${it.text}" +
-                        (if (it.edited) " (edited)" else "") + if (it.sender == me) " {event ${it.eventId}}" else ""
-                },
+                        (if (it.edited) " (edited)" else "") + if (it.sender == me && it.decrypted) " {event ${it.eventId}}" else ""
+                } + missingKeys,
                 ThreadCard(MessageCard.MATRIX, room.name, msgs.map { ThreadMessage(if (it.sender == me) "Me" else it.senderName, it.text, it.at, it.sender == me) }, address = room.id),
             )
         }

@@ -92,7 +92,13 @@ data class ThreadCard(
 ) : Card
 
 @Serializable
-data class ThreadMessage(val from: String, val text: String, val at: Long, val mine: Boolean = false)
+data class ThreadMessage(
+    val from: String,
+    val text: String,
+    val at: Long,
+    val mine: Boolean = false,
+    val address: String = "",
+)
 
 /** Several conversations at a glance: the latest line of each. */
 @Serializable
