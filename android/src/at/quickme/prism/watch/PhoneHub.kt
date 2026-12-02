@@ -268,6 +268,10 @@ object PhoneHub {
             }
             Watch.ASSIST_STOP -> scope.launch(Dispatchers.Main) {
                 if (assistId == String(data)) {
+                    // The message outlives the wait (AssistantSession.post):
+                    // take it back, so one still preparing never starts and
+                    // the turn it began or steers stops.
+                    assistSent?.cancel()
                     assistJob?.cancel()
                     speech?.cancel()
                 }
@@ -367,6 +371,8 @@ object PhoneHub {
     // --- The assistant, for the watch ---
 
     private var assistJob: Job? = null // main thread
+    /** The ask [assistJob] waits for, from the moment it was sent. */
+    private var assistSent: at.quickme.prism.assistant.Turns.Sent? = null // main thread
     private var assistId: String? = null // main thread
     private var session: AssistantSession? = null // main thread
     /** The running turn's answers, read aloud on the watch (WatchSpeech.kt). */
@@ -374,18 +380,27 @@ object PhoneHub {
 
     /** Runs one turn of the phone's assistant for the watch, telling it how the turn goes. */
     private fun assist(app: Context, node: String, r: AssistRequest) {
+        // A new ask replaces the one still running, as before: taken back,
+        // so it never starts if still preparing, and its turn stops (it
+        // would go on without the wait).
+        assistSent?.cancel()
+        assistSent = null
         assistJob?.cancel()
         speech?.cancel()
-        val s = session.takeIf { !r.fresh && it != null } ?: AssistantSession(app, resume = !r.fresh).also { session = it }
+        val s = if (r.fresh) AssistantSession(app, resume = false)
+        else session?.takeIf { AssistantSession.live(it.conversationId) === it } ?: AssistantSession.resume(app)
+        session = s
         assistId = r.id
         val spoken = PhoneSpeech(app, node, r.id).also { speech = it }
+        val from = s.transcript.entries.size
+        // Sent now, on the main thread: a Stop from here on reaches it.
+        val sent = if (s.configured) s.post(r.text).also { assistSent = it } else null
         assistJob = scope.launch(Dispatchers.Main) {
-            if (!s.configured) {
+            if (sent == null) {
                 send(app, node, AssistUpdate(r.id, listOf(AssistLine("problem", "The assistant isn't set up on the phone (assistant_api_key).")), false))
                 spoken.finish()
                 return@launch
             }
-            val from = s.transcript.entries.size
             // Each answer is read on the watch as it comes, in order.
             fun read() = s.transcript.entries.drop(from).forEach { e -> if (e is Entry.Answer) spoken.answer(e.id, e.text) }
             val ticker = launch {
@@ -400,7 +415,7 @@ object PhoneHub {
             }
             try {
                 // No screen on the phone: in the foreground, so Android lets its audio calls through.
-                at.quickme.prism.PushService.inForeground(app) { s.send(r.text) }
+                at.quickme.prism.PushService.inForeground(app) { sent.join() }
             } finally {
                 ticker.cancel()
                 read()

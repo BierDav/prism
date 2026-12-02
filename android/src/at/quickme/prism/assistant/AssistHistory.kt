@@ -228,7 +228,7 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
         text = ""
         inChat = true
         if (id == null) {
-            show(AssistantSession(context, ScreenCapture.None, resume = false))
+            show(AssistantSession(context, PhoneScreenCapture.shellOnly(), resume = false))
             return
         }
         AssistantSession.live(id)?.let { return show(it) }
@@ -237,7 +237,7 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
             try {
                 val loaded = ConversationStore.load(context, id)
                 // Opened meanwhile by the overlay? Then that session.
-                show(AssistantSession.live(id) ?: AssistantSession(context, ScreenCapture.None, resume = false).also { it.open(loaded) })
+                show(AssistantSession.live(id) ?: AssistantSession(context, PhoneScreenCapture.shellOnly(), resume = false).also { it.open(loaded) })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -265,7 +265,7 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
         val shown = session
         HistoryChat(
             transcript = shown?.transcript ?: Transcript(),
-            running = shown?.running == true,
+            running = shown?.running == true || shown?.preparing == true,
             loading = opening,
             error = openError,
             // Only the chat asked for, once it is there, takes what is typed.
@@ -275,7 +275,7 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
             onText = { text = it },
             onSend = {
                 val request = text.trim()
-                if (shown != null && request.isNotEmpty() && !shown.running) {
+                if (shown != null && request.isNotEmpty()) {
                     text = ""
                     scope.launch { shown.send(request) }
                 }
@@ -769,7 +769,7 @@ internal fun HistoryChat(
                 if (composer != null) composer() else at.quickme.prism.AssistComposer(
                     text = text,
                     onText = onText,
-                    canSend = configured && canSend && !running,
+                    canSend = configured && canSend,
                     sending = running,
                     onSend = onSend,
                     onStop = onStop,
