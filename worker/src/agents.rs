@@ -21,9 +21,6 @@ const SETTLE_DELAY_SECS: i64 = 15;
 const FORGET_IDLE_SECS: i64 = 3 * 24 * 60 * 60;
 /// Cap on exponential backoff between failed agent checks.
 const MAX_FAILURE_BACKOFF_SECS: i64 = 10 * 60;
-/// Give up watching an unreachable agent after this many seconds of
-/// consecutive failures, marking it `done` instead of retrying forever.
-const MAX_FAILURE_SECS: i64 = 4 * 60 * 60;
 const MAX_LAST_MESSAGE: usize = 4000;
 const ACTIVITY_ITEMS: usize = 40;
 const ACTIVITY_TEXT: usize = 4000;
@@ -463,7 +460,6 @@ impl AgentWatchState {
 struct WatchEntry {
     next_check: i64,
     failures: u32,
-    first_failure_at: i64,
     terminal_run: String,
     terminal_seen: i64,
     last_updated_at: i64,
@@ -509,6 +505,17 @@ async fn watch_agents_where(
     keep: impl Fn(&AgentRow) -> bool,
 ) -> Result<(), String> {
     let agents = client.due_agents(now).await.map_err(|e| e.to_string())?;
+    // Forget agents that are done or gone, so the map holds only the agents
+    // still watched.
+    {
+        let live: std::collections::BTreeSet<&str> =
+            agents.iter().map(|a| a.thread_id.as_str()).collect();
+        state
+            .entries
+            .lock()
+            .expect("agent watch state")
+            .retain(|id, _| live.contains(id.as_str()));
+    }
     for mut agent in agents.into_iter().filter(|a| keep(a)) {
         let mut entry = {
             let map = state.entries.lock().expect("agent watch state");
@@ -537,7 +544,6 @@ async fn watch_agents_where(
         match check_agent(client, t3, pusher, &mut agent, &mut entry, now).await {
             Ok(()) => {
                 entry.failures = 0;
-                entry.first_failure_at = 0;
                 entry.last_updated_at = agent.updated_at;
                 let mut map = state.entries.lock().expect("agent watch state");
                 if agent.state == "done" {
@@ -547,37 +553,20 @@ async fn watch_agents_where(
                 }
             }
             Err(err) => {
+                // An unreachable T3 (a laptop asleep overnight) is retried
+                // with backoff held in memory; the agent row is not touched.
                 entry.failures = entry.failures.saturating_add(1);
-                if entry.first_failure_at == 0 {
-                    entry.first_failure_at = now;
-                }
-                if now - entry.first_failure_at >= MAX_FAILURE_SECS {
-                    eprintln!(
-                        "prism-worker: ending watch for unreachable agent {} after {}s of failures: {err}",
-                        agent.thread_id,
-                        now - entry.first_failure_at
-                    );
-                    agent.state = "done".into();
-                    agent.updated_at = now;
-                    let _ = client.save_agent(&agent).await;
-                    state
-                        .entries
-                        .lock()
-                        .expect("agent watch state")
-                        .remove(&agent.thread_id);
-                } else {
-                    let backoff = failure_backoff_secs(entry.failures);
-                    eprintln!(
-                        "prism-worker: agent watcher failed for {} (retry in {backoff}s): {err}",
-                        agent.thread_id
-                    );
-                    entry.next_check = now + backoff;
-                    state
-                        .entries
-                        .lock()
-                        .expect("agent watch state")
-                        .insert(agent.thread_id.clone(), entry);
-                }
+                let backoff = failure_backoff_secs(entry.failures);
+                eprintln!(
+                    "prism-worker: agent watcher failed for {} (retry in {backoff}s): {err}",
+                    agent.thread_id
+                );
+                entry.next_check = now + backoff;
+                state
+                    .entries
+                    .lock()
+                    .expect("agent watch state")
+                    .insert(agent.thread_id.clone(), entry);
             }
         }
     }
@@ -1217,7 +1206,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unreachable_agent_expires_to_done_after_four_hours() {
+    async fn unreachable_agent_stays_active_and_done_agents_leave_the_watch_state() {
         let dir = tempfile::tempdir().unwrap();
         let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
             .await
@@ -1229,38 +1218,43 @@ mod tests {
         let state = AgentWatchState::default();
         let now = 1_800_000_000_i64;
 
+        let agent = AgentRow {
+            thread_id: "t-unreachable".into(),
+            client: "missing-host".into(),
+            state: "active".into(),
+            updated_at: now,
+            ..AgentRow::default()
+        };
+        client.save_agent(&agent).await.unwrap();
+
+        // A laptop asleep overnight: failures back off in memory, and the
+        // agent stays active however long its T3 is away.
+        let mut at = now;
+        while at < now + 12 * 60 * 60 {
+            watch_agents(&client, &hub, &pusher, &state, at)
+                .await
+                .unwrap();
+            let next = state.next_check("t-unreachable");
+            assert!(next > at && next - at <= MAX_FAILURE_BACKOFF_SECS);
+            at = next;
+        }
+        let still = client.due_agents(at).await.unwrap();
+        assert_eq!(still.len(), 1);
+        assert_eq!(still[0].state, "active");
+        assert_eq!(still[0].updated_at, now, "failures write nothing");
+
+        // Marked done elsewhere (stopped from the app): the next pass forgets it.
         client
             .save_agent(&AgentRow {
-                thread_id: "t-unreachable".into(),
-                client: "missing-host".into(),
-                state: "active".into(),
-                updated_at: now,
-                ..AgentRow::default()
+                state: "done".into(),
+                updated_at: at,
+                ..agent
             })
             .await
             .unwrap();
-
-        // First failure records first_failure_at and backs off in memory; agent stays active.
-        watch_agents(&client, &hub, &pusher, &state, now)
+        watch_agents(&client, &hub, &pusher, &state, at)
             .await
             .unwrap();
-        let after_first = client.due_agents(now).await.unwrap();
-        assert_eq!(after_first.len(), 1);
-        assert_eq!(after_first[0].state, "active");
-
-        // After MAX_FAILURE_SECS (4 hours) of failures, the watcher marks it done and drops state.
-        watch_agents(&client, &hub, &pusher, &state, now + MAX_FAILURE_SECS)
-            .await
-            .unwrap();
-        let after_expiry = client.due_agents(now + MAX_FAILURE_SECS).await.unwrap();
-        assert!(after_expiry.is_empty(), "{after_expiry:?}");
-        assert!(
-            state
-                .entries
-                .lock()
-                .expect("state")
-                .get("t-unreachable")
-                .is_none()
-        );
+        assert!(state.entries.lock().expect("state").is_empty());
     }
 }
