@@ -1,5 +1,7 @@
 package at.quickme.prism.shared
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -416,6 +418,8 @@ data class MailAccount(
     val id: String = "",
     val label: String = "",
     val email: String = "",
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault
     val protocol: String = PROTOCOL_IMAP_SMTP,
     val imapHost: String = "",
     val imapPort: Int = 993,
