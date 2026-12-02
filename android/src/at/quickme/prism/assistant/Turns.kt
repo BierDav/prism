@@ -31,12 +31,15 @@ import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * A message the owner sent: what they wrote or said, what they attached,
@@ -63,6 +66,12 @@ class Turns(
     private val onRunning: (Boolean) -> Unit,
     /** Runs one turn; it takes what is queued for it through [Turn.drain]. */
     private val run: suspend (Turn) -> Unit,
+    /** Deadline for each capture and lookup so a stalled IO/Binder call never wedges the chat. */
+    private val prepareTimeoutMs: Long = PREPARE_TIMEOUT_MS,
+    /** At least one ticket of the current conversation is preparing (true) or none (false). */
+    private val onPreparing: (Boolean) -> Unit = {},
+    /** Called when capture or lookup exceeds [prepareTimeoutMs] and its IO thread may remain blocked. */
+    private val onPrepareTimeout: (String) -> Unit = {},
 ) {
     /** A turn: of [conversation], begun by [message]. */
     inner class Turn internal constructor(
@@ -96,6 +105,25 @@ class Turns(
          */
         fun drain(): List<Steering> = take(this).also { steered ->
             if (!background && steered.isNotEmpty()) synchronized(this) { pending = steered.last().screenshot }
+        }
+
+        /**
+         * Before a turn ends: waits (bounded by [prepareTimeoutMs]) for any
+         * tickets registered for this conversation while the turn ran to
+         * finish preparing, then drains them into this turn so they don't
+         * start extra follow-up turns.
+         */
+        suspend fun awaitDrain(): List<Steering> {
+            if (job.isCancelled) return emptyList()
+            val pendingJobs = synchronized(queue) {
+                queue.filter { it.conversation == conversation && it.preparing }.mapNotNull { it.preparation }
+            }
+            if (pendingJobs.isNotEmpty()) {
+                withTimeoutOrNull(prepareTimeoutMs) {
+                    for (p in pendingJobs) p.join()
+                }
+            }
+            return drain()
         }
     }
 
@@ -133,6 +161,8 @@ class Turns(
             if (queued) {
                 preparation?.cancel()
                 done.complete()
+                updatePreparing()
+                pump()
             } else if (by != null && current === by) {
                 by.job.cancel()
             }
@@ -146,6 +176,19 @@ class Turns(
     /** A turn is running. Main thread. */
     var running = false
         private set
+
+    /** At least one message of the current conversation is still preparing. Main thread. */
+    var preparing = false
+        private set
+
+    private fun updatePreparing() {
+        val conv = conversation()
+        val now = synchronized(queue) { queue.any { it.preparing && it.conversation == conv } }
+        if (now != preparing) {
+            preparing = now
+            onPreparing(now)
+        }
+    }
 
     /** No turn runs and nothing sent waits (preparing or queued). Main thread. */
     val idle: Boolean get() = !running && synchronized(queue) { queue.isEmpty() }
@@ -185,17 +228,40 @@ class Turns(
     ): Sent {
         val s = Sent(conversation(), message, background, tap)
         synchronized(queue) { queue.addLast(s) }
+        updatePreparing()
         // Undispatched: the capture starts now, as the owner sends.
+        // Capture and lookup run on IO outside the inner coroutineScope so a
+        // stalled blocking call (e.g. a wedged shell Binder) is abandoned at
+        // [prepareTimeoutMs] without hanging the queue.
         val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val shotDeferred = if (message.screenshot != null || background) null else scope.async(Dispatchers.IO) {
+                runCatching { capture() }.getOrNull()
+            }
+            val foundDeferred = if (message.found != null) null else scope.async(Dispatchers.IO) {
+                runCatching { lookup() }.getOrNull()
+            }
             val (shot, found) = coroutineScope {
-                val c = if (message.screenshot != null || background) null else async(start = CoroutineStart.UNDISPATCHED) { runCatching { capture() }.getOrNull() }
-                val f = if (message.found != null) null else async(start = CoroutineStart.UNDISPATCHED) { runCatching { lookup() }.getOrNull() }
+                val c = shotDeferred?.let { async { awaitBounded(it, "capture") } }
+                val f = foundDeferred?.let { async { awaitBounded(it, "lookup") } }
                 (message.screenshot ?: c?.await()) to (message.found ?: f?.await())
             }
             withContext(main) { prepared(s, message.copy(found = found, screenshot = shot)) }
         }
         s.preparation = job
         return s
+    }
+
+    private suspend fun <T> awaitBounded(deferred: Deferred<T?>, what: String): T? {
+        var timedOut = false
+        val result = try {
+            withTimeoutOrNull(prepareTimeoutMs) { deferred.await() }.also {
+                if (it == null && deferred.isActive) timedOut = true
+            }
+        } finally {
+            if (deferred.isActive) deferred.cancel()
+        }
+        if (timedOut) onPrepareTimeout(what)
+        return result
     }
 
     /** Main thread: [s] is ready to go, unless it went meanwhile. */
@@ -205,6 +271,7 @@ class Turns(
             s.message = message
             s.preparing = false
         }
+        updatePreparing()
         pump()
     }
 
@@ -276,9 +343,19 @@ class Turns(
         pump()
     }
 
-    /** Stops the running turn (the owner's stop); what is queued starts the next. Main thread. */
+    /** Stops the running turn and cancels any preparing tickets of the current conversation; what is ready starts the next. Main thread. */
     fun stop() {
+        val conv = conversation()
+        val gone = synchronized(queue) {
+            queue.filter { it.preparing && it.conversation == conv }.also { queue.removeAll(it.toSet()) }
+        }
+        gone.forEach {
+            it.preparation?.cancel()
+            it.done.complete()
+        }
+        updatePreparing()
         current?.job?.cancel()
+        if (gone.isNotEmpty()) pump()
     }
 
     /**
@@ -292,5 +369,42 @@ class Turns(
             it.preparation?.cancel()
             it.done.complete()
         }
+        updatePreparing()
+        if (gone.isNotEmpty()) pump()
+    }
+
+    companion object {
+        /** Maximum time a single capture or lookup may block preparation. */
+        const val PREPARE_TIMEOUT_MS = 3_000L
+    }
+}
+
+/**
+ * Enforces at most one live session per conversation ID in this process:
+ * [resolve] reuses an existing live session, and [register] refuses to
+ * overwrite a different live session for the same conversation.
+ */
+internal class SessionRegistry<T : Any> {
+    private val live = LinkedHashMap<String, T>()
+
+    fun get(id: String): T? = synchronized(live) { live[id] }
+
+    fun all(): List<T> = synchronized(live) { live.values.toList() }
+
+    /** Returns the live session for [id] if one exists, otherwise invokes [create]. */
+    fun resolve(id: String?, create: () -> T): T = synchronized(live) {
+        id?.let { live[it] } ?: create()
+    }
+
+    /** Takes [id] in the registry, leaving [old], and evicts excess idle sessions. */
+    fun register(id: String, session: T, old: String? = null, maxLive: Int = Int.MAX_VALUE, isIdle: (T) -> Boolean = { false }) = synchronized(live) {
+        if (old != null && live[old] === session) live.remove(old)
+        val existing = live[id]
+        check(existing == null || existing === session) {
+            "A live session already exists for conversation $id"
+        }
+        live[id] = session
+        val idle = live.entries.filter { (_, s) -> s !== session && isIdle(s) }
+        idle.take((live.size - maxLive).coerceAtLeast(0)).forEach { live.remove(it.key) }
     }
 }

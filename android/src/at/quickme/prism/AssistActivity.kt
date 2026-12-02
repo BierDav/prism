@@ -253,8 +253,15 @@ class AssistActivity : ComponentActivity() {
     /** A picker or the camera is open for the overlay, which waits for what it gives. */
     private var awaitingResult = false
 
+    /** The overlay is actually visible (between onStart and onStop); false behind an opaque picker. */
+    @Volatile private var visible = false
+
     /** The screen under the overlay, for "Screen" and the harness's screenshots. */
-    private val capture = PhoneScreenCapture(AssistActivity::class.java.name, { session?.screenshot }, { session?.screenshotAt ?: 0L })
+    private val capture = PhoneScreenCapture(
+        AssistActivity::class.java.name,
+        { if (visible) session?.screenshot else null },
+        { if (visible) session?.screenshotAt ?: 0L else 0L },
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val active = PrismAssistantSession.current
@@ -293,6 +300,11 @@ class AssistActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        visible = true
+    }
+
     override fun onResume() {
         super.onResume()
         // Back from a picker: its result came just before.
@@ -306,6 +318,7 @@ class AssistActivity : ComponentActivity() {
      * document picker it opens. Not while the screen sleeps.
      */
     override fun onStop() {
+        visible = false
         super.onStop()
         val interactive = getSystemService(android.os.PowerManager::class.java)?.isInteractive != false
         // The assistant's browser in front (browser_show): the overlay waits under it, its turn going on.
@@ -1378,9 +1391,9 @@ private fun Assist(
             text = text,
             onText = { text = it; sendError = null },
             canSend = (if (session.configured) true else starting == null) && reading == 0,
-            sending = sending || session.running,
+            sending = sending || session.running || session.preparing,
             onSend = { send() },
-            onStop = if (session.running && !sending) ({ session.stop() }) else null,
+            onStop = if ((session.running || session.preparing) && !sending) ({ session.stop() }) else null,
             animate = !reducedMotion,
             flat = flat,
             error = if (showError) error else null,

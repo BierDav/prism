@@ -387,7 +387,9 @@ object PhoneHub {
         assistSent = null
         assistJob?.cancel()
         speech?.cancel()
-        val s = session.takeIf { !r.fresh && it != null } ?: AssistantSession(app, resume = !r.fresh).also { session = it }
+        val s = if (r.fresh) AssistantSession(app, resume = false)
+        else session?.takeIf { AssistantSession.live(it.conversationId) === it } ?: AssistantSession.resume(app)
+        session = s
         assistId = r.id
         val spoken = PhoneSpeech(app, node, r.id).also { speech = it }
         val from = s.transcript.entries.size
