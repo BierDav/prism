@@ -46,16 +46,35 @@ Pod 0 goes first. The others join through its new owner device:
   a current member's device on every status tick (logged as
   `approved members' checkpoints […]`). An unknown signer stays blocked.
 
+**Pod 0 is the leader while it is broken.** Leader eligibility only probes
+reads, so the broken pod 0 kept the lease. Since 2026-12-01 its leader
+work has failed on every tick: alert numbering, hosts' pending pushes, and
+release pushes. Webhook deliveries that land on pod 0 fail too, and
+Alertmanager retries them. Host events written on pods 1 and 2 replicate,
+but nobody numbers them, so `/v1/machines` doesn't list them. Two
+consequences:
+- No marker can be checked before pod 0 swaps (step 3).
+- The swap ends the outage. On stop, pod 0 hands over the lease. Pod 1 or 2
+  takes it and numbers the backlog, and so does the new pod 0 when it
+  leads.
+
 **What changed since the v72 rollout (`docs/rocky-v72-migration.md`):**
-- **Rocky #87 is fixed** (commit `44f175653`, included in beta.25): members
-  now renew and fetch rotated reader keys at any live node of their issuing
-  identity. Once all workers run beta.25, it is safe to unlink the dead v72
-  nodes and the leftover v71 nodes (`71ab52f0…`, `a9eb0673…`, `263b59e3…`,
-  `2738f3c5…`).
-- **Rocky #88 is fixed** (commit `94c7a63c7`, included in beta.25): bootstrap
-  no longer treats a non-admin's empty registry response as complete.
-  `link-owner` still keeps its `PRISM_LINK_PEOPLE` wait as a verification
-  check before retiring the old owner device.
+- **Rocky #87** (commit `44f175653`) and **#88** (`94c7a63c7`) were already
+  in beta.21, which Prism runs now.
+  - #87: a member renews at a certified node of its issuing identity.
+    Rocky's tests cover unlinking the old owner device and dead members. So
+    the dead nodes can go in step 6, after every kept device has synced
+    through the new owner device.
+  - #88: a registry stays owed while a peer lacks it or still imports it.
+    `link-owner` keeps its `PRISM_LINK_PEOPLE` wait anyway, as a check that
+    the roster arrived.
+- **`prism host` services** (fleet's `prism-host` trait, on the Macs and the
+  Linux dev hosts) have replicas of their own, and need their own new
+  invitations (step 5).
+- **The root key.** `link-owner` copies the owner's person key, not
+  `prism-root.key`. That key stays in the replica that created the
+  database. Admin promotion needs it, and the rejoined workers and hosts
+  need promotion (steps 4 and 5).
 
 ## Before
 
@@ -84,10 +103,9 @@ Pod 0 goes first. The others join through its new owner device:
   list it within 5 minutes: then don't delete the pod; find out why. Only a
   failed report is stored, and it opens a host alert, which `resolve` closes.
 
-  > Note: Before pod 0 swaps, pod 0 itself cannot accept writes (`node author
-  > credential missing`). Do **not** run `marker 0 1` before pod 0 swaps —
-  > pods 1 and 2 are the healthy writers; verify pod 0 is caught up with
-  > `marker 1 0` instead (or check pod 0's `/v1/machines` against pod 1).
+  A marker is listed only once the leader numbers it. Use markers only
+  after pod 0 has swapped (see "Pod 0 is the leader while it is broken"
+  above).
 
   ```sh
   template() { kubectl -n monitoring get sts prism-worker \
@@ -112,12 +130,23 @@ Pod 0 goes first. The others join through its new owner device:
   (local-path: `/var/lib/rancher/k3s/storage/*_monitoring_data-prism-worker-N`)
   to `/var/lib/prism-backup/<date>-prism-worker-N-v72`. Check free disk
   space first.
-- **Hold the clients.** The phone and the Macs can't open their v72
-  replicas once they run this release. They need the new invitations from
-  step 5. So, until step 5:
+- **The root key.** On pod 0's node, find the database's root key:
+  `ls /var/lib/rancher/k3s/storage/*_monitoring_data-prism-worker-0/prism*/prism-root.key`.
+  It may sit in an earlier `prism-old-*`. Copy it, root-only, to
+  `/var/lib/prism-backup/prism-root.key`, unless the 24-word phrase is
+  already kept somewhere safe. Steps 4 and 5 need it, and step 6 must
+  never delete the last copy.
+- **Hold the clients.** These can't open their v72 replicas once they run
+  this release, and need new invitations from step 5:
+  - the phone;
+  - the Macs;
+  - every `prism host` service (fleet's `prism-host` trait, on the Macs and
+    the Linux dev hosts).
+
+  So, until step 5:
   - stop the APK publisher on david-mm
     (`sudo launchctl bootout system/org.nixos.prism-android-publish`);
-  - don't bump fleet's prism pin for the Macs.
+  - don't bump fleet's prism pin. It upgrades the Macs and every `prism host`.
 - Write down the current members (`w 0 /v1/rocky/members`), so you can tell
   which nodes the migration replaces.
 
@@ -129,6 +158,23 @@ Merge this release. Wait until CI pins the beta.25 image and Argo CD has
 applied it: `template` shows the new digest. Save it, `b25=$(template)`, and
 check that all three pods still run `$v72`. Before every pod you delete
 below, check that `template` still prints `$b25`.
+
+From the merge on, any pod that restarts on its own (an eviction, a node
+drain) comes back on beta.25. Run steps 2 and 3 right after the merge.
+
+- **Pod 0 restarts before step 3.** It refuses to start without a linked
+  replica; see the end of step 3.
+- **Pod 1 or 2 restarts before pod 0 swapped.** It sets its v72 replica
+  aside and tries to join through pod 0. Redeeming an invitation writes the
+  registry, which the broken pod 0 can't do, so the pod crash-loops. That
+  leaves one healthy writer.
+  - Finish steps 2 and 3 at once.
+  - Then, on its node, move the pod's data directory aside again
+    (`mv …/prism …/prism-old-$(date +%s)` in the PV's directory), and delete
+    the pod. It joins through the new owner device and takes the app
+    releases back.
+  - Writes it hadn't replicated before the eviction exist only in its first
+    `prism-old-*`. Back that up as in step 4.
 
 ## 2. Link pod 0's new owner device
 
@@ -167,21 +213,32 @@ anything on pod 0.
 
 ## 3. Pod 0 swaps
 
-Pod 0's v72 replica is read-only due to the lost `node_author` incident, so
-skip `marker 0 1` and verify pod 0 is caught up with `m0=$(marker 1 0)`.
+No marker before this step. Pod 0 is the leader and can't number one (see
+the top).
 
-Then `kubectl -n monitoring delete pod prism-worker-0`. Pod 0 restarts on
-beta.25 and logs:
+No marker is needed either:
+- Pod 0's own writes have been rejected since 2026-12-01, so its v72
+  replica holds nothing that pods 1 and 2 lack. Writes it made before the
+  incident on the forked line can't be recovered, and stay in the backup.
+- Pods 1 and 2 keep their v72 replicas until step 4. The new pod 0 syncs
+  everything they hold once it starts.
+
+`kubectl -n monitoring delete pod prism-worker-0`. Pod 0 hands over the
+lease, restarts on beta.25 and logs:
 
 ```
 prism-worker: This device's replica is from an older Rocky version (…); set it aside in /data/prism-old-<unix> and opened the linked owner replica
 ```
 
-Its node is now the linked device (`GET /v1/rocky/contact`). Resolve the
-marker with `resolve "$m0" 1`. Wait for `blockers []` in pod 0's log and for
-`/ready`, verify pod 0 now accepts writes (`m0w=$(marker 0 1)` then
-`resolve "$m0w" 0`), check that `w 0 /v1/rocky/members` lists every person
-in `$people`, and back up pod 0's `prism-old-*`.
+Its node is now the linked device (`GET /v1/rocky/contact`). Then:
+1. Wait for `blockers []` in pod 0's log and for `/ready`.
+2. Check that pod 0 no longer logs `node author credential missing`.
+3. Check that the leader numbers alerts again: no more
+   `numbering alerts failed` in any pod's log.
+4. Check writes both ways: `m=$(marker 0 1) && resolve "$m" 0`, then
+   `m=$(marker 1 0) && resolve "$m" 1`.
+5. Check that `w 0 /v1/rocky/members` lists every person in `$people`.
+6. Back up pod 0's `prism-old-*`.
 
 If pod 0 refuses to start ("…prepare its new replica in /data/prism-next
 with `prism-worker link-owner`"), `/data/prism-next/prism-linked` is missing.
@@ -206,6 +263,25 @@ and is ready once its import finishes (`/ready`; the startup probe allows an
 hour). Wait for `blockers []` in its log, `resolve "$m2" 0`, back up its
 `prism-old-*`, then do the same with pod 1 (`m1=$(marker 1 0)`).
 
+The marker proves pod 0 has everything pod 2 wrote up to the marker. A
+write pod 2 commits between the marker and its stop is lost if pod 0 hasn't
+received it yet:
+- How it happens: a webhook or a host report through the Service, or pod
+  2's own background work. On stop, the worker drains HTTP and hands over
+  the lease, but doesn't wait for peers to have its last writes.
+- How likely: the window is seconds, and Rocky syncs commits live. The v72
+  rollout accepted the same window.
+- Where it stays: such a write exists only in pod 2's `prism-old-*` and its
+  backup. Keep those until step 6.
+
+Delete the pod right after its marker returns, at a quiet moment, not while
+Alertmanager is firing.
+
+Once pods 2 and 1 have rejoined, promote them. They joined as new persons,
+and their old persons are stale admins. Run the make-admins Job
+(`deploy/jobs/rocky-make-admins.yaml`, the root key from "Before", the
+`$b25` digest). It promotes the new persons and demotes the old ones.
+
 ## 5. Phone and Macs
 
 All three workers have new nodes, so every contact changed:
@@ -225,7 +301,19 @@ All three workers have new nodes, so every contact changed:
   deploying fleet on david-mm, which loads it). Once the phone runs the new
   APK, run `prism-phone-enroll --settings-only` with the new
   `rocky_provisioning` and `rocky_peers`: the new provisioning wipes the
-  old replica and joins. The Macs: bump fleet's prism pin and deploy.
+  old replica and joins.
+- **Every `prism host`:** in the fleet checkout, with a port-forward to the
+  new pod 0, run `python3 -I traits/prism-host/invite.py --force <host>...`
+  for every host with the `prism-host` trait, Macs and Linux dev hosts
+  alike, and commit the `sops/prism-host/<host>.yaml` files. Its old
+  invitation would reopen the v72 replica: the service would exit with
+  "older Rocky version" and the host's requests would stop. A new
+  invitation has another hash, so `prism host` clears the old replica on
+  its first start and joins as a new node.
+- **Then** bump fleet's prism pin and deploy. This updates the Macs' app
+  provisioning, `rocky-peers.nix` and every `prism host` together.
+- **Check** that each host's `prism-host-replica` check passes.
+- **Promote** the new host nodes with the make-admins Job again.
 
 ## 6. Afterwards
 
@@ -234,11 +322,16 @@ All three workers have new nodes, so every contact changed:
 - Check that every worker's `SealRebootstrap` blockers clear (pods 1
   and 2 on their own, pod 0 after it approved the checkpoints) and that
   `prism-worker-0` no longer logs `node author credential missing`.
-- **Unlink dead nodes** (safe now that Rocky #87 is in beta.25): once all
-  three workers (and any active hosts/clients you want to keep) are running
-  beta.25, unlink the dead v72 nodes of pods 0, 1, and 2, plus the leftover
-  v71 nodes (`71ab52f0…`, `a9eb0673…`, `263b59e3…`, `2738f3c5…`; take the
-  full IDs from `w 0 /v1/rocky/members`) with
-  `POST /v1/rocky/unlink {"nodes": […]}` on pod 0.
+- **Unlink dead nodes.** First check that every device you keep runs
+  beta.25 and has synced through the new owner device (`blockers []`, its
+  checks green): the three workers, every `prism host`, the phone and the
+  Macs. Then unlink with `POST /v1/rocky/unlink {"nodes": […]}` on pod 0.
+  Take the full IDs from `w 0 /v1/rocky/members`. The dead nodes are:
+  - the v72 nodes of pods 0, 1 and 2;
+  - the v72 `prism host` nodes;
+  - the leftover v71 nodes (`71ab52f0…`, `a9eb0673…`, `263b59e3…`,
+    `2738f3c5…`).
 - Once everything has run for a few days, delete the `prism-old-*` and
-  backup directories.
+  backup directories. Keep the root key: check that
+  `/var/lib/prism-backup/prism-root.key`, or the phrase kept elsewhere,
+  survives the cleanup.
