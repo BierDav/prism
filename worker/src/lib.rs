@@ -21,6 +21,7 @@ pub mod leader;
 pub mod lease;
 pub mod machines;
 pub mod magic;
+pub mod mesh;
 pub mod metrics;
 pub mod pairing;
 pub mod placement_log;

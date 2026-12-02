@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const CLUSTER_TARGET: &str = "cluster";
+pub const WORKER_NAMES: [&str; 3] = ["prism-worker-0", "prism-worker-1", "prism-worker-2"];
 const DEFAULT_CONFIG_PATH: &str = "/config/config.json";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -24,6 +25,8 @@ pub struct TextGenerationConfig {
     pub url: String,
     #[serde(default)]
     pub model: String,
+    #[serde(skip)]
+    pub(crate) requires_key: bool,
 }
 
 /// Publications (`prism publish`, worker/src/publications.rs).
@@ -139,6 +142,18 @@ pub struct Config {
     pub t3_workspace: String,
     #[serde(default)]
     pub alertmanager_url: String,
+    /// Only this node refreshes QuickMe, independently of leadership.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quickme_refresher: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quickme_url: String,
+    /// Credential name to file path, for the host's server duties.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fork_kit_forks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ci_watch: Vec<String>,
     #[serde(default)]
     pub machines: BTreeMap<String, MachineConfig>,
     #[serde(default)]
@@ -255,7 +270,27 @@ impl Config {
         }
     }
 
+    pub fn load_host() -> Result<Option<Self>, String> {
+        const HOST_CONFIG: &str = "/etc/prism/config.json";
+        match std::env::var("PRISM_CONFIG").ok().filter(|p| !p.is_empty()) {
+            Some(path) => Self::load(&path).map(Some),
+            None if std::path::Path::new(HOST_CONFIG).exists() => Self::load(HOST_CONFIG).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn refreshes_quickme(&self, node: &str) -> bool {
+        if self.quickme_refresher.is_empty() {
+            node == WORKER_NAMES[0]
+        } else {
+            node == self.quickme_refresher
+        }
+    }
+
     fn validate(&self) -> Result<(), String> {
+        if !self.quickme_refresher.is_empty() && !is_valid_machine_name(&self.quickme_refresher) {
+            return Err("quickme_refresher must be a node name".into());
+        }
         let mut names: BTreeMap<&str, &str> = BTreeMap::from([(CLUSTER_TARGET, CLUSTER_TARGET)]);
         for (name, m) in &self.machines {
             if !m.via.is_empty() && (!is_valid_machine_name(&m.via) || &m.via == name) {

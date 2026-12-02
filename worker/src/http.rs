@@ -1,7 +1,7 @@
 use crate::approvals::register_t3_client_session;
 use crate::auth::verify_machine_token;
 use crate::config::Config;
-use crate::lease::Eligibility;
+use crate::health::Eligibility;
 use crate::rocky_route::{RockyRoute, rocky_upgrade};
 use axum::{
     Json, Router,
@@ -45,6 +45,7 @@ pub struct AppState {
     pub secrets: crate::t3::Secrets,
     /// Whether this worker's replica can serve (`/ready`); ready unless set.
     pub eligible: watch::Receiver<Eligibility>,
+    pub mesh_health: crate::mesh::Health,
     /// Where placement decisions are written, when configured.
     pub placement_log: Option<Arc<crate::placement_log::PlacementLog>>,
     /// Where placement reads the accounts' usage, when configured.
@@ -70,6 +71,7 @@ impl AppState {
             peer_http: None,
             secrets: Arc::new(crate::auth::secret),
             eligible: watch::channel(Eligibility::Ready).1,
+            mesh_health: Default::default(),
             placement_log: None,
             usage: None,
             metrics: None,
@@ -209,6 +211,10 @@ pub fn router(state: AppState) -> Router {
             get(crate::admin::get_rocky_link_requests),
         )
         .route(
+            "/v1/rocky/mesh-leader",
+            get(crate::admin::get_mesh_leader).put(crate::admin::put_mesh_leader),
+        )
+        .route(
             "/v1/rocky/approve-link",
             post(crate::admin::post_rocky_approve_link),
         )
@@ -219,8 +225,8 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn health() -> StatusCode {
-    StatusCode::OK
+async fn health(State(state): State<AppState>) -> Json<crate::mesh::Answer> {
+    Json(state.mesh_health.answer(state.node))
 }
 
 /// The readiness probe: an incomplete replica takes no traffic (webhooks,

@@ -79,7 +79,9 @@ pub async fn pick_machine(
     let Ok(machines) = client.list_machines().await else {
         return CLUSTER_TARGET.into();
     };
-    let live_metrics: BTreeMap<String, HostMetrics> = if cfg.metrics_url.is_empty() {
+    let live_metrics: BTreeMap<String, HostMetrics> = if cfg.metrics_url.is_empty()
+        || (cfg.text_generation.requires_key && secrets("PRISM_METRICS_PASSWORD").is_none())
+    {
         BTreeMap::new()
     } else {
         match tokio::time::timeout(
@@ -165,10 +167,16 @@ pub async fn pick_project(
     catalog: &[ProjectRow],
     request: &str,
 ) -> Result<String, String> {
-    if catalog.iter().all(|p| p.project_id.is_empty()) {
+    let tg = &cfg.text_generation;
+    let key = secrets("PRISM_TEXT_GENERATION_KEY").filter(|key| !key.is_empty());
+    let no_projects = catalog.iter().all(|p| p.project_id.is_empty());
+    if tg.requires_key && (key.is_none() || no_projects || tg.url.is_empty() || tg.model.is_empty())
+    {
+        return Ok(DEFAULT_PROJECT.into());
+    }
+    if no_projects {
         return Ok(String::new());
     }
-    let tg = &cfg.text_generation;
     if tg.url.is_empty() || tg.model.is_empty() {
         return Err(
             "Picking the project needs text generation on the Prism server. Choose a project."
@@ -205,20 +213,19 @@ pub async fn pick_project(
                 {"role": "user", "content": user},
             ],
         }));
-    if let Some(key) = secrets("PRISM_TEXT_GENERATION_KEY")
-        && !key.is_empty()
-    {
+    if let Some(key) = key {
         req = req.bearer_auth(key);
     }
-    let resp = req.send().await.map_err(|_| {
-        "The model that picks the project did not answer. Choose a project.".to_string()
-    })?;
-    if !resp.status().is_success() {
-        return Err("The model that picks the project did not answer. Choose a project.".into());
-    }
-    let out: ChatResponse = resp.json().await.map_err(|_| {
-        "The model that picks the project did not answer. Choose a project.".to_string()
-    })?;
+    let out: ChatResponse = match async { req.send().await?.error_for_status()?.json().await }.await
+    {
+        Ok(out) => out,
+        Err(_) if tg.requires_key => return Ok(DEFAULT_PROJECT.into()),
+        Err(_) => {
+            return Err(
+                "The model that picks the project did not answer. Choose a project.".into(),
+            );
+        }
+    };
     let answer = out
         .choices
         .first()

@@ -101,8 +101,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .map(|domain| format!("{other}.{domain}.:{rocky_port}"))
         }),
     };
-    // Phase 2 & 3: alerts, approvals, questions, agents, machines. The leader
-    // (a Kubernetes Lease, or always outside a cluster) runs once-only work.
     let every = std::env::var(prism_worker::rocky_status::EVERY_ENV).ok();
     match prism_worker::rocky_status::interval(every.as_deref()) {
         Some(every) => {
@@ -115,8 +113,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         None => eprintln!("prism-worker: Rocky status checks are off"),
     }
     let cfg = Arc::new(config::Config::load_from_env()?);
-    let state = AppState::new(Arc::clone(&client), event_key);
-    let state = state
+    let mut state = AppState::new(Arc::clone(&client), event_key);
+    state.secrets = auth::configured_secrets(&cfg, false);
+    let mut state = state
         .with_node(route.node.clone())
         .with_peer_http(peer_http)
         .with_rocky(route)
@@ -124,6 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with_data_dir(data_dir.into())
         .with_alerts_token(auth::secret("PRISM_ALERTS_TOKEN"));
     let leader = start_leader(&state)?;
+    state.mesh_health = leader.health.clone();
     // The `prism host` mesh: probe every registered host's /health (kept in
     // memory, never written) and add its contact as a peer. A pod reaches
     // NetBird through its node, not an interface of its own.
@@ -147,7 +147,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let app = router(state.with_eligibility(leader.eligible.clone()));
     // Kubernetes stops the pod with SIGTERM; as PID 1 the worker gets no
     // default handler for it, and without one it waits out the grace period
-    // and is killed before it hands over the lease and closes the replica.
+    // and is killed before it closes the replica.
     let (stop, stopping) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         shutdown_signal().await;
@@ -191,8 +191,6 @@ fn start_leader(
         Arc::clone(&state.secrets),
     );
     work.usage = state.usage.clone();
-    Ok(leader::Leader::start(
-        work,
-        lease::LeaseConfig::from_env(&state.node),
-    )?)
+    let lease_cfg = lease::LeaseConfig::from_env(&state.node);
+    Ok(leader::Leader::start_lease(work, lease_cfg)?)
 }
