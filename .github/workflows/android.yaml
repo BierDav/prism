@@ -1,12 +1,47 @@
-# Builds the unsigned release APK with the Kotlin Toolchain (`./kotlin`), cuts
-# the phone's, the TV's, the watch's and the universal APK from it
-# (android/variants.py) and, on main, attaches them (and their version
-# metadata) to the `android-latest` GitHub release so Fleet's publish/enroll
-# steps can fetch them without building locally. Only then does it test
-# shared/ and android/: the tests take up to 18 minutes and hold back no
-# release. A failed run on main opens
-# a CiWorkflowFailed alert in Prism (worker/src/ci_watch.rs) until a later
-# run passes.
+# Builds Prism for Android and, on main, signs it and publishes it on the
+# Prism server, where the phone (and the TVs, the watch) update themselves
+# from (android/publish.py, docs/prism-api.md "The Android app").
+#
+# Four jobs, the first three in parallel:
+#
+# - natives: Rocky's library (rocky-prism-ffi for arm64, fat LTO: minutes),
+#   or, when no Rust it links changed, the one an earlier run built (cache).
+# - build: the unsigned release APK with the Kotlin Toolchain (`./kotlin`,
+#   android/build.py). It holds a stand-in for Rocky's library, so it never
+#   waits for cargo: the bindings come from a host library with the same
+#   FFI (rocky-prism-ffi, uniffi-bindgen), however old its other Rust is.
+# - publish (needs both): cuts the phone's, the TV's, the watch's and the
+#   universal APK from it with the real library (android/variants.py --lib),
+#   signs each and uploads it to https://prism.quickme.at (publish.py --dist),
+#   and attaches the unsigned ones to the `android-latest` GitHub release,
+#   which enroll (`phone-enroll --release`) installs from.
+# - test: `./kotlin test` (shared/ and android/, up to 18 minutes), which
+#   holds back no release. A failed run on main opens a CiWorkflowFailed
+#   alert in Prism (worker/src/ci_watch.rs) until a later run passes.
+#
+# Publishing runs only on main, in the GitHub environment `android-release`
+# (restricted to main), whose secrets are:
+#
+# - ANDROID_KEYSTORE_B64: the release keystore (PKCS#12), base64.
+# - ANDROID_KEYSTORE_PASSWORD: its password (the key's is the same).
+# - PRISM_PUBLISH_TOKEN: the event token of the machine `github-actions`
+#   (`prism token github-actions`), which the server's android_publishers
+#   lists.
+#
+# They are written to files (umask 077) for publish.py, never echoed or put
+# on a command line. The repository variable ANDROID_PUBLISH_PAUSED=true
+# holds the phone back (a Rocky format migration, docs/rocky-v72-migration.md):
+# runs still build and update `android-latest`, but publish nothing.
+#
+# A newer push cancels an older run's build; publishing never runs twice at
+# once, and publish.py publishes only a newer version than the server's.
+#
+# Time from push to published is the build job's: on GitHub's 4-core
+# runner about 1.5 minutes of Kotlin and 3-4.5 of R8 (minifyReleaseWithR8,
+# CPU-bound on all four cores; the "Gradle task times" step prints each
+# task's), then about 40 seconds of publish. Rust that changed builds in
+# the natives job meanwhile (about 7.5 minutes with nothing cached); only a
+# changed FFI makes the build job build Rust (the host library).
 name: Android APK
 on:
   push:
@@ -26,27 +61,104 @@ on:
       - worker/**
       - shared/**
       - android/**
+      - .github/gradle/**
       - .github/workflows/android.yaml
   workflow_dispatch:
 permissions:
-  contents: write
-concurrency:
-  group: prism-android-apk${{ github.ref != 'refs/heads/main' && format('-{0}', github.ref) || '' }}
-  cancel-in-progress: false
+  contents: read
 env:
   RUST_TOOLCHAIN: "1.99"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   LIBSQLITE3_SYS_USE_PKG_CONFIG: 0
   ANDROID_NDK_VERSION: "29.0.14206865"
-  # The Rust libraries the build plugins take from here instead of building
-  # them (build-plugins/android-natives, build-plugins/uniffi).
-  PRISM_ANDROID_NATIVES_CACHE: ${{ github.workspace }}/.rust-outputs/natives
+  KOTLIN_CLI_NO_WELCOME_BANNER: "1"
+  # Where the build plugins take Rust libraries from instead of building
+  # them, and put the ones they build (build-plugins/android-natives,
+  # build-plugins/uniffi). The build and test jobs set
+  # PRISM_ANDROID_NATIVES_CACHE to the stand-in.
   PRISM_UNIFFI_CACHE: ${{ github.workspace }}/.rust-outputs/uniffi
+  PRISM_GRADLE_TIMES: ${{ github.workspace }}/gradle-times.txt
 jobs:
+  natives:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency:
+      group: android-natives-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      PRISM_ANDROID_NATIVES_CACHE: ${{ github.workspace }}/.rust-outputs/natives
+    steps:
+      - uses: actions/checkout@v4
+
+      # The key covers every crate the library links (rocky-prism, worker),
+      # the plugin that builds it, the toolchain and the NDK. When it hits,
+      # nothing here runs cargo.
+      - name: Rocky's library
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PRISM_ANDROID_NATIVES_CACHE }}
+          key: android-natives-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'build-plugins/android-natives/**', 'build-plugins/support/**') }}
+
+      - uses: actions/setup-java@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Rust toolchain
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustup target add aarch64-linux-android
+
+      # Rocky's bundled SQLite generates its bindings with bindgen.
+      - name: libclang
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          if ! ls /usr/lib/llvm-*/lib/libclang.so* >/dev/null 2>&1; then
+            sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libclang-dev
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          key: android-natives
+
+      # The NDK's clang compiles and links the library.
+      - name: Android NDK
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ANDROID_NDK_VERSION}"
+
+
+      # Only the plugin's task (build-plugins/android-natives/plugin.yaml,
+      # `natives`), which puts the library into PRISM_ANDROID_NATIVES_CACHE.
+      - name: Build Rocky's library
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: ./kotlin do natives -m android
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-natives
+          path: ${{ env.PRISM_ANDROID_NATIVES_CACHE }}
+          if-no-files-found: error
+          retention-days: 3
+
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    concurrency:
+      group: android-build-${{ github.ref }}
+      cancel-in-progress: true
+    outputs:
+      version_code: ${{ steps.apk.outputs.version_code }}
+      version_name: ${{ steps.apk.outputs.version_name }}
+    env:
+      PRISM_ANDROID_NATIVES_CACHE: ${{ github.workspace }}/.natives-standin
     steps:
       - uses: actions/checkout@v4
 
@@ -55,54 +167,121 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      # rocky-prism-ffi for arm64 (fat LTO, minutes) and for
-      # this machine with the bindgen, from a run that built the same Rust:
-      # the key covers every crate it links (rocky-prism, worker), the
-      # plugins that build it, the toolchain and the NDK. When it hits,
-      # nothing in this job runs cargo, so the Rust setup below is skipped.
-      - name: Rust outputs
-        id: rust-outputs
-        uses: actions/cache@v4
-        with:
-          path: ${{ github.workspace }}/.rust-outputs
-          key: android-rust-outputs-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'uniffi-bindgen/**', 'build-plugins/android-natives/**', 'build-plugins/uniffi/**', 'build-plugins/support/**') }}
 
+      # The bindings depend only on the FFI: rocky-prism-ffi (the only crate
+      # with uniffi), its bindgen and the uniffi versions. A host library
+      # with the same FFI generates the same bindings, so any earlier one
+      # with that prefix does; the test job, which runs the library, takes
+      # only the exact one.
+      - name: FFI
+        id: ffi
+        run: |
+          uniffi=$(grep -A1 -E '^name = "(uniffi|uniffi_[a-z_]+|gobley-[a-z-]+)"$' Cargo.lock | sha256sum | cut -c1-16)
+          echo "key=$uniffi-${{ hashFiles('rocky-prism-ffi/src/**', 'rocky-prism-ffi/uniffi.toml', 'rocky-prism-ffi/Cargo.toml', 'uniffi-bindgen/**', 'build-plugins/uniffi/**', 'build-plugins/support/**') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Host library
+        id: uniffi
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.PRISM_UNIFFI_CACHE }}
+          key: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'uniffi-bindgen/**', 'build-plugins/uniffi/**', 'build-plugins/support/**') }}
+          restore-keys: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-
+
+      # The FFI changed: the build plugin builds the host library itself.
       - name: Rust toolchain
-        if: steps.rust-outputs.outputs.cache-hit != 'true'
+        if: steps.uniffi.outputs.cache-matched-key == ''
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
-          rustup target add aarch64-linux-android
-
-      # Rocky's bundled SQLite generates its bindings with bindgen.
       - name: libclang
-        if: steps.rust-outputs.outputs.cache-hit != 'true'
+        if: steps.uniffi.outputs.cache-matched-key == ''
         run: |
           if ! ls /usr/lib/llvm-*/lib/libclang.so* >/dev/null 2>&1; then
             sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libclang-dev
           fi
-
       - uses: Swatinem/rust-cache@v2
-        if: steps.rust-outputs.outputs.cache-hit != 'true'
+        if: steps.uniffi.outputs.cache-matched-key == ''
         with:
-          key: android
+          key: android-host
 
-      - name: Android SDK licenses
-        run: yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+      # The stand-in for Rocky's library (an arm64 library from the NDK):
+      # the natives job builds the real one, and publish puts it into the
+      # APKs.
+      - name: Stand-in for Rocky's library
+        run: |
+          mkdir -p "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a"
+          cp "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+            "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a/librocky_prism_ffi.so"
 
-      # Only cargo uses the NDK (its clang compiles and links the natives).
-      - name: Android NDK
-        if: steps.rust-outputs.outputs.cache-hit != 'true'
-        run: '"${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ANDROID_NDK_VERSION}"'
+      # Each Gradle task's time, printed after the build.
+      - name: Gradle init script
+        run: mkdir -p ~/.gradle/init.d && cp .github/gradle/android-ci.gradle ~/.gradle/init.d/
 
       - name: Build release APK
         id: apk
         run: |
           set -euo pipefail
-          mkdir -p dist
-          mapfile -t out < <(python3 -I android/build.py --variants dist)
-          version_code="${out[1]}"
-          version_name="${out[2]}"
+          mapfile -t out < <(python3 -I android/build.py)
+          mkdir -p apk
+          mv "${out[0]}" apk/prism-release-unsigned.apk
+          echo "version_code=${out[1]}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${out[2]}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk-base
+          path: apk/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+      - name: Gradle task times
+        if: always()
+        run: sort -rn "$PRISM_GRADLE_TIMES" 2>/dev/null | head -15 || true
+
+      # Only a library this job built: one restored by prefix may be older.
+      - name: Save host library
+        if: steps.uniffi.outputs.cache-matched-key == ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.PRISM_UNIFFI_CACHE }}
+          key: ${{ steps.uniffi.outputs.cache-primary-key }}
+
+  publish:
+    needs: [natives, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # One at a time, in order: a newer run waits; of several waiting, only
+    # the newest runs.
+    concurrency:
+      group: android-publish-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    environment: ${{ (github.ref == 'refs/heads/main' && vars.ANDROID_PUBLISH_PAUSED != 'true') && 'android-release' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: android
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apk-base
+          path: apk
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-natives
+          path: natives
+
+      - name: Variants
+        env:
+          VERSION_CODE: ${{ needs.build.outputs.version_code }}
+          VERSION_NAME: ${{ needs.build.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          python3 -I android/variants.py apk/prism-release-unsigned.apk dist \
+            --lib arm64-v8a/librocky_prism_ffi.so=natives/arm64-v8a/librocky_prism_ffi.so
           # Each APK's SHA-256 next to it and, for publishers that fetch
           # several, all of them in version.json (uploaded after them).
           for apk in dist/*.apk; do
@@ -110,24 +289,58 @@ jobs:
           done
           sha() { cat "dist/$1.sha256"; }
           printf '{"versionCode":%s,"versionName":"%s","commit":"%s","variants":["phone","tv","watch","universal"],"sha256":{"phone":"%s","tv":"%s","watch":"%s","universal":"%s"}}\n' \
-            "$version_code" "$version_name" "${GITHUB_SHA}" \
+            "$VERSION_CODE" "$VERSION_NAME" "${GITHUB_SHA}" \
             "$(sha prism-phone-release-unsigned.apk)" "$(sha prism-tv-release-unsigned.apk)" \
             "$(sha prism-watch-release-unsigned.apk)" "$(sha prism-release-unsigned.apk)" > dist/version.json
-          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
-          echo "version_name=$version_name" >> "$GITHUB_OUTPUT"
+          cat dist/version.json
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: prism-android-apk-${{ steps.apk.outputs.version_name }}
-          path: dist/
+      - name: Paused
+        if: github.ref == 'refs/heads/main' && vars.ANDROID_PUBLISH_PAUSED == 'true'
+        run: echo "::notice::ANDROID_PUBLISH_PAUSED is true, so nothing is published on the Prism server."
 
-      - name: Publish to android-latest release
+      - name: Publish on the Prism server
+        if: github.ref == 'refs/heads/main' && vars.ANDROID_PUBLISH_PAUSED != 'true'
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          PRISM_PUBLISH_TOKEN: ${{ secrets.PRISM_PUBLISH_TOKEN }}
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_B64 ANDROID_KEYSTORE_PASSWORD PRISM_PUBLISH_TOKEN; do
+            if [ -z "${!name}" ]; then
+              echo "::error::$name is not set in the android-release environment"
+              exit 1
+            fi
+          done
+          # printf is a builtin: the secrets reach no command line.
+          umask 077
+          secrets="$RUNNER_TEMP/android-release"
+          mkdir -p "$secrets"
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$secrets/keystore.p12"
+          printf '%s' "$ANDROID_KEYSTORE_PASSWORD" > "$secrets/keystore-password"
+          printf '%s' "$PRISM_PUBLISH_TOKEN" > "$secrets/token"
+          unset ANDROID_KEYSTORE_B64 ANDROID_KEYSTORE_PASSWORD PRISM_PUBLISH_TOKEN
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          PATH="$tools:$PATH" python3 -I android/publish.py \
+            --url https://prism.quickme.at \
+            --token-file "$secrets/token" \
+            --dist dist \
+            --keystore "$secrets/keystore.p12" \
+            --keystore-password-file "$secrets/keystore-password"
+
+      - name: Remove the secrets
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/android-release"
+
+      - name: Update the android-latest release
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_CODE: ${{ needs.build.outputs.version_code }}
+          VERSION_NAME: ${{ needs.build.outputs.version_name }}
         run: |
           set -euo pipefail
-          notes="Unsigned release APK for \`${{ steps.apk.outputs.version_name }}\` (versionCode \`${{ steps.apk.outputs.version_code }}\`, commit \`${GITHUB_SHA}\`)."
+          notes="Unsigned release APK for \`${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`, commit \`${GITHUB_SHA}\`)."
           if gh release view android-latest >/dev/null 2>&1; then
             # version.json only once every APK is up: gh uploads several at once.
             gh release upload android-latest dist/*.apk dist/*.apk.sha256 --clobber
@@ -142,6 +355,68 @@ jobs:
               --title "Android APK (latest)" \
               --notes "$notes"
           fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prism-android-apk-${{ needs.build.outputs.version_name }}
+          path: dist/
+          compression-level: 0
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PRISM_ANDROID_NATIVES_CACHE: ${{ github.workspace }}/.natives-standin
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+
+      - name: FFI
+        id: ffi
+        run: |
+          uniffi=$(grep -A1 -E '^name = "(uniffi|uniffi_[a-z_]+|gobley-[a-z-]+)"$' Cargo.lock | sha256sum | cut -c1-16)
+          echo "key=$uniffi-${{ hashFiles('rocky-prism-ffi/src/**', 'rocky-prism-ffi/uniffi.toml', 'rocky-prism-ffi/Cargo.toml', 'uniffi-bindgen/**', 'build-plugins/uniffi/**', 'build-plugins/support/**') }}" >> "$GITHUB_OUTPUT"
+
+      # The tests run the host library: only this commit's.
+      - name: Host library
+        id: uniffi
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PRISM_UNIFFI_CACHE }}
+          key: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'uniffi-bindgen/**', 'build-plugins/uniffi/**', 'build-plugins/support/**') }}
+
+      - name: Rust toolchain
+        if: steps.uniffi.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      - name: libclang
+        if: steps.uniffi.outputs.cache-hit != 'true'
+        run: |
+          if ! ls /usr/lib/llvm-*/lib/libclang.so* >/dev/null 2>&1; then
+            sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libclang-dev
+          fi
+      - uses: Swatinem/rust-cache@v2
+        if: steps.uniffi.outputs.cache-hit != 'true'
+        with:
+          key: android-host
+
+      # The unit tests load no Android library: the stand-in will do.
+      - name: Stand-in for Rocky's library
+        run: |
+          mkdir -p "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a"
+          cp "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+            "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a/librocky_prism_ffi.so"
+
+      # Google's Home APIs SDK, which android/ needs, into the local Maven
+      # repository (build.py does this for a build).
+      - name: Home APIs SDK
+        run: python3 -I android/home_sdk.py
 
       - name: Test
         run: ./kotlin test
