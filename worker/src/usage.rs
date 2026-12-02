@@ -76,7 +76,8 @@ FORMAT JSONEachRow"
 pub struct UsageSource {
     url: String,
     user: String,
-    password: Option<String>,
+    secrets: Secrets,
+    password_required: bool,
     http: reqwest::Client,
     last: tokio::sync::Mutex<Option<(Instant, Arc<UsageByAccount>)>>,
     changes: tokio::sync::watch::Sender<Arc<UsageByAccount>>,
@@ -85,6 +86,14 @@ pub struct UsageSource {
 impl UsageSource {
     /// None when `usage_url` is not configured.
     pub fn from_config(cfg: &Config, secrets: &Secrets) -> Option<Arc<Self>> {
+        Self::new(cfg, secrets, false)
+    }
+
+    pub(crate) fn for_host(cfg: &Config, secrets: &Secrets) -> Option<Arc<Self>> {
+        Self::new(cfg, secrets, true)
+    }
+
+    fn new(cfg: &Config, secrets: &Secrets, password_required: bool) -> Option<Arc<Self>> {
         let url = cfg.usage_url.trim_end_matches('/');
         if url.is_empty() {
             return None;
@@ -97,7 +106,8 @@ impl UsageSource {
         Some(Arc::new(Self {
             url: format!("{url}/"),
             user: cfg.metrics_user.clone(),
-            password: secrets("PRISM_METRICS_PASSWORD").filter(|p| !p.is_empty()),
+            secrets: Arc::clone(secrets),
+            password_required,
             http,
             last: tokio::sync::Mutex::new(None),
             changes: tokio::sync::watch::channel(Arc::default()).0,
@@ -163,20 +173,30 @@ impl UsageSource {
     }
 
     async fn read(&self) -> Result<UsageByAccount, String> {
-        match self.read_with(ACCOUNT_BY_PREFIX).await {
+        let password = (self.secrets)("PRISM_METRICS_PASSWORD").filter(|p| !p.is_empty());
+        if self.password_required && password.is_none() {
+            return Ok(UsageByAccount::default());
+        }
+        match self.read_with(ACCOUNT_BY_PREFIX, password.as_deref()).await {
             // A collector that records no prefix yet has no such column.
-            Err(err) if err.contains("account_prefix") => self.read_with(ACCOUNT_BY_FILE).await,
+            Err(err) if err.contains("account_prefix") => {
+                self.read_with(ACCOUNT_BY_FILE, password.as_deref()).await
+            }
             read => read,
         }
     }
 
-    async fn read_with(&self, account: &str) -> Result<UsageByAccount, String> {
+    async fn read_with(
+        &self,
+        account: &str,
+        password: Option<&str>,
+    ) -> Result<UsageByAccount, String> {
         let mut req = self
             .http
             .post(&self.url)
             .query(&[("output_format_json_quote_64bit_integers", "0")])
             .body(query(account));
-        if let Some(password) = &self.password {
+        if let Some(password) = password {
             req = req.basic_auth(&self.user, Some(password));
         }
         let resp = req.send().await.map_err(|err| err.to_string())?;
