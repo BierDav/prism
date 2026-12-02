@@ -914,12 +914,19 @@ impl PrismClient {
             s.environment_id == req.environment_id && same_threads(&s.threads, &threads)
         });
         let changed_models = same_threads.filter(|s| s.models_json != models_json);
-        // Keep the 60-second refresh through the mixed-worker rollout so old
-        // beta.21 workers (whose freshness window is 3 minutes) do not drop an
-        // idle host's catalog. Once every worker recognizes
-        // PLACEMENT_IDLE_FRESH_REPORT_SECS, idle reports can switch to
-        // HOST_IDLE_REFRESH_SECS (6 hours).
-        let refresh = same_threads.filter(|s| now_unix - s.seen_at >= HOST_SEEN_REFRESH_SECS);
+        // An idle report refreshes only every HOST_IDLE_REFRESH_SECS (6 h),
+        // which a worker without PLACEMENT_IDLE_FRESH_REPORT_SECS (beta.21:
+        // 3 minutes) does not wait for: while the pods roll, one of those may
+        // briefly drop an idle host's catalog. A permanent 60-second refresh
+        // would cost every idle mesh ~200 KB of history an hour instead.
+        let refresh = same_threads.filter(|s| {
+            let every = if s.threads.is_empty() {
+                HOST_IDLE_REFRESH_SECS
+            } else {
+                HOST_SEEN_REFRESH_SECS
+            };
+            now_unix - s.seen_at >= every
+        });
         if same_threads.is_none() || changed_models.is_some() || refresh.is_some() {
             let machine_w = machine.clone();
             let env_id_w = req.environment_id.clone();
@@ -3197,9 +3204,8 @@ struct HostReport {
 /// `seen_at`. Such reports count as fresh for PLACEMENT_FRESH_REPORT_SECS
 /// (3 minutes).
 const HOST_SEEN_REFRESH_SECS: i64 = 60;
-/// How often an unchanged report without running threads will refresh once
-/// every worker recognizes PLACEMENT_IDLE_FRESH_REPORT_SECS.
-#[allow(dead_code)]
+/// How often an unchanged report without running threads refreshes it,
+/// well inside PLACEMENT_IDLE_FRESH_REPORT_SECS.
 const HOST_IDLE_REFRESH_SECS: i64 = 6 * 60 * 60;
 /// Move acknowledgements stored per write transaction: two statements each,
 /// well inside Rocky's 256 statements and its 5-second write timeout.
@@ -3943,37 +3949,31 @@ mod tests {
         assert_ne!(after[0].0, first[0].0);
         assert_eq!(after[0].1, NOW + 70);
 
-        // Nothing runs now: during the mixed-worker rollout, an unchanged
-        // idle report still refreshes seen_at in place every
-        // HOST_SEEN_REFRESH_SECS (60s) so old beta.21 workers don't drop its
-        // catalog after 3 minutes, without rewriting the row id.
-        let at_before_refresh = NOW + 70 + HOST_SEEN_REFRESH_SECS - 1;
-        client
-            .sync_placement("host-a".into(), changed.clone(), at_before_refresh)
-            .await
-            .expect("idle before refresh");
-        assert_eq!(host_rows(&client).await, after, "no refresh before 60s");
-
-        let at = NOW + 70 + HOST_SEEN_REFRESH_SECS;
+        // Nothing runs now: an unchanged idle report writes nothing for
+        // hours (an idle mesh's history stays put), and it still counts,
+        // with its catalog and no load.
+        for at in [NOW + 130, NOW + 70 + 3600, NOW + 70 + 5 * 3600] {
+            client
+                .sync_placement("host-a".into(), changed.clone(), at)
+                .await
+                .expect("idle");
+            assert_eq!(host_rows(&client).await, after, "at +{}", at - NOW);
+            let fresh = client.fresh_hosts(at).await.expect("fresh");
+            assert_eq!(fresh.len(), 1, "at +{}", at - NOW);
+            assert!(
+                client
+                    .running_threads_for_hosts(&fresh)
+                    .await
+                    .expect("running")
+                    .is_empty()
+            );
+        }
+        let at = NOW + 70 + HOST_IDLE_REFRESH_SECS;
         client
             .sync_placement("host-a".into(), changed, at)
             .await
             .expect("idle refresh");
         assert_eq!(host_rows(&client).await, vec![(after[0].0.clone(), at)]);
-        // Even without further reports, an upgraded reader keeps an idle
-        // host's catalog for PLACEMENT_IDLE_FRESH_REPORT_SECS.
-        let fresh = client
-            .fresh_hosts(at + 5 * 3600)
-            .await
-            .expect("fresh while idle");
-        assert_eq!(fresh.len(), 1);
-        assert!(
-            client
-                .running_threads_for_hosts(&fresh)
-                .await
-                .expect("running")
-                .is_empty()
-        );
         assert!(
             client
                 .fresh_hosts(at + PLACEMENT_IDLE_FRESH_REPORT_SECS + 1)
@@ -4474,11 +4474,8 @@ mod tests {
                 last + 1799 - NOW
             );
         }
-        // During the mixed-worker rollout, each 30-minute sync refreshes
-        // seen_at (since 1800s >= HOST_SEEN_REFRESH_SECS) so old beta.21
-        // workers keep the catalog.
         assert!(
-            writes.len() as i64 <= 1 + 24 * 3600 / 1800,
+            writes.len() as i64 <= 1 + 24 * 3600 / HOST_IDLE_REFRESH_SECS,
             "host-a's report was written at {writes:?}"
         );
         // host-a's T3 went away: its catalog counts until its report is
@@ -5322,7 +5319,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_host_refreshes_seen_at_every_60s_during_rollout() {
+    async fn idle_host_refreshes_seen_at_only_every_six_hours() {
         let (_dir, client) = open().await;
         let req = PlacementSyncRequest {
             v: 1,
@@ -5342,48 +5339,25 @@ mod tests {
             threads: vec![],
             moves: vec![],
         };
-        client
-            .sync_placement("host-a".into(), req.clone(), NOW)
-            .await
-            .unwrap();
-        assert_eq!(
+        let seen = async |at: i64| {
+            client
+                .sync_placement("host-a".into(), req.clone(), at)
+                .await
+                .unwrap();
             client
                 .stored_report("host-a")
                 .await
                 .unwrap()
                 .unwrap()
-                .seen_at,
-            NOW
-        );
-
-        // At +59s, no refresh yet.
-        client
-            .sync_placement("host-a".into(), req.clone(), NOW + 59)
-            .await
-            .unwrap();
+                .seen_at
+        };
+        assert_eq!(seen(NOW).await, NOW);
+        // An idle report does not refresh every HOST_SEEN_REFRESH_SECS.
+        assert_eq!(seen(NOW + HOST_SEEN_REFRESH_SECS).await, NOW);
+        assert_eq!(seen(NOW + HOST_IDLE_REFRESH_SECS - 1).await, NOW);
         assert_eq!(
-            client
-                .stored_report("host-a")
-                .await
-                .unwrap()
-                .unwrap()
-                .seen_at,
-            NOW
-        );
-
-        // At +60s, idle host refreshes seen_at so old beta.21 workers keep its catalog.
-        client
-            .sync_placement("host-a".into(), req, NOW + 60)
-            .await
-            .unwrap();
-        assert_eq!(
-            client
-                .stored_report("host-a")
-                .await
-                .unwrap()
-                .unwrap()
-                .seen_at,
-            NOW + 60
+            seen(NOW + HOST_IDLE_REFRESH_SECS).await,
+            NOW + HOST_IDLE_REFRESH_SECS
         );
     }
 }

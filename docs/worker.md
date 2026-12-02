@@ -283,6 +283,21 @@ CA from `/var/run/secrets/kubernetes.io/serviceaccount`, and needs `get`, `creat
 `update` on `leases` in its namespace. `PRISM_LEADER_LEASE` and
 `PRISM_LEADER_NAMESPACE` name the Lease ("Environment").
 
+The leader's generation is the Lease's `spec.leaseTransitions + 1` (the
+worker logs it: `leading as prism-worker-0 (generation N)`). It fences the
+apps' usage snapshot (`placement_usage`, docs/placement.md): a leader never
+overwrites a snapshot from a higher generation. Deleting and recreating
+the Lease starts again at generation 1, so the new leader stops updating
+the snapshot until its generation catches up. Avoid deleting the Lease. If
+it was deleted, set the new Lease's `leaseTransitions` to the old value (or
+to the highest generation in the old leader's logs) or higher. The holder
+uses the new generation from its next renewal, a few seconds later:
+
+```sh
+kubectl -n monitoring get lease prism-worker-leader -o jsonpath='{.spec.leaseTransitions}'
+kubectl -n monitoring patch lease prism-worker-leader --type merge -p '{"spec":{"leaseTransitions":N}}'
+```
+
 ### Mesh leadership
 
 Mesh leadership is controlled by one replicated Rocky setting, `mesh.leader =
@@ -893,8 +908,8 @@ request to the NetBird listener gets 403. `prism publish` rejects the local
 Prism API's own ports as a target.
 
 `GET /traefik` requires the bearer token configured in
-`PRISM_HOST_TRAEFIK_TOKEN(_FILE)` on non-loopback listeners (loopback is always
-allowed; without a token, `GET /traefik` is loopback-only).
+`PRISM_HOST_TRAEFIK_TOKEN(_FILE)` on every listener, loopback included.
+Without a configured token it answers 401 to everyone.
 
 Fleet provides the event key (`PRISM_EVENT_KEY_FILE`) and `/etc/prism/config.json`
 using the same JSON schema as the worker's `/config/config.json`, with URLs

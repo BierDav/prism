@@ -3,9 +3,9 @@
 //!
 //! The worker's machine and device API shares the host's health listeners
 //! (the NetBird address and loopback; a wildcard bind serves `/health`
-//! alone unless `PRISM_HOST_API_WILDCARD=1`). Admin requests must connect
-//! over loopback. Edge Traefik reads the publications at `GET /traefik`
-//! with its token ([`TraefikAccess`]).
+//! alone). Admin requests must connect over loopback. Edge Traefik reads
+//! the publications at `GET /traefik` with its token ([`TraefikAccess`]),
+//! on loopback too.
 
 use crate::config::Config;
 use crate::host::{HealthAnswer, host_health_router};
@@ -96,10 +96,11 @@ pub fn host_state(
         .with_config(Arc::new(cfg))
 }
 
-/// Who may read `GET /traefik` on a host: a loopback connection always;
-/// over NetBird only a request with `Authorization: Bearer <token>`, the
-/// secret in `PRISM_HOST_TRAEFIK_TOKEN(_FILE)` that fleet gives the host
-/// and edge Traefik's HTTP provider (its `headers`). The document names
+/// Who may read `GET /traefik` on a host: only a request with
+/// `Authorization: Bearer <token>`, the secret in
+/// `PRISM_HOST_TRAEFIK_TOKEN(_FILE)` that fleet gives the host and edge
+/// Traefik's HTTP provider (its `headers`), on loopback as over NetBird.
+/// Without the secret the route answers 401 to everyone. The document names
 /// every live publication, its short code and its backend address, so it
 /// is not for anyone who reaches the listener.
 #[derive(Clone, Default)]
