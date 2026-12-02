@@ -23,6 +23,13 @@ class AssistAttachment(
 fun interface ScreenCapture {
     suspend fun capture(): AssistAttachment?
 
+    /**
+     * What of this capture still works once the screen that made it is gone
+     * (the overlay closed while its turn goes on): nothing, unless the
+     * capture needs no screen (PhoneScreenCapture's shell snapshot).
+     */
+    fun withoutScreen(): ScreenCapture = None
+
     companion object {
         /** No capture on this phone (previews, tests). */
         val None = ScreenCapture { null }

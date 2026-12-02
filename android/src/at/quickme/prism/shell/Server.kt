@@ -581,9 +581,13 @@ class Server private constructor() : Binder() {
                 val bitmap = Hidden.captureUnderlyingTask(excludeClass)
                 reply?.writeNoException()
                 if (bitmap != null) {
-                    reply?.writeInt(1)
-                    reply?.let { bitmap.writeToParcel(it, 0) }
-                    bitmap.recycle()
+                    // Recycled however writing it goes (the parcel can be too small and throw).
+                    try {
+                        reply?.writeInt(1)
+                        reply?.let { bitmap.writeToParcel(it, 0) }
+                    } finally {
+                        bitmap.recycle()
+                    }
                 } else {
                     reply?.writeInt(0)
                 }

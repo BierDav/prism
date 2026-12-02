@@ -251,9 +251,9 @@ object Shell {
     }
 
     /**
-     * Captures the topmost task other than [excludeClass] through the uid-2000
-     * shell server (`IWindowManager.snapshotTaskForRecents`), without hiding
-     * any overlay. Returns null without the server or if no snapshot is
+     * Captures the topmost visible app task on the default display other
+     * than [excludeClass] through the uid-2000 shell server
+     * (Hidden.captureUnderlyingTask), without hiding any overlay. Returns null without the server or if no snapshot is
      * available. Blocks: call off the main thread.
      */
     @JvmStatic

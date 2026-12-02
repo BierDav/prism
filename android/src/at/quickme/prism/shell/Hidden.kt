@@ -115,32 +115,58 @@ internal object Hidden {
     }
 
     /**
-     * Captures the topmost task that is not [excludeClass] (e.g. Prism's
-     * assistant overlay) via `IWindowManager.snapshotTaskForRecents`, which
+     * Captures the topmost task under Prism's assistant overlay
+     * ([excludeClass]) via `IWindowManager.snapshotTaskForRecents`, which
      * requires only `READ_FRAME_BUFFER` (held by uid 2000) and renders only
-     * that task's layer — so the overlay stays visible and never appears in
-     * the image. Returns null if no underlying task or snapshot is available.
+     * that task's layer, so the overlay stays visible and never appears in
+     * the image. `getTasks` lists tasks by focus across every display, so
+     * the target is the first that is on the default display, visible, and
+     * an app's or the launcher's (activity type standard, home or undefined:
+     * not recents, the assistant or a dream). Limits: one task's window, so
+     * a translucent activity shows without what is behind it, and in split
+     * screen or freeform only the topmost task is in the image. Null if no
+     * such task or snapshot is available.
      */
     @Suppress("DEPRECATION") // RunningTaskInfo.id
     fun captureUnderlyingTask(excludeClass: String): Bitmap? = try {
-        val tasks = (call(activityManager, "getTasks", 10) as? List<*>)
+        val tasks = (call(activityManager, "getTasks", 32) as? List<*>)
             ?.filterIsInstance<ActivityManager.RunningTaskInfo>()
             .orEmpty()
         val target = tasks.firstOrNull { task ->
             val top = task.topActivity?.className
             val base = task.baseActivity?.className
-            excludeClass.isEmpty() || (top != excludeClass && base != excludeClass)
+            val notPrism = excludeClass.isEmpty() || (top != excludeClass && base != excludeClass)
+            notPrism &&
+                (intField(task, "displayId") ?: DEFAULT_DISPLAY) == DEFAULT_DISPLAY &&
+                boolField(task, "isVisible") != false &&
+                (intField(task, "topActivityType") ?: ACTIVITY_TYPE_UNDEFINED) in CAPTURABLE_TYPES
         }
-        if (target == null) {
-            null
-        } else {
-            val taskId = target.taskId
-            call(windowManager, "snapshotTaskForRecents", taskId) as? Bitmap
-        }
+        target?.let { call(windowManager, "snapshotTaskForRecents", it.taskId) as? Bitmap }
     } catch (e: Throwable) {
         Log.w(TAG, "captureUnderlyingTask", e)
         null
     }
+
+    private const val DEFAULT_DISPLAY = 0
+    // WindowConfiguration.ACTIVITY_TYPE_*: recents (3), assistant (4) and dream (5) are left out.
+    private const val ACTIVITY_TYPE_UNDEFINED = 0
+    private val CAPTURABLE_TYPES = setOf(ACTIVITY_TYPE_UNDEFINED, 1 /* standard */, 2 /* home */)
+
+    /** A hidden field of TaskInfo, or null where this Android has none. */
+    private fun field(o: Any, name: String): Any? = try {
+        var c: Class<*>? = o.javaClass
+        var f: java.lang.reflect.Field? = null
+        while (c != null && f == null) {
+            f = try { c.getDeclaredField(name) } catch (e: NoSuchFieldException) { null }
+            c = c.superclass
+        }
+        f?.apply { isAccessible = true }?.get(o)
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun intField(o: Any, name: String) = field(o, name) as? Int
+    private fun boolField(o: Any, name: String) = field(o, name) as? Boolean
 
     // --- Packages ---
 

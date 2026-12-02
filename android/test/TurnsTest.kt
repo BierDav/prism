@@ -1,6 +1,8 @@
 // Turns (the session's turn queue), on a single thread standing in for the
-// main one: a message sent as a turn ends, or while its conversation
-// changes, a stop with steering queued, and a deleted conversation's queue.
+// main one: a message sent as a turn ends, one of a conversation deleted
+// while it prepares, a steer staying with the conversation it was sent in, a
+// message taken back while it prepares, send order with a slow capture, a
+// stop with steering queued, and whose screen a turn sees.
 
 import at.quickme.prism.assistant.AssistAttachment
 import at.quickme.prism.assistant.Steering
@@ -10,6 +12,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,30 +63,130 @@ class TurnsTest {
     }
 
     @Test
-    fun aMessageWhoseConversationChangedIsItsOwnTurnThere() = runBlocking {
+    fun aMessageOfAConversationDeletedWhileItPreparesRunsNowhere() = runBlocking {
         val log = Log()
         var conversation = "a"
+        val t = turns({ conversation }, log) { }
+        val looking = CompletableDeferred<Unit>()
+        val found = CompletableDeferred<String?>()
+        val sent = launch(Dispatchers.Default) { t.send(Steering("one")) { looking.complete(Unit); found.await() } }
+        looking.await()
+        onMain {
+            // As AssistantSession.dropDeleted: what was sent in it goes, a new conversation begins.
+            t.drop("a")
+            t.stop()
+            conversation = "b"
+        }
+        found.complete(null)
+        withTimeout(5_000) { sent.join() }
+        Thread.sleep(50)
+        assertEquals(emptyList<String>(), log.turns)
+        assertTrue(onMain { t.idle })
+    }
+
+    @Test
+    fun aSteerQueuedInAConversationLeftStaysThere() = runBlocking {
+        // The chat strip shows another chat: another session (its own Turns), this one going on in the background.
+        val log = Log()
         val release = CompletableDeferred<Unit>()
-        val t = turns({ conversation }, log) { turn ->
-            if (turn.conversation == "a") {
-                release.await()
-                synchronized(log) { turn.drain().forEach { log.drained += it.text } }
-            }
+        val a = turns({ "a" }, log) { turn -> if (turn.message.text == "one") release.await() }
+        val b = turns({ "b" }, log) { }
+        val first = launch(Dispatchers.Default) { a.send(Steering("one")) }
+        while (!onMain { a.running }) Thread.yield()
+        val steer = launch(Dispatchers.Default) { a.send(Steering("two")) }
+        Thread.sleep(50) // queued for a's turn, which doesn't look again
+        val other = launch(Dispatchers.Default) { b.send(Steering("three")) }
+        withTimeout(5_000) { other.join() }
+        release.complete(Unit)
+        withTimeout(5_000) { first.join(); steer.join() }
+        assertEquals(listOf("a:one", "b:three", "a:two"), log.turns)
+    }
+
+    @Test
+    fun aMessageIsNeverMovedToTheConversationNow() = runBlocking {
+        val log = Log()
+        var conversation = "a"
+        val t = turns({ conversation }, log) { }
+        val looking = CompletableDeferred<Unit>()
+        val found = CompletableDeferred<String?>()
+        val sent = launch(Dispatchers.Default) { t.send(Steering("one")) { looking.complete(Unit); found.await() } }
+        looking.await()
+        // The conversation changed without its messages dropped (never in the app): not rerouted.
+        onMain { conversation = "b" }
+        found.complete(null)
+        withTimeout(5_000) { sent.join() }
+        assertEquals(emptyList<String>(), log.turns)
+    }
+
+    @Test
+    fun aMessageCancelledWhilePreparingNeverStarts() = runBlocking {
+        // The watch's Stop, or a newer ask, during the lookup: no turn runs yet.
+        val log = Log()
+        val t = turns({ "a" }, log) { }
+        val looking = CompletableDeferred<Unit>()
+        val found = CompletableDeferred<String?>()
+        val sent = onMain { t.post(Steering("one"), lookup = { looking.complete(Unit); found.await() }) }
+        looking.await()
+        onMain { sent.cancel() }
+        found.complete("late")
+        withTimeout(5_000) { sent.join() }
+        Thread.sleep(50)
+        assertEquals(emptyList<String>(), log.turns)
+        assertTrue(onMain { t.idle })
+    }
+
+    @Test
+    fun cancellingATakenMessageStopsItsTurn() = runBlocking {
+        val log = Log()
+        val t = turns({ "a" }, log) { awaitCancellation() }
+        val sent = onMain { t.post(Steering("one")) }
+        while (!onMain { t.running }) Thread.yield()
+        onMain { sent.cancel() }
+        withTimeout(5_000) { sent.join() }
+        assertFalse(onMain { t.running })
+    }
+
+    @Test
+    fun messagesStartInSendOrderWhenTheFirstCaptureIsSlow() = runBlocking {
+        val log = Log()
+        val t = turns({ "a" }, log) { turn -> synchronized(log) { turn.drain().forEach { log.drained += it.text } } }
+        val capturing = CompletableDeferred<Unit>()
+        val shot = CompletableDeferred<AssistAttachment?>()
+        val first = launch(Dispatchers.Default) { t.send(Steering("one"), capture = { capturing.complete(Unit); shot.await() }) }
+        capturing.await()
+        val second = launch(Dispatchers.Default) { t.send(Steering("two")) }
+        Thread.sleep(50) // two is ready; one still captures
+        assertEquals(emptyList<String>(), synchronized(log) { log.turns.toList() })
+        shot.complete(null)
+        withTimeout(5_000) { first.join(); second.join() }
+        assertEquals(listOf("a:one"), log.turns)
+        assertEquals(listOf("two"), log.drained)
+    }
+
+    @Test
+    fun twoMessagesSentDuringATurnThatEndsMeanwhileStartOneTurnInOrder() = runBlocking {
+        val log = Log()
+        val release = CompletableDeferred<Unit>()
+        val t = turns({ "a" }, log) { turn ->
+            if (turn.message.text == "one") release.await()
+            else synchronized(log) { turn.drain().forEach { log.drained += it.text } }
         }
         val first = launch(Dispatchers.Default) { t.send(Steering("one")) }
         while (!onMain { t.running }) Thread.yield()
-        val looking = CompletableDeferred<Unit>()
-        val found = CompletableDeferred<String?>()
-        val second = launch(Dispatchers.Default) { t.send(Steering("two")) { looking.complete(Unit); found.await() } }
-        looking.await()
-        // The owner starts a new conversation while the old turn still runs.
-        onMain { conversation = "b" }
-        found.complete(null)
-        Thread.sleep(50) // decided: queued, not a steer of the old turn
+        val capturing = CompletableDeferred<Unit>()
+        val shot = CompletableDeferred<AssistAttachment?>()
+        val second = launch(Dispatchers.Default) { t.send(Steering("two"), capture = { capturing.complete(Unit); shot.await() }) }
+        capturing.await()
+        val third = launch(Dispatchers.Default) { t.send(Steering("three")) }
+        Thread.sleep(50) // three is ready behind two
         release.complete(Unit)
-        withTimeout(5_000) { first.join(); second.join() }
-        assertEquals(listOf("a:one", "b:two"), log.turns)
-        assertEquals(emptyList<String>(), log.drained)
+        withTimeout(5_000) { first.join() }
+        Thread.sleep(50) // one ended: nothing starts while two still captures
+        assertEquals(listOf("a:one"), synchronized(log) { log.turns.toList() })
+        shot.complete(null)
+        withTimeout(5_000) { second.join(); third.join() }
+        assertEquals(listOf("a:one", "a:two"), log.turns)
+        assertEquals(listOf("three"), log.drained)
     }
 
     @Test
@@ -118,7 +221,7 @@ class TurnsTest {
         Thread.sleep(50) // queued
         onMain {
             // As AssistantSession.dropDeleted: the queue goes, the turn stops, a new conversation begins.
-            t.drop()
+            t.drop("a")
             t.stop()
             conversation = "b"
         }
@@ -202,6 +305,52 @@ class TurnsTest {
             t.send(Steering("waiter"), background = true, capture = { captures++; AssistAttachment(byteArrayOf(1), "image/png", "s.png") })
         }
         assertEquals(0, captures)
+        assertNull(seen)
+    }
+
+    @Test
+    fun aBackgroundTurnTakesNoScreenshotFromASteer() = runBlocking {
+        val log = Log()
+        val gate = CompletableDeferred<Unit>()
+        var seen: AssistAttachment? = AssistAttachment(byteArrayOf(9), "image/png", "unexpected.png")
+        val t = turns({ "a" }, log) { turn ->
+            gate.await()
+            turn.drain()
+            seen = turn.takeScreenshot()
+        }
+        val waiter = launch(Dispatchers.Default) { t.send(Steering("waiter"), background = true) }
+        while (!onMain { t.running }) Thread.yield()
+        val steer = launch(Dispatchers.Default) { t.send(Steering("look"), capture = { AssistAttachment(byteArrayOf(1), "image/png", "s.png") }) }
+        Thread.sleep(50)
+        gate.complete(Unit)
+        withTimeout(5_000) { waiter.join(); steer.join() }
+        assertNull(seen)
+    }
+
+    @Test
+    fun theLatestMessagesScreenReplacesAnOlderOneEvenWhenItHasNone() = runBlocking {
+        val log = Log()
+        val shot = AssistAttachment(byteArrayOf(1), "image/png", "screen-1.png")
+        val gates = listOf(CompletableDeferred<Unit>(), CompletableDeferred<Unit>())
+        var seen: AssistAttachment? = shot
+        val t = turns({ "a" }, log) { turn ->
+            turn.takeScreenshot()
+            gates[0].await()
+            turn.drain() // two, with a screen
+            gates[1].await()
+            turn.drain() // three, without one
+            seen = turn.takeScreenshot()
+        }
+        val first = launch(Dispatchers.Default) { t.send(Steering("one")) }
+        while (!onMain { t.running }) Thread.yield()
+        val second = launch(Dispatchers.Default) { t.send(Steering("two"), capture = { shot }) }
+        Thread.sleep(50)
+        gates[0].complete(Unit)
+        Thread.sleep(50)
+        val third = launch(Dispatchers.Default) { t.send(Steering("three"), capture = { null }) }
+        Thread.sleep(50)
+        gates[1].complete(Unit)
+        withTimeout(5_000) { first.join(); second.join(); third.join() }
         assertNull(seen)
     }
 }

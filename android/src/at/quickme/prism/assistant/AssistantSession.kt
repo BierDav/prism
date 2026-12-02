@@ -82,7 +82,12 @@ class AssistantSession(
     /** The renderer of this conversation's surfaces, shared by the screens showing it (a form's unsent values stay). */
     val surfaces by lazy { SurfaceHost(app) }
     private val memory = AssistantMemory(app)
-    /** The screen the phone's tools act from, and how they see the screen ([attach]). */
+    /**
+     * The screen the phone's tools act from, and how they see the screen
+     * ([attach]); once no screen uses the session, what of the capture works
+     * without one ([ScreenCapture.withoutScreen]), so a turn going on after
+     * the overlay closed still sees the screen.
+     */
     private var context: Context = context
     private var capture: ScreenCapture = capture
     private var attached = 0
@@ -181,10 +186,25 @@ class AssistantSession(
      * cancelling it when the caller's scope ends. If a turn is already
      * running, the message steers it (Turns), or starts the next turn if
      * that one ends first; this returns once the turn that took it ended.
+     * The message belongs to this conversation from the moment it is sent:
+     * deleted or cleared meanwhile, it runs nowhere.
      * [background]: a met wait continues the conversation (Waiter), with no screen.
      */
     suspend fun send(text: String, attachments: List<AssistAttachment> = emptyList(), shown: String? = null, background: Boolean = false) =
         send(text, attachments, shown, background, tap = null)
+
+    /**
+     * [send] without the wait, on the main thread: the message's handle, to
+     * wait for its turn ([Turns.Sent.join]) or take it back
+     * ([Turns.Sent.cancel]: still preparing or queued, it never starts;
+     * taken, its turn stops). The watch's ask, which its Stop or a newer ask
+     * replaces.
+     */
+    fun post(text: String): Turns.Sent = turns.post(
+        Steering(text),
+        capture = { capture.capture() },
+        lookup = { PhoneIndex.found(app, text) },
+    )
 
     /**
      * [send], for a turn the owner's [tap] on a surface started ([act]): only
@@ -220,7 +240,9 @@ class AssistantSession(
             return
         }
         val note = notes.take()
-        // The screen at send time for the first screenshot after each message; a live capture after that.
+        // The screen at send time for the first screenshot after each message;
+        // a live capture after that, through the session's capture as it is
+        // then (the overlay's, or once it closed, the shell snapshot alone).
         val harness = harness(model, t.background, t.tap, ScreenCapture { t.takeScreenshot() ?: if (t.background) null else capture.capture() })
         try {
             val result = harness.run(
@@ -499,7 +521,8 @@ class AssistantSession(
     fun clear() {
         store(now = true)
         val old = conversationId
-        turns.drop()
+        // What was sent in it and hasn't run yet goes with it.
+        turns.drop(old)
         transcript = Transcript()
         history = emptyList()
         notes.clear()
@@ -510,12 +533,17 @@ class AssistantSession(
         hold(old)
     }
 
-    /** Continues stored conversation [s] (the history screen opened it). */
+    /**
+     * Continues stored conversation [s] (the history screen opened it), in
+     * a session with nothing of its own going on (a new one, in practice):
+     * never while a turn runs or a message waits, which belong to the
+     * conversation they were sent in.
+     */
     fun open(s: ConversationSnapshot) {
-        if (running) return
+        if (!turns.idle) return
         store(now = true)
         val old = conversationId
-        turns.drop()
+        turns.drop(old)
         conversationId = s.id
         createdAt = s.createdAt
         activeAt = s.updatedAt.takeIf { it > 0 } ?: activeAt
@@ -536,22 +564,28 @@ class AssistantSession(
         attached++
     }
 
-    /** The screen is gone; once no screen uses it, the tools act from the app. */
+    /**
+     * The screen is gone; once no screen uses it, the tools act from the app
+     * and see the screen through what of its capture needs no screen.
+     */
     fun detach() {
         attached = (attached - 1).coerceAtLeast(0)
         if (attached > 0) return
         context = app
-        capture = ScreenCapture.None
+        capture = capture.withoutScreen()
         onHandoff = { _, _ -> }
         followed = { null }
     }
 
-    /** This conversation was deleted: its turn stops and nothing of it is kept; a new one begins. */
+    /**
+     * This conversation was deleted: its turn stops, what was sent in it and
+     * hasn't run (preparing too) goes, nothing of it is kept; a new one begins.
+     */
     private fun dropDeleted() {
-        turns.drop()
+        val old = conversationId
+        turns.drop(old)
         storing?.cancel()
         turns.stop()
-        val old = conversationId
         ChatLabeler.forget(app, old)
         transcript = Transcript()
         history = emptyList()
@@ -568,7 +602,7 @@ class AssistantSession(
         if (old != null && live[old] === this) live.remove(old)
         live[conversationId] = this
         // Sessions no screen uses and that don't run make way, the oldest first.
-        val idle = live.entries.filter { (_, s) -> s.attached == 0 && !s.running && s !== this }
+        val idle = live.entries.filter { (_, s) -> s.attached == 0 && s.turns.idle && s !== this }
         idle.take((live.size - LIVE_SESSIONS).coerceAtLeast(0)).forEach { live.remove(it.key) }
         liveChanged.intValue++
     }

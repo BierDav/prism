@@ -254,7 +254,7 @@ class AssistActivity : ComponentActivity() {
     private var awaitingResult = false
 
     /** The screen under the overlay, for "Screen" and the harness's screenshots. */
-    private val capture = PhoneScreenCapture(AssistActivity::class.java.name) { session?.screenshot }
+    private val capture = PhoneScreenCapture(AssistActivity::class.java.name, { session?.screenshot }, { session?.screenshotAt ?: 0L })
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val active = PrismAssistantSession.current
@@ -743,12 +743,12 @@ private fun Assist(
             starting = AssistantRequest(card.requestId, AUTO, AgentProfile.model(context, card.profile.ifEmpty { null }), card.project, card.request)
             return@LaunchedEffect
         }
-        val (id, request, project) = memory.starting() ?: return@LaunchedEffect
+        val (id, request, project, spoken) = memory.starting() ?: return@LaunchedEffect
         if (!session.configured) {
             agentId = null
             agentTitle = request
             pending.add(request)
-            starting = AssistantRequest(id, AUTO, AgentProfile.model(context), project, request)
+            starting = AssistantRequest(id, AUTO, AgentProfile.model(context), project, request, spoken = spoken)
         }
     }
 
@@ -776,9 +776,11 @@ private fun Assist(
                     starting = null
                     memory.started()
                     handoffEntry?.let { session.failedStart(it, e.message.orEmpty()) }
-                    // A new send gets a new request ID; the prompt comes back to edit.
+                    // A new send gets a new request ID; a typed prompt comes
+                    // back to edit. A spoken one never: voice doesn't write
+                    // into the composer or its draft.
                     previous = null
-                    if (handoffEntry == null && text.isEmpty()) text = request.text
+                    if (handoffEntry == null && text.isEmpty() && !request.spoken) text = request.text
                     activity = null
                     sendError = e.message
                     return@LaunchedEffect
@@ -1011,8 +1013,10 @@ private fun Assist(
         if (spoken != null) voice.earcons.thinking()
         agentId?.let { return reply(it, request, files, spoken = spoken != null) }
         val model = AgentProfile.model(context)
-        val payload = previous?.takeIf { it.target == AUTO && it.text == request && it.model == model && it.attachments == files }
-            ?: AssistantRequest(PrismClient.requestId(), AUTO, model, AUTO, request, files)
+        val payload = (
+            previous?.takeIf { it.target == AUTO && it.text == request && it.model == model && it.attachments == files }
+                ?: AssistantRequest(PrismClient.requestId(), AUTO, model, AUTO, request, files)
+            ).copy(spoken = spoken != null)
         previous = payload
         sending = true
         sendError = null
@@ -1039,7 +1043,7 @@ private fun Assist(
                 agentTitle = request.ifEmpty { payload.attachments.firstOrNull()?.name.orEmpty() }
                 if (agent.id.isNotEmpty()) follow(agent) else {
                     activity = AgentActivity(agent)
-                    memory.starting(payload.id, payload.text, payload.project)
+                    memory.starting(payload.id, payload.text, payload.project, payload.spoken)
                     starting = payload
                 }
             } catch (e: PrismError) {
@@ -1084,7 +1088,8 @@ private fun Assist(
     }
 
     // Gemini listens as soon as it opens: its mic pulses until speech begins.
-    // Not over a kept draft (what it heard would replace and send it), and
+    // Not over a kept draft (the owner was typing; what is heard would go
+    // out on its own, the draft staying), and
     // only with the microphone already allowed (no prompt on every open).
     // Opened by a hold on Pixel Buds, which chimed for the mic themselves:
     // if nothing is said, the overlay goes, as Gemini does on headphones.
@@ -1761,6 +1766,8 @@ private data class AssistantRequest(
     val project: String,
     val text: String,
     val attachments: List<AssistAttachment> = emptyList(),
+    /** Said, not typed: it never goes into the composer (a failed start leaves the field as it is). */
+    val spoken: Boolean = false,
 )
 
 /**
@@ -1840,20 +1847,22 @@ internal class AssistMemory(context: Context) {
         prefs.edit().remove(CONVERSATION).remove(CONVERSATION_AT).remove(STARTING).apply()
     }
 
-    /** A direct start the leader hadn't run yet when the overlay closed: its request ID, text and project. */
-    fun starting(): Triple<String, String, String>? {
+    /** A direct start the leader hadn't run yet when the overlay closed: its request ID, text and project, and whether it was spoken. */
+    data class Starting(val id: String, val text: String, val project: String, val spoken: Boolean)
+
+    fun starting(): Starting? {
         if (System.currentTimeMillis() - prefs.getLong(CONVERSATION_AT, 0L) > RESUME_MS) return null
         return try {
             val o = JSONObject(prefs.getString(STARTING, null) ?: return null)
-            Triple(o.getString("id"), o.getString("text"), o.getString("project"))
+            Starting(o.getString("id"), o.getString("text"), o.getString("project"), o.optBoolean("spoken", false))
         } catch (_: org.json.JSONException) {
             null
         }
     }
 
-    fun starting(id: String, text: String, project: String) {
+    fun starting(id: String, text: String, project: String, spoken: Boolean) {
         prefs.edit()
-            .putString(STARTING, JSONObject().put("id", id).put("text", text).put("project", project).toString())
+            .putString(STARTING, JSONObject().put("id", id).put("text", text).put("project", project).put("spoken", spoken).toString())
             .remove(CONVERSATION)
             .putLong(CONVERSATION_AT, System.currentTimeMillis())
             .apply()
@@ -2385,16 +2394,24 @@ private fun Composer(
                             if (it.isFocused && voice?.active == true) voice.cancel()
                         },
                     decorationBox = { inner ->
-                        Box(contentAlignment = Alignment.CenterStart) {
-                            if (text.isEmpty()) {
-                                val hint = when {
-                                    voiceActive && voice.heard.isNotBlank() -> voice.heard
-                                    voiceActive -> "Listening…"
-                                    else -> placeholder
-                                }
-                                Text(hint, style = textStyle, color = androidx.compose.ui.graphics.lerp(colors.onSurface, colors.onSurfaceVariant, morph), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val hintColor = androidx.compose.ui.graphics.lerp(colors.onSurface, colors.onSurfaceVariant, morph)
+                        Column {
+                            // Listening over a typed draft: what is heard shows
+                            // above it, and goes out on its own; the draft stays.
+                            if (voiceActive && text.isNotEmpty()) {
+                                Text(voice.heard.ifBlank { "Listening…" }, style = textStyle, color = hintColor, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
-                            inner()
+                            Box(contentAlignment = Alignment.CenterStart) {
+                                if (text.isEmpty()) {
+                                    val hint = when {
+                                        voiceActive && voice.heard.isNotBlank() -> voice.heard
+                                        voiceActive -> "Listening…"
+                                        else -> placeholder
+                                    }
+                                    Text(hint, style = textStyle, color = hintColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                inner()
+                            }
                         }
                     },
                 )
