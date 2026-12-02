@@ -828,7 +828,10 @@ are the only HTTP calls the phone makes to Prism.
 **Publishers** are the machines listed in `android_publishers` in the
 workers' config. They authenticate with their machine event token (`prism token
 <machine>`, the one `prism run` uses), sent as a bearer token to this API.
-fleet's `prism-android-publish` on david-mm is the publisher.
+`github-actions` publishes the APKs: CI (`.github/workflows/android.yaml`)
+builds, signs and uploads them on every push to `main`, with that machine's
+token in the GitHub environment `android-release`. fleet uploads the phone's
+settings (`android-publish --settings-only`).
 
 ### Releases
 

@@ -1,7 +1,8 @@
 # Prism: the `prism` CLI (cli/), the worker (worker/, the server), the Mac
 # app (macos/) and the Android app (android/). fleet installs
 # packages.<system>.prism on every host it manages, builds lib.macosApp on the
-# Macs, runs android-publish on david-mm and phone-enroll on david-mb;
+# Macs, uploads the phone's settings with android-publish --settings-only and
+# runs phone-enroll on david-mb (CI publishes the APK itself);
 # fleet-prism bumps its pin automatically when main changes. The worker runs
 # from its container image (CI), which also carries `prism` for the owner's
 # admin commands.
@@ -141,8 +142,9 @@
           # app's build downloads them (android/default.nix: prebuilts).
           android-prebuilts = (android system).prebuilts;
           netbird-android = (android system).netbird;
-          # What fleet runs on the Macs: publish.py (david-mm) and enroll.py
-          # (david-mb), with the APK CI built (android/default.nix).
+          # What fleet runs: publish.py (the phone's settings,
+          # --settings-only) and enroll.py (david-mb), with the APK CI built
+          # (android/default.nix).
           android-publish = (android system).android-publish;
           phone-enroll = (android system).phone-enroll;
           # rocky-prism for the apps (rocky-prism-ffi): the host's library

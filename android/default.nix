@@ -9,11 +9,15 @@
 #   module.yaml's android-natives `prebuilts` names. Publish it as a release
 #   asset and put its SHA-256 there when either changes.
 #
-# - `android-publish` and `phone-enroll`: publish.py and enroll.py, which
-#   fleet runs on david-mm and david-mb, with the APK CI built: the
-#   `android-latest` release (.github/workflows/android.yaml), checked
-#   against its published SHA-256. They take the latest one, not the pinned
-#   commit's: publish.py publishes only a newer version than the server's.
+# - `android-publish` and `phone-enroll`: publish.py and enroll.py, with
+#   the APK CI built: the `android-latest` release
+#   (.github/workflows/android.yaml), checked against its published
+#   SHA-256. They take the latest one, not the pinned commit's: publish.py
+#   publishes only a newer version than the server's. CI itself signs and
+#   publishes every push to main (publish.py --dist); fleet uploads the
+#   phone's settings with `android-publish --settings-only --device NAME
+#   --setting… --setting-file…`, which needs no release key and ignores
+#   --release. phone-enroll (david-mb) installs from the release.
 #
 # `pkgs` must allow the Android SDK's licence (android_sdk.accept_license).
 { pkgs }:
@@ -67,8 +71,9 @@ in
 {
   inherit netbird shellStarter prebuilts;
 
-  # Signs the APK and uploads it to the Prism server, which the phone updates
-  # itself from (publish.py); fleet runs it after each deploy.
+  # Signs the APKs and uploads them to the Prism server, which the phone
+  # updates itself from, or with --settings-only uploads only a device's
+  # settings (publish.py).
   android-publish = pkgs.writeShellApplication {
     name = "android-publish";
     runtimeInputs = [ jdk ];

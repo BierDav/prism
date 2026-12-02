@@ -23,7 +23,7 @@ workers behind them and the `prism` CLI machines report with.
 | `project.yaml`, `kotlin`, `libs.versions.toml`, `build-plugins/` | The Kotlin Toolchain's project (`./kotlin`, its wrapper; no Gradle): the apps' modules, their libraries, and the plugins that build the Rust code the apps need with cargo as part of their builds (`uniffi`: rocky-prism-ffi's bindings and host library for shared/; `android-natives`: the Android libraries) |
 | `android/shizuku/` | Shell access (uid 2000) on Android: Prism's own shell server, started by the cluster over adb, which also serves apps built on Shizuku's API (v13) as Shizuku would, with Prism asking the owner per app; the native starter and the contract with the cluster; derived from Shizuku (Apache-2.0) and Shizuku-API (MIT), notices in `android/shizuku/NOTICE`; `android/shizuku/README.md` |
 | `android/netbird/` | NetBird's client library (github.com/netbirdio/netbird v0.83.1, `client/android`, BSD-3-Clause; notice in `android/netbird/NOTICE`, also in the APK), built with gobind and the NDK; the app joins the owner's NetBird network itself (`netbird/NetbirdVpn.kt`, a VpnService), enrolled once by the setting `netbird_setup_key`, which only enrollment over USB writes; it routes the NetBird peers, the resources (networks and domains) switched on on the Phone tab's "Resources" page (none by default), and everything through an exit node if one is picked there (`Client.networks()` / `selectRoute` / `deselectRoute`, kept in the app's preferences and applied again on every connect and route change) |
-| `android/publish.py` | Signs the APK and uploads it and the phone's settings to the Prism workers, where the phone updates itself from; builds the release APK first (`android/build.py`) unless given one (fleet runs it on david-mm) |
+| `android/publish.py` | Signs the APKs and uploads them to the Prism workers, where the phone updates itself from (CI, on every push to `main`: `.github/workflows/android.yaml`), and uploads the phone's settings (`--settings-only`, fleet); builds the release APK first (`android/build.py`) unless given one |
 | `android/enroll.py` | Enrolls the phone over USB: installs Prism, makes it the Device Owner, writes its settings (fleet's `prism-phone-enroll` on david-mb; `docs/android-enrollment.md`) |
 | `flake.nix` | `packages.<system>.prism` (the CLI, also `default`), `prism-worker`, `android-prebuilts` and `netbird-android` (the app's prebuilt native code), `prism-shared-framework` and `prism-macos-app` (Apple Silicon); `lib.macosApp`; checks |
 
@@ -46,8 +46,11 @@ working while the cluster is down, with no central service in between.
 
 [fleet](https://gitea.quickme.at/david-cluster-1/fleet) deploys the CLI
 (trait `prism-client`) and the Mac app (trait `prism`) from this repository,
-pinned by commit (`prism` in its `flake.nix`). It also publishes the Android
-app to the Prism workers (`android-publish`) and enrolls the phone (`phone-enroll`).
+pinned by commit (`prism` in its `flake.nix`). It also uploads the phone's
+settings to the Prism workers (`android-publish --settings-only`) and enrolls
+the phone (`phone-enroll`). The Android app itself doesn't go through fleet:
+CI builds, signs and publishes it on every push to `main`
+(`.github/workflows/android.yaml`).
 When `main` changes `cli/`, `macos/`, `shared/`, `android/`, the cargo
 workspace or `flake.*`, the
 `fleet-prism` CronJob in `selfhosted-platform` bumps that pin automatically
@@ -716,8 +719,7 @@ builds (the CLI, the apps, `shared/`, the cargo workspace, `flake.*`;
 skipping `deploy/`-only image-pin commits), runs `fleet`'s Nix checks and
 host evaluations, and pushes the updated `prism` input to `fleet`'s `main`.
 Every managed host then pulls and deploys `fleet` on its own schedule
-(`nixos-cluster-deploy` on NixOS, `fleet-deploy` on Macs, which also triggers
-`prism-android-publish` on `david-mm`).
+(`nixos-cluster-deploy` on NixOS, `fleet-deploy` on Macs).
 
 ### Development
 

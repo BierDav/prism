@@ -946,7 +946,7 @@ reachable from the dev hosts:
     "auth_url": "http://100.64.x.x:4180",
     "sign_in_url": "https://auth.quickme.at/"
   },
-  "android_publishers": ["david-mm-linz"],
+  "android_publishers": ["github-actions", "david-mm-linz"],
   "devices": { "phone": { "key": "ssh-ed25519 ..." } },
   "metrics_url": "https://clickhouse.quickme.at",
   "metrics_user": "prism",
