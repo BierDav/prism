@@ -114,7 +114,7 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                         return@launch
                     }
                     controller = ctrl
-                    ctrl.setDelegate(object : SessionVerificationControllerDelegate {
+                    val delegate = object : SessionVerificationControllerDelegate {
                         override fun didReceiveVerificationRequest(details: SessionVerificationRequestDetails) = Unit
 
                         override fun didAcceptVerificationRequest() {
@@ -187,7 +187,15 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                                 if (!closed) _state.value = PairingState.Verified(backupEnabled)
                             }
                         }
-                    })
+                    }
+                    synchronized(pairingLock) {
+                        if (closed) {
+                            ctrl.close()
+                            return@launch
+                        }
+                        activePairing = this@DevicePairing
+                        ctrl.setDelegate(delegate)
+                    }
                     if (closed || handle.isFinished()) {
                         if (!closed) {
                             stopSync()
@@ -195,8 +203,6 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                         }
                         return@launch
                     }
-                    _state.value = PairingState.WaitingForDevice
-                    ctrl.requestDeviceVerification()
                     scope.launch(Dispatchers.IO) {
                         while (!closed && syncHandle === handle) {
                             if (handle.isFinished()) {
@@ -209,6 +215,8 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                             delay(500)
                         }
                     }
+                    _state.compareAndSet(PairingState.Starting, PairingState.WaitingForDevice)
+                    ctrl.requestDeviceVerification()
                 } catch (e: CancellationException) {
                     if (!closed) close()
                     throw e
@@ -268,9 +276,11 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
             stopSync()
             val ctrl = controller
             controller = null
-            if (activePairing === this) {
-                activePairing = null
-                runCatching { ctrl?.setDelegate(null) }
+            synchronized(pairingLock) {
+                if (activePairing === this) {
+                    activePairing = null
+                    runCatching { ctrl?.setDelegate(null) }
+                }
             }
             runCatching { ctrl?.close() }
             client = null
@@ -474,7 +484,7 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
     companion object {
         private val lock = Mutex()
         private var active: OpenDevice? = null
-        @Volatile
+        private val pairingLock = Any()
         private var activePairing: DevicePairing? = null
 
         private fun store(app: Context, deviceId: String) = File(app.noBackupFilesDir, "matrix-crypto/$deviceId")
