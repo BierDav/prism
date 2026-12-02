@@ -87,8 +87,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -950,13 +954,13 @@ private fun Assist(
     }
 
     /** A follow-up into the agent's thread, with [files] attached. */
-    fun reply(id: String, request: String, files: List<AssistAttachment>) {
+    fun reply(id: String, request: String, files: List<AssistAttachment>, spoken: Boolean = false) {
         val payload = previous?.takeIf { it.text == request && it.target == id && it.attachments == files }
             ?: AssistantRequest(PrismClient.requestId(), id, null, "", request, files)
         previous = payload
         sending = true
         sendError = null
-        keyboard?.hide()
+        if (!spoken) keyboard?.hide()
         view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
         scope.launch {
             try {
@@ -965,7 +969,7 @@ private fun Assist(
                     return@launch
                 }
                 if (request.isNotEmpty()) pending.add(request)
-                text = ""
+                if (!spoken) text = ""
                 // The attachments go with payload; the harness takes them.
                 val agent = PrismApi.call(context) { sendToAgent(id, payload.text, payload.id) }
                 activity = activity?.copy(agent = agent) ?: AgentActivity(agent)
@@ -974,7 +978,7 @@ private fun Assist(
                 refresh++
             } catch (e: PrismError) {
                 if (request.isNotEmpty()) pending.remove(request)
-                text = request
+                if (!spoken) text = request
                 sendError = e.message
             } finally {
                 sending = false
@@ -1024,14 +1028,14 @@ private fun Assist(
         if (sending || reading > 0 || starting != null || leaving) return
         menuOpen = false
         if (spoken != null) voice.earcons.thinking()
-        agentId?.let { return reply(it, request, files) }
+        agentId?.let { return reply(it, request, files, spoken = spoken != null) }
         val model = AgentProfile.model(context)
         val payload = previous?.takeIf { it.target == AUTO && it.text == request && it.model == model && it.attachments == files }
             ?: AssistantRequest(PrismClient.requestId(), AUTO, model, AUTO, request, files)
         previous = payload
         sending = true
         sendError = null
-        keyboard?.hide()
+        if (spoken == null) keyboard?.hide()
         view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
         scope.launch {
             try {
@@ -1043,8 +1047,10 @@ private fun Assist(
                     startAgent("do", payload.target, payload.text, payload.id, payload.model, payload.project)
                 }
                 PrismPush.changed()
-                memory.clearDraft()
-                text = ""
+                if (spoken == null) {
+                    memory.clearDraft()
+                    text = ""
+                }
                 attached.removeAll { it.attachment in payload.attachments }
                 // The overlay stays and follows the agent.
                 pending.clear()
@@ -2385,6 +2391,13 @@ private fun Composer(
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = { onSend() }),
                     modifier = Modifier.then(parts.field).heightIn(max = 210.dp).padding(vertical = 12.dp)
+                        .pointerInput(voice) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                // Tapping the field even when already focused cancels listening and drops what was heard.
+                                if (voice?.active == true) voice.cancel()
+                            }
+                        }
                         .focusRequester(focus).onFocusChanged {
                             focused = it.isFocused
                             // Typing instead of speaking: cancel listening and drop what was heard.
