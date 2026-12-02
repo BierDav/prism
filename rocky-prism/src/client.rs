@@ -975,7 +975,7 @@ impl PrismClient {
         usage: &UsageByAccount,
         fresh_report: bool,
     ) -> Result<PlacementSyncResponse, PrismError> {
-        // 2. Load fresh reports (< 3m) for fleet-wide running counts and optionId fallbacks.
+        // 2. Load fresh reports (< PLACEMENT_FRESH_REPORT_SECS, 15 minutes) for fleet-wide running counts and optionId fallbacks.
         let fresh_since = now_unix - PLACEMENT_FRESH_REPORT_SECS;
         let fresh_hosts = self.hosts_since(fresh_since).await?;
         let fresh_threads = self.running_threads_for_hosts(&fresh_hosts).await?;
@@ -2564,7 +2564,14 @@ impl PrismClient {
 
     /// Removes acknowledged `instructions` and `move_acks` older than `before`,
     /// writing nothing when there is nothing to prune.
+    ///
+    /// A move's state comes from its acknowledgements as well as its
+    /// `instructions` row, and rows acknowledged before `done_at` existed (or
+    /// whose done update was lost) still have `done_at IS NULL`. Those are first
+    /// marked done from their latest acknowledgement, so dropping an old
+    /// acknowledgement never turns an answered move back into an open one.
     pub async fn prune_done_instructions(&self, before: i64) -> Result<(), PrismError> {
+        self.backfill_acked_instructions().await?;
         let mut rows = self
             .db
             .query(
@@ -2609,9 +2616,71 @@ impl PrismClient {
         Ok(())
     }
 
+    /// Marks every acknowledged move whose `instructions` row still has
+    /// `done_at IS NULL` done, with the state and time of its latest
+    /// acknowledgement. Writes nothing when no such row exists.
+    async fn backfill_acked_instructions(&self) -> Result<(), PrismError> {
+        let mut rows = self
+            .db
+            .query(
+                "SELECT instruction_id, host FROM instructions WHERE kind = 'move' AND done_at IS NULL",
+                params![],
+            )
+            .await
+            .map_err(storage_err)?;
+        let mut pending: BTreeSet<(String, String)> = BTreeSet::new();
+        while let Some(row) = rows.next().await.map_err(storage_err)? {
+            pending.insert((
+                row.get::<String>("host").map_err(storage_err)?,
+                row.get::<String>("instruction_id").map_err(storage_err)?,
+            ));
+        }
+        drop(rows);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let acks = self.latest_move_acks().await?;
+        let backfill: Vec<(String, String, String, i64)> = pending
+            .into_iter()
+            .filter_map(|key| {
+                let (state, at) = acks.get(&key)?.clone();
+                Some((key.0, key.1, state, at))
+            })
+            .collect();
+        for chunk in backfill.chunks(MOVE_ACKS_PER_WRITE) {
+            let chunk = chunk.to_vec();
+            self.db
+                .write(async move |tx| {
+                    for (host, id, state, at) in chunk {
+                        tx.execute(
+                            "UPDATE instructions SET state = ?, done_at = ? WHERE instruction_id = ? AND host = ? AND done_at IS NULL",
+                            params![state, at, id, host],
+                        )
+                        .await?;
+                    }
+                    Ok::<_, PrismError>(())
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Returns the acknowledged state per (host, move id): the latest by time,
     /// ties broken by the larger Rocky id.
     async fn move_ack_states(&self) -> Result<BTreeMap<(String, String), String>, PrismError> {
+        Ok(self
+            .latest_move_acks()
+            .await?
+            .into_iter()
+            .map(|(k, (state, _))| (k, state))
+            .collect())
+    }
+
+    /// Returns the latest acknowledgement per (host, move id) as (state, at):
+    /// the latest by time, ties broken by the larger Rocky id.
+    async fn latest_move_acks(
+        &self,
+    ) -> Result<BTreeMap<(String, String), (String, i64)>, PrismError> {
         let mut rows = self
             .db
             .query(
@@ -2642,7 +2711,7 @@ impl PrismClient {
         }
         Ok(latest
             .into_iter()
-            .map(|(k, (_, state))| (k, state))
+            .map(|(k, ((at, _), state))| (k, (state, at)))
             .collect())
     }
 
@@ -4206,6 +4275,97 @@ mod retry_tests {
         let result: Result<(), _> =
             retry_unavailable(|| async { Err(PrismError::Storage("broken".into())) }).await;
         assert!(matches!(result, Err(PrismError::Storage(_))));
+    }
+
+    #[tokio::test]
+    async fn prune_done_instructions_never_reopens_legacy_acked_moves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .expect("open");
+        let now = 1_800_000_000_i64;
+        let old = now - 10_000;
+        let recent = now - 100;
+        let from = r#"{"instanceId":"a","model":"m1"}"#;
+        let to = r#"{"instanceId":"a","model":"m2"}"#;
+        // Acknowledged before `done_at` existed: the instruction still reads
+        // `asked` with `done_at IS NULL`; only `move_acks` knows the answer.
+        client
+            .db
+            .write(async move |tx| {
+                for (iid, at) in [("i-legacy-old", old), ("i-legacy-recent", recent)] {
+                    let id = tx.next_id("instructions").await?;
+                    tx.execute(
+                        "INSERT INTO instructions (id, instruction_id, host, thread_id, kind, from_selection_json, selection_json, reason, state, created_at, done_at) VALUES (?, ?, 'mac', ?, 'move', ?, ?, 'full', 'asked', ?, NULL)",
+                        params![id, iid, format!("t-{iid}"), from, to, at],
+                    )
+                    .await?;
+                    let aid = tx.next_id("move_acks").await?;
+                    tx.execute(
+                        "INSERT INTO move_acks (id, instruction_id, host, state, at) VALUES (?, ?, 'mac', 'continued', ?)",
+                        params![aid, iid, at],
+                    )
+                    .await?;
+                }
+                Ok::<_, PrismError>(())
+            })
+            .await
+            .expect("seed legacy rows");
+
+        client
+            .prune_done_instructions(now - 1_000)
+            .await
+            .expect("prune");
+
+        let moves = client
+            .machine_placement_moves("mac".into(), 0)
+            .await
+            .expect("moves");
+        assert!(
+            moves.iter().all(|m| m.state != "asked"),
+            "no acknowledged move may come back as asked: {moves:?}"
+        );
+        let states: Vec<(String, String)> = moves
+            .iter()
+            .map(|m| (m.id.clone(), m.state.clone()))
+            .collect();
+        assert_eq!(states, [("i-legacy-recent".into(), "continued".into())]);
+
+        let mut rows = client
+            .db
+            .query(
+                "SELECT instruction_id, state, done_at FROM instructions",
+                params![],
+            )
+            .await
+            .expect("query instructions");
+        let mut remaining = Vec::new();
+        while let Some(r) = rows.next().await.expect("row") {
+            remaining.push((
+                r.get::<String>("instruction_id").expect("id"),
+                r.get::<String>("state").expect("state"),
+                r.get::<i64>("done_at").expect("done_at"),
+            ));
+        }
+        drop(rows);
+        assert_eq!(
+            remaining,
+            [("i-legacy-recent".into(), "continued".into(), recent)]
+        );
+
+        // A second pass has nothing left to backfill or prune.
+        client
+            .prune_done_instructions(now - 1_000)
+            .await
+            .expect("prune again");
+        let moves = client
+            .machine_placement_moves("mac".into(), 0)
+            .await
+            .expect("moves");
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].state, "continued");
+
+        client.close().await.expect("close");
     }
 
     #[tokio::test]
