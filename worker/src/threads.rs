@@ -240,6 +240,8 @@ pub async fn track_thread_finishes(
     // (`via` empty) over a relayed one so a thread visible over two routes does
     // not fight over `client`/`via` on every scan.
     let mut collapsed: BTreeMap<&str, (&SourceThreads, &ListedThread)> = BTreeMap::new();
+    // Every route (`client\0via`) that lists each thread in this scan.
+    let mut listed_on: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for src in listing {
         let Some(threads) = &src.threads else {
             continue;
@@ -249,6 +251,10 @@ pub async fn track_thread_finishes(
             if t.thread_id.is_empty() {
                 continue;
             }
+            listed_on
+                .entry(t.thread_id.as_str())
+                .or_default()
+                .insert(src.key());
             match collapsed.get(t.thread_id.as_str()) {
                 Some((existing_src, _)) if existing_src.via.is_empty() || !src.via.is_empty() => {}
                 _ => {
@@ -264,11 +270,17 @@ pub async fn track_thread_finishes(
         }
         active.insert(t.thread_id.clone());
         let environment_id = src.environment_of(t);
-        // Don't rewrite a row only because its route (`client`/`via`/`environment_id`) changed.
+        // Don't rewrite a row only because its route (`client`/`via`/`environment_id`)
+        // changed, as long as its stored route still lists the thread: that route
+        // is the one that must notice the turn end below. Once it stops listing
+        // the thread, move the row to the live route.
         if let Some(r) = rows.get(&t.thread_id)
             && r.state == THREAD_ACTIVE
             && r.run_id == t.latest_run_id
             && r.title == t.title
+            && listed_on
+                .get(t.thread_id.as_str())
+                .is_some_and(|routes| routes.contains(&format!("{}\x00{}", r.client, r.via)))
         {
             continue;
         }
@@ -830,6 +842,82 @@ mod tests {
         r.scan(NOW + 30).await;
         assert_eq!(r.state("stopped").await, THREAD_SKIPPED);
         assert!(r.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_relay_route_dropping_out_moves_the_row_to_the_direct_route() {
+        let r = rig().await;
+        // `listing(direct, relay)`: the direct T3 and a relay to the same
+        // threads, each either answering (true) or not (None listed).
+        let listing = |direct: bool, relay: bool| {
+            let r = &r;
+            async move {
+                let mut out = list_active(&r.hub).await;
+                let live = out
+                    .iter()
+                    .find(|s| s.client == "david-server" && s.via.is_empty())
+                    .cloned()
+                    .expect("direct source");
+                out.push(SourceThreads {
+                    via: "env-relay".into(),
+                    host: "relay-host".into(),
+                    threads: if relay { live.threads.clone() } else { None },
+                    ..live
+                });
+                if !direct {
+                    for s in out.iter_mut().filter(|s| s.via.is_empty()) {
+                        s.threads = None;
+                    }
+                }
+                out
+            }
+        };
+        async fn route(r: &Rig) -> (String, String) {
+            r.client
+                .list_thread_finishes(&[])
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|row| row.thread_id == "t1")
+                .map(|row| (row.state, row.via))
+                .unwrap_or_default()
+        }
+        let track = |l: Vec<SourceThreads>, now: i64| {
+            let r = &r;
+            async move {
+                track_thread_finishes(&r.client, &r.hub, &l, now)
+                    .await
+                    .unwrap();
+                deliver_thread_finishes(&r.client, &r.pusher, now)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        r.list("t1", "running", "run-1", NOW, json!({}));
+        // Only the relay answers: the row is stored on it.
+        track(listing(false, true).await, NOW).await;
+        assert_eq!(route(&r).await, (THREAD_ACTIVE.into(), "env-relay".into()));
+        // Both list it: a route change alone does not rewrite the row.
+        track(listing(true, true).await, NOW + 30).await;
+        assert_eq!(route(&r).await, (THREAD_ACTIVE.into(), "env-relay".into()));
+        // The relay drops out while the direct route still lists it: the row
+        // moves to the route that will see the turn end.
+        track(listing(true, false).await, NOW + 60).await;
+        assert_eq!(route(&r).await, (THREAD_ACTIVE.into(), String::new()));
+
+        r.ended(
+            "t1",
+            "completed",
+            "run-1",
+            NOW + 70,
+            "Done over the direct route.",
+        );
+        track(listing(true, false).await, NOW + 90).await;
+        let sent = r.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["body"], "Done over the direct route.");
+        assert_eq!(r.state("t1").await, THREAD_SENT);
     }
 
     #[test]
