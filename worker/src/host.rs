@@ -1426,14 +1426,18 @@ impl HostWork {
         })
         .await
         .map_err(|e| e.to_string())?;
-        let pressure = self.retention.pressed(bytes).then(|| {
-            format!(
-                "the replica retains {} MiB of history, at least {}% of the {} MiB Rocky keeps; it shrinks only once Rocky compacts behind a seal",
-                bytes / (1024 * 1024),
-                self.retention.percent,
-                self.retention.bytes / (1024 * 1024)
-            )
-        });
+        let pressure = self
+            .retention
+            .pressed(bytes)
+            .then(|| {
+                format!(
+                    "the replica retains {} MiB of history, at least {}% of the {} MiB Rocky keeps; it shrinks only once Rocky compacts behind a seal",
+                    bytes / (1024 * 1024),
+                    self.retention.percent,
+                    self.retention.bytes / (1024 * 1024)
+                )
+            })
+            .or_else(|| crate::rocky_status::history_near_limit(status.alerts()));
         let check = previous.next(
             own_drops.iter().map(|(_, line)| line.clone()).collect(),
             crate::rocky_status::replica_blockers(&status),

@@ -123,8 +123,9 @@ async fn link_owner_command(owner: &str, peers: &[&str]) -> Result<(), Failure> 
 /// replica alone holds: the members (Rocky's admin-only registry, written by
 /// the admin that answered each invitation). It waits until the device has
 /// no blockers and lists every person in `people`, before it learns the
-/// other workers: they can't read the registry, and Rocky beta.14 takes
-/// their empty answer for a complete one.
+/// other workers (Rocky #88 fixed taking a non-admin's empty answer for a
+/// complete registry, and this wait still verifies the roster arrived before
+/// the old owner device is retired).
 async fn link_owner(
     next: &Path,
     identity: &Path,

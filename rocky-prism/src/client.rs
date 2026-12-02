@@ -681,9 +681,10 @@ impl PrismClient {
     }
 
     /// Approves the checkpoints Rocky holds back as `UnlistedCheckpoint`
-    /// whose signer is a device of a current member: after the Rocky v72
-    /// migration a rejoined worker's checkpoints are not yet in the list this
-    /// replica follows, and Rocky leaves that call to the application. A
+    /// whose signer is a device of a current member: after a Rocky
+    /// replica-format migration a rejoined worker's checkpoints are not yet in
+    /// the list this replica follows, and Rocky leaves that call to the
+    /// application. A
     /// signer that is no member's device stays blocked. Only an admin lists
     /// the members; any other device approves none. Returns the approved
     /// checkpoints, hex.

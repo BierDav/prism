@@ -1,7 +1,7 @@
-# One-shot, for the Rocky v72 migration (docs/rocky-v72-migration.md): a
-# new owner device for prism-worker-0, prepared beside it on its volume.
+# One-shot, for a Rocky replica-format migration (docs/rocky-v73-migration.md):
+# a new owner device for prism-worker-0, prepared beside it on its volume.
 # Not part of deploy/kustomization.yaml, so Argo CD never runs it; apply it
-# by hand while pod 0 still runs its v71 image (the StatefulSet's OnDelete
+# by hand while pod 0 still runs its old image (the StatefulSet's OnDelete
 # update keeps it), and delete it and its ConfigMap afterwards.
 #
 # `prism-worker link-owner` links a new device to pod 0's person (the owner)
@@ -9,9 +9,9 @@
 # /data/prism-next. Its log prints the device and code to approve on pod 0
 # (`POST /v1/rocky/approve-link`) within 5 minutes (Rocky drops the request
 # then: apply the Job again). It then waits up to 2 hours until the new
-# device lists every member pod 0 lists (only pod 0's replica holds them). Then it adds the other workers' contacts
-# and leaves the marker prism-linked. Pod 0 swaps the new replica in when
-# it next starts on beta.14.
+# device lists every member pod 0 lists (only pod 0's replica holds them).
+# Then it adds the other workers' contacts and leaves the marker prism-linked.
+# Pod 0 swaps the new replica in when it next starts on the new Rocky.
 #
 # The ConfigMap prism-link-owner (not secret): owner is pod 0's contact
 # (GET /v1/rocky/contact on pod 0), peer1 and peer2 pods 1's and 2's,
@@ -43,7 +43,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: link-owner
-          # The beta.14 image (deploy/kustomization.yaml's digest), not the
+          # The new worker image (deploy/kustomization.yaml's digest), not the
           # one pod 0 still runs.
           image: ghcr.io/bierdav/prism-worker@sha256:REPLACE_WITH_WORKER_DIGEST
           args: [link-owner, $(OWNER), $(PEER1), $(PEER2)]

@@ -626,8 +626,8 @@ The `prism-worker-` and `prism-host-` labels also mark who becomes a Rocky
 admin ("Admin promotion"). The phone and the Macs stay ordinary members.
 
 A Rocky release with a new replica format makes every device join again
-with a fresh file. For Rocky beta.14 (format v72), that is
-[rocky-v72-migration.md](rocky-v72-migration.md).
+with a fresh file. For Rocky beta.25 (format v73), that is
+[rocky-v73-migration.md](rocky-v73-migration.md).
 
 ### Commands
 
@@ -763,11 +763,15 @@ they time out. Before sealing worked, a replica's history passed a gigabyte.
   devices seal the same tip, every replica picks the same winner by
   precedence: Owner over Trusted over Issuer, then the lowest seal ID.
 - **Retention.** A replica keeps at most 64 MiB of history and 65,536
-  handles. Past that Rocky answers `Backpressure`: it refuses local commits
-  and incoming sync until history is pruned.
+  handles. Past that Rocky answers `HistoryFull` (not retryable): it refuses
+  local commits and incoming sync until history is pruned. A member device
+  raises `AlertKind::HistoryNearLimit` at three quarters of the limit and
+  clears it below half.
 - **Pruning.** Only compaction prunes, and it runs only on admin and issuer
-  replicas. On beta.16 Rocky compacts by itself only after member changes
-  (revocations, key epochs) and schema publications; Prism never asks it to.
+  replicas. From Rocky beta.23 (#109) Rocky runs automatic routine compaction
+  and disk reclamation on admins, in addition to compacting after member
+  changes (revocations, key epochs) and schema publications; Prism never asks
+  it to.
 
 Every worker pod and every `prism host` is promoted to a trusted admin
 ("Admin promotion"), so each seals its own history while the cluster or a
