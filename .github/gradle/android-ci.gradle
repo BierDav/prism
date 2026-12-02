@@ -1,0 +1,29 @@
+// CI's Gradle init script (.github/workflows/android.yaml), installed into
+// ~/.gradle/init.d: the Kotlin Toolchain packages the APK with Gradle and
+// the Android Gradle plugin under ~/.gradle, and this is the only way into
+// that build.
+//
+// With PRISM_GRADLE_TIMES set, each task's time (and the garbage
+// collector's share of it) goes to that file, which the workflow prints:
+// R8 (minifyReleaseWithR8) is most of the release build.
+
+def times = System.getenv("PRISM_GRADLE_TIMES")
+if (times) {
+    def out = new File(times)
+    def gcMillis = { java.lang.management.ManagementFactory.garbageCollectorMXBeans.sum { it.collectionTime } as long }
+    gradle.allprojects { p ->
+        p.tasks.configureEach { t ->
+            long start = 0
+            long gc = 0
+            t.doFirst {
+                start = System.nanoTime()
+                gc = gcMillis()
+            }
+            t.doLast {
+                synchronized (out) {
+                    out << String.format("%8.1f s (gc %6.1f s)  %s%n", (System.nanoTime() - start) / 1e9, (gcMillis() - gc) / 1e3, t.path)
+                }
+            }
+        }
+    }
+}

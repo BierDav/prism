@@ -21,8 +21,19 @@ Android requires. zipalign does the aligning.
 
 An entry that didn't change between two versions has the same bytes in
 both, so a device downloads only what changed (Updater's delta download).
+
+CI (.github/workflows/android.yaml) builds the APK and Rocky's library in
+parallel jobs: the APK holds a stand-in for the library, and the variants
+get the real one (--lib), so
+
+  python3 -I android/variants.py SOURCE.apk DIR [--lib ABI/FILE=PATH]...
+
+writes every variant into DIR with lib/ABI/FILE replaced by PATH. Each
+replaced library must be in SOURCE.
 """
 
+import argparse
+import concurrent.futures
 import glob
 import os
 import shutil
@@ -72,9 +83,15 @@ def wanted(name, abis, left_out):
     return True
 
 
-def cut(source, variant, out):
-    """Writes [variant] of the unsigned APK [source] to [out]."""
+def cut(source, variant, out, libs=None):
+    """Writes [variant] of the unsigned APK [source] to [out], each entry of [libs] ({"lib/ABI/FILE": path})
+    replaced by that file."""
     _, abis, left_out = VARIANTS[variant]
+    libs = libs or {}
+    with zipfile.ZipFile(source) as src:
+        missing = sorted(set(libs) - set(src.namelist()))
+    if missing:
+        raise SystemExit("android-variants: %s has no %s to replace" % (source, ", ".join(missing)))
     with tempfile.TemporaryDirectory() as tmp:
         unaligned = os.path.join(tmp, "unaligned.apk")
         with zipfile.ZipFile(source) as src, zipfile.ZipFile(unaligned, "w") as dst:
@@ -87,14 +104,44 @@ def cut(source, variant, out):
                 dex = info.filename.startswith("classes") and info.filename.endswith(".dex")
                 entry.compress_type = zipfile.ZIP_DEFLATED if dex else info.compress_type
                 level = 9 if entry.compress_type == zipfile.ZIP_DEFLATED else None
-                dst.writestr(entry, src.read(info.filename), compresslevel=level)
+                if info.filename in libs:
+                    with open(libs[info.filename], "rb") as f:
+                        data = f.read()
+                else:
+                    data = src.read(info.filename)
+                dst.writestr(entry, data, compresslevel=level)
         # -P 16: native libraries on 16 KB pages; 4: everything else stored.
         subprocess.run([zipalign(), "-f", "-P", "16", "4", unaligned, out], check=True)
     log("%s: %d bytes" % (variant, os.path.getsize(out)))
     return out
 
 
-def cut_all(source, directory):
-    """Every variant of [source] into [directory], by CI's file names; returns {variant: path}."""
+def cut_all(source, directory, libs=None):
+    """Every variant of [source] into [directory], by CI's file names, with [libs] replaced (cut);
+    returns {variant: path}."""
     os.makedirs(directory, exist_ok=True)
-    return {v: cut(source, v, os.path.join(directory, file_name(v))) for v in VARIANTS}
+    # In parallel: zlib (the code's deflating) runs outside the GIL.
+    with concurrent.futures.ThreadPoolExecutor(len(VARIANTS)) as pool:
+        futures = {v: pool.submit(cut, source, v, os.path.join(directory, file_name(v)), libs) for v in VARIANTS}
+        return {v: f.result() for v, f in futures.items()}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("source", help="the unsigned release APK (build.py)")
+    p.add_argument("directory")
+    p.add_argument("--lib", action="append", default=[], metavar="ABI/FILE=PATH",
+                   help="replace lib/ABI/FILE with PATH in every variant that has it")
+    args = p.parse_args()
+    libs = {}
+    for item in args.lib:
+        name, sep, path = item.partition("=")
+        if not sep or name.count("/") != 1 or not os.path.isfile(path):
+            p.error("--lib %s: expected ABI/FILE=PATH to an existing file" % item)
+        libs["lib/" + name] = path
+    for variant, path in cut_all(args.source, args.directory, libs).items():
+        print(variant, path)
+
+
+if __name__ == "__main__":
+    main()
