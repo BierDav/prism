@@ -464,7 +464,7 @@ async fn people(state: &AppState, headers: &HeaderMap) -> Result<People, Box<Res
         .into_response()
         .into());
     }
-    let tokens = MailTokens::load(&state.client, (state.now_fn)()).await;
+    let tokens = MailTokens::load(&state.client, &state.cfg, (state.now_fn)()).await;
     let token = tokens
         .provider_token("gmail")
         .await
