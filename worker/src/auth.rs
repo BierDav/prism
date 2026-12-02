@@ -35,6 +35,38 @@ pub(crate) fn secret_from(name: &str, env: impl Fn(&str) -> Option<String>) -> O
     Some(value).filter(|v| !v.is_empty())
 }
 
+/// Resolves configured files on each use so mounted credentials can rotate.
+pub fn configured_secrets(cfg: &crate::config::Config, host: bool) -> crate::t3::Secrets {
+    let files = cfg.secret_files.clone();
+    let missing = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    std::sync::Arc::new(move |name| {
+        let value = match files.get(name) {
+            Some(path) => std::fs::read_to_string(path)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+            None => secret(name),
+        };
+        if host
+            && value.is_none()
+            && matches!(
+                name,
+                "PRISM_PUSH_TOKEN"
+                    | "PRISM_TEXT_GENERATION_KEY"
+                    | "PRISM_METRICS_PASSWORD"
+                    | "PRISM_FORK_KIT_TOKEN"
+            )
+            && missing
+                .lock()
+                .expect("missing secrets")
+                .insert(name.to_string())
+        {
+            eprintln!("prism-worker: host: missing {name}; skipping work that needs it");
+        }
+        value
+    })
+}
+
 /// Derives the event API token of a machine from Prism's event key.
 #[cfg(test)]
 pub fn machine_token(key: &[u8], machine: &str) -> Result<String, String> {

@@ -1,6 +1,9 @@
 # cargo-nextest's settings. CI (.github/workflows/worker.yaml) runs the
 # workspace's tests with the ci profile, split across runners.
 
+[test-groups]
+replica-sync = { max-threads = 2 }
+
 [profile.ci]
 fail-fast = false
 # Some sync tests are timing-sensitive on the shared runners: a failed test
@@ -10,9 +13,15 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 
 # The sync tests that start several replicas run for 20 to 80 seconds: start
 # them first, so they don't all end up last, side by side.
+#
+# They share the runners' few cores: on a loaded runner, a single sync step
+# of app_host_sync took over its 120-second budget twice. Run at most two of
+# these at once (test group), so the others and the idle-mesh tests keep
+# their share.
 [[profile.ci.overrides]]
-filter = "binary_id(rocky-prism-ffi::api) | binary_id(rocky-prism::enroll) | binary_id(rocky-prism::dial_only) | binary_id(rocky-prism-ffi::provisioned) | binary_id(rocky-prism-ffi::direct) | binary_id(rocky-prism::placement)"
+filter = "binary_id(rocky-prism-ffi::api) | binary_id(rocky-prism::enroll) | binary_id(rocky-prism::dial_only) | binary_id(rocky-prism-ffi::provisioned) | binary_id(rocky-prism-ffi::direct) | binary_id(rocky-prism::placement) | binary_id(rocky-prism::app_host_sync)"
 priority = 50
+test-group = "replica-sync"
 
 # The idle-mesh tests run real time on purpose: they wait for the down mark
 # (about 2 minutes) and then measure several minutes of idle history, longer

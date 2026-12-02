@@ -4,8 +4,10 @@
 //! as leadership ends.
 
 use crate::config::Config;
+use crate::health::Eligibility;
 use crate::launches::Prior;
-use crate::lease::{Eligibility, LeaseClient, LeaseConfig, campaign};
+use crate::lease::{LeaseClient, LeaseConfig};
+use crate::mesh::{Election, Health, Timing};
 use crate::push::Pusher;
 use crate::t3::{LaunchError, Secrets, T3Hub};
 use chrono::Utc;
@@ -45,9 +47,11 @@ pub struct LeaderWork {
     pub http: reqwest::Client,
     pub now: Clock,
     pub usage: Option<Arc<crate::usage::UsageSource>>,
-    agent_watcher: crate::agents::AgentWatcher,
     /// When each request whose launch waits is tried again.
     retries: crate::launches::Retries,
+    pub(crate) host: bool,
+    last_mark_write: std::sync::Mutex<Option<tokio::time::Instant>>,
+    pub agent_watch: crate::agents::AgentWatchState,
 }
 
 impl LeaderWork {
@@ -70,38 +74,55 @@ impl LeaderWork {
             worker,
             now: Arc::new(|| Utc::now().timestamp()),
             usage: None,
-            agent_watcher: Default::default(),
             retries: Default::default(),
+            host: false,
+            last_mark_write: std::sync::Mutex::new(None),
+            agent_watch: crate::agents::AgentWatchState::default(),
         }
     }
 
-    /// One pass of the leader's work. Alerts and pushes come first, so an
-    /// unavailable T3 never delays them.
+    pub fn for_host(
+        client: Arc<PrismClient>,
+        mut cfg: Arc<Config>,
+        machine: String,
+        secrets: Secrets,
+    ) -> Self {
+        Arc::make_mut(&mut cfg).text_generation.requires_key = true;
+        let mut work = Self::new(client, cfg, machine, secrets);
+        work.host = true;
+        work.pusher.require_token();
+        work.usage = crate::usage::UsageSource::for_host(&work.cfg, &work.secrets);
+        work
+    }
+
+    /// One pass, including the alert work that runs on a separate timer in production.
     pub async fn tick(&self) -> Result<(), String> {
+        self.tick_alerts().await?;
+        self.tick_requests().await?;
+        self.tick_alerts().await
+    }
+
+    async fn tick_alerts(&self) -> Result<(), String> {
+        if let Err(err) = self.client.assign_alert_numbers((self.now)()).await {
+            eprintln!("prism-worker: numbering alerts failed; retrying: {err}");
+        }
+        self.deliver_alert_pushes().await
+    }
+
+    async fn tick_requests(&self) -> Result<(), String> {
         let now = (self.now)();
+        // The leader's mark (`prism.leader`), written on change only and
+        // with a cooldown so two briefly concurrent leaders cannot oscillate
+        // its writes.
+        self.maybe_mark_leader(now).await;
         if let Ok(sessions) = self.client.list_t3_sessions().await {
             self.t3.load_paired_sessions(&sessions);
         }
-        // Numbering failing must not hold up pushes, requests and approvals.
-        if let Err(err) = self.client.assign_alert_numbers(now).await {
-            eprintln!("prism-worker: numbering alerts failed; retrying: {err}");
-        }
         self.publish_device_config(now).await;
-        // The hosts' mesh: mark that this worker leads (written only when
-        // the mark names another worker, never as a heartbeat),
-        // take back what down hosts hold, and raise each host's check while
-        // requests wait for it.
-        if let Err(err) = self.client.mark_leader(&self.worker, now).await {
-            eprintln!("prism-worker: marking the leader failed: {err}");
-        }
         crate::host::lead_hosts(&self.client, now).await;
-        // What hosts left for the leader to push (`Pusher::deferred`).
         if let Err(err) = self.pusher.deliver_pending(&self.client, now).await {
             eprintln!("prism-worker: hosts' pending pushes failed; retrying: {err}");
         }
-        self.deliver_alert_pushes()
-            .await
-            .map_err(|err| format!("push delivery: {err}"))?;
         self.run_requests()
             .await
             .map_err(|err| format!("requests: {err}"))?;
@@ -169,10 +190,45 @@ impl LeaderWork {
         {
             eprintln!("prism-worker: publications failed; retrying: {err}");
         }
-        // Alerts that fired or ended wake the phone in the same pass.
-        self.deliver_alert_pushes()
-            .await
-            .map_err(|err| format!("push delivery: {err}"))
+        Ok(())
+    }
+
+    async fn maybe_mark_leader(&self, now: i64) {
+        const MARK_COOLDOWN: Duration = Duration::from_secs(60);
+        let own_node = match self.client.node().await {
+            Ok(node) => node,
+            Err(err) => {
+                eprintln!("prism-worker: reading own Rocky node failed: {err}");
+                return;
+            }
+        };
+        let current = match self.client.leader_mark().await {
+            Ok(mark) => mark,
+            Err(err) => {
+                eprintln!("prism-worker: reading the leader mark failed: {err}");
+                return;
+            }
+        };
+        if current
+            .as_ref()
+            .is_some_and(|m| m.worker == self.worker && m.node.eq_ignore_ascii_case(&own_node))
+        {
+            return;
+        }
+        let recently_wrote = self
+            .last_mark_write
+            .lock()
+            .expect("last_mark_write")
+            .is_some_and(|at| at.elapsed() < MARK_COOLDOWN);
+        if recently_wrote {
+            return;
+        }
+        if let Err(err) = self.client.mark_leader(&self.worker, now).await {
+            eprintln!("prism-worker: marking the leader failed: {err}");
+        } else {
+            *self.last_mark_write.lock().expect("last_mark_write") =
+                Some(tokio::time::Instant::now());
+        }
     }
 
     /// Keeps the config the devices run their own requests with
@@ -304,7 +360,7 @@ impl LeaderWork {
         let listing = crate::threads::list_active_except(t3, &owned).await;
         scan_threads(&self.client, t3, &self.pusher, &listing, now).await;
         if let Err(err) = self
-            .agent_watcher
+            .agent_watch
             .scan(&self.client, t3, now, |a| {
                 !owned.contains(crate::agents::agent_host(a))
             })
@@ -317,6 +373,13 @@ impl LeaderWork {
                 .await
         {
             eprintln!("prism-worker: approval scanner failed: {err}");
+        }
+        if let Err(err) = self
+            .client
+            .prune_done_instructions(now - 24 * 60 * 60)
+            .await
+        {
+            eprintln!("prism-worker: pruning done instructions failed: {err}");
         }
         for machine in self.cfg.machines.keys().filter(|m| !owned.contains(*m)) {
             if let Err(err) =
@@ -498,7 +561,6 @@ impl LeaderWork {
         .await
     }
 
-    /// Ends the alerts Alertmanager no longer has (Go's `Reconcile`).
     pub async fn reconcile(&self) -> Result<(), String> {
         let base = self.cfg.alertmanager_url.trim_end_matches('/');
         if base.is_empty() {
@@ -540,6 +602,31 @@ impl LeaderWork {
         Ok(())
     }
 
+    async fn lead_reconciliation(&self) {
+        if self.cfg.alertmanager_url.trim().is_empty() {
+            return;
+        }
+        let mut ticker = tokio::time::interval(RECONCILE_EVERY);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(err) = self.reconcile().await {
+                eprintln!("prism-worker: alert reconciliation failed; retrying: {err}");
+            }
+        }
+    }
+
+    async fn lead_alerts(&self) {
+        let mut ticker = tokio::time::interval(TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(err) = self.tick_alerts().await {
+                eprintln!("prism-worker: alert work failed; retrying: {err}");
+            }
+        }
+    }
+
     async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, String> {
         let resp = self.http.get(url).send().await.map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
@@ -549,19 +636,51 @@ impl LeaderWork {
     }
 
     /// Works while `leading` is true; stops at once when it turns false.
-    pub async fn run_while_leading(self, mut leading: watch::Receiver<bool>) {
+    pub async fn run_while_leading(self, mut health: Health, idle: watch::Sender<bool>) {
         loop {
-            if leading.wait_for(|l| *l).await.is_err() {
+            if health.leading(true).await.is_err() {
                 return;
             }
+            idle.send_replace(false);
             tokio::select! {
                 _ = self.lead() => {}
-                _ = leading.wait_for(|l| !*l) => {}
+                _ = health.leading(false) => {}
             }
+            idle.send_replace(true);
+        }
+    }
+
+    /// Works while the Kubernetes Lease `leading` channel is
+    /// `Some(generation)`; stops at once when it turns `None` or changes
+    /// generation. Only while it leads does this worker write the apps'
+    /// usage snapshot (`PrismClient::set_usage_writer_generation`): one
+    /// writer, fenced by Lease generation.
+    async fn run_while_lease_leading(
+        self,
+        mut leading: watch::Receiver<Option<u64>>,
+        idle: watch::Sender<bool>,
+    ) {
+        loop {
+            if leading.wait_for(|l| l.is_some()).await.is_err() {
+                self.client.set_usage_writer_generation(None);
+                return;
+            }
+            let generation = *leading.borrow();
+            self.client.set_usage_writer_generation(generation);
+            idle.send_replace(false);
+            tokio::select! {
+                _ = self.lead() => {}
+                _ = leading.wait_for(|l| *l != generation) => {}
+            }
+            self.client.set_usage_writer_generation(None);
+            idle.send_replace(true);
         }
     }
 
     async fn lead(&self) {
+        // Bypass the 60 s anti-oscillation cooldown on a genuine leadership
+        // acquisition so the new leader publishes its mark immediately.
+        *self.last_mark_write.lock().expect("last_mark_write") = None;
         // The scans call every T3 and may wait on an offline one for
         // minutes; they run beside the requests and pushes, never before them
         // (Go runs each on its own timer).
@@ -575,13 +694,19 @@ impl LeaderWork {
         let subscriptions = std::future::pending::<()>();
         tokio::join!(
             self.lead_requests(),
+            self.lead_alerts(),
+            self.lead_reconciliation(),
             self.lead_scans(),
             self.lead_weekly_activations(),
-            crate::fork_kit::lead(&self.client, &self.secrets, &self.now),
-            crate::ci_watch::lead(&self.client, &self.secrets, &self.now),
-            // Every refresh rotates the QuickMe session's refresh token:
-            // only one holder may refresh it.
-            crate::quickme::lead(&self.client, &self.now),
+            async {
+                if self.host
+                    && let Some(source) = &self.usage
+                {
+                    source.observe().await;
+                }
+            },
+            crate::fork_kit::lead(self),
+            crate::ci_watch::lead(self),
             subscriptions,
         );
     }
@@ -594,6 +719,9 @@ impl LeaderWork {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
+            if self.host && (self.secrets)("PRISM_TEXT_GENERATION_KEY").is_none() {
+                continue;
+            }
             let usage = source.latest();
             if let Err(err) = crate::activate::activate_weekly_windows(
                 &self.client,
@@ -612,7 +740,6 @@ impl LeaderWork {
     pub(crate) async fn lead_requests(&self) {
         let mut ticker = tokio::time::interval(TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut last_reconcile: Option<tokio::time::Instant> = None;
         let leading_since = tokio::time::Instant::now();
         let mut trimmed = false;
         loop {
@@ -632,14 +759,8 @@ impl LeaderWork {
                     }
                 }
             }
-            if let Err(err) = self.tick().await {
+            if let Err(err) = self.tick_requests().await {
                 eprintln!("prism-worker: leader work failed; retrying: {err}");
-            }
-            if last_reconcile.is_none_or(|t| t.elapsed() >= RECONCILE_EVERY) {
-                last_reconcile = Some(tokio::time::Instant::now());
-                if let Err(err) = self.reconcile().await {
-                    eprintln!("prism-worker: alert reconciliation failed; retrying: {err}");
-                }
             }
         }
     }
@@ -878,46 +999,41 @@ fn storage_failure(err: PrismError) -> String {
     "The worker could not run this request. Try again.".into()
 }
 
-/// The running leader: the campaign (when in a cluster) and the work.
+/// The running election, leader duties and this node's replica probe.
 pub struct Leader {
     stop: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    /// Whether this worker's replica can do the leader's work (`/ready`).
     pub eligible: watch::Receiver<Eligibility>,
+    pub health: Health,
 }
 
 impl Leader {
     /// Starts campaigning for the Kubernetes Lease (or leads at once outside
-    /// a cluster) and runs the leader's work while leading. In a cluster only
-    /// while the replica can serve it (`crate::health`).
-    pub fn start(work: LeaderWork, lease: Option<LeaseConfig>) -> Result<Self, String> {
-        Self::start_probing(work, lease, crate::health::PROBE_EVERY)
-    }
-
-    pub fn start_probing(
-        work: LeaderWork,
-        lease: Option<LeaseConfig>,
-        probe_every: Duration,
-    ) -> Result<Self, String> {
+    /// a cluster) when `mesh_leader` is false.
+    pub fn start_lease(work: LeaderWork, lease: Option<LeaseConfig>) -> Result<Self, String> {
         let (stop, stop_rx) = watch::channel(false);
         let mut tasks = Vec::new();
         let (eligible_tx, eligible) = watch::channel(Eligibility::Unknown);
         let probed = Arc::clone(&work.client);
+        let (candidate, health) = Health::new();
         tasks.push(tokio::spawn(crate::health::watch_replica(
             move || {
                 let client = Arc::clone(&probed);
                 async move { client.leader_ready().await }
             },
             eligible_tx,
-            probe_every,
+            crate::health::PROBE_EVERY,
             stop_rx.clone(),
         )));
+        let (idle_tx, mut idle_rx) = watch::channel(true);
         let leading_rx = match lease {
             Some(cfg) => {
                 let client = LeaseClient::new(cfg)?;
-                let (leading_tx, leading_rx) = watch::channel(false);
-                tasks.push(tokio::spawn(campaign(
+                let (leading_tx, leading_rx) = watch::channel(None);
+                tasks.push(tokio::spawn(crate::lease::campaign_with_mesh_switch(
                     client,
+                    Some(Arc::clone(&work.client)),
+                    Some(idle_rx),
                     leading_tx,
                     eligible.clone(),
                     stop_rx.clone(),
@@ -926,24 +1042,161 @@ impl Leader {
             }
             None => {
                 eprintln!("prism-worker: not in a cluster; leading without a lease");
-                let (leading_tx, leading_rx) = watch::channel(true);
+                let (leading_tx, leading_rx) = watch::channel(None);
                 let mut stop_rx = stop_rx.clone();
+                let prism = Arc::clone(&work.client);
+                let identity = work.worker.clone();
                 tasks.push(tokio::spawn(async move {
-                    let _ = stop_rx.wait_for(|s| *s).await;
-                    leading_tx.send_replace(false);
+                    let mut ticker = tokio::time::interval(Duration::from_secs(5));
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tokio::select! {
+                            _ = async { let _ = stop_rx.wait_for(|s| *s).await; } => {
+                                leading_tx.send_replace(None);
+                                break;
+                            }
+                            _ = ticker.tick() => {
+                                match prism.mesh_leader_state().await {
+                                    Ok(state) if state.leader == rocky_prism::MESH_LEADER_LEASE => {
+                                        // Outside a cluster there is no Lease: generation 1.
+                                        let want = state.epoch_acked().then_some(1);
+                                        if *leading_tx.borrow() != want {
+                                            leading_tx.send_replace(want);
+                                        }
+                                    }
+                                    Ok(state) => {
+                                        if leading_tx.borrow().is_some() {
+                                            leading_tx.send_replace(None);
+                                        }
+                                        // Only a handoff away from the Lease is ours to ack.
+                                        if !state.should_ack(rocky_prism::MESH_LEADER_LEASE) {
+                                            continue;
+                                        }
+                                        tokio::select! {
+                                            _ = idle_rx.wait_for(|&is_idle| is_idle) => {}
+                                            _ = stop_rx.wait_for(|s| *s) => {
+                                                leading_tx.send_replace(None);
+                                                break;
+                                            }
+                                        }
+                                        if let Err(err) = prism
+                                            .ack_mesh_idle(
+                                                state.epoch,
+                                                &identity,
+                                                Utc::now().timestamp(),
+                                            )
+                                            .await
+                                        {
+                                            eprintln!(
+                                                "prism-worker: could not write mesh.idle ack for epoch {}: {err}",
+                                                state.epoch
+                                            );
+                                        }
+                                    }
+                                    Err(_) => {
+                                        if leading_tx.borrow().is_some() {
+                                            leading_tx.send_replace(None);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }));
                 leading_rx
             }
         };
-        tasks.push(tokio::spawn(work.run_while_leading(leading_rx)));
+        if work.cfg.refreshes_quickme(&work.worker) {
+            let client = Arc::clone(&work.client);
+            let now = Arc::clone(&work.now);
+            let quickme = crate::quickme::QuickMe::from_config(&work.cfg);
+            tasks.push(tokio::spawn(crate::quickme::run(
+                client,
+                quickme,
+                now,
+                eligible.clone(),
+                stop_rx.clone(),
+            )));
+        }
+        let mut health_leading = leading_rx.clone();
+        let mut health_stop = stop_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let is_leading = health_leading.borrow_and_update().is_some();
+                candidate.send_replace(crate::mesh::Candidacy::from_leading(is_leading));
+                tokio::select! {
+                    biased;
+                    _ = async { let _ = health_stop.wait_for(|s| *s).await; } => break,
+                    changed = health_leading.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            candidate.send_replace(crate::mesh::Candidacy::default());
+        }));
+        tasks.push(tokio::spawn(
+            work.run_while_lease_leading(leading_rx, idle_tx),
+        ));
         Ok(Self {
             stop,
             tasks,
             eligible,
+            health,
         })
     }
 
-    /// Stops leading (releasing the lease) and waits for the tasks.
+    pub fn start(work: LeaderWork) -> Self {
+        Self::start_probing(work, crate::health::PROBE_EVERY, Timing::default())
+    }
+
+    pub(crate) fn start_probing(work: LeaderWork, probe_every: Duration, timing: Timing) -> Self {
+        let (stop, stop_rx) = watch::channel(false);
+        let (eligible_tx, eligible) = watch::channel(Eligibility::Unknown);
+        let (idle_tx, idle_rx) = watch::channel(true);
+        let probed = Arc::clone(&work.client);
+        let (candidate, health) = Health::new();
+        let election = Election {
+            client: Arc::clone(&work.client),
+            own: work.worker.clone(),
+            timing,
+        };
+        let mut tasks = vec![
+            tokio::spawn(crate::health::watch_replica(
+                move || {
+                    let client = Arc::clone(&probed);
+                    async move { client.leader_ready().await }
+                },
+                eligible_tx,
+                probe_every,
+                stop_rx.clone(),
+            )),
+            tokio::spawn(election.run(candidate, eligible.clone(), idle_rx, stop_rx.clone())),
+        ];
+        if work.cfg.refreshes_quickme(&work.worker) {
+            let client = Arc::clone(&work.client);
+            let now = Arc::clone(&work.now);
+            let quickme = crate::quickme::QuickMe::from_config(&work.cfg);
+            tasks.push(tokio::spawn(crate::quickme::run(
+                client,
+                quickme,
+                now,
+                eligible.clone(),
+                stop_rx,
+            )));
+        }
+        tasks.push(tokio::spawn(
+            work.run_while_leading(health.clone(), idle_tx),
+        ));
+        Self {
+            stop,
+            tasks,
+            eligible,
+            health,
+        }
+    }
+
     pub async fn shutdown(self) {
         self.stop.send_replace(true);
         for task in self.tasks {
@@ -955,9 +1208,8 @@ impl Leader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lease::LeaseConfig;
     use crate::t3::launch_key;
-    use crate::testutil::{FakeLeases, FakeNtfy, FakeT3, serve};
+    use crate::testutil::{FakeNtfy, FakeT3, serve};
     use rocky_prism::{AlertActionRequest, AlertFilter, sha256_hex};
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -1278,83 +1530,146 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn work_runs_only_while_this_worker_holds_the_lease() {
+    async fn host_to_host_fenced_handoff_and_quickme_refresher() {
+        use axum::{Json, Router, routing::get};
         let rig = rig().await;
-        let leases = FakeLeases::default();
-        let api = serve(leases.router()).await;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let token = dir.path().join("token");
-        std::fs::write(&token, "sa-token").expect("token");
-        let lease = LeaseConfig {
-            api,
-            namespace: "monitoring".into(),
-            name: "prism-worker-leader".into(),
-            identity: "prism-worker-0".into(),
-            token_path: token.display().to_string(),
-            ca_path: None,
-            ttl: Duration::from_secs(2),
-            renew: Duration::from_millis(150),
-            margin: Duration::from_millis(500),
-        };
-        // Real time here: the leader loop stamps pushes with the clock.
-        rig.clock.store(Utc::now().timestamp(), Ordering::SeqCst);
-        rig.fire("EtcdNoLeader").await;
-        let leader = Leader::start(rig.work("prism-worker-0"), Some(lease)).expect("start");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while rig.posts().is_empty() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the leader never posted"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert_eq!(leases.holder().as_deref(), Some("prism-worker-0"));
-
-        leases.steal("prism-worker-1");
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        rig.fire("DNSRedundancyLost").await;
-        tokio::time::sleep(TICK + Duration::from_secs(1)).await;
-        assert_eq!(
-            rig.posts().len(),
-            1,
-            "a worker that lost the lease posts nothing"
-        );
-        assert_eq!(
+        let host_a = "david-server";
+        let host_b = "david-mb";
+        // Register both hosts on the local Rocky node (same rig client in test).
+        let node = rig.client.node().await.expect("node");
+        for name in [host_a, host_b] {
+            let entry = rocky_prism::HostEntry {
+                machine: name.into(),
+                contact: format!("rocky://peer/{name}"),
+                node: node.clone(),
+                registered_at: NOW,
+                ..Default::default()
+            };
             rig.client
-                .list_alerts(AlertFilter::Open)
+                .set_setting(
+                    &format!("{}{name}", rocky_prism::HOST_SETTING_PREFIX),
+                    &serde_json::to_string(&entry).expect("json"),
+                    NOW,
+                )
                 .await
-                .expect("list")
-                .iter()
-                .filter(|a| a.id > 0)
-                .count(),
-            1
-        );
-        leader.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn outside_a_cluster_the_worker_always_leads() {
-        let rig = rig().await;
-        rig.clock.store(Utc::now().timestamp(), Ordering::SeqCst);
-        rig.fire("NodeNotReady").await;
-        let leader = Leader::start(rig.work("local"), None).expect("start");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while rig.posts().is_empty() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the leader never posted"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+                .expect("register host");
         }
-        leader.shutdown().await;
+        let refreshes = Arc::new(AtomicI64::new(0));
+        let quickme = serve(Router::new()
+            .route("/oidc/token", axum::routing::post({
+                let refreshes = Arc::clone(&refreshes);
+                move || async move {
+                    refreshes.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"access_token":"fake-access","refresh_token":"fake-rotated","expires_in":86400}))
+                }
+            }))
+            .route("/oidc/me", get(|| async { Json(json!({"sub":"owner"})) })))
+            .await;
+        let mut cfg = (*rig.cfg).clone();
+        cfg.quickme_refresher = host_b.into();
+        cfg.quickme_url = quickme;
+        rig.client
+            .set_mesh_leader(host_a, true, NOW)
+            .await
+            .expect("set initial mesh leader");
+        rig.client
+            .set_setting(
+                crate::quickme::SESSION_SETTING,
+                r#"{"refreshToken":"fake-refresh","subject":"owner"}"#,
+                NOW,
+            )
+            .await
+            .expect("QuickMe session");
+        let cfg = Arc::new(cfg);
+        let start = |name| {
+            let mut work = rig.work(name);
+            work.cfg = Arc::clone(&cfg);
+            Leader::start_probing(
+                work,
+                Duration::from_millis(75),
+                Timing {
+                    every: Duration::from_millis(50),
+                },
+            )
+        };
+        let leader_a = start(host_a);
+        let leader_b = start(host_b);
+        async fn leads(leader: &Leader, want: bool) {
+            tokio::time::timeout(Duration::from_secs(5), leader.health.clone().leading(want))
+                .await
+                .expect("leader state")
+                .expect("election running");
+        }
+        async fn marked(client: &PrismClient, want: &str) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if client
+                        .leader_mark()
+                        .await
+                        .unwrap()
+                        .is_some_and(|mark| mark.worker == want)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("leader mark");
+        }
+        leads(&leader_a, true).await;
+        marked(&rig.client, host_a).await;
+        assert!(!leader_b.health.answer(String::new()).leading);
+        // Named QuickMe refresher (host_b) refreshes independently even while not leading.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while refreshes.load(Ordering::SeqCst) != 1 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("named refresher runs independently");
+
+        // Graceful handoff host A -> host B: host A stops and acks, then host B starts.
+        rig.client
+            .set_mesh_leader(host_b, false, NOW + 10)
+            .await
+            .expect("switch to host B");
+        leads(&leader_a, false).await;
+        leads(&leader_b, true).await;
+        marked(&rig.client, host_b).await;
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+
+        leader_a.shutdown().await;
+        leader_b.shutdown().await;
     }
 
     #[tokio::test]
     async fn an_unreachable_t3_does_not_hold_up_alert_pushes() {
         let rig = rig().await;
-        rig.clock.store(Utc::now().timestamp(), Ordering::SeqCst);
+        let now = Utc::now().timestamp();
+        rig.clock.store(now, Ordering::SeqCst);
+        let entry = rocky_prism::HostEntry {
+            machine: "local".into(),
+            contact: "rocky://peer/local".into(),
+            node: rig.client.node().await.expect("node"),
+            registered_at: now,
+            ..Default::default()
+        };
+        rig.client
+            .set_setting(
+                &format!("{}local", rocky_prism::HOST_SETTING_PREFIX),
+                &serde_json::to_string(&entry).expect("json"),
+                now,
+            )
+            .await
+            .expect("register local host");
+        rig.client
+            .set_mesh_leader("local", true, now)
+            .await
+            .expect("mesh leader set");
         rig.t3.stalled.store(true, Ordering::SeqCst);
-        let leader = Leader::start(rig.work("local"), None).expect("start");
+        let work = rig.work("local");
+        let leader = Leader::start(work);
         // Let the first scan reach the stalled T3, then an alert fires.
         tokio::time::sleep(Duration::from_millis(500)).await;
         rig.fire("NodeNotReady").await;

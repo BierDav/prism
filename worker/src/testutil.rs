@@ -1,4 +1,4 @@
-//! Local fakes for tests: a Kubernetes Lease API, ntfy and T3's MCP endpoint.
+//! Local fakes for tests: health probes, ntfy and T3's MCP endpoint.
 
 use axum::{
     Json, Router,
@@ -23,7 +23,7 @@ pub async fn serve(app: Router) -> String {
     format!("http://{addr}")
 }
 
-/// A `prism host`'s `/health` (`crate::host::serve_health`), switchable
+/// A `prism host`'s `/health` (`crate::host::health_router`), switchable
 /// down (503) and up again.
 #[derive(Clone)]
 pub struct FakeHealth {
@@ -32,6 +32,7 @@ pub struct FakeHealth {
     pub url: String,
     scans: Arc<Mutex<Vec<String>>>,
     runs: Arc<Mutex<Vec<String>>>,
+    election: Arc<Mutex<Option<crate::mesh::Health>>>,
 }
 
 impl FakeHealth {
@@ -47,13 +48,21 @@ impl FakeHealth {
         let said = Arc::clone(&scans);
         let can = Arc::clone(&runs);
         let machine = machine.to_string();
+        let election: Arc<Mutex<Option<crate::mesh::Health>>> = Arc::default();
+        let state = Arc::clone(&election);
         let app = Router::new().route(
             "/health",
             get(move || {
+                let leading = state
+                    .lock()
+                    .expect("election")
+                    .as_ref()
+                    .is_some_and(|h| h.answer(machine.clone()).leading);
                 let answer = crate::host::HealthAnswer {
                     machine: machine.clone(),
                     scans: said.lock().expect("scans").clone(),
                     runs: can.lock().expect("runs").clone(),
+                    leading,
                 };
                 let up = flag.load(std::sync::atomic::Ordering::SeqCst);
                 async move {
@@ -70,7 +79,12 @@ impl FakeHealth {
             up,
             scans,
             runs,
+            election,
         }
+    }
+
+    pub fn publish(&self, election: &crate::leader::Leader) {
+        *self.election.lock().expect("election") = Some(election.health.clone());
     }
 
     pub fn set(&self, up: bool) {
@@ -128,11 +142,11 @@ impl FakeLeases {
         Router::new()
             .route(
                 "/apis/coordination.k8s.io/v1/namespaces/{ns}/leases",
-                post(create),
+                post(create_lease),
             )
             .route(
                 "/apis/coordination.k8s.io/v1/namespaces/{ns}/leases/{name}",
-                get(read).put(update),
+                get(read_lease).put(update_lease),
             )
             .with_state(self.clone())
     }
@@ -148,7 +162,7 @@ impl FakeLeases {
     }
 }
 
-async fn create(
+async fn create_lease(
     State(f): State<FakeLeases>,
     headers: HeaderMap,
     Json(mut body): Json<Value>,
@@ -167,7 +181,7 @@ async fn create(
     (StatusCode::CREATED, Json(body)).into_response()
 }
 
-async fn read(
+async fn read_lease(
     State(f): State<FakeLeases>,
     headers: HeaderMap,
     Path(_): Path<(String, String)>,
@@ -181,7 +195,7 @@ async fn read(
     }
 }
 
-async fn update(
+async fn update_lease(
     State(f): State<FakeLeases>,
     headers: HeaderMap,
     Path(_): Path<(String, String)>,

@@ -49,7 +49,15 @@ enum First<'a> {
     Join(&'a str),
 }
 
-const PLACEMENT_FRESH_REPORT_SECS: i64 = 3 * 60;
+/// How long a report with running threads counts: its host refreshes it
+/// every [`HOST_SEEN_REFRESH_SECS`] while they run, so a host that went
+/// away stops counting them within this on every replica.
+const PLACEMENT_FRESH_REPORT_SECS: i64 = 15 * 60;
+/// How long a report without running threads counts. Nothing in it needs
+/// evicting (it adds no load), so an idle host refreshes it only every
+/// [`HOST_IDLE_REFRESH_SECS`], and an idle mesh writes ~nothing: its
+/// catalog stays known for up to this long after its T3 went away.
+const PLACEMENT_IDLE_FRESH_REPORT_SECS: i64 = 12 * 60 * 60;
 /// How often an account with unchanged usage gets a new burn-rate sample.
 const PLACEMENT_SAMPLE_EVERY_SECS: i64 = 5 * 60;
 const PLACEMENT_DAY_REPORT_SECS: i64 = 24 * 60 * 60;
@@ -65,6 +73,17 @@ pub const GATEWAY_DISABLED: &str = "the gateway turned its account off";
 /// How often the apps' usage snapshot may change unless an account ran out
 /// or came back: each change replicates everywhere.
 const USAGE_SNAPSHOT_EVERY_SECS: i64 = 5 * 60;
+/// How long an account's new state (ran out, came back, turned off or on)
+/// must hold on the leader before it skips [`USAGE_SNAPSHOT_EVERY_SECS`].
+const USAGE_STATE_SETTLE_SECS: i64 = 60;
+/// How far apart two readings' resets may be and still be the same window:
+/// sources compute a reset from "resets in N seconds" and disagree by a
+/// little, while a new window resets hours after the one before.
+const RESET_JITTER_SECS: i64 = 10 * 60;
+/// How long a session window lasts.
+const SESSION_WINDOW_SECS: i64 = 5 * 60 * 60;
+/// How long a weekly window lasts.
+const WEEKLY_WINDOW_SECS: i64 = 7 * 24 * 60 * 60;
 /// The setting that holds the apps' [`PlacementUsageSnapshot`].
 const SETTING_PLACEMENT_USAGE: &str = "placement_usage";
 
@@ -92,10 +111,21 @@ pub struct PrismClient {
     /// write grows Rocky's history, and each worker sees enough syncs to keep
     /// its own over `PLACEMENT_BURN_WINDOW_SECS`.
     samples: std::sync::Mutex<BTreeMap<String, Vec<PlacementSample>>>,
-    /// Host-reported usage per model key (for pooled models like `agy-pro/*`
-    /// that have no single-account ClickHouse row), kept in memory so a host
-    /// that reports no usage inherits another host's recent reading.
-    host_usage: std::sync::Mutex<BTreeMap<String, (i64, PlacementUsageReading)>>,
+    /// Host-reported usage per model key and reporting machine (for pooled
+    /// models like `agy-pro/*` that have no single-account ClickHouse row),
+    /// kept in memory so a host that reports no usage inherits another
+    /// host's recent reading. Each key reads as the worst of its machines'
+    /// fresh readings ([`worst_window`]), whichever machine synced last.
+    host_usage: std::sync::Mutex<HostUsage>,
+    /// What each snapshot model last read as (ran out per window, blocked)
+    /// and since when, in memory: a change skips the snapshot's rate limit
+    /// only once it held for [`USAGE_STATE_SETTLE_SECS`].
+    usage_states: std::sync::Mutex<BTreeMap<String, (UsageState, i64)>>,
+    /// Active Lease generation for writing the apps' usage snapshot (0 when
+    /// this process is not the leader). Only the leader sets a non-zero
+    /// generation ([`PrismClient::set_usage_writer_generation`]); every other
+    /// worker and every host only reads it.
+    usage_writer: std::sync::atomic::AtomicU64,
     placement_usage_changed: tokio::sync::watch::Sender<()>,
     /// Serialises this process's writes of assistant conversations.
     pub(crate) assistant_lock: tokio::sync::Mutex<()>,
@@ -238,7 +268,9 @@ impl PrismClient {
             events_lock: tokio::sync::Mutex::new(()),
             samples: std::sync::Mutex::default(),
             host_usage: std::sync::Mutex::default(),
+            usage_states: std::sync::Mutex::default(),
             placement_usage_changed: tokio::sync::watch::channel(()).0,
+            usage_writer: std::sync::atomic::AtomicU64::new(0),
             assistant_lock: tokio::sync::Mutex::new(()),
             publications_lock: tokio::sync::Mutex::new(()),
             liveness: std::sync::Mutex::default(),
@@ -792,6 +824,19 @@ impl PrismClient {
         self.placement_usage_changed.subscribe()
     }
 
+    /// Sets the Lease generation with which this process writes the apps'
+    /// usage snapshot (`Some(gen)` while leading, `None` otherwise).
+    pub fn set_usage_writer_generation(&self, generation: Option<u64>) {
+        self.usage_writer
+            .store(generation.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Makes this process the one that writes the apps' usage snapshot
+    /// (`true`, generation 1), or one that only reads it (`false`).
+    pub fn set_usage_writer(&self, writer: bool) {
+        self.set_usage_writer_generation(writer.then_some(1));
+    }
+
     /// Re-ranks a connected host without writing its cached report back over a newer one.
     pub async fn refresh_placement(
         &self,
@@ -840,10 +885,15 @@ impl PrismClient {
         // transaction outgrows Rocky's statement quota or write timeout.
         let acks = self.new_move_acks(&machine, &req.moves).await?;
         self.write_move_acks(&machine, &acks, now_unix).await?;
-        // Every write here replicates to every worker, phone and Mac, and a
-        // replica refuses reads and new rows while it applies synced changes
-        // (`Incomplete`). So an unchanged report rewrites nothing, and only
-        // refreshes `seen_at` in place once it is HOST_SEEN_REFRESH_SECS old.
+        // Every write here replicates to every worker, phone and Mac, stays
+        // in Rocky's history, and a replica refuses reads and new rows while
+        // it applies synced changes (`Incomplete`). So an unchanged report
+        // rewrites nothing, and only refreshes `seen_at` in place: every
+        // HOST_SEEN_REFRESH_SECS while it has running threads (every replica
+        // drops a vanished host's running threads by that age, even when the
+        // server that took its reports vanished with it, as a sleeping
+        // laptop's own `prism host` does), every HOST_IDLE_REFRESH_SECS when
+        // it has none, so an idle T3 adds nothing.
         // Only running threads are stored: they are all the fleet-wide load
         // counts, and a host keeps every idle profile thread it ever ran
         // (hundreds), which would rewrite them all on every start and stop
@@ -864,42 +914,113 @@ impl PrismClient {
             })
             .collect::<Result<_, PrismError>>()?;
         let stored = self.stored_report(&machine).await?;
-        let same_threads = stored.as_ref().filter(|s| {
-            s.environment_id == req.environment_id && same_threads(&s.threads, &threads)
-        });
-        let changed_models = same_threads.filter(|s| s.models_json != models_json);
-        let refresh = same_threads.filter(|s| now_unix - s.seen_at >= HOST_SEEN_REFRESH_SECS);
-        if same_threads.is_none() || changed_models.is_some() || refresh.is_some() {
+        let threads_changed = stored
+            .as_ref()
+            .is_none_or(|s| !same_threads(&s.threads, &threads));
+
+        // 1a. `hosts` in its own single-table transaction (never multi-table with
+        // `threads`, so Rocky emits no cross-table outcome frames). `models_json`
+        // is only written on initial insert or when the catalog / environment
+        // actually changes, never on a thread change or `seen_at` refresh.
+        // An idle report refreshes only every HOST_IDLE_REFRESH_SECS (6 h),
+        // which a worker without PLACEMENT_IDLE_FRESH_REPORT_SECS (beta.21:
+        // 3 minutes) does not wait for: while the pods roll, one of those may
+        // briefly drop an idle host's catalog. A permanent short refresh
+        // would cost every idle mesh history instead. The interval follows
+        // the threads this report stores, so a host that starts running
+        // threads after hours idle refreshes `seen_at` with them, and they
+        // count at once.
+        let refresh_every = if threads.is_empty() {
+            HOST_IDLE_REFRESH_SECS
+        } else {
+            HOST_SEEN_REFRESH_SECS
+        };
+        let report_id: String = match &stored {
+            None => {
+                let machine_w = machine.clone();
+                let env_id_w = req.environment_id.clone();
+                let models_w = models_json.clone();
+                self.db
+                    .write(async move |tx| {
+                        tx.execute("DELETE FROM hosts WHERE name = ?", params![machine_w.clone()])
+                            .await
+                            .map_err(storage_err)?;
+                        let hid = tx.next_id("hosts").await.map_err(storage_err)?;
+                        let report = hid.to_string();
+                        tx.execute(
+                            "INSERT INTO hosts (id, name, seen_at, environment_id, models_json) VALUES (?, ?, ?, ?, ?)",
+                            params![hid, machine_w, now_unix, env_id_w, models_w],
+                        )
+                        .await
+                        .map_err(storage_err)?;
+                        Ok::<String, PrismError>(report)
+                    })
+                    .await?
+            }
+            Some(s) => {
+                let report = hex_string(&id_bytes(&s.id));
+                if s.environment_id != req.environment_id || s.models_json != models_json {
+                    let id = s.id.clone();
+                    let env_id_w = req.environment_id.clone();
+                    let models_w = models_json.clone();
+                    self.db
+                        .write(async move |tx| {
+                            tx.execute(
+                                "UPDATE hosts SET seen_at = ?, environment_id = ?, models_json = ? WHERE id = ?",
+                                params![now_unix, env_id_w, models_w, id],
+                            )
+                            .await?;
+                            Ok::<_, PrismError>(())
+                        })
+                        .await?;
+                } else if now_unix - s.seen_at >= refresh_every {
+                    let id = s.id.clone();
+                    self.db
+                        .write(async move |tx| {
+                            tx.execute(
+                                "UPDATE hosts SET seen_at = ? WHERE id = ?",
+                                params![now_unix, id],
+                            )
+                            .await?;
+                            Ok::<_, PrismError>(())
+                        })
+                        .await?;
+                }
+                report
+            }
+        };
+
+        // 1b. `threads` in its own single-table transaction, only when the set
+        // of running threads actually changed.
+        if threads_changed {
             let machine_w = machine.clone();
-            let env_id_w = req.environment_id.clone();
-            let write_full = same_threads.is_none();
-            let changed_id = changed_models.map(|s| s.id.clone());
-            let refresh_id = refresh.map(|s| s.id.clone());
             self.db
                 .write(async move |tx| {
-                    if write_full {
-                        write_report_tx(
-                            tx,
-                            &machine_w,
-                            &env_id_w,
-                            &models_json,
-                            &threads,
-                            now_unix,
-                        )
-                        .await?;
-                    } else if let Some(id) = changed_id {
-                        // Usage and catalog changes don't invalidate the thread snapshot.
+                    tx.execute(
+                        "DELETE FROM threads WHERE host = ?",
+                        params![machine_w.clone()],
+                    )
+                    .await
+                    .map_err(storage_err)?;
+                    for thread in threads {
+                        let tid = tx.next_id("threads").await.map_err(storage_err)?;
                         tx.execute(
-                            "UPDATE hosts SET seen_at = ?, models_json = ? WHERE id = ?",
-                            params![now_unix, models_json, id],
+                            "INSERT INTO threads (id, host, thread_id, title, profile, selection_json, model, running, updated_at, report) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            params![
+                                tid,
+                                machine_w.clone(),
+                                thread.thread_id,
+                                thread.title,
+                                thread.profile,
+                                thread.selection_json,
+                                thread.model,
+                                thread.running,
+                                now_unix,
+                                report_id.clone(),
+                            ],
                         )
-                        .await?;
-                    } else if let Some(id) = refresh_id {
-                        tx.execute(
-                            "UPDATE hosts SET seen_at = ? WHERE id = ?",
-                            params![now_unix, id],
-                        )
-                        .await?;
+                        .await
+                        .map_err(storage_err)?;
                     }
                     Ok::<_, PrismError>(())
                 })
@@ -908,63 +1029,6 @@ impl PrismClient {
         self.after_report(machine, req, now_unix, now_time, usage, true)
             .await
     }
-}
-
-/// Replaces this host's `hosts` row and its `threads` rows.
-async fn write_report_tx(
-    tx: &mut rocky_sdk::Transaction,
-    machine: &str,
-    environment_id: &str,
-    models_json: &str,
-    threads: &[StoredThread],
-    now_unix: i64,
-) -> Result<(), PrismError> {
-    let machine = machine.to_string();
-    let models_json = models_json.to_string();
-    tx.execute("DELETE FROM hosts WHERE name = ?", params![machine.clone()])
-        .await
-        .map_err(storage_err)?;
-    let hid = tx.next_id("hosts").await.map_err(storage_err)?;
-    let report = hid.to_string();
-    tx.execute(
-        "INSERT INTO hosts (id, name, seen_at, environment_id, models_json) VALUES (?, ?, ?, ?, ?)",
-        params![
-            hid,
-            machine.clone(),
-            now_unix,
-            environment_id.to_string(),
-            models_json,
-        ],
-    )
-    .await
-    .map_err(storage_err)?;
-    tx.execute(
-        "DELETE FROM threads WHERE host = ?",
-        params![machine.clone()],
-    )
-    .await
-    .map_err(storage_err)?;
-    for thread in threads {
-        let tid = tx.next_id("threads").await.map_err(storage_err)?;
-        tx.execute(
-            "INSERT INTO threads (id, host, thread_id, title, profile, selection_json, model, running, updated_at, report) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![
-                tid,
-                machine.clone(),
-                thread.thread_id.clone(),
-                thread.title.clone(),
-                thread.profile.clone(),
-                thread.selection_json.clone(),
-                thread.model.clone(),
-                thread.running,
-                now_unix,
-                report.clone(),
-            ],
-        )
-        .await
-        .map_err(storage_err)?;
-    }
-    Ok(())
 }
 
 impl PrismClient {
@@ -978,9 +1042,8 @@ impl PrismClient {
         usage: &UsageByAccount,
         fresh_report: bool,
     ) -> Result<PlacementSyncResponse, PrismError> {
-        // 2. Load fresh reports (< 3m) for fleet-wide running counts and optionId fallbacks.
-        let fresh_since = now_unix - PLACEMENT_FRESH_REPORT_SECS;
-        let fresh_hosts = self.hosts_since(fresh_since).await?;
+        // 2. Load fresh reports for fleet-wide running counts and optionId fallbacks.
+        let fresh_hosts = self.fresh_hosts(now_unix).await?;
         let fresh_threads = self.running_threads_for_hosts(&fresh_hosts).await?;
 
         let mut running_by_account: BTreeMap<String, i32> = BTreeMap::new();
@@ -1003,7 +1066,10 @@ impl PrismClient {
         // Share host-reported usage (e.g. pooled models like agy-pro/* that
         // have no single-account ClickHouse row) across hosts via in-memory
         // cache + the replicated usage snapshot.
-        let shared_host_usage = {
+        // Two hosts may read the same account differently (99% and 100%):
+        // each key reads as the worst of every machine's fresh reading, the
+        // same whichever host synced last, so the snapshot doesn't flap.
+        let shared_host_usage: BTreeMap<String, PlacementUsageReading> = {
             let mut cache = self.host_usage.lock().expect("host_usage");
             let mut changed = false;
             if fresh_report {
@@ -1012,31 +1078,64 @@ impl PrismClient {
                         let key = model_key(&m.instance_id, &m.model);
                         let reading = PlacementUsageReading {
                             session: m.session.clone(),
+                            session_at: m.session.as_ref().map(|_| now_unix),
+                            session_latest_reset: None,
                             weekly: m.weekly.clone(),
+                            weekly_at: m.weekly.as_ref().map(|_| now_unix),
+                            weekly_latest_reset: None,
                             blocked: None,
                         };
-                        changed |= cache.get(&key).is_none_or(|(_, old)| {
+                        let by_machine = cache.entry(key).or_default();
+                        changed |= by_machine.get(&machine).is_none_or(|(_, old)| {
                             old.session != reading.session || old.weekly != reading.weekly
                         });
-                        cache.insert(key, (now_unix, reading));
+                        by_machine.insert(machine.clone(), (now_unix, reading));
                     }
                 }
             }
-            cache.retain(|_, (at, _)| now_unix - *at <= USAGE_FRESH_SECS);
+            cache.retain(|_, by_machine| {
+                by_machine.retain(|_, (at, _)| now_unix - *at <= USAGE_FRESH_SECS);
+                !by_machine.is_empty()
+            });
             if changed {
                 self.placement_usage_changed.send_replace(());
             }
-            cache.clone()
+            cache
+                .iter()
+                .map(|(key, by_machine)| {
+                    let sessions: Vec<&PlacementWindow> = by_machine
+                        .values()
+                        .filter_map(|(_, r)| r.session.as_ref())
+                        .collect();
+                    let weeklies: Vec<&PlacementWindow> = by_machine
+                        .values()
+                        .filter_map(|(_, r)| r.weekly.as_ref())
+                        .collect();
+                    let (session, session_latest_reset) = merge_windows(&sessions, &[], now_time);
+                    let (weekly, weekly_latest_reset) = merge_windows(&weeklies, &[], now_time);
+                    let reading = PlacementUsageReading {
+                        session,
+                        session_at: None,
+                        session_latest_reset,
+                        weekly,
+                        weekly_at: None,
+                        weekly_latest_reset,
+                        blocked: None,
+                    };
+                    (key.clone(), reading)
+                })
+                .collect()
         };
-        let snapshot_fallback = self
-            .usage_snapshot()
-            .await
-            .ok()
-            .flatten()
-            .filter(|s| now_unix - s.at <= USAGE_FRESH_SECS);
+        // The leader's snapshot counts beside this server's own readings,
+        // anchored to the latest reset ([`merge_windows`]), so every server
+        // ranks an account alike once the snapshot synced to it, whatever its
+        // own hosts read.
+        let snapshot = self.usage_snapshot().await.ok().flatten();
+        let writer = self.usage_writer.load(std::sync::atomic::Ordering::SeqCst) != 0;
 
         // Prefer this host's own optionIds.
         let mut host_models: BTreeMap<String, PlacementHostModel> = BTreeMap::new();
+        let mut host_anchors: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
         for m in &req.models {
             let k = model_key(&m.instance_id, &m.model);
             if let Some(r) = &m.reasoning
@@ -1044,12 +1143,18 @@ impl PrismClient {
             {
                 option_ids.insert(k.clone(), r.option_id.clone());
             }
-            let shared = shared_host_usage.get(&k).map(|(_, r)| r).or_else(|| {
-                snapshot_fallback
-                    .as_ref()
-                    .and_then(|s| s.models.get(&k.replace('\0', "/")))
-            });
-            host_models.insert(k, usage_readings(m, usage, shared, now_time));
+            let shared = merged_usage(
+                shared_host_usage.get(&k),
+                snapshot.as_ref().and_then(|s| {
+                    s.models
+                        .get(&k.replace('\0', "/"))
+                        .map(|r| snapshot_reading(r, s.at, writer, now_time))
+                }),
+                now_time,
+            );
+            let (hm, anchors) = usage_readings_with_anchors(m, usage, shared.as_ref(), now_time);
+            host_models.insert(k.clone(), hm);
+            host_anchors.insert(k, anchors);
         }
 
         // 3. Record session samples for burn rate, in memory. Every host
@@ -1084,7 +1189,7 @@ impl PrismClient {
         // Best effort: the apps' copy of these readings. A busy replica only
         // delays it to a later sync.
         let _ = self
-            .store_usage_snapshot(&host_models, &loads, now_unix)
+            .store_usage_snapshot(&host_models, &host_anchors, &loads, now_unix)
             .await;
 
         // 5. Rank all profiles for this host, each with the profiles it
@@ -1369,12 +1474,10 @@ impl PrismClient {
         let day_hosts = self
             .hosts_since(now_unix - PLACEMENT_DAY_REPORT_SECS)
             .await?;
-        let fresh_since = now_unix - PLACEMENT_FRESH_REPORT_SECS;
-
-        let fresh_hosts: Vec<HostReport> = day_hosts
+        let fresh_hosts = self.fresh_hosts(now_unix).await?;
+        let fresh_reports: BTreeSet<(&str, &str)> = fresh_hosts
             .iter()
-            .filter(|h| h.seen_at >= fresh_since)
-            .cloned()
+            .map(|h| (h.name.as_str(), h.report.as_str()))
             .collect();
         let running_by_account = self.running_threads_for_hosts(&fresh_hosts).await?;
 
@@ -1390,12 +1493,16 @@ impl PrismClient {
         let snapshot = self.usage_snapshot().await?.unwrap_or_default();
 
         for host in &day_hosts {
-            if host.name == cluster_machine && host.seen_at >= fresh_since {
+            if host.name == cluster_machine
+                && fresh_reports.contains(&(host.name.as_str(), host.report.as_str()))
+            {
                 let mut cm = BTreeMap::new();
                 for m in &host.models {
-                    let reading = snapshot
+                    let raw_reading = snapshot
                         .models
                         .get(&format!("{}/{}", m.instance_id, m.model));
+                    let reading =
+                        raw_reading.map(|r| snapshot_reading(r, snapshot.at, false, now_time));
                     cm.insert(
                         model_key(&m.instance_id, &m.model),
                         PlacementHostModel {
@@ -1403,12 +1510,14 @@ impl PrismClient {
                                 .blocked
                                 .clone()
                                 .filter(|b| !b.is_empty())
-                                .or_else(|| reading.and_then(|r| r.blocked.clone()))
+                                .or_else(|| raw_reading.and_then(|r| r.blocked.clone()))
                                 .or_else(|| m.blocked.clone()),
                             session: reading
+                                .as_ref()
                                 .and_then(|r| r.session.clone())
                                 .or_else(|| m.session.clone()),
                             weekly: reading
+                                .as_ref()
                                 .and_then(|r| r.weekly.clone())
                                 .or_else(|| m.weekly.clone()),
                         },
@@ -2519,8 +2628,10 @@ impl PrismClient {
     }
 
     /// Stores `(move id, state)` acknowledgements for `machine`, at most
-    /// [`MOVE_ACKS_PER_WRITE`] per transaction. A write that fails leaves the
-    /// earlier ones stored; the retry skips them ([`Self::new_move_acks`]).
+    /// [`MOVE_ACKS_PER_WRITE`] per transaction, and marks the acknowledged
+    /// `instructions` rows done in separate single-table transactions. A write
+    /// that fails leaves the earlier ones stored; the retry skips them
+    /// ([`Self::new_move_acks`]).
     async fn write_move_acks(
         &self,
         machine: &str,
@@ -2529,14 +2640,133 @@ impl PrismClient {
     ) -> Result<(), PrismError> {
         for chunk in acks.chunks(MOVE_ACKS_PER_WRITE) {
             let chunk = chunk.to_vec();
-            let machine = machine.to_string();
+            let machine_w = machine.to_string();
             self.db
                 .write(async move |tx| {
                     for (id, state) in chunk {
                         let aid = tx.next_id("move_acks").await?;
                         tx.execute(
                             "INSERT INTO move_acks (id, instruction_id, host, state, at) VALUES (?, ?, ?, ?, ?)",
-                            params![aid, id, machine.clone(), state, now_unix],
+                            params![aid, id, machine_w.clone(), state, now_unix],
+                        )
+                        .await?;
+                    }
+                    Ok::<_, PrismError>(())
+                })
+                .await?;
+        }
+        for chunk in acks.chunks(MOVE_ACKS_PER_WRITE) {
+            let chunk = chunk.to_vec();
+            let machine_w = machine.to_string();
+            self.db
+                .write(async move |tx| {
+                    for (id, state) in chunk {
+                        tx.execute(
+                            "UPDATE instructions SET state = ?, done_at = ? WHERE instruction_id = ? AND host = ? AND done_at IS NULL",
+                            params![state, now_unix, id, machine_w.clone()],
+                        )
+                        .await?;
+                    }
+                    Ok::<_, PrismError>(())
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Removes acknowledged `instructions` and `move_acks` older than `before`,
+    /// writing nothing when there is nothing to prune.
+    ///
+    /// A move's state comes from its acknowledgements as well as its
+    /// `instructions` row, and rows acknowledged before `done_at` existed (or
+    /// whose done update was lost) still have `done_at IS NULL`. Those are first
+    /// marked done from their latest acknowledgement, so dropping an old
+    /// acknowledgement never turns an answered move back into an open one.
+    pub async fn prune_done_instructions(&self, before: i64) -> Result<(), PrismError> {
+        self.backfill_acked_instructions().await?;
+        let mut rows = self
+            .db
+            .query(
+                "SELECT id FROM instructions WHERE done_at IS NOT NULL AND done_at < ? LIMIT 1",
+                params![before],
+            )
+            .await
+            .map_err(storage_err)?;
+        let has_done = rows.next().await.map_err(storage_err)?.is_some();
+        drop(rows);
+        if has_done {
+            self.db
+                .write(async move |tx| {
+                    tx.execute(
+                        "DELETE FROM instructions WHERE done_at IS NOT NULL AND done_at < ?",
+                        params![before],
+                    )
+                    .await?;
+                    Ok::<_, PrismError>(())
+                })
+                .await?;
+        }
+        let mut rows = self
+            .db
+            .query(
+                "SELECT id FROM move_acks WHERE at < ? LIMIT 1",
+                params![before],
+            )
+            .await
+            .map_err(storage_err)?;
+        let has_acks = rows.next().await.map_err(storage_err)?.is_some();
+        drop(rows);
+        if has_acks {
+            self.db
+                .write(async move |tx| {
+                    tx.execute("DELETE FROM move_acks WHERE at < ?", params![before])
+                        .await?;
+                    Ok::<_, PrismError>(())
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Marks every acknowledged move whose `instructions` row still has
+    /// `done_at IS NULL` done, with the state and time of its latest
+    /// acknowledgement. Writes nothing when no such row exists.
+    async fn backfill_acked_instructions(&self) -> Result<(), PrismError> {
+        let mut rows = self
+            .db
+            .query(
+                "SELECT instruction_id, host FROM instructions WHERE kind = 'move' AND done_at IS NULL",
+                params![],
+            )
+            .await
+            .map_err(storage_err)?;
+        let mut pending: BTreeSet<(String, String)> = BTreeSet::new();
+        while let Some(row) = rows.next().await.map_err(storage_err)? {
+            pending.insert((
+                row.get::<String>("host").map_err(storage_err)?,
+                row.get::<String>("instruction_id").map_err(storage_err)?,
+            ));
+        }
+        drop(rows);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let acks = self.latest_move_acks().await?;
+        let backfill: Vec<(String, String, String, i64)> = pending
+            .into_iter()
+            .filter_map(|key| {
+                let (state, at) = acks.get(&key)?.clone();
+                Some((key.0, key.1, state, at))
+            })
+            .collect();
+        for chunk in backfill.chunks(MOVE_ACKS_PER_WRITE) {
+            let chunk = chunk.to_vec();
+            self.db
+                .write(async move |tx| {
+                    for (host, id, state, at) in chunk {
+                        tx.execute(
+                            "UPDATE instructions SET state = ?, done_at = ? WHERE instruction_id = ? AND host = ? AND done_at IS NULL",
+                            params![state, at, id, host],
                         )
                         .await?;
                     }
@@ -2550,6 +2780,19 @@ impl PrismClient {
     /// Returns the acknowledged state per (host, move id): the latest by time,
     /// ties broken by the larger Rocky id.
     async fn move_ack_states(&self) -> Result<BTreeMap<(String, String), String>, PrismError> {
+        Ok(self
+            .latest_move_acks()
+            .await?
+            .into_iter()
+            .map(|(k, (state, _))| (k, state))
+            .collect())
+    }
+
+    /// Returns the latest acknowledgement per (host, move id) as (state, at):
+    /// the latest by time, ties broken by the larger Rocky id.
+    async fn latest_move_acks(
+        &self,
+    ) -> Result<BTreeMap<(String, String), (String, i64)>, PrismError> {
         let mut rows = self
             .db
             .query(
@@ -2580,7 +2823,7 @@ impl PrismClient {
         }
         Ok(latest
             .into_iter()
-            .map(|(k, (_, state))| (k, state))
+            .map(|(k, ((at, _), state))| (k, (state, at)))
             .collect())
     }
 
@@ -2827,6 +3070,39 @@ impl PrismClient {
         Ok(out)
     }
 
+    /// The reports that count now: each host's latest, when it is younger
+    /// than [`PLACEMENT_FRESH_REPORT_SECS`], or younger than
+    /// [`PLACEMENT_IDLE_FRESH_REPORT_SECS`] and without running threads.
+    async fn fresh_hosts(&self, now_unix: i64) -> Result<Vec<HostReport>, PrismError> {
+        let hosts = self
+            .hosts_since(now_unix - PLACEMENT_IDLE_FRESH_REPORT_SECS)
+            .await?;
+        let fresh_since = now_unix - PLACEMENT_FRESH_REPORT_SECS;
+        if hosts.iter().all(|h| h.seen_at >= fresh_since) {
+            return Ok(hosts);
+        }
+        let mut running = BTreeSet::new();
+        let mut rows = self
+            .db
+            .query(
+                "SELECT host, report FROM threads WHERE running != 0",
+                params![],
+            )
+            .await
+            .map_err(storage_err)?;
+        while let Some(row) = rows.next().await.map_err(storage_err)? {
+            let host: String = row.get("host").map_err(storage_err)?;
+            let report: String = row.get("report").map_err(storage_err)?;
+            running.insert((host, report));
+        }
+        Ok(hosts
+            .into_iter()
+            .filter(|h| {
+                h.seen_at >= fresh_since || !running.contains(&(h.name.clone(), h.report.clone()))
+            })
+            .collect())
+    }
+
     /// Counts running threads per account, taking each host's threads only from
     /// the report `hosts` resolved to.
     async fn running_threads_for_hosts(
@@ -2905,39 +3181,115 @@ impl PrismClient {
     /// The readings and burn rates the workers ranked with last, for the apps.
     pub async fn usage_snapshot(&self) -> Result<Option<PlacementUsageSnapshot>, PrismError> {
         Ok(self
-            .get_setting(SETTING_PLACEMENT_USAGE)
+            .get_setting_by_generation(SETTING_PLACEMENT_USAGE)
             .await?
             .and_then(|raw| serde_json::from_str(&raw).ok()))
     }
 
-    /// Merges this sync's readings (whole percents) and this worker's burn
-    /// rates into the apps' snapshot. Writes only when something changed, and
-    /// then at most every `USAGE_SNAPSHOT_EVERY_SECS` unless a window ran out
-    /// or came back, or the gateway turned an account off or on, which changes
-    /// what the apps should show at once.
+    /// On the leader only ([`PrismClient::set_usage_writer_generation`]):
+    /// merges this sync's measured readings (unrounded, so 99.5% never falsely
+    /// exhausts an account) and the leader's burn rates into the apps'
+    /// snapshot, fenced by the active Lease generation. Each window tracks
+    /// its own observation time so an unrelated write never revives an
+    /// expired minimum. Writes only when something materially changed
+    /// (whole-percent rounding or an exhaustion-threshold crossing), and then
+    /// at most every `USAGE_SNAPSHOT_EVERY_SECS` unless a window ran out or
+    /// came back, or the gateway turned an account off or on, and only once
+    /// that held for [`USAGE_STATE_SETTLE_SECS`] on the leader.
     async fn store_usage_snapshot(
         &self,
         host_models: &BTreeMap<String, PlacementHostModel>,
+        host_anchors: &BTreeMap<String, (Option<String>, Option<String>)>,
         loads: &BTreeMap<String, PlacementLoad>,
         now_unix: i64,
     ) -> Result<(), PrismError> {
+        let generation = self.usage_writer.load(std::sync::atomic::Ordering::SeqCst);
+        if generation == 0 {
+            return Ok(());
+        }
         let old = self.usage_snapshot().await?.unwrap_or_default();
+        if old.generation > generation {
+            return Ok(());
+        }
+        let now_time = DateTime::from_timestamp(now_unix, 0).unwrap_or_else(Utc::now);
         let mut next = old.clone();
+        next.generation = generation;
         for (k, h) in host_models {
             let key = k.replace('\0', "/");
             // Only the workers' own block: the apps see the host's in its report.
             let blocked = h.blocked.clone().filter(|b| b == GATEWAY_DISABLED);
+            let (s_anchor, w_anchor) = host_anchors
+                .get(k)
+                .map(|(s, w)| (s.as_deref(), w.as_deref()))
+                .unwrap_or((None, None));
             if h.session.is_some() || h.weekly.is_some() || blocked.is_some() {
+                let before = old.models.get(&key);
+                let merge_one =
+                    |fresh: Option<&PlacementWindow>,
+                     fresh_anchor: Option<&str>,
+                     prev: Option<&PlacementWindow>,
+                     prev_at: Option<i64>,
+                     prev_anchor: Option<&str>,
+                     length: i64|
+                     -> (Option<PlacementWindow>, Option<i64>, Option<String>) {
+                        let prev_obs = prev_at.unwrap_or(old.at);
+                        let floor = prev.filter(|f| floor_counts(f, prev_obs, length, now_time));
+                        let floor_anchor = prev_anchor
+                            .filter(|_| floor.is_some())
+                            .filter(|a| anchor_counts(a, prev_obs, length, now_time));
+                        let mut cands = Vec::new();
+                        if let Some(w) = fresh {
+                            cands.push(w);
+                        }
+                        if let Some(f) = floor {
+                            cands.push(f);
+                        }
+                        let mut anchors = Vec::new();
+                        if let Some(a) = fresh_anchor {
+                            anchors.push(a);
+                        }
+                        if let Some(a) = floor_anchor {
+                            anchors.push(a);
+                        }
+                        let (winner, latest_reset) = merge_windows(&cands, &anchors, now_time);
+                        let obs_at = match (&winner, fresh, floor) {
+                            (None, _, _) => None,
+                            (Some(w), Some(f), _) if w == f => Some(now_unix),
+                            (Some(_), _, Some(_)) => Some(prev_obs),
+                            (Some(_), _, None) => Some(now_unix),
+                        };
+                        (winner, obs_at, latest_reset)
+                    };
+                let (session, session_at, session_latest_reset) = merge_one(
+                    h.session.as_ref(),
+                    s_anchor,
+                    before.and_then(|b| b.session.as_ref()),
+                    before.and_then(|b| b.session_at),
+                    before.and_then(|b| b.session_latest_reset.as_deref()),
+                    SESSION_WINDOW_SECS,
+                );
+                let (weekly, weekly_at, weekly_latest_reset) = merge_one(
+                    h.weekly.as_ref(),
+                    w_anchor,
+                    before.and_then(|b| b.weekly.as_ref()),
+                    before.and_then(|b| b.weekly_at),
+                    before.and_then(|b| b.weekly_latest_reset.as_deref()),
+                    WEEKLY_WINDOW_SECS,
+                );
                 next.models.insert(
                     key,
                     PlacementUsageReading {
-                        session: h.session.as_ref().map(whole_percent),
-                        weekly: h.weekly.as_ref().map(whole_percent),
+                        session,
+                        session_at,
+                        session_latest_reset,
+                        weekly,
+                        weekly_at,
+                        weekly_latest_reset,
                         blocked,
                     },
                 );
-            } else if let Some(old) = next.models.get_mut(&key) {
-                old.blocked = None;
+            } else if let Some(old_entry) = next.models.get_mut(&key) {
+                old_entry.blocked = None;
             }
         }
         next.burn = loads
@@ -2947,26 +3299,34 @@ impl PrismClient {
                 Some((acct.clone(), (burn * 10.0).round() / 10.0))
             })
             .collect();
-        if next == old {
+        // A state change counts only once it held here for a while: one that
+        // flips back and forth never skips the rate limit.
+        let ran_out_or_back = {
+            let mut states = self.usage_states.lock().expect("usage_states");
+            states.retain(|k, _| next.models.contains_key(k));
+            next.models.iter().fold(false, |settled, (k, r)| {
+                let state = usage_state(Some(r));
+                let since = match states.get(k) {
+                    Some((held, since)) if *held == state => *since,
+                    _ => {
+                        states.insert(k.clone(), (state, now_unix));
+                        now_unix
+                    }
+                };
+                settled
+                    || (state != usage_state(old.models.get(k))
+                        && now_unix - since >= USAGE_STATE_SETTLE_SECS)
+            })
+        };
+        if snapshots_equivalent(&old, &next) {
             return Ok(());
         }
-        let full = |r: Option<&PlacementUsageReading>| {
-            r.map(|r| {
-                [&r.session, &r.weekly].map(|w| w.as_ref().is_some_and(|w| w.used_percent >= 100.0))
-            })
-            .unwrap_or_default()
-        };
-        let blocked = |r: Option<&PlacementUsageReading>| r.is_some_and(|r| r.blocked.is_some());
-        let ran_out_or_back = next.models.iter().any(|(k, r)| {
-            full(Some(r)) != full(old.models.get(k))
-                || blocked(Some(r)) != blocked(old.models.get(k))
-        });
         if !ran_out_or_back && now_unix - old.at < USAGE_SNAPSHOT_EVERY_SECS {
             return Ok(());
         }
         next.at = now_unix;
         let raw = serde_json::to_string(&next).map_err(storage_err)?;
-        self.set_setting(SETTING_PLACEMENT_USAGE, &raw, now_unix)
+        self.set_setting_if_generation(SETTING_PLACEMENT_USAGE, &raw, generation, now_unix)
             .await
     }
 }
@@ -2980,9 +3340,13 @@ struct HostReport {
     models: Vec<PlacementSyncModel>,
 }
 
-/// How often an unchanged host report refreshes its `seen_at`. Reports count
-/// as fresh for PLACEMENT_FRESH_REPORT_SECS (3 minutes).
-const HOST_SEEN_REFRESH_SECS: i64 = 60;
+/// How often an unchanged host report with running threads refreshes its
+/// `seen_at`. Such reports count as fresh for PLACEMENT_FRESH_REPORT_SECS
+/// (15 minutes).
+const HOST_SEEN_REFRESH_SECS: i64 = 10 * 60;
+/// How often an unchanged report without running threads refreshes it,
+/// well inside PLACEMENT_IDLE_FRESH_REPORT_SECS.
+const HOST_IDLE_REFRESH_SECS: i64 = 6 * 60 * 60;
 /// Move acknowledgements stored per write transaction: two statements each,
 /// well inside Rocky's 256 statements and its 5-second write timeout.
 const MOVE_ACKS_PER_WRITE: usize = 64;
@@ -3008,36 +3372,42 @@ struct StoredReport {
 }
 
 /// What a model ranks with. Each window is its account's from ClickHouse
-/// when `usage` read it within [`USAGE_FRESH_SECS`], else this host's
-/// reading, else another host's recent reading (for pooled models like
+/// when `usage` read it within [`USAGE_FRESH_SECS`], else the worst of this
+/// host's reading and the hosts' recent ones (for pooled models like
 /// `agy-pro/*`). An older ClickHouse reading still counts as a floor until
 /// its window resets: usage only grows until then, and a host may report
 /// nothing or 0% for an account the gateway stopped reading. A model whose
 /// account the gateway turned off is blocked ([`GATEWAY_DISABLED`]).
-fn usage_readings(
+fn usage_readings_with_anchors(
     m: &PlacementSyncModel,
     usage: &UsageByAccount,
     shared: Option<&PlacementUsageReading>,
     now: DateTime<Utc>,
-) -> PlacementHostModel {
+) -> (PlacementHostModel, (Option<String>, Option<String>)) {
     let account = usage.get(account_of(&m.model));
     let fresh = account.is_some_and(|u| now.timestamp() - u.observed_at <= USAGE_FRESH_SECS);
     let window = |ch: Option<&PlacementWindow>,
                   host: Option<&PlacementWindow>,
-                  other: Option<&PlacementWindow>| {
+                  other: Option<&PlacementWindow>,
+                  other_anchor: Option<&str>,
+                  length: i64| {
         if fresh && let Some(ch) = ch {
-            return Some(ch.clone());
+            return (Some(ch.clone()), None);
         }
-        let reported = host.or(other);
-        let floor = ch.filter(|w| parse_placement_time(&w.resets_at).is_some_and(|t| t > now));
-        match (reported, floor) {
-            (Some(r), Some(f)) => {
-                let used =
-                    |w: &PlacementWindow| live_used(Some(w), now).map_or(0.0, |w| w.used_percent);
-                Some(if used(f) > used(r) { f } else { r }.clone())
-            }
-            (r, f) => r.or(f).cloned(),
+        let mut cands = Vec::new();
+        if let Some(w) = host {
+            cands.push(w);
         }
+        if let Some(w) = other {
+            cands.push(w);
+        }
+        if let Some(w) =
+            ch.filter(|w| account.is_some_and(|u| floor_counts(w, u.observed_at, length, now)))
+        {
+            cands.push(w);
+        }
+        let anchors: Vec<&str> = other_anchor.into_iter().collect();
+        merge_windows(&cands, &anchors, now)
     };
     let blocked = m
         .blocked
@@ -3049,28 +3419,254 @@ fn usage_readings(
                 .then(|| GATEWAY_DISABLED.to_string())
         })
         .or_else(|| m.blocked.clone());
-    PlacementHostModel {
-        blocked,
-        session: window(
-            account.and_then(|u| u.session.as_ref()),
-            m.session.as_ref(),
-            shared.and_then(|s| s.session.as_ref()),
-        ),
-        weekly: window(
-            account.and_then(|u| u.weekly.as_ref()),
-            m.weekly.as_ref(),
-            shared.and_then(|s| s.weekly.as_ref()),
-        ),
+    let (session, session_anchor) = window(
+        account.and_then(|u| u.session.as_ref()),
+        m.session.as_ref(),
+        shared.and_then(|s| s.session.as_ref()),
+        shared.and_then(|s| s.session_latest_reset.as_deref()),
+        SESSION_WINDOW_SECS,
+    );
+    let (weekly, weekly_anchor) = window(
+        account.and_then(|u| u.weekly.as_ref()),
+        m.weekly.as_ref(),
+        shared.and_then(|s| s.weekly.as_ref()),
+        shared.and_then(|s| s.weekly_latest_reset.as_deref()),
+        WEEKLY_WINDOW_SECS,
+    );
+    (
+        PlacementHostModel {
+            blocked,
+            session,
+            weekly,
+        },
+        (session_anchor, weekly_anchor),
+    )
+}
+
+/// Whether two windows are equivalent for snapshot write suppression: same
+/// reset, same display-rounded percent, and on the same side of the 100%
+/// exhaustion threshold (so 99.5% -> 100.0% is never suppressed).
+fn windows_equivalent(a: Option<&PlacementWindow>, b: Option<&PlacementWindow>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.resets_at == b.resets_at
+                && a.used_percent.round() == b.used_percent.round()
+                && (a.used_percent >= 100.0) == (b.used_percent >= 100.0)
+        }
+        _ => false,
     }
 }
 
-/// A window rounded to whole percents, so the snapshot changes only when the
-/// apps would show a different number.
-fn whole_percent(w: &PlacementWindow) -> PlacementWindow {
-    PlacementWindow {
-        used_percent: w.used_percent.round(),
-        resets_at: w.resets_at.clone(),
+fn snapshots_equivalent(old: &PlacementUsageSnapshot, next: &PlacementUsageSnapshot) -> bool {
+    if old.burn != next.burn || old.models.len() != next.models.len() {
+        return false;
     }
+    old.models.iter().all(|(k, a)| {
+        next.models.get(k).is_some_and(|b| {
+            windows_equivalent(a.session.as_ref(), b.session.as_ref())
+                && windows_equivalent(a.weekly.as_ref(), b.weekly.as_ref())
+                && a.session_latest_reset == b.session_latest_reset
+                && a.weekly_latest_reset == b.weekly_latest_reset
+                && a.blocked == b.blocked
+        })
+    })
+}
+
+/// [`PrismClient::host_usage`]: per model key, each machine's last reading
+/// and when it came.
+type HostUsage = BTreeMap<String, BTreeMap<String, (i64, PlacementUsageReading)>>;
+
+/// A snapshot model's state as the apps act on it: each window ran out
+/// (session, weekly), and whether it is blocked.
+type UsageState = ([bool; 2], bool);
+
+fn usage_state(r: Option<&PlacementUsageReading>) -> UsageState {
+    let full = r
+        .map(|r| {
+            [&r.session, &r.weekly].map(|w| w.as_ref().is_some_and(|w| w.used_percent >= 100.0))
+        })
+        .unwrap_or_default();
+    (full, r.is_some_and(|r| r.blocked.is_some()))
+}
+
+/// Merges candidate readings of a window by anchoring to the latest known
+/// future reset across `candidates` and `anchors`. Only readings whose future
+/// reset is within [`RESET_JITTER_SECS`] of that latest reset participate;
+/// among them, the highest `live_used` wins (tie-breaking by later `resets_at`,
+/// then higher raw `used_percent`). Returns the winning window and, if the
+/// latest reset was strictly later than the winner's own `resets_at`, that
+/// latest reset string so readers apply the same anchor.
+fn merge_windows(
+    candidates: &[&PlacementWindow],
+    anchors: &[&str],
+    now: DateTime<Utc>,
+) -> (Option<PlacementWindow>, Option<String>) {
+    let mut max_reset: Option<(DateTime<Utc>, &str)> = None;
+    for s in candidates
+        .iter()
+        .map(|w| w.resets_at.as_str())
+        .chain(anchors.iter().copied())
+    {
+        if let Some(t) = parse_placement_time(s).filter(|t| *t > now)
+            && max_reset.is_none_or(|(best, _)| t > best)
+        {
+            max_reset = Some((t, s));
+        }
+    }
+    let used = |w: &PlacementWindow| live_used(Some(w), now).map_or(0.0, |w| w.used_percent);
+    let cmp_in_window = |a: &&PlacementWindow, b: &&PlacementWindow| {
+        used(a)
+            .total_cmp(&used(b))
+            .then_with(|| a.resets_at.cmp(&b.resets_at))
+            .then(a.used_percent.total_cmp(&b.used_percent))
+    };
+    let winner = if let Some((max_r, _)) = max_reset {
+        candidates
+            .iter()
+            .copied()
+            .filter(|w| {
+                parse_placement_time(&w.resets_at)
+                    .is_some_and(|r| r > now && (max_r - r).num_seconds() <= RESET_JITTER_SECS)
+            })
+            .max_by(cmp_in_window)
+    } else {
+        candidates.iter().copied().max_by(cmp_in_window)
+    };
+    let latest_reset = max_reset.and_then(|(_, max_s)| {
+        winner
+            .filter(|w| w.resets_at != max_s)
+            .map(|_| max_s.to_string())
+    });
+    (winner.cloned(), latest_reset)
+}
+
+/// Whether a window read at `read_at` (a snapshot's write, a ClickHouse
+/// reading) still counts as a floor at `now`: its reset is known and ahead,
+/// and neither the reading nor its reset is further from `read_at` than
+/// twice the window's `length`, which no real reading of it is.
+fn floor_counts(w: &PlacementWindow, read_at: i64, length: i64, now: DateTime<Utc>) -> bool {
+    parse_placement_time(&w.resets_at).is_some_and(|reset| {
+        reset > now
+            && reset.timestamp() - read_at <= 2 * length
+            && now.timestamp() - read_at <= 2 * length
+    })
+}
+
+fn anchor_counts(resets_at: &str, read_at: i64, length: i64, now: DateTime<Utc>) -> bool {
+    parse_placement_time(resets_at).is_some_and(|reset| {
+        reset > now
+            && reset.timestamp() - read_at <= 2 * length
+            && now.timestamp() - read_at <= 2 * length
+    })
+}
+
+/// A model's reading in the leader's snapshot written at `snapshot_at`, as it
+/// counts at `now`: each window expires by its own observation time
+/// (`session_at` / `weekly_at`, falling back to `snapshot_at` for legacy
+/// snapshots). A window without a reset never ends by itself, so it counts
+/// only on a server that doesn't write the snapshot (`writer` false), and
+/// only while at most twice the window old.
+fn snapshot_reading(
+    r: &PlacementUsageReading,
+    snapshot_at: i64,
+    writer: bool,
+    now: DateTime<Utc>,
+) -> PlacementUsageReading {
+    let window =
+        |w: &Option<PlacementWindow>, obs_at: Option<i64>, anchor: &Option<String>, length: i64| {
+            let read_at = obs_at.unwrap_or(snapshot_at);
+            let kept = w.clone().filter(|w| {
+                if parse_placement_time(&w.resets_at).is_some() {
+                    floor_counts(w, read_at, length, now)
+                } else {
+                    !writer && (0..=2 * length).contains(&(now.timestamp() - read_at))
+                }
+            });
+            let kept_anchor = anchor
+                .clone()
+                .filter(|_| kept.is_some())
+                .filter(|a| anchor_counts(a, read_at, length, now));
+            (kept, kept_anchor)
+        };
+    let (session, session_latest_reset) = window(
+        &r.session,
+        r.session_at,
+        &r.session_latest_reset,
+        SESSION_WINDOW_SECS,
+    );
+    let (weekly, weekly_latest_reset) = window(
+        &r.weekly,
+        r.weekly_at,
+        &r.weekly_latest_reset,
+        WEEKLY_WINDOW_SECS,
+    );
+    PlacementUsageReading {
+        session,
+        session_at: None,
+        session_latest_reset,
+        weekly,
+        weekly_at: None,
+        weekly_latest_reset,
+        blocked: None,
+    }
+}
+
+/// This server's readings of a model and the leader's snapshot of it,
+/// merged per window ([`merge_windows`]): the same on every server with the
+/// same inputs, whichever it holds locally.
+fn merged_usage(
+    local: Option<&PlacementUsageReading>,
+    snapshot: Option<PlacementUsageReading>,
+    now: DateTime<Utc>,
+) -> Option<PlacementUsageReading> {
+    let Some(snapshot) = snapshot else {
+        return local.cloned();
+    };
+    let Some(local) = local else {
+        return Some(snapshot);
+    };
+    let merge_pair = |a: Option<&PlacementWindow>,
+                      a_anchor: Option<&str>,
+                      b: Option<&PlacementWindow>,
+                      b_anchor: Option<&str>| {
+        let mut cands = Vec::new();
+        if let Some(w) = a {
+            cands.push(w);
+        }
+        if let Some(w) = b {
+            cands.push(w);
+        }
+        let mut anchors = Vec::new();
+        if let Some(s) = a_anchor {
+            anchors.push(s);
+        }
+        if let Some(s) = b_anchor {
+            anchors.push(s);
+        }
+        merge_windows(&cands, &anchors, now)
+    };
+    let (session, session_latest_reset) = merge_pair(
+        local.session.as_ref(),
+        local.session_latest_reset.as_deref(),
+        snapshot.session.as_ref(),
+        snapshot.session_latest_reset.as_deref(),
+    );
+    let (weekly, weekly_latest_reset) = merge_pair(
+        local.weekly.as_ref(),
+        local.weekly_latest_reset.as_deref(),
+        snapshot.weekly.as_ref(),
+        snapshot.weekly_latest_reset.as_deref(),
+    );
+    Some(PlacementUsageReading {
+        session,
+        session_at: None,
+        session_latest_reset,
+        weekly,
+        weekly_at: None,
+        weekly_latest_reset,
+        blocked: None,
+    })
 }
 
 fn same_threads(a: &[StoredThread], b: &[StoredThread]) -> bool {
@@ -3435,21 +4031,22 @@ mod tests {
         let first = host_rows(&client).await;
         assert_eq!(first.len(), 1);
 
-        // Within a minute: nothing is written.
+        // Within HOST_SEEN_REFRESH_SECS (10 minutes): nothing is written.
         client
-            .sync_placement("host-a".into(), req.clone(), NOW + 30)
+            .sync_placement("host-a".into(), req.clone(), NOW + 300)
             .await
             .expect("same report");
         assert_eq!(host_rows(&client).await, first);
 
-        // After a minute: seen_at moves, the row stays.
+        // After HOST_SEEN_REFRESH_SECS: seen_at moves, the row stays.
+        let refresh_at = NOW + HOST_SEEN_REFRESH_SECS;
         client
-            .sync_placement("host-a".into(), req.clone(), NOW + 60)
+            .sync_placement("host-a".into(), req.clone(), refresh_at)
             .await
             .expect("refresh");
         assert_eq!(
             host_rows(&client).await,
-            vec![(first[0].0.clone(), NOW + 60)]
+            vec![(first[0].0.clone(), refresh_at)]
         );
         // The threads still belong to the report, so they count as running.
         let fresh = client.hosts_since(NOW).await.expect("hosts");
@@ -3463,12 +4060,12 @@ mod tests {
         let mut catalog = req.clone();
         catalog.models[0].label = "New model label".into();
         client
-            .sync_placement("host-a".into(), catalog, NOW + 65)
+            .sync_placement("host-a".into(), catalog, refresh_at + 5)
             .await
             .expect("catalog change");
         assert_eq!(
             host_rows(&client).await,
-            vec![(first[0].0.clone(), NOW + 65)]
+            vec![(first[0].0.clone(), refresh_at + 5)]
         );
         let fresh = client.hosts_since(NOW).await.expect("new catalog");
         assert_eq!(fresh[0].models[0].label, "New model label");
@@ -3481,20 +4078,97 @@ mod tests {
             Some(&1)
         );
 
-        // A changed thread rewrites the report.
+        // A changed thread updates `threads` without rewriting `hosts` or `models_json`.
         let mut changed = req.clone();
         changed.threads[0].running = false;
         client
-            .sync_placement("host-a".into(), changed, NOW + 70)
+            .sync_placement("host-a".into(), changed.clone(), NOW + 70)
             .await
             .expect("changed");
         let after = host_rows(&client).await;
         assert_eq!(after.len(), 1);
-        assert_ne!(after[0].0, first[0].0);
+        assert_eq!(after[0].0, first[0].0);
+        // `changed` reverts the catalog label, which refreshes seen_at in place.
         assert_eq!(after[0].1, NOW + 70);
+
+        // Nothing runs now: an unchanged idle report writes nothing for
+        // hours (an idle mesh's history stays put), and it still counts,
+        // with its catalog and no load.
+        for at in [NOW + 130, NOW + 70 + 3600, NOW + 70 + 5 * 3600] {
+            client
+                .sync_placement("host-a".into(), changed.clone(), at)
+                .await
+                .expect("idle");
+            assert_eq!(host_rows(&client).await, after, "at +{}", at - NOW);
+            let fresh = client.fresh_hosts(at).await.expect("fresh");
+            assert_eq!(fresh.len(), 1, "at +{}", at - NOW);
+            assert!(
+                client
+                    .running_threads_for_hosts(&fresh)
+                    .await
+                    .expect("running")
+                    .is_empty()
+            );
+        }
+        let at = NOW + 70 + HOST_IDLE_REFRESH_SECS;
+        client
+            .sync_placement("host-a".into(), changed, at)
+            .await
+            .expect("idle refresh");
+        assert_eq!(host_rows(&client).await, vec![(after[0].0.clone(), at)]);
+        assert!(
+            client
+                .fresh_hosts(at + PLACEMENT_IDLE_FRESH_REPORT_SECS + 1)
+                .await
+                .expect("fresh")
+                .is_empty(),
+            "an idle host gone for half a day no longer counts"
+        );
+
+        // Threads that start running after an hour idle refresh seen_at with
+        // them, so they count at once.
+        let running_at = at + 3600;
+        client
+            .sync_placement("host-a".into(), req, running_at)
+            .await
+            .expect("running again");
+        assert_eq!(
+            host_rows(&client).await,
+            vec![(after[0].0.clone(), running_at)]
+        );
+        let fresh = client.fresh_hosts(running_at).await.expect("fresh");
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(
+            client
+                .running_threads_for_hosts(&fresh)
+                .await
+                .expect("running")
+                .get(DAVID),
+            Some(&1)
+        );
+        // A report with running threads stops counting
+        // PLACEMENT_FRESH_REPORT_SECS after its last refresh, wherever it is
+        // read.
+        assert!(
+            client
+                .fresh_hosts(running_at + PLACEMENT_FRESH_REPORT_SECS + 1)
+                .await
+                .expect("fresh")
+                .is_empty(),
+            "its running threads are evicted"
+        );
     }
 
+    /// A replica that leads: it writes the apps' usage snapshot.
     async fn open() -> (tempfile::TempDir, PrismClient) {
+        let (dir, client) = open_reader().await;
+        client.set_usage_writer(true);
+        (dir, client)
+    }
+
+    /// A replica that doesn't lead (another worker, a host): it only reads
+    /// the usage snapshot.
+    async fn open_reader() -> (tempfile::TempDir, PrismClient) {
         let dir = tempfile::tempdir().expect("tempdir");
         let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
             .await
@@ -3799,7 +4473,8 @@ mod tests {
             .await
             .expect("sync");
         assert_eq!(client.usage_snapshot().await.unwrap().unwrap().at, NOW);
-        // Out at 100%: the apps learn at once.
+        // Out at 100%: the apps learn as soon as it held for
+        // USAGE_STATE_SETTLE_SECS, not after USAGE_SNAPSHOT_EVERY_SECS.
         client
             .sync_placement_with_usage(
                 "host-a".into(),
@@ -3809,9 +4484,19 @@ mod tests {
             )
             .await
             .expect("sync");
+        assert_eq!(client.usage_snapshot().await.unwrap().unwrap().at, NOW);
+        client
+            .sync_placement_with_usage(
+                "host-a".into(),
+                request(10.0, NOW + 180, vec![thread("thr-1", "coding", DAVID)]),
+                NOW + 120 + USAGE_STATE_SETTLE_SECS,
+                &reading(100.0, NOW + 150),
+            )
+            .await
+            .expect("sync");
         assert_eq!(
             client.usage_snapshot().await.unwrap().unwrap().at,
-            NOW + 120
+            NOW + 120 + USAGE_STATE_SETTLE_SECS
         );
 
         // A stale ClickHouse reading stays a floor under the host's lower
@@ -3826,7 +4511,9 @@ mod tests {
             .await
             .expect("sync");
         assert_eq!(session_of(&resp), Some(100.0));
-        // A stale reading above the floor: the host's wins.
+        // A stale lower reading: the leader's snapshot holds 100% of this
+        // window until its reset, so neither it nor the host's 10% lowers
+        // the ranking (third round: a local reading no longer hides it).
         let resp = client
             .sync_placement_with_usage(
                 "host-a".into(),
@@ -3836,7 +4523,7 @@ mod tests {
             )
             .await
             .expect("sync");
-        assert_eq!(session_of(&resp), Some(10.0));
+        assert_eq!(session_of(&resp), Some(100.0));
 
         // The gateway turned the account off: unavailable, whatever the
         // host reports.
@@ -3852,13 +4539,519 @@ mod tests {
             .await
             .expect("sync");
         assert_eq!(resp.profiles[0].ranked[0].state, "unavailable");
+        // Once it held for USAGE_STATE_SETTLE_SECS, the apps learn it.
+        client
+            .sync_placement_with_usage(
+                "host-a".into(),
+                request(10.0, NOW + 300, vec![thread("thr-1", "coding", DAVID)]),
+                NOW + 300 + USAGE_STATE_SETTLE_SECS,
+                &off,
+            )
+            .await
+            .expect("sync");
         let snapshot = client.usage_snapshot().await.unwrap().unwrap();
-        assert_eq!(snapshot.at, NOW + 300, "turning off replicates at once");
+        assert_eq!(
+            snapshot.at,
+            NOW + 300 + USAGE_STATE_SETTLE_SECS,
+            "turning off replicates within a minute"
+        );
         assert_eq!(
             snapshot.models[&key].blocked.as_deref(),
             Some(GATEWAY_DISABLED)
         );
         client.close().await.expect("close");
+    }
+
+    /// Re-review finding 3: the writer refreshes an idle report only every
+    /// HOST_IDLE_REFRESH_SECS (6 h). The reader uses its catalog (here the
+    /// reasoning optionId host-b's T3 lacks) all the time in between, and
+    /// lets it go only PLACEMENT_IDLE_FRESH_REPORT_SECS after its T3 went
+    /// away. (A reader older than this one drops it after 3 minutes, which
+    /// is why the workers are updated before the hosts.)
+    #[tokio::test]
+    async fn an_idle_hosts_catalog_counts_between_its_six_hourly_refreshes() {
+        let (_dir, client) = open().await;
+        client
+            .put_placement_profile(
+                "coding".into(),
+                PutPlacementProfileRequest {
+                    label: "Coding".into(),
+                    entries: vec![PutPlacementEntryInput {
+                        instance_id: "claudeAgent".into(),
+                        model: DAVID.into(),
+                        reasoning: "high".into(),
+                        enabled: true,
+                        session_share_of_weekly: None,
+                    }],
+                },
+                NOW,
+            )
+            .await
+            .expect("put profile");
+        let mut with_option = request(10.0, NOW, Vec::new());
+        with_option.models[0].session = None;
+        with_option.models[0].reasoning = Some(crate::types::PlacementSyncReasoning {
+            option_id: "effort".into(),
+            levels: vec!["high".into()],
+            default: "high".into(),
+        });
+        let mut without = request(10.0, NOW, Vec::new());
+        without.models[0].session = None;
+        let option_of = |resp: &PlacementSyncResponse| {
+            resp.profiles[0].entries[0]
+                .selection
+                .options
+                .first()
+                .map(|o| o.id.clone())
+        };
+        let mut writes = BTreeSet::new();
+        let mut last = NOW;
+        // host-a's T3 syncs for a day; host-b's just before each of
+        // host-a's syncs, when host-a's report is oldest.
+        for i in 0..48 {
+            last = NOW + i * 1800;
+            client
+                .sync_placement("host-a".into(), with_option.clone(), last)
+                .await
+                .expect("host-a");
+            writes.insert(
+                client
+                    .stored_report("host-a")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .seen_at,
+            );
+            let resp = client
+                .sync_placement("host-b".into(), without.clone(), last + 1799)
+                .await
+                .expect("host-b");
+            assert_eq!(
+                option_of(&resp).as_deref(),
+                Some("effort"),
+                "at +{}s",
+                last + 1799 - NOW
+            );
+        }
+        assert!(
+            writes.len() as i64 <= 1 + 24 * 3600 / HOST_IDLE_REFRESH_SECS,
+            "host-a's report was written at {writes:?}"
+        );
+        // host-a's T3 went away: its catalog counts until its report is
+        // PLACEMENT_IDLE_FRESH_REPORT_SECS old, then no longer.
+        let seen = client
+            .stored_report("host-a")
+            .await
+            .unwrap()
+            .unwrap()
+            .seen_at;
+        assert!(seen <= last);
+        let resp = client
+            .sync_placement(
+                "host-b".into(),
+                without.clone(),
+                seen + PLACEMENT_IDLE_FRESH_REPORT_SECS - 60,
+            )
+            .await
+            .expect("host-b");
+        assert_eq!(option_of(&resp).as_deref(), Some("effort"));
+        let resp = client
+            .sync_placement(
+                "host-b".into(),
+                without,
+                seen + PLACEMENT_IDLE_FRESH_REPORT_SECS + 1,
+            )
+            .await
+            .expect("host-b");
+        assert_eq!(option_of(&resp), None);
+        client.close().await.expect("close");
+    }
+
+    /// A request of an idle host with one pooled model whose session reads
+    /// `used`, resetting at `resets_at`.
+    fn pooled(used: f64, resets_at: &str) -> PlacementSyncRequest {
+        PlacementSyncRequest {
+            v: 1,
+            environment_id: "env".into(),
+            models: vec![PlacementSyncModel {
+                instance_id: "agy-pooled".into(),
+                model: "agy-pro/claude-opus-5-5".into(),
+                label: "Claude Opus 5.5".into(),
+                provider: "antigravity".into(),
+                hidden: false,
+                driver: "antigravity".into(),
+                reasoning: None,
+                blocked: None,
+                session: Some(PlacementWindow {
+                    used_percent: used,
+                    resets_at: resets_at.into(),
+                }),
+                weekly: None,
+            }],
+            threads: Vec::new(),
+            moves: Vec::new(),
+        }
+    }
+
+    fn rfc3339(at: i64) -> String {
+        DateTime::from_timestamp(at, 0)
+            .map(|t| t.to_rfc3339_opts(SecondsFormat::Secs, true))
+            .unwrap_or_default()
+    }
+
+    /// Re-review finding 1: two idle T3s read one pooled account
+    /// differently (99% and 100%) and report it every 30 seconds to the
+    /// same server for an hour. Every sync reads it as the worst of both,
+    /// so the snapshot is written once with the first reading and once when
+    /// the worse one has settled, and never again.
+    #[tokio::test]
+    async fn two_hosts_reading_an_account_differently_never_flap_the_snapshot() {
+        let (_dir, client) = open().await;
+        let resets = rfc3339(NOW + 3 * 3600);
+        let mut writes = Vec::new();
+        let mut last = None;
+        for i in 0..120 {
+            let at = NOW + i * 30;
+            let (machine, used) = if i % 2 == 0 {
+                ("host-a", 99.0)
+            } else {
+                ("host-b", 100.0)
+            };
+            client
+                .sync_placement(machine.into(), pooled(used, &resets), at)
+                .await
+                .expect("sync");
+            let snapshot = client.usage_snapshot().await.unwrap().unwrap();
+            if last != Some(snapshot.at) {
+                writes.push(snapshot.at);
+                last = Some(snapshot.at);
+            }
+        }
+        assert_eq!(writes.len(), 2, "written at {writes:?}");
+        let snapshot = client.usage_snapshot().await.unwrap().unwrap();
+        let reading = &snapshot.models["agy-pooled/agy-pro/claude-opus-5-5"];
+        assert_eq!(
+            reading.session.as_ref().map(|w| w.used_percent),
+            Some(100.0)
+        );
+        client.close().await.expect("close");
+    }
+
+    /// Re-review finding 1, across servers: another server's hosts read the
+    /// account at 100% and wrote it; this server's only host reads 99%. The
+    /// snapshot's reading is a floor until its window resets, so this server
+    /// never writes it back down, and the two never take turns.
+    #[tokio::test]
+    async fn a_server_never_writes_another_servers_worse_reading_back_down() {
+        let (_dir, client) = open().await;
+        let resets = rfc3339(NOW + 3 * 3600);
+        let theirs = PlacementUsageSnapshot {
+            at: NOW,
+            generation: 1,
+            models: BTreeMap::from([(
+                "agy-pooled/agy-pro/claude-opus-5-5".to_string(),
+                PlacementUsageReading {
+                    session: Some(PlacementWindow {
+                        used_percent: 100.0,
+                        resets_at: resets.clone(),
+                    }),
+                    ..PlacementUsageReading::default()
+                },
+            )]),
+            burn: BTreeMap::new(),
+        };
+        client
+            .set_setting(
+                SETTING_PLACEMENT_USAGE,
+                &serde_json::to_string(&theirs).unwrap(),
+                NOW,
+            )
+            .await
+            .unwrap();
+        for i in 1..=120 {
+            client
+                .sync_placement("host-a".into(), pooled(99.0, &resets), NOW + i * 30)
+                .await
+                .expect("sync");
+        }
+        assert_eq!(client.usage_snapshot().await.unwrap().unwrap(), theirs);
+        // Once the window reset, its new reading replaces it.
+        let later = NOW + 3 * 3600 + 60;
+        let next = rfc3339(later + 5 * 3600);
+        for at in [later, later + USAGE_STATE_SETTLE_SECS] {
+            client
+                .sync_placement("host-a".into(), pooled(3.0, &next), at)
+                .await
+                .expect("sync");
+        }
+        let snapshot = client.usage_snapshot().await.unwrap().unwrap();
+        let reading = &snapshot.models["agy-pooled/agy-pro/claude-opus-5-5"];
+        assert_eq!(reading.session.as_ref().map(|w| w.used_percent), Some(3.0));
+        client.close().await.expect("close");
+    }
+
+    /// Re-review finding 1: a reading that flips across 100% on every sync
+    /// (here without a known reset, so nothing holds it) never skips the
+    /// rate limit: at most one write per USAGE_SNAPSHOT_EVERY_SECS.
+    #[tokio::test]
+    async fn a_reading_flapping_across_full_waits_for_the_rate_limit() {
+        let (_dir, client) = open().await;
+        let mut writes = Vec::new();
+        let mut last = None;
+        for i in 0..120 {
+            let used = if i % 2 == 0 { 99.0 } else { 100.0 };
+            client
+                .sync_placement("host-a".into(), pooled(used, ""), NOW + i * 30)
+                .await
+                .expect("sync");
+            let at = client.usage_snapshot().await.unwrap().unwrap().at;
+            if last != Some(at) {
+                writes.push(at);
+                last = Some(at);
+            }
+        }
+        assert!(
+            writes.len() as i64 <= 1 + 3600 / USAGE_SNAPSHOT_EVERY_SECS,
+            "written at {writes:?}"
+        );
+        assert!(
+            writes
+                .windows(2)
+                .all(|w| w[1] - w[0] >= USAGE_SNAPSHOT_EVERY_SECS),
+            "written at {writes:?}"
+        );
+        client.close().await.expect("close");
+    }
+
+    /// The snapshot key of [`pooled`]'s model.
+    const POOLED: &str = "agy-pooled/agy-pro/claude-opus-5-5";
+
+    /// A "coding" profile of [`pooled`]'s model alone.
+    async fn put_pooled_profile(client: &PrismClient) {
+        client
+            .put_placement_profile(
+                "coding".into(),
+                PutPlacementProfileRequest {
+                    label: "Coding".into(),
+                    entries: vec![PutPlacementEntryInput {
+                        instance_id: "agy-pooled".into(),
+                        model: "agy-pro/claude-opus-5-5".into(),
+                        reasoning: String::new(),
+                        enabled: true,
+                        session_share_of_weekly: None,
+                    }],
+                },
+                NOW,
+            )
+            .await
+            .expect("put profile");
+    }
+
+    /// A snapshot written at `at` whose pooled session reads `used`,
+    /// resetting at `resets_at`.
+    fn pooled_snapshot(at: i64, used: f64, resets_at: &str) -> PlacementUsageSnapshot {
+        PlacementUsageSnapshot {
+            at,
+            generation: 1,
+            models: BTreeMap::from([(
+                POOLED.to_string(),
+                PlacementUsageReading {
+                    session: Some(PlacementWindow {
+                        used_percent: used,
+                        resets_at: resets_at.into(),
+                    }),
+                    session_at: Some(at),
+                    ..PlacementUsageReading::default()
+                },
+            )]),
+            burn: BTreeMap::new(),
+        }
+    }
+
+    async fn put_snapshot(client: &PrismClient, snapshot: &PlacementUsageSnapshot) {
+        client
+            .set_setting(
+                SETTING_PLACEMENT_USAGE,
+                &serde_json::to_string(snapshot).unwrap(),
+                snapshot.at,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Re-review finding 2 (third round): only the leader writes the apps'
+    /// snapshot. For an hour, the leader's host reads the pooled account at
+    /// 100% and another replica's host at 99%, both without a reset (so no
+    /// floor holds either), every 30 seconds; the other replica has the
+    /// leader's snapshot (mirrored as Rocky would). The leader writes once,
+    /// the other replica never, and both rank the account alike.
+    #[tokio::test]
+    async fn only_the_leader_writes_the_snapshot_even_without_resets() {
+        let (_leader_dir, leader) = open().await;
+        let (_other_dir, other) = open_reader().await;
+        for c in [&leader, &other] {
+            put_pooled_profile(c).await;
+        }
+        let mut writes = Vec::new();
+        for i in 0..120 {
+            let at = NOW + i * 30;
+            let ours = leader
+                .sync_placement("host-a".into(), pooled(100.0, ""), at)
+                .await
+                .expect("leader");
+            let snapshot = leader.usage_snapshot().await.unwrap().expect("written");
+            if writes.last() != Some(&snapshot.at) {
+                writes.push(snapshot.at);
+            }
+            if other.usage_snapshot().await.unwrap().as_ref() != Some(&snapshot) {
+                put_snapshot(&other, &snapshot).await;
+            }
+            let theirs = other
+                .sync_placement("host-b".into(), pooled(99.0, ""), at)
+                .await
+                .expect("other");
+            assert_eq!(
+                other.usage_snapshot().await.unwrap().as_ref(),
+                Some(&snapshot),
+                "the other replica wrote the snapshot at +{}s",
+                at - NOW
+            );
+            let rank = |r: &PlacementSyncResponse| {
+                let e = &r.profiles[0].ranked[0];
+                (e.state.clone(), e.session.as_ref().map(|w| w.used_percent))
+            };
+            assert_eq!(rank(&ours), rank(&theirs), "at +{}s", at - NOW);
+            assert_eq!(rank(&ours), ("exhausted".to_string(), Some(100.0)));
+        }
+        assert_eq!(writes, vec![NOW], "the leader wrote at {writes:?}");
+        client_close(leader, other).await;
+    }
+
+    async fn client_close(a: PrismClient, b: PrismClient) {
+        a.close().await.expect("close");
+        b.close().await.expect("close");
+    }
+
+    /// Re-review finding 3 (third round): replicas with the same snapshot
+    /// rank an account alike, whatever their own hosts read. The snapshot
+    /// says 100%; one replica's host reads 99%, one's 100%, one's nothing:
+    /// a local reading no longer hides the snapshot.
+    #[tokio::test]
+    async fn replicas_with_the_same_snapshot_rank_an_account_alike() {
+        let resets = rfc3339(NOW + 3 * 3600);
+        let snapshot = pooled_snapshot(NOW, 100.0, &resets);
+        let mut ranks = Vec::new();
+        for reading in [Some(99.0), Some(100.0), None] {
+            let (_dir, replica) = open_reader().await;
+            put_pooled_profile(&replica).await;
+            put_snapshot(&replica, &snapshot).await;
+            let mut req = pooled(reading.unwrap_or(0.0), &resets);
+            if reading.is_none() {
+                req.models[0].session = None;
+            }
+            for at in [NOW + 30, NOW + 60] {
+                let resp = replica
+                    .sync_placement("host-a".into(), req.clone(), at)
+                    .await
+                    .expect("sync");
+                let e = &resp.profiles[0].ranked[0];
+                ranks.push((
+                    reading,
+                    e.state.clone(),
+                    e.session.as_ref().map(|w| w.used_percent),
+                ));
+            }
+            assert_eq!(
+                replica.usage_snapshot().await.unwrap(),
+                Some(snapshot.clone())
+            );
+            replica.close().await.expect("close");
+        }
+        assert!(
+            ranks
+                .iter()
+                .all(|(_, state, used)| state == "exhausted" && *used == Some(100.0)),
+            "{ranks:?}"
+        );
+    }
+
+    /// Re-review finding 4 (third round): the account's window reset early
+    /// and its host confirms a new window at 0% (reset 5 hours out) while the
+    /// snapshot still holds the old window at 100% (its reset 3 hours out).
+    /// The resets are compared before 0% drops its reset, so the later
+    /// window wins: ranked at once, and in the snapshot within one write
+    /// interval. A floor written longer ago than twice its window counts no
+    /// more.
+    #[tokio::test]
+    async fn a_new_window_at_zero_replaces_an_exhausted_one() {
+        let (_dir, client) = open().await;
+        put_pooled_profile(&client).await;
+        let old = rfc3339(NOW + 3 * 3600);
+        put_snapshot(&client, &pooled_snapshot(NOW, 100.0, &old)).await;
+        let start = NOW + 600;
+        let new = rfc3339(start + 5 * 3600);
+        let mut written = None;
+        for i in 0..=(USAGE_SNAPSHOT_EVERY_SECS / 30) {
+            let at = start + i * 30;
+            let resp = client
+                .sync_placement("host-a".into(), pooled(0.0, &new), at)
+                .await
+                .expect("sync");
+            assert_eq!(
+                resp.profiles[0].ranked[0].state,
+                "ok",
+                "at +{}s",
+                at - start
+            );
+            let snapshot = client.usage_snapshot().await.unwrap().unwrap();
+            if written.is_none() && snapshot.at != NOW {
+                written = Some(snapshot.at);
+            }
+        }
+        let written = written.expect("the new window replaced the old");
+        assert!(
+            written - start <= USAGE_STATE_SETTLE_SECS + 30,
+            "written {}s after the new window",
+            written - start
+        );
+        let snapshot = client.usage_snapshot().await.unwrap().unwrap();
+        assert_eq!(
+            snapshot.models[POOLED].session,
+            Some(PlacementWindow {
+                used_percent: 0.0,
+                resets_at: new.clone(),
+            })
+        );
+        client.close().await.expect("close");
+
+        // Within one window, a reset a few minutes off is the same window:
+        // the higher reading wins. A floor whose snapshot is older than
+        // twice its window is ignored, even with its reset ahead.
+        let now = DateTime::from_timestamp(NOW, 0).unwrap();
+        let w = |used: f64, at: i64| PlacementWindow {
+            used_percent: used,
+            resets_at: rfc3339(at),
+        };
+        let (a, b) = (w(100.0, NOW + 3600), w(40.0, NOW + 3600 + 120));
+        assert_eq!(merge_windows(&[&a, &b], &[], now).0.as_ref(), Some(&a));
+        assert_eq!(merge_windows(&[&b, &a], &[], now).0.as_ref(), Some(&a));
+        let (a, b) = (w(100.0, NOW + 3600), w(0.0, NOW + 5 * 3600));
+        assert_eq!(merge_windows(&[&a, &b], &[], now).0.as_ref(), Some(&b));
+        assert_eq!(merge_windows(&[&b, &a], &[], now).0.as_ref(), Some(&b));
+        let expired = w(100.0, NOW - 1);
+        let none = PlacementWindow {
+            used_percent: 3.0,
+            resets_at: String::new(),
+        };
+        assert_eq!(
+            merge_windows(&[&expired, &none], &[], now).0.as_ref(),
+            Some(&none)
+        );
+        assert!(floor_counts(&a, NOW - 3600, SESSION_WINDOW_SECS, now));
+        assert!(!floor_counts(&a, NOW - 11 * 3600, SESSION_WINDOW_SECS, now));
+        assert!(!floor_counts(&expired, NOW - 60, SESSION_WINDOW_SECS, now));
+        let far = w(100.0, NOW + 20 * 3600);
+        assert!(!floor_counts(&far, NOW, SESSION_WINDOW_SECS, now));
     }
 
     #[tokio::test]
@@ -4090,6 +5283,242 @@ mod tests {
         );
         client.close().await.expect("close");
     }
+
+    #[tokio::test]
+    async fn stale_lease_generation_cannot_overwrite_successors_snapshot() {
+        let (_dir, client) = open().await;
+        let successor = PlacementUsageSnapshot {
+            at: NOW,
+            generation: 2,
+            models: BTreeMap::from([(
+                POOLED.to_string(),
+                PlacementUsageReading {
+                    session: Some(PlacementWindow {
+                        used_percent: 80.0,
+                        resets_at: rfc3339(NOW + 3600),
+                    }),
+                    session_at: Some(NOW),
+                    ..PlacementUsageReading::default()
+                },
+            )]),
+            burn: BTreeMap::new(),
+        };
+        let raw_gen2 = serde_json::to_string(&successor).unwrap();
+        client
+            .set_setting_if_generation(SETTING_PLACEMENT_USAGE, &raw_gen2, 2, NOW)
+            .await
+            .unwrap();
+
+        // A stale leader from generation 1 attempts to write with a newer timestamp.
+        let stale = PlacementUsageSnapshot {
+            at: NOW + 600,
+            generation: 1,
+            models: BTreeMap::from([(
+                POOLED.to_string(),
+                PlacementUsageReading {
+                    session: Some(PlacementWindow {
+                        used_percent: 10.0,
+                        resets_at: rfc3339(NOW + 3600),
+                    }),
+                    session_at: Some(NOW + 600),
+                    ..PlacementUsageReading::default()
+                },
+            )]),
+            burn: BTreeMap::new(),
+        };
+        let raw_gen1 = serde_json::to_string(&stale).unwrap();
+        client
+            .set_setting_if_generation(SETTING_PLACEMENT_USAGE, &raw_gen1, 1, NOW + 600)
+            .await
+            .unwrap();
+
+        let got = client.usage_snapshot().await.unwrap().unwrap();
+        assert_eq!(got.generation, 2);
+        assert_eq!(
+            got.models[POOLED].session.as_ref().unwrap().used_percent,
+            80.0
+        );
+    }
+
+    #[tokio::test]
+    async fn ninety_nine_point_five_percent_does_not_falsely_exhaust_account() {
+        let (_dir, client) = open().await;
+        client.set_usage_writer_generation(Some(1));
+        let resets = rfc3339(NOW + 3 * 3600);
+        let w995 = PlacementWindow {
+            used_percent: 99.5,
+            resets_at: resets.clone(),
+        };
+        let w996 = PlacementWindow {
+            used_percent: 99.6,
+            resets_at: resets.clone(),
+        };
+        let w100 = PlacementWindow {
+            used_percent: 100.0,
+            resets_at: resets.clone(),
+        };
+        // Sub-percent jitter below 100% is suppressed, but crossing 100% is not.
+        assert!(windows_equivalent(Some(&w995), Some(&w996)));
+        assert!(!windows_equivalent(Some(&w995), Some(&w100)));
+
+        let mut host_models = BTreeMap::new();
+        host_models.insert(
+            model_key("agy-pooled", "agy-pro/claude-opus-5-5"),
+            PlacementHostModel {
+                blocked: None,
+                session: Some(w995.clone()),
+                weekly: None,
+            },
+        );
+        client
+            .store_usage_snapshot(&host_models, &BTreeMap::new(), &BTreeMap::new(), NOW)
+            .await
+            .unwrap();
+        let snap = client.usage_snapshot().await.unwrap().unwrap();
+        let stored = snap.models[POOLED].session.as_ref().unwrap();
+        assert_eq!(stored.used_percent, 99.5);
+        assert_eq!(
+            usage_state(Some(&snap.models[POOLED])),
+            ([false, false], false)
+        );
+    }
+
+    #[test]
+    fn three_overlapping_reset_times_converge_to_same_ranking() {
+        let now = DateTime::from_timestamp(NOW, 0).unwrap();
+        let w = |used: f64, mins: i64| PlacementWindow {
+            used_percent: used,
+            resets_at: rfc3339(NOW + 3600 + mins * 60),
+        };
+        // 8 minutes apart in sequence (RESET_JITTER_SECS = 10 min):
+        // A is 16m before C (> 10m), while B is 8m from both A and C.
+        let a = w(100.0, 0);
+        let b = w(99.0, 8);
+        let c = w(0.0, 16);
+
+        let (leader_win, leader_anchor) = merge_windows(&[&a, &b, &c], &[], now);
+        assert_eq!(leader_win.as_ref(), Some(&b));
+        assert_eq!(leader_anchor.as_deref(), Some(c.resets_at.as_str()));
+
+        let snap_reading = PlacementUsageReading {
+            session: leader_win.clone(),
+            session_at: Some(NOW),
+            session_latest_reset: leader_anchor.clone(),
+            ..PlacementUsageReading::default()
+        };
+        // Every follower holding any of A, B, or C converges to B (99%).
+        for local_win in [&a, &b, &c] {
+            let local = PlacementUsageReading {
+                session: Some(local_win.clone()),
+                ..PlacementUsageReading::default()
+            };
+            let merged = merged_usage(Some(&local), Some(snap_reading.clone()), now).unwrap();
+            assert_eq!(
+                merged.session.as_ref().map(|w| w.used_percent),
+                Some(99.0),
+                "follower with {}% should converge to 99%",
+                local_win.used_percent
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_snapshot_write_does_not_revive_expired_window() {
+        let (_dir, client) = open().await;
+        client.set_usage_writer_generation(Some(1));
+        let model_a = model_key("inst", "model-a");
+        let model_b = model_key("inst", "model-b");
+        let mut hm = BTreeMap::new();
+        hm.insert(
+            model_a.clone(),
+            PlacementHostModel {
+                blocked: None,
+                session: Some(PlacementWindow {
+                    used_percent: 85.0,
+                    // Reset is far ahead, but observation will be > 2*5h old at NOW + 11h.
+                    resets_at: rfc3339(NOW + 12 * 3600),
+                }),
+                weekly: None,
+            },
+        );
+        client
+            .store_usage_snapshot(&hm, &BTreeMap::new(), &BTreeMap::new(), NOW)
+            .await
+            .unwrap();
+
+        // 11 hours later, model B writes to the snapshot; model A is untouched.
+        let later = NOW + 11 * 3600;
+        let mut hm_b = BTreeMap::new();
+        hm_b.insert(
+            model_b.clone(),
+            PlacementHostModel {
+                blocked: None,
+                session: Some(PlacementWindow {
+                    used_percent: 20.0,
+                    resets_at: rfc3339(later + 3600),
+                }),
+                weekly: None,
+            },
+        );
+        client
+            .store_usage_snapshot(&hm_b, &BTreeMap::new(), &BTreeMap::new(), later)
+            .await
+            .unwrap();
+
+        let snap = client.usage_snapshot().await.unwrap().unwrap();
+        assert_eq!(snap.at, later);
+        let now_later = DateTime::from_timestamp(later, 0).unwrap();
+        let read_a = snapshot_reading(&snap.models["inst/model-a"], snap.at, false, now_later);
+        assert!(
+            read_a.session.is_none(),
+            "model-a's window must stay expired by its own session_at despite model-b writing at `later`"
+        );
+        let read_b = snapshot_reading(&snap.models["inst/model-b"], snap.at, false, now_later);
+        assert_eq!(read_b.session.as_ref().map(|w| w.used_percent), Some(20.0));
+    }
+
+    #[tokio::test]
+    async fn idle_host_refreshes_seen_at_only_every_six_hours() {
+        let (_dir, client) = open().await;
+        let req = PlacementSyncRequest {
+            v: 1,
+            environment_id: "env-1".into(),
+            models: vec![PlacementSyncModel {
+                instance_id: "inst".into(),
+                model: "m1".into(),
+                label: "M1".into(),
+                driver: "d".into(),
+                provider: "p".into(),
+                hidden: false,
+                blocked: None,
+                reasoning: None,
+                session: None,
+                weekly: None,
+            }],
+            threads: vec![],
+            moves: vec![],
+        };
+        let seen = async |at: i64| {
+            client
+                .sync_placement("host-a".into(), req.clone(), at)
+                .await
+                .unwrap();
+            client
+                .stored_report("host-a")
+                .await
+                .unwrap()
+                .unwrap()
+                .seen_at
+        };
+        assert_eq!(seen(NOW).await, NOW);
+        // An idle report does not refresh every HOST_SEEN_REFRESH_SECS.
+        assert_eq!(seen(NOW + HOST_SEEN_REFRESH_SECS).await, NOW);
+        assert_eq!(seen(NOW + HOST_IDLE_REFRESH_SECS - 1).await, NOW);
+        assert_eq!(
+            seen(NOW + HOST_IDLE_REFRESH_SECS).await,
+            NOW + HOST_IDLE_REFRESH_SECS
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4136,5 +5565,172 @@ mod retry_tests {
         let result: Result<(), _> =
             retry_unavailable(|| async { Err(PrismError::Storage("broken".into())) }).await;
         assert!(matches!(result, Err(PrismError::Storage(_))));
+    }
+
+    #[tokio::test]
+    async fn prune_done_instructions_never_reopens_legacy_acked_moves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .expect("open");
+        let now = 1_800_000_000_i64;
+        let old = now - 10_000;
+        let recent = now - 100;
+        let from = r#"{"instanceId":"a","model":"m1"}"#;
+        let to = r#"{"instanceId":"a","model":"m2"}"#;
+        // Acknowledged before `done_at` existed: the instruction still reads
+        // `asked` with `done_at IS NULL`; only `move_acks` knows the answer.
+        client
+            .db
+            .write(async move |tx| {
+                for (iid, at) in [("i-legacy-old", old), ("i-legacy-recent", recent)] {
+                    let id = tx.next_id("instructions").await?;
+                    tx.execute(
+                        "INSERT INTO instructions (id, instruction_id, host, thread_id, kind, from_selection_json, selection_json, reason, state, created_at, done_at) VALUES (?, ?, 'mac', ?, 'move', ?, ?, 'full', 'asked', ?, NULL)",
+                        params![id, iid, format!("t-{iid}"), from, to, at],
+                    )
+                    .await?;
+                    let aid = tx.next_id("move_acks").await?;
+                    tx.execute(
+                        "INSERT INTO move_acks (id, instruction_id, host, state, at) VALUES (?, ?, 'mac', 'continued', ?)",
+                        params![aid, iid, at],
+                    )
+                    .await?;
+                }
+                Ok::<_, PrismError>(())
+            })
+            .await
+            .expect("seed legacy rows");
+
+        client
+            .prune_done_instructions(now - 1_000)
+            .await
+            .expect("prune");
+
+        let moves = client
+            .machine_placement_moves("mac".into(), 0)
+            .await
+            .expect("moves");
+        assert!(
+            moves.iter().all(|m| m.state != "asked"),
+            "no acknowledged move may come back as asked: {moves:?}"
+        );
+        let states: Vec<(String, String)> = moves
+            .iter()
+            .map(|m| (m.id.clone(), m.state.clone()))
+            .collect();
+        assert_eq!(states, [("i-legacy-recent".into(), "continued".into())]);
+
+        let mut rows = client
+            .db
+            .query(
+                "SELECT instruction_id, state, done_at FROM instructions",
+                params![],
+            )
+            .await
+            .expect("query instructions");
+        let mut remaining = Vec::new();
+        while let Some(r) = rows.next().await.expect("row") {
+            remaining.push((
+                r.get::<String>("instruction_id").expect("id"),
+                r.get::<String>("state").expect("state"),
+                r.get::<i64>("done_at").expect("done_at"),
+            ));
+        }
+        drop(rows);
+        assert_eq!(
+            remaining,
+            [("i-legacy-recent".into(), "continued".into(), recent)]
+        );
+
+        // A second pass has nothing left to backfill or prune.
+        client
+            .prune_done_instructions(now - 1_000)
+            .await
+            .expect("prune again");
+        let moves = client
+            .machine_placement_moves("mac".into(), 0)
+            .await
+            .expect("moves");
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].state, "continued");
+
+        client.close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn prune_done_instructions_removes_old_acked_rows_and_keeps_pending_and_recent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .expect("open");
+        let now = 1_800_000_000_i64;
+        let old = now - 10_000;
+        let recent = now - 100;
+        client
+            .db
+            .write(async move |tx| {
+                for (iid, created_at) in [
+                    ("i-old-done", old),
+                    ("i-recent-done", recent),
+                    ("i-pending", old),
+                ] {
+                    let id = tx.next_id("instructions").await?;
+                    tx.execute(
+                        "INSERT INTO instructions (id, instruction_id, host, thread_id, kind, from_selection_json, selection_json, reason, state, created_at, done_at) VALUES (?, ?, 'mac', 't1', 'move', '{}', '{}', 'full', 'asked', ?, NULL)",
+                        params![id, iid, created_at],
+                    )
+                    .await?;
+                }
+                Ok::<_, PrismError>(())
+            })
+            .await
+            .expect("seed instructions");
+
+        client
+            .write_move_acks("mac", &[("i-old-done".into(), "applied".into())], old)
+            .await
+            .expect("ack old");
+        client
+            .write_move_acks("mac", &[("i-recent-done".into(), "applied".into())], recent)
+            .await
+            .expect("ack recent");
+
+        client
+            .prune_done_instructions(now - 1_000)
+            .await
+            .expect("prune");
+
+        let mut remaining_instructions = Vec::new();
+        let mut rows = client
+            .db
+            .query(
+                "SELECT instruction_id FROM instructions ORDER BY instruction_id",
+                params![],
+            )
+            .await
+            .expect("query instructions");
+        while let Some(r) = rows.next().await.expect("row") {
+            remaining_instructions.push(r.get::<String>("instruction_id").expect("id"));
+        }
+        drop(rows);
+        assert_eq!(remaining_instructions, ["i-pending", "i-recent-done"]);
+
+        let mut remaining_acks = Vec::new();
+        let mut rows = client
+            .db
+            .query(
+                "SELECT instruction_id FROM move_acks ORDER BY instruction_id",
+                params![],
+            )
+            .await
+            .expect("query move_acks");
+        while let Some(r) = rows.next().await.expect("row") {
+            remaining_acks.push(r.get::<String>("instruction_id").expect("id"));
+        }
+        drop(rows);
+        assert_eq!(remaining_acks, ["i-recent-done"]);
+
+        client.close().await.expect("close");
     }
 }

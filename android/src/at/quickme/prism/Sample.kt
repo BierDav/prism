@@ -791,7 +791,7 @@ state.open = open;"""
                 }
                 r.method == "POST" -> {
                     val request = field("request").ifEmpty { field("instruction") }
-                    val title = if (request.isEmpty()) "Fix the alert" else "Do: " + request.take(60)
+                    val title = if (request.isEmpty()) "Fix the alert" else request.take(60)
                     val alertId = path.takeIf { it.startsWith("/v1/alerts/") }?.split("/")?.get(3)?.toLongOrNull() ?: 0L
                     val host = field("target").takeUnless { it.isEmpty() || it == "cluster" } ?: "david-server"
                     val started = agent("a${startedAgents.size + 3}", title, "running", false, "", 0, host)

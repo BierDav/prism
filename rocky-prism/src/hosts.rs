@@ -113,6 +113,79 @@ pub const RESERVED_TARGETS: [&str; 2] = ["cluster", AUTO_PROJECT];
 /// The `settings` key of the leader's mark ([`LeaderMark`]): which replica
 /// took the leader role, written only when that changes.
 pub const LEADER_SETTING: &str = "prism.leader";
+/// The replicated switch naming who leads, one JSON record
+/// ([`MeshLeader`]): `{"leader": "lease" | "<machine>", "epoch": N,
+/// "previous": "..."}`. Missing, it is `"lease"` at epoch 0. Leader, epoch
+/// and previous leader live in one setting so a replica never sees one
+/// without the others.
+pub const MESH_LEADER_SETTING: &str = "mesh.leader";
+/// Fenced handoff acknowledgement written by the previous leader once it has
+/// stopped all leader work for `epoch`: `{"epoch": N, "by": "..."}`.
+pub const MESH_IDLE_SETTING: &str = "mesh.idle";
+/// The `mesh.leader` value that delegates leadership to the Kubernetes Lease.
+pub const MESH_LEADER_LEASE: &str = "lease";
+
+/// Fenced handoff acknowledgement stored in `mesh.idle`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshIdleAck {
+    pub epoch: u64,
+    pub by: String,
+}
+
+/// The record stored in `mesh.leader`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshLeader {
+    pub leader: String,
+    pub epoch: u64,
+    /// The one leader that may still be doing leader work until `mesh.idle`
+    /// acknowledges `epoch`, and so the only one that may acknowledge it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
+}
+
+impl Default for MeshLeader {
+    fn default() -> Self {
+        Self {
+            leader: MESH_LEADER_LEASE.into(),
+            epoch: 0,
+            previous: None,
+        }
+    }
+}
+
+/// Replicated mesh leadership state: `mesh.leader` with `mesh.idle`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshLeaderState {
+    pub leader: String,
+    pub epoch: u64,
+    #[serde(default)]
+    pub previous: Option<String>,
+    pub idle: Option<MeshIdleAck>,
+}
+
+impl MeshLeaderState {
+    /// Whether the current epoch's leader may start: epoch 0 (the initial
+    /// default), an ack for this epoch, or a handoff back to the very leader
+    /// that may still be working (nobody else can be).
+    pub fn epoch_acked(&self) -> bool {
+        self.epoch == 0
+            || self.previous.as_deref() == Some(self.leader.as_str())
+            || self
+                .idle
+                .as_ref()
+                .is_some_and(|ack| ack.epoch >= self.epoch)
+    }
+
+    /// Whether `me` (`"lease"` for the Lease holder, or a host's machine
+    /// name) must acknowledge this epoch once it has stopped all leader work:
+    /// it led the previous epoch, leads no longer, and no ack is in yet.
+    pub fn should_ack(&self, me: &str) -> bool {
+        self.leader != me && self.previous.as_deref() == Some(me) && !self.epoch_acked()
+    }
+}
 
 /// Which worker leads, and since when: written by a replica as it takes the
 /// role over from another (rare), never refreshed. A host hands the T3
@@ -121,6 +194,7 @@ pub const LEADER_SETTING: &str = "prism.leader";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LeaderMark {
+    #[serde(rename = "holder", alias = "worker")]
     pub worker: String,
     /// The leader's Rocky node key, hex.
     #[serde(default)]
@@ -418,6 +492,11 @@ impl RockyView {
     /// When this replica last heard from `node`, if ever.
     pub fn heard(&self, node: &str) -> Option<i64> {
         self.heard.get(&node.to_lowercase()).copied()
+    }
+
+    /// Whether this replica heard from any peer at or after `since`.
+    pub fn any_heard_since(&self, since: i64) -> bool {
+        self.heard.values().any(|&at| at >= since)
     }
 
     /// Whether it heard from `node` at or after `since`: an exchange, not
@@ -873,7 +952,7 @@ impl PrismClient {
     /// leader, never as a heartbeat. Returns whether it wrote.
     pub async fn mark_leader(&self, worker: &str, now: i64) -> Result<bool, PrismError> {
         let node = self.node().await?;
-        if let Some(mark) = self.leader_mark().await?
+        if let Some(mark) = self.read_leader_mark(LEADER_SETTING).await?
             && mark.worker == worker
             && mark.node.eq_ignore_ascii_case(&node)
         {
@@ -891,8 +970,118 @@ impl PrismClient {
 
     /// The leader's mark as this replica has it.
     pub async fn leader_mark(&self) -> Result<Option<LeaderMark>, PrismError> {
+        self.read_leader_mark(LEADER_SETTING).await
+    }
+
+    /// Reads the replicated mesh leadership switch (`mesh.leader` and
+    /// `mesh.idle`). Any storage or parse error fails closed.
+    pub async fn mesh_leader_state(&self) -> Result<MeshLeaderState, PrismError> {
+        let record = match self.get_setting(MESH_LEADER_SETTING).await? {
+            Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<MeshLeader>(&raw)
+                .map_err(|err| storage_err(format!("invalid {MESH_LEADER_SETTING}: {err}")))?,
+            _ => MeshLeader::default(),
+        };
+        let idle = match self.get_setting(MESH_IDLE_SETTING).await? {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                serde_json::from_str::<MeshIdleAck>(&raw)
+                    .map_err(|err| storage_err(format!("invalid {MESH_IDLE_SETTING}: {err}")))?,
+            ),
+            _ => None,
+        };
+        Ok(MeshLeaderState {
+            leader: record.leader,
+            epoch: record.epoch,
+            previous: record.previous,
+            idle,
+        })
+    }
+
+    /// Switches the named mesh leader (`"lease"` or a host machine name),
+    /// bumping the epoch and recording who led before, the one that must
+    /// acknowledge the handoff. While the current epoch is not acknowledged
+    /// its leader never started, so its own previous leader carries over.
+    /// Naming the current leader changes nothing. When `force` is true, also
+    /// writes `mesh.idle` for the (new) epoch so the new leader starts
+    /// without waiting for a dead previous leader.
+    pub async fn set_mesh_leader(
+        &self,
+        leader: &str,
+        force: bool,
+        now: i64,
+    ) -> Result<MeshLeaderState, PrismError> {
+        let mut state = self.mesh_leader_state().await?;
+        if state.leader != leader {
+            let previous = if state.epoch_acked() {
+                state.leader.clone()
+            } else {
+                state
+                    .previous
+                    .clone()
+                    .unwrap_or_else(|| state.leader.clone())
+            };
+            let record = MeshLeader {
+                leader: leader.to_string(),
+                epoch: state.epoch.saturating_add(1),
+                previous: Some(previous),
+            };
+            let raw = serde_json::to_string(&record).map_err(storage_err)?;
+            self.set_setting(MESH_LEADER_SETTING, &raw, now).await?;
+            state.leader = record.leader;
+            state.epoch = record.epoch;
+            state.previous = record.previous;
+        }
+        if force && !state.epoch_acked() {
+            let ack = MeshIdleAck {
+                epoch: state.epoch,
+                by: "force".into(),
+            };
+            let raw = serde_json::to_string(&ack).map_err(storage_err)?;
+            self.set_setting(MESH_IDLE_SETTING, &raw, now).await?;
+            state.idle = Some(ack);
+        }
+        Ok(state)
+    }
+
+    /// Writes `mesh.idle = {epoch, by}` once the previous leader has stopped
+    /// all leader work for `epoch`. Idempotent: no-ops if an ack for `>= epoch`
+    /// is already stored.
+    pub async fn ack_mesh_idle(&self, epoch: u64, by: &str, now: i64) -> Result<bool, PrismError> {
+        if epoch == 0 {
+            return Ok(false);
+        }
+        let current = self.mesh_leader_state().await?;
+        if current.idle.as_ref().is_some_and(|ack| ack.epoch >= epoch) {
+            return Ok(false);
+        }
+        let ack = MeshIdleAck {
+            epoch,
+            by: by.to_string(),
+        };
+        let raw = serde_json::to_string(&ack).map_err(storage_err)?;
+        self.set_setting(MESH_IDLE_SETTING, &raw, now).await?;
+        Ok(true)
+    }
+
+    /// Whether `machine` has a current, non-retired registration matching this
+    /// replica's local Rocky node identity.
+    pub async fn is_registered_local_host(&self, machine: &str) -> Result<bool, PrismError> {
+        let own_node = self.node().await?;
+        if self
+            .get_setting(&format!("{HOST_RETIRED_PREFIX}{machine}"))
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let hosts = self.hosts().await?;
+        Ok(hosts
+            .iter()
+            .any(|h| h.machine == machine && h.node.eq_ignore_ascii_case(&own_node)))
+    }
+
+    async fn read_leader_mark(&self, key: &str) -> Result<Option<LeaderMark>, PrismError> {
         Ok(self
-            .get_setting(LEADER_SETTING)
+            .get_setting(key)
             .await?
             .and_then(|v| serde_json::from_str(&v).ok()))
     }

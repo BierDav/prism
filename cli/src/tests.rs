@@ -11,6 +11,7 @@ struct Seen {
     method: String,
     path: String,
     auth: String,
+    idempotency_key: String,
     body: Value,
 }
 
@@ -55,17 +56,23 @@ fn serve(handler: Arc<Handler>) -> (String, Arc<Mutex<Vec<Seen>>>) {
                 method,
                 path,
                 auth: headers.get("authorization").cloned().unwrap_or_default(),
+                idempotency_key: headers.get("idempotency-key").cloned().unwrap_or_default(),
                 body: serde_json::from_slice(&body).unwrap_or(Value::Null),
             };
             assert_eq!(
                 headers.get("user-agent").map(String::as_str),
                 Some("prism-client")
             );
+            log.lock().unwrap().push(req.clone());
             let (status, answer) = handler(&req);
-            log.lock().unwrap().push(req);
+            // "307 http://…": a redirect there.
+            let (status, location) = match answer.strip_prefix("redirect ") {
+                Some(to) => (status, format!("Location: {to}\r\n")),
+                None => (status, String::new()),
+            };
             let _ = write!(
                 stream,
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                "HTTP/1.1 {status} X\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
                 answer.len()
             );
         }
@@ -209,7 +216,10 @@ fn ping_report_and_register_t3() {
     ]);
     assert_eq!(dispatch(&s(&["prism", "ping"]), &e), 0);
     let c = Client::from_env(&e).unwrap();
-    assert_eq!(c.ping().as_deref(), Ok("david-mb"));
+    assert_eq!(
+        c.ping().map(|(_, machine)| machine).as_deref(),
+        Ok("david-mb")
+    );
     assert_eq!(
         dispatch(
             &s(&[
@@ -291,6 +301,242 @@ fn ping_report_and_register_t3() {
 }
 
 #[test]
+fn the_cli_uses_the_second_url_when_the_first_refuses_connections() {
+    let (url, seen) = serve(Arc::new(events));
+    let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused = format!("http://{}", unavailable.local_addr().unwrap());
+    drop(unavailable);
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("client.json");
+    std::fs::write(&config, json!({"urls": [refused, url]}).to_string()).unwrap();
+    let e = env(vec![
+        ("PRISM_CLIENT_CONFIG", config.display().to_string()),
+        ("PRISM_TOKEN", TOKEN.into()),
+    ]);
+    let client = Client::from_env(&e).unwrap();
+    assert_eq!(client.ping(), Ok((url.as_str(), "david-mb".into())));
+    assert_eq!(
+        dispatch(&s(&["prism", "run", "backup", "--", "false"]), &e),
+        1
+    );
+    assert_eq!(
+        dispatch(&s(&["prism", "run", "backup", "--", "true"]), &e),
+        0
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[1].body["status"], "failed");
+    assert_eq!(seen[2].body["status"], "ok");
+}
+
+#[test]
+fn an_http_error_keeps_retries_on_the_answering_url() {
+    let (backup, seen) = serve(Arc::new(events));
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("client.json");
+    let e = env(vec![
+        ("PRISM_CLIENT_CONFIG", config.display().to_string()),
+        ("PRISM_TOKEN", TOKEN.into()),
+    ]);
+    for (status, attempts, error) in [
+        (403, 1, "Prism rejected the request (403): denied"),
+        (429, 2, "Prism answered 429"),
+        (503, 2, "Prism answered 503"),
+    ] {
+        let (first, requests) = serve(Arc::new(move |_| (status, "denied".into())));
+        std::fs::write(&config, json!({"urls": [first, backup]}).to_string()).unwrap();
+        let mut client = Client::from_env(&e).unwrap();
+        client.retry = vec![Duration::ZERO];
+        assert_eq!(client.ping(), Err(error.into()));
+        assert_eq!(requests.lock().unwrap().len(), attempts);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+}
+
+/// Review finding 2 (second round): a server that took the report but
+/// answered after the client's timeout. Behind the workers' ingress a
+/// resend can reach another pod, whose replay cache never saw the first,
+/// so it is not resent at all: exactly one POST in total, to the first URL,
+/// and the timeout is the caller's error. The same holds for a
+/// notification and for a POST without a key.
+#[test]
+fn a_post_that_may_have_arrived_is_never_sent_again() {
+    let slow_handler = || {
+        Arc::new(|seen: &Seen| {
+            std::thread::sleep(Duration::from_millis(600));
+            events(seen)
+        })
+    };
+    let (slow, slow_seen) = serve(slow_handler());
+    let (backup, backup_seen) = serve(Arc::new(events));
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("client.json");
+    std::fs::write(&config, json!({"urls": [slow, backup]}).to_string()).unwrap();
+    let e = env(vec![
+        ("PRISM_CLIENT_CONFIG", config.display().to_string()),
+        ("PRISM_TOKEN", TOKEN.into()),
+    ]);
+    let mut client = Client::from_env(&e).unwrap();
+    client.timeout = Duration::from_millis(300);
+    client.retry = vec![Duration::from_millis(1), Duration::from_millis(1)];
+    let report = EventReport {
+        check: "backup".into(),
+        status: "failed".into(),
+        ..Default::default()
+    };
+    let err = client.report(&report).unwrap_err();
+    assert!(err.contains("not sent again"), "{err}");
+    // Let the slow server finish what it took.
+    std::thread::sleep(Duration::from_millis(500));
+    {
+        let slow_seen = slow_seen.lock().unwrap();
+        assert_eq!(slow_seen.len(), 1, "exactly one POST in total");
+        assert_eq!(slow_seen[0].path, "/v1/events");
+        assert_eq!(
+            slow_seen[0].idempotency_key.len(),
+            32,
+            "the key is still sent"
+        );
+    }
+    assert!(
+        backup_seen.lock().unwrap().is_empty(),
+        "never to another URL"
+    );
+
+    for (path, body) in [
+        ("/v1/notify", json!({"id": "n-1", "title": "t"})),
+        ("/v1/publications", json!({"name": "x"})),
+    ] {
+        slow_seen.lock().unwrap().clear();
+        let err = client.send("POST", path, Some(&body)).unwrap_err();
+        assert!(err.contains("not sent again"), "{path}: {err}");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(slow_seen.lock().unwrap().len(), 1, "{path}: one POST");
+        assert!(backup_seen.lock().unwrap().is_empty(), "{path}");
+    }
+    let err = client
+        .notify(&json!({"id": "n-2", "title": "t"}))
+        .unwrap_err();
+    assert!(err.contains("not sent again"), "{err}");
+}
+
+/// A POST whose connection was refused reached nobody: it goes to the next
+/// URL, once.
+#[test]
+fn a_refused_post_fails_over_once() {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let (backup, backup_seen) = serve(Arc::new(events));
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("client.json");
+    std::fs::write(&config, json!({"urls": [refused, backup]}).to_string()).unwrap();
+    let e = env(vec![
+        ("PRISM_CLIENT_CONFIG", config.display().to_string()),
+        ("PRISM_TOKEN", TOKEN.into()),
+    ]);
+    let mut client = Client::from_env(&e).unwrap();
+    client.retry = vec![Duration::ZERO];
+    let report = EventReport {
+        check: "backup".into(),
+        status: "failed".into(),
+        ..Default::default()
+    };
+    assert_eq!(client.report(&report).as_deref(), Ok("firing"));
+    assert_eq!(backup_seen.lock().unwrap().len(), 1);
+}
+
+/// Re-review finding 1 (third round): a 503 may come after a write (an `ok`
+/// report that ended one duplicate episode, then failed on the next), so a
+/// POST answered 503 (or any 5xx) is sent exactly once. Only 429, which
+/// Prism answers before it writes anything, sends it again, and only to the
+/// server that answered.
+#[test]
+fn a_post_is_resent_only_after_a_429() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("client.json");
+    let e = env(vec![
+        ("PRISM_CLIENT_CONFIG", config.display().to_string()),
+        ("PRISM_TOKEN", TOKEN.into()),
+    ]);
+    let (backup, backup_seen) = serve(Arc::new(events));
+    let report = EventReport {
+        check: "backup".into(),
+        status: "ok".into(),
+        ..Default::default()
+    };
+    for status in [500, 502, 503, 504] {
+        let (first, seen) = serve(Arc::new(move |_: &Seen| (status, "try again".into())));
+        std::fs::write(&config, json!({"urls": [first, backup]}).to_string()).unwrap();
+        let mut client = Client::from_env(&e).unwrap();
+        client.retry = vec![Duration::ZERO, Duration::ZERO];
+        let err = client.report(&report).unwrap_err();
+        assert_eq!(
+            err,
+            format!("Prism answered {status}; not sent again, it may have been taken")
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "{status}: exactly one POST");
+        let err = client
+            .notify(&json!({"id": "n-1", "title": "t"}))
+            .unwrap_err();
+        assert!(err.contains("not sent again"), "{status}: {err}");
+        assert_eq!(seen.lock().unwrap().len(), 2, "{status}: one notify POST");
+    }
+    assert!(backup_seen.lock().unwrap().is_empty());
+
+    // 429 twice, then taken: three POSTs, all to the first URL.
+    let calls = Arc::new(Mutex::new(0));
+    let counter = Arc::clone(&calls);
+    let (first, seen) = serve(Arc::new(move |req: &Seen| {
+        let mut n = counter.lock().unwrap();
+        *n += 1;
+        if *n < 3 {
+            (429, "too many".into())
+        } else {
+            events(req)
+        }
+    }));
+    std::fs::write(&config, json!({"urls": [first, backup]}).to_string()).unwrap();
+    let mut client = Client::from_env(&e).unwrap();
+    client.retry = vec![Duration::ZERO, Duration::ZERO];
+    assert!(client.report(&report).is_ok());
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    assert!(backup_seen.lock().unwrap().is_empty());
+}
+
+/// Review finding 2: a redirect to a port nothing listens on. Followed, it
+/// failed to connect and the report went to every URL. It is not followed
+/// now: one POST, answered as a refusal.
+#[test]
+fn a_redirect_is_not_followed() {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let nowhere = format!("http://{}/v1/events", closed.local_addr().unwrap());
+    drop(closed);
+    let (redirect, redirect_seen) = serve(Arc::new(move |_: &Seen| {
+        (307, format!("redirect {nowhere}"))
+    }));
+    let (backup, backup_seen) = serve(Arc::new(events));
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("client.json");
+    std::fs::write(&config, json!({"urls": [redirect, backup]}).to_string()).unwrap();
+    let e = env(vec![
+        ("PRISM_CLIENT_CONFIG", config.display().to_string()),
+        ("PRISM_TOKEN", TOKEN.into()),
+    ]);
+    let mut client = Client::from_env(&e).unwrap();
+    client.retry = vec![Duration::ZERO];
+    let report = EventReport {
+        check: "backup".into(),
+        status: "ok".into(),
+        ..Default::default()
+    };
+    let err = client.report(&report).unwrap_err();
+    assert!(err.starts_with("Prism rejected the request (307)"), "{err}");
+    assert_eq!(redirect_seen.lock().unwrap().len(), 1);
+    assert!(backup_seen.lock().unwrap().is_empty());
+}
+
+#[test]
 fn server_errors_are_retried_and_refusals_are_not() {
     let calls = Arc::new(Mutex::new(0));
     let counter = Arc::clone(&calls);
@@ -305,7 +551,7 @@ fn server_errors_are_retried_and_refusals_are_not() {
     }));
     let mut c = Client::new(&url, "t");
     c.retry = vec![Duration::from_millis(1), Duration::from_millis(1)];
-    assert_eq!(c.ping().as_deref(), Ok("m"));
+    assert_eq!(c.ping().map(|(_, machine)| machine).as_deref(), Ok("m"));
     assert_eq!(*calls.lock().unwrap(), 3);
     *calls.lock().unwrap() = -10;
     assert_eq!(c.ping(), Err("Prism answered 503".into()));
@@ -368,7 +614,7 @@ fn pair_sends_the_link_once_with_the_admin_token() {
     // Never twice, even when the worker fails.
     assert_eq!(
         pair_command(&s(&["david-mb"]), "boom".as_bytes(), &e),
-        Err("Prism answered 503".into())
+        Err("Prism answered 503; not sent again, it may have been taken".into())
     );
     assert_eq!(seen.lock().unwrap().len(), 3);
     for bad in ["", "  \n", "a\nb"] {

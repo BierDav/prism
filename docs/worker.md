@@ -261,13 +261,17 @@ answers with the instructions it derives.
 
 Work that must happen once runs only on the leader: numbering alerts,
 claiming requests, launching fix threads, posting to ntfy and reconciling
-with Alertmanager (deciding moves joins it later). The leader is a
-Kubernetes `coordination.k8s.io/v1` `Lease`, the same pattern as the Go
-elector but without Postgres: renewed every 3 s, 15 s long, and the leader
-stops leading 10 s after its last successful renewal by its own clock, so it
-has stopped before anyone else can take it. A worker shutting down releases
-the lease at once. Outside a cluster (no service-account token) the worker
-always leads, so local runs and tests need no API server.
+with Alertmanager (deciding moves joins it later).
+
+### The Lease
+
+By default the leader is a Kubernetes `coordination.k8s.io/v1` `Lease`, the
+same pattern as the Go elector but without Postgres: renewed every 3 s, 15 s
+long, and the leader stops leading 10 s after its last successful renewal by
+its own clock, so it has stopped before anyone else can take it. A worker
+shutting down releases the lease at once. Outside a cluster (no
+service-account token) the worker always leads while `mesh.leader` is
+`"lease"`, so local runs and tests need no API server.
 
 Only a worker whose replica can do that work campaigns (`worker/src/health.rs`).
 Every 5 s it reads `alert_numbers` and `alerts`. When Rocky refuses them as
@@ -282,7 +286,78 @@ and always answers 200.
 
 The worker reaches the API server with its pod's service-account token and
 CA from `/var/run/secrets/kubernetes.io/serviceaccount`, and needs `get`, `create` and
-`update` on `leases` in its namespace.
+`update` on `leases` in its namespace. `PRISM_LEADER_LEASE` and
+`PRISM_LEADER_NAMESPACE` name the Lease ("Environment").
+
+The leader's generation is the Lease's `spec.leaseTransitions + 1` (the
+worker logs it: `leading as prism-worker-0 (generation N)`). It fences the
+apps' usage snapshot (`placement_usage`, docs/placement.md): a leader never
+overwrites a snapshot from a higher generation. Deleting and recreating
+the Lease starts again at generation 1, so the new leader stops updating
+the snapshot until its generation catches up. Avoid deleting the Lease. If
+it was deleted, set the new Lease's `leaseTransitions` to the old value (or
+to the highest generation in the old leader's logs) or higher. The holder
+uses the new generation from its next renewal, a few seconds later:
+
+```sh
+kubectl -n monitoring get lease prism-worker-leader -o jsonpath='{.spec.leaseTransitions}'
+kubectl -n monitoring patch lease prism-worker-leader --type merge -p '{"spec":{"leaseTransitions":N}}'
+```
+
+### Mesh leadership
+
+Mesh leadership is controlled by one replicated Rocky setting, `mesh.leader =
+{leader, epoch, previous}`. `leader` is either `"lease"` (the default: cluster
+workers lead through the Lease above) or a registered `prism host`'s machine
+name. `epoch` grows by one on every change, and `previous` names the one
+leader that may still be doing leader work until the epoch is acknowledged.
+The three live in one setting so no replica sees a new leader without its
+epoch. A missing setting means `"lease"` at epoch 0. There is no automatic
+host election or failover: only the named host ever does leader work in mesh
+mode, and if it dies the owner switches by hand.
+
+Switch-on and handoff are fenced with acknowledgements (`mesh.idle = {epoch,
+by}`). Only the leader that `previous` names acknowledges an epoch, and only
+once it has stopped all leader work; the new leader starts only after seeing
+an ack for the current epoch.
+- **lease → host**: the Lease-holding worker keeps holding and renewing the
+  Lease (so no other worker can acquire it), stops all leader work as soon as
+  it sees `mesh.leader` name a host, and then, because `previous` is
+  `"lease"`, writes `mesh.idle` for that epoch. A worker that newly acquires
+  the Lease completes one sync round with its Rocky peers and re-reads the
+  switch before doing any leader work. Any read error on the switch fails
+  closed (no leader work) on both workers and hosts.
+- **host → lease** and **host A → host B**: the previous host stops all
+  leader work, then writes `mesh.idle` for the new epoch. The Lease holder
+  never acknowledges a handoff between hosts.
+- **Switching again before the ack**: the unacknowledged leader never
+  started, so the new epoch keeps its `previous`. Switching back to that
+  previous leader needs no ack.
+- **No-op**: naming the current leader changes nothing (no new epoch).
+- **Registration check**: a named host leads only when it has a current,
+  non-retired host registration matching its local Rocky node identity.
+- **Force**: `PUT /v1/rocky/mesh-leader {"leader": "...", "force": true}`
+  writes `mesh.idle` immediately to skip the ack wait. Use `force: true` **only
+  when you know the old leader is down**.
+
+Switch-on order:
+1. Roll out the new worker image to all worker pods. **Deploy note (QuickMe
+   rollout)**: because the StatefulSet uses `OnDelete`, delete all three worker
+   pods together for this upgrade (a short Prism outage) so no old Lease-based
+   QuickMe refresher runs alongside the new named `quickme_refresher`.
+2. Roll out the new `prism` binary to all dev hosts via `fleet`.
+3. Switch leadership live via the admin route on loopback in a worker pod
+   (using the admin token):
+   `PUT /v1/rocky/mesh-leader {"leader": "david-server"}`.
+
+The same leader loop numbers alerts, reconciles them with Alertmanager,
+posts ntfy pushes,
+handles requests and `auto` picks, activates weekly account windows, watches
+Fork Kit and CI, runs subscriptions, expires and announces publications, and
+publishes `t3.config`. The leader writes `prism.leader` with `holder`, `node`
+and `since` when the holder or its Rocky node changes (bypassing the 60 s
+anti-oscillation cooldown on a genuine leadership acquisition). Probes and
+steady leadership write no heartbeat.
 
 The leader claims a request by setting `claimed_by` and `claimed_at`, and
 acts only when the claim is its own. A request a former leader claimed but
@@ -335,26 +410,23 @@ token when it has one, which only lifts GitHub's anonymous rate limit.
 
 ### QuickMe session
 
-The leader keeps the owner's QuickMe session (`worker/src/quickme.rs`,
-docs/quickme.md): only it refreshes, because every refresh rotates the
-refresh token. Every minute, when `quickme.session` exists, it refreshes
-(`POST /oidc/token`, `grant_type=refresh_token`, `client_id=quickmeprism`,
-no secret) if `quickme.access` has less than 20 minutes left, is missing or
-empty, or the session's refresh token isn't the one this leader last saw (a
-new sign-in, or a new leader). It writes the rotated refresh token back into
-`quickme.session` first, unless the owner signed out or in again meanwhile,
-then the new access token into `quickme.access`, with the profile and the
-linked accounts from `/oidc/me` (the `identities` claim; Microsoft's address
-may only be in `rawData`). When the linked accounts change (or the leader
-reads them for a sign-in's first token), it adds a mail account for each
-linked Gmail and Microsoft address `mail.accounts` doesn't have, ignoring
-case: `auth: "quickme"`, the hosts docs/quickme.md lists, a new UUID. It
-never removes one. When QuickMe answers `invalid_grant`, `quickme.access`
-gets the `error` and loses its token, and the leader asks no more until the
-app signs in again. Other failures are logged and tried again a minute
-later; tokens never are. `PRISM_QUICKME_URL` replaces
-`https://auth.quickme.at` (tests); the pods reach it through a `hostAliases`
-entry (`deploy/worker.yaml`).
+The node named by `quickme_refresher` keeps the owner's QuickMe session
+(`worker/src/quickme.rs`, docs/quickme.md). When the setting is empty,
+`prism-worker-0` refreshes. Each refresh rotates the token, so when moving
+the role to david-server, restart pod 0 with `quickme_refresher` set to
+`david-server` before starting the david-server host with that setting.
+
+The refresher checks every minute. It refreshes when the access token has
+less than 20 minutes left, is missing or empty, or belongs to a previous
+sign-in. It stores the rotated refresh token before the access token and
+the linked accounts. It adds any new Gmail and Microsoft addresses to
+`mail.accounts`. On `invalid_grant` it marks the session refused and waits
+for a new sign-in. Other failures are tried again the next minute. A
+successful rotation logs its completion without credentials.
+
+The refresher and subscriptions both use `quickme_url`, falling back to
+`PRISM_QUICKME_URL` and then `https://auth.quickme.at`. The pods reach it
+through a `hostAliases` entry in `deploy/worker.yaml`.
 
 ### Subscriptions
 
@@ -365,16 +437,16 @@ runs those that are due or that a device asked to run now (four at a time).
 A script runs in QuickJS on a blocking thread, with a 30-second deadline
 (the interrupt handler stops it), 64 MB of memory and 1 MB of stack, and only
 what the host gives it: `fetch` resolves each host itself and refuses
-anything but public addresses (no cluster, pod, NetBird or LAN addresses,
-also not through a redirect), and `mail.search` reads the accounts in the
+loopback, private, NetBird and directly attached LAN addresses at every
+redirect hop, and `mail.search` reads the accounts in the
 `mail.accounts` setting read-only (IMAP `EXAMINE` and `BODY.PEEK`, or JMAP;
 an account with `auth: "quickme"` signs in with `AUTHENTICATE XOAUTH2` and
 the token QuickMe's Account API gives for its `quickmeTarget`, asked for
 right before it connects).
 A successful run keeps the script's `state`; the notifications it sent
 become `subscription_events` rows, which the leader posts as
-`subscription.fired` (a push outbox over the last hour, keyed by event, so
-a failed post goes again on the next tick). A failed run keeps the state
+`subscription.fired` (a push outbox over the last hour, keyed by event).
+A failed post uses the pending queue's backoff. A failed run keeps the state
 from before it and sends nothing. Three failures in a row open a warning
 alert, `SubscriptionFailing` (category "Subscriptions", labelled with the
 subscription's id), which the worker owns as it does `CiWorkflowFailed`:
@@ -386,10 +458,12 @@ The script engine is the worker's default `scripts` feature. The apps'
 library (rocky-prism-ffi) builds the worker without it: a device never runs
 a subscription, even while it can't reach the workers.
 
-On its own, when an alert fires, the Go server did nothing but notify, and
-so does the worker: the leader numbers the episode and posts its
-`alert.firing` push; when it ends, `alert.ended`. Fixes start only on a
-request.
+### Alertmanager
+
+Alerts still arrive via the `POST /alerts/cluster` webhook and reconcile against
+`alertmanager_url` as on `main`. Moving alerts out of Prism's leader logic onto
+the cluster's authenticated alerts API is tracked for a follow-up PR. Local host
+checks, Fork Kit, CI and subscription alerts keep their own resolution paths.
 
 ## HTTP on prism.quickme.at
 
@@ -403,9 +477,12 @@ The worker keeps the paths that outside callers use:
   cluster sets `PRISM_ALERTS_TOKEN(_FILE)` (the `prism-alerts` Sealed
   Secret), which the webhook carries as a bearer token (Alertmanager's
   `http_config.authorization.credentials_file`).
-- `POST /v1/placement/sync`: T3 hosts (machine token)
+- `POST /v1/placement/sync` and `GET /v1/placement/stream` (WebSocket):
+  T3 hosts (machine token)
 - `POST /v1/events`, `GET /v1/ping`: `prism run` host check events and its
-  token check (machine token; 202 and plain-text errors, as in Go)
+  token check (machine token; 202 and plain-text errors, as in Go; 429 only
+  when nothing was written, which `prism` sends again, and 503 when part of
+  it may be written, which it doesn't)
 - `POST /v1/notify`: `prism notify` and `prism ring` (machine token;
   `{id, title, body, url, urgency}`, 202 with the event's id, plain-text
   errors, 429 past 30 an hour per machine): a `subscription_events` row with
@@ -449,6 +526,19 @@ The worker keeps the paths that outside callers use:
   unreachable, `504` after 10 s, `503` until configured).
 - `POST /v1/publications`, `PUT|DELETE /v1/publications/{id}`: `prism
   publish` creates, renews and ends a publication (machine token, "Publications")
+- `GET|POST /v1/contacts`, `GET|PATCH|DELETE /v1/contacts/{id}`: `prism
+  contacts`, the owner's Google Contacts for agents (machine token of a dev
+  host, one in `publish.machines`; worker/src/contacts.rs). The worker asks
+  Google's People API (`PRISM_PEOPLE_URL`, Google's by default) with the
+  token of the Gmail account linked in QuickMe (docs/quickme.md). A contact
+  is the People API's `Person` with `id` (its `resourceName` without
+  `people/`); `GET /v1/contacts?q=` keeps those whose names, nicknames,
+  numbers or addresses hold all the words. `POST` takes a `Person`, `PATCH`
+  replaces the fields it gives (the worker reads the etag unless given).
+  JSON errors `{error}`: `403` another machine, `409` a `PATCH` whose etag
+  is no longer the contact's, `503` no Gmail token or one without the
+  contacts scope, `424` a write Google failed (it may have
+  happened: check before retrying, which the client doesn't do for 4xx)
 - `GET /health`, `GET /v1/health` (`503` only while the replica is
   incomplete; it reads nothing, so a busy database never delays it)
 
@@ -476,6 +566,9 @@ worker serves them to the admin token, `admin:<hex HMAC-SHA256(event key,
 - `GET /v1/rocky/admins`, `POST /v1/rocky/admins` `{root, people?}`:
   promotes worker pods and `prism host`s to Rocky admins ("Admin
   promotion").
+- `GET /v1/rocky/mesh-leader`, `PUT /v1/rocky/mesh-leader` `{"leader": "lease" | "<machine>", "force"?: bool}`:
+  reads or switches the replicated `mesh.leader` setting live (with
+  `mesh.idle`); naming the current leader changes nothing.
 
 Every other `/v1/*` route the phone and Mac use today becomes a read or a
 request row.
@@ -502,8 +595,9 @@ arrive only when the app happens to be running.
 
 The server and topic are `push.url` and `push.topic` in `PRISM_CONFIG`
 (default `https://ntfy.quickme.at`, `prism-events`), and the token is
-`PRISM_PUSH_TOKEN(_FILE)`, read on every post. Without a token, or for an
-event over an hour old, the push is recorded unposted, as in Go.
+`PRISM_PUSH_TOKEN`, read from the configured file or environment at delivery.
+A leading host without a token queues recent pushes. Events older than an
+hour expire without posting.
 
 ## Enrollment from fleet
 
@@ -768,7 +862,11 @@ settings are environment variables:
 | `PRISM_HOST_BIND` | The Rocky TCP listener (default: the host's NetBird address and `127.0.0.1`, port 7411). An explicit value selects one bind address. A wildcard such as `0.0.0.0:7411` requires an explicit value and logs a warning. |
 | `PRISM_HOST_NETBIRD_ADDRESS` | Override the detected NetBird IPv4 address for the default binds and advertised addresses. |
 | `PRISM_HOST_ADVERTISE` | The contact's address (default `tcp://<NetBird address>:<port>`, an address so no peer depends on NetBird's DNS). |
-| `PRISM_HOST_HEALTH_BIND` | Where it serves `GET /health` (default: this host's NetBird address and `127.0.0.1`, port 7412; a comma-separated list; a wildcard such as `0.0.0.0:7412` only when set here, with a warning; P10 step 3 puts the host API on this port). |
+| `PRISM_HOST_HEALTH_BIND` | HTTP API listeners, including `GET /health` (default: this host's NetBird address and `127.0.0.1`, port 7412). Accepts a comma-separated list. An explicit wildcard binds every interface, logs a warning, and always serves `/health` only. |
+| `PRISM_HOST_TRAEFIK_TOKEN(_FILE)` | Shared-secret bearer token required for `GET /traefik` on every listener. Without it, `GET /traefik` returns 401. |
+| `PRISM_HOST_APK_STORE` | Where uploaded APKs are stored: `relay` (default during rollout, passes uploads to `PRISM_HOST_CLUSTER_URL` so `stored_on` names a worker pod) or `local` (stored on this host once every serving worker can relay from hosts). |
+| `PRISM_HOST_CONFIG` | The HTTP API settings file (default `/etc/prism/config.json`). Its `machines.<name>.prism_url` entries are the only addresses this host fetches other hosts' APKs from. |
+| `PRISM_EVENT_KEY(_FILE)` | The worker event key from fleet. Machine tokens and admin tokens work on both servers. |
 | `PRISM_HOST_HEALTH_URL` | The health URL it registers for others to probe (default `http://<NetBird address>:7412/health`; the `<machine>.netbird.cloud` name is registered beside it for people to read only). |
 | `PRISM_HOST_T3_ORIGIN` | This host's T3 (default `http://127.0.0.1:3773`). |
 | `PRISM_HOST_T3_TOKEN(_FILE)` | A full-access T3 MCP session: launches, follow-ups, stops, alert fixes, questions, and local T3 scans. |
@@ -777,6 +875,181 @@ settings are environment variables:
 | `PRISM_HOST_T3_CLIENT_TOKEN_EXPIRES_AT` | Optional Unix expiry timestamp for the host's client credential, for expiry reminders. |
 | `PRISM_HOST_COMPACT_PERCENT`, `PRISM_HOST_RETENTION_BYTES`, `PRISM_HOST_RETENTION_HANDLES` | When the replica counts as under retention pressure: its files at 75% (default) of 64 MiB (default; 65,536 handles), Rocky's limits. |
 | `PRISM_ROCKY_STATUS_EVERY` | As for a worker ("Rocky's own status"). |
+
+### HTTP API and client rollout
+
+**Deploy order.** Workers first, then hosts; mixed versions are tolerated
+only in that order, and nothing negotiates versions across them:
+
+1. Merging a Prism change makes Prism CI pin the new worker image in
+   `deploy/`, and Argo CD applies it.
+2. The worker StatefulSet uses `updateStrategy: OnDelete`, so nothing
+   restarts by itself: delete the worker pods one at a time (wait for each
+   to be ready) so every pod runs the new image.
+3. Only then does fleet repin the dev hosts to the new Prism (`prism host`
+   and the `prism` CLI).
+
+Why the order matters: a new host refreshes an unchanged idle placement
+report only every 6 hours, and a new reader counts such a report for 12
+hours; an old worker drops every report older than 3 minutes. If hosts are
+updated before the workers, the old workers lose the idle hosts' catalogs
+(reasoning option IDs and other fallbacks) until they are updated. An old
+worker also cannot fetch an APK stored on a host (see the APK steps below).
+Transient effects in the window between steps 1 and 3 are accepted.
+
+On port 7412 a host serves the machine and device routes listed under
+"HTTP on prism.quickme.at", including placement sync and stream, public APK
+downloads, phone settings updates and remote write. Its peers still get
+`{machine}` from `GET /health`. The app's `GET /v1/health` reflects replica
+readiness. The cluster still serves the `/rocky/<pod>` links,
+Alertmanager's webhook and pod readiness.
+
+A host serves the admin API only when both ends of the TCP connection use
+loopback addresses. Any local reverse proxy in front of the listener must
+exclude the admin paths, because proxied connections arrive from loopback. The
+same admin token is required for pairing, machines, account limits, Rocky
+contact, invitations, peers, members, unlink, link requests, link approval and
+admin promotion. Run these commands on a dev host using
+`http://127.0.0.1:7412`, or keep using the worker pod during rollout. An admin
+request to the NetBird listener gets 403. `prism publish` rejects the local
+Prism API's own ports as a target.
+
+`GET /traefik` requires the bearer token configured in
+`PRISM_HOST_TRAEFIK_TOKEN(_FILE)` on every listener, loopback included.
+Without a configured token it answers 401 to everyone.
+
+Fleet provides the event key (`PRISM_EVENT_KEY_FILE`) and `/etc/prism/config.json`
+using the same JSON schema as the worker's `/config/config.json`, with URLs
+reachable from the dev hosts:
+
+```json
+{
+  "cluster_machine": "david-server",
+  "netbird_domain": "netbird.cloud",
+  "t3_web_port": 3774,
+  "machines": {
+    "david-server": { "aliases": ["server"], "t3_url": "http://100.64.x.x:3773", "t3_token": "T3_TOKEN_DAVID_SERVER" },
+    "david-mm-linz": { "prism_url": "http://100.64.x.y:7412" }
+  },
+  "publish": {
+    "machines": { "david-tp": "100.64.x.x" },
+    "domain": "quickme.at",
+    "short_host": "quickme.at",
+    "port_min": 47000,
+    "port_max": 47099,
+    "max_seconds": 604800,
+    "reserved": ["prism", "auth"],
+    "auth_url": "http://100.64.x.x:4180",
+    "sign_in_url": "https://auth.quickme.at/"
+  },
+  "android_publishers": ["david-mm-linz"],
+  "devices": { "phone": { "key": "ssh-ed25519 ..." } },
+  "metrics_url": "https://clickhouse.quickme.at",
+  "metrics_user": "prism",
+  "usage_url": "https://clickhouse.quickme.at",
+  "placement_log_url": "https://clickhouse.quickme.at",
+  "telemetry_url": "https://metrics.quickme.at/api/v1/write",
+  "telemetry_user": "prism"
+}
+```
+
+It keeps publication, machine and publisher settings aligned with the workers;
+omit optional URLs (`metrics_url`, `usage_url`, `placement_log_url`,
+`telemetry_url`) when not enabled. Only local fleet config is trusted: the host
+never loads publisher allowlists, publication policy or server connections from
+replicated Rocky settings. Without `/etc/prism/config.json`, those features stay
+off (safe defaults) and the host logs it once at startup until fleet renders the
+file and the host restarts.
+
+APK files live under `PRISM_HOST_DATA`. A server missing a file fetches it once
+and verifies the size and SHA-256 against the release row before caching it.
+It fetches only from addresses in its own fleet config, never from a
+replicated row: a file stored on a host comes from that host's
+`machines.<name>.prism_url` (`http://<NetBird address>:7412`, an origin
+without a path), in the workers' `/config/config.json` and in every host's
+`/etc/prism/config.json`. Without that entry a host asks the workers'
+ingress (`PRISM_HOST_CLUSTER_URL`) and a worker fails the fetch; a file
+stored on a pod comes from that pod by name. A host's registered health
+URL is never used, so a replica that can write hosts or settings cannot
+point a server's outbound request elsewhere. Rollout order for APK uploads:
+1. Deploy updated worker images that can relay APKs from `prism host` peers,
+   with `prism_url` set for every publishing host in the workers' config.
+2. While any older worker still serves phones, keep `PRISM_HOST_APK_STORE=relay`
+   (the default): host uploads are forwarded unchanged to
+   `PRISM_HOST_CLUSTER_URL` so `stored_on` names a worker pod that older workers
+   can resolve. The host checks the `Content-Length` (at most 200 MiB) before
+   it forwards anything and never forwards more than that.
+3. Once every serving worker supports host relay, set
+   `PRISM_HOST_APK_STORE=local` on dev hosts to store uploads locally.
+4. Before slice 2b's step 12 scales the workers to zero
+   (`docs/proposals/agent-platform.md`), every channel's current APK (each
+   package with a release row, `at.quickme.prism` and the others) must be
+   host-backed: a host-stored release (uploaded with `local`, so the release
+   row's `stored_on` names a host whose `prism_url` every host's config
+   lists), or a verified copy on every host that will serve phones (a
+   release a pod stores is fetched through the workers' ingress, which is
+   about to go). Check each package on every such host; a peer fetch is
+   answered only from the host's own disk. The check downloads that copy
+   and compares its SHA-256 with the release row's, so it passes only when
+   the host holds exactly the published APK, not merely some answer:
+
+   ```sh
+   host=http://<host>:7412 pkg=<pkg>
+   rel=$(curl -fsS "$host/v1/android/release?package=$pkg")
+   code=$(printf '%s' "$rel" | jq -r .versionCode)
+   want=$(printf '%s' "$rel" | jq -r .sha256)
+   got=$(curl -fsS -H 'x-prism-peer-fetch: 1' \
+     "$host/v1/android/release.apk?package=$pkg&versionCode=$code" | shasum -a 256 | cut -d' ' -f1)
+   [ -n "$want" ] && [ "$got" = "$want" ] && echo "$pkg $code: ok" || echo "$pkg $code: MISSING or WRONG ($got)"
+   ```
+
+   For a host that fails the check (a 404 makes `curl -f` fail, so `got`
+   is the hash of nothing), download the APK through that host once
+   without the header (it fetches, verifies and keeps the copy) and check
+   again, or publish the next version with `PRISM_HOST_APK_STORE=local`.
+   Scaling to zero before every check passes leaves phones on that channel
+   without updates.
+
+Fleet opens TCP 7412 on each dev host's NetBird interface and renders
+`/etc/prism/client.json`. During transition, include both `"url"` (used by older
+readers such as fleet's `render-secrets.py` for T3's `placementSource`) and
+`"urls"` (the ordered failover list used by `prism`):
+
+- Dev hosts (local host API):
+  ```json
+  {
+    "url": "http://127.0.0.1:7412",
+    "urls": ["http://127.0.0.1:7412"],
+    "token_file": "/run/secrets/prism-token"
+  }
+  ```
+- Other fleet machines (dev hosts' NetBird addresses in preferred order):
+  ```json
+  {
+    "url": "http://100.64.x.1:7412",
+    "urls": ["http://100.64.x.1:7412", "http://100.64.x.2:7412"],
+    "token_file": "/run/secrets/prism-token"
+  }
+  ```
+
+`prism` tries the next URL only when the connection to one failed before
+any byte of the request was sent (refused, unreachable, no DNS, connect
+timeout). A POST (`prism run`'s report, `prism notify`, a publication) is
+never sent again once it may have arrived: a timeout after sending is
+reported as an error, because behind the workers' ingress a resend can reach
+another pod, and the `Idempotency-Key` it carries is deduplicated only in one
+server's memory. Only 429 is retried: Prism answers it only before it
+writes anything (too many open events, or Rocky busy before the report's
+first write). A 503 or any other 5xx may follow a write (an `ok` report ends
+duplicate episodes in separate writes), so it is reported, never resent; a
+resend with the same `Idempotency-Key` gets that answer again. GET, PUT and
+DELETE are retried on the server that may have taken them, after a 5xx too.
+
+The legacy single `"url"` key still works. Set the dev hosts' T3
+`placementSource` to `http://127.0.0.1:7412` and keep its machine token. The
+host logs each successful placement sync it receives. The pod leader continues
+to push the alerts opened or ended by hosts. Health probes and Traefik polls
+perform no replicated writes.
 
 ### The replica and the mesh
 
@@ -812,7 +1085,8 @@ besides agents and follow-ups, whatever the config says (`fixes` and
 `questions` with an MCP session, `approvals` with a client session; a binary
 from before P10 step 6 says nothing and runs only agents and follow-ups).
 Probers keep both in memory with the answer; neither is registered in the
-replica.
+replica. A host with a config file also answers `leading`: it runs the
+leader's work when `mesh.leader` names it.
 Every worker pod and every host probes every registered host every 30 seconds;
 the phone and the Macs probe a host when they need to know (before writing a
 request for it, a fix or an answer that may go to it, and before taking one
@@ -1037,15 +1311,10 @@ host, the check `prism-host-requests` fires. The alert resolves once no
 requests meet that condition. Its text uses the oldest request's timestamp,
 so probe changes and elapsed time alone leave the alert row untouched.
 
-**Until P10 step 5 these duties need a cluster pod.** Taking back what a
-down host holds, delivering the hosts' pending pushes, forgetting hosts and
-the `prism-host-requests` check all run in the leader's tick, and the
-leader is the pod holding the Kubernetes Lease. While no pod leads (the
-cluster is down), devices still route requests to live hosts and the
-hosts keep running theirs, but nothing is taken back from a down host, no
-pending push is posted (they wait in the replica) and the check isn't
-raised. The code is written against "the leader", so it moves with the role
-when P10 step 5 moves the leader into the mesh.
+The elected worker or dev host also takes back requests from down hosts,
+delivers pending pushes and maintains the `prism-host-requests` check when
+the cluster is away. Services such as ntfy and Alertmanager still need to
+be reachable for their respective duties.
 
 ### Local T3 scans
 
@@ -1091,8 +1360,8 @@ Prism called it through (`client`).
 Prism CI rolls the cluster workers on merge; fleet updates the hosts
 afterwards. The hosts' new behaviour is gated twice, so an older executor
 never meets a request routed to a host: a host advertises scans only once
-the leader's published config says `host_scans` (a leader of this version
-leads), and answers and fixes are routed, and `auto` agents handed off, only
+the leader's published config names the current leader in `host_scans_by`
+(a leader of this version leads), and answers and fixes are routed, and `auto` agents handed off, only
 to a host whose live `/health` advertises them. Older workers and apps skip
 `host:` claims as before. Rolling the workers back makes the hosts stop
 scanning; rolling a host back makes the leader scan its T3 again.
@@ -1227,7 +1496,8 @@ process is the forwarder the edge reaches.
    the dev hosts' NetBird interface), and forwards each connection to the
    service. It answers everything under `/.well-known/prism-publish/` itself
    (its nonce, or 404) and closes the connection, never forwarding it.
-2. It asks for the publication (`POST /v1/publications`, machine token).
+2. It asks its local Prism host for the publication over loopback
+   (`POST /v1/publications`, machine token).
    Only the machines in `publish.machines` may publish, each from the
    NetBird address configured there (100.64.0.0/10 only, so a publication
    can never route into the cluster), and never a name in `publish.reserved`
@@ -1239,7 +1509,9 @@ process is the forwarder the edge reaches.
 3. Edge Traefik polls `GET /traefik` on the workers' internal port
    (`PRISM_WORKER_EDGE_BIND`, default `:8081`, the `prism-worker-edge`
    Service; no Ingress routes it) every 5 seconds, its HTTP provider
-   (selfhosted-platform's `values/traefik.yaml`). It routes `Host(<name>.<domain>)`
+   (selfhosted-platform's `values/traefik.yaml`). Each host also serves
+   the same `GET /traefik` document on port 7412 for the later edge cutover.
+   The edge routes `Host(<name>.<domain>)`
    at priority 2, so every Ingress of the cluster outranks a publication and a
    name that belongs to a service just doesn't reach the process. The short
    link is a 302 at priority 1000 on `short_host` (`Path(/<code>)`), above the
@@ -1296,6 +1568,45 @@ a race between workers can leave, and an ended row always wins, so a
 renewal can't bring a stopped publication back. Ended rows stay a week. While
 no worker answers Traefik keeps its last routes, but a publication whose
 process stopped has no forwarder left to reach.
+
+## Deploying mesh leadership
+
+Fleet supplies `/etc/prism/config.json` on dev hosts. `PRISM_CONFIG`
+overrides the path. A host without either file can still sync and run its
+own requests. A host with a file leads once `mesh.leader` names it.
+Distribute the machine, workspace and publication configuration to every
+host that may be named so it can publish the same device config and take
+over requests.
+
+| Host config | Values |
+| --- | --- |
+| `quickme_refresher`, `quickme_url` | `david-server` for the rollout, with the QuickMe origin if different from the default. |
+| `alertmanager_url` | Worker's internal Alertmanager URL (alerts move to the cluster alerts API in a follow-up). |
+| `push.url`, `push.topic` | `https://ntfy.quickme.at` and `prism-events` (defaults). |
+| `text_generation.url`, `text_generation.model` | `https://ai.quickme.at/v1` and the model for project selection. |
+| `metrics_url`, `usage_url`, `metrics_user` | The host-reachable ClickHouse HTTP endpoints and `telemetry_reader`. |
+| `fork_kit_forks`, `ci_watch` | Arrays of `owner/repo` and `owner/repo/workflow.yaml` entries. Workers still accept `PRISM_FORK_KIT_FORKS` and `PRISM_CI_WATCH`. |
+| `secret_files` | Maps credential names to sops file paths. Supply `PRISM_PUSH_TOKEN`, `PRISM_TEXT_GENERATION_KEY`, `PRISM_METRICS_PASSWORD` and `PRISM_FORK_KIT_TOKEN`. |
+
+A configured file takes precedence over the existing `NAME_FILE` or
+`NAME` environment variable. Credentials are reread on use. A missing
+host credential is logged once. Before step 6, hosts also need a way to
+reach other machines' T3 for the leader's scans and unclaimed requests.
+Use paired sessions or configure the file named by `machines.*.t3_token`
+(`T3_ACCESS_TOKEN` by default).
+
+Pushes wait in the pending queue, auto selection falls back to replicated
+load and the chosen machine's workspace,
+weekly activation skips the unavailable gateway or usage data, and the
+GitHub polls wait for their token.
+
+Keep the workers' Lease Role and RoleBinding (`get`, `create` and `update`
+on `leases`): `"lease"` stays the default leader, and the Lease holder keeps
+renewing it while a host leads. Set `quickme_refresher` on
+the workers before enabling the david-server refresher. Keep Alertmanager's
+webhook route and token mounted through the transition. Verify that every
+host reaches Alertmanager and ClickHouse through NetBird and can probe each
+worker via the existing Rocky ingress.
 
 ## Environment
 

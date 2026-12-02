@@ -90,6 +90,7 @@ abstract class AssistantTool(
 fun stringParam(name: String, description: String) = ToolParameterDescriptor(name, description, ToolParameterType.String)
 fun intParam(name: String, description: String) = ToolParameterDescriptor(name, description, ToolParameterType.Integer)
 fun boolParam(name: String, description: String) = ToolParameterDescriptor(name, description, ToolParameterType.Boolean)
+fun numberParam(name: String, description: String) = ToolParameterDescriptor(name, description, ToolParameterType.Float)
 fun choiceParam(name: String, description: String, vararg choices: String) =
     ToolParameterDescriptor(name, description, ToolParameterType.Enum(arrayOf(*choices)))
 fun intsParam(name: String, description: String) =

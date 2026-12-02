@@ -1,16 +1,24 @@
 //! Whether this worker's replica can do the leader's work, probed on a timer
-//! and published as `Eligibility` for the lease campaign and `/ready`.
+//! and published as `Eligibility` for the mesh election and `/ready`.
 //!
 //! A probe that Rocky refuses as incomplete makes the replica `Incomplete` at
 //! once: it then neither leads nor takes webhooks until `RECOVER_AFTER` probes
 //! in a row succeed. A busy database (Preempted, Timeout, a slow read) says
 //! nothing about completeness and keeps the last verdict.
 
-use crate::lease::Eligibility;
 use rocky_prism::PrismError;
 use std::future::Future;
 use std::time::Duration;
 use tokio::sync::watch;
+
+/// Whether this replica can do the leader's work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Eligibility {
+    Ready,
+    #[default]
+    Unknown,
+    Incomplete,
+}
 
 pub const PROBE_EVERY: Duration = Duration::from_secs(5);
 /// A read that takes longer counts as busy.
@@ -63,9 +71,10 @@ pub async fn watch_replica<P, F>(
             _ = ticker.tick() => {}
             _ = stop.wait_for(|s| *s) => break,
         }
-        let result = tokio::time::timeout(PROBE_TIMEOUT.max(every), probe())
-            .await
-            .ok();
+        let result = tokio::select! {
+            result = tokio::time::timeout(PROBE_TIMEOUT.max(every), probe()) => result.ok(),
+            _ = stop.wait_for(|s| *s) => break,
+        };
         let current = *eligible.borrow();
         let verdict = next(current, &mut successes, result);
         if verdict != current {

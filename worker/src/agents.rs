@@ -20,6 +20,8 @@ const ACTIVE_POLL_SECS: i64 = 10;
 const IDLE_POLL_SECS: i64 = 5 * 60;
 const SETTLE_DELAY_SECS: i64 = 15;
 const FORGET_IDLE_SECS: i64 = 3 * 24 * 60 * 60;
+/// Cap on exponential backoff between failed agent checks.
+const MAX_FAILURE_BACKOFF_SECS: i64 = 10 * 60;
 const MAX_LAST_MESSAGE: usize = 4000;
 const ACTIVITY_ITEMS: usize = 40;
 const ACTIVITY_TEXT: usize = 4000;
@@ -101,21 +103,11 @@ struct ThreadMeta {
     latest_run_id: String,
 }
 
-/// The tasks the owner can start directly (Go's `agentTasks`).
-const AGENT_TASKS: [&str; 5] = ["alert", "fix", "deploy", "retire", "do"];
-/// Tasks that work in the GitOps repository, never on a machine.
-const CLUSTER_ONLY_TASKS: [&str; 3] = ["alert", "deploy", "retire"];
 const MAX_REQUEST_CHARS: usize = 10_000;
 
-/// Go's `StartAgent` checks: a known task and a request of at most 10,000
-/// characters.
+/// A request says what the agent should do, in at most 10,000 characters.
+/// Its `task` is what the apps send ("do"); it no longer chooses anything.
 fn check_agent_request(req: &rocky_prism::AgentRequestRow) -> Result<(), String> {
-    if !AGENT_TASKS.contains(&req.task.as_str()) {
-        return Err(format!(
-            "Unknown task {:?}: use fix, do, alert, deploy or retire.",
-            req.task
-        ));
-    }
     let request = req.request_text.trim();
     if request.is_empty() {
         return Err("Say what the agent should do.".into());
@@ -126,16 +118,9 @@ fn check_agent_request(req: &rocky_prism::AgentRequestRow) -> Result<(), String>
     Ok(())
 }
 
-/// Go's agent title: "Fix: <request>", with the machine for a machine's agent.
-fn agent_title(task: &str, request: &str, target: &str) -> String {
-    let prefix = match task {
-        "alert" => "Add alert",
-        "retire" => "Retire",
-        "deploy" => "Deploy",
-        "do" => "Do",
-        _ => "Fix",
-    };
-    let mut title = format!("{prefix}: {request}");
+/// An agent's title: the request, with the machine for a machine's agent.
+fn agent_title(request: &str, target: &str) -> String {
+    let mut title = request.to_string();
     if target != CLUSTER_TARGET {
         title += &format!(" ({target})");
     }
@@ -437,11 +422,8 @@ async fn launch_first(
     target_name: &str,
     project_id: &str,
 ) -> Result<(Launch, LaunchRecord), LaunchError> {
-    let title = agent_title(&req.task, req.request_text.trim(), target_name);
-    let prompt = format!(
-        "{LAUNCH_PROMPT_PREFIX}\nTask: {}\n\n{}",
-        req.task, req.request_text
-    );
+    let title = agent_title(req.request_text.trim(), target_name);
+    let prompt = format!("{LAUNCH_PROMPT_PREFIX}\n\n{}", req.request_text);
     // A launch that names no model starts with the one the owner picked
     // in the apps (`PUT /v1/settings/model`, the `model` setting).
     let model_json = if req.model_json.is_empty() {
@@ -509,17 +491,9 @@ async fn select_target(
     if let Err(err) = check_agent_request(req) {
         return fail(err).await;
     }
-    let cluster_only = CLUSTER_ONLY_TASKS.contains(&req.task.as_str());
     let mut target_name = req.target.trim().trim_start_matches('@').to_lowercase();
     if target_name.is_empty() {
         target_name = CLUSTER_TARGET.to_string();
-    }
-    if cluster_only && !matches!(target_name.as_str(), CLUSTER_TARGET | AUTO_CHOICE) {
-        return fail(format!(
-            "{} works on the cluster only. Use fix or do for a machine.",
-            req.task
-        ))
-        .await;
     }
     let mut project_id = req.project_id.clone();
     if project_id == AUTO_CHOICE {
@@ -530,9 +504,7 @@ async fn select_target(
         }
     }
     if target_name == AUTO_CHOICE {
-        target_name = if cluster_only {
-            CLUSTER_TARGET.to_string()
-        } else if let Some((host, _)) = host_project(&project_id) {
+        target_name = if let Some((host, _)) = host_project(&project_id) {
             if host.is_empty() {
                 CLUSTER_TARGET.into()
             } else {
@@ -673,12 +645,44 @@ async fn stop_agent(
     Ok(())
 }
 
-/// Watches due agents, refreshes `agent_activity`, and pushes `agent.finished`.
-/// Poll deadlines are local. Only changes to an agent go into Rocky.
-#[derive(Default)]
-pub(crate) struct AgentWatcher(std::sync::Mutex<BTreeMap<String, i64>>);
+/// Watches due agents, refreshes `agent_activity`, and records
+/// `agent.finished` in the outbox. Scheduling and backoff are kept in this
+/// process's memory, so polling and retries do not rewrite replicated
+/// `agents` rows: only changes to an agent go into Rocky.
+#[derive(Debug, Default)]
+pub struct AgentWatchState {
+    entries: std::sync::Mutex<BTreeMap<String, WatchEntry>>,
+}
 
-impl AgentWatcher {
+impl AgentWatchState {
+    /// Earliest unix timestamp the watcher will next check `thread_id`, or `0`
+    /// if it has not been scheduled yet.
+    pub fn next_check(&self, thread_id: &str) -> i64 {
+        self.entries
+            .lock()
+            .expect("agent watch state")
+            .get(thread_id)
+            .map_or(0, |e| e.next_check)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct WatchEntry {
+    next_check: i64,
+    failures: u32,
+    terminal_run: String,
+    terminal_seen: i64,
+    last_updated_at: i64,
+}
+
+fn failure_backoff_secs(failures: u32) -> i64 {
+    let shift = failures.saturating_sub(1).min(6);
+    (ACTIVE_POLL_SECS.saturating_mul(1_i64 << shift)).min(MAX_FAILURE_BACKOFF_SECS)
+}
+
+impl AgentWatchState {
+    /// Checks the due agents `keep` picks: a host the agents of its own T3,
+    /// the leader the rest.
     pub(crate) async fn scan(
         &self,
         client: &PrismClient,
@@ -686,30 +690,72 @@ impl AgentWatcher {
         now: i64,
         keep: impl Fn(&AgentRow) -> bool,
     ) -> Result<(), String> {
+        let state = self;
         let agents = client.due_agents(now).await.map_err(|e| e.to_string())?;
-        let due = {
-            let mut deadlines = self.0.lock().expect("agent poll deadlines");
-            deadlines.retain(|_, at| *at > now);
-            agents
-                .into_iter()
-                .filter(|a| keep(a) && !deadlines.contains_key(&a.thread_id))
-                .collect::<Vec<_>>()
-        };
-        for mut agent in due {
-            let next = match check_agent(client, t3, &mut agent, now).await {
-                Ok(next) => next,
+        // Forget agents that are done or gone, so the map holds only the agents
+        // still watched.
+        {
+            let live: std::collections::BTreeSet<&str> =
+                agents.iter().map(|a| a.thread_id.as_str()).collect();
+            state
+                .entries
+                .lock()
+                .expect("agent watch state")
+                .retain(|id, _| live.contains(id.as_str()));
+        }
+        for mut agent in agents.into_iter().filter(|a| keep(a)) {
+            let mut entry = {
+                let map = state.entries.lock().expect("agent watch state");
+                map.get(&agent.thread_id)
+                    .cloned()
+                    .unwrap_or_else(|| WatchEntry {
+                        terminal_run: agent.terminal_run.clone(),
+                        terminal_seen: agent.terminal_seen,
+                        last_updated_at: agent.updated_at,
+                        ..WatchEntry::default()
+                    })
+            };
+            // If another writer (e.g. a follow-up message) updated the agent row,
+            // reset our local schedule so we check it immediately.
+            if entry.last_updated_at != agent.updated_at {
+                entry = WatchEntry {
+                    terminal_run: agent.terminal_run.clone(),
+                    terminal_seen: agent.terminal_seen,
+                    last_updated_at: agent.updated_at,
+                    ..WatchEntry::default()
+                };
+            }
+            if entry.next_check > now {
+                continue;
+            }
+            match check_agent(client, t3, &mut agent, &mut entry, now).await {
+                Ok(()) => {
+                    entry.failures = 0;
+                    entry.last_updated_at = agent.updated_at;
+                    let mut map = state.entries.lock().expect("agent watch state");
+                    if agent.state == "done" {
+                        map.remove(&agent.thread_id);
+                    } else {
+                        map.insert(agent.thread_id.clone(), entry);
+                    }
+                }
                 Err(err) => {
+                    // An unreachable T3 (a laptop asleep overnight) is retried
+                    // with backoff held in memory; the agent row is not touched.
+                    entry.failures = entry.failures.saturating_add(1);
+                    let backoff = failure_backoff_secs(entry.failures);
                     eprintln!(
-                        "prism-worker: agent watcher failed for {}: {err}",
+                        "prism-worker: agent watcher failed for {} (retry in {backoff}s): {err}",
                         agent.thread_id
                     );
-                    now + ACTIVE_POLL_SECS
+                    entry.next_check = now + backoff;
+                    state
+                        .entries
+                        .lock()
+                        .expect("agent watch state")
+                        .insert(agent.thread_id.clone(), entry);
                 }
-            };
-            self.0
-                .lock()
-                .expect("agent poll deadlines")
-                .insert(agent.thread_id, next);
+            }
         }
         Ok(())
     }
@@ -723,12 +769,21 @@ pub(crate) fn agent_host(agent: &AgentRow) -> &str {
     }
 }
 
+/// Whether any field shown to the apps changed on `agent`.
+fn agent_visible_changed(before: &AgentRow, after: &AgentRow) -> bool {
+    before.state != after.state
+        || before.run_status != after.run_status
+        || before.last_message != after.last_message
+        || before.reported_run != after.reported_run
+}
+
 async fn check_agent(
     client: &PrismClient,
     t3: &T3Hub,
     agent: &mut AgentRow,
+    entry: &mut WatchEntry,
     now: i64,
-) -> Result<i64, String> {
+) -> Result<(), String> {
     let before = agent.clone();
     let (source, via) = t3.thread_route(&agent.host, &agent.client, &agent.environment_id);
     let raw = t3
@@ -810,38 +865,55 @@ async fn check_agent(
         agent.run_status = status.to_string();
         agent.updated_at = now;
     }
-    let next = if !is_terminal_status(status) {
-        agent.state = "active".into();
-        agent.terminal_run.clear();
-        agent.terminal_seen = 0;
-        Some(now + ACTIVE_POLL_SECS)
-    } else if latest.is_empty() || latest == agent.reported_run {
-        if agent.state == "active" && now - agent.updated_at < 120 {
-            Some(now + ACTIVE_POLL_SECS)
-        } else {
-            if agent.state == "active" {
-                agent.state = "idle".into();
-                agent.updated_at = now;
-            } else if now - agent.updated_at > FORGET_IDLE_SECS {
-                agent.state = "done".into();
-            }
-            Some(now + IDLE_POLL_SECS)
+    if !is_terminal_status(status) {
+        if agent.state != "active" {
+            agent.state = "active".into();
+            agent.updated_at = now;
         }
-    } else if agent.terminal_run != latest {
-        agent.terminal_run = latest.to_string();
-        agent.terminal_seen = now;
-        Some(now + SETTLE_DELAY_SECS)
-    } else if now - agent.terminal_seen < SETTLE_DELAY_SECS {
-        Some(agent.terminal_seen + SETTLE_DELAY_SECS)
-    } else {
-        None
-    };
-    if let Some(next) = next {
-        if *agent != before {
-            agent.next_check = next;
+        entry.terminal_run.clear();
+        entry.terminal_seen = 0;
+        entry.next_check = now + ACTIVE_POLL_SECS;
+        if agent_visible_changed(&before, agent) {
             client.save_agent(agent).await.map_err(|e| e.to_string())?;
         }
-        return Ok(next);
+        return Ok(());
+    }
+    if latest.is_empty() || latest == agent.reported_run {
+        if agent.state == "active" && now - agent.updated_at < 120 {
+            entry.next_check = now + ACTIVE_POLL_SECS;
+            if agent_visible_changed(&before, agent) {
+                client.save_agent(agent).await.map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+        if agent.state == "active" {
+            agent.state = "idle".into();
+            agent.updated_at = now;
+        } else if now - agent.updated_at > FORGET_IDLE_SECS {
+            agent.state = "done".into();
+            agent.updated_at = now;
+        }
+        entry.next_check = now + IDLE_POLL_SECS;
+        if agent_visible_changed(&before, agent) {
+            client.save_agent(agent).await.map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    if entry.terminal_run != latest {
+        entry.terminal_run = latest.to_string();
+        entry.terminal_seen = now;
+        entry.next_check = now + SETTLE_DELAY_SECS;
+        if agent_visible_changed(&before, agent) {
+            client.save_agent(agent).await.map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    if now - entry.terminal_seen < SETTLE_DELAY_SECS {
+        entry.next_check = entry.terminal_seen + SETTLE_DELAY_SECS;
+        if agent_visible_changed(&before, agent) {
+            client.save_agent(agent).await.map_err(|e| e.to_string())?;
+        }
+        return Ok(());
     }
 
     let final_text = read
@@ -855,7 +927,7 @@ async fn check_agent(
     agent.reported_run = latest.to_string();
     agent.state = "idle".into();
     agent.updated_at = now;
-    agent.next_check = now + IDLE_POLL_SECS;
+    entry.next_check = now + IDLE_POLL_SECS;
 
     let display_title = if agent.title.is_empty() {
         &agent.kind
@@ -900,8 +972,7 @@ async fn check_agent(
     client
         .save_agent_with_push(agent, &n, now)
         .await
-        .map_err(|e| e.to_string())?;
-    Ok(agent.next_check)
+        .map_err(|e| e.to_string())
 }
 
 /// What the reminder of an expiring paired session says: a machine that
@@ -1687,7 +1758,7 @@ mod tests {
         let planned = hub
             .plan_agent(
                 CLUSTER_TARGET,
-                "Do: x",
+                "x",
                 "x",
                 "k1",
                 Some(json!({"instanceId": "placement", "model": "coding"})),
@@ -1703,19 +1774,12 @@ mod tests {
 
     #[test]
     fn agent_requests_are_checked_like_start_agent() {
-        assert!(check_agent_request(&req("fix", "the disk")).is_ok());
-        assert!(check_agent_request(&req("rm", "x")).is_err());
+        assert!(check_agent_request(&req("do", "the disk")).is_ok());
         assert!(check_agent_request(&req("do", "   ")).is_err());
         assert!(check_agent_request(&req("do", &"x".repeat(10_001))).is_err());
         assert!(check_agent_request(&req("do", &"x".repeat(10_000))).is_ok());
-        assert_eq!(
-            agent_title("alert", "disk full", CLUSTER_TARGET),
-            "Add alert: disk full"
-        );
-        assert_eq!(
-            agent_title("fix", "brew", "david-mb"),
-            "Fix: brew (david-mb)"
-        );
+        assert_eq!(agent_title("disk full", CLUSTER_TARGET), "disk full");
+        assert_eq!(agent_title("brew", "david-mb"), "brew (david-mb)");
     }
 
     /// T3's `t3_thread_read` (activity view) as it answers now: `null` for
@@ -1784,5 +1848,53 @@ mod tests {
             paired,
             "Prism's T3 session with elsewhere expires on 2027-01-16. To renew it, create a fresh pairing link on elsewhere and run `prism pair elsewhere` in a prism-worker pod. Until then agents cannot start there."
         );
+    }
+
+    #[tokio::test]
+    async fn unreachable_agent_stays_active_and_done_agents_leave_the_watch_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .unwrap();
+        let cfg = std::sync::Arc::new(Config::parse(r#"{"machines": {}}"#).unwrap());
+        let secrets: Secrets = std::sync::Arc::new(|_: &str| None);
+        let hub = T3Hub::new(cfg, secrets);
+        let state = AgentWatchState::default();
+        let now = 1_800_000_000_i64;
+
+        let agent = AgentRow {
+            thread_id: "t-unreachable".into(),
+            client: "missing-host".into(),
+            state: "active".into(),
+            updated_at: now,
+            ..AgentRow::default()
+        };
+        client.save_agent(&agent).await.unwrap();
+
+        // A laptop asleep overnight: failures back off in memory, and the
+        // agent stays active however long its T3 is away.
+        let mut at = now;
+        while at < now + 12 * 60 * 60 {
+            state.scan(&client, &hub, at, |_| true).await.unwrap();
+            let next = state.next_check("t-unreachable");
+            assert!(next > at && next - at <= MAX_FAILURE_BACKOFF_SECS);
+            at = next;
+        }
+        let still = client.due_agents(at).await.unwrap();
+        assert_eq!(still.len(), 1);
+        assert_eq!(still[0].state, "active");
+        assert_eq!(still[0].updated_at, now, "failures write nothing");
+
+        // Marked done elsewhere (stopped from the app): the next pass forgets it.
+        client
+            .save_agent(&AgentRow {
+                state: "done".into(),
+                updated_at: at,
+                ..agent
+            })
+            .await
+            .unwrap();
+        state.scan(&client, &hub, at, |_| true).await.unwrap();
+        assert!(state.entries.lock().expect("state").is_empty());
     }
 }

@@ -1,11 +1,11 @@
 //! The owner's QuickMe session (docs/quickme.md): the settings it lives in,
-//! the leader's job that keeps its access token fresh and connects the mail
+//! the configured refresher's job that keeps its access token fresh and connects the mail
 //! accounts it links, and the calls to QuickMe (Logto at auth.quickme.at).
 //!
 //! The apps' library uses the settings' shapes and the pure helpers here too
 //! (`rocky-prism-ffi`'s `/v1/quickme`), so this module needs no `scripts`.
 //!
-//! Only the leader refreshes: every refresh rotates the refresh token, so
+//! Only the configured node refreshes: every refresh rotates the refresh token, so
 //! two holders would sign each other out. Tokens never go to the logs.
 
 use crate::leader::Clock;
@@ -356,6 +356,14 @@ impl QuickMe {
         })
     }
 
+    pub fn from_config(cfg: &crate::config::Config) -> Self {
+        if cfg.quickme_url.trim().is_empty() {
+            Self::from_env()
+        } else {
+            Self::new(cfg.quickme_url.trim())
+        }
+    }
+
     /// Trades `refresh_token` for new tokens (and a rotated refresh token).
     pub async fn refresh(&self, refresh_token: &str) -> Result<Tokens, RefreshError> {
         let resp = self
@@ -558,15 +566,35 @@ pub fn next_step(session: &Session, access: Option<&Access>, memory: &Memory, no
     }
 }
 
-/// Runs the session's check every [`CHECK_EVERY`] while this worker leads.
-pub(crate) async fn lead(client: &Arc<PrismClient>, now: &Clock) {
-    let quickme = QuickMe::from_env();
+/// Runs independently of leadership. On shutdown a rotation already in
+/// progress finishes storing its token before the replica closes.
+pub(crate) async fn run(
+    client: Arc<PrismClient>,
+    quickme: QuickMe,
+    now: Clock,
+    mut eligible: tokio::sync::watch::Receiver<crate::health::Eligibility>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    use crate::health::Eligibility;
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|s| *s) => return,
+        result = eligible.wait_for(|ready| *ready == Eligibility::Ready) => {
+            if result.is_err() { return; }
+        }
+    }
     let mut memory = Memory::default();
     let mut ticker = tokio::time::interval(CHECK_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        ticker.tick().await;
-        if let Err(err) = check(client, &quickme, &mut memory, now()).await {
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|s| *s) => return,
+            _ = ticker.tick() => {}
+        }
+        if *eligible.borrow() == crate::health::Eligibility::Ready
+            && let Err(err) = check(&client, &quickme, &mut memory, now()).await
+        {
             eprintln!("prism-worker: QuickMe session: {err}");
         }
     }
@@ -674,6 +702,7 @@ async fn refresh(
         memory.identities_token = Some(tokens.access_token.clone());
     }
     publish(client, &before, fresh, now).await?;
+    eprintln!("prism-worker: refreshed QuickMe session");
     match userinfo {
         Ok(_) => Ok(()),
         Err(why) => Err(format!(
@@ -830,7 +859,8 @@ impl MailTokens {
             TokenState::SignedOut => Err("Prism isn't signed in to QuickMe".to_string()),
             TokenState::Refused(why) => Err(why.to_string()),
             TokenState::Expired => Err(
-                "Prism's QuickMe token has expired; the leading worker refreshes it".to_string(),
+                "Prism's QuickMe token has expired; the configured Prism node refreshes it"
+                    .to_string(),
             ),
         };
         Self { quickme, access }
@@ -845,10 +875,15 @@ impl MailTokens {
     }
 
     /// Reads the session from `client`.
-    pub async fn load(client: &PrismClient, now: i64) -> Self {
+    pub async fn load(client: &PrismClient, cfg: &crate::config::Config, now: i64) -> Self {
         let session = read_session(client).await.ok().flatten();
         let access = read_access(client).await.ok().flatten();
-        Self::new(QuickMe::from_env(), session.as_ref(), access.as_ref(), now)
+        Self::new(
+            QuickMe::from_config(cfg),
+            session.as_ref(),
+            access.as_ref(),
+            now,
+        )
     }
 
     /// The current token of the account linked as `target`.
