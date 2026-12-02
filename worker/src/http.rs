@@ -37,10 +37,14 @@ pub struct AppState {
     pub alerts_token: Option<String>,
     pub cfg: Arc<Config>,
     pub data_dir: PathBuf,
-    /// This worker's node name (the pod name).
+    /// The pod name for a worker or the machine name for a host.
     pub node: String,
     /// Another worker's HTTP base URL by node name, to fetch an APK it stores.
     pub peer_http: Option<PeerHttp>,
+    /// On a host, the worker ingress for APKs still stored on a pod.
+    pub host_cluster_url: Option<String>,
+    /// Where an uploaded APK goes (`crate::android::ApkStore`).
+    pub apk_store: crate::android::ApkStore,
     /// Reads the T3 credentials the config names (`prism machines`).
     pub secrets: crate::t3::Secrets,
     /// Whether this worker's replica can serve (`/ready`); ready unless set.
@@ -69,6 +73,8 @@ impl AppState {
             data_dir: PathBuf::from("./local/prism"),
             node: "local".into(),
             peer_http: None,
+            host_cluster_url: None,
+            apk_store: crate::android::ApkStore::Local,
             secrets: Arc::new(crate::auth::secret),
             eligible: watch::channel(Eligibility::Ready).1,
             mesh_health: Default::default(),
@@ -117,8 +123,18 @@ impl AppState {
         self
     }
 
+    pub(crate) fn with_host_api(mut self, cluster_url: &str) -> Self {
+        self.host_cluster_url = Some(cluster_url.trim_end_matches('/').to_string());
+        self
+    }
+
     pub fn with_node(mut self, node: impl Into<String>) -> Self {
         self.node = node.into();
+        self
+    }
+
+    pub(crate) fn with_apk_store(mut self, store: crate::android::ApkStore) -> Self {
+        self.apk_store = store;
         self
     }
 
@@ -128,16 +144,31 @@ impl AppState {
     }
 }
 
+/// The worker's router: the routes only a worker pod serves (its liveness
+/// and readiness probes, the apps' `/rocky/<pod>` links, Alertmanager's
+/// webhook), then [`api_routes`] and [`admin_routes`], which `prism host`
+/// serves as well (`crate::host_api`).
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
-        .route("/v1/health", get(v1_health))
         .route("/rocky/{node}", get(rocky_upgrade))
         .route(
             "/alerts/cluster",
             post(alerts_cluster).layer(DefaultBodyLimit::max(MAX_WEBHOOK_BYTES + 1)),
         )
+        .merge(api_routes())
+        .merge(admin_routes())
+        .with_state(state)
+}
+
+/// The routes every Prism server answers, a worker pod or a `prism host`:
+/// the machines' (machine token: events, ping, notify, T3 sessions,
+/// placement, publications, APK uploads, phone settings), the devices'
+/// (`/v1/health`, APK downloads, the phone's metrics, host metrics).
+pub fn api_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/health", get(v1_health))
         .route(
             "/v1/placement/sync",
             post(placement_sync).layer(DefaultBodyLimit::max(MAX_SYNC_BODY_BYTES + 1)),
@@ -198,9 +229,123 @@ pub fn router(state: AppState) -> Router {
             post(crate::telemetry::post_write)
                 .layer(DefaultBodyLimit::max(crate::telemetry::MAX_BODY + 1)),
         )
+        .route("/v1/machines/metrics", get(get_machine_metrics))
+        .layer(axum::middleware::from_fn_with_state(
+            Replays::default(),
+            dedupe_replays,
+        ))
+}
+
+/// The `Idempotency-Key` a client sends with a POST: the answers this
+/// server gave, by caller (a hash of its `Authorization`), path and key,
+/// kept in memory for [`REPLAY_KEEP`]. A duplicate gets the first answer
+/// again instead of running twice; one that arrives while the first still
+/// runs waits for it. It is a best-effort extra and nothing relies on it:
+/// the cache is this process's alone, bounded and lost on restart, and
+/// behind the workers' ingress a duplicate can reach another pod. So the
+/// CLI never resends a POST once any byte of it may have arrived
+/// (`prism_cli::client::Client::send_to`).
+#[derive(Clone, Default)]
+pub struct Replays(Arc<std::sync::Mutex<std::collections::HashMap<String, ReplayEntry>>>);
+
+type ReplayEntry = (std::time::Instant, Arc<tokio::sync::OnceCell<Answered>>);
+
+#[derive(Clone)]
+pub(crate) struct Answered {
+    status: StatusCode,
+    content_type: Option<axum::http::HeaderValue>,
+    body: Bytes,
+}
+
+const REPLAY_KEEP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const REPLAY_MAX: usize = 4096;
+const REPLAY_BODY_MAX: usize = 64 << 10;
+pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
+
+pub async fn dedupe_replays(
+    State(replays): State<Replays>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use sha2::Digest;
+    let key = request
+        .headers()
+        .get(IDEMPOTENCY_KEY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && k.len() <= 128)
+        .map(str::to_owned);
+    let Some(key) = key.filter(|_| request.method() == axum::http::Method::POST) else {
+        return next.run(request).await;
+    };
+    let caller = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .map(|v| v.as_bytes().to_vec())
+        .unwrap_or_default();
+    let scope = format!(
+        "{}\0{}\0{key}",
+        hex::encode(sha2::Sha256::digest(&caller)),
+        request.uri().path()
+    );
+    let cell = {
+        let mut map = replays
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        map.retain(|_, (at, _)| now.duration_since(*at) < REPLAY_KEEP);
+        (map.len() < REPLAY_MAX || map.contains_key(&scope)).then(|| {
+            Arc::clone(
+                &map.entry(scope.clone())
+                    .or_insert_with(|| (now, Arc::default()))
+                    .1,
+            )
+        })
+    };
+    let Some(cell) = cell else {
+        return next.run(request).await;
+    };
+    let answered = cell
+        .get_or_init(|| async move {
+            let (parts, body) = next.run(request).await.into_parts();
+            Answered {
+                status: parts.status,
+                content_type: parts.headers.get(axum::http::header::CONTENT_TYPE).cloned(),
+                body: axum::body::to_bytes(body, REPLAY_BODY_MAX)
+                    .await
+                    .unwrap_or_default(),
+            }
+        })
+        .await
+        .clone();
+    // Not taken (429: Prism answers it only before writing anything): the
+    // next resend runs it again. A 5xx may come after a write, so a resend
+    // gets that answer again rather than running twice.
+    if answered.status == StatusCode::TOO_MANY_REQUESTS {
+        let mut map = replays
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.get(&scope).is_some_and(|(_, c)| Arc::ptr_eq(c, &cell)) {
+            map.remove(&scope);
+        }
+    }
+    let mut response = (answered.status, answered.body).into_response();
+    if let Some(content_type) = answered.content_type {
+        response
+            .headers_mut()
+            .insert(axum::http::header::CONTENT_TYPE, content_type);
+    }
+    response
+}
+
+/// The owner's admin routes (the admin token, `crate::admin`): a worker
+/// serves them on its HTTP port, a `prism host` on loopback only.
+pub fn admin_routes() -> Router<AppState> {
+    Router::new()
         .route("/v1/t3/pair", post(crate::admin::post_pair))
         .route("/v1/machines", get(crate::admin::get_machines))
-        .route("/v1/machines/metrics", get(get_machine_metrics))
         .route("/v1/rocky/contact", get(crate::admin::get_rocky_contact))
         .route("/v1/rocky/invite", post(crate::admin::post_rocky_invite))
         .route("/v1/rocky/peers", post(crate::admin::post_rocky_peers))
@@ -222,7 +367,6 @@ pub fn router(state: AppState) -> Router {
             "/v1/placement/account-limits/{account}",
             put(crate::admin::put_account_limit).delete(crate::admin::delete_account_limit),
         )
-        .with_state(state)
 }
 
 async fn health(State(state): State<AppState>) -> Json<crate::mesh::Answer> {
@@ -329,7 +473,7 @@ async fn alerts_cluster(
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -394,9 +538,15 @@ pub(crate) async fn run_placement_sync(
             .refresh_placement(machine.to_string(), req, now, &usage)
             .await
     };
-    let body_len = body_len.unwrap_or(0);
     match result {
         Ok(resp) => {
+            if state.host_cluster_url.is_some()
+                && let Some(bytes) = body_len
+            {
+                eprintln!(
+                    "prism-worker: placement sync for {machine} ({threads} threads, {models} models, {acks} move acks, {bytes} bytes)"
+                );
+            }
             if let Some(log) = &state.placement_log {
                 log.record_sync(machine, now, &resp);
             }
@@ -406,6 +556,7 @@ pub(crate) async fn run_placement_sync(
             if let Some(log) = &state.placement_log {
                 log.record_failure(machine, now, &err.to_string());
             }
+            let body_len = body_len.unwrap_or(0);
             eprintln!(
                 "prism-worker: placement sync failed for {machine} ({threads} threads, {models} models, {acks} move acks, {body_len} bytes): {err}",
             );
@@ -459,14 +610,30 @@ async fn post_event(State(state): State<AppState>, headers: HeaderMap, body: Byt
         )
             .into_response(),
         Err(HostEventError::Invalid(msg)) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        // 429 only when nothing was written: the CLI sends it again on 429
+        // and on nothing else.
         Err(HostEventError::TooManyEvents) => (
             StatusCode::TOO_MANY_REQUESTS,
             "too many open events for this machine",
         )
             .into_response(),
+        Err(HostEventError::NotTaken(err)) => {
+            eprintln!("prism-worker: event report not taken: {err}");
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "busy, nothing recorded; try again",
+            )
+                .into_response()
+        }
+        // Something of it may be written (an `ok` report ends duplicate
+        // episodes in separate writes): not to be sent again.
         Err(err) => {
             eprintln!("prism-worker: event report failed: {err}");
-            (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response()
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "failed; it may be partly recorded",
+            )
+                .into_response()
         }
     }
 }
@@ -726,6 +893,94 @@ mod tests {
     use http_body_util::BodyExt;
     use rocky_prism::PlacementSyncResponse;
     use tower::ServiceExt;
+
+    /// A POST resent with its `Idempotency-Key` gets the first answer and
+    /// runs once, even while the first still runs; another caller's key, a
+    /// request without one, and a resend after 429 run again. A 503 may
+    /// follow a write, so a resend after it gets the 503 again.
+    #[tokio::test]
+    async fn a_resent_post_with_its_key_runs_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&runs);
+        let fail_next = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let failing = Arc::clone(&fail_next);
+        let app = Router::new()
+            .route(
+                "/v1/events",
+                post(move || {
+                    let counted = Arc::clone(&counted);
+                    let failing = Arc::clone(&failing);
+                    async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                        match failing.swap(0, Ordering::SeqCst) {
+                            429 => return (StatusCode::TOO_MANY_REQUESTS, "busy".to_string()),
+                            503 => {
+                                return (StatusCode::SERVICE_UNAVAILABLE, "failed".to_string());
+                            }
+                            _ => {}
+                        }
+                        (StatusCode::ACCEPTED, format!("{{\"run\":{n}}}"))
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Replays::default(),
+                dedupe_replays,
+            ));
+        let send = |auth: &'static str, key: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut req = Request::builder()
+                    .method("POST")
+                    .uri("/v1/events")
+                    .header("authorization", auth);
+                if let Some(key) = key {
+                    req = req.header(IDEMPOTENCY_KEY, key);
+                }
+                let res = app
+                    .oneshot(req.body(Body::empty()).expect("req"))
+                    .await
+                    .expect("response");
+                let status = res.status();
+                let body = res.into_body().collect().await.expect("body").to_bytes();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let (a, b) = tokio::join!(send("Bearer m1", Some("k1")), send("Bearer m1", Some("k1")));
+        assert_eq!(a, (StatusCode::ACCEPTED, r#"{"run":1}"#.into()));
+        assert_eq!(b, a, "the concurrent resend waited for the first");
+        assert_eq!(send("Bearer m1", Some("k1")).await, a, "a later resend");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            send("Bearer m2", Some("k1")).await.1,
+            r#"{"run":2}"#,
+            "another caller"
+        );
+        assert_eq!(send("Bearer m1", None).await.1, r#"{"run":3}"#, "no key");
+        fail_next.store(429, Ordering::SeqCst);
+        assert_eq!(
+            send("Bearer m1", Some("k2")).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            send("Bearer m1", Some("k2")).await,
+            (StatusCode::ACCEPTED, r#"{"run":5}"#.into()),
+            "not taken the first time: run again"
+        );
+        fail_next.store(503, Ordering::SeqCst);
+        assert_eq!(
+            send("Bearer m1", Some("k3")).await,
+            (StatusCode::SERVICE_UNAVAILABLE, "failed".into())
+        );
+        assert_eq!(
+            send("Bearer m1", Some("k3")).await,
+            (StatusCode::SERVICE_UNAVAILABLE, "failed".into()),
+            "it may have written: the same answer, not a second run"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 6);
+    }
 
     #[tokio::test]
     async fn ready_follows_the_replica_and_health_does_not() {

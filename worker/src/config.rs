@@ -109,6 +109,12 @@ pub struct MachineConfig {
     pub workspace: String,
     #[serde(default)]
     pub description: String,
+    /// The origin of the machine's `prism host` HTTP API over NetBird, e.g.
+    /// http://100.64.0.5:7412: the only address a server fetches the APKs
+    /// this host stores from. A host's replicated registration (its health
+    /// URL) is never used for that, so no replica can steer the fetch.
+    #[serde(default)]
+    pub prism_url: String,
 }
 
 impl MachineConfig {
@@ -307,6 +313,11 @@ impl Config {
                     "machine {name}: t3_url must be an http(s) origin without a path"
                 ));
             }
+            if !m.prism_url.is_empty() && !valid_origin(&m.prism_url) {
+                return Err(format!(
+                    "machine {name}: prism_url must be an http(s) origin without a path"
+                ));
+            }
             if !m.t3_token.is_empty() && m.t3_url.is_empty() {
                 return Err(format!("machine {name}: t3_token needs t3_url"));
             }
@@ -440,8 +451,23 @@ mod tests {
             r#"{"machines": {"a": {"aliases": ["cluster"]}}}"#,
             r#"{"cluster_machine": "nope"}"#,
             r#"{"machines": {"a": {"via": "a"}}}"#,
+            r#"{"machines": {"a": {"prism_url": "http://100.64.0.5:7412/v1"}}}"#,
+            r#"{"machines": {"a": {"prism_url": "http://x@100.64.0.5:7412"}}}"#,
+            r#"{"machines": {"a": {"prism_url": "file:///etc/passwd"}}}"#,
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_hosts_prism_url_is_an_origin() {
+        let c = Config::parse(
+            r#"{"machines": {"david-mm-linz": {"t3": false, "prism_url": "http://100.64.0.5:7412"}}}"#,
+        )
+        .expect("config");
+        assert_eq!(
+            c.machines["david-mm-linz"].prism_url,
+            "http://100.64.0.5:7412"
+        );
     }
 }
