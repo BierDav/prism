@@ -2,12 +2,14 @@
 // main one: a message sent as a turn ends, or while its conversation
 // changes, a stop with steering queued, and a deleted conversation's queue.
 
+import at.quickme.prism.assistant.AssistAttachment
 import at.quickme.prism.assistant.Steering
 import at.quickme.prism.assistant.Turns
 import java.util.concurrent.Executors
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -148,5 +150,58 @@ class TurnsTest {
         onMain { t.stop() }
         withTimeout(5_000) { first.join() }
         assertFalse(onMain { t.running })
+    }
+
+    @Test
+    fun screenshotCapturedAtSendTimeIsBoundToTurnAndUpdatedOnSteer() = runBlocking {
+        val log = Log()
+        val shot1 = AssistAttachment(byteArrayOf(1), "image/png", "screen-1.png")
+        val shot2 = AssistAttachment(byteArrayOf(2), "image/png", "screen-2.png")
+        var currentScreen = shot1
+        var captures = 0
+        val gate = CompletableDeferred<Unit>()
+        var seenInitial: AssistAttachment? = null
+        var seenAfterSteer: AssistAttachment? = null
+        var seenAgain: AssistAttachment? = shot1
+        var seenAfterSteerAgain: AssistAttachment? = shot1
+        val t = turns({ "a" }, log) { turn ->
+            // Screen changes after send: the turn must still see shot1, once.
+            currentScreen = shot2
+            seenInitial = turn.takeScreenshot()
+            seenAgain = turn.takeScreenshot()
+            gate.await()
+            turn.drain()
+            seenAfterSteer = turn.takeScreenshot()
+            seenAfterSteerAgain = turn.takeScreenshot()
+        }
+        val first = launch(Dispatchers.Default) {
+            t.send(Steering("one"), capture = { captures++; currentScreen })
+        }
+        while (!onMain { t.running }) Thread.yield()
+        val second = launch(Dispatchers.Default) {
+            t.send(Steering("two"), capture = { captures++; currentScreen })
+        }
+        Thread.sleep(50)
+        gate.complete(Unit)
+        withTimeout(5_000) { first.join(); second.join() }
+        assertEquals(2, captures)
+        assertEquals(shot1, seenInitial)
+        // A later screenshot in the same turn captures live (the caller's job).
+        assertNull(seenAgain)
+        assertEquals(shot2, seenAfterSteer)
+        assertNull(seenAfterSteerAgain)
+    }
+
+    @Test
+    fun backgroundTurnDoesNotCaptureScreen() = runBlocking {
+        val log = Log()
+        var captures = 0
+        var seen: AssistAttachment? = AssistAttachment(byteArrayOf(9), "image/png", "unexpected.png")
+        val t = turns({ "a" }, log) { turn -> seen = turn.takeScreenshot() }
+        withTimeout(5_000) {
+            t.send(Steering("waiter"), background = true, capture = { captures++; AssistAttachment(byteArrayOf(1), "image/png", "s.png") })
+        }
+        assertEquals(0, captures)
+        assertNull(seen)
     }
 }
