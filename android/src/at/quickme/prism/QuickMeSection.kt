@@ -5,6 +5,7 @@
 
 package at.quickme.prism
 
+import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
@@ -12,17 +13,28 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.List
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import at.quickme.prism.assistant.MatrixCrypto
 import at.quickme.prism.core.MoodleLogin
 import at.quickme.prism.core.QuickMeOidc
 import at.quickme.prism.ui.Health
@@ -132,6 +144,10 @@ internal fun QuickMeSection() {
                 }
             }
 
+            if (matrix != null) {
+                MatrixRecoveryButton(app, matrix.deviceId, busy == null)
+            }
+
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             StatusRow(
                 Icons.AutoMirrored.Rounded.List,
@@ -159,5 +175,43 @@ internal fun QuickMeSection() {
             Accounts.error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             Accounts.notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         }
+    }
+}
+
+
+@Composable
+private fun MatrixRecoveryButton(app: Context, deviceId: String, enabled: Boolean) {
+    var open by remember(deviceId) { mutableStateOf(false) }
+    TextButton(onClick = { open = true }, enabled = enabled, modifier = Modifier.padding(start = 48.dp)) {
+        Text("Restore Matrix chat keys…")
+    }
+    if (open) {
+        val key = remember { TextFieldState() }
+        AlertDialog(
+            onDismissRequest = { open = false },
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            title = { Text("Restore Matrix chat keys") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Enter the recovery key from your Matrix client's secure backup.")
+                    OutlinedSecureTextField(
+                        state = key,
+                        label = { Text("Recovery key") },
+                        textObfuscationMode = TextObfuscationMode.Hidden,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = key.text.isNotBlank(), onClick = {
+                    val entered = key.text.toString()
+                    open = false
+                    Accounts.run("Restoring Matrix chat keys…") {
+                        MatrixCrypto(app, deviceId).recover(entered)
+                        Accounts.notice = "Matrix chat keys restored."
+                    }
+                }) { Text("Restore") }
+            },
+            dismissButton = { TextButton(onClick = { open = false }) { Text("Cancel") } },
+        )
     }
 }

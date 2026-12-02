@@ -20,6 +20,7 @@ object Tools {
     const val FIND_CONTACTS = "find_contacts"
     const val CONTACT_SAVE = "contact_save"
     const val CALL = "call_phone"
+    const val CALL_HISTORY = "call_history"
     // No tools any more (texts, SMS too, go through Matrix: the Google
     // Messages bridge); kept for older conversations' rows and SMS cards.
     const val SEND_SMS = "send_sms"
@@ -90,6 +91,7 @@ object Tools {
             FIND_CONTACTS -> s("query")?.let { "Looking up $it" } ?: "Looking up contacts"
             CONTACT_SAVE -> (s("add_nickname")?.let { "Calling ${s("contact") ?: "them"} \"$it\"" }) ?: s("contact")?.let { "Updating $it" } ?: s("name")?.let { "Adding $it" } ?: "Saving a contact"
             CALL -> s("to")?.let { "Calling $it" } ?: "Calling"
+            CALL_HISTORY -> s("contact")?.let { "Checking calls with $it" } ?: "Checking call history"
             SEND_SMS -> s("to")?.let { "Texting $it" } ?: "Sending a text"
             READ_SMS -> s("contact")?.let { "Reading texts with $it" } ?: "Reading recent texts"
             MATRIX_ROOMS -> "Looking through Matrix rooms"
@@ -158,6 +160,7 @@ object Tools {
         WEATHER -> "Weather"
         FIND_CONTACTS, CONTACT_SAVE -> "Contacts"
         CALL -> "Call"
+        CALL_HISTORY -> "Call history"
         SEND_SMS, READ_SMS -> "SMS"
         MATRIX_ROOMS, MATRIX_READ, MATRIX_SEND, MATRIX_EDIT -> "Matrix"
         MAIL_ACCOUNTS, MAIL_LIST, MAIL_READ, MAIL_SEND -> "Mail"
@@ -186,7 +189,7 @@ object Tools {
         WEATHER -> "partly_cloudy_day"
         FIND_CONTACTS -> "person_search"
         CONTACT_SAVE -> "person_edit"
-        CALL -> "call"
+        CALL, CALL_HISTORY -> "call"
         SEND_SMS, READ_SMS -> "sms"
         MATRIX_ROOMS, MATRIX_READ, MATRIX_SEND, MATRIX_EDIT -> "forum"
         MAIL_ACCOUNTS, MAIL_LIST, MAIL_READ, MAIL_SEND -> "mail"
