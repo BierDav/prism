@@ -3866,10 +3866,13 @@ pub struct RockyMemberDevice {
 pub struct PeerSync {
     /// The peer's node key, hex.
     pub node: String,
-    /// Whether a reconciliation with the peer completed in this pass. A peer
-    /// the pass skipped (another one already covered what it would bring, or
-    /// it is backing off) did not.
+    /// Whether a reconciliation with the peer completed in this pass without
+    /// any failed reconcile attempt. A peer the pass skipped (another one
+    /// already covered what it would bring, or it is backing off) did not.
     pub reconciled: bool,
+    /// Whether Rocky marked a retry pending for this peer (an error or owed
+    /// work remaining after the pass).
+    pub retry_pending: bool,
     /// Encrypted frames received from the peer (not rows).
     pub pulled: u64,
     /// Encrypted frames sent to the peer (not rows).
@@ -3888,6 +3891,7 @@ impl PeerSync {
     /// scope: this device and the peer each lacked nothing the other held.
     pub fn in_step(&self) -> bool {
         self.reconciled
+            && !self.retry_pending
             && self.pulled == 0
             && self.pushed == 0
             && self.refused_scopes == 0
@@ -3917,6 +3921,8 @@ fn peer_syncs(report: &rocky_sdk::SyncReport) -> Result<Vec<PeerSync>, PrismErro
         waiting: Vec<serde::de::IgnoredAny>,
         #[serde(default)]
         scopes: Vec<Scope>,
+        #[serde(default)]
+        retry_pending: bool,
     }
     #[derive(serde::Deserialize)]
     struct Attempt {
@@ -3943,7 +3949,11 @@ fn peer_syncs(report: &rocky_sdk::SyncReport) -> Result<Vec<PeerSync>, PrismErro
             reconciled: peer
                 .attempts
                 .iter()
-                .any(|a| a.operation == "reconcile" && a.outcome.as_deref() == Some("completed")),
+                .any(|a| a.operation == "reconcile" && a.outcome.as_deref() == Some("completed"))
+                && peer.attempts.iter().all(|a| {
+                    a.operation != "reconcile" || a.outcome.as_deref() == Some("completed")
+                }),
+            retry_pending: peer.retry_pending,
             pulled: peer.transfers.iter().map(|t| t.pulled).sum(),
             pushed: peer.transfers.iter().map(|t| t.pushed).sum(),
             refused_scopes: peer.refused.len().max(

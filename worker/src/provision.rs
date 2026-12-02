@@ -21,8 +21,10 @@ const APPROVAL_WAIT: Duration = Duration::from_secs(5 * 60);
 /// How long `link-owner` waits for the new device to import the members.
 const IMPORT_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// How long `link-owner` waits for the new device to catch up with pod 0's
-/// old device and the other workers ([`catch_up`]).
-const CATCH_UP_WAIT: Duration = Duration::from_secs(30 * 60);
+/// old device and the other workers ([`catch_up`]). Bounded so that if old
+/// pod 0 disappears mid-catch-up, the Job exits non-zero and releases
+/// `/data/prism-next.lock`, letting a replacement pod 0 start.
+const CATCH_UP_WAIT: Duration = Duration::from_secs(5 * 60);
 /// The pause between [`catch_up`]'s sync passes.
 const CATCH_UP_PAUSE: Duration = Duration::from_secs(2);
 
@@ -98,8 +100,15 @@ async fn link_owner_command(owner: &str, peers: &[&str]) -> Result<(), Failure> 
     }
     let _lock = hold_next(&data_dir)?;
     let next = next_dir(&data_dir);
-    // A link cut short can't be resumed (its code is gone), and one prepared
-    // earlier may miss members who joined since: always start over.
+    if next.join(LINKED).exists() {
+        return Err(format!(
+            "{} already holds a linked owner device ({LINKED}); refusing to clear it. \
+             Run `link-owner --catch-up` to catch up, or remove it by hand to start over.",
+            next.display()
+        )
+        .into());
+    }
+    // A link cut short can't be resumed (its code is gone): start over.
     if next.exists() {
         std::fs::remove_dir_all(&next)?;
     }
@@ -196,8 +205,8 @@ async fn attach() -> Result<rocky_tcp::Attachment, Failure> {
 /// holds what reached pod 0 since the link. It keeps the marker either way.
 async fn catch_up_command(owner: &str, peers: &[&str]) -> Result<(), Failure> {
     let data_dir = std::env::var("PRISM_WORKER_DATA").unwrap_or_else(|_| "./local/prism".into());
-    if peers.is_empty() || peers.iter().any(|p| p.trim().is_empty()) {
-        return Err("link-owner needs the other workers' contacts, none of them empty".into());
+    if peers.iter().any(|p| p.trim().is_empty()) {
+        return Err("link-owner peer contacts must not be empty".into());
     }
     let _lock = hold_next(&data_dir)?;
     let next = next_dir(&data_dir);
@@ -277,11 +286,19 @@ async fn catch_up(client: &PrismClient, nodes: &[String], wait: Duration) -> Res
     let mut said = tokio::time::Instant::now();
     let mut progress = CatchUp::new(nodes);
     loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(
+                "the new owner device didn't catch up with pod 0 and the other workers before \
+                 the deadline. Don't retire pod 0's old replica until you know why."
+                    .into(),
+            );
+        }
         if let Err(err) = client.approve_member_checkpoints().await {
             eprintln!("prism-worker: approving members' checkpoints: {err}");
         }
-        let last = match client.sync_pass().await {
-            Ok(pass) => {
+        let last = match tokio::time::timeout(remaining, client.sync_pass()).await {
+            Ok(Ok(pass)) => {
                 let blockers = client.rocky_status().await?.blockers().len();
                 if progress.record(&pass) && blockers == 0 {
                     eprintln!(
@@ -293,7 +310,8 @@ async fn catch_up(client: &PrismClient, nodes: &[String], wait: Duration) -> Res
                 }
                 format!("{blockers} blocker(s); {}", progress.describe(&pass))
             }
-            Err(err) => format!("the sync pass failed: {err}"),
+            Ok(Err(err)) => format!("the sync pass failed: {err}"),
+            Err(_) => "the sync pass timed out at the catch-up deadline".into(),
         };
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
@@ -342,7 +360,9 @@ impl CatchUp {
         // must sync. Another worker may refuse a scope it has no rights to
         // (a non-admin and the admins' registry): it never holds that one,
         // and the new owner device does.
-        let clean = |p: &rocky_prism::PeerSync| p.reconciled && p.unsynced_scopes == 0;
+        let clean = |p: &rocky_prism::PeerSync| {
+            p.reconciled && !p.retry_pending && p.unsynced_scopes == 0
+        };
         if let Some(since) = self.owner
             && self.passes > since
         {
@@ -353,14 +373,15 @@ impl CatchUp {
             }
         }
         match find(owner) {
-            Some(p) if p.pulled > 0 => {
+            Some(p) if clean(p) && p.pulled == 0 && p.refused_scopes == 0 => {
+                if self.owner.is_none() {
+                    self.owner = Some(self.passes);
+                }
+            }
+            _ => {
                 self.owner = None;
                 self.others.clear();
             }
-            Some(p) if clean(p) && p.refused_scopes == 0 && self.owner.is_none() => {
-                self.owner = Some(self.passes)
-            }
-            _ => {}
         }
         self.owner.is_some() && others.iter().all(|n| self.others.contains(n))
     }
@@ -1028,6 +1049,7 @@ mod tests {
         rocky_prism::PeerSync {
             node: node.into(),
             reconciled,
+            retry_pending: false,
             pulled,
             pushed,
             refused_scopes: 0,
@@ -1060,21 +1082,34 @@ mod tests {
             peer("cc", true, 0, 0)
         ]));
         assert!(!tally.record(&[peer("aa", true, 0, 0)]));
-        // A skipped (not reconciled) or partly synced exchange proves nothing.
-        assert!(!tally.record(&[peer("bb", false, 0, 0), peer("cc", true, 0, 0)]));
+        // A missing or failed owner exchange clears the earlier owner result.
+        assert!(!tally.record(&[peer("bb", true, 0, 0), peer("cc", true, 0, 0)]));
+        assert!(!tally.record(&[peer("aa", true, 0, 0)]));
+        // A skipped (not reconciled), retry_pending, or partly synced exchange proves nothing.
+        assert!(!tally.record(&[
+            peer("aa", true, 0, 0),
+            peer("bb", false, 0, 0),
+            peer("cc", true, 0, 0)
+        ]));
+        let mut retry = peer("bb", true, 0, 0);
+        retry.retry_pending = true;
+        assert!(!tally.record(&[peer("aa", true, 0, 0), retry]));
         let mut partial = peer("bb", true, 0, 0);
         partial.unsynced_scopes = 1;
-        assert!(!tally.record(&[partial]));
+        assert!(!tally.record(&[peer("aa", true, 0, 0), partial]));
         // A worker may refuse a scope it has no rights to; pod 0's old
         // device may not.
         let mut refusing = peer("BB", true, 0, 0);
         refusing.refused_scopes = 2;
-        assert!(tally.record(&[refusing]));
+        assert!(tally.record(&[peer("aa", true, 0, 0), refusing]));
         let mut owner_refusing = peer("aa", true, 0, 0);
         owner_refusing.refused_scopes = 1;
         let mut again = CatchUp::new(&nodes);
         again.record(&[owner_refusing]);
         assert!(!again.record(&[peer("bb", true, 0, 0), peer("cc", true, 0, 0)]));
+        // Catch-up with no peers succeeds as soon as pod 0's old device is clean.
+        let mut owner_only = CatchUp::new(&["aa".to_string()]);
+        assert!(owner_only.record(&[peer("aa", true, 0, 0)]));
         assert!(tally.describe(&[]).ends_with("waiting for "));
 
         let mut fresh = CatchUp::new(&nodes);

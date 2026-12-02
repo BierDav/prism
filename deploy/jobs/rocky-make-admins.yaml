@@ -11,7 +11,8 @@
 # it either). Name those old persons in the Secret's optional `demote` file
 # (persons, hex, separated by spaces, commas or lines; `#` comments): the
 # Job demotes exactly them first, then promotes the others, and demotes no
-# one else. Demoting ends their Rocky identities, their devices with them,
+# one else. An empty `demote` file promotes new candidates without demoting
+# anyone. Demoting ends their Rocky identities, their devices with them,
 # so those need no unlink (POST /v1/rocky/unlink refuses a former admin's
 # device).
 #

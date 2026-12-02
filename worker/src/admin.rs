@@ -423,16 +423,19 @@ pub fn admin_candidates(members: &[rocky_prism::RockyMember]) -> Vec<String> {
 /// joined later carries too: a pod or host that joined again (a new replica
 /// file, a rebuilt volume) is a new person under the same invitation label,
 /// and the old one is replaced, even while its old device is still linked.
-/// Never the owner.
+/// Same-second rejoins break ties deterministically by person ID, so exactly
+/// one person per label is eligible. Never the owner.
 pub fn superseded(members: &[rocky_prism::RockyMember]) -> Vec<String> {
     members
         .iter()
         .filter(|m| !m.owner && should_be_admin(m))
         .filter(|m| {
             m.label.as_deref().is_some_and(|label| {
+                let m_key = (m.joined, m.person.to_ascii_lowercase());
                 members.iter().any(|n| {
                     n.person != m.person
-                        && n.joined > m.joined
+                        && !n.devices.is_empty()
+                        && (n.joined, n.person.to_ascii_lowercase()) > m_key
                         && n.label
                             .as_deref()
                             .is_some_and(|l| l.eq_ignore_ascii_case(label))
@@ -650,11 +653,11 @@ struct AdminsBody {
     #[serde(default)]
     people: Vec<String>,
     /// Persons (hex) to demote, first and exactly these: the old persons of
-    /// pods and hosts that joined again. With it, no other member is
-    /// demoted and no retired host finished; a person in it is never
-    /// promoted in the same call.
+    /// pods and hosts that joined again. When present (even empty), no other
+    /// member is demoted and no retired host finished; a person in it is
+    /// never promoted in the same call.
     #[serde(default)]
-    demote: Vec<String>,
+    demote: Option<Vec<String>>,
 }
 
 /// `POST /v1/rocky/admins` `{root, people?, demote?}` → `{promotions:
@@ -690,9 +693,20 @@ pub async fn post_rocky_admins(
             "invalid",
         );
     };
-    if !req.demote.is_empty() {
-        return demote_then_promote(&state, req).await;
+    if let Some(demote) = req.demote {
+        return demote_then_promote(&state, req.root, req.people, demote).await;
     }
+    let members = match state.client.members().await {
+        Ok(rocky_prism::Members::Listed(members)) => members,
+        Ok(rocky_prism::Members::NotAdmin) => {
+            return error(
+                StatusCode::FORBIDDEN,
+                "This worker is not a Rocky admin; promote on an admin replica.",
+                "not_admin",
+            );
+        }
+        Err(err) => return unavailable("rocky members", err),
+    };
     let retired = match state.client.retired_hosts().await {
         Ok(r) => r,
         Err(err) => return unavailable("retired hosts", err),
@@ -700,20 +714,20 @@ pub async fn post_rocky_admins(
     let retired_nodes: Vec<String> = retired.iter().map(|(_, node)| node.clone()).collect();
     let everyone = req.people.is_empty();
     let (people, gone) = if everyone {
-        match state.client.members().await {
-            Ok(rocky_prism::Members::Listed(members)) => {
-                promotions_and_demotions(&members, &retired_nodes)
-            }
-            Ok(rocky_prism::Members::NotAdmin) => {
-                return error(
-                    StatusCode::FORBIDDEN,
-                    "This worker is not a Rocky admin; promote on an admin replica.",
-                    "not_admin",
-                );
-            }
-            Err(err) => return unavailable("rocky members", err),
-        }
+        promotions_and_demotions(&members, &retired_nodes)
     } else {
+        let replaced = superseded(&members);
+        if let Some(old) = req
+            .people
+            .iter()
+            .find(|p| replaced.iter().any(|r| r.eq_ignore_ascii_case(p.trim())))
+        {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("{old} is superseded by a newer member with the same label."),
+                "invalid",
+            );
+        }
         (req.people, Vec::new())
     };
     let promotions = match state.client.make_admins(&people, &req.root).await {
@@ -748,50 +762,70 @@ pub async fn post_rocky_admins(
         .into_response()
 }
 
-/// `POST /v1/rocky/admins` with `demote`: demotes exactly `req.demote`
-/// first (which frees their admin places and ends their identities, their
-/// devices with them), then promotes `req.people`, or every
-/// candidate ([`promotions_and_demotions`]) that isn't in `req.demote`.
-async fn demote_then_promote(state: &AppState, req: AdminsBody) -> Response {
+/// `POST /v1/rocky/admins` with `demote`: demotes exactly `demote` first
+/// (which frees their admin places and ends their identities, their devices
+/// with them), then promotes `people`, or every candidate
+/// ([`promotions_and_demotions`]) that isn't in `demote`. An explicit empty
+/// `demote` list promotes without demoting anyone.
+async fn demote_then_promote(
+    state: &AppState,
+    root: String,
+    people_req: Vec<String>,
+    demote: Vec<String>,
+) -> Response {
     let named =
         |list: &[String], p: &str| list.iter().any(|d| d.trim().eq_ignore_ascii_case(p.trim()));
-    if let Some(both) = req.people.iter().find(|p| named(&req.demote, p)) {
+    if let Some(both) = people_req.iter().find(|p| named(&demote, p)) {
         return error(
             StatusCode::BAD_REQUEST,
             format!("{both} is both to promote and to demote."),
             "invalid",
         );
     }
-    let demotions = match state.client.revoke_admins(&req.demote, &req.root).await {
-        Ok(demotions) => demotions,
-        Err(err) => return promotion_error(err),
+    let demotions = if demote.is_empty() {
+        Vec::new()
+    } else {
+        match state.client.revoke_admins(&demote, &root).await {
+            Ok(demotions) => demotions,
+            Err(err) => return promotion_error(err),
+        }
     };
-    let people = if req.people.is_empty() {
+    let members = match state.client.members().await {
+        Ok(rocky_prism::Members::Listed(members)) => members,
+        Ok(rocky_prism::Members::NotAdmin) => {
+            return error(
+                StatusCode::FORBIDDEN,
+                "This worker is not a Rocky admin; promote on an admin replica.",
+                "not_admin",
+            );
+        }
+        Err(err) => return unavailable("rocky members", err),
+    };
+    let people = if people_req.is_empty() {
         let retired: Vec<String> = match state.client.retired_hosts().await {
             Ok(r) => r.into_iter().map(|(_, node)| node).collect(),
             Err(err) => return unavailable("retired hosts", err),
         };
-        match state.client.members().await {
-            Ok(rocky_prism::Members::Listed(members)) => {
-                promotions_and_demotions(&members, &retired)
-                    .0
-                    .into_iter()
-                    .filter(|p| !named(&req.demote, p))
-                    .collect()
-            }
-            Ok(rocky_prism::Members::NotAdmin) => {
-                return error(
-                    StatusCode::FORBIDDEN,
-                    "This worker is not a Rocky admin; promote on an admin replica.",
-                    "not_admin",
-                );
-            }
-            Err(err) => return unavailable("rocky members", err),
-        }
+        promotions_and_demotions(&members, &retired)
+            .0
+            .into_iter()
+            .filter(|p| !named(&demote, p))
+            .collect()
     } else {
-        req.people
+        let replaced = superseded(&members);
+        if let Some(old) = people_req
+            .iter()
+            .find(|p| replaced.iter().any(|r| r.eq_ignore_ascii_case(p.trim())))
+        {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("{old} is superseded by a newer member with the same label."),
+                "invalid",
+            );
+        }
+        people_req
     };
-    let promotions = match state.client.make_admins(&people, &req.root).await {
+    let promotions = match state.client.make_admins(&people, &root).await {
         Ok(promotions) => promotions,
         Err(err) => return promotion_error(err),
     };
@@ -869,9 +903,11 @@ pub async fn make_admins_command(
     demote: &[String],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut demote = demote.to_vec();
+    let mut explicit_demote = !demote.is_empty();
     if let Ok(path) = std::env::var("PRISM_DEMOTE_FILE")
         && std::path::Path::new(&path).exists()
     {
+        explicit_demote = true;
         demote.extend(persons_in(&std::fs::read_to_string(&path)?));
     }
     let root = crate::auth::secret("PRISM_ROOT")
@@ -884,12 +920,12 @@ pub async fn make_admins_command(
         .timeout(std::time::Duration::from_secs(120))
         .build()?;
     let url = format!("{}/v1/rocky/admins", worker.trim_end_matches('/'));
-    let resp = http
-        .post(&url)
-        .bearer_auth(token)
-        .json(&json!({ "root": root, "people": people, "demote": demote }))
-        .send()
-        .await?;
+    let payload = if explicit_demote {
+        json!({ "root": root, "people": people, "demote": demote })
+    } else {
+        json!({ "root": root, "people": people })
+    };
+    let resp = http.post(&url).bearer_auth(token).json(&payload).send().await?;
     let status = resp.status();
     let body: serde_json::Value = resp.json().await.unwrap_or_default();
     println!("{}", serde_json::to_string_pretty(&body)?);
@@ -1786,13 +1822,7 @@ mod tests {
             }
         };
         let (old, old_person) = join("old").await;
-        // A non-admin old person: plain promotion would pick it up next to
-        // its replacement, and Rocky can unlink its device only while it is
-        // no admin.
         let old_node = old.node().await.expect("node");
-        // `joined` counts seconds: the new person joins in a later one.
-        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        let (new, new_person) = join("new").await;
 
         let state = AppState::new(Arc::clone(&pod0), Some(KEY.to_vec()))
             .with_config(Arc::new(Config::parse("{}").expect("config")))
@@ -1800,11 +1830,42 @@ mod tests {
         let app = crate::publications::edge_router(state);
         let token = admin_token(KEY).expect("token");
 
+        // Promote the old one before its replacement joins, as the v72 rollout
+        // did, so the demotion has an admin to end.
+        let (status, done) = call(
+            &app,
+            "POST",
+            "/v1/rocky/admins",
+            &token,
+            json!({"root": root, "people": [old_person]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(done["promotions"][0]["outcome"], "promoted");
+
+        // `joined` counts seconds: the new person joins in a later one.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let (new, new_person) = join("new").await;
+
         // The old person is superseded and no candidate; the new one is.
         let (status, view) = call(&app, "GET", "/v1/rocky/admins", &token, json!(null)).await;
         assert_eq!(status, StatusCode::OK, "{view}");
         assert_eq!(view["superseded"], json!([old_person]));
         assert_eq!(view["pending"], json!([new_person]));
+        // Without `demote`, make-admins doesn't see it as stale: its device
+        // is still linked.
+        assert_eq!(view["stale"], json!([]));
+
+        // Even an explicit `people` list refuses a superseded person.
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/rocky/admins",
+            &token,
+            json!({"root": root, "people": [old_person]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         // A person both to promote and to demote is refused.
         let (status, _) = call(
@@ -1817,22 +1878,21 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        // Promote the old one first, as the v72 rollout did, so the
-        // demotion has an admin to end.
+        // An explicit empty `demote` list promotes without demoting anyone.
         let (status, done) = call(
             &app,
             "POST",
             "/v1/rocky/admins",
             &token,
-            json!({"root": root, "people": [old_person]}),
+            json!({"root": root, "demote": []}),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{done}");
-        assert_eq!(done["promotions"][0]["outcome"], "promoted");
-        // Without `demote`, make-admins doesn't see it as stale: its device
-        // is still linked.
-        let (_, view) = call(&app, "GET", "/v1/rocky/admins", &token, json!(null)).await;
-        assert_eq!(view["stale"], json!([]));
+        assert_eq!(done["demotions"], json!([]));
+        assert_eq!(
+            done["promotions"],
+            json!([{"person": new_person, "outcome": "promoted"}])
+        );
 
         let (status, done) = call(
             &app,
@@ -1847,10 +1907,7 @@ mod tests {
             done["demotions"],
             json!([{"person": old_person, "outcome": "demoted"}])
         );
-        assert_eq!(
-            done["promotions"],
-            json!([{"person": new_person, "outcome": "promoted"}])
-        );
+        assert_eq!(done["promotions"], json!([]));
         let members = members_of(&pod0).await;
         assert!(members.iter().any(|m| m.person == new_person && m.admin));
         assert!(!members.iter().any(|m| m.person == old_person && m.admin));
@@ -1943,14 +2000,18 @@ mod tests {
             // Pod 2 joined again: its old person is an admin.
             member("old2", "prism-worker-2", true, 100),
             member("new2", "prism-worker-2", false, 200),
+            // Same-second rejoin: tie broken deterministically by person ID,
+            // so exactly one person per label is eligible.
+            member("tie-a", "prism-worker-3", false, 300),
+            member("tie-b", "prism-worker-3", false, 300),
             // A host that never joined again, and the phone, which
             // ADMIN_LABEL_PREFIXES doesn't name.
             member("mb", "prism-host-david-mb", true, 100),
             member("p1", "david-pixel", false, 100),
             member("p2", "david-pixel", false, 200),
         ];
-        assert_eq!(super::superseded(&members), ["old1", "old2"]);
-        assert_eq!(super::admin_candidates(&members), ["new1", "new2"]);
+        assert_eq!(super::superseded(&members), ["old1", "old2", "tie-a"]);
+        assert_eq!(super::admin_candidates(&members), ["new1", "new2", "tie-b"]);
         // Its device is linked, so it is no stale admin: only `demote` ends it.
         assert!(super::stale_admins(&members).is_empty());
     }
