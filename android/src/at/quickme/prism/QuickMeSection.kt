@@ -211,7 +211,10 @@ private fun MatrixPairingControl(app: Context, deviceId: String, enabled: Boolea
         MatrixPairingDialog(
             app = app,
             deviceId = deviceId,
-            onDismiss = { pairingOpen = false },
+            onDismiss = {
+                pairingOpen = false
+                refreshTick++
+            },
             onVerified = {
                 pairingOpen = false
                 refreshTick++

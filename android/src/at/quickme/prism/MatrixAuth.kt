@@ -95,6 +95,7 @@ internal object MatrixAuth {
     /** Registers Prism with MAS (once), then opens MAS's sign-in. */
     fun signIn(activity: Context) {
         Accounts.run("Signing in to Matrix…") {
+            val gen = lock.withLock { signOutGen }
             val endpoints = MasOidc.endpoints(Http.get(MasOidc.DISCOVERY))
             val clients = clientPrefs(activity)
             val clientId = clients.getString(MasOidc.ISSUER, null) ?: MasOidc.clientId(
@@ -103,11 +104,19 @@ internal object MatrixAuth {
             val state = Pkce.state()
             val verifier = Pkce.verifier()
             val device = MasOidc.deviceId()
-            Accounts.pending(activity).edit()
-                .putString(STATE, state).putString(VERIFIER, verifier).putString(DEVICE, device)
-                .putString(CLIENT, clientId).putString(TOKEN_ENDPOINT, endpoints.token)
-                .putString(REVOCATION_ENDPOINT, endpoints.revocation)
-                .commit()
+            val stillValid = lock.withLock {
+                if (signOutGen != gen) {
+                    false
+                } else {
+                    Accounts.pending(activity).edit()
+                        .putString(STATE, state).putString(VERIFIER, verifier).putString(DEVICE, device)
+                        .putString(CLIENT, clientId).putString(TOKEN_ENDPOINT, endpoints.token)
+                        .putString(REVOCATION_ENDPOINT, endpoints.revocation)
+                        .commit()
+                    true
+                }
+            }
+            if (!stillValid) return@run
             openAuthTab(
                 activity,
                 OAuth.authorizeUrl(endpoints.authorization, clientId, MasOidc.REDIRECT_URI, MasOidc.scope(device), state, verifier),

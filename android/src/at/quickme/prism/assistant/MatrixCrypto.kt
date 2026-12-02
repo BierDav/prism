@@ -92,6 +92,7 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
         private var closed = false
 
         fun start() {
+            activePairing = this
             scope.launch(Dispatchers.IO) {
                 try {
                     val c = openClient()
@@ -106,18 +107,6 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                         },
                     )
                     syncHandle = handle
-                    scope.launch(Dispatchers.IO) {
-                        while (!closed && syncHandle === handle) {
-                            if (handle.isFinished()) {
-                                if (!closed && _state.value !is PairingState.Verified && _state.value !is PairingState.Cancelled) {
-                                    stopSync()
-                                    _state.value = PairingState.Failed("Lost connection to Matrix while verifying. Try again.")
-                                }
-                                break
-                            }
-                            delay(500)
-                        }
-                    }
                     val ctrl = c.getSessionVerificationController()
                     if (closed) {
                         ctrl.close()
@@ -199,8 +188,27 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                             }
                         }
                     })
+                    if (closed || handle.isFinished()) {
+                        if (!closed) {
+                            stopSync()
+                            _state.value = PairingState.Failed("Lost connection to Matrix while verifying. Try again.")
+                        }
+                        return@launch
+                    }
                     _state.value = PairingState.WaitingForDevice
                     ctrl.requestDeviceVerification()
+                    scope.launch(Dispatchers.IO) {
+                        while (!closed && syncHandle === handle) {
+                            if (handle.isFinished()) {
+                                if (!closed && _state.value !is PairingState.Verified && _state.value !is PairingState.Cancelled) {
+                                    stopSync()
+                                    _state.value = PairingState.Failed("Lost connection to Matrix while verifying. Try again.")
+                                }
+                                break
+                            }
+                            delay(500)
+                        }
+                    }
                 } catch (e: CancellationException) {
                     if (!closed) close()
                     throw e
@@ -260,7 +268,10 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
             stopSync()
             val ctrl = controller
             controller = null
-            runCatching { ctrl?.setDelegate(null) }
+            if (activePairing === this) {
+                activePairing = null
+                runCatching { ctrl?.setDelegate(null) }
+            }
             runCatching { ctrl?.close() }
             client = null
         }
@@ -463,6 +474,8 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
     companion object {
         private val lock = Mutex()
         private var active: OpenDevice? = null
+        @Volatile
+        private var activePairing: DevicePairing? = null
 
         private fun store(app: Context, deviceId: String) = File(app.noBackupFilesDir, "matrix-crypto/$deviceId")
 
