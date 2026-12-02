@@ -284,6 +284,9 @@ pub struct FakeT3 {
     /// Launches start their thread and then answer 502, as a launch whose
     /// reply never reached its runner (a timeout, a crash).
     pub lose_launch_reply: Arc<std::sync::atomic::AtomicBool>,
+    /// Launches start their thread and then answer this HTTP status (0:
+    /// off), as a proxy that timed out on a launch T3 ran (408).
+    pub launch_reply_status: Arc<std::sync::atomic::AtomicU16>,
     /// Threads launched while set are never listed, as an archived one.
     pub hide_new_threads: Arc<std::sync::atomic::AtomicBool>,
     pub hidden: Arc<Mutex<Vec<String>>>,
@@ -502,6 +505,14 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
                 return StatusCode::BAD_GATEWAY.into_response();
+            }
+            let status = f
+                .launch_reply_status
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if status != 0 {
+                return StatusCode::from_u16(status)
+                    .expect("status")
+                    .into_response();
             }
             json!({"threadId": thread, "link": format!("t3-thread://v2/env/{thread}")})
         }

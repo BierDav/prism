@@ -19,9 +19,7 @@
 
 use crate::config::{CLUSTER_TARGET, Config, MachineConfig};
 use crate::magic::{DEFAULT_PROJECT, host_project};
-use rocky_prism::{
-    Advance, AlertRow, LaunchRecord, LaunchState, PrismClient, sha256_hex, truncate, with_id,
-};
+use rocky_prism::{Advance, AlertRow, LaunchRecord, LaunchState, PrismClient, truncate, with_id};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -113,6 +111,22 @@ enum Sent {
     Unknown(T3Error),
 }
 
+/// A T3 link lookup that got no answer from `machine`'s T3: passing, never
+/// a refusal, so the request it plans stays pending.
+fn transient_lookup(machine: &str, err: &T3Error) -> T3Error {
+    T3Error::Other(format!(
+        "{machine}'s T3 did not answer the link lookup: {err}"
+    ))
+}
+
+/// HTTP statuses below 500 that may come after the call reached T3: a
+/// proxy's request timeout (408) or a client-closed request (499) can
+/// follow the tool starting. A launch answered so may have started a
+/// thread.
+fn may_have_reached(status: u16) -> bool {
+    matches!(status, 408 | 499)
+}
+
 fn launch_outcome(result: Result<Value, T3Error>) -> Sent {
     match result {
         Ok(raw) => match checked_launch(raw) {
@@ -121,7 +135,9 @@ fn launch_outcome(result: Result<Value, T3Error>) -> Sent {
         },
         Err(err) if err.is_refusal() => Sent::Refused(err),
         Err(err @ T3Error::Unreachable(_)) => Sent::Unsent(err),
-        Err(err @ T3Error::Status(status)) if status < 500 => Sent::Unsent(err),
+        Err(err @ T3Error::Status(status)) if status < 500 && !may_have_reached(status) => {
+            Sent::Unsent(err)
+        }
         Err(err) => Sent::Unknown(err),
     }
 }
@@ -872,12 +888,13 @@ impl T3Hub {
         configured: bool,
     ) -> Result<Target, T3Error> {
         if self.has_client(key) {
+            // T3 not answering the lookup may be passing (a timeout, a
+            // restart): the request stays pending and is tried again, it
+            // doesn't end ([`LaunchError::Pending`]).
             if let Err(err) = self.links(key).await {
                 return Err(match err {
                     T3Error::User { .. } => err,
-                    _ => T3Error::unavailable(format!(
-                        "{key} is not reachable right now: its T3 does not answer. Try again once it is online."
-                    )),
+                    _ => transient_lookup(key, &err),
                 });
             }
             return Ok(Target {
@@ -902,6 +919,8 @@ impl T3Hub {
         };
         let label = m.link_label(key).to_string();
         let mut problems = Vec::new();
+        // A candidate whose T3 didn't answer may link it once it does.
+        let mut unanswered = None;
         for c in candidates {
             if !self.has_client(&c) {
                 if explicit {
@@ -909,11 +928,17 @@ impl T3Hub {
                 }
                 continue;
             }
-            let Ok(links) = self.links(&c).await else {
-                if explicit {
-                    problems.push(format!("{c} does not answer"));
+            let links = match self.links(&c).await {
+                Ok(links) => links,
+                Err(err) => {
+                    if explicit {
+                        problems.push(format!("{c} does not answer"));
+                    }
+                    if !matches!(err, T3Error::User { .. }) {
+                        unanswered = Some(transient_lookup(&c, &err));
+                    }
+                    continue;
                 }
-                continue;
             };
             let Some(link) = links.iter().find(|l| l.label.eq_ignore_ascii_case(&label)) else {
                 if explicit {
@@ -939,6 +964,9 @@ impl T3Hub {
                 workspace: m.workspace.clone(),
                 ..Target::default()
             });
+        }
+        if let Some(err) = unanswered {
+            return Err(err);
         }
         if problems.is_empty() {
             if !configured {
@@ -1463,26 +1491,7 @@ pub fn retry_since(
     (tried || now - requested_at >= RETRY_LOOKUP_AFTER_SECS).then_some(requested_at - 60)
 }
 
-/// The `clientRequestId` an agent request launches with.
-pub fn agent_request_key(requested_by: &str, request_id: &str) -> String {
-    format!(
-        "prism:agent:{}",
-        sha256_hex(&format!("{requested_by}:{request_id}"))
-    )
-}
-
-/// The first attempt's `clientRequestId` of a fix ([`T3Hub::plan_fix`]).
-pub fn fix_key(instruction: &str, requested_by: &str, request_id: &str) -> String {
-    let kind = if instruction.is_empty() {
-        "investigate"
-    } else {
-        "instruct"
-    };
-    format!(
-        "prism:{}",
-        sha256_hex(&launch_key(kind, requested_by, request_id))
-    )
-}
+pub use rocky_prism::{agent_request_key, fix_key};
 
 /// Whether a message carries `marker` as one of its lines.
 fn carries_marker(text: &str, marker: &str) -> bool {
@@ -1504,8 +1513,25 @@ fn with_marker(prompt: &str, marker: &str) -> String {
     }
 }
 
-/// Makes a launch happen once per request: the same request id from the
-/// same device names the same thread.
-pub fn launch_key(kind: &str, device: &str, request_id: &str) -> String {
-    format!("prism:{kind}:{device}:{}", sha256_hex(request_id))
+pub use rocky_prism::launch_key;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Round-3 finding 4: only a failure that surely never reached T3 is
+    /// "unsent"; a proxy's request timeout (408), a client-closed request
+    /// (499), a 5xx and a timeout after sending may have started a thread.
+    #[test]
+    fn only_a_launch_that_surely_never_reached_t3_is_unsent() {
+        let unsent = |err: T3Error| matches!(launch_outcome(Err(err)), Sent::Unsent(_));
+        let unknown = |err: T3Error| matches!(launch_outcome(Err(err)), Sent::Unknown(_));
+        assert!(unsent(T3Error::Unreachable("T3 is unreachable".into())));
+        assert!(unsent(T3Error::Status(401)));
+        assert!(unsent(T3Error::Status(404)));
+        for status in [408, 499, 502, 504] {
+            assert!(unknown(T3Error::Status(status)), "{status}");
+        }
+        assert!(unknown(T3Error::Other("T3 request failed".into())));
+    }
 }
