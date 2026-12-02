@@ -180,9 +180,9 @@ Request rows are written once per `request_id`, claimed like `alert_actions`
 by their holder. The apps never run a request themselves: a device that
 can't reach the workers only routes it, pre-claimed `host:<machine>` for a
 live host or unclaimed for the leader (docs/direct-fix.md). A `device:<name>`
-claim an older app wrote is claimed again like any other once it is stale;
-since that app may have launched it without a marker, the owner is asked
-before it launches ("Launch records").
+claim an older app wrote is taken back once it is stale; since that app may
+have launched it without a marker, the owner is asked before it is claimed
+or launched ("Launch records").
 The leader forgets finished requests and closed approvals and
 questions after a week.
 
@@ -1291,8 +1291,12 @@ still go to another live host, as before. A request without a record whose
 runner may have launched it without one (an older binary) is looked for by
 its marker before it launches, as before; that lookup failing also leaves
 it pending. One an older app held (a stale `device:` claim) may have been
-launched without a marker: the owner is asked first, never launched
-unasked. Records round 2 of this step wrote under the request's one key
+launched without a marker: before the runner claims it (the claim
+overwrites who held it), and without calling T3, it records the attempt
+`uncertain` with no route and no arguments and asks the owner. It is never
+launched unasked, whatever T3 does or however often the runner restarts.
+On the owner's yes the request is planned (an agent's machine and project
+picked) and sent as attempt 2. Records round 2 of this step wrote under the request's one key
 (`prism.launch.<table>.<request_id>`, without arguments) are still read,
 their key derived from the request: a thread they name is reused, the
 owner's `declined` ends the request, and an owner's yes plans the

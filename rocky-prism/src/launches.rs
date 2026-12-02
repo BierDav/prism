@@ -156,8 +156,14 @@ impl LaunchRecord {
         } else if !self.machine.is_empty() {
             &self.machine
         } else {
-            "the cluster machine"
+            "the machine it was sent to"
         }
+    }
+
+    /// Whether the record names where its attempt goes: not one held for
+    /// the owner from an older app's claim, planned only on their yes.
+    pub fn routed(&self) -> bool {
+        !(self.host.is_empty() && self.client.is_empty() && self.machine.is_empty())
     }
 
     /// The owner's question about this record's attempt.
@@ -649,10 +655,12 @@ impl PrismClient {
         } else {
             format!("{:?}", uncertain.title)
         };
-        let text = format!(
-            "{what} may already be running on {}: {why}. Launch again?",
-            uncertain.place()
-        );
+        let on = if uncertain.routed() {
+            format!(" on {}", uncertain.place())
+        } else {
+            String::new()
+        };
+        let text = format!("{what} may already be running{on}: {why}. Launch again?");
         let question_id = uncertain.question_id();
         let payload = json!({"questions": [{
             "id": "relaunch",
@@ -660,7 +668,7 @@ impl PrismClient {
             "question": text,
             "multiSelect": false,
             "options": [
-                {"label": RELAUNCH_YES, "description": format!("Start it again on {}.", uncertain.place())},
+                {"label": RELAUNCH_YES, "description": format!("Start it again{on}.")},
                 {"label": RELAUNCH_NO, "description": "End the request; look for the thread in T3."},
             ],
         }]});

@@ -201,9 +201,30 @@ pub async fn ask_before_launch(
     }
 }
 
+/// A request an older app on `device` held (a stale `device:<name>`
+/// claim) with no launch record: `held` (no route, no launch arguments) is
+/// recorded [`LaunchState::Uncertain`] and the owner asked
+/// ([`ask_before_launch`]) *before* the request is claimed, since the
+/// claim overwrites who held it. Nothing here calls T3, so no T3 failure
+/// or restart comes between the claim and the record. On the owner's yes
+/// the attempt is planned ([`again_with`]) and sent as attempt 2. Returns
+/// why the request waits, for the log.
+pub async fn hold_for_owner(
+    client: &PrismClient,
+    held: &LaunchRecord,
+    device: &str,
+    now: i64,
+) -> String {
+    ask_before_launch(client, held, device, now)
+        .await
+        .to_string()
+}
+
 /// The next attempt of `record` ([`Prior::Again`]), with `planned`'s
 /// launch arguments when `record` keeps none: a record round 2 of P10
-/// step 6 wrote. Its route, when it names one, stays.
+/// step 6 wrote, or one held for the owner ([`hold_for_owner`]). Its
+/// route, when it names one, stays; one that names none takes the planned
+/// route and title.
 pub fn again_with(record: &LaunchRecord, planned: LaunchRecord) -> LaunchRecord {
     let mut out = record.clone();
     out.args = planned.args;
@@ -213,8 +234,8 @@ pub fn again_with(record: &LaunchRecord, planned: LaunchRecord) -> LaunchRecord 
         out.environment_id = planned.environment_id;
         out.host = planned.host;
         out.project_id = planned.project_id;
-    }
-    if out.title.is_empty() {
+        out.title = planned.title;
+    } else if out.title.is_empty() {
         out.title = planned.title;
     }
     if out.key.is_empty() {
