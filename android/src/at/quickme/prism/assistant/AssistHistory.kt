@@ -228,7 +228,7 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
         text = ""
         inChat = true
         if (id == null) {
-            show(AssistantSession(context, ScreenCapture.None, resume = false))
+            show(AssistantSession(context, PhoneScreenCapture.shellOnly(), resume = false))
             return
         }
         AssistantSession.live(id)?.let { return show(it) }
@@ -237,7 +237,7 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
             try {
                 val loaded = ConversationStore.load(context, id)
                 // Opened meanwhile by the overlay? Then that session.
-                show(AssistantSession.live(id) ?: AssistantSession(context, ScreenCapture.None, resume = false).also { it.open(loaded) })
+                show(AssistantSession.live(id) ?: AssistantSession(context, PhoneScreenCapture.shellOnly(), resume = false).also { it.open(loaded) })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
