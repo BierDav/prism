@@ -1,17 +1,33 @@
 # One-shot, for a Rocky replica-format migration (docs/rocky-v73-migration.md):
 # a new owner device for prism-worker-0, prepared beside it on its volume.
 # Not part of deploy/kustomization.yaml, so Argo CD never runs it; apply it
-# by hand while pod 0 still runs its old image (the StatefulSet's OnDelete
-# update keeps it), and delete it and its ConfigMap afterwards.
+# by hand while pod 0 still runs its old image, and delete it and its
+# ConfigMap afterwards. A completed or failed Job of the same name starts
+# nothing when applied again: delete it first
+# (`kubectl -n monitoring delete job <name> --ignore-not-found --wait`).
 #
 # `prism-worker link-owner` links a new device to pod 0's person (the owner)
 # with the person key in /data/prism and keeps the new replica in
 # /data/prism-next. Its log prints the device and code to approve on pod 0
 # (`POST /v1/rocky/approve-link`) within 5 minutes (Rocky drops the request
-# then: apply the Job again). It then waits up to 2 hours until the new
-# device lists every member pod 0 lists (only pod 0's replica holds them).
-# Then it adds the other workers' contacts and leaves the marker prism-linked.
-# Pod 0 swaps the new replica in when it next starts on the new Rocky.
+# then: run the Job again). It then waits up to 2 hours until the new
+# device lists every member pod 0 lists (only pod 0's replica holds them),
+# adds the other workers' contacts, leaves the marker prism-linked, and
+# waits up to 30 minutes until it has caught up: a sync pass with pod 0's
+# old device pulled nothing, and a later one pushed nothing to pods 1 and 2.
+# A Job that fails the catch-up keeps the link; its log says what each
+# worker still lacks.
+#
+# The same Job with `--catch-up` (named prism-rocky-catch-up) runs only the
+# catch-up again on the prepared replica, right before pod 0's swap:
+#
+#   sed -e 's/^  name: prism-rocky-link-owner$/  name: prism-rocky-catch-up/' \
+#       -e 's/args: \[link-owner, /args: [link-owner, --catch-up, /' \
+#       -e "s/sha256:REPLACE_WITH_WORKER_DIGEST/$digest/" deploy/jobs/rocky-link-owner.yaml
+#
+# Either holds /data/prism-next.lock while it has the new replica open; a
+# pod 0 that starts meanwhile waits for it. Pod 0 swaps the new replica in
+# when it next starts on the new Rocky.
 #
 # The ConfigMap prism-link-owner (not secret): owner is pod 0's contact
 # (GET /v1/rocky/contact on pod 0), peer1 and peer2 pods 1's and 2's,
@@ -43,7 +59,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: link-owner
-          # The new worker image (deploy/kustomization.yaml's digest), not the
+          # A worker image with the new Rocky (a branch build before the
+          # merge, or deploy/kustomization.yaml's digest after it), not the
           # one pod 0 still runs.
           image: ghcr.io/bierdav/prism-worker@sha256:REPLACE_WITH_WORKER_DIGEST
           args: [link-owner, $(OWNER), $(PEER1), $(PEER2)]

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
-const USAGE: &str = "usage: prism-worker [link-owner <owner contact> [peer contact...] | host [check | drain] | make-admins <worker url> [person...]]";
+const USAGE: &str = "usage: prism-worker [link-owner [--catch-up] <owner contact> [peer contact...] | host [check | drain] | make-admins <worker url> [person...] [--demote <person>...]]";
 
 /// The marker `link-owner` leaves in [`next_dir`] once the owner approved the link.
 const LINKED: &str = "prism-linked";
@@ -20,6 +20,11 @@ const LINKED: &str = "prism-linked";
 const APPROVAL_WAIT: Duration = Duration::from_secs(5 * 60);
 /// How long `link-owner` waits for the new device to import the members.
 const IMPORT_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
+/// How long `link-owner` waits for the new device to catch up with pod 0's
+/// old device and the other workers ([`catch_up`]).
+const CATCH_UP_WAIT: Duration = Duration::from_secs(30 * 60);
+/// The pause between [`catch_up`]'s sync passes.
+const CATCH_UP_PAUSE: Duration = Duration::from_secs(2);
 
 /// Runs the subcommand in `args` (as from `std::env::args`), if there is one.
 pub async fn command(args: &[String]) -> Option<Result<(), Failure>> {
@@ -27,6 +32,7 @@ pub async fn command(args: &[String]) -> Option<Result<(), Failure>> {
     let done = match args.as_slice() {
         [] => return None,
         ["help" | "-h" | "--help"] => print(USAGE.into()),
+        ["link-owner", "--catch-up", owner, peers @ ..] => catch_up_command(owner, peers).await,
         ["link-owner", owner, peers @ ..] => link_owner_command(owner, peers).await,
         ["host"] => crate::host::main().await,
         ["host", "check"] => std::process::exit(crate::host::check_command(
@@ -39,9 +45,12 @@ pub async fn command(args: &[String]) -> Option<Result<(), Failure>> {
             chrono::Utc::now().timestamp(),
             &mut std::io::stdout(),
         )),
-        ["make-admins", worker, people @ ..] => {
-            crate::admin::make_admins_command(worker, people).await
-        }
+        ["make-admins", worker, rest @ ..] => match crate::admin::make_admins_args(rest) {
+            Ok((people, demote)) => {
+                crate::admin::make_admins_command(worker, &people, &demote).await
+            }
+            Err(err) => Err(err.into()),
+        },
         _ => Err(USAGE.into()),
     };
     Some(done)
@@ -69,7 +78,8 @@ pub fn next_dir(data_dir: &str) -> PathBuf {
 /// replica still serves: it prints the code that `POST /v1/rocky/approve-link`
 /// on pod 0 approves, then waits for that approval and for the members
 /// (`PRISM_LINK_PEOPLE`, see [`link_owner`]). The `peers` are added to the
-/// new replica, so it finds the other workers after the swap.
+/// new replica, so it finds the other workers after the swap, and it waits
+/// until it has caught up with pod 0's old device and them ([`catch_up`]).
 async fn link_owner_command(owner: &str, peers: &[&str]) -> Result<(), Failure> {
     let data_dir = std::env::var("PRISM_WORKER_DATA").unwrap_or_else(|_| "./local/prism".into());
     let people: Vec<String> = std::env::var("PRISM_LINK_PEOPLE")
@@ -86,6 +96,7 @@ async fn link_owner_command(owner: &str, peers: &[&str]) -> Result<(), Failure> 
     if peers.is_empty() || peers.iter().any(|p| p.trim().is_empty()) {
         return Err("link-owner needs the other workers' contacts, none of them empty".into());
     }
+    let _lock = hold_next(&data_dir)?;
     let next = next_dir(&data_dir);
     // A link cut short can't be resumed (its code is gone), and one prepared
     // earlier may miss members who joined since: always start over.
@@ -93,14 +104,7 @@ async fn link_owner_command(owner: &str, peers: &[&str]) -> Result<(), Failure> 
         std::fs::remove_dir_all(&next)?;
     }
     std::fs::create_dir_all(&next)?;
-    let bind: std::net::SocketAddr = std::env::var("PRISM_WORKER_BIND")
-        .unwrap_or_else(|_| "0.0.0.0:7411".into())
-        .parse()?;
-    let mut options = rocky_tcp::Options::new(bind);
-    if let Ok(advertise) = std::env::var("PRISM_WORKER_ADVERTISE") {
-        options = options.advertise(advertise);
-    }
-    let attachment = options.start().await?;
+    let attachment = attach().await?;
     let linked = link_owner(
         &next,
         Path::new(&data_dir),
@@ -113,10 +117,286 @@ async fn link_owner_command(owner: &str, peers: &[&str]) -> Result<(), Failure> 
     attachment.close().await;
     linked?;
     print(format!(
-        "linked: {} holds the new owner device; pod 0 swaps it in when it next starts \
-         on a Rocky that can't open its old replica",
+        "linked: {} holds the new owner device, caught up with pod 0 and the other \
+         workers; pod 0 swaps it in when it next starts on a Rocky that can't open its \
+         old replica",
         next.display()
     ))
+}
+
+/// The lock file beside [`next_dir`]. `link-owner` holds it while it has the
+/// new replica open, and pod 0 while it starts with one prepared: Rocky
+/// doesn't lock a replica directory against a second process, so a pod 0
+/// that starts meanwhile (an eviction) waits instead of moving the replica
+/// from under it. On the same volume, so on the same node: `flock` holds
+/// across the pods.
+fn next_lock_path(data_dir: &str) -> PathBuf {
+    PathBuf::from(format!("{}-next.lock", data_dir.trim_end_matches('/')))
+}
+
+fn open_lock(data_dir: &str) -> Result<std::fs::File, Failure> {
+    Ok(std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(next_lock_path(data_dir))?)
+}
+
+/// `link-owner`'s hold on [`next_lock_path`]; fails at once if pod 0 or
+/// another `link-owner` holds it.
+fn hold_next(data_dir: &str) -> Result<std::fs::File, Failure> {
+    let file = open_lock(data_dir)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "{} is held: pod 0 is swapping its new replica in, or another link-owner runs",
+            next_lock_path(data_dir).display()
+        )
+        .into()),
+        Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
+/// Pod 0's hold on [`next_lock_path`] while it opens with a prepared
+/// replica beside it: waits while `link-owner` holds it.
+async fn wait_for_next(data_dir: &str) -> Result<Option<std::fs::File>, Failure> {
+    if !next_dir(data_dir).exists() {
+        return Ok(None);
+    }
+    let file = open_lock(data_dir)?;
+    match file.try_lock() {
+        Ok(()) => return Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => eprintln!(
+            "prism-worker: link-owner has {} open; waiting for it to finish",
+            next_dir(data_dir).display()
+        ),
+        Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+    }
+    let file = tokio::task::spawn_blocking(move || file.lock().map(|()| file)).await??;
+    Ok(Some(file))
+}
+
+/// The network `link-owner` syncs over: `PRISM_WORKER_BIND`, advertised as
+/// `PRISM_WORKER_ADVERTISE`, as a worker's own.
+async fn attach() -> Result<rocky_tcp::Attachment, Failure> {
+    let bind: std::net::SocketAddr = std::env::var("PRISM_WORKER_BIND")
+        .unwrap_or_else(|_| "0.0.0.0:7411".into())
+        .parse()?;
+    let mut options = rocky_tcp::Options::new(bind);
+    if let Ok(advertise) = std::env::var("PRISM_WORKER_ADVERTISE") {
+        options = options.advertise(advertise);
+    }
+    options.start().await
+}
+
+/// `prism-worker link-owner --catch-up`: opens the owner device an earlier
+/// `link-owner` prepared in [`next_dir`] (its [`LINKED`] marker there) and
+/// runs [`catch_up`] again with pod 0's old device at `owner` and the other
+/// workers at `peers`. Run right before pod 0's swap, so the new device also
+/// holds what reached pod 0 since the link. It keeps the marker either way.
+async fn catch_up_command(owner: &str, peers: &[&str]) -> Result<(), Failure> {
+    let data_dir = std::env::var("PRISM_WORKER_DATA").unwrap_or_else(|_| "./local/prism".into());
+    if peers.is_empty() || peers.iter().any(|p| p.trim().is_empty()) {
+        return Err("link-owner needs the other workers' contacts, none of them empty".into());
+    }
+    let _lock = hold_next(&data_dir)?;
+    let next = next_dir(&data_dir);
+    if !next.join(LINKED).exists() {
+        return Err(format!(
+            "{} holds no linked owner device ({LINKED} is missing): run link-owner first, \
+             or pod 0 has swapped it in already",
+            next.display()
+        )
+        .into());
+    }
+    let attachment = attach().await?;
+    let caught_up = catch_up_staged(
+        &next,
+        owner,
+        peers,
+        Network::Borrowed(attachment.transport()),
+    )
+    .await;
+    attachment.close().await;
+    caught_up?;
+    print(format!(
+        "caught up: {} holds everything pod 0 holds, and the other workers hold everything \
+         it holds",
+        next.display()
+    ))
+}
+
+async fn catch_up_staged(
+    next: &Path,
+    owner: &str,
+    peers: &[&str],
+    network: Network,
+) -> Result<(), Failure> {
+    let client = PrismClient::open_or_create(next.display().to_string(), Some(network)).await?;
+    let caught_up = async {
+        let nodes = add_workers(&client, owner, peers).await?;
+        catch_up(&client, &nodes, CATCH_UP_WAIT).await
+    }
+    .await;
+    client.close().await?;
+    caught_up
+}
+
+/// Adds pod 0's old device (`owner`) and the other workers (`peers`) as
+/// peers and returns their nodes (hex), owner first.
+async fn add_workers(
+    client: &PrismClient,
+    owner: &str,
+    peers: &[&str],
+) -> Result<Vec<String>, Failure> {
+    let mut nodes = Vec::with_capacity(peers.len() + 1);
+    for contact in std::iter::once(owner).chain(peers.iter().copied()) {
+        let node = client.add_peer(contact).await.map_err(|err| {
+            format!("a worker contact was refused ({err}); pod 0 keeps its old replica")
+        })?;
+        nodes.push(node);
+    }
+    Ok(nodes)
+}
+
+/// Syncs until nothing is left only on pod 0's old device as far as the
+/// sync reports show, and the new device has no blockers ([`CatchUp`]):
+/// - an exchange with pod 0's old device (`nodes[0]`) that completed, synced
+///   every scope and pulled nothing: the new device holds everything the old
+///   one holds, its own rows and those other devices synced only to it;
+/// - then, in a later pass, an exchange with each other worker (`nodes[1..]`)
+///   that completed, synced every scope and pushed nothing: each holds
+///   everything the new device holds, so everything pod 0's old device held
+///   at its exchange.
+///
+/// Rows only accumulate, so the order is what makes the chain hold. What
+/// reaches pod 0's old device after its exchange is not covered: run this
+/// right before pod 0 stops. Fails after `wait` with what each node lacks.
+async fn catch_up(client: &PrismClient, nodes: &[String], wait: Duration) -> Result<(), Failure> {
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut said = tokio::time::Instant::now();
+    let mut progress = CatchUp::new(nodes);
+    loop {
+        if let Err(err) = client.approve_member_checkpoints().await {
+            eprintln!("prism-worker: approving members' checkpoints: {err}");
+        }
+        let last = match client.sync_pass().await {
+            Ok(pass) => {
+                let blockers = client.rocky_status().await?.blockers().len();
+                if progress.record(&pass) && blockers == 0 {
+                    eprintln!(
+                        "prism-worker: caught up: pod 0's old device had nothing this device \
+                         lacks, and the other {} worker(s) have everything it has",
+                        nodes.len().saturating_sub(1)
+                    );
+                    return Ok(());
+                }
+                format!("{blockers} blocker(s); {}", progress.describe(&pass))
+            }
+            Err(err) => format!("the sync pass failed: {err}"),
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "the new owner device didn't catch up with pod 0 and the other workers: \
+                 {last}. Don't retire pod 0's old replica until you know why."
+            )
+            .into());
+        }
+        if said.elapsed() >= Duration::from_secs(60) {
+            eprintln!("prism-worker: catching up: {last}");
+            said = tokio::time::Instant::now();
+        }
+        tokio::time::sleep(CATCH_UP_PAUSE).await;
+    }
+}
+
+/// [`catch_up`]'s tally over sync passes. `owner` is the pass whose exchange
+/// with pod 0's old device pulled nothing (cleared when a later exchange
+/// pulls something: the old device got rows since); `others` the other
+/// workers whose exchange in a pass after that one pushed nothing.
+struct CatchUp {
+    nodes: Vec<String>,
+    passes: usize,
+    owner: Option<usize>,
+    others: std::collections::BTreeSet<String>,
+}
+
+impl CatchUp {
+    fn new(nodes: &[String]) -> Self {
+        Self {
+            nodes: nodes.iter().map(|n| n.to_ascii_lowercase()).collect(),
+            passes: 0,
+            owner: None,
+            others: Default::default(),
+        }
+    }
+
+    /// Records a pass; true once caught up.
+    fn record(&mut self, pass: &[rocky_prism::PeerSync]) -> bool {
+        self.passes += 1;
+        let Some((owner, others)) = self.nodes.split_first() else {
+            return true;
+        };
+        let find = |node: &str| pass.iter().find(|p| p.node.eq_ignore_ascii_case(node));
+        // Pod 0's old device holds every scope (the owner's rights), so each
+        // must sync. Another worker may refuse a scope it has no rights to
+        // (a non-admin and the admins' registry): it never holds that one,
+        // and the new owner device does.
+        let clean = |p: &rocky_prism::PeerSync| p.reconciled && p.unsynced_scopes == 0;
+        if let Some(since) = self.owner
+            && self.passes > since
+        {
+            for node in others {
+                if find(node).is_some_and(|p| clean(p) && p.pushed == 0) {
+                    self.others.insert(node.clone());
+                }
+            }
+        }
+        match find(owner) {
+            Some(p) if p.pulled > 0 => {
+                self.owner = None;
+                self.others.clear();
+            }
+            Some(p) if clean(p) && p.refused_scopes == 0 && self.owner.is_none() => {
+                self.owner = Some(self.passes)
+            }
+            _ => {}
+        }
+        self.owner.is_some() && others.iter().all(|n| self.others.contains(n))
+    }
+
+    /// What the last pass did with each node not caught up yet.
+    fn describe(&self, pass: &[rocky_prism::PeerSync]) -> String {
+        let waiting: Vec<String> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, n)| {
+                if *i == 0 {
+                    self.owner.is_none()
+                } else {
+                    !self.others.contains(*n)
+                }
+            })
+            .map(|(i, n)| {
+                let who = if i == 0 {
+                    "pod 0's old device"
+                } else {
+                    "worker"
+                };
+                let short = &n[..n.len().min(8)];
+                match pass.iter().find(|p| p.node.eq_ignore_ascii_case(n)) {
+                    None => format!("{who} {short}: not in the pass"),
+                    Some(p) => format!(
+                        "{who} {short}: reconciled {}, pulled {}, pushed {}, {} scope(s) refused, \
+                         {} not synced",
+                        p.reconciled, p.pulled, p.pushed, p.refused_scopes, p.unsynced_scopes
+                    ),
+                }
+            })
+            .collect();
+        format!("waiting for {}", waiting.join("; "))
+    }
 }
 
 /// Links the new owner device and keeps it until it holds what pod 0's old
@@ -125,7 +405,11 @@ async fn link_owner_command(owner: &str, peers: &[&str]) -> Result<(), Failure> 
 /// no blockers and lists every person in `people`, before it learns the
 /// other workers (Rocky #88 fixed taking a non-admin's empty answer for a
 /// complete registry, and this wait still verifies the roster arrived before
-/// the old owner device is retired).
+/// the old owner device is retired). Then it learns the other workers and
+/// waits until it has caught up with pod 0's old device and them
+/// ([`catch_up`]). It leaves the [`LINKED`] marker once linked, whether or
+/// not it caught up: a failed catch-up fails the command, and
+/// `link-owner --catch-up` checks again.
 async fn link_owner(
     next: &Path,
     identity: &Path,
@@ -146,24 +430,17 @@ async fn link_owner(
     ))?;
     let client = link.confirm(APPROVAL_WAIT).await?;
     wait_for_members(&client, people).await?;
-    let added = client
-        .add_peers(peers.iter().map(|p| (*p).to_owned()).collect())
-        .await?;
-    if added as usize != peers.len() {
-        return Err(format!(
-            "only {added} of the {} worker contacts were accepted (a revoked or own \
-             device?); pod 0 keeps its old replica",
-            peers.len()
-        )
-        .into());
-    }
+    let nodes = add_workers(&client, owner, peers).await?;
     eprintln!(
-        "prism-worker: linked as node {}, {added} peer(s)",
-        client.node().await?
+        "prism-worker: linked as node {}, {} peer(s)",
+        client.node().await?,
+        peers.len()
     );
+    let caught_up = catch_up(&client, &nodes, CATCH_UP_WAIT).await;
     client.close().await?;
+    // The link stands either way; `link-owner --catch-up` checks it again.
     std::fs::write(next.join(LINKED), "")?;
-    Ok(())
+    caught_up
 }
 
 async fn wait_for_members(client: &PrismClient, people: &[String]) -> Result<(), Failure> {
@@ -229,6 +506,7 @@ fn print(text: String) -> Result<(), Failure> {
 /// creates a new database in place of the old one. A swap cut short is
 /// finished first, and the app releases move back once a replica opens.
 pub async fn open(data_dir: String, network: Network) -> Result<PrismClient, Failure> {
+    let _lock = wait_for_next(&data_dir).await?;
     finish_swap(Path::new(&data_dir))?;
     let client = match open_existing(data_dir.clone(), network.clone()).await {
         Err(err) if is_old_replica(&err) => {
@@ -631,13 +909,22 @@ mod tests {
 
         let next = next_dir(&data.display().to_string());
         std::fs::create_dir_all(&next).expect("mkdir");
+        let worker_contact = worker.contact().await.expect("contact");
         let linking = {
             let (next, owner_dir, network) = (next.clone(), owner_dir.clone(), loopback().await);
-            let expected = expected.clone();
+            let (expected, contact, worker_contact) =
+                (expected.clone(), contact.clone(), worker_contact.clone());
             tokio::spawn(async move {
-                link_owner(&next, &owner_dir, &contact, &expected, &[], network)
-                    .await
-                    .map_err(|e| e.to_string())
+                link_owner(
+                    &next,
+                    &owner_dir,
+                    &contact,
+                    &expected,
+                    &[worker_contact.as_str()],
+                    network,
+                )
+                .await
+                .map_err(|e| e.to_string())
             })
         };
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -655,6 +942,19 @@ mod tests {
             .expect("approve");
         linking.await.expect("join").expect("linked");
         assert!(next.join(LINKED).exists());
+        // A row that reaches the old owner device after the link (written
+        // there here; in the incident, synced in from another device): the
+        // catch-up right before the swap brings it to the new device.
+        put_profile(&owner, "after-the-link").await;
+        catch_up_staged(
+            &next,
+            &contact,
+            &[worker_contact.as_str()],
+            loopback().await,
+        )
+        .await
+        .expect("caught up");
+        assert!(next.join(LINKED).exists(), "the catch-up keeps the marker");
         // The old owner device is gone before pod 0 starts again.
         worker.close().await.expect("close");
         owner.close().await.expect("close");
@@ -670,6 +970,10 @@ mod tests {
         restore_android(&data).expect("android back");
         assert_eq!(pod0.node().await.expect("node"), request.device);
         assert_eq!(people(pod0.members().await.expect("members")), expected);
+        assert!(
+            has_profile(&pod0, "after-the-link").await,
+            "the swapped-in device holds what the old one got after the link"
+        );
         assert!(!next.exists());
         assert!(!data.join(LINKED).exists());
         assert_eq!(
@@ -687,6 +991,127 @@ mod tests {
             b"old"
         );
         pod0.close().await.expect("close");
+    }
+
+    async fn put_profile(client: &PrismClient, id: &str) {
+        client
+            .put_placement_profile(
+                id.into(),
+                rocky_prism::PutPlacementProfileRequest {
+                    label: id.into(),
+                    entries: Vec::new(),
+                },
+                0,
+            )
+            .await
+            .expect("put profile");
+    }
+
+    /// Whether `client` lists the placement profile `id` within a minute (a
+    /// read refused for a moment, as while credentials renew, counts as no).
+    async fn has_profile(client: &PrismClient, id: &str) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            match client.placement_view("cluster".into(), 0).await {
+                Ok(view) if view.profiles.iter().any(|p| p.id == id) => return true,
+                Ok(_) | Err(PrismError::Unavailable(_)) => {}
+                Err(err) => panic!("placement view: {err}"),
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    fn peer(node: &str, reconciled: bool, pulled: u64, pushed: u64) -> rocky_prism::PeerSync {
+        rocky_prism::PeerSync {
+            node: node.into(),
+            reconciled,
+            pulled,
+            pushed,
+            refused_scopes: 0,
+            unsynced_scopes: 0,
+        }
+    }
+
+    #[test]
+    fn catching_up_needs_pod_0_to_hold_nothing_new_and_then_the_others_to_lack_nothing() {
+        let nodes = ["aa".to_string(), "bb".into(), "cc".into()];
+        let mut tally = CatchUp::new(&nodes);
+        // The others' clean exchanges count only after pod 0's.
+        assert!(!tally.record(&[peer("bb", true, 0, 0), peer("cc", true, 0, 0)]));
+        assert!(!tally.record(&[
+            peer("aa", true, 0, 0),
+            peer("bb", true, 0, 0),
+            peer("cc", true, 0, 0)
+        ]));
+        // Pulling from the other workers is fine (they took writes); pushing
+        // to one means it lacked something.
+        assert!(!tally.record(&[
+            peer("aa", true, 0, 3),
+            peer("bb", true, 5, 0),
+            peer("cc", true, 0, 1)
+        ]));
+        // Pod 0's old device got something new: start over.
+        assert!(!tally.record(&[
+            peer("aa", true, 2, 0),
+            peer("bb", true, 0, 0),
+            peer("cc", true, 0, 0)
+        ]));
+        assert!(!tally.record(&[peer("aa", true, 0, 0)]));
+        // A skipped (not reconciled) or partly synced exchange proves nothing.
+        assert!(!tally.record(&[peer("bb", false, 0, 0), peer("cc", true, 0, 0)]));
+        let mut partial = peer("bb", true, 0, 0);
+        partial.unsynced_scopes = 1;
+        assert!(!tally.record(&[partial]));
+        // A worker may refuse a scope it has no rights to; pod 0's old
+        // device may not.
+        let mut refusing = peer("BB", true, 0, 0);
+        refusing.refused_scopes = 2;
+        assert!(tally.record(&[refusing]));
+        let mut owner_refusing = peer("aa", true, 0, 0);
+        owner_refusing.refused_scopes = 1;
+        let mut again = CatchUp::new(&nodes);
+        again.record(&[owner_refusing]);
+        assert!(!again.record(&[peer("bb", true, 0, 0), peer("cc", true, 0, 0)]));
+        assert!(tally.describe(&[]).ends_with("waiting for "));
+
+        let mut fresh = CatchUp::new(&nodes);
+        fresh.record(&[]);
+        assert_eq!(
+            fresh.describe(&[peer("bb", false, 0, 0)]),
+            "waiting for pod 0's old device aa: not in the pass; \
+             worker bb: reconciled false, pulled 0, pushed 0, 0 scope(s) refused, 0 not synced; \
+             worker cc: not in the pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn pod_0_waits_while_link_owner_has_the_new_replica_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism").display().to_string();
+        // Nothing prepared: no lock to wait for, and no lock file made.
+        assert!(wait_for_next(&data).await.expect("lock").is_none());
+        assert!(!next_lock_path(&data).exists());
+
+        std::fs::create_dir_all(next_dir(&data)).expect("mkdir");
+        let held = hold_next(&data).expect("link-owner holds it");
+        assert!(hold_next(&data).is_err(), "a second link-owner is refused");
+        let starting = {
+            let data = data.clone();
+            tokio::spawn(async move {
+                wait_for_next(&data)
+                    .await
+                    .map(|l| l.is_some())
+                    .map_err(|e| e.to_string())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!starting.is_finished(), "pod 0 waits");
+        drop(held);
+        assert_eq!(starting.await.expect("join"), Ok(true));
+        assert!(hold_next(&data).is_ok(), "released once pod 0 has started");
     }
 
     #[test]

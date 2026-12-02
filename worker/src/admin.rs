@@ -9,14 +9,17 @@
 //! - `PUT /v1/placement/account-limits/{account}` `{sessionPercent?,
 //!   weeklyPercent?, until?}` → the account's limits; `DELETE` removes it
 //! - `GET /v1/rocky/members` → `{members}`, every Rocky member's devices
+//! - `GET /v1/rocky/sync` → `{pass, peers}`: one sync pass now, what it
+//!   moved with each peer, and when each peer last exchanged with this one
 //! - `POST /v1/rocky/unlink` `{nodes}` → `{unlinked, unknown}`, ends the
 //!   devices of replaced or deleted pods
 //! - `GET /v1/rocky/admins` → this device's standing, the members who
 //!   should be admins and aren't, and the gone ones who still are;
-//!   `POST /v1/rocky/admins` `{root, people?}` → `{promotions, demotions}`:
-//!   the root holder makes every live worker pod and `prism host` a Rocky
-//!   admin and ends the standing of those gone (`prism-worker
-//!   make-admins`). Served on the internal edge port only
+//!   `POST /v1/rocky/admins` `{root, people?, demote?}` → `{promotions,
+//!   demotions}`: the root holder makes every live worker pod and `prism
+//!   host` a Rocky admin and ends the standing of those gone, or of exactly
+//!   the persons in `demote` (`prism-worker make-admins`). Served on the
+//!   internal edge port only
 //!   ([`internal_router`]), never through the public ingress.
 //! - `GET /v1/rocky/link-requests` and `POST /v1/rocky/approve-link`
 //!   `{device, code}`: a new device of this worker's person (the owner's
@@ -330,6 +333,43 @@ pub async fn get_rocky_members(State(state): State<AppState>, headers: HeaderMap
     }
 }
 
+/// `GET /v1/rocky/sync` → `{pass: [{node, reconciled, pulled, pushed,
+/// refusedScopes, unsyncedScopes}], peers: [{node, connected, lastExchange}]}`:
+/// runs one sync pass on this worker and answers what it moved with each
+/// peer ([`rocky_prism::PeerSync`]), and every peer this replica knows with
+/// when it last exchanged with it (unix seconds). An exchange with node X
+/// that completed, synced every scope and pulled nothing means this replica
+/// holds everything X held then: the check before a replica is retired
+/// (docs/rocky-v73-migration.md). A pass that reached no peer is `503`.
+pub async fn get_rocky_sync(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    let pass = match state.client.sync_pass().await {
+        Ok(pass) => pass,
+        Err(err) => return unavailable("rocky sync pass", err),
+    };
+    let peers: Vec<serde_json::Value> = match state.client.rocky_status().await {
+        Ok(status) => status
+            .peers()
+            .into_iter()
+            .map(|p| {
+                json!({
+                    "node": p.device.to_string(),
+                    "connected": p.connected,
+                    "lastExchange": p.last_exchange.map(|t| t.unix_micros().div_euclid(1_000_000)),
+                })
+            })
+            .collect(),
+        Err(err) => return unavailable("rocky status", err),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({ "pass": pass, "peers": peers })),
+    )
+        .into_response()
+}
+
 /// `GET /v1/rocky/link-requests` → `{requests: [{device, code, received,
 /// approved}]}`: new devices asking to link to this worker's person. Moving
 /// the owner's worker to a new replica file links a new owner device
@@ -366,11 +406,39 @@ fn should_be_admin(member: &rocky_prism::RockyMember) -> bool {
 /// The members [`ADMIN_LABEL_PREFIXES`] names that aren't admins yet and
 /// have a live (linked) device: a pod or host replaced since (its PVC or
 /// data directory rebuilt) has none left, and would only take one of
-/// Rocky's 32 admin places.
+/// Rocky's 32 admin places. Never one [`superseded`]: a pod or host that
+/// joined again as a new person keeps its old device linked until it is
+/// unlinked, and that old person must not become an admin.
 pub fn admin_candidates(members: &[rocky_prism::RockyMember]) -> Vec<String> {
+    let replaced = superseded(members);
     members
         .iter()
         .filter(|m| !m.admin && !m.owner && should_be_admin(m) && !m.devices.is_empty())
+        .filter(|m| !replaced.contains(&m.person))
+        .map(|m| m.person.clone())
+        .collect()
+}
+
+/// The members [`ADMIN_LABEL_PREFIXES`] names whose label a member who
+/// joined later carries too: a pod or host that joined again (a new replica
+/// file, a rebuilt volume) is a new person under the same invitation label,
+/// and the old one is replaced, even while its old device is still linked.
+/// Never the owner.
+pub fn superseded(members: &[rocky_prism::RockyMember]) -> Vec<String> {
+    members
+        .iter()
+        .filter(|m| !m.owner && should_be_admin(m))
+        .filter(|m| {
+            m.label.as_deref().is_some_and(|label| {
+                members.iter().any(|n| {
+                    n.person != m.person
+                        && n.joined > m.joined
+                        && n.label
+                            .as_deref()
+                            .is_some_and(|l| l.eq_ignore_ascii_case(label))
+                })
+            })
+        })
         .map(|m| m.person.clone())
         .collect()
 }
@@ -528,9 +596,10 @@ pub async fn put_mesh_leader(
 }
 
 /// `GET /v1/rocky/admins` → `{self: {person, node, admin, owner}, pending:
-/// [person], stale: [person]}`: whether this worker is an admin, and (on an
-/// admin) the pods and hosts that still wait for the root holder, and the
-/// gone ones that are still admins.
+/// [person], stale: [person], superseded: [person]}`: whether this worker is
+/// an admin, and (on an admin) the pods and hosts that still wait for the
+/// root holder, the gone ones that are still admins, and the replaced ones
+/// ([`superseded`]; `make-admins` demotes those only when named in `demote`).
 pub async fn get_rocky_admins(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_admin(&state, &headers) {
         return resp;
@@ -543,17 +612,18 @@ pub async fn get_rocky_admins(State(state): State<AppState>, headers: HeaderMap)
         Ok(r) => r.into_iter().map(|(_, node)| node).collect(),
         Err(err) => return unavailable("retired hosts", err),
     };
-    let (pending, stale) = match state.client.members().await {
+    let null = serde_json::Value::Null;
+    let (pending, stale, replaced) = match state.client.members().await {
         Ok(rocky_prism::Members::Listed(members)) => {
             let (promote, demote) = promotions_and_demotions(&members, &retired);
-            (json!(promote), json!(demote))
+            (json!(promote), json!(demote), json!(superseded(&members)))
         }
-        Ok(rocky_prism::Members::NotAdmin) => (serde_json::Value::Null, serde_json::Value::Null),
+        Ok(rocky_prism::Members::NotAdmin) => (null.clone(), null.clone(), null),
         Err(err) => return unavailable("rocky members", err),
     };
     (
         StatusCode::OK,
-        Json(json!({ "self": me, "pending": pending, "stale": stale })),
+        Json(json!({ "self": me, "pending": pending, "stale": stale, "superseded": replaced })),
     )
         .into_response()
 }
@@ -576,15 +646,23 @@ struct AdminsBody {
     /// never stored, logged or answered.
     root: String,
     /// Persons (hex) to promote; none: every [`admin_candidates`] member,
-    /// and every [`stale_admins`] member is demoted.
+    /// and (without `demote`) every [`stale_admins`] member is demoted.
     #[serde(default)]
     people: Vec<String>,
+    /// Persons (hex) to demote, first and exactly these: the old persons of
+    /// pods and hosts that joined again. With it, no other member is
+    /// demoted and no retired host finished; a person in it is never
+    /// promoted in the same call.
+    #[serde(default)]
+    demote: Vec<String>,
 }
 
-/// `POST /v1/rocky/admins` `{root, people?}` → `{promotions: [{person,
-/// outcome, error?}], demotions: [...]}`: makes live worker pods and
-/// `prism host`s Rocky admins with the root key, and (without `people`)
-/// ends the admin standing of those gone. Only an admin replica can (the
+/// `POST /v1/rocky/admins` `{root, people?, demote?}` → `{promotions:
+/// [{person, outcome, error?}], demotions: [...]}`: makes live worker pods
+/// and `prism host`s Rocky admins with the root key, and (without `people`
+/// or `demote`) ends the admin standing of those gone. With `demote` it
+/// demotes exactly those persons first, then promotes `people` or every
+/// candidate but them. Only an admin replica can (the
 /// one that created the database, or any pod or host already promoted);
 /// another answers 403 `not_admin`
 /// rather than pass the root key on. The admin token (from
@@ -607,10 +685,14 @@ pub async fn post_rocky_admins(
     let Ok(req) = serde_json::from_slice::<AdminsBody>(&body) else {
         return error(
             StatusCode::BAD_REQUEST,
-            "The request body must be {\"root\": root key phrase, \"people\"?: [person]}.",
+            "The request body must be {\"root\": root key phrase, \"people\"?: [person], \
+             \"demote\"?: [person]}.",
             "invalid",
         );
     };
+    if !req.demote.is_empty() {
+        return demote_then_promote(&state, req).await;
+    }
     let retired = match state.client.retired_hosts().await {
         Ok(r) => r,
         Err(err) => return unavailable("retired hosts", err),
@@ -666,6 +748,66 @@ pub async fn post_rocky_admins(
         .into_response()
 }
 
+/// `POST /v1/rocky/admins` with `demote`: demotes exactly `req.demote`
+/// first (which frees their admin places and ends their identities, their
+/// devices with them), then promotes `req.people`, or every
+/// candidate ([`promotions_and_demotions`]) that isn't in `req.demote`.
+async fn demote_then_promote(state: &AppState, req: AdminsBody) -> Response {
+    let named =
+        |list: &[String], p: &str| list.iter().any(|d| d.trim().eq_ignore_ascii_case(p.trim()));
+    if let Some(both) = req.people.iter().find(|p| named(&req.demote, p)) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("{both} is both to promote and to demote."),
+            "invalid",
+        );
+    }
+    let demotions = match state.client.revoke_admins(&req.demote, &req.root).await {
+        Ok(demotions) => demotions,
+        Err(err) => return promotion_error(err),
+    };
+    let people = if req.people.is_empty() {
+        let retired: Vec<String> = match state.client.retired_hosts().await {
+            Ok(r) => r.into_iter().map(|(_, node)| node).collect(),
+            Err(err) => return unavailable("retired hosts", err),
+        };
+        match state.client.members().await {
+            Ok(rocky_prism::Members::Listed(members)) => {
+                promotions_and_demotions(&members, &retired)
+                    .0
+                    .into_iter()
+                    .filter(|p| !named(&req.demote, p))
+                    .collect()
+            }
+            Ok(rocky_prism::Members::NotAdmin) => {
+                return error(
+                    StatusCode::FORBIDDEN,
+                    "This worker is not a Rocky admin; promote on an admin replica.",
+                    "not_admin",
+                );
+            }
+            Err(err) => return unavailable("rocky members", err),
+        }
+    } else {
+        req.people
+    };
+    let promotions = match state.client.make_admins(&people, &req.root).await {
+        Ok(promotions) => promotions,
+        Err(err) => return promotion_error(err),
+    };
+    for p in demotions.iter().chain(&promotions) {
+        println!(
+            "prism-worker: rocky: admin standing of {}: {:?}",
+            p.person, p.outcome
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "promotions": promotions, "demotions": demotions, "unlinked": [] })),
+    )
+        .into_response()
+}
+
 fn promotion_error(err: rocky_prism::PrismError) -> Response {
     match err {
         rocky_prism::PrismError::InvalidInput(message) if message.contains("not a Rocky admin") => {
@@ -678,18 +820,60 @@ fn promotion_error(err: rocky_prism::PrismError) -> Response {
     }
 }
 
-/// `prism-worker make-admins <worker url> [person...]`: the root holder's
-/// one-shot (a Job like `deploy/jobs/rocky-make-admins.yaml`, or a shell
-/// with the root from sops). Reads the root key phrase from
-/// `PRISM_ROOT_FILE` and the admin token from `PRISM_EVENT_KEY(_FILE)`,
-/// asks the worker (an admin replica, on its internal port 8081) to promote
-/// `people`, or every live pod and host that isn't an admin yet (and to
-/// demote the gone ones), and prints the outcome. The root key is sent to
-/// that worker for the one call and never printed.
+/// `make-admins`' arguments after the worker URL: the persons to promote,
+/// and those after `--demote` (`--demote <person>` or `--demote=<person>`,
+/// repeated) to demote.
+pub fn make_admins_args(args: &[&str]) -> Result<(Vec<String>, Vec<String>), String> {
+    let (mut people, mut demote) = (Vec::new(), Vec::new());
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if *arg == "--demote" {
+            let person = args.next().ok_or("--demote needs a person")?;
+            demote.push((*person).to_owned());
+        } else if let Some(person) = arg.strip_prefix("--demote=") {
+            demote.push(person.to_owned());
+        } else if arg.starts_with("--") {
+            return Err(format!("make-admins: unknown option {arg}"));
+        } else {
+            people.push((*arg).to_owned());
+        }
+    }
+    Ok((people, demote))
+}
+
+/// The persons in `text` (as `PRISM_DEMOTE_FILE` holds them): separated by
+/// whitespace or commas, `#` starting a comment to the end of the line.
+pub fn persons_in(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| line.split('#').next().unwrap_or_default())
+        .flat_map(|line| line.split([',', ' ', '\t']))
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `prism-worker make-admins <worker url> [person...] [--demote <person>...]`:
+/// the root holder's one-shot (a Job like `deploy/jobs/rocky-make-admins.yaml`,
+/// or a shell with the root from sops). Reads the root key phrase from
+/// `PRISM_ROOT_FILE` and the admin token from `PRISM_EVENT_KEY(_FILE)`, and
+/// more persons to demote from `PRISM_DEMOTE_FILE` if that file exists. Asks
+/// the worker (an admin replica, on its internal port 8081) to promote
+/// `people`, or every live pod and host that isn't an admin yet, and to
+/// demote exactly `demote` first, or without it the gone ones, and prints
+/// the outcome. The root key is sent to that worker for the one call and
+/// never printed.
 pub async fn make_admins_command(
     worker: &str,
-    people: &[&str],
+    people: &[String],
+    demote: &[String],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut demote = demote.to_vec();
+    if let Ok(path) = std::env::var("PRISM_DEMOTE_FILE")
+        && std::path::Path::new(&path).exists()
+    {
+        demote.extend(persons_in(&std::fs::read_to_string(&path)?));
+    }
     let root = crate::auth::secret("PRISM_ROOT")
         .ok_or("PRISM_ROOT_FILE must name the file with the root key phrase (prism-root.key)")?;
     rocky_prism::parse_root_key(&root)?;
@@ -703,7 +887,7 @@ pub async fn make_admins_command(
     let resp = http
         .post(&url)
         .bearer_auth(token)
-        .json(&json!({ "root": root, "people": people }))
+        .json(&json!({ "root": root, "people": people, "demote": demote }))
         .send()
         .await?;
     let status = resp.status();
@@ -1533,6 +1717,242 @@ mod tests {
             !done.to_string().contains(root.trim()),
             "the root key is never answered"
         );
+    }
+
+    async fn loopback() -> rocky_sdk::Network {
+        let attachment = rocky_tcp::Options::new(([127, 0, 0, 1], 0).into())
+            .start()
+            .await
+            .expect("rocky-tcp on loopback");
+        rocky_sdk::Network::Borrowed(attachment.transport())
+    }
+
+    async fn members_of(client: &PrismClient) -> Vec<rocky_prism::RockyMember> {
+        match client.members().await.expect("members") {
+            rocky_prism::Members::Listed(members) => members,
+            rocky_prism::Members::NotAdmin => panic!("not an admin"),
+        }
+    }
+
+    async fn wait_until<F, Fut>(what: &str, mut done: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !done().await {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Review 2, finding 4: a pod that joined again (a new replica file)
+    /// is a new person under its old label, and its old device stays linked
+    /// until it is unlinked. `make-admins` with `demote` demotes exactly the
+    /// old person first and promotes the new one, never the old one; ending
+    /// the old admin ends its device with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn make_admins_demotes_a_rejoined_pods_old_person_and_promotes_the_new_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pod0 = Arc::new(
+            PrismClient::open_or_create(
+                dir.path().join("pod0").display().to_string(),
+                Some(loopback().await),
+            )
+            .await
+            .expect("pod 0"),
+        );
+        let root = std::fs::read_to_string(dir.path().join("pod0").join("prism-root.key"))
+            .expect("root key");
+        let contact = pod0.contact().await.expect("contact");
+        let join = |name: &'static str| {
+            let (pod0, contact, dir) = (Arc::clone(&pod0), contact.clone(), dir.path().join(name));
+            async move {
+                let invitation = pod0.invite(Some("prism-worker-1")).await.expect("invite");
+                let (client, _) = PrismClient::open_invited_with_peers(
+                    dir.display().to_string(),
+                    invitation,
+                    Some(loopback().await),
+                    vec![contact],
+                )
+                .await
+                .expect("join");
+                let person = client.admin_status().await.expect("status").person;
+                wait_until("pod 0 lists the joiner", || async {
+                    members_of(&pod0).await.iter().any(|m| m.person == person)
+                })
+                .await;
+                (client, person)
+            }
+        };
+        let (old, old_person) = join("old").await;
+        // A non-admin old person: plain promotion would pick it up next to
+        // its replacement, and Rocky can unlink its device only while it is
+        // no admin.
+        let old_node = old.node().await.expect("node");
+        // `joined` counts seconds: the new person joins in a later one.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let (new, new_person) = join("new").await;
+
+        let state = AppState::new(Arc::clone(&pod0), Some(KEY.to_vec()))
+            .with_config(Arc::new(Config::parse("{}").expect("config")))
+            .with_secrets(Arc::new(|_: &str| None));
+        let app = crate::publications::edge_router(state);
+        let token = admin_token(KEY).expect("token");
+
+        // The old person is superseded and no candidate; the new one is.
+        let (status, view) = call(&app, "GET", "/v1/rocky/admins", &token, json!(null)).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert_eq!(view["superseded"], json!([old_person]));
+        assert_eq!(view["pending"], json!([new_person]));
+
+        // A person both to promote and to demote is refused.
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/rocky/admins",
+            &token,
+            json!({"root": root, "people": [new_person], "demote": [new_person]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Promote the old one first, as the v72 rollout did, so the
+        // demotion has an admin to end.
+        let (status, done) = call(
+            &app,
+            "POST",
+            "/v1/rocky/admins",
+            &token,
+            json!({"root": root, "people": [old_person]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(done["promotions"][0]["outcome"], "promoted");
+        // Without `demote`, make-admins doesn't see it as stale: its device
+        // is still linked.
+        let (_, view) = call(&app, "GET", "/v1/rocky/admins", &token, json!(null)).await;
+        assert_eq!(view["stale"], json!([]));
+
+        let (status, done) = call(
+            &app,
+            "POST",
+            "/v1/rocky/admins",
+            &token,
+            json!({"root": root, "demote": [old_person]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(
+            done["demotions"],
+            json!([{"person": old_person, "outcome": "demoted"}])
+        );
+        assert_eq!(
+            done["promotions"],
+            json!([{"person": new_person, "outcome": "promoted"}])
+        );
+        let members = members_of(&pod0).await;
+        assert!(members.iter().any(|m| m.person == new_person && m.admin));
+        assert!(!members.iter().any(|m| m.person == old_person && m.admin));
+        // Ending an admin ends its identity, devices and all, once the
+        // revocation lands: no member holds the old device any more, so
+        // there is nothing left to unlink (and Rocky refuses to unlink a
+        // former admin's device by itself).
+        wait_until("the demoted old person and its device are gone", || async {
+            !members_of(&pod0)
+                .await
+                .iter()
+                .any(|m| m.person == old_person || m.devices.iter().any(|d| d.node == old_node))
+        })
+        .await;
+        // Running it again changes nothing.
+        let (status, done) = call(
+            &app,
+            "POST",
+            "/v1/rocky/admins",
+            &token,
+            json!({"root": root, "demote": [old_person]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_ne!(done["demotions"][0]["outcome"], "demoted", "{done}");
+        assert!(
+            !done["promotions"]
+                .as_array()
+                .expect("promotions")
+                .iter()
+                .any(|p| p["outcome"] == "promoted"),
+            "{done}"
+        );
+
+        for client in [old, new] {
+            client.close().await.expect("close");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_sync_route_needs_the_admin_token_and_a_peer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (app, _client) = app(dir.path(), "{}").await;
+        let (status, _) = call(&app, "GET", "/v1/rocky/sync", "", json!(null)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let token = admin_token(KEY).expect("token");
+        let (status, _) = call(&app, "GET", "/v1/rocky/sync", &token, json!(null)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn make_admins_takes_the_persons_to_demote() {
+        assert_eq!(
+            super::make_admins_args(&["a", "--demote", "b", "--demote=c", "d"]),
+            Ok((
+                vec!["a".to_string(), "d".into()],
+                vec!["b".to_string(), "c".into()]
+            ))
+        );
+        assert!(super::make_admins_args(&["--demote"]).is_err());
+        assert!(super::make_admins_args(&["--promote=x"]).is_err());
+        assert_eq!(
+            super::persons_in("# pods 1 and 2\naa bb, cc  # host\n\n dd\n"),
+            ["aa", "bb", "cc", "dd"]
+        );
+    }
+
+    #[test]
+    fn a_member_that_joined_again_under_its_label_is_superseded() {
+        let member =
+            |person: &str, label: &str, admin: bool, joined: i64| rocky_prism::RockyMember {
+                person: person.into(),
+                label: Some(label.into()),
+                admin,
+                owner: false,
+                joined,
+                devices: vec![rocky_prism::RockyMemberDevice {
+                    node: format!("{person}-node"),
+                    label: None,
+                    linked: joined,
+                    last_seen: None,
+                    this_device: false,
+                }],
+            };
+        let members = [
+            // Pod 1 joined again: its old person is no admin (never
+            // promoted), the new one waits.
+            member("old1", "prism-worker-1", false, 100),
+            member("new1", "prism-worker-1", false, 200),
+            // Pod 2 joined again: its old person is an admin.
+            member("old2", "prism-worker-2", true, 100),
+            member("new2", "prism-worker-2", false, 200),
+            // A host that never joined again, and the phone, which
+            // ADMIN_LABEL_PREFIXES doesn't name.
+            member("mb", "prism-host-david-mb", true, 100),
+            member("p1", "david-pixel", false, 100),
+            member("p2", "david-pixel", false, 200),
+        ];
+        assert_eq!(super::superseded(&members), ["old1", "old2"]);
+        assert_eq!(super::admin_candidates(&members), ["new1", "new2"]);
+        // Its device is linked, so it is no stale admin: only `demote` ends it.
+        assert!(super::stale_admins(&members).is_empty());
     }
 
     #[test]

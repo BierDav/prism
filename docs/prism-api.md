@@ -970,14 +970,17 @@ port (8081) only, never through prism.quickme.at, to the admin token
 prism.quickme.at"). The root key in the body is the real gate:
 
 - `GET /v1/rocky/admins` → `{self: {person, node, admin, owner}, pending,
-  stale}`: whether this worker is a Rocky admin, the persons (hex) of the
+  stale, superseded}`: whether this worker is a Rocky admin, the persons (hex) of the
   live worker pods (`prism-worker-*`) and `prism host`s (`prism-host-*`)
-  that aren't admins yet, and of the gone ones (no live device) that still
-  are. Both are `null` on a worker that can't list the members.
-- `POST /v1/rocky/admins` `{root, people?}` → `{promotions, demotions}`,
-  each `[{person, outcome, error?}]`: makes `people`, or without them every
-  pending member, Rocky admins, and then demotes every stale one, signed
-  with the database's root key phrase `root`. `outcome` is `promoted`,
+  that aren't admins yet, of the gone ones (no live device) that still
+  are, and (`superseded`) of those a later member with the same label
+  replaced. All are `null` on a worker that can't list the members.
+- `POST /v1/rocky/admins` `{root, people?, demote?}` → `{promotions,
+  demotions}`, each `[{person, outcome, error?}]`: makes `people`, or
+  without them every pending member, Rocky admins, and then demotes every
+  stale one, signed with the database's root key phrase `root`. With
+  `demote`, it demotes exactly those persons first and then promotes
+  `people` or every pending member not among them, and demotes no one else. `outcome` is `promoted`,
   `alreadyAdmin`, `demoted`, `notAdmin`, `unknownPerson` or `refused` (with
   Rocky's `error`). `400 invalid` when `root` is not a root key phrase; `403
   not_admin` on a worker that isn't an admin. The root key is used for this

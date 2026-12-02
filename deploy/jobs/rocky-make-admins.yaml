@@ -5,30 +5,44 @@
 # Argo CD never runs it; apply it by hand after a pod or a dev host joins.
 # Running it again changes nothing for those already promoted.
 #
+# A pod or host that joined again (a new replica file) is a new person
+# under its old label, and its old device stays linked until it is
+# unlinked, so the Job doesn't see the old person as gone (it never promotes
+# it either). Name those old persons in the Secret's optional `demote` file
+# (persons, hex, separated by spaces, commas or lines; `#` comments): the
+# Job demotes exactly them first, then promotes the others, and demotes no
+# one else. Demoting ends their Rocky identities, their devices with them,
+# so those need no unlink (POST /v1/rocky/unlink refuses a former admin's
+# device).
+#
 # It reads the database's root key phrase (the prism-root.key of the
 # replica that created the database) from the short-lived Secret
 # prism-rocky-root and passes it, inside the cluster only, to an admin
 # replica's internal port 8081 (no ingress reaches it) for one call:
-# POST /v1/rocky/admins. Any admin replica works; the one that created the
-# database is an admin from the start, so the Job names that pod. It lends
+# POST /v1/rocky/admins. Any admin replica works; pod 0 holds the owner's
+# device, an admin from the start, so the Job names that pod. It lends
 # the key to Rocky for that call and never stores, logs or answers it. The
 # Job's log lists each person and its outcome, never the root.
 #
 # A host the leader forgot (gone for a week) is marked retired; this Job
-# demotes it, which ends its Rocky identity and devices, so it frees its
-# admin place and stops being a peer.
+# demotes it (unless `demote` is given), which ends its Rocky identity and
+# devices, so it frees its admin place and stops being a peer.
 #
 # The Secret is owned by the Job, so Kubernetes deletes both
 # ttlSecondsAfterFinished after the Job ends, whether it succeeded or not.
-# The image digest is filled in at rollout (the workers' digest from
-# deploy/kustomization.yaml):
+# A finished Job of the same name starts nothing when applied again: delete
+# it (and with it its Secret) first. The image digest is filled in at
+# rollout (the workers' digest from deploy/kustomization.yaml):
 #
+#   kubectl -n monitoring delete job prism-rocky-make-admins --ignore-not-found \
+#     --cascade=foreground --wait
 #   digest=$(yq '.images[0].digest' deploy/kustomization.yaml)
 #   sed "s/sha256:REPLACE_WITH_WORKER_DIGEST/$digest/" deploy/jobs/rocky-make-admins.yaml \
 #     | kubectl apply -f -
 #   uid=$(kubectl -n monitoring get job prism-rocky-make-admins -o jsonpath='{.metadata.uid}')
 #   kubectl -n monitoring create secret generic prism-rocky-root \
-#     --from-file=root=/path/to/prism-root.key --dry-run=client -o json \
+#     --from-file=root=/path/to/prism-root.key [--from-file=demote=/path/to/demote.txt] \
+#     --dry-run=client -o json \
 #     | jq --arg uid "$uid" '.metadata.ownerReferences = [{"apiVersion": "batch/v1",
 #         "kind": "Job", "name": "prism-rocky-make-admins", "uid": $uid}]' \
 #     | kubectl apply -f -
@@ -66,11 +80,14 @@ spec:
           image: ghcr.io/bierdav/prism-worker@sha256:REPLACE_WITH_WORKER_DIGEST
           args:
             - make-admins
-            # An admin replica: the one that created the database.
+            # An admin replica: pod 0, the owner's device.
             - http://prism-worker-0.prism-worker.monitoring.svc.cluster.local.:8081
           env:
             - name: PRISM_ROOT_FILE
               value: /secrets/root/root
+            # Optional: the persons to demote first and exactly.
+            - name: PRISM_DEMOTE_FILE
+              value: /secrets/root/demote
             # The admin token derives from the event key, as for `prism` in
             # a worker pod.
             - name: PRISM_EVENT_KEY_FILE
