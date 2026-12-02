@@ -146,8 +146,81 @@ pub async fn launch_again(
         record.attempt + 1,
         record.place()
     );
-    t3.launch_recorded(client, Some(record), record.next_attempt(runner, now), now)
+    launch_again_from(client, t3, record, record, runner, now).await
+}
+
+/// [`launch_again`] of `from`, the record as read (`read`) with what it
+/// lacked filled in ([`again_with`]): the compare-and-set is against the
+/// record as read.
+pub async fn launch_again_from(
+    client: &PrismClient,
+    t3: &T3Hub,
+    read: &LaunchRecord,
+    from: &LaunchRecord,
+    runner: &str,
+    now: i64,
+) -> Result<(Launch, LaunchRecord), LaunchError> {
+    t3.launch_recorded(client, Some(read), from.next_attempt(runner, now), now)
         .await
+}
+
+/// The device whose older app held a request (`device:<name>`), when
+/// `claimed_by` is such a claim. This version's apps never launch; older
+/// ones launched without the marker a launch is looked for by
+/// ([`T3Hub::find_earlier`]), so not finding their thread proves nothing.
+pub fn device_claim(claimed_by: Option<&str>) -> Option<&str> {
+    claimed_by?.strip_prefix(rocky_prism::DEVICE_CLAIM_PREFIX)
+}
+
+/// The first attempt `first` (planned, not sent) of a request an older
+/// app on `device` held: recorded and left to the owner
+/// ([`PrismClient::ask_before_launch`]), never launched unasked. Always a
+/// [`LaunchError::Pending`]: the request waits for the answer.
+pub async fn ask_before_launch(
+    client: &PrismClient,
+    first: &LaunchRecord,
+    device: &str,
+    now: i64,
+) -> LaunchError {
+    match client.ask_before_launch(first, device, now).await {
+        Ok(Advance::Done(_)) => {
+            eprintln!(
+                "prism-worker: {} {} was held by an older app on {device}, which may have launched it unmarked; asking the owner",
+                first.table, first.request_id
+            );
+            LaunchError::Pending(format!(
+                "asked the owner whether to launch {}: {device}'s older app may have",
+                first.request_id
+            ))
+        }
+        Ok(Advance::Lost(_)) => LaunchError::Pending(format!(
+            "launch {} changed since it was read; reading it again",
+            first.request_id
+        )),
+        Err(err) => LaunchError::Pending(format!("recording the launch failed: {err}")),
+    }
+}
+
+/// The next attempt of `record` ([`Prior::Again`]), with `planned`'s
+/// launch arguments when `record` keeps none: a record round 2 of P10
+/// step 6 wrote. Its route, when it names one, stays.
+pub fn again_with(record: &LaunchRecord, planned: LaunchRecord) -> LaunchRecord {
+    let mut out = record.clone();
+    out.args = planned.args;
+    if out.client.is_empty() {
+        out.machine = planned.machine;
+        out.client = planned.client;
+        out.environment_id = planned.environment_id;
+        out.host = planned.host;
+        out.project_id = planned.project_id;
+    }
+    if out.title.is_empty() {
+        out.title = planned.title;
+    }
+    if out.key.is_empty() {
+        out.key = planned.key;
+    }
+    out
 }
 
 /// The first retry of a pending request after this long, doubling up to

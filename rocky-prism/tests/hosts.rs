@@ -676,3 +676,105 @@ fn aliases_must_be_the_configs_and_never_the_workers_targets() {
         assert!(rocky_prism::alias_refusal(bad, &known).is_some(), "{bad}");
     }
 }
+
+/// Round-3 finding 2: `prism host drain` stops a host saying it runs fixes
+/// (and launches) while it still scans its T3. A fresh fix is then written
+/// for the leader, not pre-claimed for the draining host, and no `auto`
+/// agent's launch is handed to it.
+#[tokio::test]
+async fn a_draining_host_is_handed_no_new_fix() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let attachment = loopback().await;
+    let client = PrismClient::open_or_create(
+        dir.path().display().to_string(),
+        Some(Network::Borrowed(attachment.transport())),
+    )
+    .await
+    .expect("open");
+    let host = HostEntry {
+        machine: "david-mb".into(),
+        contact: client.contact().await.expect("contact"),
+        health: "http://100.64.0.8:7412/health".into(),
+        registered_at: NOW,
+        runs_requests: true,
+        ..HostEntry::default()
+    };
+    client.register_host(&host, NOW).await.expect("register");
+    client
+        .set_setting(
+            "t3.config",
+            r#"{"cluster_machine": "david-server", "machines": {"david-mb": {}}}"#,
+            NOW,
+        )
+        .await
+        .expect("config");
+    let firing = serde_json::json!({"status": "firing", "alerts": [{
+        "labels": {"alertname": "DiskFull", "severity": "critical", "machine": "david-mb"},
+        "annotations": {"summary": "DiskFull fired"},
+        "startsAt": "2026-11-21T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+    }]});
+    client
+        .record_alert_webhook(firing.to_string().as_bytes(), NOW)
+        .await
+        .expect("fire");
+    let alert = client
+        .list_alerts(rocky_prism::AlertFilter::Open)
+        .await
+        .expect("alerts")[0]
+        .key
+        .clone();
+    let fix = |id: &str| rocky_prism::AlertActionRequest {
+        request_id: id.into(),
+        alert: alert.clone(),
+        kind: "fix".into(),
+        instruction: String::new(),
+        requested_by: "david-phone".into(),
+    };
+    client.note_host_probe("david-mb", rocky_prism::Probe::Answered, NOW);
+
+    // Draining: it scans its T3 and runs questions, not fixes or launches.
+    client.note_host_scans(
+        "david-mb",
+        &[
+            rocky_prism::SCAN_T3.into(),
+            rocky_prism::RUNS_QUESTIONS.into(),
+        ],
+    );
+    assert!(client.host_serves(&host, rocky_prism::SCAN_T3, NOW));
+    assert!(!client.host_runs_fixes(&host, NOW));
+    assert!(!client.host_runs_launches(&host, NOW));
+    let row = client
+        .alert_by_key(&alert)
+        .await
+        .expect("get")
+        .expect("alert");
+    assert_eq!(
+        client.alert_action_host(&row, NOW).await.expect("host"),
+        None
+    );
+    let written = client
+        .request_alert_action(fix("f1"), NOW)
+        .await
+        .expect("fix");
+    assert_eq!(written.claimed_by, None, "left to the leader");
+
+    // Drained and back to running everything: fixes go to it again.
+    client.note_host_scans(
+        "david-mb",
+        &[
+            rocky_prism::SCAN_T3.into(),
+            rocky_prism::RUNS_FIXES.into(),
+            rocky_prism::RUNS_LAUNCHES.into(),
+        ],
+    );
+    assert!(client.host_runs_fixes(&host, NOW));
+    assert!(client.host_runs_launches(&host, NOW));
+    let written = client
+        .request_alert_action(fix("f2"), NOW)
+        .await
+        .expect("fix");
+    assert_eq!(written.claimed_by, Some(host_claim("david-mb")));
+    client.close().await.expect("close");
+    attachment.close().await;
+}

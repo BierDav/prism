@@ -66,9 +66,11 @@ A device never claims a request as `device:<name>` and never calls T3 to
 launch, answer or approve anything. A `device:` claim an older app wrote is
 claimed again by the leader (or a host it routes it to) once it is older
 than the claim timeout (5 minutes), like any stale claim; the runner reads
-the request's launch record first (docs/worker.md, "Launch records"), so a
-thread the older app may have started is looked for rather than started
-again.
+the request's launch record first (docs/worker.md, "Launch records"). An
+older app launched without the marker a thread is looked for by, so the
+runner never launches such a request unasked: it records the attempt as
+`uncertain` and asks the owner whether to launch it, as for a launch whose
+outcome is unknown.
 
 New alerts and approvals still reach the devices through the workers, who
 watch every T3 for approvals with their own sessions and push them.

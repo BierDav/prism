@@ -247,7 +247,17 @@ impl Pusher {
                     );
                     false
                 }
-                _ => token.is_some() && still_current(client, n, now).await?,
+                _ => {
+                    let current = still_current(client, n, now).await?;
+                    // Without PRISM_PUSH_TOKEN nothing is posted. An open
+                    // question of the owner's (Prism's "launch again?"
+                    // among them) keeps its row: the request waits on
+                    // the answer, and restoring the token posts it.
+                    if token.is_none() && current && asks_owner(n) {
+                        continue;
+                    }
+                    token.is_some() && current
+                }
             };
             if post && let Some(token) = token.as_deref() {
                 if let Err(err) = self.publish(token, n).await {
@@ -645,6 +655,73 @@ mod tests {
             .deliver_pending(&client, end + PENDING_PUSH_RETRY_MAX_SECS)
             .await
             .expect("deliver");
+        assert_eq!(ntfy.posts(), vec!["Launch again?".to_string()]);
+        assert!(pending_keys(&client).await.is_empty());
+        client.close().await.expect("close");
+    }
+
+    /// Round-3 finding 6: without PRISM_PUSH_TOKEN the leader posts
+    /// nothing, but an open "launch again?" question's push stays pending
+    /// (the request waits on the answer); restoring the token posts it.
+    /// Other pushes settle unposted, as before.
+    #[tokio::test]
+    async fn an_open_questions_push_waits_for_the_push_token() {
+        use rocky_prism::{Advance, LaunchRecord, LaunchState};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .expect("open");
+        let ntfy = Ntfy::start().await;
+        let has_token = Arc::new(AtomicBool::new(false));
+        let token = Arc::clone(&has_token);
+        let secrets: Secrets = Arc::new(move |name: &str| {
+            (name == "PRISM_PUSH_TOKEN" && token.load(SeqCst)).then(|| "push".to_string())
+        });
+        let pusher = Pusher::new(&ntfy.url, "prism-test", secrets);
+        let start = 1_800_000_000;
+        let record = LaunchRecord {
+            table: "agent_requests".into(),
+            request_id: "r1".into(),
+            state: LaunchState::Started,
+            host: "david-tp".into(),
+            title: "clean up".into(),
+            started_at: start,
+            attempt: 1,
+            ..LaunchRecord::default()
+        };
+        let Advance::Done(started) = client
+            .advance_launch(None, &record, start)
+            .await
+            .expect("start")
+        else {
+            panic!("start");
+        };
+        assert!(matches!(
+            client.ask_relaunch(&started, start).await.expect("ask"),
+            Advance::Done(_)
+        ));
+        client
+            .queue_push(&event("agent.finished:a", "dropped", start), start)
+            .await
+            .expect("queue");
+        let question = format!("agent.question:{}", started.question_id());
+        for t in [start, start + 60, start + 3600] {
+            assert_eq!(
+                pusher.deliver_pending(&client, t).await.expect("deliver"),
+                0
+            );
+        }
+        assert_eq!(pending_keys(&client).await, vec![question]);
+        assert!(ntfy.posts().is_empty());
+        has_token.store(true, SeqCst);
+        assert_eq!(
+            pusher
+                .deliver_pending(&client, start + 3700)
+                .await
+                .expect("deliver"),
+            1
+        );
         assert_eq!(ntfy.posts(), vec!["Launch again?".to_string()]);
         assert!(pending_keys(&client).await.is_empty());
         client.close().await.expect("close");

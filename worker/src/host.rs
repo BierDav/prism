@@ -1839,8 +1839,10 @@ pub struct HealthAnswer {
     /// (which says nothing) can't run ([`lead_hosts`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<String>,
-    /// Whether it leads the mesh now ([`crate::mesh::Answer::leading`]).
-    #[serde(default)]
+    /// Whether it leads the mesh now ([`crate::mesh::Answer::leading`]);
+    /// left out while it doesn't, so a host outside the election answers
+    /// as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leading: bool,
 }
 
@@ -3420,7 +3422,11 @@ mod tests {
             )
             .await
             .expect("config");
-        let scans = [rocky_prism::SCAN_T3.to_string()];
+        // What a current host's /health says: it scans its T3 and runs fixes.
+        let scans = [
+            rocky_prism::SCAN_T3.to_string(),
+            rocky_prism::RUNS_FIXES.to_string(),
+        ];
         // david-mb, the first runner, answered once, then failed for 2 min.
         client.note_host_probe("david-mb", true, now - 600);
         client.note_host_scans("david-mb", &scans);

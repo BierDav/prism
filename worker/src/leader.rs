@@ -499,10 +499,11 @@ impl LeaderWork {
                     // Back to the host that started it, if it runs fixes
                     // again; else the leader looks for it itself.
                     Some(r) => match r.runner.strip_prefix(rocky_prism::HOST_CLAIM_PREFIX) {
-                        Some(machine) => self.client.host_for_target(machine).await?.filter(|h| {
-                            self.client.host_serves(h, rocky_prism::SCAN_T3, now)
-                                && self.client.host_scans(&h.machine, rocky_prism::RUNS_FIXES)
-                        }),
+                        Some(machine) => self
+                            .client
+                            .host_for_target(machine)
+                            .await?
+                            .filter(|h| self.client.host_runs_fixes(h, now)),
                         None => None,
                     },
                 };
@@ -828,26 +829,32 @@ pub async fn run_alert_action(
         Ok(None) => return Ok(failed("The alert is gone.".into())),
         Err(err) => return Ok(failed(storage_failure(err))),
     };
-    if let Err(err) = check_action(&row, &req.kind, &req.instruction) {
-        return Ok(failed(err.to_string()));
-    }
-    if req.kind != ACTION_FIX {
-        return Ok(failed(rocky_prism::unknown_action(&req.kind)));
-    }
     let Some(_launching) =
         client.launch_guard(rocky_prism::RequestTable::AlertActions, &req.request_id)
     else {
         return Err("another runner of this process launches it".into());
     };
-    let launched = match crate::launches::prior(
+    // The launch record comes before the alert's checks: a fix that has
+    // launched its thread, or may have, is recorded or waited for however
+    // the alert went on (resolved meanwhile, say), never discarded with an
+    // error. Only a launch still to send checks the alert.
+    let prior = crate::launches::prior(
         client,
         t3,
         rocky_prism::RequestTable::AlertActions,
         &req.request_id,
         clock(),
     )
-    .await?
-    {
+    .await?;
+    if matches!(prior, Prior::Fresh | Prior::Again(_)) {
+        if let Err(err) = check_action(&row, &req.kind, &req.instruction) {
+            return Ok(failed(err.to_string()));
+        }
+        if req.kind != ACTION_FIX {
+            return Ok(failed(rocky_prism::unknown_action(&req.kind)));
+        }
+    }
+    let launched = match prior {
         Prior::Wait(why) => return Err(why),
         Prior::Abandoned(record) => {
             return Ok(failed(crate::launches::declined_error(&record)));
@@ -855,45 +862,62 @@ pub async fn run_alert_action(
         Prior::Launched(launch, r) => Ok((launch, r)),
         // The owner said to launch again, or it never reached T3: the
         // recorded route and arguments, never resolved again.
-        Prior::Again(record) => {
+        Prior::Again(record) if !record.args.is_null() => {
             crate::launches::launch_again(client, t3, &record, runner, clock()).await
+        }
+        // Round 2 of P10 step 6 recorded no launch arguments: they are
+        // planned again, and sent as the record's next attempt.
+        Prior::Again(record) => {
+            let profile = match client.alert_fix_profile().await {
+                Ok(p) => p,
+                Err(err) => return Ok(failed(storage_failure(err))),
+            };
+            match plan_fix_attempt(t3, &row, req, runner, &profile, clock()).await {
+                Ok(planned) => {
+                    let from = crate::launches::again_with(&record, planned);
+                    crate::launches::launch_again_from(client, t3, &record, &from, runner, clock())
+                        .await
+                }
+                Err(err) => Err(err),
+            }
         }
         Prior::Fresh => {
             let profile = match client.alert_fix_profile().await {
                 Ok(p) => p,
                 Err(err) => return Ok(failed(storage_failure(err))),
             };
-            match t3
-                .plan_fix(
-                    &row,
-                    &req.instruction,
-                    &req.requested_by,
-                    &req.request_id,
-                    &profile,
-                )
-                .await
-            {
+            match plan_fix_attempt(t3, &row, req, runner, &profile, clock()).await {
                 Err(err) => Err(err),
-                Ok(mut first) => {
-                    first.table = "alert_actions".into();
-                    first.request_id = req.request_id.clone();
-                    first.runner = runner.to_string();
-                    first.started_at = clock();
+                Ok(first) => {
                     // Without a record, a runner that kept none (an older
-                    // binary) may have launched it: look first.
-                    match crate::t3::retry_since(
+                    // binary) may have launched it: look first. An older
+                    // app (a stale `device:` claim) launched without the
+                    // marker it is looked for by: the owner decides.
+                    let earlier = match crate::t3::retry_since(
                         req.requested_at,
                         req.claimed_by.as_deref(),
                         req.claimed_at,
                         runner,
                         clock(),
                     ) {
-                        Some(since) => match t3.find_earlier(&first, since).await {
-                            Ok(Some(launch)) => Ok((launch, first)),
-                            Ok(None) => t3.launch_recorded(client, None, first, clock()).await,
-                            Err(err) => Err(err),
-                        },
-                        None => t3.launch_recorded(client, None, first, clock()).await,
+                        Some(since) => t3.find_earlier(&first, since).await,
+                        None => Ok(None),
+                    };
+                    match earlier {
+                        Ok(Some(launch)) => Ok((launch, first)),
+                        Ok(None) => {
+                            match crate::launches::device_claim(req.claimed_by.as_deref()) {
+                                Some(device) => Err(crate::launches::ask_before_launch(
+                                    client,
+                                    &first,
+                                    device,
+                                    clock(),
+                                )
+                                .await),
+                                None => t3.launch_recorded(client, None, first, clock()).await,
+                            }
+                        }
+                        Err(err) => Err(err),
                     }
                 }
             }
@@ -919,6 +943,32 @@ pub async fn run_alert_action(
         }
         Err(err) => Err(err.to_string()),
     }
+}
+
+/// A fix's first attempt for `runner`, planned ([`T3Hub::plan_fix`]), not
+/// sent.
+async fn plan_fix_attempt(
+    t3: &T3Hub,
+    row: &rocky_prism::AlertRow,
+    req: &AlertActionView,
+    runner: &str,
+    profile: &str,
+    now: i64,
+) -> Result<rocky_prism::LaunchRecord, LaunchError> {
+    let mut first = t3
+        .plan_fix(
+            row,
+            &req.instruction,
+            &req.requested_by,
+            &req.request_id,
+            profile,
+        )
+        .await?;
+    first.table = "alert_actions".into();
+    first.request_id = req.request_id.clone();
+    first.runner = runner.to_string();
+    first.started_at = now;
+    Ok(first)
 }
 
 /// Records a fix's launched agent (unless it is there already), posts
@@ -1348,6 +1398,107 @@ mod tests {
                 .await
                 .expect("request");
         }
+    }
+
+    /// Round-3 finding 5: a fix whose thread started before its alert
+    /// resolved is recorded with that thread once its runner finds it, not
+    /// discarded because the alert is no longer open.
+    #[tokio::test]
+    async fn a_launched_fix_is_recorded_after_its_alert_resolves() {
+        let rig = rig().await;
+        let work = rig.work("prism-worker-0");
+        rig.fire("NodeNotReady").await;
+        work.tick().await.expect("tick");
+        rig.request("r1", "fix", "").await;
+        // The launch starts its thread, but its reply is lost.
+        rig.t3.lose_launch_reply.store(true, Ordering::SeqCst);
+        work.tick().await.expect("tick");
+        rig.t3.lose_launch_reply.store(false, Ordering::SeqCst);
+        assert_eq!(rig.t3.launch_calls(), 1);
+        let pending = rig
+            .client
+            .alert_action("r1")
+            .await
+            .expect("get")
+            .expect("r1");
+        assert_eq!(pending.done_at, None);
+        // Meanwhile the alert's rule recovers.
+        rig.recover("NodeNotReady").await;
+        rig.clock.fetch_add(60, Ordering::SeqCst);
+        work.tick().await.expect("tick");
+        assert!(
+            rig.client
+                .list_alerts(AlertFilter::Open)
+                .await
+                .expect("open")
+                .is_empty()
+        );
+        rig.clock.fetch_add(600, Ordering::SeqCst);
+        work.tick().await.expect("tick");
+        let done = rig
+            .client
+            .alert_action("r1")
+            .await
+            .expect("get")
+            .expect("r1");
+        assert!(done.done_at.is_some(), "the request ends");
+        assert!(done.error.is_empty(), "{}", done.error);
+        assert!(!done.thread_id.is_empty(), "with its thread");
+        assert_eq!(rig.t3.launch_calls(), 1);
+        assert!(
+            rig.client
+                .get_agent(&done.thread_id)
+                .await
+                .expect("get")
+                .is_some()
+        );
+    }
+
+    /// Round-3 finding 4: a fix planned on a machine whose T3 doesn't answer
+    /// the link lookup for a moment stays pending and runs once it does; it
+    /// never ends as the owner's error.
+    #[tokio::test]
+    async fn a_fix_whose_t3_link_lookup_fails_for_a_moment_stays_pending() {
+        let rig = rig().await;
+        let work = rig.work("prism-worker-0");
+        let body = json!({"status": "firing", "alerts": [{
+            "labels": {"alertname": "DiskFull", "severity": "critical", "machine": "david-server"},
+            "annotations": {"summary": "DiskFull fired"},
+            "startsAt": "2026-11-21T10:00:00Z",
+            "endsAt": "0001-01-01T00:00:00Z",
+        }]});
+        rig.client
+            .record_alert_webhook(body.to_string().as_bytes(), NOW)
+            .await
+            .expect("webhook");
+        work.tick().await.expect("tick");
+        rig.request("r1", "fix", "").await;
+        rig.t3.failing_tools.lock().expect("failing").insert(
+            "t3_environment_links".into(),
+            ("orchestration_error".into(), "busy".into()),
+        );
+        work.tick().await.expect("tick");
+        let pending = rig
+            .client
+            .alert_action("r1")
+            .await
+            .expect("get")
+            .expect("r1");
+        assert_eq!(pending.done_at, None, "{}", pending.error);
+        assert!(pending.error.is_empty(), "{}", pending.error);
+        assert_eq!(rig.t3.launch_calls(), 0);
+        rig.t3.failing_tools.lock().expect("failing").clear();
+        rig.clock.fetch_add(600, Ordering::SeqCst);
+        work.tick().await.expect("tick");
+        let done = rig
+            .client
+            .alert_action("r1")
+            .await
+            .expect("get")
+            .expect("r1");
+        assert!(done.done_at.is_some());
+        assert!(done.error.is_empty(), "{}", done.error);
+        assert_eq!(rig.t3.launch_calls(), 1);
     }
 
     #[tokio::test]

@@ -740,6 +740,22 @@ impl PrismClient {
             && (scan != SCAN_T3 || host.runs_requests)
     }
 
+    /// Whether a fix may be routed to `host` now: it serves its T3
+    /// ([`PrismClient::host_serves`] with [`SCAN_T3`]) and its last answer
+    /// says it runs fixes ([`RUNS_FIXES`]). A host that `prism host drain`
+    /// drains stops saying it runs fixes while it still scans its T3, so it
+    /// is handed no new fix.
+    pub fn host_runs_fixes(&self, host: &HostEntry, now: i64) -> bool {
+        self.host_serves(host, SCAN_T3, now) && self.host_scans(&host.machine, RUNS_FIXES)
+    }
+
+    /// Whether a new agent launch (an `auto` agent's selection) may be
+    /// handed to `host` now: it serves its T3 and says it runs launches
+    /// ([`RUNS_LAUNCHES`]), which a draining host stops saying.
+    pub fn host_runs_launches(&self, host: &HostEntry, now: i64) -> bool {
+        self.host_serves(host, SCAN_T3, now) && self.host_scans(&host.machine, RUNS_LAUNCHES)
+    }
+
     /// `machine`'s liveness as this process's probes found it.
     pub fn host_state(&self, machine: &str, now: i64) -> HostState {
         self.liveness
@@ -834,7 +850,8 @@ impl PrismClient {
 
     /// The host a fix runs on, as T3 picks it (the alert's `machine`, else
     /// `cluster_machine`; for a machine without T3 an `ssh_runners` host),
-    /// among the live hosts that scan their T3 themselves: for a machine
+    /// among the live hosts that scan their T3 themselves and run fixes
+    /// ([`PrismClient::host_runs_fixes`]: not a draining one): for a machine
     /// without T3 the first such runner. None leaves the fix to the leader.
     /// The shared writer needs only the public routing config.
     pub async fn alert_action_host(
@@ -846,7 +863,7 @@ impl PrismClient {
             .alert_action_candidates(row)
             .await?
             .into_iter()
-            .find(|h| self.host_serves(h, SCAN_T3, now)))
+            .find(|h| self.host_runs_fixes(h, now)))
     }
 
     /// The registered hosts a fix of `row` may run on, in the order they

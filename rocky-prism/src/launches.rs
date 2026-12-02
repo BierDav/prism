@@ -71,7 +71,9 @@ pub enum LaunchState {
     Uncertain,
     /// The owner said to launch again: the next attempt goes out.
     Relaunch,
-    /// The owner said not to launch again: the request ends.
+    /// The owner said not to launch again: the request ends. (`declined`
+    /// in a record round 2 of P10 step 6 wrote.)
+    #[serde(alias = "declined")]
     Abandoned,
     /// T3 answered with the thread (or it was found by its marker).
     Launched,
@@ -212,8 +214,25 @@ impl LaunchRecord {
         )
     }
 
-    fn same_step(&self, other: &LaunchRecord) -> bool {
-        self.attempt == other.attempt && self.state == other.state
+    /// Whether `other` is this very row: the same attempt and state, by the
+    /// same writer, with the same route, project, key and thread. The
+    /// winner among merged rows depends on the writer as well
+    /// ([`winner`]), so a writer that read another replica's row of the
+    /// same attempt and state has read a different record: its
+    /// compare-and-set must lose, never replace the route and project
+    /// that won.
+    fn same_record(&self, other: &LaunchRecord) -> bool {
+        self.attempt == other.attempt
+            && self.state == other.state
+            && self.writer == other.writer
+            && self.runner == other.runner
+            && self.machine == other.machine
+            && self.project_id == other.project_id
+            && self.client == other.client
+            && self.environment_id == other.environment_id
+            && self.host == other.host
+            && self.key == other.key
+            && self.thread_id == other.thread_id
     }
 }
 
@@ -228,6 +247,45 @@ pub fn winner(rows: impl IntoIterator<Item = LaunchRecord>) -> Option<LaunchReco
 fn request_prefix(table: RequestTable, request_id: &str) -> String {
     format!("{LAUNCH_PREFIX}{}.{request_id}#", table.name())
 }
+
+/// The one key round 2 of P10 step 6 kept a request's record under, before
+/// rows were kept per attempt, state and writer. Read still, so a thread
+/// that round launched is reused, never launched again.
+fn legacy_key(table: RequestTable, request_id: &str) -> String {
+    format!("{LAUNCH_PREFIX}{}.{request_id}", table.name())
+}
+
+/// The first attempt's `clientRequestId` of an agent request (its marker:
+/// `Prism request: <key>`).
+pub fn agent_request_key(requested_by: &str, request_id: &str) -> String {
+    format!(
+        "prism:agent:{}",
+        crate::sha256_hex(&format!("{requested_by}:{request_id}"))
+    )
+}
+
+/// The `clientRequestId` a launch had before launch records (a fix's is
+/// hashed again, [`fix_key`]).
+pub fn launch_key(kind: &str, device: &str, request_id: &str) -> String {
+    format!("prism:{kind}:{device}:{}", crate::sha256_hex(request_id))
+}
+
+/// The first attempt's `clientRequestId` of a fix.
+pub fn fix_key(instruction: &str, requested_by: &str, request_id: &str) -> String {
+    let kind = if instruction.is_empty() {
+        "investigate"
+    } else {
+        "instruct"
+    };
+    format!(
+        "prism:{}",
+        crate::sha256_hex(&launch_key(kind, requested_by, request_id))
+    )
+}
+
+/// The SQL that reads one request's record rows: this round's, and the
+/// legacy row ([`legacy_key`]).
+const ROWS_SQL: &str = "SELECT value FROM settings WHERE (key >= ? AND key < ?) OR key = ?";
 
 /// The rows of `prefix` (keys from `prefix` up to, not including, the same
 /// with its last `#` replaced by `$`, the next character).
@@ -253,10 +311,7 @@ async fn rows_tx(
 ) -> Result<Vec<LaunchRecord>, rocky_sdk::Error> {
     let (from, to) = prefix_range(&request_prefix(table, request_id));
     let mut rows = tx
-        .query(
-            "SELECT value FROM settings WHERE key >= ? AND key < ?",
-            params![from, to],
-        )
+        .query(ROWS_SQL, params![from, to, legacy_key(table, request_id)])
         .await?;
     let mut out = Vec::new();
     while let Some(r) = rows.next().await? {
@@ -267,7 +322,58 @@ async fn rows_tx(
             out.push(record);
         }
     }
+    drop(rows);
+    if out.iter().any(|r| r.key.is_empty()) {
+        let mut request = tx
+            .query(&request_sql(table), params![request_id.to_string()])
+            .await?;
+        let found = request.next().await?.map(|r| request_keys(&r));
+        drop(request);
+        fill_legacy_keys(&mut out, table, request_id, found.as_ref());
+    }
     Ok(out)
+}
+
+/// The request row fields a legacy record's key comes from.
+fn request_sql(table: RequestTable) -> String {
+    match table {
+        RequestTable::AlertActions => {
+            "SELECT requested_by, instruction FROM alert_actions WHERE request_id = ?".into()
+        }
+        _ => format!(
+            "SELECT requested_by, '' AS instruction FROM {} WHERE request_id = ?",
+            table.name()
+        ),
+    }
+}
+
+fn request_keys(row: &rocky_sdk::Row) -> (String, String) {
+    (
+        row.get::<String>("requested_by").unwrap_or_default(),
+        row.get::<String>("instruction").unwrap_or_default(),
+    )
+}
+
+/// A round-2 record kept no key: its launch's `clientRequestId` came from
+/// the request as the first attempt's does now ([`agent_request_key`],
+/// [`fix_key`]). Without the request, it stays empty (nothing is found by
+/// its marker, so the owner is asked).
+fn fill_legacy_keys(
+    rows: &mut [LaunchRecord],
+    table: RequestTable,
+    request_id: &str,
+    request: Option<&(String, String)>,
+) {
+    let Some((requested_by, instruction)) = request else {
+        return;
+    };
+    let key = match table {
+        RequestTable::AlertActions => fix_key(instruction, requested_by, request_id),
+        _ => agent_request_key(requested_by, request_id),
+    };
+    for r in rows.iter_mut().filter(|r| r.key.is_empty()) {
+        r.key = key.clone();
+    }
 }
 
 /// The owner's question a compare-and-set asks with it: its ID, payload and
@@ -365,10 +471,7 @@ impl PrismClient {
         let (from, to) = prefix_range(&request_prefix(table, request_id));
         let mut rows = self
             .db
-            .query(
-                "SELECT value FROM settings WHERE key >= ? AND key < ?",
-                params![from, to],
-            )
+            .query(ROWS_SQL, params![from, to, legacy_key(table, request_id)])
             .await
             .map_err(storage_err)?;
         let mut out = Vec::new();
@@ -379,6 +482,20 @@ impl PrismClient {
             {
                 out.push(record);
             }
+        }
+        drop(rows);
+        if out.iter().any(|r| r.key.is_empty()) {
+            let mut request = self
+                .db
+                .query(&request_sql(table), params![request_id.to_string()])
+                .await
+                .map_err(storage_err)?;
+            let found = request
+                .next()
+                .await
+                .map_err(storage_err)?
+                .map(|r| request_keys(&r));
+            fill_legacy_keys(&mut out, table, request_id, found.as_ref());
         }
         Ok(winner(out))
     }
@@ -434,7 +551,7 @@ impl PrismClient {
                 let current = winner(now_rows);
                 let same = match (&current, &read) {
                     (None, None) => true,
-                    (Some(c), Some(r)) => c.same_step(r),
+                    (Some(c), Some(r)) => c.same_record(r),
                     _ => false,
                 };
                 if !same {
@@ -491,7 +608,41 @@ impl PrismClient {
         started: &LaunchRecord,
         now: i64,
     ) -> Result<Advance, PrismError> {
-        let mut uncertain = started.clone();
+        self.ask_owner(
+            Some(started),
+            started,
+            "its launch never reported back and its thread wasn't found",
+            now,
+        )
+        .await
+    }
+
+    /// A request an older app held (a stale `device:` claim) and may have
+    /// launched without the marker its thread could be found by: its first
+    /// attempt (`first`, planned, not sent) is recorded
+    /// [`LaunchState::Uncertain`] and the owner is asked, as for an unknown
+    /// outcome, in one compare-and-set against no record. Nothing is
+    /// launched unasked.
+    pub async fn ask_before_launch(
+        &self,
+        first: &LaunchRecord,
+        device: &str,
+        now: i64,
+    ) -> Result<Advance, PrismError> {
+        let why = format!(
+            "{device} took it with an older app, which may have launched it without a mark Prism can find it by"
+        );
+        self.ask_owner(None, first, &why, now).await
+    }
+
+    async fn ask_owner(
+        &self,
+        read: Option<&LaunchRecord>,
+        attempt: &LaunchRecord,
+        why: &str,
+        now: i64,
+    ) -> Result<Advance, PrismError> {
+        let mut uncertain = attempt.clone();
         uncertain.state = LaunchState::Uncertain;
         let what = if uncertain.title.is_empty() {
             format!("Request {}", uncertain.request_id)
@@ -499,7 +650,7 @@ impl PrismClient {
             format!("{:?}", uncertain.title)
         };
         let text = format!(
-            "{what} may already be running on {}: its launch never reported back and its thread wasn't found. Launch again?",
+            "{what} may already be running on {}: {why}. Launch again?",
             uncertain.place()
         );
         let question_id = uncertain.question_id();
@@ -523,13 +674,8 @@ impl PrismClient {
             ..Notification::default()
         };
         let pending = self.pending_push_row(&n).await?;
-        self.advance_with(
-            Some(started),
-            &uncertain,
-            now,
-            Some((question_id, payload, pending)),
-        )
-        .await
+        self.advance_with(read, &uncertain, now, Some((question_id, payload, pending)))
+            .await
     }
 
     /// Applies the owner's answer to a "launch again?" question: if its
@@ -949,6 +1095,169 @@ mod tests {
                 .state,
             LaunchState::Relaunch
         );
+        client.close().await.expect("close");
+    }
+
+    /// Round-3 finding 3: winner selection orders by the writer too, so
+    /// the compare-and-set compares the whole row. Host A read its own
+    /// `Unsent` row; host B's `Unsent` row of the same attempt (another
+    /// route and project) merged in and wins. A's compare-and-set against
+    /// what it read loses, so B's route and project stay the request's.
+    #[tokio::test]
+    async fn a_stale_read_never_replaces_the_winning_route_and_project() {
+        let (_dir, client) = open().await;
+        let started = LaunchRecord {
+            started_at: 100,
+            client: "david-a".into(),
+            host: "david-a".into(),
+            project_id: "project-a".into(),
+            key: "prism:agent:k".into(),
+            ..record(LaunchState::Started, 1, "")
+        };
+        let Advance::Done(started) = client
+            .advance_launch(None, &started, 100)
+            .await
+            .expect("cas")
+        else {
+            panic!("start");
+        };
+        let mut unsent = started.clone();
+        unsent.state = LaunchState::Unsent;
+        let Advance::Done(a) = client
+            .advance_launch(Some(&started), &unsent, 101)
+            .await
+            .expect("cas")
+        else {
+            panic!("unsent");
+        };
+        // Host B's row of the same attempt and state, merged from its
+        // replica: its writer sorts after A's, so it wins.
+        let b = LaunchRecord {
+            client: "david-b".into(),
+            host: "david-b".into(),
+            project_id: "project-b".into(),
+            writer: format!("{}~", a.writer),
+            ..a.clone()
+        };
+        client
+            .set_setting(
+                &row_key(&b, RequestTable::AgentRequests),
+                &serde_json::to_string(&b).expect("json"),
+                102,
+            )
+            .await
+            .expect("merge");
+        let winning = client
+            .launch_record(RequestTable::AgentRequests, "r1")
+            .await
+            .expect("read")
+            .expect("some");
+        assert_eq!(winning.project_id, "project-b");
+        // A sends its next attempt from what it read: it loses.
+        match client
+            .advance_launch(Some(&a), &a.next_attempt("host:david-a", 103), 103)
+            .await
+            .expect("cas")
+        {
+            Advance::Lost(Some(now)) => assert_eq!(now, winning),
+            other => panic!("expected a lost compare-and-set, got {other:?}"),
+        }
+        let still = client
+            .launch_record(RequestTable::AgentRequests, "r1")
+            .await
+            .expect("read")
+            .expect("some");
+        assert_eq!(
+            (
+                still.attempt,
+                still.client.as_str(),
+                still.project_id.as_str()
+            ),
+            (1, "david-b", "project-b")
+        );
+        // Read again, the next attempt goes out on B's route.
+        assert!(matches!(
+            client
+                .advance_launch(Some(&still), &still.next_attempt("host:david-a", 104), 104)
+                .await
+                .expect("cas"),
+            Advance::Done(LaunchRecord { attempt: 2, .. })
+        ));
+        client.close().await.expect("close");
+    }
+
+    /// Round-3 finding 1: a record round 2 wrote under the request's one
+    /// key (`prism.launch.<table>.<id>`, no key, no arguments, `declined`)
+    /// is still read, its key derived from the request, so its thread is
+    /// reused, never launched again.
+    #[tokio::test]
+    async fn a_round_two_record_is_still_read() {
+        let (_dir, client) = open().await;
+        client
+            .request_agent("r1", "do", "david-mb", "x", "", "", "david-pixel", 90)
+            .await
+            .expect("request");
+        let legacy = serde_json::json!({
+            "table": "agent_requests",
+            "requestId": "r1",
+            "state": "launched",
+            "runner": "host:david-mb",
+            "machine": "david-mb",
+            "client": "david-mb",
+            "host": "david-mb",
+            "startedAt": 100,
+            "attempt": 1,
+            "threadId": "t-legacy",
+            "link": "t3-thread://v2/env/t-legacy",
+        });
+        client
+            .set_setting("prism.launch.agent_requests.r1", &legacy.to_string(), 100)
+            .await
+            .expect("legacy");
+        let read = client
+            .launch_record(RequestTable::AgentRequests, "r1")
+            .await
+            .expect("read")
+            .expect("the legacy record");
+        assert_eq!(read.state, LaunchState::Launched);
+        assert_eq!(read.thread_id, "t-legacy");
+        assert_eq!(read.key, agent_request_key("david-pixel", "r1"));
+        assert!(
+            !client
+                .launch_unsettled(RequestTable::AgentRequests, "r1")
+                .await
+                .expect("settled")
+        );
+        // A fix's: `declined` is the owner's no; the key is the fix's.
+        client
+            .set_setting(
+                "prism.launch.alert_actions.f1",
+                &serde_json::json!({
+                    "table": "alert_actions", "requestId": "f1", "state": "declined",
+                    "attempt": 1, "startedAt": 100,
+                })
+                .to_string(),
+                100,
+            )
+            .await
+            .expect("legacy fix");
+        let fix = client
+            .launch_record(RequestTable::AlertActions, "f1")
+            .await
+            .expect("read")
+            .expect("the legacy fix");
+        assert_eq!(fix.state, LaunchState::Abandoned);
+        // A compare-and-set from the legacy record, read as it is, wins.
+        let mut relaunched = read.clone();
+        relaunched.attempt = 2;
+        relaunched.state = LaunchState::Started;
+        assert!(matches!(
+            client
+                .advance_launch(Some(&read), &relaunched, 110)
+                .await
+                .expect("cas"),
+            Advance::Done(_)
+        ));
         client.close().await.expect("close");
     }
 }
