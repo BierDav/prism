@@ -216,6 +216,7 @@ pub struct RequestOutcome {
 /// The tables of device requests a [`RequestOutcome`] is read from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestTable {
+    AlertActions,
     ApprovalAnswers,
     QuestionAnswers,
     AgentRequests,
@@ -225,6 +226,7 @@ pub enum RequestTable {
 impl RequestTable {
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::AlertActions => "alert_actions",
             Self::ApprovalAnswers => "approval_answers",
             Self::QuestionAnswers => "question_answers",
             Self::AgentRequests => "agent_requests",
@@ -347,7 +349,7 @@ impl PrismClient {
             &format!(
                 "UPDATE {table} SET claimed_by = ?, claimed_at = ? \
                  WHERE request_id = ? AND done_at IS NULL \
-                 AND (claimed_by IS NULL OR claimed_by = ? OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%'))"
+                 AND (claimed_by IS NULL OR claimed_by = ? OR (claimed_at < ? AND claimed_by NOT LIKE 'host:%'))"
             ),
             params![worker, now, request_id, worker, stale_before],
         )
@@ -453,7 +455,7 @@ impl PrismClient {
         request_id: &str,
     ) -> Result<Option<RequestOutcome>, PrismError> {
         let thread = match table {
-            RequestTable::AgentRequests => "thread_id, link",
+            RequestTable::AgentRequests | RequestTable::AlertActions => "thread_id, link",
             _ => "'' AS thread_id, '' AS link",
         };
         let mut rows = self
@@ -810,6 +812,11 @@ impl PrismClient {
         if self.request_exists("approval_answers", request_id).await? {
             return Ok(());
         }
+        let claim = self
+            .approval_answer_host(approval_id, now)
+            .await?
+            .map(|h| crate::host_claim(&h.machine));
+        let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
         self.insert_one(
             "approval_answers",
             "INSERT INTO approval_answers (id, request_id, approval_id, message, signature, requested_by, requested_at, claimed_by, claimed_at, done_at, error)
@@ -821,8 +828,8 @@ impl PrismClient {
                 signature,
                 requested_by,
                 now,
-                SqlValue::Null,
-                SqlValue::Null,
+                claimed_by,
+                claimed_at,
                 SqlValue::Null,
             ],
         )
@@ -837,7 +844,7 @@ impl PrismClient {
     }
 
     /// [`PrismClient::claimable_approval_answers`], plus the rows `own` (a `host:` or `device:`
-    /// claim) claimed before `stale_before` and never finished: a runner
+    /// claim) unacknowledged or stale: a runner
     /// that crashed mid-answer retries its own claims after the claim
     /// timeout. Others' `host:` and `device:` claims stay theirs.
     pub async fn claimable_approval_answers_for(
@@ -849,9 +856,9 @@ impl PrismClient {
             .db
             .query(
                 "SELECT request_id, approval_id, message, signature, requested_by, requested_at, claimed_by, claimed_at, done_at, error
-                 FROM approval_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%') OR (claimed_at < ? AND claimed_by = ?))
+                 FROM approval_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'host:%') OR (claimed_by = ? AND (claimed_at <= requested_at OR claimed_at < ?)))
                  ORDER BY requested_at ASC",
-                params![stale_before, stale_before, own],
+                params![stale_before, own, stale_before],
             )
             .await
             .map_err(storage_err)?;
@@ -1002,7 +1009,24 @@ impl PrismClient {
             let item = Self::row_to_question(&r);
             seen.entry(item.question_id.clone()).or_insert(item);
         }
-        Ok(seen.into_values().collect())
+        drop(rows);
+        let mut out = Vec::with_capacity(seen.len());
+        for q in seen.into_values() {
+            if self.question_still_asks(&q).await? {
+                out.push(q);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether an open question still asks something: a "launch again?"
+    /// question whose attempt is no longer uncertain is stale (it merged in
+    /// open from a replica that hadn't seen the answer).
+    async fn question_still_asks(&self, q: &QuestionRow) -> Result<bool, PrismError> {
+        if q.client != crate::launches::PRISM_QUESTION_CLIENT {
+            return Ok(true);
+        }
+        self.relaunch_question_open(&q.question_id).await
     }
 
     pub async fn get_open_question(
@@ -1018,11 +1042,16 @@ impl PrismClient {
             )
             .await
             .map_err(storage_err)?;
-        Ok(rows
+        let Some(q) = rows
             .next()
             .await
             .map_err(storage_err)?
-            .map(|r| Self::row_to_question(&r)))
+            .map(|r| Self::row_to_question(&r))
+        else {
+            return Ok(None);
+        };
+        drop(rows);
+        Ok(self.question_still_asks(&q).await?.then_some(q))
     }
 
     pub async fn close_question(
@@ -1052,6 +1081,11 @@ impl PrismClient {
         if self.request_exists("question_answers", request_id).await? {
             return Ok(());
         }
+        let claim = self
+            .question_answer_host(question_id, now)
+            .await?
+            .map(|h| crate::host_claim(&h.machine));
+        let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
         self.insert_one(
             "question_answers",
             "INSERT INTO question_answers (id, request_id, question_id, answers_json, requested_by, requested_at, claimed_by, claimed_at, done_at, error)
@@ -1062,8 +1096,8 @@ impl PrismClient {
                 answers_json,
                 requested_by,
                 now,
-                SqlValue::Null,
-                SqlValue::Null,
+                claimed_by,
+                claimed_at,
                 SqlValue::Null,
             ],
         )
@@ -1078,7 +1112,7 @@ impl PrismClient {
     }
 
     /// [`PrismClient::claimable_question_answers`], plus the rows `own` (a `host:` or `device:`
-    /// claim) claimed before `stale_before` and never finished: a runner
+    /// claim) unacknowledged or stale: a runner
     /// that crashed mid-answer retries its own claims after the claim
     /// timeout. Others' `host:` and `device:` claims stay theirs.
     pub async fn claimable_question_answers_for(
@@ -1090,9 +1124,9 @@ impl PrismClient {
             .db
             .query(
                 "SELECT request_id, question_id, answers_json, requested_by, requested_at, claimed_by, claimed_at, done_at, error
-                 FROM question_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%') OR (claimed_at < ? AND claimed_by = ?))
+                 FROM question_answers WHERE done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'host:%') OR (claimed_by = ? AND (claimed_at <= requested_at OR claimed_at < ?)))
                  ORDER BY requested_at ASC",
-                params![stale_before, stale_before, own],
+                params![stale_before, own, stale_before],
             )
             .await
             .map_err(storage_err)?;
@@ -1152,46 +1186,7 @@ impl PrismClient {
         let _guard = self.alerts_lock.lock().await;
         let a = a.clone();
         self.db
-            .write(async move |tx| {
-                tx.execute(
-                    "DELETE FROM agents WHERE thread_id = ?",
-                    params![a.thread_id.clone()],
-                )
-                .await?;
-                let id = tx.next_id("agents").await?;
-                tx.execute(
-                    "INSERT INTO agents (id,
-                        thread_id, kind, title, alert_id, target, client, environment_id, host, link,
-                        request_text, state, run_status, question_pending, last_message, requested_by,
-                        created_at, updated_at, next_check, reported_run, terminal_run, terminal_seen
-                     ) VALUES (?, ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    params![
-                        id,
-                        a.thread_id,
-                        a.kind,
-                        a.title,
-                        a.alert_id,
-                        a.target,
-                        a.client,
-                        a.environment_id,
-                        a.host,
-                        a.link,
-                        a.request_text,
-                        a.state,
-                        a.run_status,
-                        if a.question_pending { 1_i64 } else { 0_i64 },
-                        a.last_message,
-                        a.requested_by,
-                        a.created_at,
-                        a.updated_at,
-                        a.next_check,
-                        a.reported_run,
-                        a.terminal_run,
-                        a.terminal_seen,
-                    ],
-                )
-                .await
-            })
+            .write(async move |tx| save_agent_tx(tx, &a).await)
             .await
             .map_err(storage_err)?;
         Ok(())
@@ -1335,7 +1330,7 @@ impl PrismClient {
         stale_before: i64,
     ) -> Result<Vec<AgentRequestRow>, PrismError> {
         self.agent_requests_where(
-            "done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%'))",
+            "done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'host:%'))",
             params![stale_before],
         )
         .await
@@ -1503,7 +1498,7 @@ impl PrismClient {
         stale_before: i64,
     ) -> Result<Vec<AgentMessageRow>, PrismError> {
         self.agent_messages_where(
-            "done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%'))",
+            "done_at IS NULL AND (claimed_at IS NULL OR (claimed_at < ? AND claimed_by NOT LIKE 'host:%'))",
             params![stale_before],
         )
         .await
@@ -1797,6 +1792,24 @@ impl PrismClient {
     // --- Projects ---
 
     pub async fn replace_projects(&self, projects: &[ProjectRow]) -> Result<(), PrismError> {
+        self.replace_projects_where(projects, "").await
+    }
+
+    /// Replaces only the rows owned by a T3 machine's successful scan.
+    pub async fn replace_machine_projects(
+        &self,
+        machine: &str,
+        projects: &[ProjectRow],
+    ) -> Result<(), PrismError> {
+        self.replace_projects_where(projects, &format!("host:{machine}/"))
+            .await
+    }
+
+    async fn replace_projects_where(
+        &self,
+        projects: &[ProjectRow],
+        prefix: &str,
+    ) -> Result<(), PrismError> {
         let _guard = self.alerts_lock.lock().await;
         let key = |p: &ProjectRow| {
             (
@@ -1807,7 +1820,13 @@ impl PrismClient {
                 p.repository,
             )
         };
-        let mut existing: Vec<_> = self.list_projects().await?.iter().map(key).collect();
+        let mut existing: Vec<_> = self
+            .list_projects()
+            .await?
+            .iter()
+            .filter(|p| p.project_id.starts_with(prefix))
+            .map(key)
+            .collect();
         existing.sort();
         let mut incoming: Vec<_> = projects.iter().map(key).collect();
         incoming.sort();
@@ -1815,9 +1834,11 @@ impl PrismClient {
             return Ok(());
         }
         let projects = projects.to_vec();
+        let prefix = prefix.to_owned();
         self.db
             .write(async move |tx| {
-                tx.execute("DELETE FROM projects", params![]).await?;
+                tx.execute("DELETE FROM projects WHERE substr(project_id, 1, length(?)) = ?",
+                    params![prefix.clone(), prefix]).await?;
                 for p in projects {
                     let id = tx.next_id("projects").await?;
                     tx.execute(
@@ -2125,4 +2146,51 @@ impl PrismClient {
             .map_err(storage_err)?;
         Ok(true)
     }
+}
+
+/// Replaces the agent's row inside a transaction.
+pub(crate) async fn save_agent_tx(
+    tx: &mut rocky_sdk::Transaction,
+    a: &AgentRow,
+) -> Result<(), rocky_sdk::Error> {
+    let a = a.clone();
+    tx.execute(
+        "DELETE FROM agents WHERE thread_id = ?",
+        params![a.thread_id.clone()],
+    )
+    .await?;
+    let id = tx.next_id("agents").await?;
+    tx.execute(
+        "INSERT INTO agents (id,
+            thread_id, kind, title, alert_id, target, client, environment_id, host, link,
+            request_text, state, run_status, question_pending, last_message, requested_by,
+            created_at, updated_at, next_check, reported_run, terminal_run, terminal_seen
+         ) VALUES (?, ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        params![
+            id,
+            a.thread_id,
+            a.kind,
+            a.title,
+            a.alert_id,
+            a.target,
+            a.client,
+            a.environment_id,
+            a.host,
+            a.link,
+            a.request_text,
+            a.state,
+            a.run_status,
+            if a.question_pending { 1_i64 } else { 0_i64 },
+            a.last_message,
+            a.requested_by,
+            a.created_at,
+            a.updated_at,
+            a.next_check,
+            a.reported_run,
+            a.terminal_run,
+            a.terminal_seen,
+        ],
+    )
+    .await
+    .map(drop)
 }

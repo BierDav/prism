@@ -13,13 +13,13 @@
 //! leading) it answers `202` with `"pending": true` and the row stays queued:
 //! the leader runs it once it syncs.
 //!
-//! The workers are the way requests run. When this device can't reach them
-//! (`prism_url`'s health check fails), it runs its own request itself, in T3
-//! over NetBird, with its own T3 sessions and the leader's code
-//! (`prism_worker::direct`), and claims the row as `device:<name>` so no
-//! worker runs it again. Approvals, question answers and stops, which T3
-//! takes only once anyway, also run on the device when the workers are
-//! reachable but haven't finished them within [`IDEMPOTENT_WAIT`].
+//! This device never runs a request itself: it only routes it. A request for
+//! a machine whose `prism host` is live to this device (it probes the host
+//! first when it has no answer from it yet) is written pre-claimed
+//! `host:<machine>`, and that host runs it with or without the cluster;
+//! anything else is written unclaimed for the leader. When the workers are
+//! unreachable (`prism_url`'s health check fails) and no host holds the
+//! request, `call` answers `202` at once with the reason: it waits for them.
 
 use crate::{ReplicaError, now_unix, retrying};
 use prism_worker::quickme;
@@ -55,7 +55,9 @@ pub struct ApiRequest {
     #[uniffi(default = 20)]
     pub wait_seconds: u32,
     /// The workers' public URL (`https://prism.quickme.at`), whose health
-    /// decides whether this device runs a request itself; empty: never.
+    /// decides whether a call waits for the request's outcome or answers
+    /// `202` at once (no worker or host runs it now); empty: always wait.
+    /// The device never runs a request itself.
     #[uniffi(default = "")]
     pub prism_url: String,
 }
@@ -77,9 +79,6 @@ const AGENT_TASKS: [&str; 5] = ["alert", "fix", "deploy", "retire", "do"];
 const MAX_TEXT_CHARS: usize = 10_000;
 const MAX_REQUEST_ID_BYTES: usize = 200;
 const POLL: Duration = Duration::from_millis(200);
-/// How long an approval, a question's answer or a stop waits for the
-/// workers before this device answers it in T3 itself.
-const IDEMPOTENT_WAIT: Duration = Duration::from_secs(8);
 /// How long a health check's answer holds: reachable, and unreachable.
 const REACHABLE_FOR: Duration = Duration::from_secs(30);
 const UNREACHABLE_FOR: Duration = Duration::from_secs(10);
@@ -326,16 +325,6 @@ struct Api {
     prism_url: String,
 }
 
-/// A request this device can run itself (`prism_worker::direct::Direct`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Direct {
-    AlertAction,
-    AgentRequest,
-    AgentMessage,
-    QuestionAnswer,
-    ApprovalAnswer,
-}
-
 /// The last health check: for which URL, when, and its answer.
 static HEALTH: std::sync::Mutex<Option<(String, std::time::Instant, bool)>> =
     std::sync::Mutex::new(None);
@@ -352,6 +341,27 @@ async fn probe_host_for(client: &PrismClient, target: &str) {
     if let Some(http) = HTTP.as_ref() {
         prism_worker::host::probe_target(client, http, target, now_unix()).await;
     }
+}
+
+/// Probes the hosts a fix or an answer may go to ([`probe_host_for`]'s
+/// probe, all at once): the writer pre-claims it only for one live to it.
+async fn probe_hosts(client: &PrismClient, hosts: &[rocky_prism::HostEntry]) {
+    static HTTP: std::sync::LazyLock<Option<reqwest::Client>> =
+        std::sync::LazyLock::new(|| prism_worker::host::probe_client().ok());
+    if let Some(http) = HTTP.as_ref() {
+        prism_worker::host::probe_hosts_now(client, http, hosts, now_unix()).await;
+    }
+}
+
+/// The registered host of `machine`, if any.
+async fn host_of(client: &PrismClient, machine: &str) -> Vec<rocky_prism::HostEntry> {
+    client
+        .host_for_target(machine)
+        .await
+        .ok()
+        .flatten()
+        .into_iter()
+        .collect()
 }
 
 /// The machine whose T3 runs an agent, as follow-ups are addressed.
@@ -603,55 +613,32 @@ impl Api {
         }
     }
 
-    // --- This device's own route ---------------------------------------
+    // --- Who runs it -----------------------------------------------------
 
-    /// Runs request `id` on this device when the workers are unreachable.
-    /// `Ok(None)`: the workers run it. `Ok(Some(why))`: they are
-    /// unreachable and this device could not run it either (no sessions
-    /// yet, say), so it waits for them.
-    async fn unless_reachable(&self, kind: Direct, id: &str) -> Result<Option<String>, ApiError> {
+    /// Whether request `id` of `table` waits with nobody to run it now:
+    /// `Some(why)` while the workers are unreachable and no `prism host`
+    /// holds it (it waits for the leader). `None`: the workers or a host run
+    /// it, and the call waits for its outcome.
+    async fn unless_reachable(
+        &self,
+        table: RequestTable,
+        id: &str,
+    ) -> Result<Option<String>, ApiError> {
         if workers_reachable(&self.prism_url).await {
             return Ok(None);
         }
-        Ok(match self.run_direct(kind, id).await {
-            Ok(true) => None,
-            Ok(false) => Some("Prism is unreachable; the request waits for it.".into()),
-            Err(why) => Some(format!("Prism is unreachable, and {why}")),
-        })
+        let held_by_host = self
+            .client
+            .request_outcome(table, id)
+            .await?
+            .and_then(|o| o.claimed_by)
+            .is_some_and(|c| c.starts_with(rocky_prism::HOST_CLAIM_PREFIX));
+        Ok((!held_by_host).then(|| "Prism is unreachable; the request waits for it.".into()))
     }
 
-    /// Claims request `id` for this device and runs it in T3. True when this
-    /// device ran it; false when it is done or a worker holds it.
-    async fn run_direct(&self, kind: Direct, id: &str) -> Result<bool, String> {
-        let direct = prism_worker::direct::Direct::open(
-            Arc::clone(&self.client),
-            &self.device,
-            Arc::new(now_unix),
-        )
-        .await
-        .map_err(|why| {
-            let mut why = why;
-            if let Some(first) = why.get(..1) {
-                why = first.to_lowercase() + &why[1..];
-            }
-            why
-        })?;
-        match kind {
-            Direct::AlertAction => direct.alert_action(id).await,
-            Direct::AgentRequest => direct.agent_request(id).await,
-            Direct::AgentMessage => direct.agent_message(id).await,
-            Direct::QuestionAnswer => direct.question_answer(id).await,
-            Direct::ApprovalAnswer => direct.approval_answer(id).await,
-        }
-    }
-
-    /// Waits for a request T3 takes only once (an approval, an answer, a
-    /// stop): through the workers, or, when they haven't finished it within
-    /// [`IDEMPOTENT_WAIT`], on this device too, and then for the rest of
-    /// the wait.
+    /// Waits for a request's outcome, unless nobody runs it now.
     async fn idempotent_finished(
         &self,
-        kind: Direct,
         table: RequestTable,
         id: &str,
         unreachable: Option<String>,
@@ -660,17 +647,7 @@ impl Api {
             return Ok(None);
         }
         let c = &self.client;
-        let first = self.wait.min(IDEMPOTENT_WAIT);
-        if let Some(done) = self
-            .finished_within(first, || c.request_outcome(table, id))
-            .await?
-        {
-            return Ok(Some(done));
-        }
-        if self.wait > first {
-            let _ = self.run_direct(kind, id).await;
-        }
-        self.finished_within(self.wait - first, || c.request_outcome(table, id))
+        self.finished_within(self.wait, || c.request_outcome(table, id))
             .await
     }
 
@@ -704,8 +681,8 @@ impl Api {
         }
     }
 
-    /// How long to wait for the workers: not at all while they are
-    /// unreachable and this device couldn't run the request.
+    /// How long to wait for the workers: not at all while nobody runs the
+    /// request now.
     fn wait_for(&self, unreachable: &Option<String>) -> Duration {
         if unreachable.is_some() {
             Duration::ZERO
@@ -791,6 +768,9 @@ impl Api {
         let instruction = str_field(body, "instruction");
         let request_id = self.request_id(body, &format!("{ACTION_FIX}:{}", alert.key))?;
         let c = &self.client;
+        if let Some(row) = c.alert_by_key(&alert.key).await? {
+            probe_hosts(c, &c.alert_action_candidates(&row).await?).await;
+        }
         let req = AlertActionRequest {
             request_id: request_id.clone(),
             alert: alert.key.clone(),
@@ -800,7 +780,7 @@ impl Api {
         };
         retrying(|| c.request_alert_action(req.clone(), now_unix())).await?;
         let unreachable = self
-            .unless_reachable(Direct::AlertAction, &request_id)
+            .unless_reachable(RequestTable::AlertActions, &request_id)
             .await?;
         let done = self
             .finished_within(self.wait_for(&unreachable), || async {
@@ -1001,7 +981,7 @@ impl Api {
         })
         .await?;
         let unreachable = self
-            .unless_reachable(Direct::AgentRequest, &request_id)
+            .unless_reachable(RequestTable::AgentRequests, &request_id)
             .await?;
         Ok(
             match self
@@ -1044,7 +1024,7 @@ impl Api {
         })
         .await?;
         let unreachable = self
-            .unless_reachable(Direct::AgentMessage, &request_id)
+            .unless_reachable(RequestTable::AgentMessages, &request_id)
             .await?;
         let done = self
             .finished_within(self.wait_for(&unreachable), || {
@@ -1074,11 +1054,10 @@ impl Api {
         probe_host_for(c, agent_machine(&agent)).await;
         retrying(|| c.request_agent_stop(&request_id, id, &self.device, now_unix())).await?;
         let unreachable = self
-            .unless_reachable(Direct::AgentMessage, &request_id)
+            .unless_reachable(RequestTable::AgentMessages, &request_id)
             .await?;
         let done = self
             .idempotent_finished(
-                Direct::AgentMessage,
                 RequestTable::AgentMessages,
                 &request_id,
                 unreachable.clone(),
@@ -1265,20 +1244,32 @@ impl Api {
         if answers.as_object().is_none_or(Map::is_empty) {
             return Err(ApiError::invalid("answers is required."));
         }
-        if self.client.get_open_question(id).await?.is_none() {
+        let Some(question) = self.client.get_open_question(id).await? else {
             return Err(ApiError::not_found());
+        };
+        // Prism's own "launch again?" question: the answer is a replica
+        // write the runner holding the request acts on, no T3 involved.
+        if let Some(answer) = rocky_prism::relaunch_answer(id, &answers.to_string()) {
+            let yes = answer.map_err(ApiError::invalid)?;
+            self.client.answer_relaunch(id, yes, now_unix()).await?;
+            return Ok(done_or_pending(true));
         }
         let request_id = self.request_id(body, &format!("answer:{id}:{answers}"))?;
         let c = &self.client;
+        let machine = if question.host.is_empty() {
+            &question.client
+        } else {
+            &question.host
+        };
+        probe_hosts(c, &host_of(c, machine).await).await;
         let text = answers.to_string();
         retrying(|| c.request_question_answer(&request_id, id, &text, &self.device, now_unix()))
             .await?;
         let unreachable = self
-            .unless_reachable(Direct::QuestionAnswer, &request_id)
+            .unless_reachable(RequestTable::QuestionAnswers, &request_id)
             .await?;
         let done = self
             .idempotent_finished(
-                Direct::QuestionAnswer,
                 RequestTable::QuestionAnswers,
                 &request_id,
                 unreachable.clone(),
@@ -1313,15 +1304,16 @@ impl Api {
         if message.is_empty() {
             return Err(ApiError::invalid("message is required."));
         }
-        if self.client.get_open_approval(id).await?.is_none() {
+        let Some(approval) = self.client.get_open_approval(id).await? else {
             return Err(ApiError::not_found());
-        }
+        };
         // The body has no request ID: the same signed answer is one request.
         let request_id = format!(
             "approval:{}",
             sha256_hex(&format!("{}:{id}:{message}:{signature}", self.device))
         );
         let c = &self.client;
+        probe_hosts(c, &host_of(c, &approval.machine).await).await;
         retrying(|| {
             c.request_approval_answer(
                 &request_id,
@@ -1334,11 +1326,10 @@ impl Api {
         })
         .await?;
         let unreachable = self
-            .unless_reachable(Direct::ApprovalAnswer, &request_id)
+            .unless_reachable(RequestTable::ApprovalAnswers, &request_id)
             .await?;
         let done = self
             .idempotent_finished(
-                Direct::ApprovalAnswer,
                 RequestTable::ApprovalAnswers,
                 &request_id,
                 unreachable.clone(),

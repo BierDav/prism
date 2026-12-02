@@ -11,7 +11,7 @@ use std::time::Duration;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
-const USAGE: &str = "usage: prism-worker [link-owner <owner contact> [peer contact...] | host [check] | make-admins <worker url> [person...]]";
+const USAGE: &str = "usage: prism-worker [link-owner <owner contact> [peer contact...] | host [check | drain] | make-admins <worker url> [person...]]";
 
 /// The marker `link-owner` leaves in [`next_dir`] once the owner approved the link.
 const LINKED: &str = "prism-linked";
@@ -30,12 +30,12 @@ pub async fn command(args: &[String]) -> Option<Result<(), Failure>> {
         ["link-owner", owner, peers @ ..] => link_owner_command(owner, peers).await,
         ["host"] => crate::host::main().await,
         ["host", "check"] => std::process::exit(crate::host::check_command(
-            Path::new(
-                &std::env::var("PRISM_HOST_DATA")
-                    .ok()
-                    .filter(|d| !d.trim().is_empty())
-                    .unwrap_or_else(|| crate::host::DEFAULT_DATA_DIR.into()),
-            ),
+            &host_data_dir(),
+            chrono::Utc::now().timestamp(),
+            &mut std::io::stdout(),
+        )),
+        ["host", "drain"] => std::process::exit(crate::host::drain_command(
+            &host_data_dir(),
             chrono::Utc::now().timestamp(),
             &mut std::io::stdout(),
         )),
@@ -45,6 +45,15 @@ pub async fn command(args: &[String]) -> Option<Result<(), Failure>> {
         _ => Err(USAGE.into()),
     };
     Some(done)
+}
+
+/// A `prism host`'s data directory (`PRISM_HOST_DATA`).
+fn host_data_dir() -> std::path::PathBuf {
+    std::env::var("PRISM_HOST_DATA")
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| crate::host::DEFAULT_DATA_DIR.into())
+        .into()
 }
 
 /// Where `link-owner` prepares pod 0's next replica: next to the data

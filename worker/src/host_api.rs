@@ -8,7 +8,7 @@
 //! on loopback too.
 
 use crate::config::Config;
-use crate::host::{HealthAnswer, host_health_router};
+use crate::host::{SharedHealth, host_health_router};
 use crate::http::AppState;
 use axum::{
     Json, Router,
@@ -128,7 +128,7 @@ impl TraefikAccess {
 }
 
 /// The host's health, machine and device routes, and loopback admin API.
-pub fn host_router(state: AppState, answer: HealthAnswer, traefik: TraefikAccess) -> Router {
+pub fn host_router(state: AppState, answer: SharedHealth, traefik: TraefikAccess) -> Router {
     host_router_with_mesh(state, answer, traefik, None)
 }
 
@@ -136,7 +136,7 @@ pub fn host_router(state: AppState, answer: HealthAnswer, traefik: TraefikAccess
 /// (`mesh_health`) when the host takes part in it.
 pub fn host_router_with_mesh(
     state: AppState,
-    answer: HealthAnswer,
+    answer: SharedHealth,
     traefik: TraefikAccess,
     mesh_health: Option<crate::mesh::Health>,
 ) -> Router {

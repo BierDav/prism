@@ -1,61 +1,28 @@
-//! A device's own route to T3, for when it cannot reach the workers.
+//! What the devices get from the workers to address their requests, and
+//! the devices' T3 sessions the hosts register.
 //!
-//! Every Prism device (the phone and the Macs) has its own T3 sessions on
-//! each fleet T3 host: a client session, for approvals, and a full-access MCP
-//! session, for launches, follow-ups, stops and answers. Each host mints them
-//! itself (`prism register-t3-devices`, from fleet's hourly timer) and hands
-//! them to the workers (`PUT /v1/t3/device-session`), which keep them in the
-//! replicated `settings` table as `t3.device.<device>.<machine>.<kind>`. So
-//! every device finds its own sessions in its replica, and nobody pairs by
-//! hand. The leader also publishes the part of its config that decides
-//! targets and prompts (`t3.config`, [`device_config`]).
+//! The devices (the phone and the Macs) never run a request themselves
+//! (P10 step 6, round 3): they only route it. A request for a machine
+//! running a live `prism host` is written pre-claimed `host:<machine>`
+//! (`rocky_prism::hosts`, after a probe of that host when the device has no
+//! answer from it yet); anything else is written unclaimed for the leader.
+//! A `device:<name>` claim an older app wrote is released to the leader
+//! once it is a claim timeout old.
 //!
-//! The workers stay the way requests normally run. When a device can't reach
-//! them, it claims its own request row as `device:<name>`
-//! (`rocky_prism::DEVICE_CLAIM_PREFIX`), which no worker reclaims, and runs
-//! it with the code the leader runs, its own sessions standing in for the
-//! workers'. The finished row syncs to the workers once they are back.
-//!
-//! A request for a machine running `prism host` is written claimed as
-//! `host:<machine>` (`rocky_prism::hosts`). The device takes such a claim
-//! over only for a machine it has an MCP session with ([`Direct::take_over`]).
-//!
-//! - one the host hasn't acknowledged: when the host doesn't acknowledge it
-//!   within [`rocky_prism::HOST_ACK_GRACE_SECS`] (the device waits that long
-//!   first, inside the request: the phone's call may block up to a minute
-//!   during an outage, which is accepted for now), or at once when the host
-//!   doesn't answer the device's probe of its `/health`, whatever the probe
-//!   found: nobody has picked the request up, so it needs no proof the host
-//!   is down;
-//! - one the host acknowledged: only when the host is down to the device
-//!   ([`Holder::Down`]: both its probes reached the host and failed, and
-//!   Rocky heard nothing from the host's node for
-//!   [`rocky_prism::HOST_STALE_SECS`]), never on probes that said nothing (no
-//!   name, no route). The host may be launching it right now, and a launch
-//!   can wait on T3 for minutes.
-//!
-//! It launches into that host's T3 with the same request-keyed
-//! `clientRequestId` the host would. T3 scopes that key to the MCP session,
-//! and the device's session is not the host's, so the claim rules (the
-//! acknowledgement and the grace) are what keep the two apart.
+//! The leader publishes the part of its config that decides targets and
+//! routing (`t3.config`, [`device_config`], [`leader_config`]). Each T3
+//! host still mints a client and an MCP session per device
+//! (`prism register-t3-devices`) and hands them to the workers
+//! (`PUT /v1/t3/device-session`), which keep them in the replicated
+//! `settings` table as `t3.device.<device>.<machine>.<kind>`: the Macs and
+//! the phone use them for T3's own UI, not to run Prism's requests.
 
-use crate::agents::{process_agent_message, process_agent_request};
-use crate::approvals::process_approval_answer;
 use crate::config::Config;
-use crate::leader::{CLAIM_TIMEOUT_SECS, Clock, run_alert_action};
-use crate::magic::AUTO_CHOICE;
-use crate::push::Pusher;
-use crate::questions::process_question_answer;
-use crate::t3::{Secrets, T3Hub};
-use rocky_prism::{
-    DEVICE_CLAIM_PREFIX, HOST_ACK_GRACE_SECS, HOST_CLAIM_PREFIX, PrismClient, PrismError,
-    RequestTable, T3ClientSessionRow,
-};
+use rocky_prism::{PrismClient, PrismError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-/// The `settings` key of the config the devices run requests with.
+/// The `settings` key of the config the leader publishes for hosts and devices.
 pub const CONFIG_SETTING: &str = "t3.config";
 const SESSION_PREFIX: &str = "t3.device.";
 /// A T3 client API session: reads threads and answers approvals.
@@ -113,497 +80,23 @@ pub fn device_config(cfg: &Config) -> String {
     c.metrics_user.clear();
     c.text_generation = Default::default();
     c.android_publishers.clear();
+    c.host_scans_by.clear();
     serde_json::to_string(&c).unwrap_or_default()
 }
 
-/// `device`'s unexpired sessions, by machine and kind.
-pub async fn device_sessions(
-    client: &PrismClient,
-    device: &str,
-    now: i64,
-) -> Result<BTreeMap<(String, String), DeviceSession>, PrismError> {
-    let mut out = BTreeMap::new();
-    for row in client.list_settings().await? {
-        let Some((d, machine, kind)) = parse_session_key(&row.key) else {
-            continue;
-        };
-        if d != device {
-            continue;
-        }
-        let Ok(session) = serde_json::from_str::<DeviceSession>(&row.value) else {
-            continue;
-        };
-        if session.expires_at > now && !session.token.is_empty() {
-            out.insert((machine.to_string(), kind.to_string()), session);
-        }
-    }
-    Ok(out)
+/// [`device_config`] as the leader `worker` on Rocky node `node` publishes
+/// it: it hands each host its own T3's scans ([`Config::host_scans_by`]).
+pub fn leader_config(cfg: &Config, worker: &str, node: &str) -> String {
+    let mut c = cfg.clone();
+    c.host_scans_by = scans_handed_by(worker, node);
+    let mut out: Config = serde_json::from_str(&device_config(&c)).unwrap_or_default();
+    out.host_scans_by = c.host_scans_by;
+    serde_json::to_string(&out).unwrap_or_default()
 }
 
-/// Runs this device's own requests in T3 with its own sessions.
-pub struct Direct {
-    client: Arc<PrismClient>,
-    claimer: String,
-    cfg: Arc<Config>,
-    hub: T3Hub,
-    pusher: Pusher,
-    secrets: Secrets,
-    approvals: Vec<T3ClientSessionRow>,
-    clock: Clock,
-    /// How long it waits for a host to acknowledge a request it holds.
-    host_grace: std::time::Duration,
-    /// Probes the hosts' `/health` when it must know whether one is up.
-    http: reqwest::Client,
-}
-
-fn storage(err: PrismError) -> String {
-    format!("The replica failed: {err}")
-}
-
-/// What a device found about the `prism host` holding a request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Holder {
-    /// It answers: lately to this device's probes, or now.
-    Alive,
-    /// It doesn't answer, and nothing shows it is down: a probe said nothing
-    /// (no name, no route from here), Rocky saw recent activity from its
-    /// node, or there is no registered host running requests to probe.
-    Silent,
-    /// Both probes failed and Rocky saw no activity from its node for
-    /// [`rocky_prism::HOST_STALE_SECS`].
-    Down,
-}
-
-impl Direct {
-    /// The device's route from its replica: the published config and its
-    /// sessions. Fails with the owner's text when it has neither yet.
-    pub async fn open(
-        client: Arc<PrismClient>,
-        device: &str,
-        clock: Clock,
-    ) -> Result<Self, String> {
-        let now = clock();
-        let raw = client
-            .get_setting(CONFIG_SETTING)
-            .await
-            .map_err(storage)?
-            .ok_or("Prism's T3 settings have not reached this device yet.")?;
-        let mut cfg = Config::parse(&raw)?;
-        let sessions = device_sessions(&client, device, now)
-            .await
-            .map_err(storage)?;
-        if sessions.is_empty() {
-            return Err(format!(
-                "{device} has no T3 sessions yet. Each T3 host registers them within an hour."
-            ));
-        }
-        // The device's own MCP sessions stand in for the workers' T3 URLs
-        // and credentials: T3Hub reads a machine's token through `secrets`.
-        let mut tokens = BTreeMap::new();
-        cfg.t3_url.clear();
-        for (name, m) in cfg.machines.iter_mut() {
-            m.t3_url.clear();
-            m.t3_token.clear();
-            if let Some(s) = sessions.get(&(name.clone(), KIND_MCP.to_string())) {
-                let secret = format!("PRISM_DEVICE_MCP:{name}");
-                m.t3_url = s.origin.trim_end_matches('/').to_string();
-                m.t3_token = secret.clone();
-                tokens.insert(secret, s.token.clone());
-            }
-        }
-        let approvals = sessions
-            .iter()
-            .filter(|((_, kind), _)| kind == KIND_CLIENT)
-            .map(|((machine, _), s)| T3ClientSessionRow {
-                machine: machine.clone(),
-                origin: s.origin.trim_end_matches('/').to_string(),
-                token: s.token.clone(),
-                environment_id: s.environment_id.clone(),
-                expires_at: s.expires_at,
-            })
-            .collect();
-        let tokens = Arc::new(tokens);
-        // No push token: a device records its pushes unposted. It acted
-        // itself, and the others see the result once they sync.
-        let secrets: Secrets = Arc::new(move |name: &str| tokens.get(name).cloned());
-        let cfg = Arc::new(cfg);
-        Ok(Self {
-            hub: T3Hub::new(Arc::clone(&cfg), Arc::clone(&secrets)),
-            pusher: Pusher::new(&cfg.push.url, &cfg.push.topic, Arc::clone(&secrets)),
-            claimer: format!("{DEVICE_CLAIM_PREFIX}{device}"),
-            client,
-            cfg,
-            secrets,
-            approvals,
-            clock,
-            host_grace: std::time::Duration::from_secs(HOST_ACK_GRACE_SECS as u64),
-            http: crate::host::probe_client().map_err(|err| format!("HTTP client: {err}"))?,
-        })
-    }
-
-    /// Waits `grace` (instead of [`HOST_ACK_GRACE_SECS`]) for a host to
-    /// acknowledge a request before taking it over: for tests.
-    pub fn with_host_grace(mut self, grace: std::time::Duration) -> Self {
-        self.host_grace = grace;
-        self
-    }
-
-    /// What this device finds about `machine`'s host ([`Holder`]). A recent
-    /// answer to this device's own probe counts; otherwise it probes now
-    /// (twice at most, each kept in memory) and, when both failed, asks
-    /// Rocky whether it heard from the host's node lately. Nothing is
-    /// written.
-    async fn holder(&self, machine: &str) -> Result<Holder, String> {
-        use rocky_prism::Probe;
-        let now = (self.clock)();
-        let Some(host) = self
-            .client
-            .hosts()
-            .await
-            .map_err(storage)?
-            .into_iter()
-            .find(|h| h.machine == machine)
-        else {
-            return Ok(Holder::Silent);
-        };
-        if !host.runs_requests {
-            return Ok(Holder::Silent);
-        }
-        if self.client.host_live(&host, now) {
-            return Ok(Holder::Alive);
-        }
-        let mut failed = true;
-        for _ in 0..2 {
-            let probe = crate::host::probe_judged(
-                &self.client,
-                &self.http,
-                &host,
-                crate::host::NetbirdRoute::Interface,
-                now,
-            )
-            .await;
-            if probe == Probe::Answered {
-                return Ok(Holder::Alive);
-            }
-            failed &= probe == Probe::Failed;
-        }
-        if !failed {
-            return Ok(Holder::Silent);
-        }
-        // Rocky heard from it lately: alive, whatever its /health says. A
-        // view this replica can't read proves nothing either way.
-        let now = (self.clock)();
-        let heard = self.client.rocky_view(now).await.map_or(true, |view| {
-            view.seen_since(&host.node, now - rocky_prism::HOST_STALE_SECS)
-        });
-        Ok(if heard { Holder::Silent } else { Holder::Down })
-    }
-
-    /// Probes the host a request for `target` would go to, so it is written
-    /// pre-claimed for it when it is up: for a device about to write one.
-    pub async fn probe_target(&self, target: &str) {
-        crate::host::probe_target(&self.client, &self.http, target, (self.clock)()).await;
-    }
-
-    /// Whether `holder` acknowledged the request (or no longer holds it).
-    async fn acknowledged(
-        &self,
-        table: RequestTable,
-        holder: &str,
-        request_id: &str,
-    ) -> Result<bool, String> {
-        Ok(self
-            .client
-            .held_requests(table, holder)
-            .await
-            .map_err(storage)?
-            .iter()
-            .find(|h| h.request_id == request_id)
-            .is_none_or(|h| h.acknowledged()))
-    }
-
-    /// Takes over a request `host:<machine>` holds, when this device may
-    /// it has an MCP session with that machine, and either the host is down
-    /// or the request is still unacknowledged. An answering host gets the
-    /// grace period to acknowledge. True when this device now holds it.
-    async fn take_over(
-        &self,
-        table: RequestTable,
-        request_id: &str,
-        holder: &str,
-        requested_at: i64,
-    ) -> Result<bool, String> {
-        let Some(machine) = holder.strip_prefix(HOST_CLAIM_PREFIX) else {
-            return Ok(false);
-        };
-        if !self.machines().iter().any(|m| m == machine) {
-            return Err(format!(
-                "this device has no T3 session with {machine}, so the request waits for its prism host."
-            ));
-        }
-        let found = self.holder(machine).await?;
-        if found == Holder::Alive {
-            // The host may pick it up yet: give it the grace from when the
-            // request was written, watching for its acknowledgement. Once
-            // it acknowledged, it is in the host's hands.
-            let waited = ((self.clock)() - requested_at).max(0) as u64;
-            let left = self
-                .host_grace
-                .saturating_sub(std::time::Duration::from_secs(waited));
-            let deadline = tokio::time::Instant::now() + left;
-            loop {
-                if self.acknowledged(table, holder, request_id).await? {
-                    return Ok(false);
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(500).min(left)).await;
-            }
-        } else if found == Holder::Silent && self.acknowledged(table, holder, request_id).await? {
-            return Ok(false);
-        }
-        let now = (self.clock)();
-        // The grace has passed (waited out above), or the host doesn't
-        // answer: every unacknowledged request written before now
-        // qualifies; an acknowledged one only when the host is down (the
-        // replica re-checks the acknowledgement as it writes).
-        let before = now.max(requested_at + 1);
-        self.client
-            .take_over_host_claim(
-                table,
-                request_id,
-                &self.claimer,
-                now,
-                before,
-                (found == Holder::Down).then_some(holder),
-            )
-            .await
-            .map_err(storage)
-    }
-
-    /// The machines this device can launch on directly.
-    pub fn machines(&self) -> Vec<String> {
-        self.cfg
-            .machines
-            .iter()
-            .filter(|(_, m)| !m.t3_url.is_empty())
-            .map(|(n, _)| n.clone())
-            .collect()
-    }
-
-    fn stale_before(&self, now: i64) -> i64 {
-        now - CLAIM_TIMEOUT_SECS
-    }
-
-    /// Runs an alert action (fix). False when it is not
-    /// this device's to run: done, or held by a worker.
-    pub async fn alert_action(&self, request_id: &str) -> Result<bool, String> {
-        let now = (self.clock)();
-        let Some(req) = self
-            .client
-            .alert_action(request_id)
-            .await
-            .map_err(storage)?
-        else {
-            return Ok(false);
-        };
-        if req.done_at.is_some()
-            || !self
-                .client
-                .claim_alert_action(request_id, &self.claimer, now, self.stale_before(now))
-                .await
-                .map_err(storage)?
-        {
-            return Ok(false);
-        }
-        let outcome =
-            run_alert_action(&self.client, &self.hub, &self.pusher, &self.clock, &req).await;
-        self.client
-            .finish_alert_action(request_id, &self.claimer, (self.clock)(), outcome)
-            .await
-            .map_err(storage)?;
-        Ok(true)
-    }
-
-    /// Launches an agent request, or takes it over from a `prism host` that
-    /// doesn't run it ([`Direct::take_over`]).
-    pub async fn agent_request(&self, request_id: &str) -> Result<bool, String> {
-        let Some(req) = self
-            .client
-            .unfinished_agent_request(request_id)
-            .await
-            .map_err(storage)?
-        else {
-            return Ok(false);
-        };
-        let holder = req.claimed_by.clone().unwrap_or_default();
-        let held_by_host = holder.starts_with(HOST_CLAIM_PREFIX);
-        if !held_by_host
-            && !self
-                .client
-                .claimable_agent_requests(i64::MAX)
-                .await
-                .map_err(storage)?
-                .iter()
-                .any(|r| r.request_id == request_id)
-        {
-            return Ok(false);
-        }
-        // Picking the project asks the workers' text generation, which the
-        // published config leaves out. Claimed here, the request would end
-        // in that error, or, if the device never finished it, stay its own
-        // and never run, since no worker takes a device's claim. So it waits
-        // for the workers.
-        let tg = &self.cfg.text_generation;
-        if req.project_id == AUTO_CHOICE && (tg.url.is_empty() || tg.model.is_empty()) {
-            return Err(
-                "picking the project needs the workers, so the request waits for them.".into(),
-            );
-        }
-        let claimed = if held_by_host {
-            self.take_over(
-                RequestTable::AgentRequests,
-                request_id,
-                &holder,
-                req.requested_at,
-            )
-            .await?
-        } else {
-            let now = (self.clock)();
-            self.client
-                .claim_agent_request(request_id, &self.claimer, now, self.stale_before(now))
-                .await
-                .map_err(storage)?
-        };
-        if !claimed {
-            return Ok(false);
-        }
-        process_agent_request(
-            &self.client,
-            &self.cfg,
-            &self.hub,
-            &self.pusher,
-            &self.secrets,
-            &self.claimer,
-            (self.clock)(),
-            &req,
-        )
-        .await?;
-        Ok(true)
-    }
-
-    /// Sends a follow-up, or stops an agent; takes it over from a `prism
-    /// host` that doesn't ([`Direct::take_over`]).
-    pub async fn agent_message(&self, request_id: &str) -> Result<bool, String> {
-        let Some(req) = self
-            .client
-            .unfinished_agent_message(request_id)
-            .await
-            .map_err(storage)?
-        else {
-            return Ok(false);
-        };
-        let holder = req.claimed_by.clone().unwrap_or_default();
-        let claimed = if holder.starts_with(HOST_CLAIM_PREFIX) {
-            self.take_over(
-                RequestTable::AgentMessages,
-                request_id,
-                &holder,
-                req.requested_at,
-            )
-            .await?
-        } else {
-            let now = (self.clock)();
-            self.client
-                .claimable_agent_messages(i64::MAX)
-                .await
-                .map_err(storage)?
-                .iter()
-                .any(|r| r.request_id == request_id)
-                && self
-                    .client
-                    .claim_agent_message(request_id, &self.claimer, now, self.stale_before(now))
-                    .await
-                    .map_err(storage)?
-        };
-        if !claimed {
-            return Ok(false);
-        }
-        process_agent_message(&self.client, &self.hub, &self.claimer, (self.clock)(), &req).await?;
-        Ok(true)
-    }
-
-    /// Answers an agent's question.
-    pub async fn question_answer(&self, request_id: &str) -> Result<bool, String> {
-        let now = (self.clock)();
-        let Some(req) = self
-            .client
-            .claimable_question_answers(i64::MAX)
-            .await
-            .map_err(storage)?
-            .into_iter()
-            .find(|r| r.request_id == request_id)
-        else {
-            return Ok(false);
-        };
-        if !self
-            .client
-            .claim_question_answer(request_id, &self.claimer, now, self.stale_before(now))
-            .await
-            .map_err(storage)?
-        {
-            return Ok(false);
-        }
-        let error = process_question_answer(&self.client, &self.hub, &self.pusher, &req, now)
-            .await
-            .err()
-            .unwrap_or_default();
-        self.client
-            .finish_question_answer(request_id, &self.claimer, (self.clock)(), &error)
-            .await
-            .map_err(storage)?;
-        Ok(true)
-    }
-
-    /// Answers an approval with this device's client session.
-    pub async fn approval_answer(&self, request_id: &str) -> Result<bool, String> {
-        let now = (self.clock)();
-        let Some(req) = self
-            .client
-            .claimable_approval_answers(i64::MAX)
-            .await
-            .map_err(storage)?
-            .into_iter()
-            .find(|r| r.request_id == request_id)
-        else {
-            return Ok(false);
-        };
-        if !self
-            .client
-            .claim_approval_answer(request_id, &self.claimer, now, self.stale_before(now))
-            .await
-            .map_err(storage)?
-        {
-            return Ok(false);
-        }
-        let error = process_approval_answer(
-            &self.client,
-            &self.cfg,
-            &self.pusher,
-            &req,
-            &self.approvals,
-            now,
-        )
-        .await
-        .err()
-        .unwrap_or_default();
-        self.client
-            .finish_approval_answer(request_id, &self.claimer, (self.clock)(), &error)
-            .await
-            .map_err(storage)?;
-        Ok(true)
-    }
+/// The identity a leader hands the hosts their scans under.
+pub fn scans_handed_by(worker: &str, node: &str) -> String {
+    format!("{worker}@{}", node.to_ascii_lowercase())
 }
 
 // --- Registering the devices' sessions (the T3 hosts) -------------------
@@ -753,7 +246,7 @@ pub(crate) async fn verify_host_session(
             .await
         {
             return Err(match err {
-                crate::t3::T3Error::Status(401 | 403) | crate::t3::T3Error::Tool(_) => {
+                crate::t3::T3Error::Status(401 | 403) | crate::t3::T3Error::Tool { .. } => {
                     bad("T3 refused this MCP session.")
                 }
                 _ => unavailable(),

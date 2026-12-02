@@ -67,6 +67,8 @@ pub struct ListedThread {
     pub delegated_from: Option<Value>,
     #[serde(default, deserialize_with = "null_default")]
     pub updated_at: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub created_at: String,
 }
 
 impl ListedThread {
@@ -127,9 +129,17 @@ pub fn environment_from_link(link: &str) -> String {
 /// Every T3 Prism reaches: each machine it has a session with, and each
 /// reachable environment those link.
 pub async fn sources(t3: &T3Hub) -> Vec<SourceThreads> {
+    sources_except(t3, &BTreeSet::new()).await
+}
+
+/// [`sources`] but the T3s in `owned` (their own `prism host` scans them).
+/// An owned machine's session is still asked for its links: a legacy T3
+/// reached only through it stays a source.
+async fn sources_except(t3: &T3Hub, owned: &BTreeSet<String>) -> Vec<SourceThreads> {
     let direct = t3.direct_machines().await;
     let mut out: Vec<SourceThreads> = direct
         .iter()
+        .filter(|m| !owned.contains(*m))
         .map(|m| SourceThreads {
             client: m.clone(),
             host: m.clone(),
@@ -140,7 +150,9 @@ pub async fn sources(t3: &T3Hub) -> Vec<SourceThreads> {
     for m in &direct {
         if let Ok(links) = t3.environment_links(m).await {
             for link in links {
-                if link.environment_id.is_empty()
+                let host = t3.link_host(&link.label);
+                if owned.contains(&host)
+                    || link.environment_id.is_empty()
                     || !seen_envs.insert(link.environment_id.clone())
                     || (!link.status.is_empty() && link.status != "reachable")
                 {
@@ -148,7 +160,7 @@ pub async fn sources(t3: &T3Hub) -> Vec<SourceThreads> {
                 }
                 out.push(SourceThreads {
                     client: m.clone(),
-                    host: t3.link_host(&link.label),
+                    host,
                     via: link.environment_id,
                     threads: None,
                 });
@@ -197,7 +209,26 @@ async fn list(
 
 /// The active threads on every T3 Prism reaches.
 pub async fn list_active(t3: &T3Hub) -> Vec<SourceThreads> {
-    let mut out = sources(t3).await;
+    list_active_sources(t3, sources(t3).await).await
+}
+
+pub(crate) async fn list_active_except(t3: &T3Hub, owned: &BTreeSet<String>) -> Vec<SourceThreads> {
+    list_active_sources(t3, sources_except(t3, owned).await).await
+}
+
+pub(crate) async fn list_active_on(t3: &T3Hub, machine: &str) -> Vec<SourceThreads> {
+    list_active_sources(
+        t3,
+        vec![SourceThreads {
+            client: machine.into(),
+            host: machine.into(),
+            ..SourceThreads::default()
+        }],
+    )
+    .await
+}
+
+async fn list_active_sources(t3: &T3Hub, mut out: Vec<SourceThreads>) -> Vec<SourceThreads> {
     for src in &mut out {
         src.threads = list(t3, src, &ACTIVE_STATUSES, None).await;
     }
@@ -305,13 +336,17 @@ pub async fn track_thread_finishes(
 
     // Watched threads no longer active on a T3 that answered: their turn ended.
     for row in rows.values() {
+        let (source, via) = t3.thread_route(&row.host, &row.client, &row.via);
         if row.state != THREAD_ACTIVE
             || active.contains(&row.thread_id)
-            || !covered.contains(&format!("{}\x00{}", row.client, row.via))
+            || !covered.contains(&format!("{source}\x00{via}"))
         {
             continue;
         }
-        conclude(client, t3, row.clone(), false, now).await?;
+        let mut row = row.clone();
+        row.client = source.into();
+        row.via = via.into();
+        conclude(client, t3, row, false, now).await?;
     }
 
     // Turns that started and ended between two scans (direct routes first, once per thread).
@@ -537,21 +572,28 @@ pub async fn deliver_thread_finishes(
         let state = match finish_decision(row.finished_at, &presence, now) {
             FinishDecision::Hold => continue,
             FinishDecision::Seen => THREAD_SEEN,
-            FinishDecision::Send => {
-                pusher
-                    .deliver(client, &[finished_notification(&row, now)], now)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                THREAD_SENT
-            }
+            FinishDecision::Send => THREAD_SENT,
         };
         row.state = state.into();
         row.updated_at = now;
+        if state == THREAD_SENT {
+            // Sent and its push in one write; the outbox posts it once.
+            client
+                .save_thread_finish_with_push(&row, &finished_notification(&row, now), now)
+                .await
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
         client
             .save_thread_finish(&row)
             .await
             .map_err(|e| e.to_string())?;
     }
+    // Post what is due at once rather than on the next tick.
+    pusher
+        .deliver_pending(client, now)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 

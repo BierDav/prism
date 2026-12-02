@@ -186,6 +186,18 @@ private fun objectTests() {
     val seen = SeenKeys(listOf("a", "b"), limit = 3) { kept = it }
     check(!seen.firstTime("a") && seen.firstTime("c") && seen.firstTime("d") && kept == listOf("b", "c", "d")) { "seen: $kept" }
     check(seen.firstTime("a") && seen.firstTime("") && seen.firstTime("")) { "a dropped key and empty keys are new" }
+
+    // The leader's outbox is at least once (worker/src/push.rs): a leader
+    // that fails over after posting posts the same message again. The
+    // phone (PrismPush.kt) handles a message only when seen.firstTime(its key).
+    val posted = """{"type":"agent.finished","key":"agent.finished:thread-1","time":100,"title":"Agent finished: x","body":"done","agentId":"thread-1","threadId":"thread-1","v":1}"""
+    val handled = ArrayList<PushMessage>()
+    val phone = SeenKeys(emptyList(), limit = 300) {}
+    repeat(2) {
+        val m = PushMessage.parse(posted) ?: error("unparsed: $posted")
+        if (phone.firstTime(m.key)) handled += m
+    }
+    check(handled.size == 1 && handled[0].key == "agent.finished:thread-1") { "posted twice, handled: $handled" }
 }
 
 private suspend fun clientTests() {

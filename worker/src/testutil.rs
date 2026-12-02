@@ -23,38 +23,53 @@ pub async fn serve(app: Router) -> String {
     format!("http://{addr}")
 }
 
-/// A `prism host`'s `/health` (`crate::host::serve_health`), switchable
+/// A `prism host`'s `/health` (`crate::host::health_router`), switchable
 /// down (503) and up again.
 #[derive(Clone)]
 pub struct FakeHealth {
     pub up: Arc<std::sync::atomic::AtomicBool>,
     /// The URL to register as the host's `health`.
     pub url: String,
+    scans: Arc<Mutex<Vec<String>>>,
+    runs: Arc<Mutex<Vec<String>>>,
     election: Arc<Mutex<Option<crate::mesh::Health>>>,
 }
 
 impl FakeHealth {
     pub async fn start(machine: &str) -> Self {
         let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let answer = crate::host::HealthAnswer {
-            machine: machine.into(),
-        };
+        let scans: Arc<Mutex<Vec<String>>> = Arc::default();
+        let runs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(
+            ["launches", "fixes", "questions", "approvals"]
+                .map(String::from)
+                .to_vec(),
+        ));
         let flag = Arc::clone(&up);
+        let said = Arc::clone(&scans);
+        let can = Arc::clone(&runs);
+        let machine = machine.to_string();
         let election: Arc<Mutex<Option<crate::mesh::Health>>> = Arc::default();
         let state = Arc::clone(&election);
         let app = Router::new().route(
             "/health",
             get(move || {
-                let answer = answer.clone();
+                let leading = state
+                    .lock()
+                    .expect("election")
+                    .as_ref()
+                    .is_some_and(|h| h.answer(machine.clone()).leading);
+                let answer = crate::host::HealthAnswer {
+                    machine: machine.clone(),
+                    scans: said.lock().expect("scans").clone(),
+                    runs: can.lock().expect("runs").clone(),
+                    leading,
+                };
                 let up = flag.load(std::sync::atomic::Ordering::SeqCst);
-                let state = state.lock().expect("election").clone();
                 async move {
-                    if !up {
-                        StatusCode::SERVICE_UNAVAILABLE.into_response()
-                    } else if let Some(state) = state {
-                        Json(state.answer(answer.machine)).into_response()
-                    } else {
+                    if up {
                         Json(answer).into_response()
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
                     }
                 }
             }),
@@ -62,6 +77,8 @@ impl FakeHealth {
         Self {
             url: format!("{}/health", serve(app).await),
             up,
+            scans,
+            runs,
             election,
         }
     }
@@ -72,6 +89,18 @@ impl FakeHealth {
 
     pub fn set(&self, up: bool) {
         self.up.store(up, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// What it says it scans itself ([`crate::host::HealthAnswer::scans`]):
+    /// empty is a binary from before P10 step 6.
+    pub fn set_scans(&self, scans: &[&str]) {
+        *self.scans.lock().expect("scans") = scans.iter().map(|s| s.to_string()).collect();
+    }
+
+    /// What it says it can run ([`crate::host::HealthAnswer::runs`]): all of
+    /// it by default; empty is a binary from before P10 step 6.
+    pub fn set_runs(&self, runs: &[&str]) {
+        *self.runs.lock().expect("runs") = runs.iter().map(|s| s.to_string()).collect();
     }
 }
 
@@ -219,11 +248,21 @@ impl FakeNtfy {
 pub type PendingByThread = BTreeMap<String, Vec<(String, Value)>>;
 
 /// T3's MCP endpoint: sessions, capabilities, projects, links and launches
-/// deduplicated by `clientRequestId`, as T3 does.
+/// deduplicated by `clientRequestId` within one MCP session, as T3 does: a
+/// launch on another session (another runner, a restarted one) starts
+/// another thread. Launched threads are listed (when a list names no
+/// statuses) and their messages read, so a runner can find an earlier
+/// launch by its request marker.
 #[derive(Clone, Default)]
 pub struct FakeT3 {
+    /// Every `t3_thread_launch` call, as sent, duplicates included.
     pub launches: Arc<Mutex<Vec<Value>>>,
+    /// Thread per `<session>\0<clientRequestId>`.
     pub threads: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Sessions handed out so far (`s1`, `s2`, ...).
+    pub sessions: Arc<std::sync::atomic::AtomicUsize>,
+    /// Launched threads: (thread, title, first message).
+    pub launched: Arc<Mutex<Vec<(String, String, String)>>>,
     pub profiles: Arc<Mutex<Vec<String>>>,
     pub pending: Arc<Mutex<PendingByThread>>,
     /// `t3_pending_request` respond calls, as sent.
@@ -242,6 +281,20 @@ pub struct FakeT3 {
     pub thread_lists: Arc<std::sync::atomic::AtomicUsize>,
     /// What `t3_thread_read` answers per thread.
     pub reads: Arc<Mutex<BTreeMap<String, Value>>>,
+    /// Launches start their thread and then answer 502, as a launch whose
+    /// reply never reached its runner (a timeout, a crash).
+    pub lose_launch_reply: Arc<std::sync::atomic::AtomicBool>,
+    /// Launches start their thread and then answer this HTTP status (0:
+    /// off), as a proxy that timed out on a launch T3 ran (408).
+    pub launch_reply_status: Arc<std::sync::atomic::AtomicU16>,
+    /// Threads launched while set are never listed, as an archived one.
+    pub hide_new_threads: Arc<std::sync::atomic::AtomicBool>,
+    pub hidden: Arc<Mutex<Vec<String>>>,
+    /// `t3_thread_list` answers 503, as a T3 that doesn't answer.
+    pub list_down: Arc<std::sync::atomic::AtomicBool>,
+    /// Tools that fail with T3's coded failure (`code`, message) instead,
+    /// as T3 answers them (`OrchestratorMcpFailure`).
+    pub failing_tools: Arc<Mutex<BTreeMap<String, (String, String)>>>,
 }
 
 impl FakeT3 {
@@ -254,6 +307,11 @@ impl FakeT3 {
     pub fn distinct_threads(&self) -> usize {
         self.threads.lock().expect("threads").len()
     }
+
+    /// How many `t3_thread_launch` calls it took, duplicates included.
+    pub fn launch_calls(&self) -> usize {
+        self.launches.lock().expect("launches").len()
+    }
 }
 
 async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>) -> Response {
@@ -262,8 +320,9 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
     }
     let method = req["method"].as_str().unwrap_or("");
     if method == "initialize" {
+        let n = f.sessions.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         return (
-            [("Mcp-Session-Id", "s1")],
+            [("Mcp-Session-Id", format!("s{n}"))],
             Json(json!({"jsonrpc": "2.0", "id": 1, "result": {}})),
         )
             .into_response();
@@ -271,14 +330,24 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
     if method == "notifications/initialized" {
         return StatusCode::ACCEPTED.into_response();
     }
-    if headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) != Some("s1") {
+    let session = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix('s'))
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|n| (1..=f.sessions.load(std::sync::atomic::Ordering::SeqCst)).contains(n));
+    let Some(session) = session else {
         return StatusCode::NOT_FOUND.into_response();
-    }
+    };
     if f.stalled.load(std::sync::atomic::Ordering::SeqCst) {
         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
     }
     let args = &req["params"]["arguments"];
-    let result = match req["params"]["name"].as_str().unwrap_or("") {
+    let tool = req["params"]["name"].as_str().unwrap_or("");
+    if let Some((code, message)) = f.failing_tools.lock().expect("failing").get(tool).cloned() {
+        return tool_failure(&code, &message);
+    }
+    let result = match tool {
         "orchestrator_capabilities" => {
             let profiles: Vec<Value> = f
                 .profiles
@@ -299,6 +368,10 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
         "t3_thread_list" => {
             f.thread_lists
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if f.list_down.load(std::sync::atomic::Ordering::SeqCst) {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let hidden = f.hidden.lock().expect("hidden").clone();
             let statuses: Vec<&str> = args["statuses"]
                 .as_array()
                 .map(|a| a.iter().filter_map(Value::as_str).collect())
@@ -321,13 +394,41 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
                     .filter(|t| statuses.contains(&t["status"].as_str().unwrap_or("")))
                     .cloned(),
             );
+            if statuses.is_empty() {
+                let title = args["titleContains"].as_str().unwrap_or("");
+                threads.extend(
+                    f.launched
+                        .lock()
+                        .expect("launched")
+                        .iter()
+                        .rev()
+                        .filter(|(id, t, _)| t.contains(title) && !hidden.contains(id))
+                        .map(|(id, t, _)| {
+                            json!({
+                                "threadId": id, "title": t, "status": "running",
+                                "link": format!("t3-thread://v2/env/{id}")
+                            })
+                        }),
+                );
+            }
             json!({"threads": threads})
         }
         "t3_thread_read" => {
             let thread = args["threadId"].as_str().unwrap_or("");
-            match f.reads.lock().expect("reads").get(thread) {
-                Some(read) => read.clone(),
-                None => return tool_error("Thread not found."),
+            let launched = f
+                .launched
+                .lock()
+                .expect("launched")
+                .iter()
+                .find(|(id, _, _)| id == thread)
+                .cloned();
+            match (f.reads.lock().expect("reads").get(thread), launched) {
+                (Some(read), _) => read.clone(),
+                (None, Some((_, title, message))) if args["view"] == "messages" => json!({
+                    "thread": {"status": "running", "title": title},
+                    "items": [{"type": "user_message", "text": message}]
+                }),
+                _ => return tool_failure("thread_not_found", "Thread not found."),
             }
         }
         "t3_pending_request" => {
@@ -378,13 +479,41 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
                 return tool_error("Outside a thread, pass either projectId or scratch.");
             }
             f.launches.lock().expect("launches").push(args.clone());
-            let key = args["clientRequestId"].as_str().unwrap_or("").to_string();
+            let key = format!(
+                "s{session}\x00{}",
+                args["clientRequestId"].as_str().unwrap_or("")
+            );
             let mut threads = f.threads.lock().expect("threads");
             let n = threads.len() + 1;
-            let thread = threads
-                .entry(key)
-                .or_insert_with(|| format!("thread-{n}"))
-                .clone();
+            let thread = match threads.get(&key) {
+                Some(thread) => thread.clone(),
+                None => {
+                    let thread = format!("thread-{n}");
+                    threads.insert(key, thread.clone());
+                    f.launched.lock().expect("launched").push((
+                        thread.clone(),
+                        args["title"].as_str().unwrap_or("").to_string(),
+                        args["message"].as_str().unwrap_or("").to_string(),
+                    ));
+                    if f.hide_new_threads.load(std::sync::atomic::Ordering::SeqCst) {
+                        f.hidden.lock().expect("hidden").push(thread.clone());
+                    }
+                    thread
+                }
+            };
+            if f.lose_launch_reply
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+            let status = f
+                .launch_reply_status
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if status != 0 {
+                return StatusCode::from_u16(status)
+                    .expect("status")
+                    .into_response();
+            }
             json!({"threadId": thread, "link": format!("t3-thread://v2/env/{thread}")})
         }
         other => return tool_error(&format!("unknown tool {other}")),
@@ -396,6 +525,12 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
         format!("event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"progress\"}}\n\ndata: {reply}\n\n"),
     )
         .into_response()
+}
+
+/// A tool error as T3 answers one: its `OrchestratorMcpFailure` as text.
+fn tool_failure(code: &str, message: &str) -> Response {
+    let text = json!({"_tag": "OrchestratorMcpFailure", "code": code, "message": message});
+    tool_error(&text.to_string())
 }
 
 fn tool_error(text: &str) -> Response {
