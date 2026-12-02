@@ -186,6 +186,29 @@ pub async fn run_agent_requests(
         {
             continue;
         }
+        // An older app's stale claim: the owner decides, recorded before it
+        // is claimed ([`crate::launches::hold_for_owner`]).
+        if record.is_none()
+            && let Some(device) = crate::launches::device_claim(req.claimed_by.as_deref())
+        {
+            let held = LaunchRecord {
+                table: "agent_requests".into(),
+                request_id: req.request_id.clone(),
+                runner: worker.to_string(),
+                title: agent_title(req.request_text.trim(), CLUSTER_TARGET),
+                started_at: now,
+                attempt: 1,
+                key: crate::t3::agent_request_key(&req.requested_by, &req.request_id),
+                ..LaunchRecord::default()
+            };
+            let why = crate::launches::hold_for_owner(client, &held, device, now).await;
+            eprintln!(
+                "prism-worker: agent request {} waits: {why}",
+                req.request_id
+            );
+            retries.wait(&key, now);
+            continue;
+        }
         // Its own claim, kept while it waited: no new claim to write.
         let own = (record.is_some() || retries.waiting(&key))
             && req.claimed_by.as_deref() == Some(worker);
@@ -357,18 +380,18 @@ pub async fn process_agent_request(
         // A record round 2 of P10 step 6 wrote keeps no launch arguments:
         // planned again for its machine and project, then sent as its next
         // attempt.
+        // One recorded for an older app's claim names no route either
+        // ([`crate::launches::hold_for_owner`]): the request picks it now.
         Prior::Again(record) if record.args.is_null() => {
-            match plan_first(
-                t3,
-                client,
-                worker,
-                now,
-                req,
-                &record.machine,
-                &record.project_id,
-            )
-            .await
-            {
+            let (machine, project_id) = if record.machine.is_empty() {
+                match select_target(client, cfg, secrets, worker, now, req).await? {
+                    Some(picked) => picked,
+                    None => return Ok(Ran::Done),
+                }
+            } else {
+                (record.machine.clone(), record.project_id.clone())
+            };
+            match plan_first(t3, client, worker, now, req, &machine, &project_id).await {
                 Ok(planned) => {
                     let from = crate::launches::again_with(&record, planned);
                     crate::launches::launch_again_from(client, t3, &record, &from, worker, now)
@@ -1577,6 +1600,31 @@ mod tests {
                 .await
                 .unwrap()
         );
+        // The first pass finds T3 down: the owner is still asked, before
+        // the claim that would forget the phone held it. A restart (no
+        // backoff in memory) then finds the question, never a fresh launch.
+        {
+            let dead = Arc::new(Config {
+                cluster_machine: "david-server".into(),
+                t3_url: "http://127.0.0.1:9/mcp".into(),
+                ..Default::default()
+            });
+            let hub = T3Hub::new(Arc::clone(&dead), Arc::clone(&secrets));
+            run_agent_requests(
+                &client,
+                &dead,
+                &hub,
+                &pusher,
+                &secrets,
+                "w0",
+                now + 390,
+                300,
+                &Retries::default(),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(record("d1").await.state, LaunchState::Uncertain);
         pass(now + 400).await;
         assert_eq!(t3.launch_calls(), 0, "nothing launched unasked");
         assert!(outcome("d1").await.done_at.is_none());

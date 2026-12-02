@@ -519,6 +519,26 @@ impl LeaderWork {
                 }
             }
             let now = (self.now)();
+            // An older app's stale claim: the owner decides, recorded before
+            // it is claimed ([`crate::launches::hold_for_owner`]).
+            if record.is_none()
+                && let Some(device) = crate::launches::device_claim(req.claimed_by.as_deref())
+            {
+                let held = rocky_prism::LaunchRecord {
+                    table: "alert_actions".into(),
+                    request_id: req.request_id.clone(),
+                    runner: self.worker.clone(),
+                    title: format!("Fix for #{} {}", row.number, row.alert().name()),
+                    started_at: now,
+                    attempt: 1,
+                    key: crate::t3::fix_key(&req.instruction, &req.requested_by, &req.request_id),
+                    ..rocky_prism::LaunchRecord::default()
+                };
+                let why = crate::launches::hold_for_owner(&self.client, &held, device, now).await;
+                eprintln!("prism-worker: fix {} waits: {why}", req.request_id);
+                self.retries.wait(&key, now);
+                continue;
+            }
             let own = (record.is_some() || self.retries.waiting(&key))
                 && req.claimed_by.as_deref() == Some(self.worker.as_str());
             if !own
@@ -1452,6 +1472,86 @@ mod tests {
                 .expect("get")
                 .is_some()
         );
+    }
+
+    /// Round-4 finding: a fix an older app held (a stale `device:` claim) is
+    /// recorded for the owner before it is claimed, so neither T3 failing
+    /// while the fix would be planned nor a restart turns it into a launch
+    /// nobody asked for. Their yes launches it once, as attempt 2.
+    #[tokio::test]
+    async fn a_fix_an_older_app_held_waits_for_the_owner_whatever_t3_does() {
+        let rig = rig().await;
+        let work = rig.work("prism-worker-0");
+        rig.fire("NodeNotReady").await;
+        work.tick().await.expect("tick");
+        rig.request("r1", "fix", "").await;
+        let now = rig.clock.load(Ordering::SeqCst);
+        assert!(
+            rig.client
+                .claim_alert_action("r1", "device:david-phone", now, now - CLAIM_TIMEOUT_SECS)
+                .await
+                .expect("claim")
+        );
+        rig.clock
+            .fetch_add(CLAIM_TIMEOUT_SECS + 1, Ordering::SeqCst);
+        rig.t3.failing_tools.lock().expect("failing").insert(
+            "t3_environment_links".into(),
+            ("orchestration_error".into(), "busy".into()),
+        );
+        work.tick().await.expect("tick");
+        rig.t3.failing_tools.lock().expect("failing").clear();
+        // A restart: the same worker, nothing in memory.
+        drop(work);
+        let work = rig.work("prism-worker-0");
+        rig.clock.fetch_add(600, Ordering::SeqCst);
+        work.tick().await.expect("tick");
+        assert_eq!(rig.t3.launch_calls(), 0, "nothing launched unasked");
+        let record = rig
+            .client
+            .launch_record(rocky_prism::RequestTable::AlertActions, "r1")
+            .await
+            .expect("read")
+            .expect("record");
+        assert_eq!(record.state, rocky_prism::LaunchState::Uncertain);
+        let questions = rig.client.list_open_questions().await.expect("questions");
+        assert_eq!(questions.len(), 1);
+        assert_eq!(
+            questions[0].question_id,
+            "prism.relaunch.alert_actions.r1.1"
+        );
+        let payload = &questions[0].payload;
+        assert!(payload.contains("david-phone"), "{payload}");
+        assert!(payload.contains("Fix for #1 NodeNotReady"), "{payload}");
+        assert!(!payload.contains("running on"), "{payload}");
+        // Their yes launches it, once.
+        let now = rig.clock.load(Ordering::SeqCst);
+        rig.client
+            .answer_relaunch("prism.relaunch.alert_actions.r1.1", true, now)
+            .await
+            .expect("answer");
+        rig.clock.fetch_add(60, Ordering::SeqCst);
+        work.tick().await.expect("tick");
+        assert_eq!(rig.t3.launch_calls(), 1);
+        let done = rig
+            .client
+            .alert_action("r1")
+            .await
+            .expect("get")
+            .expect("r1");
+        assert!(done.done_at.is_some());
+        assert!(done.error.is_empty(), "{}", done.error);
+        assert!(!done.thread_id.is_empty());
+        let record = rig
+            .client
+            .launch_record(rocky_prism::RequestTable::AlertActions, "r1")
+            .await
+            .expect("read")
+            .expect("record");
+        assert_eq!(record.attempt, 2);
+        assert_eq!(record.state, rocky_prism::LaunchState::Launched);
+        rig.clock.fetch_add(600, Ordering::SeqCst);
+        work.tick().await.expect("tick");
+        assert_eq!(rig.t3.launch_calls(), 1);
     }
 
     /// Round-3 finding 4: a fix planned on a machine whose T3 doesn't answer
