@@ -1,0 +1,417 @@
+// The turns of one conversation (AssistantSession): one runs at a time, in a
+// scope that outlives the screen that started it (the overlay closes, the
+// turn goes on). What the owner sends while one runs steers it: Harness.run
+// takes it at its next round ([Turns.Turn.drain]). What that turn didn't
+// take when it ends (it answered just then, failed, or the owner stopped it)
+// starts one more turn, which takes the rest.
+//
+// A message belongs to the conversation it was sent in from the moment it
+// is sent: [post] registers it on the main thread, before its screen capture
+// and lookup run, as a [Sent] in the queue marked as preparing. The queue is
+// in send order, and a message is taken (as a steer, or to start a turn)
+// only once every message sent before it was: a later message never
+// overtakes one still preparing. A turn takes only its own conversation's
+// messages. Deleting or clearing a conversation ([drop]) takes all of its
+// messages, preparing ones included, and none of them runs anywhere. Nothing
+// is ever moved to another conversation: a session showing another chat
+// (the chat strip swaps sessions) leaves this one's turn running in the
+// background, and what was sent for it stays queued here.
+//
+// Whether a message steers or starts a turn is decided on the main thread
+// in one step with nothing suspending ([pump], [take]), and a turn's end
+// checks the queue on the main thread too, in its finally ([ended]): so a
+// message never waits in the queue with no turn left to take it. A turn
+// starts undispatched, so even one stopped at once runs its finally. No
+// Android in this file: the JVM tests run it (TurnsTest.kt).
+
+package at.quickme.prism.assistant
+
+import at.quickme.prism.assistant.core.OwnerTap
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CompletableJob
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * A message the owner sent: what they wrote or said, what they attached,
+ * what the transcript shows when not [text] (an action on a surface), what
+ * the phone found for it (Lookup.framed), and the screen captured at the
+ * moment it was sent ([screenshot]).
+ */
+data class Steering(
+    val text: String,
+    val attachments: List<AssistAttachment> = emptyList(),
+    val shown: String? = null,
+    val found: String? = null,
+    val screenshot: AssistAttachment? = null,
+)
+
+class Turns(
+    /** Where turns and the messages' preparation run, on the main thread; it outlives the overlay. */
+    private val scope: CoroutineScope,
+    /** The main thread, where [post] registers and [pump] decides (Dispatchers.Main.immediate). */
+    private val main: CoroutineContext,
+    /** The conversation now: a message belongs to the one it was sent in. */
+    private val conversation: () -> String,
+    /** A turn started (true) or ended: the session's Compose state. */
+    private val onRunning: (Boolean) -> Unit,
+    /** Runs one turn; it takes what is queued for it through [Turn.drain]. */
+    private val run: suspend (Turn) -> Unit,
+    /** Deadline for each capture and lookup so a stalled IO/Binder call never wedges the chat. */
+    private val prepareTimeoutMs: Long = PREPARE_TIMEOUT_MS,
+    /** At least one ticket of the current conversation is preparing (true) or none (false). */
+    private val onPreparing: (Boolean) -> Unit = {},
+    /** Called when capture or lookup exceeds [prepareTimeoutMs] and its IO thread may remain blocked. */
+    private val onPrepareTimeout: (String) -> Unit = {},
+) {
+    /** A turn: of [conversation], begun by [message]. */
+    inner class Turn internal constructor(
+        val conversation: String,
+        val message: Steering,
+        /** A met wait's turn (Waiter): no one looking, so no screenshot of the owner's. */
+        val background: Boolean,
+        /** The owner's tap on a surface that started it (act), only when it did. */
+        val tap: OwnerTap?,
+    ) {
+        internal lateinit var job: Job
+
+        /** The screen as it was when the owner sent the latest message, until a screenshot takes it. */
+        private var pending: AssistAttachment? = if (background) null else message.screenshot
+
+        /**
+         * The screen at the latest send, once: the first screenshot after a
+         * message shows what the owner saw when sending it, and later ones
+         * (after the turn opened an app, say) are null, so the caller
+         * captures the screen as it is then.
+         */
+        @Synchronized fun takeScreenshot(): AssistAttachment? = pending.also { pending = null }
+
+        /**
+         * What was sent for this turn since it last looked, taken from the
+         * queue: the caller appends it to the conversation at once (the
+         * owner sees it as said once taken). The latest message's screen
+         * replaces whatever the turn hadn't taken yet, also when that
+         * message has none (an older screen would show a moment the owner
+         * has moved on from). A background turn never takes one.
+         */
+        fun drain(): List<Steering> = take(this).also { steered ->
+            if (!background && steered.isNotEmpty()) synchronized(this) { pending = steered.last().screenshot }
+        }
+
+        /**
+         * Before a turn ends: waits (bounded by [prepareTimeoutMs]) for any
+         * tickets registered for this conversation while the turn ran to
+         * finish preparing, then drains them into this turn so they don't
+         * start extra follow-up turns.
+         */
+        suspend fun awaitDrain(): List<Steering> {
+            if (job.isCancelled) return emptyList()
+            val pendingJobs = synchronized(queue) {
+                queue.filter { it.conversation == conversation && it.preparing }.mapNotNull { it.preparation }
+            }
+            if (pendingJobs.isNotEmpty()) {
+                withTimeoutOrNull(prepareTimeoutMs) {
+                    for (p in pendingJobs) p.join()
+                }
+            }
+            return drain()
+        }
+    }
+
+    /**
+     * A message sent in [conversation] ([post]): queued from the moment it
+     * was sent, preparing until its capture and lookup are done.
+     */
+    inner class Sent internal constructor(
+        val conversation: String,
+        message: Steering,
+        val background: Boolean,
+        val tap: OwnerTap?,
+    ) {
+        /** What goes to the model: once prepared, with its screenshot and what was found. Guarded by the queue. */
+        internal var message: Steering = message
+        /** Its capture and lookup still run. Guarded by the queue. */
+        internal var preparing = true
+        /** The turn that took it (started or steered by it). Guarded by the queue. */
+        internal var takenBy: Turn? = null
+        internal var preparation: Job? = null
+
+        /** Done once the turn that took it ended, or it was dropped or cancelled. */
+        internal val done: CompletableJob = Job()
+
+        /** Waits until the turn that took it ended, or it went; cancelling the wait leaves the message be. */
+        suspend fun join() = done.join()
+
+        /**
+         * Main thread. Not taken yet (preparing or queued): it goes, and
+         * nothing of it starts. Taken: the turn it is part of stops, if that
+         * one still runs (what else is queued starts the next, as with [stop]).
+         */
+        fun cancel() {
+            val (queued, by) = synchronized(queue) { queue.remove(this) to takenBy }
+            if (queued) {
+                preparation?.cancel()
+                done.complete()
+                updatePreparing()
+                pump()
+            } else if (by != null && current === by) {
+                by.job.cancel()
+            }
+        }
+    }
+
+    /** In send order. Guarded by itself: the harness drains it from its own thread. */
+    private val queue = ArrayDeque<Sent>()
+    private var current: Turn? = null // main thread
+
+    /** A turn is running. Main thread. */
+    var running = false
+        private set
+
+    /** At least one message of the current conversation is still preparing. Main thread. */
+    var preparing = false
+        private set
+
+    private fun updatePreparing() {
+        val conv = conversation()
+        val now = synchronized(queue) { queue.any { it.preparing && it.conversation == conv } }
+        if (now != preparing) {
+            preparing = now
+            onPreparing(now)
+        }
+    }
+
+    /** No turn runs and nothing sent waits (preparing or queued). Main thread. */
+    val idle: Boolean get() = !running && synchronized(queue) { queue.isEmpty() }
+
+    /**
+     * [post]s [message] and waits until the turn that took it ended;
+     * cancelling the wait doesn't stop that turn ([stop] does) or the
+     * message, once it was sent (the overlay closing as the owner sends:
+     * the message goes out).
+     */
+    suspend fun send(
+        message: Steering,
+        background: Boolean = false,
+        tap: OwnerTap? = null,
+        capture: suspend () -> AssistAttachment? = { null },
+        lookup: suspend () -> String? = { null },
+    ) {
+        withContext(main) { post(message, background, tap, capture, lookup) }.join()
+    }
+
+    /**
+     * Main thread. Sends [message] in the conversation now: it is queued at
+     * once, before [capture] (the screen at send time, skipped for
+     * [background] turns) and [lookup] (what the phone finds for it) run in
+     * parallel, so the screenshot is bound to the moment it was sent, its
+     * place in the order is the moment it was sent, and the conversation it
+     * belongs to is the one it was sent in. Once prepared, and every message
+     * before it was taken, it starts a turn or steers the one running.
+     * Preparation runs in the turns' scope, not the caller's.
+     */
+    fun post(
+        message: Steering,
+        background: Boolean = false,
+        tap: OwnerTap? = null,
+        capture: suspend () -> AssistAttachment? = { null },
+        lookup: suspend () -> String? = { null },
+    ): Sent {
+        val s = Sent(conversation(), message, background, tap)
+        synchronized(queue) { queue.addLast(s) }
+        updatePreparing()
+        // Undispatched: the capture starts now, as the owner sends.
+        // Capture and lookup run on IO outside the inner coroutineScope so a
+        // stalled blocking call (e.g. a wedged shell Binder) is abandoned at
+        // [prepareTimeoutMs] without hanging the queue.
+        val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val shotDeferred = if (message.screenshot != null || background) null else scope.async(Dispatchers.IO) {
+                runCatching { capture() }.getOrNull()
+            }
+            val foundDeferred = if (message.found != null) null else scope.async(Dispatchers.IO) {
+                runCatching { lookup() }.getOrNull()
+            }
+            // They run in the turns' scope, not this job's: a Stop that cancels
+            // this job before the bounded waits start must cancel them too.
+            try {
+                val (shot, found) = coroutineScope {
+                    val c = shotDeferred?.let { async { awaitBounded(it, "capture") } }
+                    val f = foundDeferred?.let { async { awaitBounded(it, "lookup") } }
+                    (message.screenshot ?: c?.await()) to (message.found ?: f?.await())
+                }
+                withContext(main) { prepared(s, message.copy(found = found, screenshot = shot)) }
+            } finally {
+                shotDeferred?.cancel()
+                foundDeferred?.cancel()
+            }
+        }
+        s.preparation = job
+        return s
+    }
+
+    private suspend fun <T> awaitBounded(deferred: Deferred<T?>, what: String): T? {
+        var timedOut = false
+        val result = try {
+            withTimeoutOrNull(prepareTimeoutMs) { deferred.await() }.also {
+                if (it == null && deferred.isActive) timedOut = true
+            }
+        } finally {
+            if (deferred.isActive) deferred.cancel()
+        }
+        if (timedOut) onPrepareTimeout(what)
+        return result
+    }
+
+    /** Main thread: [s] is ready to go, unless it went meanwhile. */
+    private fun prepared(s: Sent, message: Steering) {
+        synchronized(queue) {
+            if (s !in queue) return
+            s.message = message
+            s.preparing = false
+        }
+        updatePreparing()
+        pump()
+    }
+
+    /**
+     * Main thread, without suspending: no turn runs and the oldest message
+     * is ready, so it starts one. With a turn running, ready messages wait
+     * for its next round ([take]) or its end ([ended]).
+     */
+    private fun pump() {
+        while (current == null) {
+            val next = synchronized(queue) {
+                queue.firstOrNull()?.takeIf { !it.preparing }?.also { queue.removeFirst() }
+            } ?: return
+            // Never in another conversation than its own. [drop] takes a
+            // conversation's messages as the session lets it go, so this
+            // doesn't happen; if it did, the message goes, not elsewhere.
+            if (next.conversation != conversation()) {
+                next.done.complete()
+                continue
+            }
+            start(next)
+        }
+    }
+
+    private fun start(s: Sent) {
+        val t = Turn(s.conversation, s.message, s.background, s.tap)
+        synchronized(queue) { s.takenBy = t }
+        // Undispatched: the body is entered at once, so its finally runs
+        // however soon the turn is stopped.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val me = currentCoroutineContext()[Job]!!
+            t.job = me
+            current = t
+            running = true
+            onRunning(true)
+            try {
+                run(t)
+            } finally {
+                ended(t)
+            }
+        }.invokeOnCompletion { s.done.complete() }
+    }
+
+    private fun take(t: Turn): List<Steering> {
+        // Stopped: what is queued starts the next turn rather than vanish into this one.
+        if (t.job.isCancelled) return emptyList()
+        val taken = synchronized(queue) {
+            val out = ArrayList<Sent>()
+            // In send order: one still preparing, or of another conversation, holds back what came after it.
+            while (true) {
+                val head = queue.firstOrNull() ?: break
+                if (head.preparing || head.conversation != t.conversation) break
+                queue.removeFirst()
+                head.takenBy = t
+                out += head
+            }
+            out
+        }
+        for (s in taken) t.job.invokeOnCompletion { s.done.complete() }
+        return taken.map { it.message }
+    }
+
+    /** A turn ended, however it did (main thread): what is queued next starts the next one. */
+    private fun ended(t: Turn) {
+        if (current !== t) return
+        current = null
+        running = false
+        onRunning(false)
+        pump()
+    }
+
+    /** Stops the running turn and cancels any preparing tickets of the current conversation; what is ready starts the next. Main thread. */
+    fun stop() {
+        val conv = conversation()
+        val gone = synchronized(queue) {
+            queue.filter { it.preparing && it.conversation == conv }.also { queue.removeAll(it.toSet()) }
+        }
+        gone.forEach {
+            it.preparation?.cancel()
+            it.done.complete()
+        }
+        updatePreparing()
+        current?.job?.cancel()
+        if (gone.isNotEmpty()) pump()
+    }
+
+    /**
+     * Main thread. [conversation] was deleted or cleared: every message sent
+     * in it goes, preparing ones too, and starts nothing anywhere. Its
+     * running turn is the caller's to stop.
+     */
+    fun drop(conversation: String) {
+        val gone = synchronized(queue) { queue.filter { it.conversation == conversation }.also { queue.removeAll(it.toSet()) } }
+        gone.forEach {
+            it.preparation?.cancel()
+            it.done.complete()
+        }
+        updatePreparing()
+        if (gone.isNotEmpty()) pump()
+    }
+
+    companion object {
+        /** Maximum time a single capture or lookup may block preparation. */
+        const val PREPARE_TIMEOUT_MS = 3_000L
+    }
+}
+
+/**
+ * Enforces at most one live session per conversation ID in this process:
+ * [resolve] reuses an existing live session, and [register] refuses to
+ * overwrite a different live session for the same conversation.
+ */
+internal class SessionRegistry<T : Any> {
+    private val live = LinkedHashMap<String, T>()
+
+    fun get(id: String): T? = synchronized(live) { live[id] }
+
+    fun all(): List<T> = synchronized(live) { live.values.toList() }
+
+    /** Returns the live session for [id] if one exists, otherwise invokes [create]. */
+    fun resolve(id: String?, create: () -> T): T = synchronized(live) {
+        id?.let { live[it] } ?: create()
+    }
+
+    /** Takes [id] in the registry, leaving [old], and evicts excess idle sessions. */
+    fun register(id: String, session: T, old: String? = null, maxLive: Int = Int.MAX_VALUE, isIdle: (T) -> Boolean = { false }) = synchronized(live) {
+        if (old != null && live[old] === session) live.remove(old)
+        val existing = live[id]
+        check(existing == null || existing === session) {
+            "A live session already exists for conversation $id"
+        }
+        live[id] = session
+        val idle = live.entries.filter { (_, s) -> s !== session && isIdle(s) }
+        idle.take((live.size - maxLive).coerceAtLeast(0)).forEach { live.remove(it.key) }
+    }
+}

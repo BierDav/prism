@@ -84,6 +84,8 @@ internal class ClaudeVoice(
         fun level(level: Float)
         /** Speech began. */
         fun speech()
+        /** What was heard so far, before the utterance ends. */
+        fun partial(text: String) = Unit
         /** The utterance ended and is being written down. */
         fun writing()
         /** What was said in one utterance. */
@@ -310,9 +312,10 @@ internal class ClaudeVoice(
                 try {
                     if (!broken) {
                         val terms = if (n == 0) keyterms() else emptyList()
-                        // Only the last piece's answer counts; the others say what was heard so far.
+                        // The last piece's answer is the final transcript; earlier pieces show what was heard so far.
                         val text = send(ClaudeSpeech.piece(pcm, id, n, final, language, terms), timed = final)
                         if (final) result = text
+                        else if (text.isNotBlank()) post { events.partial(text.trim()) }
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "voice session piece $n failed", e)

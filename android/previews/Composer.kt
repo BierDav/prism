@@ -49,8 +49,9 @@ internal fun listeningVoice(speaking: Boolean = true): VoiceInput {
                 @Suppress("UNCHECKED_CAST")
                 (f.get(this) as androidx.compose.runtime.MutableState<Any>).value = value
             }
-            set("state", VoiceInput.State.Listening)
+            set("current", VoiceInput.State.Listening)
             set("speaking", speaking)
+            if (speaking) set("heard", "What's on my calendar tomorrow")
         }
     }
 }

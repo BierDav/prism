@@ -22,6 +22,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.graphics.Bitmap
 import android.os.Binder
 import android.os.Bundle
 import android.os.Handler
@@ -245,6 +246,29 @@ object Shell {
                 writeString("")
             }) { readString() }
         } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Captures the topmost visible app task on the default display other
+     * than [excludeClass] through the uid-2000 shell server
+     * (Hidden.captureUnderlyingTask), without hiding any overlay. Returns null without the server or if no snapshot is
+     * available. Blocks: call off the main thread.
+     */
+    @JvmStatic
+    fun captureUnderlyingTask(excludeClass: String): Bitmap? {
+        check(Looper.myLooper() != Looper.getMainLooper()) { "Shell.captureUnderlyingTask blocks; call it off the main thread" }
+        val s = server ?: return null
+        if (!s.isBinderAlive) return null
+        return try {
+            transact(s, Protocol.DESCRIPTOR, Protocol.PRISM_CAPTURE_TASK, {
+                writeString(excludeClass)
+            }) {
+                if (readInt() != 0) Bitmap.CREATOR.createFromParcel(this) else null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "captureUnderlyingTask", e)
             null
         }
     }

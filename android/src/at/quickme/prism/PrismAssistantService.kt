@@ -108,6 +108,10 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     @Volatile var screenshot: Bitmap? = null
         private set
 
+    /** When [screenshot] came (SystemClock.elapsedRealtime), 0 without one. */
+    @Volatile var screenshotAt: Long = 0L
+        private set
+
     /** What was open under the overlay when this invocation began, if Android said (core/ScreenContext.kt). */
     @Volatile var under: ScreenContext.Under? = null
         private set
@@ -116,6 +120,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         setUiEnabled(false) // The activity draws the overlay in the assistant layer.
         // A new invocation: the last one's screen is stale; this one's comes after onShow.
         screenshot = null
+        screenshotAt = 0L
         under = null
     }
 
@@ -146,6 +151,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
         this.screenshot = screenshot
+        screenshotAt = if (screenshot != null) android.os.SystemClock.elapsedRealtime() else 0L
     }
 
     override fun onShow(args: Bundle?, showFlags: Int) {
@@ -209,6 +215,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
 
     private fun dismiss() {
         screenshot = null
+        screenshotAt = 0L
         under = null
         if (current === this) current = null
         val activity = overlay

@@ -183,6 +183,12 @@ internal class VoiceInput(private val context: Context) {
             override fun speech() {
                 speaking = true
             }
+            override fun partial(text: String) {
+                if (claude === voice) {
+                    heard = if (said.isEmpty()) text else "$said $text"
+                    speaking = true
+                }
+            }
             override fun writing() {
                 state = State.Thinking
                 level = 0f

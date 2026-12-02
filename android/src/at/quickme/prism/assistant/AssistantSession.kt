@@ -66,7 +66,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -83,7 +82,12 @@ class AssistantSession(
     /** The renderer of this conversation's surfaces, shared by the screens showing it (a form's unsent values stay). */
     val surfaces by lazy { SurfaceHost(app) }
     private val memory = AssistantMemory(app)
-    /** The screen the phone's tools act from, and how they see the screen ([attach]). */
+    /**
+     * The screen the phone's tools act from, and how they see the screen
+     * ([attach]); once no screen uses the session, what of the capture works
+     * without one ([ScreenCapture.withoutScreen]), so a turn going on after
+     * the overlay closed still sees the screen.
+     */
     private var context: Context = context
     private var capture: ScreenCapture = capture
     private var attached = 0
@@ -96,6 +100,10 @@ class AssistantSession(
 
     /** A turn is running. */
     var running by mutableStateOf(false)
+        private set
+
+    /** At least one message of this conversation is preparing (capture/lookup). */
+    var preparing by mutableStateOf(false)
         private set
 
     /** The conversation's ID in Rocky (Conversations.newId). */
@@ -114,7 +122,16 @@ class AssistantSession(
     /** What the owner did by hand on the cards since the last turn, for the next one. */
     private val notes = HandNotes()
     private var storing: Job? = null
-    private var turn: Job? = null
+    /** Its turns: one at a time; what is sent meanwhile steers it (Turns). */
+    private val turns = Turns(
+        turnScope,
+        Dispatchers.Main.immediate,
+        { conversationId },
+        { running = it },
+        ::runTurn,
+        onPreparing = { preparing = it },
+        onPrepareTimeout = { what -> Log.w(TAG, "turn preparation timed out ($what); blocking IO thread may remain") },
+    )
 
     init {
         hold(null)
@@ -149,11 +166,11 @@ class AssistantSession(
      * surface that started the turn, which may confirm one action during a
      * call (CallGuard).
      */
-    private fun harness(model: String, background: Boolean = false, tap: OwnerTap? = null): Harness {
+    private fun harness(model: String, background: Boolean = false, tap: OwnerTap? = null, turnCapture: ScreenCapture = ScreenCapture.None): Harness {
         val m = matrix.also { matrixClient = it }
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
-            tools = phoneTools(context, capture, TurnGuard.turn(tap)) + homeTools(app) { context } + matrixTools(m) + mailTools(app) + t3Tools(app) + webTools(app) +
+            tools = phoneTools(context, turnCapture, TurnGuard.turn(tap)) + homeTools(app) { context } + matrixTools(m) + mailTools(app) + t3Tools(app) + webTools(app) +
                 waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app) + browserTools(app) { context } + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null }),
             systemPrompt = {
                 SystemPrompt.build(
@@ -176,33 +193,53 @@ class AssistantSession(
 
     /**
      * One turn: [text] and [attachments] to the assistant, the transcript
-     * updated as it works. Returns when the turn ended (or failed: the
-     * transcript says why). [background]: a met wait continues the
-     * conversation (Waiter), with no screen.
+     * updated as it works. Runs in [turnScope] so it keeps going if the
+     * overlay closes; suspending here waits for the turn to finish without
+     * cancelling it when the caller's scope ends. If a turn is already
+     * running, the message steers it (Turns), or starts the next turn if
+     * that one ends first; this returns once the turn that took it ended.
+     * The message belongs to this conversation from the moment it is sent:
+     * deleted or cleared meanwhile, it runs nowhere.
+     * [background]: a met wait continues the conversation (Waiter), with no screen.
      */
     suspend fun send(text: String, attachments: List<AssistAttachment> = emptyList(), shown: String? = null, background: Boolean = false) =
         send(text, attachments, shown, background, tap = null)
+
+    /**
+     * [send] without the wait, on the main thread: the message's handle, to
+     * wait for its turn ([Turns.Sent.join]) or take it back
+     * ([Turns.Sent.cancel]: still preparing or queued, it never starts;
+     * taken, its turn stops). The watch's ask, which its Stop or a newer ask
+     * replaces.
+     */
+    fun post(text: String): Turns.Sent = turns.post(
+        Steering(text),
+        capture = { capture.capture() },
+        lookup = { PhoneIndex.found(app, text) },
+    )
 
     /**
      * [send], for a turn the owner's [tap] on a surface started ([act]): only
      * here does a turn carry one, so nothing typed, spoken or said by a tool
      * stands in for it.
      */
-    private suspend fun send(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?) {
-        if (running) return
-        running = true
-        turn = currentCoroutineContext()[Job]
+    private suspend fun send(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?) =
+        // Capture the screen at send time (not later when a tool asks); an action on a surface names nothing new.
+        turns.send(
+            Steering(text, attachments, shown),
+            background,
+            tap,
+            capture = { capture.capture() },
+            lookup = { if (shown == null) PhoneIndex.found(app, text) else null },
+        )
+
+    private suspend fun runTurn(t: Turns.Turn) {
         // The conversation this turn belongs to: once it is deleted
         // ([dropDeleted]), nothing of the turn reaches the next one.
-        val mine = conversationId
+        val mine = t.conversation
+        val (text, attachments, shown, found) = t.message
         val timing = TurnTiming()
-        val model = try {
-            AssistantModel.forTurn(app)
-        } catch (e: CancellationException) {
-            running = false
-            turn = null
-            throw e
-        }
+        val model = AssistantModel.forTurn(app)
         if (model == null) {
             // No model set: the assistant doesn't run, and says why.
             Log.w(TAG, "assistant turn refused: no model set")
@@ -212,15 +249,14 @@ class AssistantSession(
                     .after(Event.Failed(Problems.NO_MODEL))
                 save()
             }
-            running = false
-            turn = null
             return
         }
         val note = notes.take()
-        val harness = harness(model, background, tap)
+        // The screen at send time for the first screenshot after each message;
+        // a live capture after that, through the session's capture as it is
+        // then (the overlay's, or once it closed, the shell snapshot alone).
+        val harness = harness(model, t.background, t.tap, ScreenCapture { t.takeScreenshot() ?: if (t.background) null else capture.capture() })
         try {
-            // An action on a surface names nothing new; the owner's own words may.
-            val found = if (shown == null) runCatching { PhoneIndex.found(app, text) }.getOrNull() else null
             val result = harness.run(
                 history, text, attachments,
                 emit = { e -> timing.saw(e); withContext(Dispatchers.Main) { if (conversationId == mine) apply(e) } },
@@ -228,6 +264,8 @@ class AssistantSession(
                 note = note,
                 shown = shown,
                 found = found,
+                drain = t::drain,
+                drainFinal = t::awaitDrain,
             )
             if (conversationId == mine) history = result
         } catch (e: CancellationException) {
@@ -244,9 +282,8 @@ class AssistantSession(
             Log.w(TAG, "assistant turn failed (${e.javaClass.simpleName}): $problem")
             if (conversationId == mine) transcript = transcript.settled().after(Event.Failed(problem))
         } finally {
+            // What is still queued starts the next turn (Turns.ended), after this.
             timing.done()
-            running = false
-            turn = null
             if (conversationId == mine) {
                 save()
                 store(now = true)
@@ -257,11 +294,11 @@ class AssistantSession(
 
     /**
      * Stops the turn that is running (the owner's stop): what it did so far
-     * stays, the transcript settles where it got to, and the next turn
-     * goes on from there.
+     * stays, the transcript settles where it got to, and any steering message
+     * still queued starts a follow-up turn so nothing sent is lost.
      */
     fun stop() {
-        turn?.cancel()
+        turns.stop()
     }
 
     /**
@@ -497,6 +534,8 @@ class AssistantSession(
     fun clear() {
         store(now = true)
         val old = conversationId
+        // What was sent in it and hasn't run yet goes with it.
+        turns.drop(old)
         transcript = Transcript()
         history = emptyList()
         notes.clear()
@@ -507,11 +546,17 @@ class AssistantSession(
         hold(old)
     }
 
-    /** Continues stored conversation [s] (the history screen opened it). */
+    /**
+     * Continues stored conversation [s] (the history screen opened it), in
+     * a session with nothing of its own going on (a new one, in practice):
+     * never while a turn runs or a message waits, which belong to the
+     * conversation they were sent in.
+     */
     fun open(s: ConversationSnapshot) {
-        if (running) return
+        if (!turns.idle) return
         store(now = true)
         val old = conversationId
+        turns.drop(old)
         conversationId = s.id
         createdAt = s.createdAt
         activeAt = s.updatedAt.takeIf { it > 0 } ?: activeAt
@@ -523,30 +568,38 @@ class AssistantSession(
     }
 
     /**
-     * A screen uses this session: the phone's tools act from [c] and see the
-     * screen through [capture] until it [detach]es.
+     * A screen uses this session: the phone's tools act from [c] and, when
+     * [capture] is given, see the screen through it until it [detach]es.
+     * Attaching without a capture keeps the session's retained shell capture.
      */
-    fun attach(c: Context, capture: ScreenCapture = ScreenCapture.None) {
+    fun attach(c: Context, capture: ScreenCapture? = null) {
         context = c
-        this.capture = capture
+        if (capture != null) this.capture = capture
         attached++
     }
 
-    /** The screen is gone; once no screen uses it, the tools act from the app. */
+    /**
+     * The screen is gone; once no screen uses it, the tools act from the app
+     * and see the screen through what of its capture needs no screen.
+     */
     fun detach() {
         attached = (attached - 1).coerceAtLeast(0)
         if (attached > 0) return
         context = app
-        capture = ScreenCapture.None
+        capture = capture.withoutScreen()
         onHandoff = { _, _ -> }
         followed = { null }
     }
 
-    /** This conversation was deleted: its turn stops and nothing of it is kept; a new one begins. */
+    /**
+     * This conversation was deleted: its turn stops, what was sent in it and
+     * hasn't run (preparing too) goes, nothing of it is kept; a new one begins.
+     */
     private fun dropDeleted() {
-        storing?.cancel()
-        turn?.cancel()
         val old = conversationId
+        turns.drop(old)
+        storing?.cancel()
+        turns.stop()
         ChatLabeler.forget(app, old)
         transcript = Transcript()
         history = emptyList()
@@ -559,12 +612,8 @@ class AssistantSession(
     }
 
     /** Takes [conversationId] in the registry, leaving [old]. */
-    private fun hold(old: String?) = synchronized(live) {
-        if (old != null && live[old] === this) live.remove(old)
-        live[conversationId] = this
-        // Sessions no screen uses and that don't run make way, the oldest first.
-        val idle = live.entries.filter { (_, s) -> s.attached == 0 && !s.running && s !== this }
-        idle.take((live.size - LIVE_SESSIONS).coerceAtLeast(0)).forEach { live.remove(it.key) }
+    private fun hold(old: String?) {
+        live.register(conversationId, this, old, LIVE_SESSIONS) { s -> s.attached == 0 && s.turns.idle }
         liveChanged.intValue++
     }
 
@@ -622,13 +671,15 @@ class AssistantSession(
         private const val LIVE_SESSIONS = 8
         /** Outlives the overlay, so its last save still goes out. */
         private val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        /** Turns run here so they keep going in the background when the overlay closes. */
+        private val turnScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         /** Turns an action on a surface starts: they go on when the screen that showed it changes. */
         private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         /** The session holding each conversation in this process. */
-        private val live = LinkedHashMap<String, AssistantSession>()
+        private val live = SessionRegistry<AssistantSession>()
 
         /** The session holding conversation [id] now, if one does. */
-        fun live(id: String): AssistantSession? = synchronized(live) { live[id] }
+        fun live(id: String): AssistantSession? = live.get(id)
 
         /** Changes when a session takes or leaves a conversation (Compose state: the strip reads [all]). */
         private val liveChanged = androidx.compose.runtime.mutableIntStateOf(0)
@@ -636,14 +687,16 @@ class AssistantSession(
         /** Every session holding a conversation in this process. */
         fun all(): List<AssistantSession> {
             liveChanged.intValue
-            return synchronized(live) { live.values.toList() }
+            return live.all()
         }
 
+        /** Resumes the saved conversation, reusing its live session if one exists, or starts a new one. */
+        fun resume(c: Context, capture: ScreenCapture = PhoneScreenCapture.shellOnly()): AssistantSession =
+            live.resolve(AssistantMemory(c).conversation()) { AssistantSession(c, capture, resume = true) }
+
         /** The overlay's session: the one holding its conversation already (the history screen's), or one resuming it. */
-        fun forOverlay(c: Context, capture: ScreenCapture): AssistantSession {
-            val s = AssistantMemory(c).conversation()?.let(::live) ?: AssistantSession(c, capture)
-            return s.also { it.attach(c, capture) }
-        }
+        fun forOverlay(c: Context, capture: ScreenCapture): AssistantSession =
+            resume(c, capture).also { it.attach(c, capture) }
 
         /** Conversation [id] was deleted: a session holding it lets it go. */
         internal fun deleted(id: String) {
