@@ -541,7 +541,7 @@ internal object Signal {
         }
         discovery = listener
         try {
-            nsd.discoverServices(ADB_SERVICE, NsdManager.PROTOCOL_DNS_SD, listener)
+            nsd.discoverWithoutPicker(app, ADB_SERVICE, listener)
         } catch (e: RuntimeException) {
             Log.w(TAG, "mDNS discovery", e)
             discovery = null

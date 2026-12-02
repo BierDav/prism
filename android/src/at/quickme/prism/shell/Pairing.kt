@@ -232,7 +232,7 @@ internal object Pairing {
         }
         discovery = listener
         try {
-            app.getSystemService(NsdManager::class.java).discoverServices(SERVICE, NsdManager.PROTOCOL_DNS_SD, listener)
+            app.getSystemService(NsdManager::class.java).discoverWithoutPicker(app, SERVICE, listener)
         } catch (e: RuntimeException) {
             Log.w(TAG, "pairing: mDNS discovery", e)
             discovery = null
