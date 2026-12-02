@@ -240,12 +240,19 @@ class Turns(
             val foundDeferred = if (message.found != null) null else scope.async(Dispatchers.IO) {
                 runCatching { lookup() }.getOrNull()
             }
-            val (shot, found) = coroutineScope {
-                val c = shotDeferred?.let { async { awaitBounded(it, "capture") } }
-                val f = foundDeferred?.let { async { awaitBounded(it, "lookup") } }
-                (message.screenshot ?: c?.await()) to (message.found ?: f?.await())
+            // They run in the turns' scope, not this job's: a Stop that cancels
+            // this job before the bounded waits start must cancel them too.
+            try {
+                val (shot, found) = coroutineScope {
+                    val c = shotDeferred?.let { async { awaitBounded(it, "capture") } }
+                    val f = foundDeferred?.let { async { awaitBounded(it, "lookup") } }
+                    (message.screenshot ?: c?.await()) to (message.found ?: f?.await())
+                }
+                withContext(main) { prepared(s, message.copy(found = found, screenshot = shot)) }
+            } finally {
+                shotDeferred?.cancel()
+                foundDeferred?.cancel()
             }
-            withContext(main) { prepared(s, message.copy(found = found, screenshot = shot)) }
         }
         s.preparation = job
         return s

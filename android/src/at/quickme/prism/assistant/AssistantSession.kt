@@ -691,7 +691,7 @@ class AssistantSession(
         }
 
         /** Resumes the saved conversation, reusing its live session if one exists, or starts a new one. */
-        fun resume(c: Context, capture: ScreenCapture = ScreenCapture.None): AssistantSession =
+        fun resume(c: Context, capture: ScreenCapture = PhoneScreenCapture.shellOnly()): AssistantSession =
             live.resolve(AssistantMemory(c).conversation()) { AssistantSession(c, capture, resume = true) }
 
         /** The overlay's session: the one holding its conversation already (the history screen's), or one resuming it. */

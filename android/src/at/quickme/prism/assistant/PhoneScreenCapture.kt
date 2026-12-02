@@ -32,8 +32,13 @@ package at.quickme.prism.assistant
 import android.graphics.Bitmap
 import android.os.SystemClock
 import at.quickme.prism.shell.Shell
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal class PhoneScreenCapture(
     /** Activity class name of the overlay, skipped when capturing the underlying task. */
@@ -67,10 +72,23 @@ internal class PhoneScreenCapture(
         return atInvocation()?.let { AttachmentReader.screenshot(it) }
     }
 
-    /** Snapshots the underlying task as uid 2000 without hiding the overlay, or null if unavailable. */
+    /**
+     * Snapshots the underlying task as uid 2000 without hiding the overlay,
+     * or null if unavailable. The Binder call blocks and can't be
+     * interrupted: it runs apart, and the caller waits for it at most
+     * [CAPTURE_TIMEOUT_MS], and no longer once cancelled (Stop). A snapshot
+     * that arrives after that is recycled.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun now(): Bitmap? {
         if (!Shell.available()) return null
-        val bitmap = withContext(Dispatchers.IO) { Shell.captureUnderlyingTask(excludeClass) } ?: return null
+        val call = calls.async { Shell.captureUnderlyingTask(excludeClass) }
+        var taken = false
+        val bitmap = try {
+            withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { call.await() }.also { taken = true }
+        } finally {
+            if (!taken) call.invokeOnCompletion { error -> if (error == null) runCatching { call.getCompleted()?.recycle() } }
+        } ?: return null
         if (bitmap.config != Bitmap.Config.HARDWARE) return bitmap
         // Software scaling and JPEG compression require a non-hardware bitmap.
         return withContext(Dispatchers.Default) {
@@ -85,5 +103,17 @@ internal class PhoneScreenCapture(
     companion object {
         /** How long after the overlay opened its invocation screenshot may stand in for a failed snapshot. */
         const val INVOCATION_FRESH_MS = 60_000L
+
+        /** How long a screenshot waits for the shell's snapshot. */
+        const val CAPTURE_TIMEOUT_MS = 3_000L
+
+        /** Where the blocking snapshot calls run, apart from their callers. */
+        private val calls = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        /** The overlay's activity, which a snapshot always skips. */
+        private const val OVERLAY = "at.quickme.prism.AssistActivity"
+
+        /** The shell snapshot alone, for sessions without an overlay (history, watch). */
+        fun shellOnly(): ScreenCapture = PhoneScreenCapture(OVERLAY)
     }
 }
