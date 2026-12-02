@@ -107,9 +107,11 @@ other two.
 - **Hold the clients.** The phone and the Macs can't open their v71
   replicas once they run this release. They need the new invitations from
   step 5. So, until step 5:
-  - stop the APK publisher on david-mm
-    (`sudo launchctl bootout system/org.nixos.prism-android-publish`; it
-    runs every 6 hours and would publish this release's APK);
+  - pause the APK publisher: CI publishes every push to `main`
+    (`.github/workflows/android.yaml`), so set the repository variable
+    `gh variable set ANDROID_PUBLISH_PAUSED --body true -R BierDav/prism`
+    before merging. Runs still build (and update the `android-latest`
+    release, which only enrollment installs from) but publish nothing;
   - don't bump fleet's prism pin for the Macs.
 - Write down the current members (`w 0 /v1/rocky/members`), so you can tell
   which nodes the migration replaces.
@@ -242,10 +244,11 @@ All three workers have new nodes, so every contact changed:
   Store it in place of the device's provisioning in sops
   (`sops/prism-rocky.yaml` for the phone, `sops/prism/<host>.yaml`
   `rocky-provisioning` for each Mac).
-- The phone: start the publisher again
-  (`sudo launchctl kickstart system/org.nixos.prism-android-publish` after
-  deploying fleet on david-mm, which loads it). Once the phone runs the new
-  APK, run `prism-phone-enroll --settings-only` with the new
+- The phone: resume the publisher
+  (`gh variable delete ANDROID_PUBLISH_PAUSED -R BierDav/prism`), then run
+  the "Android APK" workflow on `main` again
+  (`gh workflow run android.yaml --ref main -R BierDav/prism`), which
+  publishes the current version. Once the phone runs the new APK, run `prism-phone-enroll --settings-only` with the new
   `rocky_provisioning` and `rocky_peers`: the new provisioning wipes the
   old replica and joins. The Macs: bump fleet's prism pin and deploy.
 

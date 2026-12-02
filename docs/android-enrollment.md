@@ -11,8 +11,8 @@ Where things come from:
 
 | What | First time | Later |
 | --- | --- | --- |
-| The APK (the phone's own, `android/variants.py`) | `prism-phone-enroll` over USB (david-mb) | The Prism workers (`GET /v1/android/release?package=at.quickme.prism.phone`), published by fleet's `prism-android-publish` on david-mm; only what changed is downloaded |
-| Settings and secrets | `prism-phone-enroll` writes them through adb's stdin | The phone's replica (`android.settings.david-pixel`, which the workers keep from `PUT /v1/android/settings`), same publisher; `prism-phone-enroll --settings-only` still works |
+| The APK (the phone's own, `android/variants.py`) | `prism-phone-enroll` over USB (david-mb) | The Prism workers (`GET /v1/android/release?package=at.quickme.prism.phone`), published by CI on every push to `main` (`.github/workflows/android.yaml`); only what changed is downloaded |
+| Settings and secrets | `prism-phone-enroll` writes them through adb's stdin | The phone's replica (`android.settings.david-pixel`, which the workers keep from `PUT /v1/android/settings`), uploaded by fleet (`android-publish --settings-only`); `prism-phone-enroll --settings-only` still works |
 | Prism's data | `rocky_provisioning` and `rocky_peers`, written with the settings | The phone's own Rocky replica, synced with the workers |
 | NetBird setup key, `prism_url`, `rocky_provisioning`, `rocky_peers` | `prism-phone-enroll` only | — |
 
@@ -35,9 +35,9 @@ reset first, because no other app can take the role over.
 
 Before you start:
 
-- fleet is deployed on david-mb (`prism-phone-enroll` exists) and on
-  david-mm (its `prism-android-publish` has published the current
-  version).
+- fleet is deployed on david-mb (`prism-phone-enroll` exists), and CI has
+  published the current version (the latest "Android APK" run on `main`
+  passed its publish job).
 - `sops/android-mdm/netbird-setup-key.yaml` (key `setup-key`) in fleet holds
   an **unused** one-time NetBird setup key that puts the peer in the
   **Developers** group (the "Devs to David Server Nodes" policy connects it to
@@ -108,8 +108,8 @@ Steps:
 
 ## Rotating a setting
 
-Change the secret in sops (or the value in `hosts/prism-phone.nix`), push
-fleet and let david-mm deploy. Its publisher uploads the settings to the
+Change the secret in sops (or the value in `hosts/prism-phone.nix`) and push
+fleet. Its settings upload (`android-publish --settings-only`) puts them on the
 workers, which keep them in the replicated `settings` table; the phone reads
 them from its replica when the leader pushes `app.settings` or the replica
 syncs them. With the phone on USB, `prism-phone-enroll --settings-only` does

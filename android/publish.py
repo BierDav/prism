@@ -3,13 +3,20 @@
 itself and its settings from (docs/prism-api.md, "The Android app").
 
   android-publish --url https://prism.quickme.at --token-file F
-                  [--apk UNSIGNED.apk --version-code N --version-name NAME]
+                  [--apk UNSIGNED.apk --version-code N --version-name NAME
+                   | --release URL | --dist DIR]
                   --keystore KS.p12 --keystore-password-file F
                   [--device NAME [--setting KEY=VALUE]... [--setting-file KEY=FILE]...]
+  android-publish --settings-only --url https://prism.quickme.at --token-file F
+                  --device NAME [--setting KEY=VALUE]... [--setting-file KEY=FILE]...
 
-Without --apk it builds the release APK first (build.py, the Kotlin
-Toolchain; the version from the commit). Idempotent, so it runs after every
-deploy:
+The APKs come from --apk, from a GitHub release CI published them to
+(--release, release.py), from a directory in that release's layout
+(--dist: version.json and the variants' unsigned APKs, as CI writes them),
+or, with none of these, from build.py, which builds the release APK first
+(the Kotlin Toolchain; the version from the commit). CI
+(.github/workflows/android.yaml) publishes every push to main with --dist.
+Idempotent, so it can run any number of times:
 
  1. Asks the server for the published version (GET /v1/android/release) with
     this machine's event token; the machine must be in the server's
@@ -25,6 +32,9 @@ deploy:
     the keys of res/xml/app_restrictions.xml. The server pushes
     app.settings only when they changed. Rotating a secret in sops and
     deploying is all a rotation takes.
+
+--settings-only does step 4 alone: no APK, no release key (a --release,
+as the android-publish package passes, is ignored).
 
 Secrets are read from files and never printed or put on a command line.
 """
@@ -75,14 +85,22 @@ def sign(apk, keystore, password_file, out):
 
 
 def built_apks(args):
-    """[(channel, unsigned APK)]: --apk on --package; the variants CI built, from --release (with their version);
-    or the ones cut from the release APK build.py builds now (with its version, unless given). A debug build's
-    --package gets the universal APK alone."""
+    """[(channel, unsigned APK)]: --apk on --package; the variants CI built, from --release or --dist (with their
+    version); or the ones cut from the release APK build.py builds now (with its version, unless given). A debug
+    build's --package gets the universal APK alone."""
     if args.apk:
         return [(args.package, args.apk)]
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import variants
     one = args.package != variants.PACKAGE
+    if args.dist:
+        import release
+        out = []
+        v = release.local_version(args.dist)
+        for variant in (["universal"] if one else release.variants(v)):
+            apk, args.version_code, args.version_name = release.local(args.dist, variant, v)
+            out.append((args.package if one else variants.VARIANTS[variant][0], apk))
+        return out
     if args.release:
         import atexit
         import shutil
@@ -114,10 +132,14 @@ def main():
     p.add_argument("--apk", help="an unsigned APK; built with build.py when not given")
     p.add_argument("--release", metavar="URL", help="instead of --apk: the GitHub release CI publishes the APK to"
                    " (android/release.py)")
+    p.add_argument("--dist", metavar="DIR", help="instead of --apk or --release: a directory in the release's"
+                   " layout (version.json and the variants' unsigned APKs), as CI writes it")
     p.add_argument("--version-code", type=int)
     p.add_argument("--version-name")
-    p.add_argument("--keystore", required=True)
-    p.add_argument("--keystore-password-file", required=True)
+    p.add_argument("--keystore")
+    p.add_argument("--keystore-password-file")
+    p.add_argument("--settings-only", action="store_true",
+                   help="only upload --device's settings: no APK, no release key")
     p.add_argument("--package", default="at.quickme.prism", help="a debug build's own channel")
     p.add_argument("--device", help="the phone whose settings to publish")
     p.add_argument("--setting", action="append", default=[], metavar="KEY=VALUE")
@@ -125,6 +147,18 @@ def main():
     args = p.parse_args()
     if (args.setting or args.setting_file) and not args.device:
         p.error("--setting needs --device")
+    if args.settings_only:
+        if not args.device:
+            p.error("--settings-only needs --device")
+        if args.apk or args.dist:
+            p.error("--settings-only publishes no APK: no --apk or --dist")
+        settings(args)
+        return 0
+    if not args.keystore or not args.keystore_password_file:
+        p.error("publishing an APK needs --keystore and --keystore-password-file")
+    # --apk and --dist win over --release, which the android-publish package always passes.
+    if args.apk and args.dist:
+        p.error("--apk or --dist, not both")
     if args.apk and (args.version_code is None or args.version_name is None):
         p.error("--apk needs --version-code and --version-name")
     status = 0
