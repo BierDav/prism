@@ -40,6 +40,10 @@ pub enum HostEventError {
     Invalid(String),
     #[error("too many open events")]
     TooManyEvents,
+    /// Rocky refused a read before anything of this report was written: it
+    /// was not taken, and the same report may be sent again (`429`).
+    #[error("not taken: {0}")]
+    NotTaken(PrismError),
     #[error(transparent)]
     Storage(#[from] PrismError),
 }
@@ -155,7 +159,10 @@ impl PrismClient {
         report.normalize()?;
         let _events = self.events_lock.lock().await;
         let fp = host_event_fingerprint(machine, &report.check);
-        let open = self.list_alerts(crate::alerts::AlertFilter::Open).await?;
+        let open = self
+            .list_alerts(crate::alerts::AlertFilter::Open)
+            .await
+            .map_err(HostEventError::NotTaken)?;
         // Oldest first. Two workers taking reports of one check before they
         // synced (a retried `prism run`) can each open an episode; the
         // oldest stays and the others end.
@@ -187,11 +194,15 @@ impl PrismClient {
             // way, or the leader's every tick): nothing to write. Checked
             // here, not left to Rocky, which records every UPDATE it runs.
             // The payload carries the severity and the summary too.
-            if self
-                .alert_by_key(&current.key)
-                .await?
-                .is_some_and(|row| row.payload == payload)
-            {
+            // Not taken yet unless a duplicate was ended above.
+            let current_row = self.alert_by_key(&current.key).await.map_err(|err| {
+                if episodes.len() == 1 {
+                    HostEventError::NotTaken(err)
+                } else {
+                    HostEventError::Storage(err)
+                }
+            })?;
+            if current_row.is_some_and(|row| row.payload == payload) {
                 return Ok("firing".into());
             }
             let key = current.key.clone();

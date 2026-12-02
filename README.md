@@ -9,7 +9,7 @@ workers behind them and the `prism` CLI machines report with.
 
 | Path | What |
 |---|---|
-| `cli/` | The `prism` CLI (Rust): `prism run`/`report`/`ping` on every fleet host, `prism publish` on the dev hosts (a local service at `https://<name>.quickme.at/` and `https://quickme.at/<code>` while it runs; `docs/worker.md`, "Publications"), `prism host [check]` on the dev hosts (the host's replica of Prism's database, which runs the requests addressed to it through its own T3, with or without the cluster; `docs/worker.md`, "prism host"), `register-t3*` on every T3 host, `prism pair`/`machines` in a worker pod (`docs/worker.md`); `packages.<system>.prism` |
+| `cli/` | The `prism` CLI (Rust): `prism run`/`report`/`ping` on every fleet host, `prism publish` on the dev hosts (a local service at `https://<name>.quickme.at/` and `https://quickme.at/<code>` while it runs; `docs/worker.md`, "Publications"), `prism host [check]` on the dev hosts (the host's replica of Prism's database, which runs the requests addressed to it through its own T3, with or without the cluster; `docs/worker.md`, "prism host"), `register-t3*` on every T3 host, `prism pair`/`machines` on a dev host or in a worker pod (`docs/worker.md`); `packages.<system>.prism` |
 | `worker/` | The prism worker (Rust): Prism's server, a StatefulSet in the cluster serving `prism.quickme.at`, each pod a replica of Prism's Rocky database (`docs/worker.md`). `worker/Dockerfile` builds the image `ghcr.io/bierdav/prism-worker`, which also carries `prism` |
 | `rocky-prism/`, `rocky-prism-ffi/`, `uniffi-bindgen/` | Prism's Rocky schema and client API, shared by the worker and the apps, and the apps' bindings to it |
 | `deploy/` | The Kubernetes manifests Argo CD deploys (`apps/prism.yaml` in selfhosted-platform); CI pins the image here |
@@ -311,6 +311,28 @@ wakes Messages when the bridge says the phone doesn't answer and asks the
 owner to pair again when it was unpaired (`Gmessages.kt`,
 `docs/gmessages-bridge.md`).
 
+**Google Home.** The assistant lists and controls the owner's Google Home
+devices (home_devices, home_control: lights, plugs, speakers, TVs, the
+thermostat, scenes) and runs their Google Home routines as "Ok Google"
+commands on a Google speaker (home_command), through Google's Home APIs for
+Android with the Google account signed in on the phone
+(`assistant/GoogleHome.kt`, `assistant/HomeTools.kt`). The first call opens
+Google's own screen, where the owner picks the account and the home once
+(`HomeConsentActivity.kt`). Google shows it only to an app with an OAuth
+client, which the owner sets up once in a Google Cloud project:
+
+1. OAuth consent screen: External, publishing status Testing, the owner's
+   Google account added as a test user (no scopes needed).
+2. Credentials › Create OAuth client ID › Android: package `at.quickme.prism`
+   and the release key's SHA-1,
+   `A9:C7:28:5A:9A:82:5A:A0:C0:1F:45:34:92:9D:94:B8:A0:98:E2:AF` (the tool
+   says it too when Google refuses).
+
+No client ID goes into the app: Google finds the client by the package and
+the certificate. The SDK isn't on a Maven server; `android/home_sdk.py`
+(which `build.py` runs; run it once before a `./kotlin build` or `test` of
+your own) puts it into the local Maven repository, checked by its SHA-256.
+
 The calls, their objects and the push stream are `shared/`'s
 (`PrismReplica.client`, `PrismClient`, `Api.kt`, `RelayStream`), as on the
 Mac: every call is answered by the phone's own Rocky replica, enrolled from
@@ -584,12 +606,21 @@ machine and shows on the Subscriptions tab's recent notifications.
   token, never from the report. `prism token <machine>` derives a token
   when the key is in `PRISM_EVENT_KEY(_FILE)`. Rotating the key invalidates
   every token at once.
-- The client reads `/etc/prism/client.json` (`{"url": …, "token_file": …}`)
-  or `PRISM_URL`, `PRISM_TOKEN` and `PRISM_TOKEN_FILE`. fleet installs the
-  CLI, the config and each host's token (from `sops/prism/<host>.yaml`) on
-  every host except robin-nb (trait `prism-client`). It builds the CLI from
-  this repository's `flake.nix`, pinned to a commit, and `fleet-prism` bumps
-  fleet's `prism` input automatically when `main` changes.
+- The client reads `/etc/prism/client.json`. Dev hosts use their local Prism
+  API, for example `{"urls":["http://127.0.0.1:7412"],"token_file":"/run/secrets/prism-token"}`.
+  Other fleet machines list the dev hosts' NetBird URLs in preferred order,
+  using `http://<NetBird IP>:7412` for each one. The client advances on a
+  connection failure. HTTP errors stay with the answering server, including
+  retries for 429 and 5xx. The old single `url` still works. `PRISM_URL`
+  selects one endpoint. `PRISM_CLIENT_CONFIG`, `PRISM_TOKEN` and
+  `PRISM_TOKEN_FILE` override the file path or its credentials.
+- `prism publish` uses the first loopback URL in `urls`, defaulting to
+  `http://127.0.0.1:7412`. During rollout a legacy `url` is a fallback if
+  the local API cannot be reached. `PRISM_URL` can select an explicit
+  endpoint. `prism pair`, `machines` and `account-limit` use the loopback
+  address on a dev host with the new config. Worker pods retain their
+  existing admin defaults. Fleet installs the CLI, configuration and machine
+  token through the `prism-client` trait.
 
 ### Alert lifecycle
 

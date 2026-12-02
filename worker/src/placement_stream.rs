@@ -48,7 +48,7 @@ const PLACEMENT_OBSERVE_TABLES: &[&str] = &[
 ];
 /// A report older than this is not ranked again: the host is gone or stuck,
 /// and its threads no longer count (`PLACEMENT_FRESH_REPORT_SECS`).
-const REPORT_FRESH_FOR: Duration = Duration::from_secs(3 * 60);
+const REPORT_FRESH_FOR: Duration = Duration::from_secs(15 * 60);
 const PING_EVERY: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 

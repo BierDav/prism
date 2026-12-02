@@ -8,6 +8,7 @@
 //! subcommands (pubkey, self-test, sign, preview) on to the app.
 
 mod client;
+mod contacts;
 mod devices;
 mod flags;
 mod publish;
@@ -36,6 +37,14 @@ const USAGE: &str = r#"Usage:
       prism notify --urgency ring: ring the owner's phone.
   prism ping
       Check that the Prism server accepts this machine's token.
+  prism contacts list|search <words>|get <id>|create <json|->|update <id> <json|->|delete <id>
+  prism contacts nickname <id> add|remove <name>
+      The owner's Google Contacts (dev hosts only), as JSON: a contact is
+      Google's People API Person with its "id". create and update take a
+      Person (fields: names, nicknames, phoneNumbers, emailAddresses,
+      organizations, birthdays, addresses, biographies, relations, urls,
+      userDefined); update replaces the fields given. A nickname is how the
+      owner calls someone ("Alex"): the assistant picks that contact for it.
   prism publish [--name NAME] [--title TEXT] [--for DURATION] [--keep-host] [--authenticated] [--json] [HOST:]PORT
       Publish a local service at https://NAME.quickme.at/ and the short
       link https://quickme.at/<code> for as long as this process runs
@@ -78,13 +87,17 @@ const USAGE: &str = r#"Usage:
       uses (percent used, 1-100), until TIME (RFC 3339) or until cleared.
       "Stop with 30% of the session left" is --session 70.
 
-Settings come from /etc/prism/client.json ({"url": …, "token_file": …}),
-or PRISM_CLIENT_CONFIG, PRISM_URL, PRISM_TOKEN and PRISM_TOKEN_FILE.
+Settings come from /etc/prism/client.json ({"urls": […], "token_file": …}).
+The old single "url" still works. PRISM_CLIENT_CONFIG, PRISM_URL,
+PRISM_TOKEN and PRISM_TOKEN_FILE override the file or its values.
+The client tries URLs in order on connection failures. Publish uses the
+local host API (default http://127.0.0.1:7412).
 Severity is info, warning (default) or critical.
 
 pair, machines and account-limit need PRISM_EVENT_KEY (or
-PRISM_EVENT_KEY_FILE): run them in a prism-worker pod. They call the worker
-at PRISM_URL, default http://127.0.0.1:8080.
+PRISM_EVENT_KEY_FILE): run them on a dev host with the loopback URL in
+client.json, or in a prism-worker pod (default http://127.0.0.1:8080).
+PRISM_URL can override the address.
 
 On a Mac, prism pubkey | self-test | sign | preview run the Prism app
 (PRISM_APP, default /Applications/Prism.app/Contents/MacOS/Prism).
@@ -124,16 +137,25 @@ fn dispatch(argv: &[String], env: Env) -> i32 {
         "notify" => notify_command(args, env, None),
         "ring" => notify_command(args, env, Some("ring")),
         "ping" => {
-            let pinged = Client::from_env(env).and_then(|c| c.ping().map(|m| (c.url, m)));
-            match pinged {
-                Ok((url, machine)) => {
-                    println!("Prism at {url} accepts this token as {machine}.");
+            match Client::from_env(env).and_then(|c| {
+                let (url, machine) = c.ping()?;
+                println!("Prism at {url} accepts this token as {machine}.");
+                Ok(())
+            }) {
+                Ok(()) => 0,
+                Err(err) => fail(err),
+            }
+        }
+        "contacts" => {
+            match Client::from_env(env).and_then(|c| contacts::run(args, &c, std::io::stdin())) {
+                Ok(out) => {
+                    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
                     0
                 }
                 Err(err) => fail(err),
             }
         }
-        "publish" => match Client::from_env(env) {
+        "publish" => match Client::publish_from_env(env) {
             Ok(client) => publish::run(args, client),
             Err(err) => fail(err),
         },

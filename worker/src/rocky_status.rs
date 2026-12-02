@@ -103,6 +103,22 @@ pub fn replica_bytes(data_dir: &Path) -> u64 {
         .sum()
 }
 
+/// The bytes of replicated history Rocky retains (`secure_retained`),
+/// what Rocky counts against its 64 MiB budget. Opened read-only so it
+/// does not interfere with Rocky's own connection. Returns `None` if the
+/// database or table cannot be read.
+pub fn retained_bytes(data_dir: &Path) -> Option<u64> {
+    let path = data_dir.join("rocky.sqlite");
+    let db =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    let _ = db.busy_timeout(Duration::from_secs(5));
+    let bytes: i64 = db
+        .query_row("SELECT bytes FROM secure_retained", [], |r| r.get(0))
+        .ok()?;
+    u64::try_from(bytes).ok()
+}
+
 /// The interval [`EVERY_ENV`] sets, [`CHECK_EVERY`] without it, or `None`
 /// when it turns the checks off.
 pub fn interval(setting: Option<&str>) -> Option<Duration> {
@@ -153,8 +169,14 @@ pub async fn watch(client: Arc<PrismClient>, data_dir: PathBuf, every: Duration)
         };
         let due = summarized.is_none_or(|at| at.elapsed() >= SUMMARY_EVERY);
         if last.as_deref() != Some(line.as_str()) || due {
-            let mib = replica_bytes(&data_dir) / (1024 * 1024);
-            eprintln!("prism-worker: rocky status: {line}; replica {mib} MiB");
+            let file_mib = replica_bytes(&data_dir) / (1024 * 1024);
+            let retained_mib = retained_bytes(&data_dir).map(|b| b / (1024 * 1024));
+            match retained_mib {
+                Some(ret) => eprintln!(
+                    "prism-worker: rocky status: {line}; retained {ret} MiB (files {file_mib} MiB)"
+                ),
+                None => eprintln!("prism-worker: rocky status: {line}; files {file_mib} MiB"),
+            }
             summarized = Some(tokio::time::Instant::now());
             last = Some(line);
         }
@@ -184,6 +206,7 @@ mod tests {
         assert!(line.starts_with("alerts ["), "{line}");
         assert!(line.contains("blockers ["), "{line}");
         assert!(replica_bytes(dir.path()) > 0);
+        assert!(retained_bytes(dir.path()).is_some());
         let own = client.device_id().await.expect("device");
         assert!(replica_trouble(&status, &own).is_empty());
         client.close().await.expect("close");

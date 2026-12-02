@@ -6,8 +6,7 @@
 //! push it makes becomes a pending-push row in the replica
 //! ([`PrismClient::queue_push`]), which the leader delivers whenever it sees
 //! it ([`Pusher::deliver_pending`]), after checking that what it announces
-//! still holds. Pending pushes need the leader, which until P10 step 5 is a
-//! cluster pod: while none leads, they wait in the replica.
+//! still holds. Pending pushes wait in the replica while nobody leads.
 
 use crate::t3::Secrets;
 use rocky_prism::{
@@ -34,6 +33,9 @@ pub struct Pusher {
     /// Leaves each push for the leader instead of posting it (a `prism
     /// host`): only the leader posts, and it re-checks each one first.
     deferred: bool,
+    require_token: bool,
+    /// The leader's timers share one pusher and reserve keys serially.
+    delivery: tokio::sync::Mutex<()>,
     /// Pending pushes whose posts failed, in this process's memory: each is
     /// tried again with a backoff and dropped after
     /// [`PENDING_PUSH_GIVE_UP_SECS`] (a question's only once it closes), so
@@ -84,6 +86,8 @@ impl Pusher {
                 .build()
                 .expect("reqwest client"),
             deferred: false,
+            require_token: false,
+            delivery: Default::default(),
             failing: Default::default(),
         }
     }
@@ -98,6 +102,10 @@ impl Pusher {
             deferred: true,
             ..Self::new("", "", secrets)
         }
+    }
+
+    pub(crate) fn require_token(&mut self) {
+        self.require_token = true;
     }
 
     /// Posts one message with ntfy's JSON publishing, which keeps UTF-8
@@ -125,8 +133,8 @@ impl Pusher {
         Ok(())
     }
 
-    /// Posts each notification not posted yet and records it. Without a
-    /// token, or when it is too old to matter, it is recorded unposted.
+    /// Reserves each key before posting it. Failed posts use the pending
+    /// retry queue. A host without its token leaves recent pushes queued.
     pub async fn deliver(
         &self,
         client: &PrismClient,
@@ -136,26 +144,39 @@ impl Pusher {
         if notifications.is_empty() {
             return Ok(0);
         }
-        let sent = client.pushed_keys().await?;
-        if self.deferred {
-            for n in notifications.iter().filter(|n| !sent.contains(&n.key)) {
-                client.queue_push(n, now).await?;
-            }
-            return Ok(0);
+        let _guard = self.delivery.lock().await;
+        let mut sent = client.pushed_keys().await?;
+        let token = if self.deferred {
+            None
+        } else {
+            (self.secrets)("PRISM_PUSH_TOKEN")
+        };
+        let queue_only = self.deferred || (self.require_token && token.is_none());
+        if queue_only {
+            sent.extend(client.pending_pushes().await?.into_iter().map(|n| n.key));
         }
-        let token = (self.secrets)("PRISM_PUSH_TOKEN");
         let mut posted = 0;
         for n in notifications {
-            if sent.contains(&n.key) {
+            if !sent.insert(n.key.clone()) {
                 continue;
             }
+            if queue_only {
+                if self.deferred || now - n.time <= PUSH_STALE_SECS {
+                    client.queue_push(n, now).await?;
+                }
+                continue;
+            }
+            client.record_push(&n.key, now).await?;
             if let Some(token) = token.as_deref()
                 && now - n.time <= PUSH_STALE_SECS
             {
-                self.publish(token, n).await?;
+                if let Err(err) = self.publish(token, n).await {
+                    client.queue_push(n, now).await?;
+                    self.note_failure(n, now, &err);
+                    continue;
+                }
                 posted += 1;
             }
-            client.record_push(&n.key, now).await?;
         }
         Ok(posted)
     }
@@ -195,11 +216,15 @@ impl Pusher {
         if self.deferred {
             return Ok(0);
         }
+        let _guard = self.delivery.lock().await;
         let pending = client.pending_pushes().await?;
         if pending.is_empty() {
             return Ok(0);
         }
         let token = (self.secrets)("PRISM_PUSH_TOKEN");
+        if self.require_token && token.is_none() {
+            return Ok(0);
+        }
         let mut posted = 0;
         for n in &pending {
             let failing = self
@@ -226,27 +251,7 @@ impl Pusher {
             };
             if post && let Some(token) = token.as_deref() {
                 if let Err(err) = self.publish(token, n).await {
-                    let f = {
-                        let mut failing = self
-                            .failing
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let f = failing.entry(n.key.clone()).or_insert(Failing {
-                            first: now,
-                            failures: 0,
-                            next_at: now,
-                        });
-                        f.failures += 1;
-                        f.next_at = now + retry_after(f.failures);
-                        *f
-                    };
-                    eprintln!(
-                        "prism-worker: posting push {} failed ({} times since {} s ago), trying again in {} s: {err}",
-                        n.key,
-                        f.failures,
-                        now - f.first,
-                        f.next_at - now
-                    );
+                    self.note_failure(n, now, &err);
                     continue;
                 }
                 posted += 1;
@@ -258,6 +263,27 @@ impl Pusher {
             client.settle_push(&n.key, now).await?;
         }
         Ok(posted)
+    }
+
+    fn note_failure(&self, n: &Notification, now: i64, err: &PushError) {
+        let mut failing = self
+            .failing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let f = failing.entry(n.key.clone()).or_insert(Failing {
+            first: now,
+            failures: 0,
+            next_at: now,
+        });
+        f.failures += 1;
+        f.next_at = now + retry_after(f.failures);
+        eprintln!(
+            "prism-worker: posting push {} failed ({} times since {} s ago), trying again in {} s: {err}",
+            n.key,
+            f.failures,
+            now - f.first,
+            f.next_at - now
+        );
     }
 }
 

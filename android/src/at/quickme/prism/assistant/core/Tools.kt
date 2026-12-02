@@ -2,7 +2,7 @@
 // transcript while each runs, and the parsing of their arguments (the model's
 // JSON), with errors the model can act on. The tools themselves are
 // assistant/PhoneTools.kt (Android), assistant/T3Tools.kt and
-// assistant/SubscriptionTools.kt, among others.
+// assistant/SubscriptionTools.kt and assistant/HomeTools.kt, among others.
 
 package at.quickme.prism.assistant.core
 
@@ -18,7 +18,10 @@ import kotlinx.serialization.json.longOrNull
 object Tools {
     const val WEATHER = "get_weather"
     const val FIND_CONTACTS = "find_contacts"
+    const val CONTACT_SAVE = "contact_save"
     const val CALL = "call_phone"
+    // No tools any more (texts, SMS too, go through Matrix: the Google
+    // Messages bridge); kept for older conversations' rows and SMS cards.
     const val SEND_SMS = "send_sms"
     const val READ_SMS = "read_sms"
     const val MATRIX_ROOMS = "matrix_rooms"
@@ -40,6 +43,9 @@ object Tools {
     const val DND = "do_not_disturb"
     const val CALENDAR = "calendar_events"
     const val SCREENSHOT = "take_screenshot"
+    const val HOME_DEVICES = "home_devices"
+    const val HOME_CONTROL = "home_control"
+    const val HOME_COMMAND = "home_command"
     const val START_T3 = "start_t3_agent"
     const val LIST_T3 = "list_t3_threads"
     const val SEND_T3 = "send_to_t3_thread"
@@ -82,6 +88,7 @@ object Tools {
         return when (tool) {
             WEATHER -> s("place")?.let { "Checking the weather in $it" } ?: "Checking the weather here"
             FIND_CONTACTS -> s("query")?.let { "Looking up $it" } ?: "Looking up contacts"
+            CONTACT_SAVE -> (s("add_nickname")?.let { "Calling ${s("contact") ?: "them"} \"$it\"" }) ?: s("contact")?.let { "Updating $it" } ?: s("name")?.let { "Adding $it" } ?: "Saving a contact"
             CALL -> s("to")?.let { "Calling $it" } ?: "Calling"
             SEND_SMS -> s("to")?.let { "Texting $it" } ?: "Sending a text"
             READ_SMS -> s("contact")?.let { "Reading texts with $it" } ?: "Reading recent texts"
@@ -104,6 +111,9 @@ object Tools {
             DND -> "Switching Do Not Disturb"
             CALENDAR -> "Checking the calendar"
             SCREENSHOT -> "Looking at the screen"
+            HOME_DEVICES -> s("target")?.let { "Checking $it" } ?: "Checking Google Home"
+            HOME_CONTROL -> s("target")?.let { "Switching $it" } ?: "Controlling Google Home"
+            HOME_COMMAND -> "Asking Google Home"
             START_T3 -> "Handing this to a T3 agent"
             LIST_T3 -> "Looking at T3 threads"
             SEND_T3 -> "Sending to the T3 thread"
@@ -146,7 +156,7 @@ object Tools {
     /** What [tool] is about in a word or two, for a folded turn's summary ("Flashlight, Weather"). */
     fun noun(tool: String): String = when (tool) {
         WEATHER -> "Weather"
-        FIND_CONTACTS -> "Contacts"
+        FIND_CONTACTS, CONTACT_SAVE -> "Contacts"
         CALL -> "Call"
         SEND_SMS, READ_SMS -> "SMS"
         MATRIX_ROOMS, MATRIX_READ, MATRIX_SEND, MATRIX_EDIT -> "Matrix"
@@ -162,6 +172,7 @@ object Tools {
         DND -> "Do Not Disturb"
         CALENDAR -> "Calendar"
         SCREENSHOT -> "Screen"
+        HOME_DEVICES, HOME_CONTROL, HOME_COMMAND -> "Home"
         START_T3, LIST_T3, SEND_T3, T3_PROJECTS, T3_PROFILES -> "T3"
         SHOW_UI -> "Surface"
         WEB_SEARCH, WEB_FETCH -> "Web"
@@ -174,6 +185,7 @@ object Tools {
     fun symbol(tool: String): String = when (tool) {
         WEATHER -> "partly_cloudy_day"
         FIND_CONTACTS -> "person_search"
+        CONTACT_SAVE -> "person_edit"
         CALL -> "call"
         SEND_SMS, READ_SMS -> "sms"
         MATRIX_ROOMS, MATRIX_READ, MATRIX_SEND, MATRIX_EDIT -> "forum"
@@ -189,6 +201,8 @@ object Tools {
         DND -> "do_not_disturb_on"
         CALENDAR -> "calendar_month"
         SCREENSHOT -> "screenshot_monitor"
+        HOME_DEVICES, HOME_CONTROL -> "home_iot_device"
+        HOME_COMMAND -> "routine"
         START_T3, LIST_T3, SEND_T3, T3_PROJECTS, T3_PROFILES -> "terminal"
         SHOW_UI -> "dashboard"
         WEB_SEARCH -> "travel_explore"
@@ -235,6 +249,12 @@ class Args(val json: JsonObject) {
     }
 
     fun boolean(name: String): Boolean = optBoolean(name) ?: throw ToolArgumentException("\"$name\" is required")
+
+    fun optDouble(name: String): Double? {
+        val p = primitive(name) ?: return null
+        return p.doubleOrNull ?: p.contentOrNull?.trim()?.replace(',', '.')?.toDoubleOrNull()
+            ?: throw ToolArgumentException("\"$name\" must be a number")
+    }
 
     /** One of [allowed] (case-insensitive), or null when absent. */
     fun optChoice(name: String, allowed: Collection<String>): String? {

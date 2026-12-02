@@ -1,7 +1,7 @@
 //! The leader checks each configured fork's manifest and upstream on GitHub.
 //! Fork Kit still owns the merge, its credentials and the PR lifecycle.
 
-use crate::{leader::Clock, t3::Secrets};
+use crate::leader::LeaderWork;
 use regex::Regex;
 use reqwest::{Client, Method, StatusCode, Url};
 use rocky_prism::{PrismClient, sha256_hex};
@@ -13,8 +13,14 @@ const POLL: Duration = Duration::from_secs(15 * 60);
 const RETRY_SECONDS: i64 = 2 * 60 * 60;
 const WORKFLOW: &str = "fork-kit.yml";
 
-pub(crate) async fn lead(client: &PrismClient, secrets: &Secrets, now: &Clock) {
-    let forks = std::env::var("PRISM_FORK_KIT_FORKS").unwrap_or_default();
+pub(crate) async fn lead(work: &LeaderWork) {
+    let forks = if work.cfg.fork_kit_forks.is_empty() {
+        std::env::var("PRISM_FORK_KIT_FORKS").unwrap_or_default()
+    } else {
+        work.cfg.fork_kit_forks.join(",")
+    };
+    let client = &work.client;
+    let now = &work.now;
     let mut forks: Vec<_> = forks
         .split(',')
         .map(str::trim)
@@ -42,8 +48,10 @@ pub(crate) async fn lead(client: &PrismClient, secrets: &Secrets, now: &Clock) {
     loop {
         ticker.tick().await;
         // Read the mounted file again so rotating the token needs no restart.
-        let Some(token) = secrets("PRISM_FORK_KIT_TOKEN") else {
-            eprintln!("prism-worker: Fork Kit polling is waiting for PRISM_FORK_KIT_TOKEN");
+        let Some(token) = (work.secrets)("PRISM_FORK_KIT_TOKEN") else {
+            if !work.host {
+                eprintln!("prism-worker: Fork Kit polling is waiting for PRISM_FORK_KIT_TOKEN");
+            }
             continue;
         };
         let github = GitHub {

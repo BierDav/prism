@@ -49,6 +49,8 @@ import at.quickme.prism.assistant.core.Problems
 import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.SettingCard
 import at.quickme.prism.assistant.core.SystemPrompt
+import at.quickme.prism.assistant.core.Lookup
+import at.quickme.prism.assistant.core.ScreenContext
 import at.quickme.prism.assistant.core.Toggles
 import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.assistant.core.Transcript
@@ -129,6 +131,19 @@ class AssistantSession(
     private var matrixClient: MatrixClient? = null
 
     /**
+     * What is open under the overlay (core/ScreenContext.kt), an Element
+     * chat with its Matrix room when exactly one of the owner's rooms has its
+     * name; "" when Android didn't say.
+     */
+    private fun underneath(): String {
+        val under = at.quickme.prism.PrismAssistantSession.current?.under ?: return ""
+        val room = under.chat.takeIf { it.isNotEmpty() }?.let { chat ->
+            PhoneIndex.rooms(app).orEmpty().filter { it.name.equals(chat, ignoreCase = true) || Lookup.bare(it.name).equals(chat, ignoreCase = true) }.singleOrNull()
+        }
+        return ScreenContext.describe(room?.let { under.copy(roomId = it.id) } ?: under)
+    }
+
+    /**
      * The harness for a turn, asking [model] (AssistantModel); [background]: a
      * met wait's turn (Waiter), no one looking; [tap]: the owner's tap on a
      * surface that started the turn, which may confirm one action during a
@@ -138,7 +153,7 @@ class AssistantSession(
         val m = matrix.also { matrixClient = it }
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
-            tools = phoneTools(context, capture, TurnGuard.turn(tap)) + matrixTools(m) + mailTools(app) + t3Tools(app) + webTools(app) +
+            tools = phoneTools(context, capture, TurnGuard.turn(tap)) + homeTools(app) { context } + matrixTools(m) + mailTools(app) + t3Tools(app) + webTools(app) +
                 waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app) + browserTools(app) { context } + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null }),
             systemPrompt = {
                 SystemPrompt.build(
@@ -151,6 +166,7 @@ class AssistantSession(
                         followedAgent = followed(),
                         background = background,
                         call = AudioContext.now(app).describe(),
+                        screen = if (background) "" else underneath(),
                     ),
                 )
             },
@@ -357,7 +373,7 @@ class AssistantSession(
         if (card.on == on) return null
         val (name, args) = Toggles.call(card, on) ?: return "This switch can't be changed from here."
         // The owner's own hand: nothing to confirm.
-        val tool = phoneTools(context, capture, TurnGuard.BY_HAND).firstOrNull { it.name == name } ?: return "This switch can't be changed from here."
+        val tool = (phoneTools(context, capture, TurnGuard.BY_HAND) + homeTools(app) { context }).firstOrNull { it.name == name } ?: return "This switch can't be changed from here."
         val mine = conversationId
         return try {
             val output = tool.run(Args(args))

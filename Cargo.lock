@@ -777,7 +777,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1928,7 +1928,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2105,12 +2105,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
  "webpki-roots 1.0.12",
 ]
@@ -2142,7 +2144,7 @@ dependencies = [
 [[package]]
 name = "rocky-core"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.18#6659bd8c095e781bc3bd99fbcd9cc89535ac1615"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.21#c305230da1a2c497b2beee71ac83794f7b5ba344"
 dependencies = [
  "serde",
  "serde_bytes",
@@ -2154,7 +2156,7 @@ dependencies = [
 [[package]]
 name = "rocky-credentials"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.18#6659bd8c095e781bc3bd99fbcd9cc89535ac1615"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.21#c305230da1a2c497b2beee71ac83794f7b5ba344"
 dependencies = [
  "bip39",
  "chacha20poly1305",
@@ -2174,7 +2176,7 @@ dependencies = [
 [[package]]
 name = "rocky-platform"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.18#6659bd8c095e781bc3bd99fbcd9cc89535ac1615"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.21#c305230da1a2c497b2beee71ac83794f7b5ba344"
 dependencies = [
  "futures-util",
  "getrandom 0.2.17",
@@ -2234,7 +2236,7 @@ dependencies = [
 [[package]]
 name = "rocky-sdk"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.18#6659bd8c095e781bc3bd99fbcd9cc89535ac1615"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.21#c305230da1a2c497b2beee71ac83794f7b5ba344"
 dependencies = [
  "data-encoding",
  "futures-core",
@@ -2257,7 +2259,7 @@ dependencies = [
 [[package]]
 name = "rocky-secure"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.18#6659bd8c095e781bc3bd99fbcd9cc89535ac1615"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.21#c305230da1a2c497b2beee71ac83794f7b5ba344"
 dependencies = [
  "chacha20poly1305",
  "p2panda-core",
@@ -2278,7 +2280,7 @@ dependencies = [
 [[package]]
 name = "rocky-sqlite"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.18#6659bd8c095e781bc3bd99fbcd9cc89535ac1615"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.21#c305230da1a2c497b2beee71ac83794f7b5ba344"
 dependencies = [
  "cc",
  "js-sys",
@@ -2291,7 +2293,7 @@ dependencies = [
 [[package]]
 name = "rocky-sqlite-opfs"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.18#6659bd8c095e781bc3bd99fbcd9cc89535ac1615"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.21#c305230da1a2c497b2beee71ac83794f7b5ba344"
 dependencies = [
  "js-sys",
  "rsqlite-vfs",
@@ -2305,7 +2307,7 @@ dependencies = [
 [[package]]
 name = "rocky-storage"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.18#6659bd8c095e781bc3bd99fbcd9cc89535ac1615"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.21#c305230da1a2c497b2beee71ac83794f7b5ba344"
 dependencies = [
  "rocky-core",
  "rocky-platform",
@@ -2319,7 +2321,7 @@ dependencies = [
 [[package]]
 name = "rocky-tcp"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.18#6659bd8c095e781bc3bd99fbcd9cc89535ac1615"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.21#c305230da1a2c497b2beee71ac83794f7b5ba344"
 dependencies = [
  "futures-util",
  "rocky-core",
@@ -2413,7 +2415,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2817,7 +2819,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2931,6 +2933,19 @@ dependencies = [
  "log",
  "tokio",
  "tungstenite 0.29.0",
+]
+
+[[package]]
+name = "tokio-util"
+version = "0.7.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "futures-sink",
+ "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -3341,6 +3356,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

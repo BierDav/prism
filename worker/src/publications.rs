@@ -509,7 +509,7 @@ pub fn traefik_config(cfg: &PublishConfig, live: &[PublicationRow]) -> Value {
     json!({"http": {"routers": routers, "services": services, "middlewares": middlewares}})
 }
 
-async fn get_traefik(State(state): State<AppState>) -> Response {
+pub(crate) async fn get_traefik(State(state): State<AppState>) -> Response {
     let now = (state.now_fn)();
     match state.client.live_publications(now).await {
         Ok(live) => Json(traefik_config(&state.cfg.publish, &live)).into_response(),

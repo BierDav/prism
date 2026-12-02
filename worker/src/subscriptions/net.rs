@@ -1,8 +1,8 @@
 //! The scripts' `fetch`: HTTP(S) to public addresses only. Each hop's host
 //! is resolved here and checked, and the request goes to exactly the
 //! addresses checked, so a script can't reach the cluster, the pod or the
-//! owner's private networks, even through a redirect or a DNS answer that
-//! changes.
+//! owner's private and directly attached networks, even through a redirect
+//! or a DNS answer that changes.
 
 use super::runtime::{FetchRequest, FetchResponse};
 use std::net::{IpAddr, SocketAddr};
@@ -60,6 +60,59 @@ pub fn public(ip: IpAddr) -> bool {
     }
 }
 
+/// Check even globally routable addresses on a local interface's network.
+fn local_networks() -> Result<Vec<(IpAddr, IpAddr)>, String> {
+    let mut networks = Vec::new();
+    // SAFETY: this reads getifaddrs' live list, using sa_family to select the
+    // concrete socket address types, and frees the list before returning.
+    unsafe {
+        let mut head = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return Err("could not check local network addresses".into());
+        }
+        let mut current = head;
+        while let Some(interface) = current.as_ref() {
+            let address = interface.ifa_addr;
+            let mask = interface.ifa_netmask;
+            if !address.is_null()
+                && !mask.is_null()
+                && (*address).sa_family == (*mask).sa_family
+                && interface.ifa_flags & libc::IFF_UP as libc::c_uint != 0
+            {
+                let ip = |address: *const libc::sockaddr| match i32::from((*address).sa_family) {
+                    libc::AF_INET => {
+                        let v4 = &*address.cast::<libc::sockaddr_in>();
+                        Some(IpAddr::from(v4.sin_addr.s_addr.to_ne_bytes()))
+                    }
+                    libc::AF_INET6 => {
+                        let v6 = &*address.cast::<libc::sockaddr_in6>();
+                        Some(IpAddr::from(v6.sin6_addr.s6_addr))
+                    }
+                    _ => None,
+                };
+                if let (Some(address), Some(mask)) = (ip(address), ip(mask)) {
+                    networks.push((address, mask));
+                }
+            }
+            current = interface.ifa_next;
+        }
+        libc::freeifaddrs(head);
+    }
+    Ok(networks)
+}
+
+fn on_network(ip: IpAddr, address: IpAddr, mask: IpAddr) -> bool {
+    match (ip.to_canonical(), address.to_canonical(), mask) {
+        (IpAddr::V4(ip), IpAddr::V4(address), IpAddr::V4(mask)) => {
+            (ip.to_bits() ^ address.to_bits()) & mask.to_bits() == 0
+        }
+        (IpAddr::V6(ip), IpAddr::V6(address), IpAddr::V6(mask)) => {
+            (ip.to_bits() ^ address.to_bits()) & mask.to_bits() == 0
+        }
+        _ => false,
+    }
+}
+
 /// The checked addresses of `url`'s host.
 async fn resolve(url: &reqwest::Url) -> Result<Vec<SocketAddr>, String> {
     let host = url.host_str().ok_or("the URL has no host")?;
@@ -76,7 +129,13 @@ async fn resolve(url: &reqwest::Url) -> Result<Vec<SocketAddr>, String> {
     if addrs.is_empty() {
         return Err(format!("{host} does not resolve"));
     }
-    if let Some(private) = addrs.iter().find(|a| !public(a.ip())) {
+    let local = local_networks()?;
+    if let Some(private) = addrs.iter().find(|a| {
+        !public(a.ip())
+            || local
+                .iter()
+                .any(|&(address, mask)| on_network(a.ip(), address, mask))
+    }) {
         return Err(format!(
             "{host} is a private address ({}); scripts may only reach the public internet",
             private.ip()

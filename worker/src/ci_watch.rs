@@ -3,7 +3,7 @@
 //! one `CiWorkflowFailed` alert per workflow open from a failed run on `main`
 //! until a later run succeeds.
 
-use crate::{leader::Clock, t3::Secrets};
+use crate::leader::LeaderWork;
 use reqwest::{Client, Url};
 use rocky_prism::PrismClient;
 use serde::Deserialize;
@@ -58,8 +58,13 @@ fn safe_part(part: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-pub(crate) async fn lead(client: &PrismClient, secrets: &Secrets, now: &Clock) {
-    let watched = match parse_watched(&std::env::var("PRISM_CI_WATCH").unwrap_or_default()) {
+pub(crate) async fn lead(work: &LeaderWork) {
+    let list = if work.cfg.ci_watch.is_empty() {
+        std::env::var("PRISM_CI_WATCH").unwrap_or_default()
+    } else {
+        work.cfg.ci_watch.join(",")
+    };
+    let watched = match parse_watched(&list) {
         Ok(watched) if !watched.is_empty() => watched,
         Ok(_) => return,
         Err(err) => {
@@ -79,14 +84,17 @@ pub(crate) async fn lead(client: &PrismClient, secrets: &Secrets, now: &Clock) {
         ticker.tick().await;
         // The watched repositories are public; the token (read again on each
         // pass) only lifts the anonymous rate limit.
-        let token = secrets("PRISM_FORK_KIT_TOKEN");
+        let token = (work.secrets)("PRISM_FORK_KIT_TOKEN");
+        if work.host && token.is_none() {
+            continue;
+        }
         let github = GitHub {
             http: &http,
             api: &api,
             token: token.as_deref(),
         };
         for watched in &watched {
-            if let Err(err) = check(client, &github, watched, now()).await {
+            if let Err(err) = check(&work.client, &github, watched, (work.now)()).await {
                 eprintln!(
                     "prism-worker: CI watch of {}/{} failed: {err}",
                     watched.repo, watched.workflow
