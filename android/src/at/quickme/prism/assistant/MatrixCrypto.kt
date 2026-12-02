@@ -35,6 +35,7 @@ import org.matrix.rustcomponents.sdk.TimelineDiff
 import org.matrix.rustcomponents.sdk.TimelineItem
 import org.matrix.rustcomponents.sdk.TimelineItemContent
 import org.matrix.rustcomponents.sdk.TimelineListener
+import org.matrix.rustsdk.Android as MatrixAndroid
 import uniffi.matrix_sdk.BackupDownloadStrategy
 import uniffi.matrix_sdk_base.EncryptionState
 
@@ -114,6 +115,7 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
     }
 
     private suspend fun open(auth: MatrixAuth.Session): Client {
+        MatrixAndroid.init(app)
         active?.client?.close()
         active = null
         val path = store(app, deviceId)

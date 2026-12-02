@@ -21,7 +21,7 @@ class BootReceiver : BroadcastReceiver() {
             if (action == Intent.ACTION_MY_PACKAGE_REPLACED) Updater.installed(context) else Updater.checkSoon(context)
             return
         }
-        Dpc.setUp(context)
+        Dpc.setUp(context, packageReplaced = action == Intent.ACTION_MY_PACKAGE_REPLACED)
         PushService.start(context)
         Metrics.schedule(context)
         Netbird.start(context)

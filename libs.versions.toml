@@ -24,6 +24,8 @@ ktor-client-darwin = { module = "io.ktor:ktor-client-darwin", version.ref = "kto
 # The Rocky replica's bindings (gobley's generated code): JNA and atomicfu.
 jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }
 matrix-sdk = { module = "org.matrix.rustcomponents:sdk-android", version = "26.11.17" }
+# The Android JNI companion for rustls-platform-verifier 0.7.1 in the Matrix SDK.
+rustls-platform-verifier = { module = "org.rustls:rustls-platform-verifier", version = "0.2.0" }
 atomicfu = { module = "org.jetbrains.kotlinx:atomicfu", version = "0.33.0" }
 
 # android/

@@ -44,10 +44,10 @@ object Dpc {
      * version that asks for a new permission gets it at its first start.
      */
     @JvmStatic
-    fun setUp(c: Context) {
+    fun setUp(c: Context, packageReplaced: Boolean = false) {
         if (!owner(c)) return
         alwaysOnVpn(c)
-        migrateAssistant(c)
+        setUpAssistant(c, packageReplaced)
         val pm = c.packageManager
         val pkg = c.packageName
         try {
@@ -70,21 +70,32 @@ object Dpc {
         }
     }
 
-    /** Upgrade the assistant component without changing which app the user selected. */
-    private fun migrateAssistant(c: Context) {
+    /** Keep the selected Prism assistant available after an upgrade. */
+    private fun setUpAssistant(c: Context, packageReplaced: Boolean) {
         if (c.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) != PackageManager.PERMISSION_GRANTED) return
         try {
             val resolver = c.contentResolver
             val old = ComponentName(c, AssistActivity::class.java)
+            val service = ComponentName(c, PrismAssistantService::class.java)
             val assistantKey = "assistant"
             val selected = Settings.Secure.getString(resolver, assistantKey) ?: return
-            if (ComponentName.unflattenFromString(selected) != old) return
+            val selectedComponent = ComponentName.unflattenFromString(selected)
+            if (selectedComponent != old && !(packageReplaced && selectedComponent == service)) return
             val role = c.getSystemService(RoleManager::class.java)
             if (role?.isRoleHeld(RoleManager.ROLE_ASSISTANT) != true) return
 
-            val service = ComponentName(c, PrismAssistantService::class.java)
             val interactorKey = "voice_interaction_service"
             val interactor = Settings.Secure.getString(resolver, interactorKey)
+            if (selectedComponent == service) {
+                if (interactor != null && ComponentName.unflattenFromString(interactor) == service) {
+                    // Android can lose its binding during replacement. The other spelling of the
+                    // same component wakes the system's settings observer after installation.
+                    val shortName = service.flattenToShortString()
+                    val sameService = if (interactor == shortName) service.flattenToString() else shortName
+                    Settings.Secure.putString(resolver, interactorKey, sameService)
+                }
+                return
+            }
             if (!interactor.isNullOrEmpty() && ComponentName.unflattenFromString(interactor) != service) return
             if (interactor.isNullOrEmpty() &&
                 !Settings.Secure.putString(resolver, interactorKey, service.flattenToShortString())) return
@@ -92,7 +103,7 @@ object Dpc {
                 Settings.Secure.putString(resolver, assistantKey, service.flattenToShortString())
             }
         } catch (e: RuntimeException) {
-            Log.w(TAG, "migrate assistant selection", e)
+            Log.w(TAG, "set up assistant selection", e)
         }
     }
 
