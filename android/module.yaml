@@ -93,6 +93,7 @@ dependencies:
   # Matrix through MAS and FH OÖ Moodle, in the browser's own session.
   - $libs.browser
   - $libs.matrix.sdk
+  - $libs.rustls.platform.verifier
   # The assistant's Google Home tools (assistant/GoogleHome.kt): Google's
   # Home APIs, through the Google account signed in on the phone. From the
   # local Maven repository (below).
@@ -103,6 +104,7 @@ dependencies:
 # runs) puts it into the local Maven repository, ~/.m2/repository.
 repositories:
   - mavenLocal
+  - https://raw.githubusercontent.com/rustls/rustls-platform-verifier/maven-archive/android-release-support/maven/
 
 settings:
   android:
