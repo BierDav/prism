@@ -350,6 +350,7 @@ pub fn admin_routes() -> Router<AppState> {
         .route("/v1/rocky/invite", post(crate::admin::post_rocky_invite))
         .route("/v1/rocky/peers", post(crate::admin::post_rocky_peers))
         .route("/v1/rocky/members", get(crate::admin::get_rocky_members))
+        .route("/v1/rocky/sync", get(crate::admin::get_rocky_sync))
         .route("/v1/rocky/unlink", post(crate::admin::post_rocky_unlink))
         .route(
             "/v1/rocky/link-requests",

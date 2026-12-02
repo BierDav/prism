@@ -1,9 +1,6 @@
 //! Moving the owner's worker to a new replica: a new device links as the
 //! owner, the old one approves it and is retired, and the other workers sync
-//! with the new one. The old owner node is not unlinked: after the new owner
-//! device unlinks it, a worker rejects replication data ("invalid or revoked
-//! credential", Rocky beta.10 and beta.14, reported to Rocky), so it stays a
-//! member until Rocky fixes that.
+//! with the new one.
 
 use rocky_prism::{Members, PrismClient, PutPlacementProfileRequest};
 use rocky_sdk::Network;

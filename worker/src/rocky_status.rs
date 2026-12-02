@@ -40,8 +40,23 @@ pub fn replica_trouble(status: &DatabaseStatus, own: &rocky_sdk::DeviceId) -> Ve
         .into_iter()
         .map(|(_, line)| line)
         .collect();
+    if let Some(near) = history_near_limit(status.alerts()) {
+        out.push(near);
+    }
     out.extend(replica_blockers(status));
     out
+}
+
+/// Rocky's `HistoryNearLimit` alert (raised on member devices once retained
+/// history reaches three quarters of `hard_bytes`, cleared below half).
+pub fn history_near_limit(alerts: &[rocky_sdk::Alert]) -> Option<String> {
+    alerts.iter().find_map(|alert| match alert.kind {
+        rocky_sdk::AlertKind::HistoryNearLimit { hard_bytes } => Some(format!(
+            "the replica's retained history is near Rocky's {} MiB limit; it shrinks once an admin seals and compacts",
+            hard_bytes / (1024 * 1024)
+        )),
+        _ => None,
+    })
 }
 
 /// The committed transactions of this replica (`own`) that Rocky dropped
@@ -143,8 +158,8 @@ pub async fn watch(client: Arc<PrismClient>, data_dir: PathBuf, every: Duration)
     let mut summarized: Option<tokio::time::Instant> = None;
     loop {
         ticker.tick().await;
-        // Approves the rejoined workers' checkpoints after the Rocky v72
-        // migration (only an admin, pod 0, approves any).
+        // Approves the rejoined workers' checkpoints after a Rocky
+        // replica-format migration (only an admin, pod 0, approves any).
         match tokio::time::timeout(READ_TIMEOUT, client.approve_member_checkpoints()).await {
             Ok(Ok(approved)) if !approved.is_empty() => {
                 eprintln!("prism-worker: approved members' checkpoints {approved:?}");
@@ -193,6 +208,19 @@ mod tests {
         assert_eq!(interval(Some("0")), None);
         assert_eq!(interval(Some("1800")), Some(Duration::from_secs(1800)));
         assert_eq!(interval(Some("soon")), Some(CHECK_EVERY));
+    }
+
+    #[test]
+    fn history_near_limit_surfaces_alert() {
+        assert_eq!(history_near_limit(&[]), None);
+        let alert = rocky_sdk::Alert {
+            kind: rocky_sdk::AlertKind::HistoryNearLimit {
+                hard_bytes: 64 * 1024 * 1024,
+            },
+            since: None,
+        };
+        let msg = history_near_limit(&[alert]).expect("alert message");
+        assert!(msg.contains("64 MiB"), "{msg}");
     }
 
     #[tokio::test]

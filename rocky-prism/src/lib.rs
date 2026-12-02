@@ -18,8 +18,9 @@ pub mod weekly;
 pub use alerts::*;
 pub use assistant::*;
 pub use client::{
-    AdminStatus, LinkRequestView, Members, OwnerLink, PrismClient, Promotion, PromotionOutcome,
-    RetentionPressure, RockyMember, RockyMemberDevice, Unlink, parse_root_key, retry_unavailable,
+    AdminStatus, LinkRequestView, Members, OwnerLink, PeerSync, PrismClient, Promotion,
+    PromotionOutcome, RetentionPressure, RockyMember, RockyMemberDevice, Unlink, parse_root_key,
+    retry_unavailable,
 };
 pub use enroll::is_valid_device_name;
 pub use events::*;
