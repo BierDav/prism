@@ -268,6 +268,8 @@ object PhoneHub {
             }
             Watch.ASSIST_STOP -> scope.launch(Dispatchers.Main) {
                 if (assistId == String(data)) {
+                    // The turn runs past its caller (AssistantSession.send): stop it, not just the wait.
+                    session?.stop()
                     assistJob?.cancel()
                     speech?.cancel()
                 }
@@ -374,6 +376,9 @@ object PhoneHub {
 
     /** Runs one turn of the phone's assistant for the watch, telling it how the turn goes. */
     private fun assist(app: Context, node: String, r: AssistRequest) {
+        // A new ask replaces the one still running, as before: its turn
+        // stops too (it would go on without the wait).
+        if (assistJob?.isActive == true) session?.stop()
         assistJob?.cancel()
         speech?.cancel()
         val s = session.takeIf { !r.fresh && it != null } ?: AssistantSession(app, resume = !r.fresh).also { session = it }
