@@ -102,6 +102,10 @@ class AssistantSession(
     var running by mutableStateOf(false)
         private set
 
+    /** At least one message of this conversation is preparing (capture/lookup). */
+    var preparing by mutableStateOf(false)
+        private set
+
     /** The conversation's ID in Rocky (Conversations.newId). */
     var conversationId: String = (if (resume) memory.conversation() else null) ?: Conversations.newId()
         private set
@@ -119,7 +123,15 @@ class AssistantSession(
     private val notes = HandNotes()
     private var storing: Job? = null
     /** Its turns: one at a time; what is sent meanwhile steers it (Turns). */
-    private val turns = Turns(turnScope, Dispatchers.Main.immediate, { conversationId }, { running = it }, ::runTurn)
+    private val turns = Turns(
+        turnScope,
+        Dispatchers.Main.immediate,
+        { conversationId },
+        { running = it },
+        ::runTurn,
+        onPreparing = { preparing = it },
+        onPrepareTimeout = { what -> Log.w(TAG, "turn preparation timed out ($what); blocking IO thread may remain") },
+    )
 
     init {
         hold(null)
@@ -253,6 +265,7 @@ class AssistantSession(
                 shown = shown,
                 found = found,
                 drain = t::drain,
+                drainFinal = t::awaitDrain,
             )
             if (conversationId == mine) history = result
         } catch (e: CancellationException) {
@@ -555,12 +568,13 @@ class AssistantSession(
     }
 
     /**
-     * A screen uses this session: the phone's tools act from [c] and see the
-     * screen through [capture] until it [detach]es.
+     * A screen uses this session: the phone's tools act from [c] and, when
+     * [capture] is given, see the screen through it until it [detach]es.
+     * Attaching without a capture keeps the session's retained shell capture.
      */
-    fun attach(c: Context, capture: ScreenCapture = ScreenCapture.None) {
+    fun attach(c: Context, capture: ScreenCapture? = null) {
         context = c
-        this.capture = capture
+        if (capture != null) this.capture = capture
         attached++
     }
 
@@ -598,12 +612,8 @@ class AssistantSession(
     }
 
     /** Takes [conversationId] in the registry, leaving [old]. */
-    private fun hold(old: String?) = synchronized(live) {
-        if (old != null && live[old] === this) live.remove(old)
-        live[conversationId] = this
-        // Sessions no screen uses and that don't run make way, the oldest first.
-        val idle = live.entries.filter { (_, s) -> s.attached == 0 && s.turns.idle && s !== this }
-        idle.take((live.size - LIVE_SESSIONS).coerceAtLeast(0)).forEach { live.remove(it.key) }
+    private fun hold(old: String?) {
+        live.register(conversationId, this, old, LIVE_SESSIONS) { s -> s.attached == 0 && s.turns.idle }
         liveChanged.intValue++
     }
 
@@ -666,10 +676,10 @@ class AssistantSession(
         /** Turns an action on a surface starts: they go on when the screen that showed it changes. */
         private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         /** The session holding each conversation in this process. */
-        private val live = LinkedHashMap<String, AssistantSession>()
+        private val live = SessionRegistry<AssistantSession>()
 
         /** The session holding conversation [id] now, if one does. */
-        fun live(id: String): AssistantSession? = synchronized(live) { live[id] }
+        fun live(id: String): AssistantSession? = live.get(id)
 
         /** Changes when a session takes or leaves a conversation (Compose state: the strip reads [all]). */
         private val liveChanged = androidx.compose.runtime.mutableIntStateOf(0)
@@ -677,14 +687,16 @@ class AssistantSession(
         /** Every session holding a conversation in this process. */
         fun all(): List<AssistantSession> {
             liveChanged.intValue
-            return synchronized(live) { live.values.toList() }
+            return live.all()
         }
 
+        /** Resumes the saved conversation, reusing its live session if one exists, or starts a new one. */
+        fun resume(c: Context, capture: ScreenCapture = ScreenCapture.None): AssistantSession =
+            live.resolve(AssistantMemory(c).conversation()) { AssistantSession(c, capture, resume = true) }
+
         /** The overlay's session: the one holding its conversation already (the history screen's), or one resuming it. */
-        fun forOverlay(c: Context, capture: ScreenCapture): AssistantSession {
-            val s = AssistantMemory(c).conversation()?.let(::live) ?: AssistantSession(c, capture)
-            return s.also { it.attach(c, capture) }
-        }
+        fun forOverlay(c: Context, capture: ScreenCapture): AssistantSession =
+            resume(c, capture).also { it.attach(c, capture) }
 
         /** Conversation [id] was deleted: a session holding it lets it go. */
         internal fun deleted(id: String) {

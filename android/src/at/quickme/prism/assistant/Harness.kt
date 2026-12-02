@@ -168,8 +168,16 @@ class Harness(
         shown: String? = null,
         /** What the phone found for [text] (Lookup.framed: contacts, their Matrix chats, T3 agents), read ahead of it. */
         found: String? = null,
-        /** What the owner sent while this turn runs (Turns.Turn.drain), taken as each round's message is appended and before it ends. */
+        /** What the owner sent while this turn runs (Turns.Turn.drain), taken as each round's message is appended. */
         drain: () -> List<Steering> = { emptyList() },
+        /**
+         * What the owner sent while this turn runs, waited on before the turn ends
+         * (Turns.Turn.awaitDrain) so steers still preparing are drained into this
+         * turn instead of starting extra follow-up turns. During a forced final
+         * answer (enough()), those steers are answered in that same final round
+         * without tools.
+         */
+        drainFinal: suspend () -> List<Steering> = { drain() },
     ): List<Message> {
         emit(Event.Said(shown ?: text, attachments.map { it.name }))
         // The latest output of each tool call, by the tool that made it: tools
@@ -195,11 +203,11 @@ class Harness(
             // kept at once ([keep] or steering), so a stop or a failed
             // request after it loses none of it: the transcript shows it as
             // said from then on. Returns whether anything was sent meanwhile.
-            suspend fun append(keep: Boolean, parts: (RequestMessagePartsBuilder.() -> Unit)?): Boolean =
+            suspend fun append(keep: Boolean, finalDrain: Boolean = false, parts: (RequestMessagePartsBuilder.() -> Unit)? = null): Boolean =
                 withContext(NonCancellable) {
                     var steered = emptyList<Steering>()
                     llm.writeSession {
-                        steered = drain()
+                        steered = if (finalDrain) drainFinal() else drain()
                         if (parts != null || steered.isNotEmpty()) appendPrompt {
                             user {
                                 parts?.invoke(this)
@@ -230,8 +238,8 @@ class Harness(
                 getTextParts(response).joinToString("") { it.text }.takeIf { it.isNotBlank() }?.let { emit(Event.Answer(it)) }
                 val calls = getToolCalls(response)
                 if (calls.isEmpty()) {
-                    // Sent as it answered: the turn goes on with it.
-                    if (!append(keep = true, parts = null)) break
+                    // Sent as it answered: wait (bounded) for preparing steers and drain them into this turn.
+                    if (!append(keep = true, parts = null, finalDrain = true)) break
                     response = llm.writeSession { if (enough()) requestLLMWithoutTools() else requestLLM() }
                     remember()
                     continue

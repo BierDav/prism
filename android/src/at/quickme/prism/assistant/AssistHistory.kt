@@ -265,7 +265,7 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
         val shown = session
         HistoryChat(
             transcript = shown?.transcript ?: Transcript(),
-            running = shown?.running == true,
+            running = shown?.running == true || shown?.preparing == true,
             loading = opening,
             error = openError,
             // Only the chat asked for, once it is there, takes what is typed.

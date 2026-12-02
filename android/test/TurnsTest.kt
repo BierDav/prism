@@ -5,13 +5,17 @@
 // stop with steering queued, and whose screen a turn sees.
 
 import at.quickme.prism.assistant.AssistAttachment
+import at.quickme.prism.assistant.SessionRegistry
 import at.quickme.prism.assistant.Steering
 import at.quickme.prism.assistant.Turns
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -352,5 +356,115 @@ class TurnsTest {
         gates[1].complete(Unit)
         withTimeout(5_000) { first.join(); second.join(); third.join() }
         assertNull(seen)
+    }
+
+    @Test
+    fun aPreparationThatNeverCompletesDoesNotBlockLaterMessagesPastTheDeadline() = runBlocking {
+        val log = Log()
+        val timeouts = ArrayList<String>()
+        val preparingStates = ArrayList<Boolean>()
+        val t = Turns(
+            scope, main, { "a" }, {},
+            { turn ->
+                synchronized(log) {
+                    log.turns += "${turn.conversation}:${turn.message.text}"
+                    turn.drain().forEach { log.drained += it.text }
+                }
+            },
+            prepareTimeoutMs = 150L,
+            onPreparing = { synchronized(preparingStates) { preparingStates += it } },
+            onPrepareTimeout = { synchronized(timeouts) { timeouts += it } },
+        )
+        // A blocking call that ignores coroutine cancellation (like a wedged Binder transact).
+        val stuck = CountDownLatch(1)
+        val started = CompletableDeferred<Unit>()
+        val first = launch(Dispatchers.Default) {
+            t.send(Steering("one"), capture = {
+                started.complete(Unit)
+                try { stuck.await() } catch (_: InterruptedException) { Thread.sleep(10_000) }
+                null
+            })
+        }
+        started.await()
+        assertTrue(onMain { t.preparing })
+        val second = launch(Dispatchers.Default) { t.send(Steering("two")) }
+        withTimeout(5_000) { first.join(); second.join() }
+        assertTrue(synchronized(timeouts) { "capture" in timeouts })
+        assertFalse(onMain { t.preparing })
+        assertEquals(listOf("a:one"), log.turns)
+        assertEquals(listOf("two"), log.drained)
+        stuck.countDown()
+    }
+
+    @Test
+    fun removingAHeadTicketPumpsTheReadyOneBehindIt() = runBlocking {
+        val log = Log()
+        val t = turns({ "a" }, log) { }
+        val capturing = CompletableDeferred<Unit>()
+        val shot = CompletableDeferred<AssistAttachment?>()
+        val head = onMain { t.post(Steering("one"), capture = { capturing.complete(Unit); shot.await() }) }
+        capturing.await()
+        val second = launch(Dispatchers.Default) { t.send(Steering("two")) }
+        Thread.sleep(50) // two is ready behind preparing head
+        assertEquals(emptyList<String>(), synchronized(log) { log.turns.toList() })
+        // Watch Stop cancels the preparing head: two must be pumped immediately.
+        onMain { head.cancel() }
+        withTimeout(5_000) { head.join(); second.join() }
+        assertEquals(listOf("a:two"), log.turns)
+        assertTrue(onMain { t.idle })
+    }
+
+    @Test
+    fun oneLiveSessionPerConversation() {
+        val registry = SessionRegistry<Any>()
+        val first = Any()
+        val second = Any()
+        registry.register("conv-1", first)
+        assertSame(first, registry.resolve("conv-1") { second })
+        assertSame(first, registry.get("conv-1"))
+        assertFailsWith<IllegalStateException> {
+            registry.register("conv-1", second)
+        }
+        // Re-registering the same session is allowed.
+        registry.register("conv-1", first)
+        assertSame(first, registry.get("conv-1"))
+    }
+
+    @Test
+    fun twoLateSteersGiveAtMostOneFollowUp() = runBlocking {
+        val log = Log()
+        val gate = CompletableDeferred<Unit>()
+        val secondCapturing = CompletableDeferred<Unit>()
+        val secondShot = CompletableDeferred<AssistAttachment?>()
+        val t = Turns(
+            scope, main, { "a" }, {},
+            { turn ->
+                synchronized(log) { log.turns += "${turn.conversation}:${turn.message.text}" }
+                if (turn.message.text == "one") {
+                    gate.await()
+                }
+                // Before ending, the turn awaits any preparing steers and drains them.
+                val late = turn.awaitDrain()
+                synchronized(log) { late.forEach { log.drained += it.text } }
+            },
+            prepareTimeoutMs = 2_000L,
+        )
+        val first = launch(Dispatchers.Default) { t.send(Steering("one")) }
+        while (!onMain { t.running }) Thread.yield()
+        // Two steers arrive while the first turn runs: steer1 is ready, steer2 is still preparing.
+        val steer1 = launch(Dispatchers.Default) { t.send(Steering("two")) }
+        val steer2 = launch(Dispatchers.Default) {
+            t.send(Steering("three"), capture = { secondCapturing.complete(Unit); secondShot.await() })
+        }
+        secondCapturing.await()
+        Thread.sleep(30) // steer1 is ready, steer2 is preparing
+        gate.complete(Unit)
+        // Let steer2 finish preparing shortly after turn one reaches awaitDrain.
+        Thread.sleep(50)
+        secondShot.complete(null)
+        withTimeout(5_000) { first.join(); steer1.join(); steer2.join() }
+        // Both late steers were drained into turn one: zero extra follow-up turns (at most one).
+        assertEquals(listOf("a:one"), log.turns)
+        assertEquals(listOf("two", "three"), log.drained)
     }
 }
