@@ -19,6 +19,8 @@ const ACTIVE_POLL_SECS: i64 = 10;
 const IDLE_POLL_SECS: i64 = 5 * 60;
 const SETTLE_DELAY_SECS: i64 = 15;
 const FORGET_IDLE_SECS: i64 = 3 * 24 * 60 * 60;
+/// Cap on exponential backoff between failed agent checks.
+const MAX_FAILURE_BACKOFF_SECS: i64 = 10 * 60;
 const MAX_LAST_MESSAGE: usize = 4000;
 const ACTIVITY_ITEMS: usize = 40;
 const ACTIVITY_TEXT: usize = 4000;
@@ -434,14 +436,49 @@ async fn stop_agent(
     Ok(())
 }
 
+/// Per-process scheduling and backoff state for [`watch_agents`] /
+/// [`watch_agents_on`]. Kept in memory so polling and retries do not rewrite
+/// replicated `agents` rows.
+#[derive(Debug, Default)]
+pub struct AgentWatchState {
+    entries: std::sync::Mutex<BTreeMap<String, WatchEntry>>,
+}
+
+impl AgentWatchState {
+    /// Earliest unix timestamp the watcher will next check `thread_id`, or `0`
+    /// if it has not been scheduled yet.
+    pub fn next_check(&self, thread_id: &str) -> i64 {
+        self.entries
+            .lock()
+            .expect("agent watch state")
+            .get(thread_id)
+            .map_or(0, |e| e.next_check)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct WatchEntry {
+    next_check: i64,
+    failures: u32,
+    terminal_run: String,
+    terminal_seen: i64,
+    last_updated_at: i64,
+}
+
+fn failure_backoff_secs(failures: u32) -> i64 {
+    let shift = failures.saturating_sub(1).min(6);
+    (ACTIVE_POLL_SECS.saturating_mul(1_i64 << shift)).min(MAX_FAILURE_BACKOFF_SECS)
+}
+
 /// Watches due agents, refreshes `agent_activity`, and pushes `agent.finished`.
 pub async fn watch_agents(
     client: &PrismClient,
     t3: &T3Hub,
     pusher: &Pusher,
+    state: &AgentWatchState,
     now: i64,
 ) -> Result<(), String> {
-    watch_agents_where(client, t3, pusher, now, |_| true).await
+    watch_agents_where(client, t3, pusher, state, now, |_| true).await
 }
 
 /// [`watch_agents`] for the agents whose T3 is `machine` only: what a
@@ -452,31 +489,96 @@ pub async fn watch_agents_on(
     client: &PrismClient,
     t3: &T3Hub,
     pusher: &Pusher,
+    state: &AgentWatchState,
     now: i64,
     machine: &str,
 ) -> Result<(), String> {
-    watch_agents_where(client, t3, pusher, now, |a| a.client == machine).await
+    watch_agents_where(client, t3, pusher, state, now, |a| a.client == machine).await
 }
 
 async fn watch_agents_where(
     client: &PrismClient,
     t3: &T3Hub,
     pusher: &Pusher,
+    state: &AgentWatchState,
     now: i64,
     keep: impl Fn(&AgentRow) -> bool,
 ) -> Result<(), String> {
     let agents = client.due_agents(now).await.map_err(|e| e.to_string())?;
+    // Forget agents that are done or gone, so the map holds only the agents
+    // still watched.
+    {
+        let live: std::collections::BTreeSet<&str> =
+            agents.iter().map(|a| a.thread_id.as_str()).collect();
+        state
+            .entries
+            .lock()
+            .expect("agent watch state")
+            .retain(|id, _| live.contains(id.as_str()));
+    }
     for mut agent in agents.into_iter().filter(|a| keep(a)) {
-        if let Err(err) = check_agent(client, t3, pusher, &mut agent, now).await {
-            eprintln!(
-                "prism-worker: agent watcher failed for {}: {err}",
-                agent.thread_id
-            );
-            agent.next_check = now + ACTIVE_POLL_SECS;
-            let _ = client.save_agent(&agent).await;
+        let mut entry = {
+            let map = state.entries.lock().expect("agent watch state");
+            map.get(&agent.thread_id)
+                .cloned()
+                .unwrap_or_else(|| WatchEntry {
+                    terminal_run: agent.terminal_run.clone(),
+                    terminal_seen: agent.terminal_seen,
+                    last_updated_at: agent.updated_at,
+                    ..WatchEntry::default()
+                })
+        };
+        // If another writer (e.g. a follow-up message) updated the agent row,
+        // reset our local schedule so we check it immediately.
+        if entry.last_updated_at != agent.updated_at {
+            entry = WatchEntry {
+                terminal_run: agent.terminal_run.clone(),
+                terminal_seen: agent.terminal_seen,
+                last_updated_at: agent.updated_at,
+                ..WatchEntry::default()
+            };
+        }
+        if entry.next_check > now {
+            continue;
+        }
+        match check_agent(client, t3, pusher, &mut agent, &mut entry, now).await {
+            Ok(()) => {
+                entry.failures = 0;
+                entry.last_updated_at = agent.updated_at;
+                let mut map = state.entries.lock().expect("agent watch state");
+                if agent.state == "done" {
+                    map.remove(&agent.thread_id);
+                } else {
+                    map.insert(agent.thread_id.clone(), entry);
+                }
+            }
+            Err(err) => {
+                // An unreachable T3 (a laptop asleep overnight) is retried
+                // with backoff held in memory; the agent row is not touched.
+                entry.failures = entry.failures.saturating_add(1);
+                let backoff = failure_backoff_secs(entry.failures);
+                eprintln!(
+                    "prism-worker: agent watcher failed for {} (retry in {backoff}s): {err}",
+                    agent.thread_id
+                );
+                entry.next_check = now + backoff;
+                state
+                    .entries
+                    .lock()
+                    .expect("agent watch state")
+                    .insert(agent.thread_id.clone(), entry);
+            }
         }
     }
     Ok(())
+}
+
+/// Whether any field shown to the apps changed on `agent`.
+fn agent_visible_changed(before: &AgentRow, after: &AgentRow) -> bool {
+    before.state != after.state
+        || before.run_status != after.run_status
+        || before.last_message != after.last_message
+        || before.reported_run != after.reported_run
 }
 
 async fn check_agent(
@@ -484,8 +586,10 @@ async fn check_agent(
     t3: &T3Hub,
     pusher: &Pusher,
     agent: &mut AgentRow,
+    entry: &mut WatchEntry,
     now: i64,
 ) -> Result<(), String> {
+    let before = agent.clone();
     let raw = t3
         .call(
             &agent.client,
@@ -566,35 +670,54 @@ async fn check_agent(
         agent.updated_at = now;
     }
     if !is_terminal_status(status) {
-        agent.state = "active".into();
-        agent.terminal_run.clear();
-        agent.terminal_seen = 0;
-        agent.next_check = now + ACTIVE_POLL_SECS;
-        return client.save_agent(agent).await.map_err(|e| e.to_string());
+        if agent.state != "active" {
+            agent.state = "active".into();
+            agent.updated_at = now;
+        }
+        entry.terminal_run.clear();
+        entry.terminal_seen = 0;
+        entry.next_check = now + ACTIVE_POLL_SECS;
+        if agent_visible_changed(&before, agent) {
+            client.save_agent(agent).await.map_err(|e| e.to_string())?;
+        }
+        return Ok(());
     }
     if latest.is_empty() || latest == agent.reported_run {
         if agent.state == "active" && now - agent.updated_at < 120 {
-            agent.next_check = now + ACTIVE_POLL_SECS;
-            return client.save_agent(agent).await.map_err(|e| e.to_string());
+            entry.next_check = now + ACTIVE_POLL_SECS;
+            if agent_visible_changed(&before, agent) {
+                client.save_agent(agent).await.map_err(|e| e.to_string())?;
+            }
+            return Ok(());
         }
         if agent.state == "active" {
             agent.state = "idle".into();
             agent.updated_at = now;
         } else if now - agent.updated_at > FORGET_IDLE_SECS {
             agent.state = "done".into();
+            agent.updated_at = now;
         }
-        agent.next_check = now + IDLE_POLL_SECS;
-        return client.save_agent(agent).await.map_err(|e| e.to_string());
+        entry.next_check = now + IDLE_POLL_SECS;
+        if agent_visible_changed(&before, agent) {
+            client.save_agent(agent).await.map_err(|e| e.to_string())?;
+        }
+        return Ok(());
     }
-    if agent.terminal_run != latest {
-        agent.terminal_run = latest.to_string();
-        agent.terminal_seen = now;
-        agent.next_check = now + SETTLE_DELAY_SECS;
-        return client.save_agent(agent).await.map_err(|e| e.to_string());
+    if entry.terminal_run != latest {
+        entry.terminal_run = latest.to_string();
+        entry.terminal_seen = now;
+        entry.next_check = now + SETTLE_DELAY_SECS;
+        if agent_visible_changed(&before, agent) {
+            client.save_agent(agent).await.map_err(|e| e.to_string())?;
+        }
+        return Ok(());
     }
-    if now - agent.terminal_seen < SETTLE_DELAY_SECS {
-        agent.next_check = agent.terminal_seen + SETTLE_DELAY_SECS;
-        return client.save_agent(agent).await.map_err(|e| e.to_string());
+    if now - entry.terminal_seen < SETTLE_DELAY_SECS {
+        entry.next_check = entry.terminal_seen + SETTLE_DELAY_SECS;
+        if agent_visible_changed(&before, agent) {
+            client.save_agent(agent).await.map_err(|e| e.to_string())?;
+        }
+        return Ok(());
     }
 
     let final_text = read
@@ -608,7 +731,7 @@ async fn check_agent(
     agent.reported_run = latest.to_string();
     agent.state = "idle".into();
     agent.updated_at = now;
-    agent.next_check = now + IDLE_POLL_SECS;
+    entry.next_check = now + IDLE_POLL_SECS;
     client.save_agent(agent).await.map_err(|e| e.to_string())?;
 
     let display_title = if agent.title.is_empty() {
@@ -1080,5 +1203,58 @@ mod tests {
             paired,
             "Prism's T3 session with elsewhere expires on 2027-01-16. To renew it, create a fresh pairing link on elsewhere and run `prism pair elsewhere` in a prism-worker pod. Until then agents cannot start there."
         );
+    }
+
+    #[tokio::test]
+    async fn unreachable_agent_stays_active_and_done_agents_leave_the_watch_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .unwrap();
+        let cfg = std::sync::Arc::new(Config::parse(r#"{"machines": {}}"#).unwrap());
+        let secrets: Secrets = std::sync::Arc::new(|_: &str| None);
+        let hub = T3Hub::new(cfg, secrets.clone());
+        let pusher = Pusher::new("", "", secrets);
+        let state = AgentWatchState::default();
+        let now = 1_800_000_000_i64;
+
+        let agent = AgentRow {
+            thread_id: "t-unreachable".into(),
+            client: "missing-host".into(),
+            state: "active".into(),
+            updated_at: now,
+            ..AgentRow::default()
+        };
+        client.save_agent(&agent).await.unwrap();
+
+        // A laptop asleep overnight: failures back off in memory, and the
+        // agent stays active however long its T3 is away.
+        let mut at = now;
+        while at < now + 12 * 60 * 60 {
+            watch_agents(&client, &hub, &pusher, &state, at)
+                .await
+                .unwrap();
+            let next = state.next_check("t-unreachable");
+            assert!(next > at && next - at <= MAX_FAILURE_BACKOFF_SECS);
+            at = next;
+        }
+        let still = client.due_agents(at).await.unwrap();
+        assert_eq!(still.len(), 1);
+        assert_eq!(still[0].state, "active");
+        assert_eq!(still[0].updated_at, now, "failures write nothing");
+
+        // Marked done elsewhere (stopped from the app): the next pass forgets it.
+        client
+            .save_agent(&AgentRow {
+                state: "done".into(),
+                updated_at: at,
+                ..agent
+            })
+            .await
+            .unwrap();
+        watch_agents(&client, &hub, &pusher, &state, at)
+            .await
+            .unwrap();
+        assert!(state.entries.lock().expect("state").is_empty());
     }
 }

@@ -48,6 +48,7 @@ pub struct LeaderWork {
     pub usage: Option<Arc<crate::usage::UsageSource>>,
     pub(crate) host: bool,
     last_mark_write: std::sync::Mutex<Option<tokio::time::Instant>>,
+    pub agent_watch: crate::agents::AgentWatchState,
 }
 
 impl LeaderWork {
@@ -72,6 +73,7 @@ impl LeaderWork {
             usage: None,
             host: false,
             last_mark_write: std::sync::Mutex::new(None),
+            agent_watch: crate::agents::AgentWatchState::default(),
         }
     }
 
@@ -294,8 +296,14 @@ impl LeaderWork {
     /// Periodic Phase 3 scans (agents, questions, approvals, machines, expiry).
     pub async fn tick_scans(&self) {
         let now = (self.now)();
-        if let Err(err) =
-            crate::agents::watch_agents(&self.client, &self.t3, &self.pusher, now).await
+        if let Err(err) = crate::agents::watch_agents(
+            &self.client,
+            &self.t3,
+            &self.pusher,
+            &self.agent_watch,
+            now,
+        )
+        .await
         {
             eprintln!("prism-worker: agent watcher failed: {err}");
         }
@@ -319,6 +327,13 @@ impl LeaderWork {
         }
         if let Err(err) = crate::threads::prune_thread_finishes(&self.client, now).await {
             eprintln!("prism-worker: pruning finished threads failed: {err}");
+        }
+        if let Err(err) = self
+            .client
+            .prune_done_instructions(now - 24 * 60 * 60)
+            .await
+        {
+            eprintln!("prism-worker: pruning done instructions failed: {err}");
         }
         if let Err(err) = crate::approvals::scan_approvals(&self.client, &self.pusher, now).await {
             eprintln!("prism-worker: approval scanner failed: {err}");

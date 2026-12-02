@@ -599,9 +599,19 @@ async fn presence_keeps_one_row_per_mac_and_when_it_changed() {
         .report_presence("david-mb", true, "input", now - 3, now)
         .await
         .expect("present");
-    // A heartbeat keeps when it became present.
+    // Within PRESENCE_HEARTBEAT_SECS, an unchanged state writes nothing.
     client
         .report_presence("david-mb", true, "input", now + 25, now + 30)
+        .await
+        .expect("skipped");
+    let rows = client.list_presence().await.expect("list");
+    let mb = rows.iter().find(|p| p.device == "david-mb").unwrap();
+    assert_eq!(mb.updated_at, now);
+
+    // A heartbeat after PRESENCE_HEARTBEAT_SECS keeps when it became present.
+    let hb = now + rocky_prism::PRESENCE_HEARTBEAT_SECS;
+    client
+        .report_presence("david-mb", true, "input", hb - 5, hb)
         .await
         .expect("heartbeat");
     client
@@ -611,23 +621,23 @@ async fn presence_keeps_one_row_per_mac_and_when_it_changed() {
     let rows = client.list_presence().await.expect("list");
     assert_eq!(rows.len(), 2, "{rows:?}");
     let mb = rows.iter().find(|p| p.device == "david-mb").unwrap();
-    assert!(mb.present && mb.present_at(now + 40));
+    assert!(mb.present && mb.present_at(hb + 10));
     assert_eq!(
         (mb.changed_at, mb.last_input_at, mb.updated_at),
-        (now, now + 25, now + 30)
+        (now, hb - 5, hb)
     );
-    assert!(!mb.present_at(now + 30 + rocky_prism::PRESENCE_FRESH_SECS + 1));
+    assert!(!mb.present_at(hb + rocky_prism::PRESENCE_FRESH_SECS + 1));
 
     // Going away moves changed_at.
     client
-        .report_presence("david-mb", false, "lid", now + 25, now + 40)
+        .report_presence("david-mb", false, "lid", hb - 5, hb + 10)
         .await
         .expect("away");
     let rows = client.list_presence().await.expect("list");
     let mb = rows.iter().find(|p| p.device == "david-mb").unwrap();
     assert_eq!(
         (mb.present, mb.reason.as_str(), mb.changed_at),
-        (false, "lid", now + 40)
+        (false, "lid", hb + 10)
     );
 }
 

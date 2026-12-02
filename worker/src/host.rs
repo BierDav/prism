@@ -655,6 +655,10 @@ pub struct HostWork {
     pub now: Clock,
     pub data_dir: PathBuf,
     pub retention: HostRetention,
+    /// Measures Rocky's retained history bytes for retention-pressure checks.
+    /// Defaults to reading `secure_retained` read-only; overridable once Rocky
+    /// exposes the metric directly (and in tests).
+    pub retained_bytes: fn(&Path) -> Option<u64>,
     /// The URL others probe its `/health` at, as it registers it.
     pub health: String,
     /// Its NetBird name, registered for people to read only.
@@ -665,6 +669,7 @@ pub struct HostWork {
     /// this process's memory: after [`HOST_RUN_RETRIES`] retries the request
     /// is finished as failed.
     failures: std::sync::Mutex<BTreeMap<String, u32>>,
+    agent_watch: crate::agents::AgentWatchState,
 }
 
 /// The leader's code as this host runs it: the published config with only
@@ -686,10 +691,12 @@ impl HostWork {
             now: Arc::new(|| chrono::Utc::now().timestamp()),
             data_dir: PathBuf::new(),
             retention: HostRetention::default(),
+            retained_bytes: crate::rocky_status::retained_bytes,
             health: String::new(),
             dns_name: String::new(),
             refused: Default::default(),
             failures: Default::default(),
+            agent_watch: Default::default(),
         }
     }
 
@@ -976,9 +983,15 @@ impl HostWork {
         if let Err(err) = self.answer_questions(&r, now).await {
             eprintln!("prism-worker: host question answers failed: {err}");
         }
-        if let Err(err) =
-            crate::agents::watch_agents_on(&self.client, &r.hub, &r.pusher, now, &self.machine)
-                .await
+        if let Err(err) = crate::agents::watch_agents_on(
+            &self.client,
+            &r.hub,
+            &r.pusher,
+            &self.agent_watch,
+            now,
+            &self.machine,
+        )
+        .await
         {
             eprintln!("prism-worker: host agent watcher failed: {err}");
         }
@@ -1180,10 +1193,19 @@ impl HostWork {
             .map_err(|e| e.to_string())?;
         let own = self.client.device_id().await.map_err(|e| e.to_string())?;
         let own_drops = crate::rocky_status::own_drops(status.alerts(), &own);
-        let bytes = crate::rocky_status::replica_bytes(&self.data_dir);
+        // A blocking SQLite read (with a busy timeout): off the async runtime.
+        // When `secure_retained` can't be read, the SQLite files' size is the
+        // next best measure, so pressure is not silently reported as none.
+        let measure = self.retained_bytes;
+        let dir = self.data_dir.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            measure(&dir).unwrap_or_else(|| crate::rocky_status::replica_bytes(&dir))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
         let pressure = self.retention.pressed(bytes).then(|| {
             format!(
-                "the replica holds {} MiB, at least {}% of the {} MiB Rocky keeps; it shrinks only once Rocky compacts behind a seal",
+                "the replica retains {} MiB of history, at least {}% of the {} MiB Rocky keeps; it shrinks only once Rocky compacts behind a seal",
                 bytes / (1024 * 1024),
                 self.retention.percent,
                 self.retention.bytes / (1024 * 1024)
@@ -2916,7 +2938,16 @@ mod tests {
             .await
             .expect("get")
             .expect("other");
-        assert!(own.next_check > 0, "its own agent was checked");
+        assert!(
+            work.agent_watch.next_check("t-own") > 0,
+            "its own agent was checked (in-memory schedule)"
+        );
+        assert_eq!(
+            work.agent_watch.next_check("t-other"),
+            0,
+            "another machine's agent is left alone"
+        );
+        assert_eq!(own.next_check, 0, "failed check does not rewrite agent row");
         assert_eq!(other.next_check, 0, "another machine's agent is left alone");
         // The host posts nothing itself: what it would push waits for the
         // leader as pending pushes, all about its own agent.
@@ -3152,6 +3183,13 @@ mod tests {
             bytes: 1024,
             handles: 1,
         };
+        let check = work.report_replica().await.expect("check");
+        assert_eq!(check.status, "failed");
+        assert!(check.summary.contains("compacts"), "{}", check.summary);
+        // `secure_retained` unreadable: the SQLite files' size stands in, so
+        // the pressure still shows instead of reading as zero bytes.
+        assert!(crate::rocky_status::replica_bytes(&work.data_dir) > 1024);
+        work.retained_bytes = |_| None;
         let check = work.report_replica().await.expect("check");
         assert_eq!(check.status, "failed");
         assert!(check.summary.contains("compacts"), "{}", check.summary);
@@ -4128,6 +4166,185 @@ mod tests {
         }
         drop(hosts);
         a.close().await;
+    }
+
+    /// Simulates one hour (120 × 30 s) of realistic traffic on a replica and
+    /// asserts the replicated-history bytes/hour for each source:
+    /// 1. a host reporting every 30 s with a running thread and an ~8 KB model
+    ///    catalog (toggling a thread mid-hour),
+    /// 2. a running thread listed over two flapping routes (direct + relayed),
+    /// 3. a failing agent watcher backing off in memory,
+    /// 4. a Mac sending presence updates every 30 s while present.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_realistic_hour_of_traffic_stays_within_the_replicated_write_budget() {
+        use crate::agents::{AgentWatchState, watch_agents};
+        use crate::config::Config;
+        use crate::push::Pusher;
+        use crate::t3::T3Hub;
+        use crate::threads::{ListedThread, SourceThreads, track_thread_finishes};
+        use rocky_prism::{AgentRow, PlacementSyncRequest};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = Arc::new(
+            PrismClient::open_or_create(dir.path().display().to_string(), None)
+                .await
+                .expect("open"),
+        );
+        let cfg = Config::default();
+        let secrets: Secrets = Arc::new(|_: &str| None);
+        let hub = T3Hub::new(Arc::new(cfg), Arc::clone(&secrets));
+        let pusher = Pusher::new("", "", secrets);
+        let start = chrono::Utc::now().timestamp();
+
+        // Seed a failing agent (client not reachable -> t3_thread_read fails).
+        client
+            .save_agent(&AgentRow {
+                thread_id: "stale-agent-1".into(),
+                kind: "custom".into(),
+                client: "david-mb".into(),
+                state: "active".into(),
+                created_at: start - 60,
+                updated_at: start - 60,
+                next_check: 0,
+                ..AgentRow::default()
+            })
+            .await
+            .expect("seed agent");
+        let watch_state = AgentWatchState::default();
+
+        // Realistic ~8 KB model catalog.
+        let models: Vec<serde_json::Value> = (0..25)
+            .map(|i| {
+                serde_json::json!({
+                    "instanceId": format!("inst-{i}"),
+                    "provider": "openai",
+                    "model": format!("gpt-5-model-{i:02}"),
+                    "label": format!("Model {i:02} with a realistic description string for catalog size"),
+                })
+            })
+            .collect();
+        let base_req: PlacementSyncRequest = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "environmentId": "env-mb",
+            "models": models,
+            "threads": [{
+                "threadId": "thr-running",
+                "title": "Running thread",
+                "profile": "default",
+                "selection": {
+                    "instanceId": "inst-0",
+                    "model": "gpt-5-model-00",
+                },
+                "running": true,
+            }],
+            "moves": [],
+        }))
+        .expect("placement request");
+
+        // Warm-up: initial host report, initial thread_finish, initial presence.
+        client
+            .sync_placement("david-mb".into(), base_req.clone(), start)
+            .await
+            .expect("warmup sync");
+        let direct_src = SourceThreads {
+            host: "david-mb".into(),
+            client: "david-mb".into(),
+            via: String::new(),
+            threads: Some(vec![ListedThread {
+                thread_id: "thr-flapping".into(),
+                title: "Flapping route thread".into(),
+                latest_run_id: "run-1".into(),
+                ..ListedThread::default()
+            }]),
+        };
+        let relayed_src = SourceThreads {
+            host: "david-mb".into(),
+            client: "david-tp".into(),
+            via: "link-mb".into(),
+            threads: direct_src.threads.clone(),
+        };
+        track_thread_finishes(
+            &client,
+            &hub,
+            &[direct_src.clone(), relayed_src.clone()],
+            start,
+        )
+        .await
+        .expect("warmup track");
+        client
+            .report_presence("david-mb", true, "input", start, start)
+            .await
+            .expect("warmup presence");
+
+        let mut host_bytes: i64 = 0;
+        let mut route_bytes: i64 = 0;
+        let mut watcher_bytes: i64 = 0;
+        let mut presence_bytes: i64 = 0;
+
+        for i in 1..=120 {
+            let at = start + i * 30;
+
+            // 1. Host reporting every 30 s, with a thread toggle at step 60.
+            let mut req = base_req.clone();
+            if i == 60 {
+                req.threads[0].running = false;
+            }
+            let b0 = retained_bytes(dir.path());
+            client
+                .sync_placement("david-mb".into(), req, at)
+                .await
+                .expect("sync");
+            host_bytes += retained_bytes(dir.path()) - b0;
+
+            // 2. Flapping route on thread_finishes every 30 s.
+            let listing = if i % 2 == 0 {
+                vec![relayed_src.clone(), direct_src.clone()]
+            } else {
+                vec![relayed_src.clone()]
+            };
+            let b0 = retained_bytes(dir.path());
+            track_thread_finishes(&client, &hub, &listing, at)
+                .await
+                .expect("track");
+            route_bytes += retained_bytes(dir.path()) - b0;
+
+            // 3. Failing agent watcher every 30 s.
+            let b0 = retained_bytes(dir.path());
+            watch_agents(&client, &hub, &pusher, &watch_state, at)
+                .await
+                .expect("watch");
+            watcher_bytes += retained_bytes(dir.path()) - b0;
+
+            // 4. Presence updates every 30 s while present.
+            let b0 = retained_bytes(dir.path());
+            client
+                .report_presence("david-mb", true, "input", at - 2, at)
+                .await
+                .expect("presence");
+            presence_bytes += retained_bytes(dir.path()) - b0;
+        }
+
+        eprintln!(
+            "realistic traffic (1 simulated hour): host={host_bytes} B/h, \
+             flapping_route={route_bytes} B/h, failing_watcher={watcher_bytes} B/h, \
+             presence={presence_bytes} B/h"
+        );
+        assert!(
+            host_bytes < 50 * 1024,
+            "host reporting grew by {host_bytes} B/h (budget 50 KB/h)"
+        );
+        assert!(
+            route_bytes < 10 * 1024,
+            "flapping route grew by {route_bytes} B/h (budget 10 KB/h)"
+        );
+        assert!(
+            watcher_bytes < 10 * 1024,
+            "failing watcher grew by {watcher_bytes} B/h (budget 10 KB/h)"
+        );
+        assert!(
+            presence_bytes < 30 * 1024,
+            "presence grew by {presence_bytes} B/h (budget 30 KB/h)"
+        );
     }
 
     /// Review 3, item 8: the idle mesh with its real tasks, in real time.

@@ -130,6 +130,15 @@ impl Op {
             _ => 0,
         }
     }
+
+    fn table(&self) -> &'static str {
+        match self {
+            Op::Delete(table, _) => table,
+            Op::InsertEntry { .. } => "assistant_entries",
+            Op::InsertHistory { .. } => "assistant_history",
+            Op::Commit(..) | Op::Tombstone(..) | Op::MarkDeleted => "assistant_conversations",
+        }
+    }
 }
 
 /// Whether `id` can name a conversation: letters, digits and `-_.:`.
@@ -538,15 +547,21 @@ impl PrismClient {
 
     async fn run_assistant_ops(&self, id: &str, ops: Vec<Op>) -> Result<(), PrismError> {
         let mut batch: Vec<Op> = Vec::new();
+        let mut batch_table: Option<&'static str> = None;
         let mut bytes = 0;
         for op in ops {
+            let table = op.table();
+            // Keep each Rocky transaction single-table so Rocky emits no
+            // cross-table outcome frames.
             if !batch.is_empty()
-                && (bytes + op.bytes() > ASSISTANT_BATCH_BYTES
+                && (batch_table != Some(table)
+                    || bytes + op.bytes() > ASSISTANT_BATCH_BYTES
                     || batch.len() >= ASSISTANT_BATCH_STATEMENTS)
             {
                 self.assistant_batch(id, std::mem::take(&mut batch)).await?;
                 bytes = 0;
             }
+            batch_table = Some(table);
             bytes += op.bytes();
             batch.push(op);
         }

@@ -52,7 +52,7 @@ enum First<'a> {
 /// How long a report with running threads counts: its host refreshes it
 /// every [`HOST_SEEN_REFRESH_SECS`] while they run, so a host that went
 /// away stops counting them within this on every replica.
-const PLACEMENT_FRESH_REPORT_SECS: i64 = 3 * 60;
+const PLACEMENT_FRESH_REPORT_SECS: i64 = 15 * 60;
 /// How long a report without running threads counts. Nothing in it needs
 /// evicting (it adds no load), so an idle host refreshes it only every
 /// [`HOST_IDLE_REFRESH_SECS`], and an idle mesh writes ~nothing: its
@@ -910,54 +910,113 @@ impl PrismClient {
             })
             .collect::<Result<_, PrismError>>()?;
         let stored = self.stored_report(&machine).await?;
-        let same_threads = stored.as_ref().filter(|s| {
-            s.environment_id == req.environment_id && same_threads(&s.threads, &threads)
-        });
-        let changed_models = same_threads.filter(|s| s.models_json != models_json);
+        let threads_changed = stored
+            .as_ref()
+            .is_none_or(|s| !same_threads(&s.threads, &threads));
+
+        // 1a. `hosts` in its own single-table transaction (never multi-table with
+        // `threads`, so Rocky emits no cross-table outcome frames). `models_json`
+        // is only written on initial insert or when the catalog / environment
+        // actually changes, never on a thread change or `seen_at` refresh.
         // An idle report refreshes only every HOST_IDLE_REFRESH_SECS (6 h),
         // which a worker without PLACEMENT_IDLE_FRESH_REPORT_SECS (beta.21:
         // 3 minutes) does not wait for: while the pods roll, one of those may
-        // briefly drop an idle host's catalog. A permanent 60-second refresh
-        // would cost every idle mesh ~200 KB of history an hour instead.
-        let refresh = same_threads.filter(|s| {
-            let every = if s.threads.is_empty() {
-                HOST_IDLE_REFRESH_SECS
-            } else {
-                HOST_SEEN_REFRESH_SECS
-            };
-            now_unix - s.seen_at >= every
-        });
-        if same_threads.is_none() || changed_models.is_some() || refresh.is_some() {
+        // briefly drop an idle host's catalog. A permanent short refresh
+        // would cost every idle mesh history instead. The interval follows
+        // the threads this report stores, so a host that starts running
+        // threads after hours idle refreshes `seen_at` with them, and they
+        // count at once.
+        let refresh_every = if threads.is_empty() {
+            HOST_IDLE_REFRESH_SECS
+        } else {
+            HOST_SEEN_REFRESH_SECS
+        };
+        let report_id: String = match &stored {
+            None => {
+                let machine_w = machine.clone();
+                let env_id_w = req.environment_id.clone();
+                let models_w = models_json.clone();
+                self.db
+                    .write(async move |tx| {
+                        tx.execute("DELETE FROM hosts WHERE name = ?", params![machine_w.clone()])
+                            .await
+                            .map_err(storage_err)?;
+                        let hid = tx.next_id("hosts").await.map_err(storage_err)?;
+                        let report = hid.to_string();
+                        tx.execute(
+                            "INSERT INTO hosts (id, name, seen_at, environment_id, models_json) VALUES (?, ?, ?, ?, ?)",
+                            params![hid, machine_w, now_unix, env_id_w, models_w],
+                        )
+                        .await
+                        .map_err(storage_err)?;
+                        Ok::<String, PrismError>(report)
+                    })
+                    .await?
+            }
+            Some(s) => {
+                let report = hex_string(&id_bytes(&s.id));
+                if s.environment_id != req.environment_id || s.models_json != models_json {
+                    let id = s.id.clone();
+                    let env_id_w = req.environment_id.clone();
+                    let models_w = models_json.clone();
+                    self.db
+                        .write(async move |tx| {
+                            tx.execute(
+                                "UPDATE hosts SET seen_at = ?, environment_id = ?, models_json = ? WHERE id = ?",
+                                params![now_unix, env_id_w, models_w, id],
+                            )
+                            .await?;
+                            Ok::<_, PrismError>(())
+                        })
+                        .await?;
+                } else if now_unix - s.seen_at >= refresh_every {
+                    let id = s.id.clone();
+                    self.db
+                        .write(async move |tx| {
+                            tx.execute(
+                                "UPDATE hosts SET seen_at = ? WHERE id = ?",
+                                params![now_unix, id],
+                            )
+                            .await?;
+                            Ok::<_, PrismError>(())
+                        })
+                        .await?;
+                }
+                report
+            }
+        };
+
+        // 1b. `threads` in its own single-table transaction, only when the set
+        // of running threads actually changed.
+        if threads_changed {
             let machine_w = machine.clone();
-            let env_id_w = req.environment_id.clone();
-            let write_full = same_threads.is_none();
-            let changed_id = changed_models.map(|s| s.id.clone());
-            let refresh_id = refresh.map(|s| s.id.clone());
             self.db
                 .write(async move |tx| {
-                    if write_full {
-                        write_report_tx(
-                            tx,
-                            &machine_w,
-                            &env_id_w,
-                            &models_json,
-                            &threads,
-                            now_unix,
-                        )
-                        .await?;
-                    } else if let Some(id) = changed_id {
-                        // Usage and catalog changes don't invalidate the thread snapshot.
+                    tx.execute(
+                        "DELETE FROM threads WHERE host = ?",
+                        params![machine_w.clone()],
+                    )
+                    .await
+                    .map_err(storage_err)?;
+                    for thread in threads {
+                        let tid = tx.next_id("threads").await.map_err(storage_err)?;
                         tx.execute(
-                            "UPDATE hosts SET seen_at = ?, models_json = ? WHERE id = ?",
-                            params![now_unix, models_json, id],
+                            "INSERT INTO threads (id, host, thread_id, title, profile, selection_json, model, running, updated_at, report) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            params![
+                                tid,
+                                machine_w.clone(),
+                                thread.thread_id,
+                                thread.title,
+                                thread.profile,
+                                thread.selection_json,
+                                thread.model,
+                                thread.running,
+                                now_unix,
+                                report_id.clone(),
+                            ],
                         )
-                        .await?;
-                    } else if let Some(id) = refresh_id {
-                        tx.execute(
-                            "UPDATE hosts SET seen_at = ? WHERE id = ?",
-                            params![now_unix, id],
-                        )
-                        .await?;
+                        .await
+                        .map_err(storage_err)?;
                     }
                     Ok::<_, PrismError>(())
                 })
@@ -966,63 +1025,6 @@ impl PrismClient {
         self.after_report(machine, req, now_unix, now_time, usage, true)
             .await
     }
-}
-
-/// Replaces this host's `hosts` row and its `threads` rows.
-async fn write_report_tx(
-    tx: &mut rocky_sdk::Transaction,
-    machine: &str,
-    environment_id: &str,
-    models_json: &str,
-    threads: &[StoredThread],
-    now_unix: i64,
-) -> Result<(), PrismError> {
-    let machine = machine.to_string();
-    let models_json = models_json.to_string();
-    tx.execute("DELETE FROM hosts WHERE name = ?", params![machine.clone()])
-        .await
-        .map_err(storage_err)?;
-    let hid = tx.next_id("hosts").await.map_err(storage_err)?;
-    let report = hid.to_string();
-    tx.execute(
-        "INSERT INTO hosts (id, name, seen_at, environment_id, models_json) VALUES (?, ?, ?, ?, ?)",
-        params![
-            hid,
-            machine.clone(),
-            now_unix,
-            environment_id.to_string(),
-            models_json,
-        ],
-    )
-    .await
-    .map_err(storage_err)?;
-    tx.execute(
-        "DELETE FROM threads WHERE host = ?",
-        params![machine.clone()],
-    )
-    .await
-    .map_err(storage_err)?;
-    for thread in threads {
-        let tid = tx.next_id("threads").await.map_err(storage_err)?;
-        tx.execute(
-            "INSERT INTO threads (id, host, thread_id, title, profile, selection_json, model, running, updated_at, report) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![
-                tid,
-                machine.clone(),
-                thread.thread_id.clone(),
-                thread.title.clone(),
-                thread.profile.clone(),
-                thread.selection_json.clone(),
-                thread.model.clone(),
-                thread.running,
-                now_unix,
-                report.clone(),
-            ],
-        )
-        .await
-        .map_err(storage_err)?;
-    }
-    Ok(())
 }
 
 impl PrismClient {
@@ -2622,8 +2624,10 @@ impl PrismClient {
     }
 
     /// Stores `(move id, state)` acknowledgements for `machine`, at most
-    /// [`MOVE_ACKS_PER_WRITE`] per transaction. A write that fails leaves the
-    /// earlier ones stored; the retry skips them ([`Self::new_move_acks`]).
+    /// [`MOVE_ACKS_PER_WRITE`] per transaction, and marks the acknowledged
+    /// `instructions` rows done in separate single-table transactions. A write
+    /// that fails leaves the earlier ones stored; the retry skips them
+    /// ([`Self::new_move_acks`]).
     async fn write_move_acks(
         &self,
         machine: &str,
@@ -2632,14 +2636,133 @@ impl PrismClient {
     ) -> Result<(), PrismError> {
         for chunk in acks.chunks(MOVE_ACKS_PER_WRITE) {
             let chunk = chunk.to_vec();
-            let machine = machine.to_string();
+            let machine_w = machine.to_string();
             self.db
                 .write(async move |tx| {
                     for (id, state) in chunk {
                         let aid = tx.next_id("move_acks").await?;
                         tx.execute(
                             "INSERT INTO move_acks (id, instruction_id, host, state, at) VALUES (?, ?, ?, ?, ?)",
-                            params![aid, id, machine.clone(), state, now_unix],
+                            params![aid, id, machine_w.clone(), state, now_unix],
+                        )
+                        .await?;
+                    }
+                    Ok::<_, PrismError>(())
+                })
+                .await?;
+        }
+        for chunk in acks.chunks(MOVE_ACKS_PER_WRITE) {
+            let chunk = chunk.to_vec();
+            let machine_w = machine.to_string();
+            self.db
+                .write(async move |tx| {
+                    for (id, state) in chunk {
+                        tx.execute(
+                            "UPDATE instructions SET state = ?, done_at = ? WHERE instruction_id = ? AND host = ? AND done_at IS NULL",
+                            params![state, now_unix, id, machine_w.clone()],
+                        )
+                        .await?;
+                    }
+                    Ok::<_, PrismError>(())
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Removes acknowledged `instructions` and `move_acks` older than `before`,
+    /// writing nothing when there is nothing to prune.
+    ///
+    /// A move's state comes from its acknowledgements as well as its
+    /// `instructions` row, and rows acknowledged before `done_at` existed (or
+    /// whose done update was lost) still have `done_at IS NULL`. Those are first
+    /// marked done from their latest acknowledgement, so dropping an old
+    /// acknowledgement never turns an answered move back into an open one.
+    pub async fn prune_done_instructions(&self, before: i64) -> Result<(), PrismError> {
+        self.backfill_acked_instructions().await?;
+        let mut rows = self
+            .db
+            .query(
+                "SELECT id FROM instructions WHERE done_at IS NOT NULL AND done_at < ? LIMIT 1",
+                params![before],
+            )
+            .await
+            .map_err(storage_err)?;
+        let has_done = rows.next().await.map_err(storage_err)?.is_some();
+        drop(rows);
+        if has_done {
+            self.db
+                .write(async move |tx| {
+                    tx.execute(
+                        "DELETE FROM instructions WHERE done_at IS NOT NULL AND done_at < ?",
+                        params![before],
+                    )
+                    .await?;
+                    Ok::<_, PrismError>(())
+                })
+                .await?;
+        }
+        let mut rows = self
+            .db
+            .query(
+                "SELECT id FROM move_acks WHERE at < ? LIMIT 1",
+                params![before],
+            )
+            .await
+            .map_err(storage_err)?;
+        let has_acks = rows.next().await.map_err(storage_err)?.is_some();
+        drop(rows);
+        if has_acks {
+            self.db
+                .write(async move |tx| {
+                    tx.execute("DELETE FROM move_acks WHERE at < ?", params![before])
+                        .await?;
+                    Ok::<_, PrismError>(())
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Marks every acknowledged move whose `instructions` row still has
+    /// `done_at IS NULL` done, with the state and time of its latest
+    /// acknowledgement. Writes nothing when no such row exists.
+    async fn backfill_acked_instructions(&self) -> Result<(), PrismError> {
+        let mut rows = self
+            .db
+            .query(
+                "SELECT instruction_id, host FROM instructions WHERE kind = 'move' AND done_at IS NULL",
+                params![],
+            )
+            .await
+            .map_err(storage_err)?;
+        let mut pending: BTreeSet<(String, String)> = BTreeSet::new();
+        while let Some(row) = rows.next().await.map_err(storage_err)? {
+            pending.insert((
+                row.get::<String>("host").map_err(storage_err)?,
+                row.get::<String>("instruction_id").map_err(storage_err)?,
+            ));
+        }
+        drop(rows);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let acks = self.latest_move_acks().await?;
+        let backfill: Vec<(String, String, String, i64)> = pending
+            .into_iter()
+            .filter_map(|key| {
+                let (state, at) = acks.get(&key)?.clone();
+                Some((key.0, key.1, state, at))
+            })
+            .collect();
+        for chunk in backfill.chunks(MOVE_ACKS_PER_WRITE) {
+            let chunk = chunk.to_vec();
+            self.db
+                .write(async move |tx| {
+                    for (host, id, state, at) in chunk {
+                        tx.execute(
+                            "UPDATE instructions SET state = ?, done_at = ? WHERE instruction_id = ? AND host = ? AND done_at IS NULL",
+                            params![state, at, id, host],
                         )
                         .await?;
                     }
@@ -2653,6 +2776,19 @@ impl PrismClient {
     /// Returns the acknowledged state per (host, move id): the latest by time,
     /// ties broken by the larger Rocky id.
     async fn move_ack_states(&self) -> Result<BTreeMap<(String, String), String>, PrismError> {
+        Ok(self
+            .latest_move_acks()
+            .await?
+            .into_iter()
+            .map(|(k, (state, _))| (k, state))
+            .collect())
+    }
+
+    /// Returns the latest acknowledgement per (host, move id) as (state, at):
+    /// the latest by time, ties broken by the larger Rocky id.
+    async fn latest_move_acks(
+        &self,
+    ) -> Result<BTreeMap<(String, String), (String, i64)>, PrismError> {
         let mut rows = self
             .db
             .query(
@@ -2683,7 +2819,7 @@ impl PrismClient {
         }
         Ok(latest
             .into_iter()
-            .map(|(k, (_, state))| (k, state))
+            .map(|(k, ((at, _), state))| (k, (state, at)))
             .collect())
     }
 
@@ -3202,8 +3338,8 @@ struct HostReport {
 
 /// How often an unchanged host report with running threads refreshes its
 /// `seen_at`. Such reports count as fresh for PLACEMENT_FRESH_REPORT_SECS
-/// (3 minutes).
-const HOST_SEEN_REFRESH_SECS: i64 = 60;
+/// (15 minutes).
+const HOST_SEEN_REFRESH_SECS: i64 = 10 * 60;
 /// How often an unchanged report without running threads refreshes it,
 /// well inside PLACEMENT_IDLE_FRESH_REPORT_SECS.
 const HOST_IDLE_REFRESH_SECS: i64 = 6 * 60 * 60;
@@ -3891,21 +4027,22 @@ mod tests {
         let first = host_rows(&client).await;
         assert_eq!(first.len(), 1);
 
-        // Within a minute: nothing is written.
+        // Within HOST_SEEN_REFRESH_SECS (10 minutes): nothing is written.
         client
-            .sync_placement("host-a".into(), req.clone(), NOW + 30)
+            .sync_placement("host-a".into(), req.clone(), NOW + 300)
             .await
             .expect("same report");
         assert_eq!(host_rows(&client).await, first);
 
-        // After a minute: seen_at moves, the row stays.
+        // After HOST_SEEN_REFRESH_SECS: seen_at moves, the row stays.
+        let refresh_at = NOW + HOST_SEEN_REFRESH_SECS;
         client
-            .sync_placement("host-a".into(), req.clone(), NOW + 60)
+            .sync_placement("host-a".into(), req.clone(), refresh_at)
             .await
             .expect("refresh");
         assert_eq!(
             host_rows(&client).await,
-            vec![(first[0].0.clone(), NOW + 60)]
+            vec![(first[0].0.clone(), refresh_at)]
         );
         // The threads still belong to the report, so they count as running.
         let fresh = client.hosts_since(NOW).await.expect("hosts");
@@ -3919,12 +4056,12 @@ mod tests {
         let mut catalog = req.clone();
         catalog.models[0].label = "New model label".into();
         client
-            .sync_placement("host-a".into(), catalog, NOW + 65)
+            .sync_placement("host-a".into(), catalog, refresh_at + 5)
             .await
             .expect("catalog change");
         assert_eq!(
             host_rows(&client).await,
-            vec![(first[0].0.clone(), NOW + 65)]
+            vec![(first[0].0.clone(), refresh_at + 5)]
         );
         let fresh = client.hosts_since(NOW).await.expect("new catalog");
         assert_eq!(fresh[0].models[0].label, "New model label");
@@ -3937,7 +4074,7 @@ mod tests {
             Some(&1)
         );
 
-        // A changed thread rewrites the report.
+        // A changed thread updates `threads` without rewriting `hosts` or `models_json`.
         let mut changed = req.clone();
         changed.threads[0].running = false;
         client
@@ -3946,7 +4083,8 @@ mod tests {
             .expect("changed");
         let after = host_rows(&client).await;
         assert_eq!(after.len(), 1);
-        assert_ne!(after[0].0, first[0].0);
+        assert_eq!(after[0].0, first[0].0);
+        // `changed` reverts the catalog label, which refreshes seen_at in place.
         assert_eq!(after[0].1, NOW + 70);
 
         // Nothing runs now: an unchanged idle report writes nothing for
@@ -3983,16 +4121,33 @@ mod tests {
             "an idle host gone for half a day no longer counts"
         );
 
-        // A report with running threads stops counting three minutes after
-        // its last refresh, wherever it is read.
+        // Threads that start running after an hour idle refresh seen_at with
+        // them, so they count at once.
+        let running_at = at + 3600;
         client
-            .sync_placement("host-a".into(), req, at + 10)
+            .sync_placement("host-a".into(), req, running_at)
             .await
             .expect("running again");
-        assert_eq!(client.fresh_hosts(at + 10).await.expect("fresh").len(), 1);
+        assert_eq!(
+            host_rows(&client).await,
+            vec![(after[0].0.clone(), running_at)]
+        );
+        let fresh = client.fresh_hosts(running_at).await.expect("fresh");
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(
+            client
+                .running_threads_for_hosts(&fresh)
+                .await
+                .expect("running")
+                .get(DAVID),
+            Some(&1)
+        );
+        // A report with running threads stops counting
+        // PLACEMENT_FRESH_REPORT_SECS after its last refresh, wherever it is
+        // read.
         assert!(
             client
-                .fresh_hosts(at + 10 + PLACEMENT_FRESH_REPORT_SECS + 1)
+                .fresh_hosts(running_at + PLACEMENT_FRESH_REPORT_SECS + 1)
                 .await
                 .expect("fresh")
                 .is_empty(),
@@ -5406,5 +5561,172 @@ mod retry_tests {
         let result: Result<(), _> =
             retry_unavailable(|| async { Err(PrismError::Storage("broken".into())) }).await;
         assert!(matches!(result, Err(PrismError::Storage(_))));
+    }
+
+    #[tokio::test]
+    async fn prune_done_instructions_never_reopens_legacy_acked_moves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .expect("open");
+        let now = 1_800_000_000_i64;
+        let old = now - 10_000;
+        let recent = now - 100;
+        let from = r#"{"instanceId":"a","model":"m1"}"#;
+        let to = r#"{"instanceId":"a","model":"m2"}"#;
+        // Acknowledged before `done_at` existed: the instruction still reads
+        // `asked` with `done_at IS NULL`; only `move_acks` knows the answer.
+        client
+            .db
+            .write(async move |tx| {
+                for (iid, at) in [("i-legacy-old", old), ("i-legacy-recent", recent)] {
+                    let id = tx.next_id("instructions").await?;
+                    tx.execute(
+                        "INSERT INTO instructions (id, instruction_id, host, thread_id, kind, from_selection_json, selection_json, reason, state, created_at, done_at) VALUES (?, ?, 'mac', ?, 'move', ?, ?, 'full', 'asked', ?, NULL)",
+                        params![id, iid, format!("t-{iid}"), from, to, at],
+                    )
+                    .await?;
+                    let aid = tx.next_id("move_acks").await?;
+                    tx.execute(
+                        "INSERT INTO move_acks (id, instruction_id, host, state, at) VALUES (?, ?, 'mac', 'continued', ?)",
+                        params![aid, iid, at],
+                    )
+                    .await?;
+                }
+                Ok::<_, PrismError>(())
+            })
+            .await
+            .expect("seed legacy rows");
+
+        client
+            .prune_done_instructions(now - 1_000)
+            .await
+            .expect("prune");
+
+        let moves = client
+            .machine_placement_moves("mac".into(), 0)
+            .await
+            .expect("moves");
+        assert!(
+            moves.iter().all(|m| m.state != "asked"),
+            "no acknowledged move may come back as asked: {moves:?}"
+        );
+        let states: Vec<(String, String)> = moves
+            .iter()
+            .map(|m| (m.id.clone(), m.state.clone()))
+            .collect();
+        assert_eq!(states, [("i-legacy-recent".into(), "continued".into())]);
+
+        let mut rows = client
+            .db
+            .query(
+                "SELECT instruction_id, state, done_at FROM instructions",
+                params![],
+            )
+            .await
+            .expect("query instructions");
+        let mut remaining = Vec::new();
+        while let Some(r) = rows.next().await.expect("row") {
+            remaining.push((
+                r.get::<String>("instruction_id").expect("id"),
+                r.get::<String>("state").expect("state"),
+                r.get::<i64>("done_at").expect("done_at"),
+            ));
+        }
+        drop(rows);
+        assert_eq!(
+            remaining,
+            [("i-legacy-recent".into(), "continued".into(), recent)]
+        );
+
+        // A second pass has nothing left to backfill or prune.
+        client
+            .prune_done_instructions(now - 1_000)
+            .await
+            .expect("prune again");
+        let moves = client
+            .machine_placement_moves("mac".into(), 0)
+            .await
+            .expect("moves");
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].state, "continued");
+
+        client.close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn prune_done_instructions_removes_old_acked_rows_and_keeps_pending_and_recent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .expect("open");
+        let now = 1_800_000_000_i64;
+        let old = now - 10_000;
+        let recent = now - 100;
+        client
+            .db
+            .write(async move |tx| {
+                for (iid, created_at) in [
+                    ("i-old-done", old),
+                    ("i-recent-done", recent),
+                    ("i-pending", old),
+                ] {
+                    let id = tx.next_id("instructions").await?;
+                    tx.execute(
+                        "INSERT INTO instructions (id, instruction_id, host, thread_id, kind, from_selection_json, selection_json, reason, state, created_at, done_at) VALUES (?, ?, 'mac', 't1', 'move', '{}', '{}', 'full', 'asked', ?, NULL)",
+                        params![id, iid, created_at],
+                    )
+                    .await?;
+                }
+                Ok::<_, PrismError>(())
+            })
+            .await
+            .expect("seed instructions");
+
+        client
+            .write_move_acks("mac", &[("i-old-done".into(), "applied".into())], old)
+            .await
+            .expect("ack old");
+        client
+            .write_move_acks("mac", &[("i-recent-done".into(), "applied".into())], recent)
+            .await
+            .expect("ack recent");
+
+        client
+            .prune_done_instructions(now - 1_000)
+            .await
+            .expect("prune");
+
+        let mut remaining_instructions = Vec::new();
+        let mut rows = client
+            .db
+            .query(
+                "SELECT instruction_id FROM instructions ORDER BY instruction_id",
+                params![],
+            )
+            .await
+            .expect("query instructions");
+        while let Some(r) = rows.next().await.expect("row") {
+            remaining_instructions.push(r.get::<String>("instruction_id").expect("id"));
+        }
+        drop(rows);
+        assert_eq!(remaining_instructions, ["i-pending", "i-recent-done"]);
+
+        let mut remaining_acks = Vec::new();
+        let mut rows = client
+            .db
+            .query(
+                "SELECT instruction_id FROM move_acks ORDER BY instruction_id",
+                params![],
+            )
+            .await
+            .expect("query move_acks");
+        while let Some(r) = rows.next().await.expect("row") {
+            remaining_acks.push(r.get::<String>("instruction_id").expect("id"));
+        }
+        drop(rows);
+        assert_eq!(remaining_acks, ["i-recent-done"]);
+
+        client.close().await.expect("close");
     }
 }
