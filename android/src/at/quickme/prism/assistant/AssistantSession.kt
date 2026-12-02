@@ -149,11 +149,11 @@ class AssistantSession(
      * surface that started the turn, which may confirm one action during a
      * call (CallGuard).
      */
-    private fun harness(model: String, background: Boolean = false, tap: OwnerTap? = null): Harness {
+    private fun harness(model: String, background: Boolean = false, tap: OwnerTap? = null, turnCapture: ScreenCapture = ScreenCapture.None): Harness {
         val m = matrix.also { matrixClient = it }
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
-            tools = phoneTools(context, capture, TurnGuard.turn(tap)) + homeTools(app) { context } + matrixTools(m) + mailTools(app) + t3Tools(app) + webTools(app) +
+            tools = phoneTools(context, turnCapture, TurnGuard.turn(tap)) + homeTools(app) { context } + matrixTools(m) + mailTools(app) + t3Tools(app) + webTools(app) +
                 waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app) + browserTools(app) { context } + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null }),
             systemPrompt = {
                 SystemPrompt.build(
@@ -192,8 +192,14 @@ class AssistantSession(
      * stands in for it.
      */
     private suspend fun send(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?) =
-        // An action on a surface names nothing new; the owner's own words may.
-        turns.send(Steering(text, attachments, shown), background, tap) { if (shown == null) PhoneIndex.found(app, text) else null }
+        // Capture the screen at send time (not later when a tool asks); an action on a surface names nothing new.
+        turns.send(
+            Steering(text, attachments, shown),
+            background,
+            tap,
+            capture = { capture.capture() },
+            lookup = { if (shown == null) PhoneIndex.found(app, text) else null },
+        )
 
     private suspend fun runTurn(t: Turns.Turn) {
         // The conversation this turn belongs to: once it is deleted
@@ -214,7 +220,8 @@ class AssistantSession(
             return
         }
         val note = notes.take()
-        val harness = harness(model, t.background, t.tap)
+        // The screen at send time for the first screenshot after each message; a live capture after that.
+        val harness = harness(model, t.background, t.tap, ScreenCapture { t.takeScreenshot() ?: if (t.background) null else capture.capture() })
         try {
             val result = harness.run(
                 history, text, attachments,

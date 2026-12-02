@@ -224,7 +224,6 @@ import at.quickme.prism.assistant.Attached
 import at.quickme.prism.assistant.AttachmentReader
 import at.quickme.prism.assistant.Grants
 import at.quickme.prism.assistant.Browser
-import at.quickme.prism.assistant.OverlayWindow
 import at.quickme.prism.assistant.PhoneScreenCapture
 import at.quickme.prism.assistant.Read
 import at.quickme.prism.core.AttachmentRules
@@ -248,14 +247,14 @@ import kotlinx.serialization.KSerializer
 import org.json.JSONArray
 import org.json.JSONObject
 
-class AssistActivity : ComponentActivity(), OverlayWindow {
+class AssistActivity : ComponentActivity() {
     private var session: PrismAssistantSession? = null
 
     /** A picker or the camera is open for the overlay, which waits for what it gives. */
     private var awaitingResult = false
 
     /** The screen under the overlay, for "Screen" and the harness's screenshots. */
-    private val capture = PhoneScreenCapture(this) { session?.screenshot }
+    private val capture = PhoneScreenCapture(AssistActivity::class.java.name) { session?.screenshot }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val active = PrismAssistantSession.current
@@ -319,24 +318,6 @@ class AssistActivity : ComponentActivity(), OverlayWindow {
         AssistFocus.release()
         session?.detach(this)
         super.onDestroy()
-    }
-
-    /** The overlay's window fully transparent while [block] captures the screen under it. */
-    override suspend fun <T> withoutOverlay(block: suspend () -> T): T = withContext(Dispatchers.Main) {
-        val before = window.attributes.alpha
-        window.attributes = window.attributes.apply { alpha = 0f }
-        try {
-            // SurfaceFlinger takes the new alpha with the next frames.
-            repeat(2) { awaitFrame() }
-            delay(32)
-            block()
-        } finally {
-            window.attributes = window.attributes.apply { alpha = before }
-        }
-    }
-
-    private suspend fun awaitFrame() = suspendCancellableCoroutine { done ->
-        android.view.Choreographer.getInstance().postFrameCallback { done.resume(Unit) }
     }
 
     /**

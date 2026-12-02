@@ -22,20 +22,24 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
  * A message the owner sent: what they wrote or said, what they attached,
- * what the transcript shows when not [text] (an action on a surface), and
- * what the phone found for it (Lookup.framed), read ahead of it.
+ * what the transcript shows when not [text] (an action on a surface), what
+ * the phone found for it (Lookup.framed), and the screen captured at the
+ * moment it was sent ([screenshot]).
  */
 data class Steering(
     val text: String,
     val attachments: List<AssistAttachment> = emptyList(),
     val shown: String? = null,
     val found: String? = null,
+    val screenshot: AssistAttachment? = null,
 )
 
 class Turns(
@@ -61,12 +65,25 @@ class Turns(
     ) {
         internal lateinit var job: Job
 
+        /** The screen as it was when the owner sent the latest message, until a screenshot takes it. */
+        private var pending: AssistAttachment? = message.screenshot
+
+        /**
+         * The screen at the latest send, once: the first screenshot after a
+         * message shows what the owner saw when sending it, and later ones
+         * (after the turn opened an app, say) are null, so the caller
+         * captures the screen as it is then.
+         */
+        @Synchronized fun takeScreenshot(): AssistAttachment? = pending.also { pending = null }
+
         /**
          * What was sent for this turn since it last looked, taken from the
          * queue: the caller appends it to the conversation at once (the
          * owner sees it as said once taken).
          */
-        fun drain(): List<Steering> = take(this)
+        fun drain(): List<Steering> = take(this).also { steered ->
+            steered.lastOrNull { it.screenshot != null }?.screenshot?.let { synchronized(this) { pending = it } }
+        }
     }
 
     private class Queued(
@@ -89,18 +106,30 @@ class Turns(
         private set
 
     /**
-     * Sends [message]: it starts a turn, or steers the one running. [lookup]
-     * (what the phone finds for it) runs first, before anything is decided,
-     * so a turn that ends meanwhile leaves nothing behind. Not cancelled with
+     * Sends [message]: it starts a turn, or steers the one running. [capture]
+     * (the screen at send time, skipped for [background] turns) and [lookup]
+     * (what the phone finds for it) run in parallel first, before anything is
+     * decided, so the screenshot is bound to the moment the message was sent
+     * and a turn that ends meanwhile leaves nothing behind. Not cancelled with
      * the caller (the overlay closing as the owner sends): the message goes
      * out. Returns once the turn that took it ended; cancelling the wait
      * doesn't stop that turn ([stop] does).
      */
-    suspend fun send(message: Steering, background: Boolean = false, tap: OwnerTap? = null, lookup: suspend () -> String? = { null }) {
+    suspend fun send(
+        message: Steering,
+        background: Boolean = false,
+        tap: OwnerTap? = null,
+        capture: suspend () -> AssistAttachment? = { null },
+        lookup: suspend () -> String? = { null },
+    ) {
         val carried = withContext(NonCancellable) {
             val sentIn = withContext(main) { conversation() }
-            val found = message.found ?: runCatching { lookup() }.getOrNull()
-            withContext(main) { submit(message.copy(found = found), sentIn, background, tap) }
+            val (shot, found) = coroutineScope {
+                val s = if (message.screenshot != null || background) null else async(start = CoroutineStart.UNDISPATCHED) { runCatching { capture() }.getOrNull() }
+                val f = if (message.found != null) null else async(start = CoroutineStart.UNDISPATCHED) { runCatching { lookup() }.getOrNull() }
+                (message.screenshot ?: s?.await()) to (message.found ?: f?.await())
+            }
+            withContext(main) { submit(message.copy(found = found, screenshot = shot), sentIn, background, tap) }
         }
         carried.join()
     }

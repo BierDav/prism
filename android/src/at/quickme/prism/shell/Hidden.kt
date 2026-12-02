@@ -10,12 +10,14 @@
 
 package at.quickme.prism.shell
 
+import android.app.ActivityManager
 import android.content.AttributionSource
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ChangedPackages
 import android.content.pm.PackageInfo
 import android.content.pm.ProviderInfo
+import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.IBinder
 import android.os.Process
@@ -105,6 +107,39 @@ internal object Hidden {
 
     val packageManager: Any by lazy {
         call(Class.forName("android.app.ActivityThread"), "getPackageManager") ?: throw IllegalStateException("no IPackageManager")
+    }
+
+    val windowManager: Any by lazy {
+        val stub = Class.forName("android.view.IWindowManager\$Stub")
+        call(stub, "asInterface", service("window")) ?: throw IllegalStateException("no IWindowManager")
+    }
+
+    /**
+     * Captures the topmost task that is not [excludeClass] (e.g. Prism's
+     * assistant overlay) via `IWindowManager.snapshotTaskForRecents`, which
+     * requires only `READ_FRAME_BUFFER` (held by uid 2000) and renders only
+     * that task's layer — so the overlay stays visible and never appears in
+     * the image. Returns null if no underlying task or snapshot is available.
+     */
+    @Suppress("DEPRECATION") // RunningTaskInfo.id
+    fun captureUnderlyingTask(excludeClass: String): Bitmap? = try {
+        val tasks = (call(activityManager, "getTasks", 10) as? List<*>)
+            ?.filterIsInstance<ActivityManager.RunningTaskInfo>()
+            .orEmpty()
+        val target = tasks.firstOrNull { task ->
+            val top = task.topActivity?.className
+            val base = task.baseActivity?.className
+            excludeClass.isEmpty() || (top != excludeClass && base != excludeClass)
+        }
+        if (target == null) {
+            null
+        } else {
+            val taskId = target.taskId
+            call(windowManager, "snapshotTaskForRecents", taskId) as? Bitmap
+        }
+    } catch (e: Throwable) {
+        Log.w(TAG, "captureUnderlyingTask", e)
+        null
     }
 
     // --- Packages ---

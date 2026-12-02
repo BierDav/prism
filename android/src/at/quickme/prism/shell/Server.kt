@@ -575,6 +575,20 @@ class Server private constructor() : Binder() {
                 reply?.writeStringArray(attached.toTypedArray())
                 return true
             }
+            Protocol.PRISM_CAPTURE_TASK -> {
+                enforcePrism("captureTask")
+                val excludeClass = data.readString() ?: ""
+                val bitmap = Hidden.captureUnderlyingTask(excludeClass)
+                reply?.writeNoException()
+                if (bitmap != null) {
+                    reply?.writeInt(1)
+                    reply?.let { bitmap.writeToParcel(it, 0) }
+                    bitmap.recycle()
+                } else {
+                    reply?.writeInt(0)
+                }
+                return true
+            }
             else -> return super.onTransact(code, data, reply, flags)
         }
         reply?.writeNoException()
