@@ -12,7 +12,7 @@
 //
 // After a send the overlay stays and follows the agent (AssistConversation.kt);
 // the composer then sends follow-ups into its thread, by text or by voice
-// (Voice.kt, VoiceWave.kt).
+// (Voice.kt).
 //
 // Dragged up, the card grows with the finger; past a threshold it grows on
 // into the conversation full screen (assistant/AssistHistory.kt's HistoryChat,
@@ -172,6 +172,7 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.approachLayout
@@ -516,7 +517,6 @@ private fun Assist(
     val pending = remember { mutableStateListOf<String>() }
     var refresh by remember { mutableIntStateOf(0) }
     val voice = remember { VoiceInput(context) }
-    var editVoice by remember { mutableStateOf(false) }
     DisposableEffect(voice) { onDispose { voice.cancel() } }
     // On a call, or while one rings, the overlay doesn't listen as it opens
     // (AudioContext.kt): it opens for typing and says why.
@@ -577,8 +577,6 @@ private fun Assist(
     }
     // Whether the card that appears next takes the focus (and the keyboard).
     var focusCard by remember { mutableStateOf(callLine != null) }
-    // What the mic hears goes into the field (it was started with the keyboard up).
-    var voiceInline by remember { mutableStateOf(false) }
     // The card came back from the full screen (it doesn't appear again).
     var returned by remember { mutableStateOf(false) }
     // A gesture is taking the full-screen chat back to the card: what is
@@ -995,10 +993,10 @@ private fun Assist(
         val files = attached.map { it.attachment }
         if (request.isEmpty() && files.isEmpty()) return
         if (session.configured) {
-            if (session.running || reading > 0 || leaving) return
+            if (reading > 0 || leaving) return
             menuOpen = false
             sendError = null
-            keyboard?.hide()
+            if (spoken == null) keyboard?.hide()
             view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
             // Gemini's sound as a spoken request goes out.
             if (spoken != null) voice.earcons.thinking()
@@ -1010,8 +1008,11 @@ private fun Assist(
                         sendError = "Unlock the phone to send."
                         return@launch
                     }
-                    memory.clearDraft()
-                    text = ""
+                    // Voice input sends directly without touching any typed draft.
+                    if (spoken == null) {
+                        memory.clearDraft()
+                        text = ""
+                    }
                     attached.removeAll { it.attachment in files }
                     session.send(request, files)
                 } finally {
@@ -1062,21 +1063,9 @@ private fun Assist(
         }
     }
 
-    /** Gemini sends what it heard, unless the bars were tapped to edit it. */
+    /** Voice input always sends directly, leaving any typed text in the field untouched. */
     fun heard(spoken: String) {
-        // Spoken with the keyboard up: added to what is typed, not sent.
-        if (voiceInline) {
-            voiceInline = false
-            text = listOf(text.trimEnd(), spoken.trim()).filter { it.isNotEmpty() }.joinToString(" ")
-            return
-        }
-        text = spoken
-        if (editVoice) editVoice = false else send(spoken)
-    }
-
-    fun listenToEdit() {
-        editVoice = true
-        voice.stop()
+        send(spoken)
     }
 
     /** Listens, and meanwhile opens the connection to the gateway, so what is heard goes out at once. */
@@ -1100,10 +1089,6 @@ private fun Assist(
             voice.active && !voice.speaking -> voice.cancel()
             voice.active -> voice.stop()
             voice.permitted() -> {
-                // With the keyboard up or something typed, the field stays and
-                // what is heard is added to it.
-                voiceInline = imeShown.value || text.isNotBlank()
-                if (!voiceInline) keyboard?.hide()
                 sendError = null
                 startListening()
             }
@@ -1400,7 +1385,7 @@ private fun Assist(
         ) = AssistComposer(
             text = text,
             onText = { text = it; sendError = null },
-            canSend = (if (session.configured) !session.running else starting == null) && reading == 0,
+            canSend = (if (session.configured) true else starting == null) && reading == 0,
             sending = sending || session.running,
             onSend = { send() },
             onStop = if (session.running && !sending) ({ session.stop() }) else null,
@@ -1411,7 +1396,6 @@ private fun Assist(
             placeholder = if (following && !session.configured) "Reply to the agent" else "Ask Prism",
             voice = voice,
             onMic = ::listen,
-            onWave = ::listenToEdit,
             attachments = attached,
             onRemove = { attached.remove(it) },
             // Only the assistant reads attachments; a T3 agent gets text.
@@ -1428,7 +1412,6 @@ private fun Assist(
             plateModifier = plateModifier,
             contentModifier = contentModifier,
             parts = parts,
-            voiceInline = voiceInline && voice.active,
             onExpand = expand,
             expanded = full,
             cardModifier = cardModifier,
@@ -2030,7 +2013,6 @@ internal fun AssistComposer(
     placeholder: String = "Ask Prism",
     voice: VoiceInput? = null,
     onMic: (() -> Unit)? = null,
-    onWave: (() -> Unit)? = null,
     /** What is attached, shown at the top of the card. */
     attachments: List<Attached> = emptyList(),
     onRemove: (Attached) -> Unit = {},
@@ -2057,8 +2039,6 @@ internal fun AssistComposer(
     plateModifier: Modifier = Modifier,
     contentModifier: Modifier = Modifier,
     parts: ComposerParts = ComposerParts.None,
-    /** What is heard is added to the field (the keyboard was up), not sent: the field stays, no bars. */
-    voiceInline: Boolean = false,
     selectors: @Composable () -> Unit,
     /** Where all of it is (the card and what is above it), for the halo round it. */
     onBounds: (androidx.compose.ui.geometry.Rect) -> Unit = {},
@@ -2097,6 +2077,7 @@ internal fun AssistComposer(
             onSend = onSend,
             onStop = onStop,
             onFocus = {
+                if (voice?.active == true) voice.cancel()
                 onMenu(false)
                 focus.requestFocus()
                 keyboard?.show()
@@ -2107,7 +2088,6 @@ internal fun AssistComposer(
             placeholder = placeholder,
             voice = voice,
             onMic = onMic,
-            onWave = onWave,
             attachments = attachments,
             onRemove = onRemove,
             onPlus = attach?.let { { onMenu(!menuOpen) } },
@@ -2121,7 +2101,6 @@ internal fun AssistComposer(
             plateModifier = plateModifier,
             contentModifier = contentModifier,
             parts = parts,
-            voiceInline = voiceInline,
             modifier = Modifier.fillMaxWidth().padding(horizontal = cardInset),
         )
     }
@@ -2168,7 +2147,6 @@ private fun Composer(
     placeholder: String,
     voice: VoiceInput?,
     onMic: (() -> Unit)?,
-    onWave: (() -> Unit)?,
     attachments: List<Attached>,
     onRemove: (Attached) -> Unit,
     /** The +: opens or closes the attach menu; null when there is none. */
@@ -2183,20 +2161,18 @@ private fun Composer(
     plateModifier: Modifier,
     contentModifier: Modifier,
     parts: ComposerParts,
-    voiceInline: Boolean,
     modifier: Modifier,
 ) {
-    // Listening, Gemini first only pulses its mic; once speech begins, the
-    // bars (not while what is heard goes into the field: the field stays).
-    val listening = voice?.active == true && voice.speaking && !voiceInline
-    val waiting = voice?.active == true && !voice.speaking
+    val voiceActive = voice?.active == true
+    val speaking = voiceActive && voice.speaking
+    val waiting = voiceActive && !voice.speaking
     val colors = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
     // Two rows for what is in the card (text, attachments): animated on its
     // own. And for the keyboard: frame by frame with its own animation, both
     // as it rises and as it goes, so the text moves up as the keyboard does.
     val filled by animateFloatAsState(
-        if (!listening && (text.isNotEmpty() || attachments.isNotEmpty())) 1f else 0f,
+        if (text.isNotEmpty() || attachments.isNotEmpty()) 1f else 0f,
         if (animate) tween(350, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)) else snap(),
         label = "rows",
     )
@@ -2208,18 +2184,17 @@ private fun Composer(
     // (Not state: the insets recompose this every frame they move.)
     val ours = remember { BooleanArray(1) }
     if (focused && imeNow > 0) ours[0] = true else if (imeNow == 0) ours[0] = false
-    val keyboard = if (!(focused || ours[0]) || listening) 0f
+    val keyboard = if (!(focused || ours[0])) 0f
     else if (!animate) (if (imeNow > 0) 1f else 0f)
     else if (imeFull > 0) (imeNow.toFloat() / imeFull).coerceIn(0f, 1f) else 0f
     val rows = maxOf(filled, keyboard)
-    // Send shows once there is something to send, and with the keyboard
-    // for this field (off while there is nothing to send), the mic staying
-    // and adding what it hears. With nothing typed it comes and goes with
-    // the keyboard, frame by frame as [rows] does: the field narrows for it
-    // as the keyboard rises, not after.
+    // Send shows once there is something to send, while a turn is running
+    // (as stop when empty, send when steering), and with the keyboard for this
+    // field. With nothing typed it comes and goes with the keyboard, frame by
+    // frame as [rows] does: the field narrows for it as the keyboard rises.
     val something = text.isNotBlank() || attachments.isNotEmpty()
     val sendWanted by animateFloatAsState(
-        if (!listening && (something || sending)) 1f else 0f,
+        if (something || sending) 1f else 0f,
         if (animate) tween(350, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)) else snap(),
         label = "send",
     )
@@ -2390,7 +2365,7 @@ private fun Composer(
                 )
                 IconButton(
                     onClick = { onPlus?.invoke() },
-                    enabled = onPlus != null && !listening && !sending,
+                    enabled = onPlus != null && !voiceActive && !(sending && onStop == null),
                     colors = IconButtonDefaults.iconButtonColors(contentColor = colors.onSurface, disabledContentColor = colors.onSurface),
                     modifier = Modifier.then(parts.plus).semantics { selected = menuOpen },
                 ) {
@@ -2400,22 +2375,11 @@ private fun Composer(
                         Modifier.size(28.dp).graphicsLayer { rotationZ = turn },
                     )
                 }
-                if (listening) {
-                    VoiceWave(
-                        voice, animate,
-                        // As tall as the field (one line and its 12 dp padding): the card keeps its height.
-                        Modifier.height(if (flat) 48.dp else 52.dp).clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClickLabel = "Stop listening and edit",
-                            onClick = { onWave?.invoke() },
-                        ),
-                    )
-                } else @Suppress("DEPRECATION") // Compose 1.13 deprecates the value-based field; the composer keeps it.
+                @Suppress("DEPRECATION") // Compose 1.13 deprecates the value-based field; the composer keeps it.
                 BasicTextField(
                     value = text,
                     onValueChange = onText,
-                    readOnly = sending,
+                    readOnly = sending && onStop == null,
                     textStyle = textStyle.copy(color = colors.onSurface),
                     cursorBrush = SolidColor(colors.primary),
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Send),
@@ -2423,26 +2387,29 @@ private fun Composer(
                     modifier = Modifier.then(parts.field).heightIn(max = 210.dp).padding(vertical = 12.dp)
                         .focusRequester(focus).onFocusChanged {
                             focused = it.isFocused
-                            // Typing instead of speaking: stop the listening nobody used.
-                            if (it.isFocused && voice?.active == true && !voice.speaking) voice.cancel()
+                            // Typing instead of speaking: cancel listening and drop what was heard.
+                            if (it.isFocused && voice?.active == true) voice.cancel()
                         },
                     decorationBox = { inner ->
                         Box(contentAlignment = Alignment.CenterStart) {
                             if (text.isEmpty()) {
-                                Text(placeholder, style = textStyle, color = androidx.compose.ui.graphics.lerp(colors.onSurface, colors.onSurfaceVariant, morph), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val hint = when {
+                                    voiceActive && voice.heard.isNotBlank() -> voice.heard
+                                    voiceActive -> "Listening…"
+                                    else -> placeholder
+                                }
+                                Text(hint, style = textStyle, color = androidx.compose.ui.graphics.lerp(colors.onSurface, colors.onSurfaceVariant, morph), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             inner()
                         }
                     },
                 )
-                // At the card's end: the mic (the stop while the bars show)
-                // at the very end, as Prism has no Live for that place; send
-                // before it once there is something to send.
+                // At the card's end: the mic (and its stop state while speaking)
+                // beside the send/stop slot. Both stay reachable while a turn runs.
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    // The mic always (it adds what it hears to what is typed), but while sending.
-                    val mic = onMic?.takeIf { !sending }
+                    val mic = onMic?.takeIf { !sending || onStop != null }
                     if (mic != null) Box(Modifier.then(parts.mic).size(48.dp), contentAlignment = Alignment.Center) {
-                        if (listening) ListeningStop(onClick = mic, animate = animate)
+                        if (speaking) ListeningStop(onClick = mic, animate = animate)
                         else MicButton(onClick = mic, pulsing = waiting, animate = animate)
                     }
                     SendSlot(
@@ -2531,8 +2498,8 @@ private fun SendSlot(shown: Float, sending: Boolean, canSend: Boolean, onSend: (
             contentAlignment = Alignment.Center,
         ) {
         when {
-            // Prism at work: stop, in send's place and look (Gemini's stop while it answers).
-            sending && onStop != null -> Surface(
+            // Prism at work with nothing to send: stop, in send's place and look (Gemini's stop while it answers).
+            sending && onStop != null && !canSend -> Surface(
                 onClick = onStop,
                 shape = CircleShape,
                 color = sendFill(),
@@ -2541,7 +2508,7 @@ private fun SendSlot(shown: Float, sending: Boolean, canSend: Boolean, onSend: (
             ) {
                 Box(contentAlignment = Alignment.Center) { Icon(GeminiIcons.Stop, "Stop Prism", Modifier.size(24.dp)) }
             }
-            sending -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+            sending && onStop == null -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(
                     Modifier.size(24.dp).semantics { contentDescription = "Sending" },
                     color = colors.onSurfaceVariant, strokeWidth = 2.dp,
@@ -2626,3 +2593,117 @@ private const val SNACKBAR_LONG_CHARS = 80
 private const val SWITCH_FADE_MS = 240
 private val PanelResize = spring(0.85f, 320f, androidx.compose.ui.unit.IntSize.VisibilityThreshold)
 private val SwitchPanelRadius = 28.dp
+
+/**
+ * Gemini's mic pulse (the Google app's brls, "startListeningAnimation"): the
+ * disc behind the mic breathes out to 1.1724 times its size over 428 ms and
+ * back over 856 ms, both on PathInterpolator(0.33, 0, 0.67, 1), then rests
+ * for 166 ms; 1450 ms a round, repeated while it listens.
+ */
+@Composable
+private fun pulse(animate: Boolean): Float {
+    if (!animate) return 1f
+    val t = androidx.compose.animation.core.rememberInfiniteTransition(label = "pulse")
+    return t.animateFloat(
+        initialValue = 1f, targetValue = 1f,
+        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+            androidx.compose.animation.core.keyframes {
+                durationMillis = PULSE_OUT_MS + PULSE_BACK_MS + PULSE_REST_MS
+                // A keyframe's easing runs from it to the next one.
+                1f at 0 using PulseEasing
+                PULSE_SCALE at PULSE_OUT_MS using PulseEasing
+                1f at PULSE_OUT_MS + PULSE_BACK_MS using LinearEasing
+            },
+            androidx.compose.animation.core.RepeatMode.Restart,
+        ),
+        label = "scale",
+    ).value
+}
+
+/**
+ * How visible the listening discs are: Gemini fades them in and out linearly
+ * over motionDurationShort2 (150 ms).
+ */
+@Composable
+private fun listeningShown(on: Boolean, animate: Boolean): Float {
+    val a = remember { Animatable(0f) }
+    LaunchedEffect(on, animate) {
+        if (animate) a.animateTo(if (on) 1f else 0f, tween(LISTEN_FADE_MS, easing = LinearEasing)) else a.snapTo(if (on) 1f else 0f)
+    }
+    return a.value
+}
+
+/**
+ * Gemini's floaty mic (the Google app's Mic, its MicPeer in the floaty's
+ * mode): idle, only its 28 dp glyph in onSurface, no disc. While it listens
+ * and no one speaks yet ([pulsing]), a disc in the primary container (primary
+ * fixed dim in the light) fades in behind the glyph, now onPrimaryContainer,
+ * and a second disc of the same colour breathes out from under it ([pulse]).
+ * The discs are 43 dp: Gemini's 48 dp ovals inside their 5 dp transparent
+ * stroke.
+ */
+@Composable
+internal fun MicButton(onClick: () -> Unit, pulsing: Boolean, animate: Boolean, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val dark = colors.background.luminance() < 0.5f
+    val fill = if (dark) colors.primaryContainer else colors.primaryFixedDim
+    val shown = listeningShown(pulsing, animate)
+    val scale = if (pulsing || shown > 0f) pulse(animate) else 1f
+    Box(
+        modifier.size(48.dp)
+            .drawBehind {
+                if (shown <= 0f) return@drawBehind
+                val r = DiscDiameter.toPx() / 2
+                drawCircle(fill.copy(alpha = fill.alpha * shown), r * scale)
+                drawCircle(fill.copy(alpha = fill.alpha * shown), r)
+            }
+            .clip(CircleShape)
+            .clickable(onClickLabel = if (pulsing) "Stop listening" else "Speak to Prism", onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            GeminiIcons.Mic, if (pulsing) "Listening" else "Speak to Prism", Modifier.size(28.dp),
+            tint = if (pulsing) colors.onPrimaryContainer else colors.onSurface,
+        )
+    }
+}
+
+/**
+ * Gemini's stop while speech is being heard (its PulsingButton, listening): a
+ * 44 dp button in the highest surface container (dark; the surface container
+ * in the light) with the stop in the primary colour, over a disc of the
+ * primary container at half opacity that breathes as the mic's does.
+ */
+@Composable
+internal fun ListeningStop(onClick: () -> Unit, animate: Boolean, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val dark = colors.background.luminance() < 0.5f
+    val scale = pulse(animate)
+    val shown = listeningShown(true, animate)
+    val ring = colors.primaryContainer.copy(alpha = 0.5f)
+    Box(
+        modifier.size(48.dp).drawBehind {
+            drawCircle(ring.copy(alpha = ring.alpha * shown), DiscDiameter.toPx() / 2 * scale)
+        },
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            onClick = onClick, shape = CircleShape,
+            color = if (dark) colors.surfaceContainerHighest else colors.surfaceContainer,
+            contentColor = colors.primary,
+            modifier = Modifier.size(44.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(GeminiIcons.Stop, "Stop listening and send", Modifier.size(24.dp))
+            }
+        }
+    }
+}
+
+private val PulseEasing = CubicBezierEasing(0.33f, 0f, 0.67f, 1f)
+private const val PULSE_SCALE = 1.1724f
+private const val PULSE_OUT_MS = 428
+private const val PULSE_BACK_MS = 856
+private const val PULSE_REST_MS = 166
+private const val LISTEN_FADE_MS = 150
+private val DiscDiameter = 43.dp

@@ -113,6 +113,8 @@ class AssistantSession(
     private var history: List<Message> = if (resume) memory.history() else emptyList()
     /** What the owner did by hand on the cards since the last turn, for the next one. */
     private val notes = HandNotes()
+    /** Messages sent while a turn is running, drained at round boundaries or started as a follow-up turn. */
+    private val steering = ArrayDeque<Steering>()
     private var storing: Job? = null
     private var turn: Job? = null
 
@@ -176,9 +178,12 @@ class AssistantSession(
 
     /**
      * One turn: [text] and [attachments] to the assistant, the transcript
-     * updated as it works. Returns when the turn ended (or failed: the
-     * transcript says why). [background]: a met wait continues the
-     * conversation (Waiter), with no screen.
+     * updated as it works. Runs in [turnScope] so it keeps going if the
+     * overlay closes; suspending here waits for the turn to finish without
+     * cancelling it when the caller's scope ends. If a turn is already
+     * running, the message is queued to steer it (or start a follow-up turn
+     * if the current one is ending) and this returns immediately.
+     * [background]: a met wait continues the conversation (Waiter), with no screen.
      */
     suspend fun send(text: String, attachments: List<AssistAttachment> = emptyList(), shown: String? = null, background: Boolean = false) =
         send(text, attachments, shown, background, tap = null)
@@ -189,9 +194,31 @@ class AssistantSession(
      * stands in for it.
      */
     private suspend fun send(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?) {
-        if (running) return
+        val job = withContext(Dispatchers.Main.immediate) {
+            if (running) {
+                val found = if (shown == null) runCatching { PhoneIndex.found(app, text) }.getOrNull() else null
+                synchronized(steering) { steering.addLast(Steering(text, attachments, shown, found)) }
+                null
+            } else {
+                startTurn(text, attachments, shown, background, tap)
+            }
+        }
+        job?.join()
+    }
+
+    /** Starts a turn in [turnScope] so it outlives the overlay; must be called on the main thread when not [running]. */
+    private fun startTurn(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?): Job {
         running = true
-        turn = currentCoroutineContext()[Job]
+        val job = turnScope.launch { runTurn(text, attachments, shown, background, tap) }
+        turn = job
+        return job
+    }
+
+    private fun drainSteering(): List<Steering> = synchronized(steering) {
+        if (steering.isEmpty()) emptyList() else steering.toList().also { steering.clear() }
+    }
+
+    private suspend fun runTurn(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?) {
         // The conversation this turn belongs to: once it is deleted
         // ([dropDeleted]), nothing of the turn reaches the next one.
         val mine = conversationId
@@ -228,6 +255,7 @@ class AssistantSession(
                 note = note,
                 shown = shown,
                 found = found,
+                drain = ::drainSteering,
             )
             if (conversationId == mine) history = result
         } catch (e: CancellationException) {
@@ -252,13 +280,19 @@ class AssistantSession(
                 store(now = true)
             }
             harness.close()
+            // Anything still queued when the turn ends (a race with the end,
+            // a failure or a stop) starts a follow-up turn so nothing sent is lost.
+            val next = if (conversationId == mine) synchronized(steering) { steering.removeFirstOrNull() } else null
+            if (next != null) {
+                startTurn(next.text, next.attachments, next.shown, background = false, tap = null)
+            }
         }
     }
 
     /**
      * Stops the turn that is running (the owner's stop): what it did so far
-     * stays, the transcript settles where it got to, and the next turn
-     * goes on from there.
+     * stays, the transcript settles where it got to, and any steering message
+     * still queued starts a follow-up turn so nothing sent is lost.
      */
     fun stop() {
         turn?.cancel()
@@ -497,6 +531,7 @@ class AssistantSession(
     fun clear() {
         store(now = true)
         val old = conversationId
+        synchronized(steering) { steering.clear() }
         transcript = Transcript()
         history = emptyList()
         notes.clear()
@@ -512,6 +547,7 @@ class AssistantSession(
         if (running) return
         store(now = true)
         val old = conversationId
+        synchronized(steering) { steering.clear() }
         conversationId = s.id
         createdAt = s.createdAt
         activeAt = s.updatedAt.takeIf { it > 0 } ?: activeAt
@@ -544,6 +580,7 @@ class AssistantSession(
 
     /** This conversation was deleted: its turn stops and nothing of it is kept; a new one begins. */
     private fun dropDeleted() {
+        synchronized(steering) { steering.clear() }
         storing?.cancel()
         turn?.cancel()
         val old = conversationId
@@ -622,6 +659,8 @@ class AssistantSession(
         private const val LIVE_SESSIONS = 8
         /** Outlives the overlay, so its last save still goes out. */
         private val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        /** Turns run here so they keep going in the background when the overlay closes. */
+        private val turnScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         /** Turns an action on a surface starts: they go on when the screen that showed it changes. */
         private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         /** The session holding each conversation in this process. */
