@@ -6,6 +6,9 @@ import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 /** The API's objects, the client against a fake server, and push: for every
  *  platform's runner. [relayUrl] serves `/prism-events/json` (pushStreamLines),
@@ -246,6 +249,18 @@ private suspend fun clientTests() {
     answer = PrismResponse(200, """{"ok":true}""")
     client.answer(Question(id = "a:b/c"), emptyMap(), "r4")
     check(sent.last().path == "/v1/questions/a%3Ab%2Fc/answer") { "answer: ${sent.last()}" }
+
+    answer = PrismResponse(200, """{"accounts":[]}""")
+    client.saveMailSettings(listOf(
+        MailAccount.world4you("world4you").copy(email = "me@example.com"),
+        MailAccount.jmap("jmap").copy(email = "jmap@example.com"),
+    ))
+    val mailSave = sent.last()
+    check(mailSave.method == "PUT" && mailSave.path == "/v1/settings/mail")
+    val mailAccounts = PrismClient.json.parseToJsonElement(checkNotNull(mailSave.body)).jsonObject.getValue("accounts").jsonArray
+    check(mailAccounts.map { it.jsonObject.getValue("protocol").jsonPrimitive.content } == listOf("imap_smtp", "jmap")) {
+        "Mail settings must send the protocol even when it has its default"
+    }
 
     val placementJson = """{"profiles":[{"id":"coding","label":"Coding","entries":[]}],"models":[],"alertFixProfile":"coding"}"""
     answer = PrismResponse(200, placementJson)

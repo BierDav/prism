@@ -1871,7 +1871,11 @@ fn check_mail_account(account: &Value) -> Result<(), ApiError> {
             "Each mail account needs an email address.",
         ));
     }
-    let protocol = str_field(account, "protocol");
+    // Older clients omitted the default IMAP/SMTP protocol when saving.
+    let protocol = match account.get("protocol") {
+        None => "imap_smtp",
+        Some(value) => value.as_str().unwrap_or_default(),
+    };
     if protocol != "imap_smtp" && protocol != "jmap" {
         return Err(ApiError::invalid(format!(
             "Unsupported mail protocol \"{protocol}\" (use imap_smtp or jmap)."
@@ -2187,12 +2191,21 @@ mod tests {
         assert!(with(json!({"auth": "password", "password": "p"})).is_ok());
         assert!(with(json!({"auth": "quickme", "quickmeTarget": "gmail"})).is_ok());
         assert!(with(json!({"auth": "quickme", "quickmeTarget": "microsoft"})).is_ok());
+        assert!(
+            check_mail_account(
+                &json!({"id": "w4y", "email": "me@example.com", "imapHost": "imap.world4you.com"})
+            )
+            .is_ok()
+        );
         for bad in [
             json!({"auth": "quickme"}),
             json!({"auth": "quickme", "quickmeTarget": "github"}),
             json!({"auth": "quickme", "quickmeTarget": "gmail", "protocol": "jmap"}),
             json!({"auth": "oauth"}),
             json!({"auth": 3}),
+            json!({"protocol": null}),
+            json!({"protocol": 3}),
+            json!({"protocol": "pop3"}),
         ] {
             let err = with(bad.clone()).unwrap_err();
             assert_eq!(err.status, 400, "{bad}");
