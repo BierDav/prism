@@ -949,8 +949,9 @@ finished T3 thread (`thread.finished`) only while they are not:
   keyboard or mouse input for 60 seconds), `lid` (lid closed, not in
   clamshell mode), `sleep`, `locked` (screen locked or another session in
   front) or `display` (displays asleep); `last_input_at` is the last input,
-  in seconds since 1970. The Mac writes it on every change and every 30
-  seconds while present; a row older than 100 seconds counts as away.
+  in seconds since 1970. The Mac writes it on every change and every 10
+  minutes while present; a row older than 15 minutes counts as away. The
+  leader skips a write that changes nothing within those 10 minutes.
 
 The leader sends a finished turn at once when no Mac is present. While one
 is, it holds the turn: input on any Mac after the turn ended drops it (the

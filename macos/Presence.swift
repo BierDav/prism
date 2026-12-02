@@ -10,8 +10,9 @@
 // it runs in clamshell mode, closed with an external display, where input
 // decides), its displays sleep, or there was no keyboard or mouse input for
 // a minute. Every change is written to the replica at once
-// (PUT /v1/presence), and every 30 seconds while present, so a Mac that
-// slept before its last write synced counts as away once its row is old.
+// (PUT /v1/presence), and every 10 minutes while present, so a Mac that
+// slept before its last write synced counts as away once its row is older
+// than 15 minutes (PRESENCE_FRESH_SECS).
 
 import AppKit
 import CoreGraphics
