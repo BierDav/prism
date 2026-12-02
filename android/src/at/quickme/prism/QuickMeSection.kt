@@ -122,16 +122,14 @@ internal fun QuickMeSection() {
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            val fallback = Settings.matrixAccessToken(context).isNotBlank() && Settings.matrixHomeserver(context).isNotBlank()
             StatusRow(
                 Icons.AutoMirrored.Rounded.Send,
                 "Matrix",
                 when {
                     matrix != null -> "Signed in" + (matrix.userId.takeIf { it.isNotEmpty() }?.let { " as $it" } ?: "") + " through QuickMe"
-                    fallback -> "Using the token from the settings (${Settings.matrixHomeserver(context)})"
                     else -> "Not connected"
                 },
-                if (matrix != null || fallback) Health.Good else Health.Off,
+                if (matrix != null) Health.Good else Health.Off,
             ) {
                 if (matrix != null) {
                     TextButton(onClick = { MatrixAuth.signOut(context) }, enabled = busy == null, shapes = ButtonDefaults.shapes()) {

@@ -91,8 +91,9 @@ The app registers itself with MAS once (dynamic client registration,
 `at.quickme.prism:/matrix/callback`), then signs in with PKCE, scope
 `openid urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:<new id>`.
 It keeps the tokens in its own storage and refreshes them (MAS access tokens
-last minutes). The assistant's Matrix tools use them; the settings
-`matrix_homeserver` / `matrix_access_token` stay as the fallback.
+last minutes). The assistant's Matrix tools use them; there is no other way
+in. MAS signs in only through QuickMe and takes the Matrix username from the
+Logto username, so the QuickMe sign-in chains straight into Matrix's.
 
 ## Moodle
 

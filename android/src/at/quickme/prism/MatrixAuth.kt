@@ -4,8 +4,8 @@
 // the browser's QuickMe session signs it in), and keeps the tokens here,
 // encrypted (SecretPrefs). MAS's access tokens last minutes: they are
 // refreshed shortly before they expire and when the homeserver refuses one.
-// The assistant's Matrix tools use them (MasMatrixToken); the settings
-// matrix_homeserver / matrix_access_token stay the fallback.
+// The assistant's Matrix tools use them (MasMatrixToken): signing in here is
+// the only way the phone reaches Matrix.
 
 package at.quickme.prism
 
@@ -88,8 +88,8 @@ internal object MatrixAuth {
 
     fun signedIn(c: Context): Boolean = session(c) != null
 
-    /** The homeserver the assistant talks to: MAS's when signed in, else the setting. */
-    fun homeserver(c: Context): String = session(c)?.homeserver ?: Settings.matrixHomeserver(c)
+    /** The homeserver the assistant talks to (MAS's), or "" when signed out. */
+    fun homeserver(c: Context): String = session(c)?.homeserver.orEmpty()
 
     /** Registers Prism with MAS (once), then opens MAS's sign-in. */
     fun signIn(activity: Context) {
