@@ -9,14 +9,21 @@ import at.quickme.prism.assistant.core.Matrix
 import at.quickme.prism.assistant.core.ToolArgumentException
 import java.io.File
 import java.security.SecureRandom
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
+import org.matrix.rustcomponents.sdk.BackupState
 import org.matrix.rustcomponents.sdk.Client
 import org.matrix.rustcomponents.sdk.ClientBuildException
 import org.matrix.rustcomponents.sdk.ClientBuilder
@@ -28,19 +35,271 @@ import org.matrix.rustcomponents.sdk.RecoveryException
 import org.matrix.rustcomponents.sdk.RequestConfig
 import org.matrix.rustcomponents.sdk.Room
 import org.matrix.rustcomponents.sdk.Session
+import org.matrix.rustcomponents.sdk.SessionVerificationController
+import org.matrix.rustcomponents.sdk.SessionVerificationControllerDelegate
+import org.matrix.rustcomponents.sdk.SessionVerificationData
+import org.matrix.rustcomponents.sdk.SessionVerificationRequestDetails
 import org.matrix.rustcomponents.sdk.SlidingSyncVersion
 import org.matrix.rustcomponents.sdk.SqliteStoreBuilder
+import org.matrix.rustcomponents.sdk.SyncListenerV2
+import org.matrix.rustcomponents.sdk.SyncResponseV2
 import org.matrix.rustcomponents.sdk.SyncSettingsV2
+import org.matrix.rustcomponents.sdk.TaskHandle
 import org.matrix.rustcomponents.sdk.TimelineDiff
 import org.matrix.rustcomponents.sdk.TimelineItem
 import org.matrix.rustcomponents.sdk.TimelineItemContent
 import org.matrix.rustcomponents.sdk.TimelineListener
+import org.matrix.rustcomponents.sdk.VerificationState
 import org.matrix.rustsdk.Android as MatrixAndroid
 import uniffi.matrix_sdk.BackupDownloadStrategy
 import uniffi.matrix_sdk_base.EncryptionState
 
 /** The existing Prism MAS device, backed by an encrypted SDK store on this phone. */
 class MatrixCrypto internal constructor(private val app: Context, private val deviceId: String) {
+    data class EncryptionStatus(val verified: Boolean, val backupEnabled: Boolean)
+
+    data class Emoji(val symbol: String, val description: String)
+
+    sealed interface PairingState {
+        data object Starting : PairingState
+        data object WaitingForDevice : PairingState
+        data object StartingSas : PairingState
+        data class CompareEmojis(val emojis: List<Emoji>) : PairingState
+        data class CompareDecimals(val decimals: List<Int>) : PairingState
+        data object Confirming : PairingState
+        data class Verified(val backupEnabled: Boolean) : PairingState
+        data class Cancelled(val reason: String) : PairingState
+        data class Failed(val message: String) : PairingState
+    }
+
+    /**
+     * Official Matrix interactive device pairing (self-verification over SAS):
+     * requests verification from the owner's other verified Matrix clients
+     * (such as Element X), compares emojis/decimals, and keeps syncing briefly
+     * after verification so cross-signing and backup keys are gossiped cleanly.
+     */
+    inner class DevicePairing(
+        private val scope: CoroutineScope,
+        private val cleanupScope: CoroutineScope,
+    ) {
+        private val _state = MutableStateFlow<PairingState>(PairingState.Starting)
+        val state: StateFlow<PairingState> = _state.asStateFlow()
+
+        private var client: Client? = null
+        private var controller: SessionVerificationController? = null
+        private var syncHandle: TaskHandle? = null
+        @Volatile
+        private var closed = false
+
+        fun start() {
+            activePairing = this
+            scope.launch(Dispatchers.IO) {
+                try {
+                    val c = openClient()
+                    if (closed) return@launch
+                    client = c
+                    c.syncOnceV2(SyncSettingsV2(timeoutMs = 0uL))
+                    c.encryption().use { it.waitForE2eeInitializationTasks() }
+                    val handle = c.syncV2(
+                        SyncSettingsV2(timeoutMs = 30_000uL),
+                        object : SyncListenerV2 {
+                            override fun onUpdate(response: SyncResponseV2) = Unit
+                        },
+                    )
+                    syncHandle = handle
+                    val ctrl = c.getSessionVerificationController()
+                    if (closed) {
+                        ctrl.close()
+                        cleanup()
+                        return@launch
+                    }
+                    controller = ctrl
+                    val delegate = object : SessionVerificationControllerDelegate {
+                        override fun didReceiveVerificationRequest(details: SessionVerificationRequestDetails) = Unit
+
+                        override fun didAcceptVerificationRequest() {
+                            _state.value = PairingState.StartingSas
+                            scope.launch(Dispatchers.IO) {
+                                runCatching { ctrl.startSasVerification() }
+                                    .onFailure { e ->
+                                        if (!closed) _state.value = PairingState.Failed(e.message ?: "Could not start emoji verification.")
+                                    }
+                            }
+                        }
+
+                        override fun didStartSasVerification() {
+                            if (_state.value !is PairingState.CompareEmojis && _state.value !is PairingState.CompareDecimals) {
+                                _state.value = PairingState.StartingSas
+                            }
+                        }
+
+                        override fun didReceiveVerificationData(data: SessionVerificationData) {
+                            try {
+                                when (data) {
+                                    is SessionVerificationData.Emojis -> {
+                                        val emojis = data.emojis.map { emoji ->
+                                            try {
+                                                Emoji(emoji.symbol(), emoji.description())
+                                            } finally {
+                                                emoji.close()
+                                            }
+                                        }
+                                        _state.value = PairingState.CompareEmojis(emojis)
+                                    }
+                                    is SessionVerificationData.Decimals -> {
+                                        _state.value = PairingState.CompareDecimals(data.values.map { it.toInt() })
+                                    }
+                                }
+                            } finally {
+                                data.destroy()
+                            }
+                        }
+
+                        override fun didFail() {
+                            stopSync()
+                            if (!closed) _state.value = PairingState.Failed("Device verification failed. Try again.")
+                        }
+
+                        override fun didCancel() {
+                            val info = runCatching { ctrl.sasCancelInfo() ?: ctrl.requestCancelInfo() }.getOrNull()
+                            val reason = info?.reason?.takeIf { it.isNotBlank() } ?: "Verification was cancelled."
+                            stopSync()
+                            if (!closed) _state.value = PairingState.Cancelled(reason)
+                        }
+
+                        override fun didFinish() {
+                            scope.launch(Dispatchers.IO) {
+                                // Keep syncing briefly so the verifying device's gossiped
+                                // cross-signing and key-backup secrets arrive and settle.
+                                val deadline = System.currentTimeMillis() + 6_000L
+                                var backupEnabled = false
+                                while (!closed && System.currentTimeMillis() < deadline) {
+                                    backupEnabled = runCatching {
+                                        c.encryption().use { enc ->
+                                            enc.verificationState() == VerificationState.VERIFIED &&
+                                                enc.backupState() == BackupState.ENABLED
+                                        }
+                                    }.getOrDefault(false)
+                                    if (backupEnabled) break
+                                    delay(300)
+                                }
+                                stopSync()
+                                if (!closed) _state.value = PairingState.Verified(backupEnabled)
+                            }
+                        }
+                    }
+                    synchronized(pairingLock) {
+                        if (closed) {
+                            ctrl.close()
+                            return@launch
+                        }
+                        activePairing = this@DevicePairing
+                        ctrl.setDelegate(delegate)
+                    }
+                    if (closed || handle.isFinished()) {
+                        if (!closed) {
+                            stopSync()
+                            _state.value = PairingState.Failed("Lost connection to Matrix while verifying. Try again.")
+                        }
+                        return@launch
+                    }
+                    scope.launch(Dispatchers.IO) {
+                        while (!closed && syncHandle === handle) {
+                            if (handle.isFinished()) {
+                                if (!closed && _state.value !is PairingState.Verified && _state.value !is PairingState.Cancelled) {
+                                    stopSync()
+                                    _state.value = PairingState.Failed("Lost connection to Matrix while verifying. Try again.")
+                                }
+                                break
+                            }
+                            delay(500)
+                        }
+                    }
+                    _state.compareAndSet(PairingState.Starting, PairingState.WaitingForDevice)
+                    ctrl.requestDeviceVerification()
+                } catch (e: CancellationException) {
+                    if (!closed) close()
+                    throw e
+                } catch (e: Exception) {
+                    Log.w("MatrixCrypto", "device pairing failed: ${e.javaClass.simpleName}")
+                    close()
+                    _state.value = PairingState.Failed(e.message ?: "Could not start Matrix device pairing.")
+                }
+            }
+        }
+
+        fun approve() {
+            val ctrl = controller ?: return
+            _state.value = PairingState.Confirming
+            scope.launch(Dispatchers.IO) {
+                runCatching { ctrl.approveVerification() }
+                    .onFailure { e ->
+                        if (!closed) _state.value = PairingState.Failed(e.message ?: "Could not approve verification.")
+                    }
+            }
+        }
+
+        fun decline() {
+            if (closed) return
+            closed = true
+            val ctrl = controller
+            cleanupScope.launch(Dispatchers.IO) {
+                runCatching { ctrl?.declineVerification() }
+                cleanup()
+            }
+        }
+
+        fun cancel() {
+            if (closed) return
+            closed = true
+            val ctrl = controller
+            cleanupScope.launch(Dispatchers.IO) {
+                runCatching { ctrl?.cancelVerification() }
+                cleanup()
+            }
+        }
+
+        fun close() {
+            if (closed) return
+            closed = true
+            cleanup()
+        }
+
+        private fun stopSync() {
+            val handle = syncHandle
+            syncHandle = null
+            runCatching { handle?.cancel() }
+            runCatching { handle?.close() }
+        }
+
+        private fun cleanup() {
+            stopSync()
+            val ctrl = controller
+            controller = null
+            synchronized(pairingLock) {
+                if (activePairing === this) {
+                    activePairing = null
+                    runCatching { ctrl?.setDelegate(null) }
+                }
+            }
+            runCatching { ctrl?.close() }
+            client = null
+        }
+    }
+
+    fun startPairing(scope: CoroutineScope, cleanupScope: CoroutineScope): DevicePairing =
+        DevicePairing(scope, cleanupScope).also { it.start() }
+
+    suspend fun status(): EncryptionStatus = withClient { client ->
+        client.syncOnceV2(SyncSettingsV2(timeoutMs = 0uL))
+        client.encryption().use { encryption ->
+            encryption.waitForE2eeInitializationTasks()
+            EncryptionStatus(
+                verified = encryption.verificationState() == VerificationState.VERIFIED,
+                backupEnabled = encryption.backupState() == BackupState.ENABLED,
+            )
+        }
+    }
     suspend fun messages(roomId: String, limit: Int): List<Matrix.Message> = inRoom(roomId) { room ->
         room.timeline().use { timeline ->
             val snapshot = TimelineSnapshot()
@@ -97,10 +356,25 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
         }
     }
 
+    private suspend fun openClient(): Client = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val auth = MatrixAuth.activeSession(app, deviceId)
+                ?: throw ToolArgumentException("Sign in to QuickMe on Prism's Phone tab to use encrypted chats.")
+            try {
+                active?.takeIf { it.deviceId == deviceId && it.token == auth.accessToken }?.client
+                    ?: open(auth).also { active = OpenDevice(deviceId, auth.accessToken, it) }
+            } catch (_: ClientBuildException) {
+                throw IllegalStateException("Prism couldn't open its Matrix store or reach the homeserver.")
+            } catch (_: ClientException) {
+                throw IllegalStateException("Matrix couldn't complete the encrypted chat request. Check the connection and QuickMe sign-in on Prism's Phone tab.")
+            }
+        }
+    }
+
     private suspend fun <T> withClient(action: suspend (Client) -> T): T = withContext(Dispatchers.IO) {
         lock.withLock {
             val auth = MatrixAuth.activeSession(app, deviceId)
-                ?: throw ToolArgumentException("Connect Matrix on Prism's Phone tab to use encrypted chats.")
+                ?: throw ToolArgumentException("Sign in to QuickMe on Prism's Phone tab to use encrypted chats.")
             try {
                 val client = active?.takeIf { it.deviceId == deviceId && it.token == auth.accessToken }?.client
                     ?: open(auth).also { active = OpenDevice(deviceId, auth.accessToken, it) }
@@ -109,7 +383,7 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                 throw IllegalStateException("Prism couldn't open its Matrix store or reach the homeserver.")
             } catch (_: ClientException) {
                 // SDK errors can include message content or request details.
-                throw IllegalStateException("Matrix couldn't complete the encrypted chat request. Check the connection and Matrix setup on Prism's Phone tab.")
+                throw IllegalStateException("Matrix couldn't complete the encrypted chat request. Check the connection and QuickMe sign-in on Prism's Phone tab.")
             }
         }
     }
@@ -210,6 +484,8 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
     companion object {
         private val lock = Mutex()
         private var active: OpenDevice? = null
+        private val pairingLock = Any()
+        private var activePairing: DevicePairing? = null
 
         private fun store(app: Context, deviceId: String) = File(app.noBackupFilesDir, "matrix-crypto/$deviceId")
 

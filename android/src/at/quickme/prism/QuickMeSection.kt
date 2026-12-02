@@ -1,6 +1,6 @@
 // The Phone tab's QuickMe section (QuickMe.kt): who is signed in to Prism's
-// account and what it links, Sign in / Sign out, where to link Gmail and
-// Microsoft, and the accounts it connects beside QuickMe: Matrix (MAS) and
+// account and what it links (Gmail, Microsoft mail, and Matrix through MAS),
+// Sign in / Sign out, official Matrix device pairing for E2EE keys, and
 // FH OÖ Moodle.
 
 package at.quickme.prism
@@ -8,15 +8,20 @@ package at.quickme.prism
 import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.List
-import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.List
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -24,13 +29,18 @@ import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
@@ -103,11 +113,16 @@ internal fun QuickMeSection() {
                 }
             }
             if (signedIn) {
-                val linked = status.identities.joinToString(", ") { i ->
-                    QuickMe.targetName(i.target) + (i.email.ifEmpty { i.name }.takeIf { it.isNotEmpty() }?.let { " ($it)" } ?: "")
+                val linkedParts = buildList {
+                    status.identities.forEach { i ->
+                        add(QuickMe.targetName(i.target) + (i.email.ifEmpty { i.name }.takeIf { it.isNotEmpty() }?.let { " ($it)" } ?: ""))
+                    }
+                    if (matrix != null) {
+                        add("Matrix" + (matrix.userId.takeIf { it.isNotEmpty() }?.let { " ($it)" } ?: ""))
+                    }
                 }
                 Text(
-                    if (linked.isEmpty()) "No accounts linked yet." else "Linked: $linked",
+                    if (linkedParts.isEmpty()) "No accounts linked yet." else "Linked: ${linkedParts.joinToString(", ")}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(start = 60.dp),
@@ -119,31 +134,18 @@ internal fun QuickMeSection() {
                 ) {
                     Text("Link Gmail or Microsoft…")
                 }
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            StatusRow(
-                Icons.AutoMirrored.Rounded.Send,
-                "Matrix",
-                when {
-                    matrix != null -> "Signed in" + (matrix.userId.takeIf { it.isNotEmpty() }?.let { " as $it" } ?: "") + " through QuickMe"
-                    else -> "Not connected"
-                },
-                if (matrix != null) Health.Good else Health.Off,
-            ) {
-                if (matrix != null) {
-                    TextButton(onClick = { MatrixAuth.signOut(context) }, enabled = busy == null, shapes = ButtonDefaults.shapes()) {
-                        Text("Sign out")
+                if (matrix == null) {
+                    TextButton(
+                        onClick = { MatrixAuth.signIn(context) },
+                        enabled = busy == null,
+                        shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier.padding(start = 48.dp),
+                    ) {
+                        Text("Finish Matrix sign-in…")
                     }
                 } else {
-                    FilledTonalButton(onClick = { MatrixAuth.signIn(context) }, enabled = busy == null, shapes = ButtonDefaults.shapes()) {
-                        Text("Connect")
-                    }
+                    MatrixPairingControl(app, matrix.deviceId, busy == null)
                 }
-            }
-
-            if (matrix != null) {
-                MatrixRecoveryButton(app, matrix.deviceId, busy == null)
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -176,17 +178,59 @@ internal fun QuickMeSection() {
     }
 }
 
-
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun MatrixRecoveryButton(app: Context, deviceId: String, enabled: Boolean) {
-    var open by remember(deviceId) { mutableStateOf(false) }
-    TextButton(onClick = { open = true }, enabled = enabled, modifier = Modifier.padding(start = 48.dp)) {
-        Text("Restore Matrix chat keys…")
+private fun MatrixPairingControl(app: Context, deviceId: String, enabled: Boolean) {
+    var encryptionStatus by remember(deviceId) { mutableStateOf<MatrixCrypto.EncryptionStatus?>(null) }
+    var refreshTick by remember(deviceId) { mutableStateOf(0) }
+    var pairingOpen by remember(deviceId) { mutableStateOf(false) }
+    var recoveryOpen by remember(deviceId) { mutableStateOf(false) }
+
+    LaunchedEffect(app, deviceId, refreshTick) {
+        encryptionStatus = runCatching { MatrixCrypto(app, deviceId).status() }.getOrNull()
     }
-    if (open) {
+
+    val verified = encryptionStatus?.verified == true
+    val backupEnabled = encryptionStatus?.backupEnabled == true
+    val buttonLabel = when {
+        verified && backupEnabled -> "Matrix device verified · Re-pair…"
+        verified -> "Matrix device verified · Sync keys…"
+        else -> "Verify Matrix device…"
+    }
+
+    TextButton(
+        onClick = { pairingOpen = true },
+        enabled = enabled,
+        shapes = ButtonDefaults.shapes(),
+        modifier = Modifier.padding(start = 48.dp),
+    ) {
+        Text(buttonLabel)
+    }
+
+    if (pairingOpen) {
+        MatrixPairingDialog(
+            app = app,
+            deviceId = deviceId,
+            onDismiss = {
+                pairingOpen = false
+                refreshTick++
+            },
+            onVerified = {
+                pairingOpen = false
+                refreshTick++
+                Accounts.notice = "Matrix device verified and encryption keys synced."
+            },
+            onUseRecoveryKey = {
+                pairingOpen = false
+                recoveryOpen = true
+            },
+        )
+    }
+
+    if (recoveryOpen) {
         val key = remember { TextFieldState() }
         AlertDialog(
-            onDismissRequest = { open = false },
+            onDismissRequest = { recoveryOpen = false },
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text("Restore Matrix chat keys") },
             text = {
@@ -202,14 +246,165 @@ private fun MatrixRecoveryButton(app: Context, deviceId: String, enabled: Boolea
             confirmButton = {
                 TextButton(enabled = key.text.isNotBlank(), onClick = {
                     val entered = key.text.toString()
-                    open = false
+                    recoveryOpen = false
                     Accounts.run("Restoring Matrix chat keys…") {
                         MatrixCrypto(app, deviceId).recover(entered)
+                        refreshTick++
                         Accounts.notice = "Matrix chat keys restored."
                     }
                 }) { Text("Restore") }
             },
-            dismissButton = { TextButton(onClick = { open = false }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { recoveryOpen = false }) { Text("Cancel") } },
         )
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MatrixPairingDialog(
+    app: Context,
+    deviceId: String,
+    onDismiss: () -> Unit,
+    onVerified: () -> Unit,
+    onUseRecoveryKey: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val pairing = remember(deviceId) { MatrixCrypto(app, deviceId).startPairing(scope, Accounts.scope) }
+    val state by pairing.state.collectAsState()
+
+    DisposableEffect(pairing) {
+        onDispose { pairing.close() }
+    }
+
+    LaunchedEffect(state) {
+        val s = state
+        if (s is MatrixCrypto.PairingState.Verified && s.backupEnabled) {
+            onVerified()
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = {
+            pairing.cancel()
+            onDismiss()
+        },
+        title = { Text("Verify Matrix device") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                when (val s = state) {
+                    MatrixCrypto.PairingState.Starting -> {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Text("Starting verification request…")
+                        }
+                    }
+                    MatrixCrypto.PairingState.WaitingForDevice -> {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Text("Open Element X or another verified Matrix client and accept the verification request for Prism ($deviceId).")
+                        }
+                    }
+                    MatrixCrypto.PairingState.StartingSas -> {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Text("Accepted! Preparing emoji comparison…")
+                        }
+                    }
+                    is MatrixCrypto.PairingState.CompareEmojis -> {
+                        Text("Confirm that these emojis match the ones shown on your other Matrix device:")
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            s.emojis.forEach { emoji ->
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(emoji.symbol, style = MaterialTheme.typography.headlineSmall)
+                                    Text(
+                                        emoji.description,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    is MatrixCrypto.PairingState.CompareDecimals -> {
+                        Text("Confirm that these numbers match the ones shown on your other Matrix device:")
+                        Text(
+                            s.decimals.joinToString("  ·  "),
+                            style = MaterialTheme.typography.headlineSmall,
+                            modifier = Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                    MatrixCrypto.PairingState.Confirming -> {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Text("Waiting for the other device to confirm and share encryption keys…")
+                        }
+                    }
+                    is MatrixCrypto.PairingState.Verified -> {
+                        if (s.backupEnabled) {
+                            Text("Verified! Encryption keys synced.")
+                        } else {
+                            Text("Device verified, but chat key backup isn't enabled yet. You can restore chat keys with your recovery key.")
+                        }
+                    }
+                    is MatrixCrypto.PairingState.Cancelled -> {
+                        Text(s.reason, color = MaterialTheme.colorScheme.error)
+                    }
+                    is MatrixCrypto.PairingState.Failed -> {
+                        Text(s.message, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                val showRecovery = state !is MatrixCrypto.PairingState.Confirming &&
+                    (state as? MatrixCrypto.PairingState.Verified)?.backupEnabled != true
+                if (showRecovery) {
+                    TextButton(
+                        onClick = {
+                            pairing.cancel()
+                            onUseRecoveryKey()
+                        },
+                        shapes = ButtonDefaults.shapes(),
+                    ) {
+                        Text("Use recovery key instead…")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            when (val s = state) {
+                is MatrixCrypto.PairingState.CompareEmojis,
+                is MatrixCrypto.PairingState.CompareDecimals -> {
+                    TextButton(onClick = { pairing.approve() }) { Text("They match") }
+                }
+                is MatrixCrypto.PairingState.Verified -> {
+                    if (!s.backupEnabled) {
+                        TextButton(onClick = onDismiss) { Text("Done") }
+                    }
+                }
+                else -> {}
+            }
+        },
+        dismissButton = {
+            when (state) {
+                is MatrixCrypto.PairingState.CompareEmojis,
+                is MatrixCrypto.PairingState.CompareDecimals -> {
+                    TextButton(onClick = {
+                        pairing.decline()
+                        onDismiss()
+                    }) { Text("They don't match") }
+                }
+                is MatrixCrypto.PairingState.Verified -> {}
+                else -> {
+                    TextButton(onClick = {
+                        pairing.cancel()
+                        onDismiss()
+                    }) { Text("Cancel") }
+                }
+            }
+        },
+    )
 }

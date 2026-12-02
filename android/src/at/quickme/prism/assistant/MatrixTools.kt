@@ -77,7 +77,7 @@ class MatrixClient(
     }
 
     private fun requireSetUp() {
-        if (!configured) throw IllegalStateException("Matrix isn't set up on this phone: connect Matrix on Prism's Phone tab (QuickMe)")
+        if (!configured) throw IllegalStateException("Matrix isn't set up on this phone: sign in to QuickMe on Prism's Phone tab")
     }
 
     private suspend fun get(path: String) = request("GET", Matrix.base(homeserver) + path)
