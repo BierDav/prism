@@ -69,10 +69,9 @@ internal fun lookupChecks() {
     val dadChats = Lookup.chats(dad, rooms).map { it.id }
     check(dadChats == listOf("!dadwa:q.at", "!dadsms:q.at"), "chats by number and by name, the SMS one last, no group: $dadChats")
     check(Lookup.chats(steffi, rooms).map { it.id } == listOf("!steffi:q.at"), "a chat by name")
-    check(Lookup.chats(alex, rooms).isEmpty(), "an encrypted chat can't be sent to")
-    val alexChats = Lookup.chats(alex, rooms, sendable = false).map { it.id }
+    val alexChats = Lookup.chats(alex, rooms).map { it.id }
     check(alexChats == listOf("!alexsecret:q.at", "!alexteams:q.at"), "Alexander Dickbauer's encrypted chats, the Teams one as \"Dickbauer, Alexander\": $alexChats")
-    check(Lookup.chats(alex2, rooms, sendable = false).isEmpty(), "the other Alexander gets none of them, nor Alexandra's chat")
+    check(Lookup.chats(alex2, rooms).isEmpty(), "the other Alexander gets none of them, nor Alexandra's chat")
     check(Lookup.chats(juergen, rooms).map { it.id } == listOf("!juergen:q.at"), "a name without its accents")
     check(Lookup.chats(lena, rooms).map { it.id } == listOf("!lenafh:q.at"), "a full name in any order with one word more, but no group named longer")
     check(Lookup.chats(mum, rooms).isEmpty(), "a national number in a group only: no chat")
@@ -96,7 +95,7 @@ internal fun lookupChecks() {
     check("no Matrix chat" in Lookup.framed(Lookup.find("Ruf Mama an", people, rooms, emptyList())).orEmpty(), "no chat said")
     val alexFramed = Lookup.framed(Lookup.find("Schreib Alexander Dickbauer", people, rooms, emptyList())).orEmpty()
     check(
-        "Alexander Dickbauer: Mobile +43 676 5550001; Matrix chats: !alexsecret:q.at (Matrix, \"Alexander Dickbauer\", end-to-end encrypted: Prism can't read or send there), " +
+        "Alexander Dickbauer: Mobile +43 676 5550001; Matrix chats: !alexsecret:q.at (Matrix, \"Alexander Dickbauer\", end-to-end encrypted), " +
             "!alexteams:q.at (Teams, \"Dickbauer, Alexander (Teams)\", end-to-end encrypted" in alexFramed,
         "Alexander Dickbauer's chats are attached, marked encrypted: $alexFramed",
     )

@@ -9,6 +9,7 @@
 
 package at.quickme.prism.assistant.a2ui
 
+import android.util.Patterns
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -71,7 +72,13 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -176,10 +183,12 @@ fun CardView(card: Card, act: CardAct) {
                 card.threads.take(8).forEach { t ->
                     Row(
                         Modifier.fillMaxWidth().clip16().clickable(enabled = LocalCardsAct.current) {
-                            act(
-                                UiActions.OPEN_THREAD,
-                                mapOf("channel" to card.channel, "from" to t.from, A2ui.USER_MESSAGE to "Open my ${if (card.channel == MessageCard.MATRIX) "Matrix chat" else "texts"} with ${t.from}"),
-                            )
+                            val destination = when {
+                                card.channel == MessageCard.MATRIX && t.address.isNotEmpty() -> "Open the Matrix chat ${t.from} (room ${t.address})"
+                                card.channel == MessageCard.MATRIX -> "Open my Matrix chat with ${t.from}"
+                                else -> "Open my texts with ${t.from}"
+                            }
+                            act(UiActions.OPEN_THREAD, mapOf("channel" to card.channel, "from" to t.from, A2ui.USER_MESSAGE to destination))
                         }.padding(vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -389,9 +398,26 @@ private fun Avatar(name: String, size: Dp = 40.dp) {
 @Composable
 private fun Bubble(from: String, text: String, at: Long, mine: Boolean) {
     val colors = MaterialTheme.colorScheme
+    val linkColor = if (mine) colors.onPrimaryContainer else colors.primary
+    val linked = remember(text, linkColor) {
+        buildAnnotatedString {
+            val matches = Patterns.WEB_URL.matcher(text)
+            var copied = 0
+            while (matches.find()) {
+                val url = matches.group()
+                if (!url.startsWith("https://", ignoreCase = true) && !url.startsWith("http://", ignoreCase = true)) continue
+                append(text.substring(copied, matches.start()))
+                withLink(LinkAnnotation.Url(url, TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)))) {
+                    append(url)
+                }
+                copied = matches.end()
+            }
+            append(text.substring(copied))
+        }
+    }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
         Text(
-            text,
+            linked,
             style = MaterialTheme.typography.bodyMedium,
             color = if (mine) colors.onPrimaryContainer else colors.onSurface,
             modifier = Modifier.widthIn(max = 280.dp)

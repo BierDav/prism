@@ -197,12 +197,10 @@ object Lookup {
 
     /**
      * [p]'s own chats among [rooms]: direct chats with a bridged user whose
-     * ID carries one of its numbers, or named after it. [sendable]: only
-     * those Prism can send to (not end-to-end encrypted); otherwise those
-     * too, after the others. Most recently active first, chats through
-     * Google Messages (an SMS) after the others.
+     * ID carries one of its numbers, or named after it. Most active first,
+     * with Google Messages (SMS) after the other chats.
      */
-    fun chats(p: Person, rooms: List<Matrix.Room>, sendable: Boolean = true): List<Matrix.Room> {
+    fun chats(p: Person, rooms: List<Matrix.Room>): List<Matrix.Room> {
         val tails = p.numbers.map { it.number.filter(Char::isDigit) }.filter { it.length >= 7 }.map { it.takeLast(9) }.toSet()
         return rooms.filter { r ->
             val own = r.direct || r.members.size == 1
@@ -210,20 +208,20 @@ object Lookup {
                 val digits = Matrix.localpart(m).filter(Char::isDigit)
                 digits.length >= 7 && digits.takeLast(9) in tails
             }
-            own && (!sendable || !r.encrypted) && (byNumber || names(p, r.name))
-        }.sortedWith(compareBy({ it.encrypted }, { sms(it) }))
+            own && (byNumber || names(p, r.name))
+        }.sortedBy(::sms)
     }
 
     /** A chat for the model: "!id (WhatsApp, "Name")", end-to-end encrypted ones said. */
     fun chatLabel(r: Matrix.Room): String =
-        "${r.id} (${network(r)}, \"${r.name}\"" + (if (r.encrypted) ", end-to-end encrypted: Prism can't read or send there" else "") + ")"
+        "${r.id} (${network(r)}, \"${r.name}\"" + (if (r.encrypted) ", end-to-end encrypted" else "") + ")"
 
     /** Rooms other than [skip] whose name [text] says: a word of four letters or more, not a common one. */
     fun rooms(text: String, rooms: List<Matrix.Room>, skip: Set<String> = emptySet()): List<Matrix.Room> {
         val heard = words(text).filter { it.length >= 4 && it !in COMMON }.map { forms(it) }
         if (heard.isEmpty()) return emptyList()
         return rooms.asSequence()
-            .filter { it.id !in skip && !it.encrypted }
+            .filter { it.id !in skip }
             .map { r -> r to words(bare(r.name)).count { n -> n.length >= 4 && heard.any { f -> n in f || f.any { sameName(it, n) } } } }
             .filter { it.second > 0 }
             .sortedByDescending { it.second }
@@ -241,7 +239,7 @@ object Lookup {
     }
 
     fun find(text: String, people: List<Person>, rooms: List<Matrix.Room>, agents: List<Agent>): Found {
-        val found = people(text, people).map { it to chats(it, rooms, sendable = false) }
+        val found = people(text, people).map { it to chats(it, rooms) }
         val own = found.flatMap { (_, chats) -> chats.map { it.id } }.toSet()
         return Found(found, rooms(text, rooms, own), agents(text, agents))
     }
