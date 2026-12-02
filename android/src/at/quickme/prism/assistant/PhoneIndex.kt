@@ -17,7 +17,6 @@ import android.util.Log
 import at.quickme.prism.MasMatrixToken
 import at.quickme.prism.MatrixAuth
 import at.quickme.prism.PrismApi
-import at.quickme.prism.Settings
 import at.quickme.prism.assistant.core.GooglePeople
 import at.quickme.prism.assistant.core.Lookup
 import at.quickme.prism.assistant.core.Matrix
@@ -143,11 +142,11 @@ internal object PhoneIndex {
     /** The owner's Matrix account, keeping what it reads of the rooms here. */
     fun matrixClient(c: Context): MatrixClient {
         val app = c.applicationContext
-        // Signed in through MAS (MatrixAuth), else the settings.
+        // Signed in through MAS (MatrixAuth); signed out, the tools say so.
         val session = MatrixAuth.session(app)
-        val homeserver = session?.homeserver ?: Settings.matrixHomeserver(app)
+        val homeserver = session?.homeserver.orEmpty()
         val deviceId = session?.deviceId
-        val token = if (deviceId != null) MasMatrixToken(app, deviceId) else FixedMatrixToken(Settings.matrixAccessToken(app))
+        val token = MasMatrixToken(app, deviceId.orEmpty())
         return MatrixClient(
             homeserver, token,
             known = { rooms(app) },

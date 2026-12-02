@@ -1,5 +1,5 @@
 // The owner's Matrix account for the assistant (signed in through MAS,
-// MatrixAuth, else the settings matrix_homeserver and matrix_access_token):
+// MatrixAuth):
 // find a room, read it, send into it at once, and
 // edit what was sent (m.replace), from the model or by hand on the message's
 // card (AssistantSession.edit). No Android here.
@@ -32,7 +32,7 @@ interface MatrixToken {
     suspend fun refreshed(stale: String): String? = null
 }
 
-/** A fixed token (the setting matrix_access_token). */
+/** A fixed token (tests). */
 class FixedMatrixToken(private val token: String) : MatrixToken {
     override val available: Boolean get() = token.isNotBlank()
     override suspend fun current(): String = token
@@ -77,7 +77,7 @@ class MatrixClient(
     }
 
     private fun requireSetUp() {
-        if (!configured) throw IllegalStateException("Matrix isn't set up on this phone: connect it on Prism's Phone tab (QuickMe), or set matrix_homeserver and matrix_access_token")
+        if (!configured) throw IllegalStateException("Matrix isn't set up on this phone: connect Matrix on Prism's Phone tab (QuickMe)")
     }
 
     private suspend fun get(path: String) = request("GET", Matrix.base(homeserver) + path)
