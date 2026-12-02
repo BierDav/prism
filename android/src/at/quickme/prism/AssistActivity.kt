@@ -2411,16 +2411,12 @@ private fun Composer(
                         Column {
                             // Listening over a typed draft: what is heard shows
                             // above it, and goes out on its own; the draft stays.
-                            if (voiceActive && text.isNotEmpty()) {
-                                Text(voice.heard.ifBlank { "Listening…" }, style = textStyle, color = hintColor, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            if (voiceActive && text.isNotEmpty() && voice.heard.isNotBlank()) {
+                                Text(voice.heard, style = textStyle, color = hintColor, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                             Box(contentAlignment = Alignment.CenterStart) {
                                 if (text.isEmpty()) {
-                                    val hint = when {
-                                        voiceActive && voice.heard.isNotBlank() -> voice.heard
-                                        voiceActive -> "Listening…"
-                                        else -> placeholder
-                                    }
+                                    val hint = if (voiceActive && voice.heard.isNotBlank()) voice.heard else placeholder
                                     Text(hint, style = textStyle, color = hintColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 inner()
