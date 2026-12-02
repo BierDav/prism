@@ -20,9 +20,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// How often a Mac refreshes its row while the owner is at it.
-pub const PRESENCE_HEARTBEAT_SECS: i64 = 30;
+pub const PRESENCE_HEARTBEAT_SECS: i64 = 10 * 60;
 /// A `presence` row older than this counts as away.
-pub const PRESENCE_FRESH_SECS: i64 = 100;
+pub const PRESENCE_FRESH_SECS: i64 = 15 * 60;
 /// Without keyboard or mouse input for this long, a Mac counts as away.
 pub const PRESENCE_IDLE_SECS: i64 = 60;
 /// A turn held for this long is sent whatever the Macs say: a Mac that
@@ -147,6 +147,13 @@ impl PrismClient {
             .await?
             .into_iter()
             .find(|p| p.device == device);
+        if let Some(p) = &previous
+            && p.present == present
+            && p.reason == reason
+            && now - p.updated_at < PRESENCE_HEARTBEAT_SECS
+        {
+            return Ok(());
+        }
         let changed_at = match &previous {
             Some(p) if p.present == present => p.changed_at,
             _ => now,

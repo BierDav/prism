@@ -62,7 +62,8 @@ CREATE TABLE placement_entries (
 );
 -- what each host last reported (its models without their usage readings,
 -- and its running threads; idle ones are not stored), for the fleet-wide
--- load; a report older than 3 minutes no longer counts
+-- load; a report with running threads older than 15 minutes no longer
+-- counts (refreshed every 10), one without them after 12 hours (every 6)
 CREATE TABLE placement_reports (
   machine     TEXT PRIMARY KEY,
   reported_at BIGINT NOT NULL,
