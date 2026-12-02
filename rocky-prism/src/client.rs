@@ -379,6 +379,25 @@ impl PrismClient {
         Ok(())
     }
 
+    /// Runs one sync pass with known peers and returns each peer's part of
+    /// it ([`PeerSync`]): what moved each way, and whether the exchange
+    /// completed. A pass that reached no peer is an error.
+    pub async fn sync_pass(&self) -> Result<Vec<PeerSync>, PrismError> {
+        let report = self.db.sync_now().await.map_err(storage_err)?;
+        peer_syncs(&report)
+    }
+
+    /// Adds one peer from its contact and returns its node key (hex), as
+    /// [`PeerSync::node`] names it. Adding a known peer again changes nothing.
+    pub async fn add_peer(&self, contact: &str) -> Result<String, PrismError> {
+        let device = self
+            .db
+            .add_peer(contact.trim())
+            .await
+            .map_err(storage_err)?;
+        Ok(device.to_string())
+    }
+
     /// This device's Rocky node key, hex.
     pub async fn node(&self) -> Result<String, PrismError> {
         Ok(self.own_node().await?.to_hex())
@@ -681,9 +700,10 @@ impl PrismClient {
     }
 
     /// Approves the checkpoints Rocky holds back as `UnlistedCheckpoint`
-    /// whose signer is a device of a current member: after the Rocky v72
-    /// migration a rejoined worker's checkpoints are not yet in the list this
-    /// replica follows, and Rocky leaves that call to the application. A
+    /// whose signer is a device of a current member: after a Rocky
+    /// replica-format migration a rejoined worker's checkpoints are not yet in
+    /// the list this replica follows, and Rocky leaves that call to the
+    /// application. A
     /// signer that is no member's device stays blocked. Only an admin lists
     /// the members; any other device approves none. Returns the approved
     /// checkpoints, hex.
@@ -3838,6 +3858,118 @@ pub struct RockyMemberDevice {
     /// When this device last heard from it, unix seconds.
     pub last_seen: Option<i64>,
     pub this_device: bool,
+}
+
+/// One peer's part of a sync pass ([`PrismClient::sync_pass`]).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerSync {
+    /// The peer's node key, hex.
+    pub node: String,
+    /// Whether a reconciliation with the peer completed in this pass without
+    /// any failed reconcile attempt. A peer the pass skipped (another one
+    /// already covered what it would bring, or it is backing off) did not.
+    pub reconciled: bool,
+    /// Whether Rocky marked a retry pending for this peer (an error or owed
+    /// work remaining after the pass).
+    pub retry_pending: bool,
+    /// Encrypted frames received from the peer (not rows).
+    pub pulled: u64,
+    /// Encrypted frames sent to the peer (not rows).
+    pub pushed: u64,
+    /// The peer's scopes it refused in this pass: a member without the
+    /// rights for a scope (a non-admin and the admins' registry) never holds
+    /// it.
+    pub refused_scopes: usize,
+    /// The peer's other scopes that didn't sync in this pass: waiting,
+    /// still importing, failed or interrupted.
+    pub unsynced_scopes: usize,
+}
+
+impl PeerSync {
+    /// A completed exchange that moved nothing either way and synced every
+    /// scope: this device and the peer each lacked nothing the other held.
+    pub fn in_step(&self) -> bool {
+        self.reconciled
+            && !self.retry_pending
+            && self.pulled == 0
+            && self.pushed == 0
+            && self.refused_scopes == 0
+            && self.unsynced_scopes == 0
+    }
+}
+
+/// [`PeerSync`] per peer of a Rocky sync report. Rocky keeps the per-peer
+/// part of `SyncReport` crate-private but serializes it, so it is read back
+/// from that form (unknown fields ignored).
+fn peer_syncs(report: &rocky_sdk::SyncReport) -> Result<Vec<PeerSync>, PrismError> {
+    #[derive(serde::Deserialize)]
+    struct Report {
+        #[serde(default)]
+        peers: Vec<Peer>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Peer {
+        node: rocky_sdk::DeviceId,
+        #[serde(default)]
+        attempts: Vec<Attempt>,
+        #[serde(default)]
+        transfers: Vec<Transfer>,
+        #[serde(default)]
+        refused: Vec<serde::de::IgnoredAny>,
+        #[serde(default)]
+        waiting: Vec<serde::de::IgnoredAny>,
+        #[serde(default)]
+        scopes: Vec<Scope>,
+        #[serde(default)]
+        retry_pending: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Attempt {
+        operation: String,
+        outcome: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Transfer {
+        pulled: u64,
+        pushed: u64,
+    }
+    #[derive(serde::Deserialize)]
+    struct Scope {
+        outcome: String,
+    }
+    let value = serde_json::to_value(report).map_err(storage_err)?;
+    let report: Report = serde_json::from_value(value)
+        .map_err(|err| PrismError::Storage(format!("reading Rocky's sync report: {err}")))?;
+    Ok(report
+        .peers
+        .into_iter()
+        .map(|peer| PeerSync {
+            node: peer.node.to_string(),
+            reconciled: peer
+                .attempts
+                .iter()
+                .any(|a| a.operation == "reconcile" && a.outcome.as_deref() == Some("completed"))
+                && peer.attempts.iter().all(|a| {
+                    a.operation != "reconcile" || a.outcome.as_deref() == Some("completed")
+                }),
+            retry_pending: peer.retry_pending,
+            pulled: peer.transfers.iter().map(|t| t.pulled).sum(),
+            pushed: peer.transfers.iter().map(|t| t.pushed).sum(),
+            refused_scopes: peer.refused.len().max(
+                peer.scopes
+                    .iter()
+                    .filter(|s| s.outcome == "refused")
+                    .count(),
+            ),
+            unsynced_scopes: peer.waiting.len()
+                + peer
+                    .scopes
+                    .iter()
+                    .filter(|s| s.outcome != "synced" && s.outcome != "refused")
+                    .count(),
+        })
+        .collect())
 }
 
 /// What [`PrismClient::unlink_node`] did.

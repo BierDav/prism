@@ -565,9 +565,17 @@ worker serves them to the admin token, `admin:<hex HMAC-SHA256(event key,
 - `PUT|DELETE /v1/placement/account-limits/{account}` → `{account, limit}`:
   an account's temporary placement limit (`prism account-limit`,
   `docs/placement.md`).
-- `GET /v1/rocky/admins`, `POST /v1/rocky/admins` `{root, people?}`:
-  promotes worker pods and `prism host`s to Rocky admins ("Admin
+- `GET /v1/rocky/admins`, `POST /v1/rocky/admins` `{root, people?,
+  demote?}`: promotes worker pods and `prism host`s to Rocky admins ("Admin
   promotion").
+- `GET /v1/rocky/sync` → `{pass: [{node, reconciled, pulled, pushed,
+  refusedScopes, unsyncedScopes}], peers: [{node, connected,
+  lastExchange}]}`: runs one Rocky sync pass and answers what it moved with
+  each peer, and when each known peer last exchanged with this replica. A
+  completed exchange with a node that pulled nothing and synced every scope
+  means this replica holds everything that node held then: the check before
+  a replica is retired (docs/rocky-v73-migration.md). `503` when the pass
+  reached no peer.
 - `GET /v1/rocky/mesh-leader`, `PUT /v1/rocky/mesh-leader` `{"leader": "lease" | "<machine>", "force"?: bool}`:
   reads or switches the replicated `mesh.leader` setting live (with
   `mesh.idle`); naming the current leader changes nothing.
@@ -626,8 +634,8 @@ The `prism-worker-` and `prism-host-` labels also mark who becomes a Rocky
 admin ("Admin promotion"). The phone and the Macs stay ordinary members.
 
 A Rocky release with a new replica format makes every device join again
-with a fresh file. For Rocky beta.14 (format v72), that is
-[rocky-v72-migration.md](rocky-v72-migration.md).
+with a fresh file. For Rocky beta.25 (format v73), that is
+[rocky-v73-migration.md](rocky-v73-migration.md).
 
 ### Commands
 
@@ -763,11 +771,15 @@ they time out. Before sealing worked, a replica's history passed a gigabyte.
   devices seal the same tip, every replica picks the same winner by
   precedence: Owner over Trusted over Issuer, then the lowest seal ID.
 - **Retention.** A replica keeps at most 64 MiB of history and 65,536
-  handles. Past that Rocky answers `Backpressure`: it refuses local commits
-  and incoming sync until history is pruned.
+  handles. Past that Rocky answers `HistoryFull` (not retryable): it refuses
+  local commits and incoming sync until history is pruned. A member device
+  raises `AlertKind::HistoryNearLimit` at three quarters of the limit and
+  clears it below half.
 - **Pruning.** Only compaction prunes, and it runs only on admin and issuer
-  replicas. On beta.16 Rocky compacts by itself only after member changes
-  (revocations, key epochs) and schema publications; Prism never asks it to.
+  replicas. From Rocky beta.23 (#109) Rocky runs automatic routine compaction
+  and disk reclamation on admins, in addition to compacting after member
+  changes (revocations, key epochs) and schema publications; Prism never asks
+  it to.
 
 Every worker pod and every `prism host` is promoted to a trusted admin
 ("Admin promotion"), so each seals its own history while the cluster or a
@@ -817,24 +829,36 @@ passes through prism.quickme.at. They take the admin token, derived from
 
 | Route | Does |
 | --- | --- |
-| `GET /v1/rocky/admins` | `{self: {person, node, admin, owner}, pending, stale}`: this worker's own standing, and (on an admin) the persons of the live pods and hosts that aren't admins yet and of the gone ones that still are; both are `null` on a worker that can't list the members. |
-| `POST /v1/rocky/admins` `{root, people?}` | Promotes `people` (hex person keys), or without them every pending pod and host, and then demotes every stale and retired one and finishes the retired hosts. Answers `{promotions, demotions, unlinked}` (`unlinked`: the retired machines now gone from the mesh), each `[{person, outcome, error?}]`, `outcome` being `promoted`, `alreadyAdmin`, `demoted`, `notAdmin`, `unknownPerson` or `refused` (with Rocky's `error`). One refusal doesn't stop the others. A text that isn't a root key phrase is `400`; a worker that isn't an admin answers `403` `not_admin`. |
+| `GET /v1/rocky/admins` | `{self: {person, node, admin, owner}, pending, stale, superseded}`: this worker's own standing, and (on an admin) the persons of the live pods and hosts that aren't admins yet, of the gone ones that still are, and of the replaced ones (a later member carries the same label: a pod or host that joined again); all three are `null` on a worker that can't list the members. A superseded person is never pending; it is stale only once its devices are gone. |
+| `POST /v1/rocky/admins` `{root, people?, demote?}` | Without `demote`: promotes `people` (hex person keys), or without them every pending pod and host, and then demotes every stale and retired one and finishes the retired hosts. With `demote`: demotes exactly those persons first (which ends their Rocky identities, their devices with them), then promotes `people`, or every pending pod and host not in `demote`, and demotes no one else; a person in both is `400`. Answers `{promotions, demotions, unlinked}` (`unlinked`: the retired machines now gone from the mesh), each `[{person, outcome, error?}]`, `outcome` being `promoted`, `alreadyAdmin`, `demoted`, `notAdmin`, `unknownPerson` or `refused` (with Rocky's `error`). One refusal doesn't stop the others. A text that isn't a root key phrase is `400`; a worker that isn't an admin answers `403` `not_admin`. |
 
-`prism-worker make-admins <worker url> [person...]` calls the `POST` route
-(`http://<pod>:8081`). It reads the root key phrase from `PRISM_ROOT_FILE`
+`prism-worker make-admins <worker url> [person...] [--demote <person>...]`
+calls the `POST` route (`http://<pod>:8081`). It reads the root key phrase
+from `PRISM_ROOT_FILE`, more persons to demote from `PRISM_DEMOTE_FILE` if
+that file exists (separated by whitespace, commas or lines; `#` comments),
 and derives the admin token from `PRISM_EVENT_KEY(_FILE)`, prints the
 answer, and fails if the worker answers an error or refuses a promotion or
 demotion.
 
+A pod or host that joined again (a new replica file) is a new person under
+its old invitation label, and its old device stays linked until it is
+unlinked. Plain `make-admins` never promotes the old person, but doesn't
+demote it either, and Rocky refuses to unlink an admin's device: name the
+old persons in `demote` (the Job's Secret takes them as its `demote` file).
+Demoting an admin ends its identity, its devices with it, so its old
+nodes need no unlink (and Rocky refuses one); unlink only the old nodes of
+persons that were never admins.
+
 `deploy/jobs/rocky-make-admins.yaml` runs it once against an admin replica
-(it names the pod that created the database, an admin from the start), with the
+(it names pod 0, which holds the owner's device, an admin from the start), with the
 root key from a short-lived Secret, `prism-rocky-root`. It is not part of
 `deploy/kustomization.yaml`, so Argo CD never runs it. Apply it by hand after
 a pod or a dev host joins, filling in the worker image digest; the file's
 header has the commands. The Secret is created owned by the Job, so
 Kubernetes deletes both ten minutes after the Job ends, whether it
 succeeded or not. Running it again changes nothing for those already
-promoted.
+promoted; a finished Job of the same name starts nothing when applied
+again, so delete it first.
 
 The root key is never stored, logged or returned. The worker lends it to
 Rocky for the one call. Its log and its answer list only each person and

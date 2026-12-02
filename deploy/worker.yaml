@@ -134,8 +134,8 @@ spec:
   serviceName: prism-worker
   replicas: 3
   podManagementPolicy: Parallel
-  # The Rocky v72 migration (docs/rocky-v72-migration.md): a pod takes the
-  # new image only when it is deleted, pod 0 first, once its new owner
+  # Rocky replica-format migration (docs/rocky-v73-migration.md): a pod takes
+  # the new image only when it is deleted, pod 0 first, once its new owner
   # device is linked, then pods 2 and 1. Remove this once all three run it.
   updateStrategy:
     type: OnDelete
