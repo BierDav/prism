@@ -1189,7 +1189,16 @@ impl HostWork {
             .map_err(|e| e.to_string())?;
         let own = self.client.device_id().await.map_err(|e| e.to_string())?;
         let own_drops = crate::rocky_status::own_drops(status.alerts(), &own);
-        let bytes = (self.retained_bytes)(&self.data_dir).unwrap_or(0);
+        // A blocking SQLite read (with a busy timeout): off the async runtime.
+        // When `secure_retained` can't be read, the SQLite files' size is the
+        // next best measure, so pressure is not silently reported as none.
+        let measure = self.retained_bytes;
+        let dir = self.data_dir.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            measure(&dir).unwrap_or_else(|| crate::rocky_status::replica_bytes(&dir))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
         let pressure = self.retention.pressed(bytes).then(|| {
             format!(
                 "the replica retains {} MiB of history, at least {}% of the {} MiB Rocky keeps; it shrinks only once Rocky compacts behind a seal",
@@ -3137,6 +3146,13 @@ mod tests {
             bytes: 1024,
             handles: 1,
         };
+        let check = work.report_replica().await.expect("check");
+        assert_eq!(check.status, "failed");
+        assert!(check.summary.contains("compacts"), "{}", check.summary);
+        // `secure_retained` unreadable: the SQLite files' size stands in, so
+        // the pressure still shows instead of reading as zero bytes.
+        assert!(crate::rocky_status::replica_bytes(&work.data_dir) > 1024);
+        work.retained_bytes = |_| None;
         let check = work.report_replica().await.expect("check");
         assert_eq!(check.status, "failed");
         assert!(check.summary.contains("compacts"), "{}", check.summary);
