@@ -266,7 +266,7 @@ private fun MatrixPairingDialog(
     onUseRecoveryKey: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val pairing = remember(deviceId) { MatrixCrypto(app, deviceId).startPairing(scope) }
+    val pairing = remember(deviceId) { MatrixCrypto(app, deviceId).startPairing(scope, Accounts.scope) }
     val state by pairing.state.collectAsState()
 
     DisposableEffect(pairing) {
@@ -274,7 +274,8 @@ private fun MatrixPairingDialog(
     }
 
     LaunchedEffect(state) {
-        if (state is MatrixCrypto.PairingState.Verified) {
+        val s = state
+        if (s is MatrixCrypto.PairingState.Verified && s.backupEnabled) {
             onVerified()
         }
     }
@@ -341,8 +342,12 @@ private fun MatrixPairingDialog(
                             Text("Waiting for the other device to confirm and share encryption keys…")
                         }
                     }
-                    MatrixCrypto.PairingState.Verified -> {
-                        Text("Verified! Encryption keys synced.")
+                    is MatrixCrypto.PairingState.Verified -> {
+                        if (s.backupEnabled) {
+                            Text("Verified! Encryption keys synced.")
+                        } else {
+                            Text("Device verified, but chat key backup isn't enabled yet. You can restore chat keys with your recovery key.")
+                        }
                     }
                     is MatrixCrypto.PairingState.Cancelled -> {
                         Text(s.reason, color = MaterialTheme.colorScheme.error)
@@ -351,7 +356,9 @@ private fun MatrixPairingDialog(
                         Text(s.message, color = MaterialTheme.colorScheme.error)
                     }
                 }
-                if (state !is MatrixCrypto.PairingState.Confirming && state !is MatrixCrypto.PairingState.Verified) {
+                val showRecovery = state !is MatrixCrypto.PairingState.Confirming &&
+                    (state as? MatrixCrypto.PairingState.Verified)?.backupEnabled != true
+                if (showRecovery) {
                     TextButton(
                         onClick = {
                             pairing.cancel()
@@ -365,10 +372,15 @@ private fun MatrixPairingDialog(
             }
         },
         confirmButton = {
-            when (state) {
+            when (val s = state) {
                 is MatrixCrypto.PairingState.CompareEmojis,
                 is MatrixCrypto.PairingState.CompareDecimals -> {
                     TextButton(onClick = { pairing.approve() }) { Text("They match") }
+                }
+                is MatrixCrypto.PairingState.Verified -> {
+                    if (!s.backupEnabled) {
+                        TextButton(onClick = onDismiss) { Text("Done") }
+                    }
                 }
                 else -> {}
             }
@@ -382,6 +394,7 @@ private fun MatrixPairingDialog(
                         onDismiss()
                     }) { Text("They don't match") }
                 }
+                is MatrixCrypto.PairingState.Verified -> {}
                 else -> {
                     TextButton(onClick = {
                         pairing.cancel()

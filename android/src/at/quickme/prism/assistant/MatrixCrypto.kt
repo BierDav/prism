@@ -67,7 +67,7 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
         data class CompareEmojis(val emojis: List<Emoji>) : PairingState
         data class CompareDecimals(val decimals: List<Int>) : PairingState
         data object Confirming : PairingState
-        data object Verified : PairingState
+        data class Verified(val backupEnabled: Boolean) : PairingState
         data class Cancelled(val reason: String) : PairingState
         data class Failed(val message: String) : PairingState
     }
@@ -78,7 +78,10 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
      * (such as Element X), compares emojis/decimals, and keeps syncing briefly
      * after verification so cross-signing and backup keys are gossiped cleanly.
      */
-    inner class DevicePairing(private val scope: CoroutineScope) {
+    inner class DevicePairing(
+        private val scope: CoroutineScope,
+        private val cleanupScope: CoroutineScope,
+    ) {
         private val _state = MutableStateFlow<PairingState>(PairingState.Starting)
         val state: StateFlow<PairingState> = _state.asStateFlow()
 
@@ -94,28 +97,36 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                     val c = openClient()
                     if (closed) return@launch
                     client = c
+                    c.syncOnceV2(SyncSettingsV2(timeoutMs = 0uL))
                     c.encryption().use { it.waitForE2eeInitializationTasks() }
-                    syncHandle = c.syncV2(
+                    val handle = c.syncV2(
                         SyncSettingsV2(timeoutMs = 30_000uL),
                         object : SyncListenerV2 {
-                            override fun onUpdate(response: SyncResponseV2) {
-                                response.destroy()
-                            }
+                            override fun onUpdate(response: SyncResponseV2) = Unit
                         },
                     )
+                    syncHandle = handle
+                    scope.launch(Dispatchers.IO) {
+                        while (!closed && syncHandle === handle) {
+                            if (handle.isFinished()) {
+                                if (!closed && _state.value !is PairingState.Verified && _state.value !is PairingState.Cancelled) {
+                                    stopSync()
+                                    _state.value = PairingState.Failed("Lost connection to Matrix while verifying. Try again.")
+                                }
+                                break
+                            }
+                            delay(500)
+                        }
+                    }
                     val ctrl = c.getSessionVerificationController()
                     if (closed) {
                         ctrl.close()
-                        close()
+                        cleanup()
                         return@launch
                     }
                     controller = ctrl
                     ctrl.setDelegate(object : SessionVerificationControllerDelegate {
-                        override fun didReceiveVerificationRequest(details: SessionVerificationRequestDetails) {
-                            scope.launch(Dispatchers.IO) {
-                                runCatching { ctrl.acceptVerificationRequest() }
-                            }
-                        }
+                        override fun didReceiveVerificationRequest(details: SessionVerificationRequestDetails) = Unit
 
                         override fun didAcceptVerificationRequest() {
                             _state.value = PairingState.StartingSas
@@ -172,25 +183,26 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                                 // Keep syncing briefly so the verifying device's gossiped
                                 // cross-signing and key-backup secrets arrive and settle.
                                 val deadline = System.currentTimeMillis() + 6_000L
+                                var backupEnabled = false
                                 while (!closed && System.currentTimeMillis() < deadline) {
-                                    val ready = runCatching {
+                                    backupEnabled = runCatching {
                                         c.encryption().use { enc ->
                                             enc.verificationState() == VerificationState.VERIFIED &&
                                                 enc.backupState() == BackupState.ENABLED
                                         }
                                     }.getOrDefault(false)
-                                    if (ready) break
+                                    if (backupEnabled) break
                                     delay(300)
                                 }
                                 stopSync()
-                                if (!closed) _state.value = PairingState.Verified
+                                if (!closed) _state.value = PairingState.Verified(backupEnabled)
                             }
                         }
                     })
                     _state.value = PairingState.WaitingForDevice
                     ctrl.requestDeviceVerification()
                 } catch (e: CancellationException) {
-                    close()
+                    if (!closed) close()
                     throw e
                 } catch (e: Exception) {
                     Log.w("MatrixCrypto", "device pairing failed: ${e.javaClass.simpleName}")
@@ -212,24 +224,27 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
         }
 
         fun decline() {
+            if (closed) return
+            closed = true
             val ctrl = controller
-            scope.launch(Dispatchers.IO) {
+            cleanupScope.launch(Dispatchers.IO) {
                 runCatching { ctrl?.declineVerification() }
-                close()
-                _state.value = PairingState.Cancelled("Emojis did not match.")
+                cleanup()
             }
         }
 
         fun cancel() {
-            val ctrl = controller
+            if (closed) return
             closed = true
-            scope.launch(Dispatchers.IO) {
+            val ctrl = controller
+            cleanupScope.launch(Dispatchers.IO) {
                 runCatching { ctrl?.cancelVerification() }
                 cleanup()
             }
         }
 
         fun close() {
+            if (closed) return
             closed = true
             cleanup()
         }
@@ -251,7 +266,8 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
         }
     }
 
-    fun startPairing(scope: CoroutineScope): DevicePairing = DevicePairing(scope).also { it.start() }
+    fun startPairing(scope: CoroutineScope, cleanupScope: CoroutineScope): DevicePairing =
+        DevicePairing(scope, cleanupScope).also { it.start() }
 
     suspend fun status(): EncryptionStatus = withClient { client ->
         client.syncOnceV2(SyncSettingsV2(timeoutMs = 0uL))

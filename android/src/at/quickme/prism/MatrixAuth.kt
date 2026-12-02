@@ -43,6 +43,7 @@ internal object MatrixAuth {
 
     private val json = Json { ignoreUnknownKeys = true }
     private val lock = Mutex()
+    private var signOutGen = 0L
 
     /** The signed-in device's tokens (never shown, never logged). */
     @Serializable
@@ -116,6 +117,7 @@ internal object MatrixAuth {
 
     /** MAS's redirect: the code for tokens, kept here. */
     suspend fun complete(app: Context, uri: String) {
+        val gen = lock.withLock { signOutGen }
         val callback = OAuth.callback(uri)
         val pending = Accounts.pending(app)
         val state = pending.getString(STATE, null)
@@ -146,22 +148,28 @@ internal object MatrixAuth {
             Log.w(TAG, "whoami after sign-in: ${e.javaClass.simpleName}")
             ""
         }
-        lock.withLock {
-            save(
-                app,
-                Session(
-                    homeserver = homeserver,
-                    userId = userId,
-                    deviceId = device,
-                    clientId = clientId,
-                    tokenEndpoint = tokenEndpoint,
-                    revocationEndpoint = revocation,
-                    accessToken = tokens.accessToken,
-                    refreshToken = tokens.refreshToken,
-                    expiresAt = expiry(tokens.expiresIn),
-                ),
-            )
+        val saved = lock.withLock {
+            if (signOutGen != gen) {
+                false
+            } else {
+                save(
+                    app,
+                    Session(
+                        homeserver = homeserver,
+                        userId = userId,
+                        deviceId = device,
+                        clientId = clientId,
+                        tokenEndpoint = tokenEndpoint,
+                        revocationEndpoint = revocation,
+                        accessToken = tokens.accessToken,
+                        refreshToken = tokens.refreshToken,
+                        expiresAt = expiry(tokens.expiresIn),
+                    ),
+                )
+                true
+            }
         }
+        if (!saved) return
         Accounts.notice = "Signed in to Matrix" + (if (userId.isNotEmpty()) " as $userId." else ".")
     }
 
@@ -207,24 +215,22 @@ internal object MatrixAuth {
 
     private fun expiry(expiresIn: Long): Long = if (expiresIn > 0) System.currentTimeMillis() + expiresIn * 1000 else 0L
 
-    /** Forgets the session here and revokes it at MAS (best effort). */
+    /** Forgets the session here, invalidates any pending MAS auth, and revokes it at MAS (best effort). */
     suspend fun signOutNow(c: Context) {
         val app = c.applicationContext
-        val s = lock.withLock { session(app).also { save(app, null) } }
+        val s = lock.withLock {
+            signOutGen++
+            Accounts.pending(app).edit()
+                .remove(STATE).remove(VERIFIER).remove(DEVICE)
+                .remove(CLIENT).remove(TOKEN_ENDPOINT).remove(REVOCATION_ENDPOINT)
+                .commit()
+            session(app).also { save(app, null) }
+        }
         if (s != null) MatrixCrypto.forget(app, s.deviceId)
         if (s != null && s.revocationEndpoint.isNotEmpty()) {
             runCatching {
                 Http.postForm(s.revocationEndpoint, OAuth.form(listOf("token" to s.refreshToken, "token_type_hint" to "refresh_token", "client_id" to s.clientId)))
             }.onFailure { Log.w(TAG, "revoking: ${it.javaClass.simpleName}") }
-        }
-    }
-
-    /** Forgets the session here and revokes it at MAS (best effort). */
-    fun signOut(c: Context) {
-        val app = c.applicationContext
-        Accounts.run("Signing out of Matrix…") {
-            signOutNow(app)
-            Accounts.notice = "Signed out of Matrix."
         }
     }
 }
