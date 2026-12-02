@@ -27,6 +27,7 @@ import ai.koog.agents.core.tools.ToolParameterDescriptor
 import ai.koog.agents.core.tools.ToolParameterType
 import ai.koog.agents.core.tools.ToolRegistry
 import ai.koog.http.client.ktor.KtorKoogHttpClient
+import ai.koog.prompt.dsl.RequestMessagePartsBuilder
 import ai.koog.prompt.dsl.prompt
 import ai.koog.prompt.executor.clients.ConnectionTimeoutConfig
 import ai.koog.prompt.executor.clients.openai.OpenAIClientSettings
@@ -59,6 +60,8 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.request.head
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -96,14 +99,6 @@ fun choiceParam(name: String, description: String, vararg choices: String) =
     ToolParameterDescriptor(name, description, ToolParameterType.Enum(arrayOf(*choices)))
 fun intsParam(name: String, description: String) =
     ToolParameterDescriptor(name, description, ToolParameterType.List(ToolParameterType.Integer))
-
-/** A message sent while a turn is already running, drained at the next round boundary. */
-data class Steering(
-    val text: String,
-    val attachments: List<AssistAttachment> = emptyList(),
-    val shown: String? = null,
-    val found: String? = null,
-)
 
 class Harness(
     private val gateway: Gateway,
@@ -173,7 +168,7 @@ class Harness(
         shown: String? = null,
         /** What the phone found for [text] (Lookup.framed: contacts, their Matrix chats, T3 agents), read ahead of it. */
         found: String? = null,
-        /** Messages queued while this turn runs, drained at each round boundary and before ending. */
+        /** What the owner sent while this turn runs (Turns.Turn.drain), taken as each round's message is appended and before it ends. */
         drain: () -> List<Steering> = { emptyList() },
     ): List<Message> {
         emit(Event.Said(shown ?: text, attachments.map { it.name }))
@@ -194,35 +189,50 @@ class Harness(
                 progress = llm.readSession { prompt.messages }.filter { it !is Message.System }
                 saved(progress)
             }
-            appendPrompt { user { userParts(turn) } }
+            // A message from the owner's side, [parts] (none: only if
+            // something was sent meanwhile), with what they sent while the
+            // turn ran (steering), taken from the queue as it is appended and
+            // kept at once ([keep] or steering), so a stop or a failed
+            // request after it loses none of it: the transcript shows it as
+            // said from then on. Returns whether anything was sent meanwhile.
+            suspend fun append(keep: Boolean, parts: (RequestMessagePartsBuilder.() -> Unit)?): Boolean =
+                withContext(NonCancellable) {
+                    var steered = emptyList<Steering>()
+                    llm.writeSession {
+                        steered = drain()
+                        if (parts != null || steered.isNotEmpty()) appendPrompt {
+                            user {
+                                parts?.invoke(this)
+                                for (s in steered) steeringParts(s)
+                            }
+                        }
+                    }
+                    if (keep || steered.isNotEmpty()) remember()
+                    for (s in steered) emit(Event.Said(s.shown ?: s.text, s.attachments.map { it.name }))
+                    steered.isNotEmpty()
+                }
+            append(keep = false) { userParts(turn) }
             var response = try {
                 llm.writeSession { requestLLM() }
             } catch (e: CancellationException) {
                 // Stopped before any answer: the request stays in the
                 // conversation, as the transcript shows it, for what follows.
-                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { remember() }
+                withContext(NonCancellable) { remember() }
                 throw e
             }
             remember()
             var rounds = 0
             // A task in the browser takes an action a round: it gets more of them.
             var browsing = false
+            // Enough rounds: the model answers with what it has, also to what was sent meanwhile.
+            fun enough() = rounds >= (if (browsing) BROWSER_ROUNDS else MAX_ROUNDS)
             while (true) {
                 getTextParts(response).joinToString("") { it.text }.takeIf { it.isNotBlank() }?.let { emit(Event.Answer(it)) }
                 val calls = getToolCalls(response)
                 if (calls.isEmpty()) {
-                    val steered = drain()
-                    if (steered.isEmpty()) break
-                    for (s in steered) emit(Event.Said(s.shown ?: s.text, s.attachments.map { it.name }))
-                    llm.writeSession {
-                        appendPrompt {
-                            user {
-                                for (s in steered) userParts(s.text, s.attachments, found = s.found)
-                            }
-                        }
-                    }
-                    remember()
-                    response = llm.writeSession { requestLLM() }
+                    // Sent as it answered: the turn goes on with it.
+                    if (!append(keep = true, parts = null)) break
+                    response = llm.writeSession { if (enough()) requestLLMWithoutTools() else requestLLM() }
                     remember()
                     continue
                 }
@@ -252,7 +262,7 @@ class Harness(
                     // never run, so the next turn knows (an SMS sent stays sent);
                     // without answers to every call the history would end
                     // before them (sanitize).
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    withContext(NonCancellable) {
                         llm.writeSession {
                             appendPrompt {
                                 user {
@@ -271,28 +281,17 @@ class Harness(
                     throw e
                 }
                 val images = results.mapNotNull { it.second }.map(prepareImage)
-                val steered = drain()
-                for (s in steered) emit(Event.Said(s.shown ?: s.text, s.attachments.map { it.name }))
                 rounds++
-                llm.writeSession {
-                    appendPrompt {
-                        user {
-                            results.forEach { (result, _) -> toolResult(result.toMessagePart()) }
-                            images.forEach { image ->
-                                part(MessagePart.Text("The screenshot: ${image.name}"))
-                                image(imageSource(image))
-                            }
-                            for (s in steered) userParts(s.text, s.attachments, found = s.found)
-                        }
-                    }
-                }
                 // Kept before the next request: an SMS sent stays sent even
                 // if that request fails or the overlay closes meanwhile.
-                remember()
-                response = llm.writeSession {
-                    // Enough rounds: the model answers with what it has.
-                    if (rounds >= (if (browsing) BROWSER_ROUNDS else MAX_ROUNDS)) requestLLMWithoutTools() else requestLLM()
+                append(keep = true) {
+                    results.forEach { (result, _) -> toolResult(result.toMessagePart()) }
+                    images.forEach { image ->
+                        part(MessagePart.Text("The screenshot: ${image.name}"))
+                        image(imageSource(image))
+                    }
                 }
+                response = llm.writeSession { if (enough()) requestLLMWithoutTools() else requestLLM() }
                 remember()
             }
             llm.readSession { prompt.messages }.filter { it !is Message.System }
@@ -313,10 +312,16 @@ class Harness(
         return agent.run(Turn(text, attachments, note, found))
     }
 
-    private fun ai.koog.prompt.dsl.RequestMessagePartsBuilder.userParts(turn: Turn) =
+    private fun RequestMessagePartsBuilder.userParts(turn: Turn) =
         userParts(turn.text, turn.attachments, turn.note, turn.found)
 
-    private fun ai.koog.prompt.dsl.RequestMessagePartsBuilder.userParts(
+    /** A message the owner sent while the turn ran, set apart from tool output and screenshots. */
+    private fun RequestMessagePartsBuilder.steeringParts(s: Steering) {
+        part(MessagePart.Text(STEERING))
+        userParts(s.text, s.attachments, found = s.found)
+    }
+
+    private fun RequestMessagePartsBuilder.userParts(
         text: String,
         attachments: List<AssistAttachment>,
         note: String = "",
@@ -381,6 +386,8 @@ class Harness(
     }
 
     companion object {
+        /** What goes ahead of a message the owner sent while the turn ran (steering). */
+        const val STEERING = "The owner adds, while you work:"
         /** Tool rounds in one turn before the model must answer. */
         const val MAX_ROUNDS = 12
         /** … and in a turn that uses the browser, which takes one action a round (Tools.isBrowser). */

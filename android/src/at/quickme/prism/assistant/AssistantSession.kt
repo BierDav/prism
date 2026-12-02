@@ -66,7 +66,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -113,10 +112,9 @@ class AssistantSession(
     private var history: List<Message> = if (resume) memory.history() else emptyList()
     /** What the owner did by hand on the cards since the last turn, for the next one. */
     private val notes = HandNotes()
-    /** Messages sent while a turn is running, drained at round boundaries or started as a follow-up turn. */
-    private val steering = ArrayDeque<Steering>()
     private var storing: Job? = null
-    private var turn: Job? = null
+    /** Its turns: one at a time; what is sent meanwhile steers it (Turns). */
+    private val turns = Turns(turnScope, Dispatchers.Main.immediate, { conversationId }, { running = it }, ::runTurn)
 
     init {
         hold(null)
@@ -181,8 +179,8 @@ class AssistantSession(
      * updated as it works. Runs in [turnScope] so it keeps going if the
      * overlay closes; suspending here waits for the turn to finish without
      * cancelling it when the caller's scope ends. If a turn is already
-     * running, the message is queued to steer it (or start a follow-up turn
-     * if the current one is ending) and this returns immediately.
+     * running, the message steers it (Turns), or starts the next turn if
+     * that one ends first; this returns once the turn that took it ended.
      * [background]: a met wait continues the conversation (Waiter), with no screen.
      */
     suspend fun send(text: String, attachments: List<AssistAttachment> = emptyList(), shown: String? = null, background: Boolean = false) =
@@ -193,43 +191,17 @@ class AssistantSession(
      * here does a turn carry one, so nothing typed, spoken or said by a tool
      * stands in for it.
      */
-    private suspend fun send(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?) {
-        val job = withContext(Dispatchers.Main.immediate) {
-            if (running) {
-                val found = if (shown == null) runCatching { PhoneIndex.found(app, text) }.getOrNull() else null
-                synchronized(steering) { steering.addLast(Steering(text, attachments, shown, found)) }
-                null
-            } else {
-                startTurn(text, attachments, shown, background, tap)
-            }
-        }
-        job?.join()
-    }
+    private suspend fun send(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?) =
+        // An action on a surface names nothing new; the owner's own words may.
+        turns.send(Steering(text, attachments, shown), background, tap) { if (shown == null) PhoneIndex.found(app, text) else null }
 
-    /** Starts a turn in [turnScope] so it outlives the overlay; must be called on the main thread when not [running]. */
-    private fun startTurn(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?): Job {
-        running = true
-        val job = turnScope.launch { runTurn(text, attachments, shown, background, tap) }
-        turn = job
-        return job
-    }
-
-    private fun drainSteering(): List<Steering> = synchronized(steering) {
-        if (steering.isEmpty()) emptyList() else steering.toList().also { steering.clear() }
-    }
-
-    private suspend fun runTurn(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?) {
+    private suspend fun runTurn(t: Turns.Turn) {
         // The conversation this turn belongs to: once it is deleted
         // ([dropDeleted]), nothing of the turn reaches the next one.
-        val mine = conversationId
+        val mine = t.conversation
+        val (text, attachments, shown, found) = t.message
         val timing = TurnTiming()
-        val model = try {
-            AssistantModel.forTurn(app)
-        } catch (e: CancellationException) {
-            running = false
-            turn = null
-            throw e
-        }
+        val model = AssistantModel.forTurn(app)
         if (model == null) {
             // No model set: the assistant doesn't run, and says why.
             Log.w(TAG, "assistant turn refused: no model set")
@@ -239,15 +211,11 @@ class AssistantSession(
                     .after(Event.Failed(Problems.NO_MODEL))
                 save()
             }
-            running = false
-            turn = null
             return
         }
         val note = notes.take()
-        val harness = harness(model, background, tap)
+        val harness = harness(model, t.background, t.tap)
         try {
-            // An action on a surface names nothing new; the owner's own words may.
-            val found = if (shown == null) runCatching { PhoneIndex.found(app, text) }.getOrNull() else null
             val result = harness.run(
                 history, text, attachments,
                 emit = { e -> timing.saw(e); withContext(Dispatchers.Main) { if (conversationId == mine) apply(e) } },
@@ -255,7 +223,7 @@ class AssistantSession(
                 note = note,
                 shown = shown,
                 found = found,
-                drain = ::drainSteering,
+                drain = t::drain,
             )
             if (conversationId == mine) history = result
         } catch (e: CancellationException) {
@@ -272,20 +240,13 @@ class AssistantSession(
             Log.w(TAG, "assistant turn failed (${e.javaClass.simpleName}): $problem")
             if (conversationId == mine) transcript = transcript.settled().after(Event.Failed(problem))
         } finally {
+            // What is still queued starts the next turn (Turns.ended), after this.
             timing.done()
-            running = false
-            turn = null
             if (conversationId == mine) {
                 save()
                 store(now = true)
             }
             harness.close()
-            // Anything still queued when the turn ends (a race with the end,
-            // a failure or a stop) starts a follow-up turn so nothing sent is lost.
-            val next = if (conversationId == mine) synchronized(steering) { steering.removeFirstOrNull() } else null
-            if (next != null) {
-                startTurn(next.text, next.attachments, next.shown, background = false, tap = null)
-            }
         }
     }
 
@@ -295,7 +256,7 @@ class AssistantSession(
      * still queued starts a follow-up turn so nothing sent is lost.
      */
     fun stop() {
-        turn?.cancel()
+        turns.stop()
     }
 
     /**
@@ -531,7 +492,7 @@ class AssistantSession(
     fun clear() {
         store(now = true)
         val old = conversationId
-        synchronized(steering) { steering.clear() }
+        turns.drop()
         transcript = Transcript()
         history = emptyList()
         notes.clear()
@@ -547,7 +508,7 @@ class AssistantSession(
         if (running) return
         store(now = true)
         val old = conversationId
-        synchronized(steering) { steering.clear() }
+        turns.drop()
         conversationId = s.id
         createdAt = s.createdAt
         activeAt = s.updatedAt.takeIf { it > 0 } ?: activeAt
@@ -580,9 +541,9 @@ class AssistantSession(
 
     /** This conversation was deleted: its turn stops and nothing of it is kept; a new one begins. */
     private fun dropDeleted() {
-        synchronized(steering) { steering.clear() }
+        turns.drop()
         storing?.cancel()
-        turn?.cancel()
+        turns.stop()
         val old = conversationId
         ChatLabeler.forget(app, old)
         transcript = Transcript()
