@@ -485,21 +485,29 @@ impl LeaderWork {
         }
     }
 
-    /// Works while the Kubernetes Lease `leading` channel is true.
+    /// Works while the Kubernetes Lease `leading` channel is
+    /// `Some(generation)`; stops at once when it turns `None` or changes
+    /// generation. Only while it leads does this worker write the apps'
+    /// usage snapshot (`PrismClient::set_usage_writer_generation`): one
+    /// writer, fenced by Lease generation.
     async fn run_while_lease_leading(
         self,
-        mut leading: watch::Receiver<bool>,
+        mut leading: watch::Receiver<Option<u64>>,
         idle: watch::Sender<bool>,
     ) {
         loop {
-            if leading.wait_for(|v| *v).await.is_err() {
+            if leading.wait_for(|l| l.is_some()).await.is_err() {
+                self.client.set_usage_writer_generation(None);
                 return;
             }
+            let generation = *leading.borrow();
+            self.client.set_usage_writer_generation(generation);
             idle.send_replace(false);
             tokio::select! {
                 _ = self.lead() => {}
-                _ = leading.wait_for(|v| !*v) => {}
+                _ = leading.wait_for(|l| *l != generation) => {}
             }
+            self.client.set_usage_writer_generation(None);
             idle.send_replace(true);
         }
     }
@@ -739,7 +747,7 @@ impl Leader {
         let leading_rx = match lease {
             Some(cfg) => {
                 let client = LeaseClient::new(cfg)?;
-                let (leading_tx, leading_rx) = watch::channel(false);
+                let (leading_tx, leading_rx) = watch::channel(None);
                 tasks.push(tokio::spawn(crate::lease::campaign_with_mesh_switch(
                     client,
                     Some(Arc::clone(&work.client)),
@@ -752,7 +760,7 @@ impl Leader {
             }
             None => {
                 eprintln!("prism-worker: not in a cluster; leading without a lease");
-                let (leading_tx, leading_rx) = watch::channel(false);
+                let (leading_tx, leading_rx) = watch::channel(None);
                 let mut stop_rx = stop_rx.clone();
                 let prism = Arc::clone(&work.client);
                 let identity = work.worker.clone();
@@ -762,20 +770,21 @@ impl Leader {
                     loop {
                         tokio::select! {
                             _ = async { let _ = stop_rx.wait_for(|s| *s).await; } => {
-                                leading_tx.send_replace(false);
+                                leading_tx.send_replace(None);
                                 break;
                             }
                             _ = ticker.tick() => {
                                 match prism.mesh_leader_state().await {
                                     Ok(state) if state.leader == rocky_prism::MESH_LEADER_LEASE => {
-                                        let want = state.epoch_acked();
+                                        // Outside a cluster there is no Lease: generation 1.
+                                        let want = state.epoch_acked().then_some(1);
                                         if *leading_tx.borrow() != want {
                                             leading_tx.send_replace(want);
                                         }
                                     }
                                     Ok(state) => {
-                                        if *leading_tx.borrow() {
-                                            leading_tx.send_replace(false);
+                                        if leading_tx.borrow().is_some() {
+                                            leading_tx.send_replace(None);
                                         }
                                         // Only a handoff away from the Lease is ours to ack.
                                         if !state.should_ack(rocky_prism::MESH_LEADER_LEASE) {
@@ -784,7 +793,7 @@ impl Leader {
                                         tokio::select! {
                                             _ = idle_rx.wait_for(|&is_idle| is_idle) => {}
                                             _ = stop_rx.wait_for(|s| *s) => {
-                                                leading_tx.send_replace(false);
+                                                leading_tx.send_replace(None);
                                                 break;
                                             }
                                         }
@@ -803,8 +812,8 @@ impl Leader {
                                         }
                                     }
                                     Err(_) => {
-                                        if *leading_tx.borrow() {
-                                            leading_tx.send_replace(false);
+                                        if leading_tx.borrow().is_some() {
+                                            leading_tx.send_replace(None);
                                         }
                                     }
                                 }
@@ -831,7 +840,7 @@ impl Leader {
         let mut health_stop = stop_rx.clone();
         tasks.push(tokio::spawn(async move {
             loop {
-                let is_leading = *health_leading.borrow_and_update();
+                let is_leading = health_leading.borrow_and_update().is_some();
                 candidate.send_replace(crate::mesh::Candidacy::from_leading(is_leading));
                 tokio::select! {
                     biased;

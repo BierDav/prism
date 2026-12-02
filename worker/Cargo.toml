@@ -21,7 +21,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 # Finds the host's NetBird address (getifaddrs).
 libc = "0.2"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rocky-prism = { path = "../rocky-prism" }
 rocky-sdk.workspace = true
 rocky-tcp.workspace = true

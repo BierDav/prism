@@ -153,6 +153,29 @@ pub fn target_addr(target: &str) -> Result<(String, SocketAddr), String> {
     ))
 }
 
+/// Prism's own ports on a dev host: Rocky (7411) and the host API (7412).
+pub const PRISM_PORTS: [u16; 2] = [7411, 7412];
+
+/// Refuses to publish Prism itself: its host API answers admin requests
+/// to loopback connections, and the forwarder connects over loopback, so
+/// publishing it would hand its admin routes to the internet. `ports` are
+/// the ports of the local API URLs the client uses, beside [`PRISM_PORTS`].
+pub fn refuse_prism_target(target: &str, ports: &[u16]) -> Result<(), String> {
+    let spec = target.trim_start_matches("http://").trim_end_matches('/');
+    let port = if spec.bytes().all(|b| b.is_ascii_digit()) {
+        spec.parse::<u16>().ok()
+    } else {
+        spec.rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+    };
+    match port {
+        Some(port) if PRISM_PORTS.contains(&port) || ports.contains(&port) => Err(format!(
+            "{target} is Prism's own API (port {port}); prism publish never publishes it"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// A DNS label from `raw` (the working directory's name by default).
 pub fn sanitize_name(raw: &str) -> String {
     let mut out = String::new();
@@ -392,6 +415,19 @@ pub fn classify(err: &str) -> Answer {
     }
 }
 
+/// Classifies a `POST /v1/publications` failure using its delivery outcome:
+/// creation is retried only after a pre-send connection failure or 429
+/// (`Delivery::NotSent`), never after a 5xx or post-send error where the
+/// publication may already have been created.
+fn classify_create(err: &crate::client::RequestError) -> Answer {
+    match err.delivery {
+        crate::client::Delivery::Uncertain => Answer::Refused(err.message.clone()),
+        crate::client::Delivery::NotSent | crate::client::Delivery::Refused => {
+            classify(&err.message)
+        }
+    }
+}
+
 /// Sleeps `d` in short steps; false when a signal came.
 fn pause(d: Duration) -> bool {
     let until = Instant::now() + d;
@@ -448,6 +484,10 @@ pub fn run(args: &[String], mut client: Client) -> i32 {
             return 2;
         }
     };
+    if let Err(err) = refuse_prism_target(&o.target, &client.local_ports()) {
+        eprintln!("prism: {err}");
+        return 2;
+    }
     catch_signals();
     // This loop does its own retrying, for as long as the process runs.
     client.retry = Vec::new();
@@ -528,7 +568,7 @@ pub fn run(args: &[String], mut client: Client) -> i32 {
                 "authenticated": o.authenticated, "forSeconds": o.for_seconds,
                 "resumes": resumes,
             });
-            match client.json("POST", "/v1/publications", Some(&body)) {
+            match client.json_with_outcome("POST", "/v1/publications", Some(&body)) {
                 Ok(p) => {
                     failures = 0;
                     if o.authenticated
@@ -559,7 +599,7 @@ pub fn run(args: &[String], mut client: Client) -> i32 {
                     ));
                     held = Some(h);
                 }
-                Err(err) => match classify(&err) {
+                Err(err) => match classify_create(&err) {
                     Answer::Refused(err) => return crate::fail(err),
                     Answer::Taken(_) if !resumes.is_empty() => {
                         // Stopped or ended meanwhile: a new one, with a new code.
@@ -579,7 +619,10 @@ pub fn run(args: &[String], mut client: Client) -> i32 {
                     }
                     Answer::Gone | Answer::Offline(_) => {
                         failures += 1;
-                        note.say(format!("Prism is unreachable ({err}); trying again"));
+                        note.say(format!(
+                            "Prism is unreachable ({}); trying again",
+                            err.message
+                        ));
                         if !pause(backoff(failures)) {
                             continue;
                         }
@@ -747,6 +790,26 @@ mod tests {
     }
 
     #[test]
+    fn prism_itself_is_never_published() {
+        for target in [
+            "7412",
+            "localhost:7412",
+            "127.0.0.1:7411",
+            "http://[::1]:7412/",
+            "100.64.0.7:7412",
+        ] {
+            assert!(refuse_prism_target(target, &[]).is_err(), "{target}");
+        }
+        assert!(
+            refuse_prism_target("17412", &[17412]).is_err(),
+            "the client's own local API"
+        );
+        for target in ["3000", "localhost:8080", "127.0.0.1:47000"] {
+            assert_eq!(refuse_prism_target(target, &[17412]), Ok(()), "{target}");
+        }
+    }
+
+    #[test]
     fn flags_and_target() {
         let o = parse_args(&args(&[
             "--name",
@@ -881,5 +944,69 @@ mod tests {
         ));
         assert_eq!(backoff(1), Duration::from_secs(2));
         assert_eq!(backoff(9), Duration::from_secs(30));
+
+        // Creation retries only after a pre-send connect failure or 429
+        // (Delivery::NotSent), never after a 5xx or post-send error
+        // (Delivery::Uncertain) where the publication may have committed.
+        let uncertain_503 = crate::client::RequestError {
+            message: "Prism answered 503; not sent again, it may have been taken".into(),
+            delivery: crate::client::Delivery::Uncertain,
+        };
+        assert_eq!(
+            classify_create(&uncertain_503),
+            Answer::Refused(uncertain_503.message.clone())
+        );
+        let rate_limited = crate::client::RequestError {
+            message: "Prism answered 429".into(),
+            delivery: crate::client::Delivery::NotSent,
+        };
+        assert!(matches!(classify_create(&rate_limited), Answer::Offline(_)));
+        let connect_failed = crate::client::RequestError {
+            message: "Post \"http://127.0.0.1:7412/v1/publications\": connection refused".into(),
+            delivery: crate::client::Delivery::NotSent,
+        };
+        assert!(matches!(
+            classify_create(&connect_failed),
+            Answer::Offline(_)
+        ));
+    }
+
+    #[test]
+    fn post_503_is_uncertain_and_429_is_not_sent() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        std::thread::spawn(move || {
+            for mut c in server.incoming().flatten() {
+                let n = hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf);
+                let status = if n == 0 {
+                    "503 Service Unavailable"
+                } else {
+                    "429 Too Many Requests"
+                };
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        let mut client = Client::new(&format!("http://{addr}"), "tok");
+        client.retry = vec![];
+        let err_503 = client
+            .json_with_outcome("POST", "/v1/publications", Some(&json!({"name": "demo"})))
+            .unwrap_err();
+        assert_eq!(err_503.delivery, crate::client::Delivery::Uncertain);
+        assert!(matches!(classify_create(&err_503), Answer::Refused(_)));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let err_429 = client
+            .json_with_outcome("POST", "/v1/publications", Some(&json!({"name": "demo"})))
+            .unwrap_err();
+        assert_eq!(err_429.delivery, crate::client::Delivery::NotSent);
+        assert!(matches!(classify_create(&err_429), Answer::Offline(_)));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }
