@@ -34,6 +34,7 @@ import ai.koog.prompt.executor.clients.openai.OpenAILLMClient
 import ai.koog.prompt.executor.clients.retry.RetryConfig
 import ai.koog.prompt.executor.clients.retry.RetryingLLMClient
 import ai.koog.prompt.executor.llms.MultiLLMPromptExecutor
+import ai.koog.prompt.executor.model.PromptExecutor
 import ai.koog.prompt.llm.LLMCapability
 import ai.koog.prompt.llm.LLMProvider
 import ai.koog.prompt.llm.LLModel
@@ -96,6 +97,14 @@ fun choiceParam(name: String, description: String, vararg choices: String) =
 fun intsParam(name: String, description: String) =
     ToolParameterDescriptor(name, description, ToolParameterType.List(ToolParameterType.Integer))
 
+/** A message sent while a turn is already running, drained at the next round boundary. */
+data class Steering(
+    val text: String,
+    val attachments: List<AssistAttachment> = emptyList(),
+    val shown: String? = null,
+    val found: String? = null,
+)
+
 class Harness(
     private val gateway: Gateway,
     private val tools: List<AssistantTool>,
@@ -103,6 +112,8 @@ class Harness(
     private val systemPrompt: () -> String,
     /** How attached and captured images go to the model (scaled down on the phone). */
     private val prepareImage: (AssistAttachment) -> AssistAttachment = { it },
+    /** Optional executor override for tests; null uses the gateway's OpenAI client. */
+    private val customExecutor: PromptExecutor? = null,
 ) : AutoCloseable {
     init {
         fleetHost = gateway.host
@@ -110,7 +121,7 @@ class Harness(
 
     // A 502 from the gateway now and then is retried (Koog's retrying client:
     // three tries, backing off from a second).
-    private val executor = MultiLLMPromptExecutor(
+    private val executor: PromptExecutor = customExecutor ?: MultiLLMPromptExecutor(
         RetryingLLMClient(
             OpenAILLMClient(
                 apiKey = gateway.apiKey,
@@ -162,6 +173,8 @@ class Harness(
         shown: String? = null,
         /** What the phone found for [text] (Lookup.framed: contacts, their Matrix chats, T3 agents), read ahead of it. */
         found: String? = null,
+        /** Messages queued while this turn runs, drained at each round boundary and before ending. */
+        drain: () -> List<Steering> = { emptyList() },
     ): List<Message> {
         emit(Event.Said(shown ?: text, attachments.map { it.name }))
         // The latest output of each tool call, by the tool that made it: tools
@@ -197,7 +210,22 @@ class Harness(
             while (true) {
                 getTextParts(response).joinToString("") { it.text }.takeIf { it.isNotBlank() }?.let { emit(Event.Answer(it)) }
                 val calls = getToolCalls(response)
-                if (calls.isEmpty()) break
+                if (calls.isEmpty()) {
+                    val steered = drain()
+                    if (steered.isEmpty()) break
+                    for (s in steered) emit(Event.Said(s.shown ?: s.text, s.attachments.map { it.name }))
+                    llm.writeSession {
+                        appendPrompt {
+                            user {
+                                for (s in steered) userParts(s.text, s.attachments, found = s.found)
+                            }
+                        }
+                    }
+                    remember()
+                    response = llm.writeSession { requestLLM() }
+                    remember()
+                    continue
+                }
                 if (calls.any { Tools.isBrowser(it.tool) }) browsing = true
                 val results = ArrayList<Pair<ai.koog.agents.core.environment.ReceivedToolResult, AssistAttachment?>>()
                 // The call that is running (its index), if one is.
@@ -243,6 +271,8 @@ class Harness(
                     throw e
                 }
                 val images = results.mapNotNull { it.second }.map(prepareImage)
+                val steered = drain()
+                for (s in steered) emit(Event.Said(s.shown ?: s.text, s.attachments.map { it.name }))
                 rounds++
                 llm.writeSession {
                     appendPrompt {
@@ -252,6 +282,7 @@ class Harness(
                                 part(MessagePart.Text("The screenshot: ${image.name}"))
                                 image(imageSource(image))
                             }
+                            for (s in steered) userParts(s.text, s.attachments, found = s.found)
                         }
                     }
                 }
@@ -282,11 +313,19 @@ class Harness(
         return agent.run(Turn(text, attachments, note, found))
     }
 
-    private fun ai.koog.prompt.dsl.RequestMessagePartsBuilder.userParts(turn: Turn) {
-        HandNotes.framed(turn.note)?.let { part(MessagePart.Text(it)) }
-        turn.found?.let { part(MessagePart.Text(it)) }
-        part(MessagePart.Text(turn.text.ifBlank { "(no text)" }))
-        for (a in turn.attachments) {
+    private fun ai.koog.prompt.dsl.RequestMessagePartsBuilder.userParts(turn: Turn) =
+        userParts(turn.text, turn.attachments, turn.note, turn.found)
+
+    private fun ai.koog.prompt.dsl.RequestMessagePartsBuilder.userParts(
+        text: String,
+        attachments: List<AssistAttachment>,
+        note: String = "",
+        found: String? = null,
+    ) {
+        HandNotes.framed(note)?.let { part(MessagePart.Text(it)) }
+        found?.let { part(MessagePart.Text(it)) }
+        part(MessagePart.Text(text.ifBlank { "(no text)" }))
+        for (a in attachments) {
             when {
                 a.isImage -> {
                     val image = prepareImage(a)

@@ -275,7 +275,7 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
             onText = { text = it },
             onSend = {
                 val request = text.trim()
-                if (shown != null && request.isNotEmpty() && !shown.running) {
+                if (shown != null && request.isNotEmpty()) {
                     text = ""
                     scope.launch { shown.send(request) }
                 }
@@ -769,7 +769,7 @@ internal fun HistoryChat(
                 if (composer != null) composer() else at.quickme.prism.AssistComposer(
                     text = text,
                     onText = onText,
-                    canSend = configured && canSend && !running,
+                    canSend = configured && canSend,
                     sending = running,
                     onSend = onSend,
                     onStop = onStop,
