@@ -116,7 +116,7 @@ Resilience
 | Model access during a cluster outage | Must last days, so token refresh has to work without the cluster. |
 | Sync during a cluster outage | Rocky as a mesh over NetBird between all devices is fine. |
 | Every dev host holds a full replica, including all T3 tokens | Acceptable. |
-| Tunnel types | Only `http`, `window` and `port`. Terminals, logs, files and device screens are already covered by T3 (its terminal, file viewer and device panel). |
+| Tunnel types | Only `http`, `desktop` (full-screen remote desktop over QUIC, as Cua does — no per-window tunnels) and `port`. Terminals, logs, files and device screens are already covered by T3 (its terminal, file viewer and device panel). |
 | Rocky coordinator voters | Stay in the cluster (revised). Prism no longer uses the coordinator, and every voter move so far reset the stores. Revisit only if a feature needs agreement between hosts. |
 | Model access during a multi-day outage | Claude and Codex must keep working. Recovery by hand with a bypass: the owner signs Claude Code and Codex in directly on a dev host, without any gateway (2026-12-01; replaces the local CLIProxy, which was built and drilled first). |
 | Quick-question target | At most 2.5 s from the end of speech to the first spoken word; a warm assistant may use at most 1% battery per hour. |
@@ -264,8 +264,8 @@ and, on david-server, holds the owner's device.
    VMs. Before the first Space runs, its builds and agents get filesystem
    and credential isolation (P8); how is decided in slice 4. Risk: path and
    toolchain drift between macOS and Linux.
-4. **Tunnels.** `publications` becomes `tunnels` with `kind` `http`, `window`
-   or `port`. Opening a suspended Space's `http` tunnel serves a holding page
+4. **Tunnels.** `publications` becomes `tunnels` with `kind` `http`, `desktop`
+   (full-screen remote desktop over QUIC, as Cua does) or `port`. Opening a suspended Space's `http` tunnel serves a holding page
    and writes a wake request to that Space's host. Terminals, logs, files and
    device screens stay with T3.
 5. **Resilience.** Every dev host runs `prism host`; the replicas form a mesh
@@ -673,7 +673,7 @@ chosen without one.
        forwarding, the webhook, the telemetry pass-through). Verified again
        after Argo CD has synced, and both names no longer resolve.
 4. **Spaces and `http` tunnels**, then PR preview links (stories 1-5).
-5. **macOS slots and `window` tunnels.**
+5. **macOS slots and `desktop` tunnels (full-screen remote desktop over QUIC).**
 
 ## Open questions for the council
 
