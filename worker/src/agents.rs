@@ -100,21 +100,11 @@ struct ThreadMeta {
     latest_run_id: String,
 }
 
-/// The tasks the owner can start directly (Go's `agentTasks`).
-const AGENT_TASKS: [&str; 5] = ["alert", "fix", "deploy", "retire", "do"];
-/// Tasks that work in the GitOps repository, never on a machine.
-const CLUSTER_ONLY_TASKS: [&str; 3] = ["alert", "deploy", "retire"];
 const MAX_REQUEST_CHARS: usize = 10_000;
 
-/// Go's `StartAgent` checks: a known task and a request of at most 10,000
-/// characters.
+/// A request says what the agent should do, in at most 10,000 characters.
+/// Its `task` is what the apps send ("do"); it no longer chooses anything.
 fn check_agent_request(req: &rocky_prism::AgentRequestRow) -> Result<(), String> {
-    if !AGENT_TASKS.contains(&req.task.as_str()) {
-        return Err(format!(
-            "Unknown task {:?}: use fix, do, alert, deploy or retire.",
-            req.task
-        ));
-    }
     let request = req.request_text.trim();
     if request.is_empty() {
         return Err("Say what the agent should do.".into());
@@ -125,16 +115,9 @@ fn check_agent_request(req: &rocky_prism::AgentRequestRow) -> Result<(), String>
     Ok(())
 }
 
-/// Go's agent title: "Fix: <request>", with the machine for a machine's agent.
-fn agent_title(task: &str, request: &str, target: &str) -> String {
-    let prefix = match task {
-        "alert" => "Add alert",
-        "retire" => "Retire",
-        "deploy" => "Deploy",
-        "do" => "Do",
-        _ => "Fix",
-    };
-    let mut title = format!("{prefix}: {request}");
+/// An agent's title: the request, with the machine for a machine's agent.
+fn agent_title(request: &str, target: &str) -> String {
+    let mut title = request.to_string();
     if target != CLUSTER_TARGET {
         title += &format!(" ({target})");
     }
@@ -190,21 +173,9 @@ pub async fn process_agent_request(
             .map_err(|e| e.to_string())?;
         return Ok(());
     }
-    let cluster_only = CLUSTER_ONLY_TASKS.contains(&req.task.as_str());
     let mut target_name = req.target.trim().trim_start_matches('@').to_lowercase();
     if target_name.is_empty() {
         target_name = CLUSTER_TARGET.to_string();
-    }
-    if cluster_only && !matches!(target_name.as_str(), CLUSTER_TARGET | AUTO_CHOICE) {
-        let err = format!(
-            "{} works on the cluster only. Use fix or do for a machine.",
-            req.task
-        );
-        client
-            .finish_agent_request(&req.request_id, worker, now, "", "", &err)
-            .await
-            .map_err(|e| e.to_string())?;
-        return Ok(());
     }
     let mut project_id = req.project_id.clone();
     if project_id == AUTO_CHOICE {
@@ -221,9 +192,7 @@ pub async fn process_agent_request(
         }
     }
     if target_name == AUTO_CHOICE {
-        target_name = if cluster_only {
-            CLUSTER_TARGET.to_string()
-        } else if let Some((host, _)) = host_project(&project_id) {
+        target_name = if let Some((host, _)) = host_project(&project_id) {
             if host.is_empty() {
                 CLUSTER_TARGET.into()
             } else {
@@ -233,11 +202,8 @@ pub async fn process_agent_request(
             pick_machine(client, cfg, secrets, now).await
         };
     }
-    let title = agent_title(&req.task, req.request_text.trim(), &target_name);
-    let prompt = format!(
-        "{LAUNCH_PROMPT_PREFIX}\nTask: {}\n\n{}",
-        req.task, req.request_text
-    );
+    let title = agent_title(req.request_text.trim(), &target_name);
+    let prompt = format!("{LAUNCH_PROMPT_PREFIX}\n\n{}", req.request_text);
     // A launch that names no model starts with the one the owner picked
     // in the apps (`PUT /v1/settings/model`, the `model` setting).
     let model_json = if req.model_json.is_empty() {
@@ -1025,7 +991,7 @@ mod tests {
         // A placement profile picked as the model launches in that profile.
         hub.launch_agent_thread(
             CLUSTER_TARGET,
-            "Do: x",
+            "x",
             "x",
             "k1",
             Some(json!({"instanceId": "placement", "model": "coding"})),
@@ -1040,19 +1006,12 @@ mod tests {
 
     #[test]
     fn agent_requests_are_checked_like_start_agent() {
-        assert!(check_agent_request(&req("fix", "the disk")).is_ok());
-        assert!(check_agent_request(&req("rm", "x")).is_err());
+        assert!(check_agent_request(&req("do", "the disk")).is_ok());
         assert!(check_agent_request(&req("do", "   ")).is_err());
         assert!(check_agent_request(&req("do", &"x".repeat(10_001))).is_err());
         assert!(check_agent_request(&req("do", &"x".repeat(10_000))).is_ok());
-        assert_eq!(
-            agent_title("alert", "disk full", CLUSTER_TARGET),
-            "Add alert: disk full"
-        );
-        assert_eq!(
-            agent_title("fix", "brew", "david-mb"),
-            "Fix: brew (david-mb)"
-        );
+        assert_eq!(agent_title("disk full", CLUSTER_TARGET), "disk full");
+        assert_eq!(agent_title("brew", "david-mb"), "brew (david-mb)");
     }
 
     /// T3's `t3_thread_read` (activity view) as it answers now: `null` for

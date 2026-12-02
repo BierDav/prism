@@ -8,7 +8,7 @@
 //! with its token ([`TraefikAccess`]).
 
 use crate::config::Config;
-use crate::host::{HealthAnswer, health_router};
+use crate::host::{HealthAnswer, host_health_router};
 use crate::http::AppState;
 use axum::{
     Json, Router,
@@ -128,6 +128,17 @@ impl TraefikAccess {
 
 /// The host's health, machine and device routes, and loopback admin API.
 pub fn host_router(state: AppState, answer: HealthAnswer, traefik: TraefikAccess) -> Router {
+    host_router_with_mesh(state, answer, traefik, None)
+}
+
+/// [`host_router`] whose `/health` answers the mesh election's view
+/// (`mesh_health`) when the host takes part in it.
+pub fn host_router_with_mesh(
+    state: AppState,
+    answer: HealthAnswer,
+    traefik: TraefikAccess,
+    mesh_health: Option<crate::mesh::Health>,
+) -> Router {
     let edge = Router::new()
         .route("/traefik", get(crate::publications::get_traefik))
         .with_state(state.clone())
@@ -137,7 +148,10 @@ pub fn host_router(state: AppState, answer: HealthAnswer, traefik: TraefikAccess
         .with_state(state.clone())
         .merge(crate::admin::internal_router(state))
         .route_layer(middleware::from_fn(loopback_only));
-    health_router(answer).merge(public).merge(edge).merge(admin)
+    host_health_router(answer, mesh_health)
+        .merge(public)
+        .merge(edge)
+        .merge(admin)
 }
 
 #[derive(Clone)]

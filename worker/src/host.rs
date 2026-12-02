@@ -1510,11 +1510,25 @@ pub struct HealthAnswer {
 /// The host's `/health`: answers who it is, and nothing else. It holds no
 /// reference to the replica or the request loop, so neither can hold it up.
 pub fn health_router(answer: HealthAnswer) -> axum::Router {
+    host_health_router(answer, None)
+}
+
+pub(crate) fn host_health_router(
+    answer: HealthAnswer,
+    mesh_health: Option<crate::mesh::Health>,
+) -> axum::Router {
+    use axum::response::IntoResponse;
     axum::Router::new().route(
         "/health",
         axum::routing::get(move || {
             let answer = answer.clone();
-            async move { axum::Json(answer) }
+            let health = mesh_health.clone();
+            async move {
+                match health {
+                    Some(health) => axum::Json(health.answer(answer.machine)).into_response(),
+                    None => axum::Json(answer).into_response(),
+                }
+            }
         }),
     )
 }
@@ -1595,7 +1609,7 @@ async fn reach_host(http: &reqwest::Client, host: &HostEntry) -> Reach {
 /// Whether a request failed because this machine has no route to the
 /// address (its network or NetBird is down, or NetBird no longer has a peer
 /// there), rather than at the host.
-fn no_route(err: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn no_route(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut source = Some(err);
     while let Some(e) = source {
         if let Some(io) = e.downcast_ref::<std::io::Error>() {
@@ -1623,7 +1637,7 @@ fn no_route(err: &(dyn std::error::Error + 'static)) -> bool {
 /// prober's network map no longer lists; without this, such a host would
 /// never be down and what it holds never taken back. A live host is still
 /// safe: the leader also needs Rocky to have heard nothing from it.
-fn judge_no_route(netbird: bool, route_up: bool, others_answered: bool) -> Probe {
+pub(crate) fn judge_no_route(netbird: bool, route_up: bool, others_answered: bool) -> Probe {
     if netbird && route_up && others_answered {
         Probe::Failed
     } else {
@@ -1644,7 +1658,7 @@ pub enum NetbirdRoute {
 }
 
 impl NetbirdRoute {
-    fn up(self) -> bool {
+    pub(crate) fn up(self) -> bool {
         match self {
             NetbirdRoute::Interface => netbird_addresses().0.is_some(),
             NetbirdRoute::Node => true,
@@ -1908,6 +1922,24 @@ pub async fn main() -> Result<(), Failure> {
              as running no requests, so the workers keep running this machine's"
         );
     }
+    let leader = Config::load_host()?.map(|mut cfg| {
+        if settings.t3.mcp_token.is_some() {
+            let own = cfg.machines.entry(settings.machine.clone()).or_default();
+            if own.has_t3() {
+                own.t3_url = settings.t3.origin.clone();
+                own.t3_token = "PRISM_HOST_T3_TOKEN".into();
+            }
+        }
+        let cfg = Arc::new(cfg);
+        let secrets = crate::auth::configured_secrets(&cfg, true);
+        let work = crate::leader::LeaderWork::for_host(
+            Arc::clone(&client),
+            cfg,
+            settings.machine.clone(),
+            secrets,
+        );
+        crate::leader::Leader::start(work)
+    });
     // The host API (P10 step 3) on /health's listeners, `/health` included.
     let (cfg, source) = crate::host_api::host_config(env)?;
     let apk_store = crate::android::ApkStore::from_env(env)?;
@@ -1950,12 +1982,14 @@ pub async fn main() -> Result<(), Failure> {
     let health_answer = HealthAnswer {
         machine: settings.machine.clone(),
     };
-    let api_router = crate::host_api::host_router(
+    let mesh_health = leader.as_ref().map(|leader| leader.health.clone());
+    let api_router = crate::host_api::host_router_with_mesh(
         state.with_eligibility(eligible),
         health_answer.clone(),
         traefik,
+        mesh_health.clone(),
     );
-    let wildcard_router = health_router(health_answer);
+    let wildcard_router = host_health_router(health_answer, mesh_health);
     let api =
         crate::host_api::serve_api(&settings.health_binds, api_router, wildcard_router).await?;
     let (stop_probe, probe_stop) = tokio::sync::watch::channel(false);
@@ -2006,6 +2040,9 @@ pub async fn main() -> Result<(), Failure> {
     if let Some(usage) = usage {
         usage.abort();
         let _ = usage.await;
+    }
+    if let Some(leader) = leader {
+        leader.shutdown().await;
     }
     if let Ok(client) = Arc::try_unwrap(client) {
         let _ = client.close().await;
@@ -4094,10 +4131,9 @@ mod tests {
     }
 
     /// Review 3, item 8: the idle mesh with its real tasks, in real time.
-    /// Pod 0 runs the leader's request and scan loops, reconciles with
-    /// Alertmanager and probes the hosts. david-mb and david-tp run the
-    /// host loops, including the T3 scans because their worker HTTP route is
-    /// down. david-ws answers its probes but its
+    /// Pod 0 runs the complete elected leader runtime and probes the hosts
+    /// with [`watch_hosts`]; david-mb and david-tp run `prism host`'s own tasks ([`run`]: requests, scans,
+    /// handover, registration, mesh). david-ws answers its probes but its
     /// replica never gets the request written for it an hour ago (Rocky
     /// partitioned it, say; here it runs no replica at all), so the request
     /// waits unacknowledged, the leader rightly leaves it (the host is
@@ -4211,14 +4247,18 @@ mod tests {
                     "/api/v2/alerts",
                     get({
                         let reconciles = Arc::clone(&reconciles);
-                        move || async move {
-                            reconciles.fetch_add(1, Ordering::Relaxed);
-                            Json(json!([]))
+                        move || {
+                            let reconciles = Arc::clone(&reconciles);
+                            async move {
+                                reconciles.fetch_add(1, Ordering::Relaxed);
+                                Json(json!([]))
+                            }
                         }
                     }),
                 ),
         )
         .await;
+        let worker_health = FakeHealth::start("prism-worker-0").await;
         let cfg = Arc::new(
             crate::config::Config::parse(
                 &serde_json::json!({
@@ -4236,28 +4276,38 @@ mod tests {
             "T3_ACCESS_TOKEN" => Some("t3-token".into()),
             _ => None,
         });
-        let leader = Arc::new(crate::leader::LeaderWork::new(
-            Arc::clone(&pod0),
-            cfg,
-            "prism-worker-0".into(),
-            secrets,
-        ));
-        let mut tasks = vec![
-            tokio::spawn({
-                let leader = Arc::clone(&leader);
-                async move { leader.lead_requests().await }
-            }),
-            tokio::spawn({
-                let leader = Arc::clone(&leader);
-                async move { leader.lead_scans().await }
-            }),
-            tokio::spawn(watch_hosts(
+        let leader = crate::leader::Leader::start_lease(
+            crate::leader::LeaderWork::new(
                 Arc::clone(&pod0),
-                String::new(),
-                NetbirdRoute::Node,
-                Arc::clone(&now),
-            )),
-        ];
+                Arc::clone(&cfg),
+                "prism-worker-0".into(),
+                Arc::clone(&secrets),
+            ),
+            None,
+        )
+        .expect("lease leader");
+        worker_health.publish(&leader);
+        let followers: Vec<_> = hosts
+            .iter()
+            .zip(healths.iter())
+            .zip(machines)
+            .map(|(((client, _), health), name)| {
+                let follower = crate::leader::Leader::start(crate::leader::LeaderWork::for_host(
+                    Arc::clone(client),
+                    Arc::clone(&cfg),
+                    name.into(),
+                    Arc::clone(&secrets),
+                ));
+                health.publish(&follower);
+                follower
+            })
+            .collect();
+        let mut tasks = vec![tokio::spawn(watch_hosts(
+            Arc::clone(&pod0),
+            String::new(),
+            NetbirdRoute::Node,
+            Arc::clone(&now),
+        ))];
         let mut stops = Vec::new();
         for work in works {
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -4530,8 +4580,13 @@ mod tests {
         for task in tasks {
             let _ = task.await;
         }
-        drop(leader);
-        drop((healths, ws_health, cluster));
+        assert!(leader.health.answer("prism-worker-0".into()).leading);
+        for follower in followers {
+            assert!(!follower.health.answer(String::new()).leading);
+            follower.shutdown().await;
+        }
+        leader.shutdown().await;
+        drop((healths, worker_health, ws_health, cluster));
         drop(hosts);
         a.close().await;
     }

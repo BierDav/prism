@@ -1,7 +1,7 @@
 use crate::approvals::register_t3_client_session;
 use crate::auth::verify_machine_token;
 use crate::config::Config;
-use crate::lease::Eligibility;
+use crate::health::Eligibility;
 use crate::rocky_route::{RockyRoute, rocky_upgrade};
 use axum::{
     Json, Router,
@@ -49,6 +49,7 @@ pub struct AppState {
     pub secrets: crate::t3::Secrets,
     /// Whether this worker's replica can serve (`/ready`); ready unless set.
     pub eligible: watch::Receiver<Eligibility>,
+    pub mesh_health: crate::mesh::Health,
     /// Where placement decisions are written, when configured.
     pub placement_log: Option<Arc<crate::placement_log::PlacementLog>>,
     /// Where placement reads the accounts' usage, when configured.
@@ -76,6 +77,7 @@ impl AppState {
             apk_store: crate::android::ApkStore::Local,
             secrets: Arc::new(crate::auth::secret),
             eligible: watch::channel(Eligibility::Ready).1,
+            mesh_health: Default::default(),
             placement_log: None,
             usage: None,
             metrics: None,
@@ -192,6 +194,16 @@ pub fn api_routes() -> Router<AppState> {
         .route(
             "/v1/notify",
             post(post_notify).layer(DefaultBodyLimit::max(MAX_NOTIFY_BODY_BYTES + 1)),
+        )
+        .route(
+            "/v1/contacts",
+            get(crate::contacts::list_contacts).post(crate::contacts::create_contact),
+        )
+        .route(
+            "/v1/contacts/{id}",
+            get(crate::contacts::get_contact)
+                .patch(crate::contacts::update_contact)
+                .delete(crate::contacts::delete_contact),
         )
         .route("/v1/t3/client-session", put(put_t3_client_session))
         .route("/v1/t3/device-session", put(put_t3_device_session))
@@ -344,6 +356,10 @@ pub fn admin_routes() -> Router<AppState> {
             get(crate::admin::get_rocky_link_requests),
         )
         .route(
+            "/v1/rocky/mesh-leader",
+            get(crate::admin::get_mesh_leader).put(crate::admin::put_mesh_leader),
+        )
+        .route(
             "/v1/rocky/approve-link",
             post(crate::admin::post_rocky_approve_link),
         )
@@ -353,8 +369,8 @@ pub fn admin_routes() -> Router<AppState> {
         )
 }
 
-async fn health() -> StatusCode {
-    StatusCode::OK
+async fn health(State(state): State<AppState>) -> Json<crate::mesh::Answer> {
+    Json(state.mesh_health.answer(state.node))
 }
 
 /// The readiness probe: an incomplete replica takes no traffic (webhooks,

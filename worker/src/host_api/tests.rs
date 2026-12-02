@@ -1,5 +1,6 @@
 use super::*;
 use crate::auth::{admin_token, machine_token};
+use crate::host::health_router;
 use crate::testutil::{FakeNtfy, FakeT3, serve};
 use axum::body::Body;
 use axum::http::Request as HttpRequest;
