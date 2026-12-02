@@ -18,6 +18,7 @@ pub mod health;
 pub mod host;
 pub mod host_api;
 pub mod http;
+pub mod launches;
 pub mod leader;
 pub mod lease;
 pub mod machines;

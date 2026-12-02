@@ -31,13 +31,15 @@ pub const ALERT_DISMISSED: &str = "dismissed";
 /// Alertmanager no longer had the alert (reconciliation).
 pub const ALERT_GONE: &str = "gone";
 
-/// What a device's claim on its own request starts with (`device:<name>`):
-/// it runs the request directly in T3 while the workers are unreachable, and
-/// no worker reclaims it as stale.
+/// What an older app's claim on its own request starts with
+/// (`device:<name>`): apps before P10 step 6 (round 3) ran their requests in
+/// T3 while the workers were unreachable. The leader takes such a claim over
+/// once it is a claim timeout old, as a worker's; devices no longer run
+/// requests.
 pub const DEVICE_CLAIM_PREFIX: &str = "device:";
 /// What a request addressed to a machine running `prism host` is written
-/// claimed with (`host:<machine>`): only that host runs it, and neither a
-/// worker nor a device ever reclaims it (`crate::hosts`).
+/// claimed with (`host:<machine>`): only that host runs it, and no worker
+/// reclaims it as stale (`crate::hosts`).
 pub const HOST_CLAIM_PREFIX: &str = "host:";
 
 pub const ACTION_FIX: &str = "fix";
@@ -1467,6 +1469,7 @@ impl PrismClient {
                 "The request ID is too long.".into(),
             ));
         }
+        let _guard = self.alerts_lock.lock().await;
         if !req.request_id.is_empty()
             && let Some(existing) = self.alert_action(&req.request_id).await?
         {
@@ -1478,6 +1481,11 @@ impl PrismClient {
             .ok_or(PrismError::NotFound)?;
         check_action(&row, &req.kind, &instruction)?;
 
+        let claim = self
+            .alert_action_host(&row, now)
+            .await?
+            .map(|h| crate::host_claim(&h.machine));
+        let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
         let req_id_in = req.request_id.clone();
         let req_alert = req.alert.clone();
         let req_kind = req.kind.clone();
@@ -1492,8 +1500,8 @@ impl PrismClient {
                     req_id_in
                 };
                 tx.execute(
-                    "INSERT INTO alert_actions (id, request_id, alert, kind, instruction, requested_by, requested_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    params![id, request_id.clone(), req_alert, req_kind, instruction, req_by, now],
+                    "INSERT INTO alert_actions (id, request_id, alert, kind, instruction, requested_by, requested_at, claimed_by, claimed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![id, request_id.clone(), req_alert, req_kind, instruction, req_by, now, claimed_by, claimed_at],
                 )
                 .await?;
                 Ok::<_, rocky_sdk::Error>(request_id)
@@ -1515,11 +1523,19 @@ impl PrismClient {
             .pop())
     }
 
+    pub async fn held_alert_actions(
+        &self,
+        claim: &str,
+    ) -> Result<Vec<AlertActionView>, PrismError> {
+        self.alert_actions_where("WHERE claimed_by = ? AND done_at IS NULL", params![claim])
+            .await
+    }
+
     /// Requests no worker finished: unclaimed, or claimed before
-    /// `stale_before` by a worker that never finished them. Oldest first. A
-    /// device's own claim (`DEVICE_CLAIM_PREFIX`) and a host's
-    /// (`HOST_CLAIM_PREFIX`) never go stale: the device may have run it
-    /// directly in T3 already, and the host runs it whenever it can.
+    /// `stale_before` by a worker (or an older app, `DEVICE_CLAIM_PREFIX`)
+    /// that never finished them. Oldest first. A host's claim
+    /// (`HOST_CLAIM_PREFIX`) never goes stale: the host runs it whenever it
+    /// can, and the leader releases it by its own rules.
     pub async fn claimable_alert_actions(
         &self,
         stale_before: i64,
@@ -1550,31 +1566,8 @@ impl PrismClient {
         now: i64,
         stale_before: i64,
     ) -> Result<bool, PrismError> {
-        let worker_owned = worker.to_owned();
-        let request_id_owned = request_id.to_owned();
-        self.db
-            .write(async move |tx| {
-                tx.execute(
-                    "UPDATE alert_actions SET claimed_by = ?, claimed_at = ? \
-                     WHERE request_id = ? AND done_at IS NULL \
-                     AND (claimed_by IS NULL OR claimed_by = ? \
-                     OR (claimed_at < ? AND claimed_by NOT LIKE 'device:%' AND claimed_by NOT LIKE 'host:%'))",
-                    params![
-                        worker_owned.clone(),
-                        now,
-                        request_id_owned,
-                        worker_owned,
-                        stale_before
-                    ],
-                )
-                .await
-            })
+        self.claim_request("alert_actions", request_id, worker, now, stale_before)
             .await
-            .map_err(storage_err)?;
-        Ok(self
-            .alert_action(request_id)
-            .await?
-            .is_some_and(|a| a.done_at.is_none() && a.claimed_by.as_deref() == Some(worker)))
     }
 
     /// Marks a request this worker claimed as done with its outcome.
@@ -1706,11 +1699,78 @@ impl PrismClient {
     /// row is the notification itself, kept in the replicated `settings`
     /// table as [`PENDING_PUSH_PREFIX`]`<key>`, so it reaches the leader
     /// whenever the host and the cluster sync, and survives restarts on
-    /// both sides. Written once per key.
+    /// both sides. Written once per key: a key already pending keeps its
+    /// row (and its first `time`), so a scan that makes the same push every
+    /// 30 s while the leader is away writes nothing after the first.
     pub async fn queue_push(&self, n: &Notification, now: i64) -> Result<(), PrismError> {
+        let key = format!("{PENDING_PUSH_PREFIX}{}", n.key);
+        if self.get_setting(&key).await?.is_some() {
+            return Ok(());
+        }
         let value = serde_json::to_string(n).map_err(storage_err)?;
-        self.set_setting(&format!("{PENDING_PUSH_PREFIX}{}", n.key), &value, now)
+        self.set_setting(&key, &value, now).await
+    }
+
+    /// Saves `agent` and leaves `n` for the leader's outbox
+    /// ([`PrismClient::queue_push`]) in one transaction: a crash can't save
+    /// the agent's reported run without its push, or the other way round.
+    /// The outbox loop (`prism_worker::push::Pusher::deliver_pending`) is
+    /// the one path that posts it, at least once: the row goes only with
+    /// the record of its post ([`PrismClient::settle_push`]).
+    pub async fn save_agent_with_push(
+        &self,
+        agent: &crate::AgentRow,
+        n: &Notification,
+        now: i64,
+    ) -> Result<(), PrismError> {
+        let _guard = self.alerts_lock.lock().await;
+        let pending = self.pending_push_row(n).await?;
+        let agent = agent.clone();
+        self.db
+            .write(async move |tx| {
+                crate::phase3::save_agent_tx(tx, &agent).await?;
+                if let Some((key, value)) = pending {
+                    set_setting_tx(tx, &key, &value, now).await?;
+                }
+                Ok::<_, rocky_sdk::Error>(())
+            })
             .await
+            .map_err(storage_err)
+    }
+
+    /// [`PrismClient::save_agent_with_push`] for a finished thread's row.
+    pub async fn save_thread_finish_with_push(
+        &self,
+        row: &crate::ThreadFinishRow,
+        n: &Notification,
+        now: i64,
+    ) -> Result<(), PrismError> {
+        let _guard = self.alerts_lock.lock().await;
+        let pending = self.pending_push_row(n).await?;
+        let row = row.clone();
+        self.db
+            .write(async move |tx| {
+                crate::presence::save_thread_finish_tx(tx, &row).await?;
+                if let Some((key, value)) = pending {
+                    set_setting_tx(tx, &key, &value, now).await?;
+                }
+                Ok::<_, rocky_sdk::Error>(())
+            })
+            .await
+            .map_err(storage_err)
+    }
+
+    /// The pending-push row to write for `n`: none when it is pending or
+    /// pushed already.
+    pub(crate) async fn pending_push_row(
+        &self,
+        n: &Notification,
+    ) -> Result<Option<(String, String)>, PrismError> {
+        let key = format!("{PENDING_PUSH_PREFIX}{}", n.key);
+        if self.get_setting(&key).await?.is_some() || self.pushed_keys().await?.contains(&n.key) {
+            return Ok(None);
+        }
+        Ok(Some((key, serde_json::to_string(n).map_err(storage_err)?)))
     }
 
     /// The pushes hosts left for the leader ([`PrismClient::queue_push`]),
@@ -1728,11 +1788,32 @@ impl PrismClient {
         Ok(out)
     }
 
-    /// Forgets a pending push once the leader posted it or found it stale.
-    pub async fn forget_pending_push(&self, key: &str) -> Result<(), PrismError> {
-        self.delete_setting(&format!("{PENDING_PUSH_PREFIX}{key}"))
+    /// The leader settled the pending push `key` (posted it, or dropped it):
+    /// its key is recorded ([`PrismClient::record_push`]) and its outbox row
+    /// goes, in one transaction, so a crash leaves both or neither: the row
+    /// stays until its push is settled.
+    pub async fn settle_push(&self, key: &str, now: i64) -> Result<(), PrismError> {
+        let key = key.to_owned();
+        let row = format!("{PENDING_PUSH_PREFIX}{key}");
+        self.db
+            .write(async move |tx| {
+                tx.execute(
+                    "DELETE FROM pushes WHERE at < ?",
+                    params![now - PUSH_KEEP_SECS],
+                )
+                .await?;
+                let id = tx.next_id("pushes").await?;
+                tx.execute(
+                    "INSERT INTO pushes (id, key, at) VALUES (?, ?, ?)",
+                    params![id, key, now],
+                )
+                .await?;
+                tx.execute("DELETE FROM settings WHERE key = ?", params![row])
+                    .await
+            })
             .await
-            .map(drop)
+            .map_err(storage_err)?;
+        Ok(())
     }
 
     /// Records that the leader posted (or dropped) the push `key`, and forgets
@@ -1809,6 +1890,27 @@ pub fn check_action(row: &AlertRow, kind: &str, instruction: &str) -> Result<(),
         ACTION_FIX => Ok(()),
         other => Err(PrismError::InvalidInput(unknown_action(other))),
     }
+}
+
+/// Replaces setting `key` inside a transaction.
+pub(crate) async fn set_setting_tx(
+    tx: &mut rocky_sdk::Transaction,
+    key: &str,
+    value: &str,
+    now: i64,
+) -> Result<(), rocky_sdk::Error> {
+    tx.execute(
+        "DELETE FROM settings WHERE key = ?",
+        params![key.to_string()],
+    )
+    .await?;
+    let id = tx.next_id("settings").await?;
+    tx.execute(
+        "INSERT INTO settings (id, key, value, updated_at) VALUES (?, ?, ?, ?)",
+        params![id, key.to_string(), value.to_string(), now],
+    )
+    .await
+    .map(drop)
 }
 
 #[cfg(test)]

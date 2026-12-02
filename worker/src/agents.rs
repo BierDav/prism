@@ -4,12 +4,13 @@
 //! catalog refresh.
 
 use crate::config::{CLUSTER_TARGET, Config};
+use crate::launches::{Prior, Ran, Retries, retry_key};
 use crate::magic::{AUTO_CHOICE, host_project, pick_machine, pick_project};
 use crate::push::Pusher;
-use crate::t3::{Secrets, T3Hub};
+use crate::t3::{Launch, LaunchError, Secrets, T3Hub};
 use rocky_prism::{
-    AGENT_STOP, AgentActivityRow, AgentRow, MachineRow, Notification, PrismClient, ProjectRow,
-    sha256_hex, truncate,
+    AGENT_STOP, AgentActivityRow, AgentRow, LaunchRecord, LaunchState, MachineRow, Notification,
+    PrismClient, ProjectRow, RequestTable, sha256_hex, truncate,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -126,7 +127,10 @@ fn agent_title(request: &str, target: &str) -> String {
     truncate(&title, 200)
 }
 
-/// Claims and launches pending `agent_requests` rows.
+/// Claims and launches pending `agent_requests` rows. A request whose
+/// launch waits (`crate::launches::Prior::Wait`, an unknown outcome) stays
+/// claimed and is tried again after `retries`' backoff, with no write; one
+/// waiting for the owner's answer is not even read again until it comes.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_agent_requests(
     client: &PrismClient,
@@ -137,26 +141,188 @@ pub async fn run_agent_requests(
     worker: &str,
     now: i64,
     claim_timeout: i64,
+    retries: &Retries,
 ) -> Result<(), String> {
-    let items = client
+    let mut items = client
         .claimable_agent_requests(now - claim_timeout)
         .await
         .map_err(|e| e.to_string())?;
+    // Its own claims that wait (a launch record, or a wait in `retries`),
+    // before their claim goes stale: `retries` paces them.
+    for own in client
+        .held_agent_requests(worker)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        if !items.iter().any(|r| r.request_id == own.request_id)
+            && (retries.waiting(&retry_key(RequestTable::AgentRequests, &own.request_id))
+                || client
+                    .launch_record(RequestTable::AgentRequests, &own.request_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_some())
+        {
+            items.push(own);
+        }
+    }
+    // A leader that hasn't probed every host yet leaves unclaimed requests
+    // alone ([`rocky_prism::PrismClient::hosts_unjudged`]).
+    let unjudged = client.hosts_unjudged().await.map_err(|e| e.to_string())?;
     for req in items {
-        if !client
-            .claim_agent_request(&req.request_id, worker, now, now - claim_timeout)
+        if unjudged && req.claimed_by.is_none() {
+            continue;
+        }
+        let key = retry_key(RequestTable::AgentRequests, &req.request_id);
+        if !retries.due(&key, now) {
+            continue;
+        }
+        let record = client
+            .launch_record(RequestTable::AgentRequests, &req.request_id)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        if record
+            .as_ref()
+            .is_some_and(|r| r.state == LaunchState::Uncertain)
         {
             continue;
         }
-        process_agent_request(client, cfg, t3, pusher, secrets, worker, now, &req).await?;
+        // An older app's stale claim: the owner decides, recorded before it
+        // is claimed ([`crate::launches::hold_for_owner`]).
+        if record.is_none()
+            && let Some(device) = crate::launches::device_claim(req.claimed_by.as_deref())
+        {
+            let held = LaunchRecord {
+                table: "agent_requests".into(),
+                request_id: req.request_id.clone(),
+                runner: worker.to_string(),
+                title: agent_title(req.request_text.trim(), CLUSTER_TARGET),
+                started_at: now,
+                attempt: 1,
+                key: crate::t3::agent_request_key(&req.requested_by, &req.request_id),
+                ..LaunchRecord::default()
+            };
+            let why = crate::launches::hold_for_owner(client, &held, device, now).await;
+            eprintln!(
+                "prism-worker: agent request {} waits: {why}",
+                req.request_id
+            );
+            retries.wait(&key, now);
+            continue;
+        }
+        // Its own claim, kept while it waited: no new claim to write.
+        let own = (record.is_some() || retries.waiting(&key))
+            && req.claimed_by.as_deref() == Some(worker);
+        if !own
+            && !client
+                .claim_agent_request(&req.request_id, worker, now, now - claim_timeout)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            continue;
+        }
+        match process_agent_request(client, cfg, t3, pusher, secrets, worker, now, &req).await? {
+            Ran::Done => retries.done(&key),
+            Ran::Waiting(why) => {
+                eprintln!(
+                    "prism-worker: agent request {} waits: {why}",
+                    req.request_id
+                );
+                retries.wait(&key, now);
+            }
+        }
     }
     Ok(())
 }
 
-/// Launches one claimed `agent_requests` row and finishes it: the leader's,
-/// and a device's own when the workers are unreachable (`crate::direct`).
+/// The agent row of a launch, as its runner records it.
+#[allow(clippy::too_many_arguments)]
+fn launched_agent(
+    req: &rocky_prism::AgentRequestRow,
+    launch: &Launch,
+    title: &str,
+    target: &str,
+    t3_client: &str,
+    environment_id: &str,
+    host: &str,
+    now: i64,
+) -> AgentRow {
+    AgentRow {
+        thread_id: launch.thread_id.clone(),
+        kind: req.task.clone(),
+        title: title.to_string(),
+        alert_id: 0,
+        target: target.to_string(),
+        client: t3_client.to_string(),
+        environment_id: environment_id.to_string(),
+        host: host.to_string(),
+        link: launch.link.clone(),
+        request_text: req.request_text.clone(),
+        state: "active".into(),
+        run_status: "running".into(),
+        question_pending: false,
+        last_message: String::new(),
+        requested_by: req.requested_by.clone(),
+        created_at: now,
+        updated_at: now,
+        next_check: now + ACTIVE_POLL_SECS,
+        reported_run: String::new(),
+        terminal_run: String::new(),
+        terminal_seen: 0,
+    }
+}
+
+/// Saves the launched agent (unless it is there already), finishes the
+/// request with its thread and posts "Agent started".
+async fn finish_launched(
+    client: &PrismClient,
+    pusher: &Pusher,
+    worker: &str,
+    now: i64,
+    req: &rocky_prism::AgentRequestRow,
+    agent: AgentRow,
+) -> Result<Ran, String> {
+    if client
+        .get_agent(&agent.thread_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        client.save_agent(&agent).await.map_err(|e| e.to_string())?;
+    }
+    client
+        .finish_agent_request(
+            &req.request_id,
+            worker,
+            now,
+            &agent.thread_id,
+            &agent.link,
+            "",
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let n = Notification {
+        kind: "agent.started".into(),
+        key: format!("agent.started:{}", agent.thread_id),
+        time: now,
+        title: format!("Agent started: {}", agent.title),
+        agent_id: agent.thread_id.clone(),
+        host: agent.host.clone(),
+        environment_id: agent.environment_id.clone(),
+        thread_id: agent.thread_id.clone(),
+        ..Notification::default()
+    };
+    let _ = pusher.deliver(client, &[n], now).await;
+    Ok(Ran::Done)
+}
+
+/// Launches one claimed `agent_requests` row and finishes it: the
+/// leader's and a host's. Its launch record comes first
+/// (`crate::launches::prior`): a launch that is known is reused, one whose
+/// outcome is unknown is looked for and, when it isn't found, left to the
+/// owner; it never launches a request again unasked, and every further
+/// attempt goes out on the recorded route with the recorded project and
+/// arguments. Only one runner of this process launches a request at a time
+/// ([`PrismClient::launch_guard`]). [`Ran::Waiting`] leaves it pending.
 #[allow(clippy::too_many_arguments)]
 pub async fn process_agent_request(
     client: &PrismClient,
@@ -167,44 +333,172 @@ pub async fn process_agent_request(
     worker: &str,
     now: i64,
     req: &rocky_prism::AgentRequestRow,
-) -> Result<(), String> {
-    if let Err(err) = check_agent_request(req) {
-        client
-            .finish_agent_request(&req.request_id, worker, now, "", "", &err)
-            .await
-            .map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    let mut target_name = req.target.trim().trim_start_matches('@').to_lowercase();
-    if target_name.is_empty() {
-        target_name = CLUSTER_TARGET.to_string();
-    }
-    let mut project_id = req.project_id.clone();
-    if project_id == AUTO_CHOICE {
-        let catalog = client.list_projects().await.map_err(|e| e.to_string())?;
-        match pick_project(cfg, secrets, &catalog, &req.request_text).await {
-            Ok(picked) => project_id = picked,
-            Err(err) => {
-                client
-                    .finish_agent_request(&req.request_id, worker, now, "", "", &err)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                return Ok(());
+) -> Result<Ran, String> {
+    let Some(_launching) = client.launch_guard(RequestTable::AgentRequests, &req.request_id) else {
+        return Ok(Ran::Waiting(
+            "another runner of this process launches it".into(),
+        ));
+    };
+    let finished = |launch: Launch, r: LaunchRecord| async move {
+        let agent = launched_agent(
+            req,
+            &launch,
+            &r.title,
+            &r.machine,
+            &r.client,
+            &r.environment_id,
+            &r.host,
+            now,
+        );
+        finish_launched(client, pusher, worker, now, req, agent).await
+    };
+    let outcome = match crate::launches::prior(
+        client,
+        t3,
+        RequestTable::AgentRequests,
+        &req.request_id,
+        now,
+    )
+    .await?
+    {
+        Prior::Wait(why) => return Ok(Ran::Waiting(why)),
+        Prior::Abandoned(record) => {
+            client
+                .finish_agent_request(
+                    &req.request_id,
+                    worker,
+                    now,
+                    "",
+                    "",
+                    &crate::launches::declined_error(&record),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(Ran::Done);
+        }
+        Prior::Launched(launch, r) => return finished(launch, r).await,
+        // A record round 2 of P10 step 6 wrote keeps no launch arguments:
+        // planned again for its machine and project, then sent as its next
+        // attempt.
+        // One recorded for an older app's claim names no route either
+        // ([`crate::launches::hold_for_owner`]): the request picks it now.
+        Prior::Again(record) if record.args.is_null() => {
+            let (machine, project_id) = if record.machine.is_empty() {
+                match select_target(client, cfg, secrets, worker, now, req).await? {
+                    Some(picked) => picked,
+                    None => return Ok(Ran::Done),
+                }
+            } else {
+                (record.machine.clone(), record.project_id.clone())
+            };
+            match plan_first(t3, client, worker, now, req, &machine, &project_id).await {
+                Ok(planned) => {
+                    let from = crate::launches::again_with(&record, planned);
+                    crate::launches::launch_again_from(client, t3, &record, &from, worker, now)
+                        .await
+                }
+                Err(err) => Err(err),
             }
         }
-    }
-    if target_name == AUTO_CHOICE {
-        target_name = if let Some((host, _)) = host_project(&project_id) {
-            if host.is_empty() {
-                CLUSTER_TARGET.into()
-            } else {
-                host.into()
+        Prior::Again(record) => {
+            crate::launches::launch_again(client, t3, &record, worker, now).await
+        }
+        Prior::Fresh => {
+            let Some((target_name, project_id)) =
+                select_target(client, cfg, secrets, worker, now, req).await?
+            else {
+                return Ok(Ran::Done);
+            };
+            if req.claimed_by.is_none() && !rocky_prism::held_elsewhere(worker) {
+                let machine = if target_name == CLUSTER_TARGET {
+                    &cfg.cluster_machine
+                } else {
+                    &target_name
+                };
+                if let Some(host) = client
+                    .host_for_target(machine)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    && client.host_runs_launches(&host, now)
+                {
+                    client
+                        .handoff_agent_selection(
+                            &req.request_id,
+                            worker,
+                            &host.machine,
+                            &target_name,
+                            &project_id,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    return Ok(Ran::Done);
+                }
             }
-        } else {
-            pick_machine(client, cfg, secrets, now).await
-        };
+            launch_first(client, t3, worker, now, req, &target_name, &project_id).await
+        }
+    };
+    match outcome {
+        Ok((launch, r)) => finished(launch, r).await,
+        Err(LaunchError::Failed(err)) => {
+            eprintln!(
+                "prism-worker: agent launch {} failed: {err}",
+                req.request_id
+            );
+            client
+                .finish_agent_request(&req.request_id, worker, now, "", "", &err.for_owner())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(Ran::Done)
+        }
+        Err(err @ (LaunchError::Unknown(_) | LaunchError::Pending(_))) => {
+            Ok(Ran::Waiting(err.to_string()))
+        }
     }
-    let title = agent_title(req.request_text.trim(), &target_name);
+}
+
+/// Resolves a new request's launch once ([`T3Hub::plan_agent`]) and sends
+/// its first attempt, recorded. Without a record, a runner that kept none
+/// (an older binary) may have launched it: that thread is looked for first.
+/// An older app's stale claim (`device:<name>`) launched without the
+/// marker it is looked for by: then the owner decides
+/// ([`crate::launches::ask_before_launch`]).
+async fn launch_first(
+    client: &PrismClient,
+    t3: &T3Hub,
+    worker: &str,
+    now: i64,
+    req: &rocky_prism::AgentRequestRow,
+    target_name: &str,
+    project_id: &str,
+) -> Result<(Launch, LaunchRecord), LaunchError> {
+    let first = plan_first(t3, client, worker, now, req, target_name, project_id).await?;
+    if let Some(since) = crate::t3::retry_since(
+        req.requested_at,
+        req.claimed_by.as_deref(),
+        req.claimed_at,
+        worker,
+        now,
+    ) && let Some(launch) = t3.find_earlier(&first, since).await?
+    {
+        return Ok((launch, first));
+    }
+    if let Some(device) = crate::launches::device_claim(req.claimed_by.as_deref()) {
+        return Err(crate::launches::ask_before_launch(client, &first, device, now).await);
+    }
+    t3.launch_recorded(client, None, first, now).await
+}
+
+/// A request's first attempt, planned ([`T3Hub::plan_agent`]), not sent.
+async fn plan_first(
+    t3: &T3Hub,
+    client: &PrismClient,
+    worker: &str,
+    now: i64,
+    req: &rocky_prism::AgentRequestRow,
+    target_name: &str,
+    project_id: &str,
+) -> Result<LaunchRecord, LaunchError> {
+    let title = agent_title(req.request_text.trim(), target_name);
     let prompt = format!("{LAUNCH_PROMPT_PREFIX}\n\n{}", req.request_text);
     // A launch that names no model starts with the one the owner picked
     // in the apps (`PUT /v1/settings/model`, the `model` setting).
@@ -232,82 +526,61 @@ pub async fn process_agent_request(
             }
             m
         });
-    let client_req_id = format!(
-        "prism:agent:{}",
-        sha256_hex(&format!("{}:{}", req.requested_by, req.request_id))
-    );
-    match t3
-        .launch_agent_thread(
-            &target_name,
-            &title,
-            &prompt,
-            &client_req_id,
-            model,
-            &project_id,
-        )
-        .await
-    {
-        Ok((launch, target)) => {
-            let agent = AgentRow {
-                thread_id: launch.thread_id.clone(),
-                kind: req.task.clone(),
-                title: title.clone(),
-                alert_id: 0,
-                target: target.name.clone(),
-                client: target.client.clone(),
-                environment_id: target.environment_id.clone(),
-                host: target.host.clone(),
-                link: launch.link.clone(),
-                request_text: req.request_text.clone(),
-                state: "active".into(),
-                run_status: "running".into(),
-                question_pending: false,
-                last_message: String::new(),
-                requested_by: req.requested_by.clone(),
-                created_at: now,
-                updated_at: now,
-                next_check: now + ACTIVE_POLL_SECS,
-                reported_run: String::new(),
-                terminal_run: String::new(),
-                terminal_seen: 0,
-            };
-            client.save_agent(&agent).await.map_err(|e| e.to_string())?;
-            client
-                .finish_agent_request(
-                    &req.request_id,
-                    worker,
-                    now,
-                    &launch.thread_id,
-                    &launch.link,
-                    "",
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            let n = Notification {
-                kind: "agent.started".into(),
-                key: format!("agent.started:{}", launch.thread_id),
-                time: now,
-                title: format!("Agent started: {title}"),
-                agent_id: launch.thread_id.clone(),
-                host: target.host.clone(),
-                environment_id: target.environment_id.clone(),
-                thread_id: launch.thread_id.clone(),
-                ..Notification::default()
-            };
-            let _ = pusher.deliver(client, &[n], now).await;
-        }
-        Err(err) => {
-            eprintln!(
-                "prism-worker: agent launch {} on {target_name} failed: {err}",
-                req.request_id
-            );
-            client
-                .finish_agent_request(&req.request_id, worker, now, "", "", &err.for_owner())
-                .await
-                .map_err(|e| e.to_string())?;
+    let key = crate::t3::agent_request_key(&req.requested_by, &req.request_id);
+    let mut first = t3
+        .plan_agent(target_name, &title, &prompt, &key, model, project_id)
+        .await?;
+    first.table = "agent_requests".into();
+    first.request_id = req.request_id.clone();
+    first.runner = worker.to_string();
+    first.started_at = now;
+    Ok(first)
+}
+
+/// A new request's machine and project: checked, with `auto` picked (the
+/// workers' text generation). None when it ended with an error.
+async fn select_target(
+    client: &PrismClient,
+    cfg: &Config,
+    secrets: &Secrets,
+    worker: &str,
+    now: i64,
+    req: &rocky_prism::AgentRequestRow,
+) -> Result<Option<(String, String)>, String> {
+    let fail = |err: String| async move {
+        client
+            .finish_agent_request(&req.request_id, worker, now, "", "", &err)
+            .await
+            .map_err(|e| e.to_string())
+            .map(|()| None)
+    };
+    if let Err(err) = check_agent_request(req) {
+        return fail(err).await;
+    }
+    let mut target_name = req.target.trim().trim_start_matches('@').to_lowercase();
+    if target_name.is_empty() {
+        target_name = CLUSTER_TARGET.to_string();
+    }
+    let mut project_id = req.project_id.clone();
+    if project_id == AUTO_CHOICE {
+        let catalog = client.list_projects().await.map_err(|e| e.to_string())?;
+        match pick_project(cfg, secrets, &catalog, &req.request_text).await {
+            Ok(picked) => project_id = picked,
+            Err(err) => return fail(err).await,
         }
     }
-    Ok(())
+    if target_name == AUTO_CHOICE {
+        target_name = if let Some((host, _)) = host_project(&project_id) {
+            if host.is_empty() {
+                CLUSTER_TARGET.into()
+            } else {
+                host.into()
+            }
+        } else {
+            pick_machine(client, cfg, secrets, now).await
+        };
+    }
+    Ok(Some((target_name, project_id)))
 }
 
 /// Claims and sends pending `agent_messages` follow-ups.
@@ -377,9 +650,10 @@ async fn send_one_message(
         "prism:message:{}",
         sha256_hex(&format!("{}:{}", req.requested_by, req.request_id))
     );
+    let (source, via) = t3.thread_route(&agent.host, &agent.client, &agent.environment_id);
     t3.call(
-        &agent.client,
-        &agent.environment_id,
+        source,
+        via,
         "t3_thread_send",
         json!({
             "threadId": agent.thread_id,
@@ -421,9 +695,10 @@ async fn stop_agent(
         "prism:stop:{}",
         sha256_hex(&format!("{}:{}", req.requested_by, req.request_id))
     );
+    let (source, via) = t3.thread_route(&agent.host, &agent.client, &agent.environment_id);
     t3.call(
-        &agent.client,
-        &agent.environment_id,
+        source,
+        via,
         "t3_thread_interrupt",
         json!({
             "threadId": agent.thread_id,
@@ -436,9 +711,10 @@ async fn stop_agent(
     Ok(())
 }
 
-/// Per-process scheduling and backoff state for [`watch_agents`] /
-/// [`watch_agents_on`]. Kept in memory so polling and retries do not rewrite
-/// replicated `agents` rows.
+/// Watches due agents, refreshes `agent_activity`, and records
+/// `agent.finished` in the outbox. Scheduling and backoff are kept in this
+/// process's memory, so polling and retries do not rewrite replicated
+/// `agents` rows: only changes to an agent go into Rocky.
 #[derive(Debug, Default)]
 pub struct AgentWatchState {
     entries: std::sync::Mutex<BTreeMap<String, WatchEntry>>,
@@ -470,107 +746,93 @@ fn failure_backoff_secs(failures: u32) -> i64 {
     (ACTIVE_POLL_SECS.saturating_mul(1_i64 << shift)).min(MAX_FAILURE_BACKOFF_SECS)
 }
 
-/// Watches due agents, refreshes `agent_activity`, and pushes `agent.finished`.
-pub async fn watch_agents(
-    client: &PrismClient,
-    t3: &T3Hub,
-    pusher: &Pusher,
-    state: &AgentWatchState,
-    now: i64,
-) -> Result<(), String> {
-    watch_agents_where(client, t3, pusher, state, now, |_| true).await
-}
-
-/// [`watch_agents`] for the agents whose T3 is `machine` only: what a
-/// `prism host` watches while the cluster is away. Another machine's
-/// agents are left alone (it can't reach them, and writing their next check
-/// would only race the machine that can).
-pub async fn watch_agents_on(
-    client: &PrismClient,
-    t3: &T3Hub,
-    pusher: &Pusher,
-    state: &AgentWatchState,
-    now: i64,
-    machine: &str,
-) -> Result<(), String> {
-    watch_agents_where(client, t3, pusher, state, now, |a| a.client == machine).await
-}
-
-async fn watch_agents_where(
-    client: &PrismClient,
-    t3: &T3Hub,
-    pusher: &Pusher,
-    state: &AgentWatchState,
-    now: i64,
-    keep: impl Fn(&AgentRow) -> bool,
-) -> Result<(), String> {
-    let agents = client.due_agents(now).await.map_err(|e| e.to_string())?;
-    // Forget agents that are done or gone, so the map holds only the agents
-    // still watched.
-    {
-        let live: std::collections::BTreeSet<&str> =
-            agents.iter().map(|a| a.thread_id.as_str()).collect();
-        state
-            .entries
-            .lock()
-            .expect("agent watch state")
-            .retain(|id, _| live.contains(id.as_str()));
-    }
-    for mut agent in agents.into_iter().filter(|a| keep(a)) {
-        let mut entry = {
-            let map = state.entries.lock().expect("agent watch state");
-            map.get(&agent.thread_id)
-                .cloned()
-                .unwrap_or_else(|| WatchEntry {
+impl AgentWatchState {
+    /// Checks the due agents `keep` picks: a host the agents of its own T3,
+    /// the leader the rest.
+    pub(crate) async fn scan(
+        &self,
+        client: &PrismClient,
+        t3: &T3Hub,
+        now: i64,
+        keep: impl Fn(&AgentRow) -> bool,
+    ) -> Result<(), String> {
+        let state = self;
+        let agents = client.due_agents(now).await.map_err(|e| e.to_string())?;
+        // Forget agents that are done or gone, so the map holds only the agents
+        // still watched.
+        {
+            let live: std::collections::BTreeSet<&str> =
+                agents.iter().map(|a| a.thread_id.as_str()).collect();
+            state
+                .entries
+                .lock()
+                .expect("agent watch state")
+                .retain(|id, _| live.contains(id.as_str()));
+        }
+        for mut agent in agents.into_iter().filter(|a| keep(a)) {
+            let mut entry = {
+                let map = state.entries.lock().expect("agent watch state");
+                map.get(&agent.thread_id)
+                    .cloned()
+                    .unwrap_or_else(|| WatchEntry {
+                        terminal_run: agent.terminal_run.clone(),
+                        terminal_seen: agent.terminal_seen,
+                        last_updated_at: agent.updated_at,
+                        ..WatchEntry::default()
+                    })
+            };
+            // If another writer (e.g. a follow-up message) updated the agent row,
+            // reset our local schedule so we check it immediately.
+            if entry.last_updated_at != agent.updated_at {
+                entry = WatchEntry {
                     terminal_run: agent.terminal_run.clone(),
                     terminal_seen: agent.terminal_seen,
                     last_updated_at: agent.updated_at,
                     ..WatchEntry::default()
-                })
-        };
-        // If another writer (e.g. a follow-up message) updated the agent row,
-        // reset our local schedule so we check it immediately.
-        if entry.last_updated_at != agent.updated_at {
-            entry = WatchEntry {
-                terminal_run: agent.terminal_run.clone(),
-                terminal_seen: agent.terminal_seen,
-                last_updated_at: agent.updated_at,
-                ..WatchEntry::default()
-            };
-        }
-        if entry.next_check > now {
-            continue;
-        }
-        match check_agent(client, t3, pusher, &mut agent, &mut entry, now).await {
-            Ok(()) => {
-                entry.failures = 0;
-                entry.last_updated_at = agent.updated_at;
-                let mut map = state.entries.lock().expect("agent watch state");
-                if agent.state == "done" {
-                    map.remove(&agent.thread_id);
-                } else {
-                    map.insert(agent.thread_id.clone(), entry);
+                };
+            }
+            if entry.next_check > now {
+                continue;
+            }
+            match check_agent(client, t3, &mut agent, &mut entry, now).await {
+                Ok(()) => {
+                    entry.failures = 0;
+                    entry.last_updated_at = agent.updated_at;
+                    let mut map = state.entries.lock().expect("agent watch state");
+                    if agent.state == "done" {
+                        map.remove(&agent.thread_id);
+                    } else {
+                        map.insert(agent.thread_id.clone(), entry);
+                    }
+                }
+                Err(err) => {
+                    // An unreachable T3 (a laptop asleep overnight) is retried
+                    // with backoff held in memory; the agent row is not touched.
+                    entry.failures = entry.failures.saturating_add(1);
+                    let backoff = failure_backoff_secs(entry.failures);
+                    eprintln!(
+                        "prism-worker: agent watcher failed for {} (retry in {backoff}s): {err}",
+                        agent.thread_id
+                    );
+                    entry.next_check = now + backoff;
+                    state
+                        .entries
+                        .lock()
+                        .expect("agent watch state")
+                        .insert(agent.thread_id.clone(), entry);
                 }
             }
-            Err(err) => {
-                // An unreachable T3 (a laptop asleep overnight) is retried
-                // with backoff held in memory; the agent row is not touched.
-                entry.failures = entry.failures.saturating_add(1);
-                let backoff = failure_backoff_secs(entry.failures);
-                eprintln!(
-                    "prism-worker: agent watcher failed for {} (retry in {backoff}s): {err}",
-                    agent.thread_id
-                );
-                entry.next_check = now + backoff;
-                state
-                    .entries
-                    .lock()
-                    .expect("agent watch state")
-                    .insert(agent.thread_id.clone(), entry);
-            }
         }
+        Ok(())
     }
-    Ok(())
+}
+
+pub(crate) fn agent_host(agent: &AgentRow) -> &str {
+    if agent.host.is_empty() {
+        &agent.client
+    } else {
+        &agent.host
+    }
 }
 
 /// Whether any field shown to the apps changed on `agent`.
@@ -584,16 +846,16 @@ fn agent_visible_changed(before: &AgentRow, after: &AgentRow) -> bool {
 async fn check_agent(
     client: &PrismClient,
     t3: &T3Hub,
-    pusher: &Pusher,
     agent: &mut AgentRow,
     entry: &mut WatchEntry,
     now: i64,
 ) -> Result<(), String> {
     let before = agent.clone();
+    let (source, via) = t3.thread_route(&agent.host, &agent.client, &agent.environment_id);
     let raw = t3
         .call(
-            &agent.client,
-            &agent.environment_id,
+            source,
+            via,
             "t3_thread_read",
             json!({
                 "threadId": agent.thread_id,
@@ -732,7 +994,6 @@ async fn check_agent(
     agent.state = "idle".into();
     agent.updated_at = now;
     entry.next_check = now + IDLE_POLL_SECS;
-    client.save_agent(agent).await.map_err(|e| e.to_string())?;
 
     let display_title = if agent.title.is_empty() {
         &agent.kind
@@ -771,8 +1032,13 @@ async fn check_agent(
         thread_id: agent.thread_id.clone(),
         ..Notification::default()
     };
-    let _ = pusher.deliver(client, &[n], now).await;
-    Ok(())
+    // The reported run and its push in one write: the leader's outbox
+    // (`Pusher::deliver_pending`) is the one path that posts it, whoever
+    // scanned the agent.
+    client
+        .save_agent_with_push(agent, &n, now)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// What the reminder of an expiring paired session says: a machine that
@@ -842,90 +1108,80 @@ pub async fn expiry_reminders(
     Ok(())
 }
 
-/// Refreshes the replicated `machines` table (config only; host metrics are
-/// served directly from ClickHouse by `GET /v1/machines/metrics`) and
-/// `projects` catalog from reachable T3 hosts.
-pub async fn refresh_machines_and_projects(
+/// Publishes one machine's metadata from the common config.
+pub(crate) async fn refresh_machine(
     client: &PrismClient,
     cfg: &Config,
+    name: &str,
+    now: i64,
+) -> Result<(), rocky_prism::PrismError> {
+    let Some(m) = cfg.machines.get(name) else {
+        return Ok(());
+    };
+    let has_t3 = m.has_t3();
+    let status = json!({
+        "name": name,
+        "aliases": m.aliases,
+        "description": m.description,
+        "t3": has_t3,
+        "reachable": has_t3,
+        "t3WebOrigin": if has_t3 { cfg.t3_web_origin(name) } else { String::new() },
+    });
+    client
+        .upsert_machine(&MachineRow {
+            name: name.into(),
+            status_json: status.to_string(),
+            metrics_json: String::new(),
+            updated_at: now,
+        })
+        .await
+}
+
+/// A failed or invalid reply leaves the last catalogue available.
+pub(crate) async fn refresh_machine_projects(
+    client: &PrismClient,
     t3: &T3Hub,
-    _secrets: &Secrets,
+    machine: &str,
     now: i64,
 ) -> Result<(), String> {
-    for (name, m) in &cfg.machines {
-        let has_t3 = m.has_t3();
-        let status = json!({
-            "name": name,
-            "aliases": m.aliases,
-            "description": m.description,
-            "t3": has_t3,
-            "reachable": has_t3,
-            "t3WebOrigin": if has_t3 { cfg.t3_web_origin(name) } else { String::new() },
-        });
-        let _ = client
-            .upsert_machine(&MachineRow {
-                name: name.clone(),
-                status_json: status.to_string(),
-                metrics_json: String::new(),
-                updated_at: now,
-            })
-            .await;
-    }
-
-    // The apps' placement view and models rank the cluster machine's models.
-    if !cfg.cluster_machine.is_empty()
-        && client
-            .get_setting("cluster_machine")
-            .await
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some(cfg.cluster_machine.as_str())
-    {
-        let _ = client
-            .set_setting("cluster_machine", &cfg.cluster_machine, now)
-            .await;
-    }
-
-    // Refresh project catalog from direct T3 machines.
-    let mut projects_by_id: BTreeMap<String, ProjectRow> = BTreeMap::new();
-    for machine in t3.direct_machines().await {
-        if let Ok(val) = t3.call(&machine, "", "t3_project_list", json!({})).await
-            && let Some(arr) = val.get("projects").and_then(Value::as_array)
-        {
-            for p in arr {
-                let id = p.get("id").and_then(Value::as_str).unwrap_or("");
-                let name = p
-                    .get("title")
-                    .or_else(|| p.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if id.is_empty() || name.is_empty() {
-                    continue;
-                }
-                let pid = format!("host:{machine}/{id}");
-                projects_by_id.insert(
-                    pid.clone(),
-                    ProjectRow {
-                        project_id: pid,
-                        name: name.to_string(),
-                        icon_json: p
-                            .get("projectIcon")
-                            .map(|v| v.to_string())
-                            .unwrap_or_default(),
-                        machines_json: json!([machine]).to_string(),
-                        repository: false,
-                        updated_at: now,
-                    },
-                );
-            }
+    let val = t3
+        .call(machine, "", "t3_project_list", json!({}))
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(projects) = val.get("projects").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let mut rows = BTreeMap::new();
+    for p in projects {
+        let id = p.get("id").and_then(Value::as_str).unwrap_or("");
+        let name = p
+            .get("title")
+            .or_else(|| p.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if id.is_empty() || name.is_empty() {
+            continue;
         }
+        let pid = format!("host:{machine}/{id}");
+        rows.insert(
+            pid.clone(),
+            ProjectRow {
+                project_id: pid,
+                name: name.into(),
+                icon_json: p
+                    .get("projectIcon")
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                machines_json: json!([machine]).to_string(),
+                repository: false,
+                updated_at: now,
+            },
+        );
     }
-    if !projects_by_id.is_empty() {
-        let rows: Vec<ProjectRow> = projects_by_id.into_values().collect();
-        let _ = client.replace_projects(&rows).await;
-    }
-    Ok(())
+    client
+        .replace_machine_projects(machine, &rows.into_values().collect::<Vec<_>>())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -938,6 +1194,744 @@ mod tests {
             request_text: text.into(),
             ..Default::default()
         }
+    }
+
+    /// Re-review 1 and 6: a launch whose outcome is unknown (its reply was
+    /// lost, or its runner crashed between recording "started" and
+    /// "launched") is never launched again by itself. Its next run finds
+    /// the thread by its marker and reuses it; when T3 doesn't list it (an
+    /// archived thread), the owner is asked and only their yes launches it
+    /// again, their no ends it. A T3 that doesn't answer the lookup leaves
+    /// it pending, retried with a backoff, and is never a failure.
+    #[tokio::test]
+    async fn a_launch_that_never_reported_back_is_found_or_left_to_the_owner() {
+        use crate::testutil::{FakeT3, serve};
+        use rocky_prism::LaunchState;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .unwrap();
+        let t3 = FakeT3::default();
+        let cfg = Arc::new(Config {
+            cluster_machine: "david-server".into(),
+            t3_url: format!("{}/mcp", serve(t3.router()).await),
+            ..Default::default()
+        });
+        let secrets: Secrets = Arc::new(|_| Some("t3-token".into()));
+        let pusher = Pusher::new("", "", Arc::clone(&secrets));
+        let retries = Retries::default();
+        let now = 1_800_000_000;
+        let request = |id: &'static str| {
+            let client = &client;
+            async move {
+                client
+                    .request_agent(
+                        id,
+                        "do",
+                        CLUSTER_TARGET,
+                        "Clean up",
+                        "",
+                        "",
+                        "david-pixel",
+                        now,
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let outcome = |id: &'static str| {
+            let client = &client;
+            async move {
+                client
+                    .request_outcome(RequestTable::AgentRequests, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let record = |id: &'static str| {
+            let client = &client;
+            async move {
+                client
+                    .launch_record(RequestTable::AgentRequests, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        // Every pass runs with a new hub: a new MCP session, as a restarted
+        // or a new runner has, so T3's own dedupe never helps.
+        let pass = |at: i64| {
+            let (client, cfg, secrets, pusher, retries) =
+                (&client, &cfg, &secrets, &pusher, &retries);
+            async move {
+                let hub = T3Hub::new(Arc::clone(cfg), Arc::clone(secrets));
+                run_agent_requests(client, cfg, &hub, pusher, secrets, "w0", at, 300, retries)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // The reply is lost: the request stays pending, its record started.
+        t3.lose_launch_reply.store(true, SeqCst);
+        request("r1").await;
+        pass(now).await;
+        assert_eq!(t3.launch_calls(), 1);
+        assert!(outcome("r1").await.done_at.is_none());
+        assert_eq!(record("r1").await.state, LaunchState::Started);
+        assert_eq!(record("r1").await.host, "david-server");
+        t3.lose_launch_reply.store(false, SeqCst);
+        // Not tried again before its backoff.
+        pass(now + 2).await;
+        assert_eq!(t3.thread_lists.load(SeqCst), 0);
+        // Then its thread is found and reused: one launch.
+        pass(now + 20).await;
+        assert_eq!(t3.launch_calls(), 1);
+        let done = outcome("r1").await;
+        assert_eq!(done.thread_id, "thread-1");
+        assert!(done.error.is_empty());
+        assert_eq!(record("r1").await.state, LaunchState::Launched);
+        assert!(client.get_agent("thread-1").await.unwrap().is_some());
+
+        // A runner that crashed between "started" and "launched", and T3
+        // doesn't answer the lookup: pending, nothing written, retried.
+        request("r2").await;
+        let recorded = LaunchRecord {
+            table: "agent_requests".into(),
+            request_id: "r2".into(),
+            runner: "w-old".into(),
+            machine: CLUSTER_TARGET.into(),
+            client: "david-server".into(),
+            host: "david-server".into(),
+            title: "Do: Clean up".into(),
+            started_at: now,
+            attempt: 1,
+            key: crate::t3::agent_request_key("david-pixel", "r2"),
+            // Resolved at the first attempt: a project the request no
+            // longer resolves to (it names none: scratch).
+            args: json!({"title": "Do: Clean up", "message": "recorded prompt", "projectId": "project-recorded"}),
+            ..LaunchRecord::default()
+        };
+        assert!(matches!(
+            client.advance_launch(None, &recorded, now).await.unwrap(),
+            rocky_prism::Advance::Done(_)
+        ));
+        t3.list_down.store(true, SeqCst);
+        pass(now + 30).await;
+        // Retrying writes nothing: no claim, no record, no question.
+        let (settings, row) = (client.list_settings().await.unwrap(), outcome("r2").await);
+        pass(now + 300).await;
+        assert_eq!(client.list_settings().await.unwrap(), settings);
+        assert_eq!(outcome("r2").await, row);
+        assert!(outcome("r2").await.done_at.is_none());
+        assert!(outcome("r2").await.error.is_empty());
+        assert_eq!(record("r2").await.state, LaunchState::Started);
+        assert!(client.list_open_questions().await.unwrap().is_empty());
+        assert_eq!(t3.launch_calls(), 1);
+
+        // T3 answers and has no such thread: the owner is asked, once, and
+        // nothing is launched while the question is open.
+        t3.list_down.store(false, SeqCst);
+        pass(now + 600).await;
+        let questions = client.list_open_questions().await.unwrap();
+        assert_eq!(questions.len(), 1);
+        assert_eq!(
+            questions[0].question_id,
+            "prism.relaunch.agent_requests.r2.1"
+        );
+        assert!(
+            questions[0].payload.contains("david-server"),
+            "{}",
+            questions[0].payload
+        );
+        assert_eq!(record("r2").await.state, LaunchState::Uncertain);
+        // Waiting for the owner writes nothing either.
+        let (settings, row) = (client.list_settings().await.unwrap(), outcome("r2").await);
+        for t in [now + 900, now + 1200, now + 3600] {
+            pass(t).await;
+        }
+        assert_eq!(client.list_settings().await.unwrap(), settings);
+        assert_eq!(outcome("r2").await, row);
+        assert_eq!(t3.launch_calls(), 1);
+        assert!(outcome("r2").await.done_at.is_none());
+        assert_eq!(client.list_open_questions().await.unwrap().len(), 1);
+        // Their yes launches it again, once, on the recorded T3.
+        client
+            .answer_relaunch("prism.relaunch.agent_requests.r2.1", true, now + 3600)
+            .await
+            .unwrap();
+        pass(now + 7200).await;
+        assert_eq!(t3.launch_calls(), 2);
+        assert!(!outcome("r2").await.thread_id.is_empty());
+        assert_eq!(record("r2").await.attempt, 2);
+        assert_eq!(record("r2").await.state, LaunchState::Launched);
+        // Re-review 5: the recorded project and arguments, under a key and
+        // marker of its own, so neither T3's dedupe nor a lookup takes the
+        // first attempt's thread for it.
+        let again = t3.launches.lock().unwrap()[1].clone();
+        let key2 = format!("{}:attempt-2", recorded.key);
+        assert_eq!(again["projectId"], "project-recorded", "{again}");
+        assert!(again.get("scratch").is_none(), "{again}");
+        assert_eq!(again["clientRequestId"], key2.as_str());
+        let message = again["message"].as_str().unwrap();
+        assert!(message.starts_with("recorded prompt\n"), "{message}");
+        assert!(
+            message
+                .lines()
+                .any(|l| l == crate::t3::request_marker(&key2)),
+            "{message}"
+        );
+
+        // A lost reply of a thread T3 then doesn't list (archived): asked,
+        // and their no ends the request without a launch.
+        t3.lose_launch_reply.store(true, SeqCst);
+        t3.hide_new_threads.store(true, SeqCst);
+        request("r3").await;
+        pass(now + 7300).await;
+        assert_eq!(t3.launch_calls(), 3);
+        t3.lose_launch_reply.store(false, SeqCst);
+        pass(now + 7400).await;
+        assert_eq!(record("r3").await.state, LaunchState::Uncertain);
+        client
+            .answer_relaunch("prism.relaunch.agent_requests.r3.1", false, now + 7500)
+            .await
+            .unwrap();
+        pass(now + 7600).await;
+        let ended = outcome("r3").await;
+        assert!(ended.done_at.is_some());
+        assert!(
+            ended.error.contains("Not launched again"),
+            "{}",
+            ended.error
+        );
+        assert_eq!(t3.launch_calls(), 3);
+    }
+
+    /// Round-3 finding 4: a proxy's 408 (or 499) can come after T3 ran the
+    /// launch. It is an unknown outcome, never "unsent": the next run looks
+    /// for the thread and, when T3 doesn't list it, asks the owner instead
+    /// of launching a second thread unasked.
+    #[tokio::test]
+    async fn a_launch_answered_408_is_never_sent_again_unasked() {
+        use crate::testutil::{FakeT3, serve};
+        use rocky_prism::LaunchState;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .unwrap();
+        let t3 = FakeT3::default();
+        let cfg = Arc::new(Config {
+            cluster_machine: "david-server".into(),
+            t3_url: format!("{}/mcp", serve(t3.router()).await),
+            ..Default::default()
+        });
+        let secrets: Secrets = Arc::new(|_| Some("t3-token".into()));
+        let pusher = Pusher::new("", "", Arc::clone(&secrets));
+        let retries = Retries::default();
+        let now = 1_800_000_000;
+        let pass = |at: i64| {
+            let (client, cfg, secrets, pusher, retries) =
+                (&client, &cfg, &secrets, &pusher, &retries);
+            async move {
+                let hub = T3Hub::new(Arc::clone(cfg), Arc::clone(secrets));
+                run_agent_requests(client, cfg, &hub, pusher, secrets, "w0", at, 300, retries)
+                    .await
+                    .unwrap();
+            }
+        };
+        let request = |id: &'static str| {
+            let client = &client;
+            async move {
+                client
+                    .request_agent(
+                        id,
+                        "do",
+                        CLUSTER_TARGET,
+                        "Clean up",
+                        "",
+                        "",
+                        "david-pixel",
+                        now,
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let outcome = |id: &'static str| {
+            let client = &client;
+            async move {
+                client
+                    .request_outcome(RequestTable::AgentRequests, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let record = |id: &'static str| {
+            let client = &client;
+            async move {
+                client
+                    .launch_record(RequestTable::AgentRequests, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let _ = outcome;
+        for (id, status) in [("r1", 408_u16), ("r2", 499)] {
+            request(id).await;
+            let calls = t3.launch_calls();
+            // T3 runs the launch (a thread it then doesn't list, so the
+            // lookup can't find it); the proxy answers `status`.
+            t3.hide_new_threads.store(true, SeqCst);
+            t3.launch_reply_status.store(status, SeqCst);
+            pass(now).await;
+            t3.launch_reply_status.store(0, SeqCst);
+            assert_eq!(t3.launch_calls(), calls + 1);
+            assert_ne!(record(id).await.state, LaunchState::Unsent, "{status}");
+            for at in [now + 60, now + 600, now + 3600] {
+                retries.done(&retry_key(RequestTable::AgentRequests, id));
+                pass(at).await;
+            }
+            assert_eq!(
+                t3.launch_calls(),
+                calls + 1,
+                "{status}: launched again unasked"
+            );
+            assert_eq!(record(id).await.state, LaunchState::Uncertain, "{status}");
+            let question = format!("prism.relaunch.agent_requests.{id}.1");
+            assert!(
+                client
+                    .list_open_questions()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|q| q.question_id == question),
+                "{status}: the owner is asked"
+            );
+        }
+    }
+
+    /// Round-3 finding 1: an older app launched without the marker a
+    /// thread is looked for by, so a stale `device:` claim is never
+    /// launched again unasked: the owner decides. A record round 2 kept
+    /// under the request's one key is read: its thread is reused, and an
+    /// owner's yes it recorded (no arguments kept) launches once.
+    #[tokio::test]
+    async fn legacy_takeovers_never_launch_a_second_thread_unasked() {
+        use crate::testutil::{FakeT3, serve};
+        use rocky_prism::LaunchState;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .unwrap();
+        let t3 = FakeT3::default();
+        let cfg = Arc::new(Config {
+            cluster_machine: "david-server".into(),
+            t3_url: format!("{}/mcp", serve(t3.router()).await),
+            ..Default::default()
+        });
+        let secrets: Secrets = Arc::new(|_| Some("t3-token".into()));
+        let pusher = Pusher::new("", "", Arc::clone(&secrets));
+        let retries = Retries::default();
+        let now = 1_800_000_000;
+        let pass = |at: i64| {
+            let (client, cfg, secrets, pusher, retries) =
+                (&client, &cfg, &secrets, &pusher, &retries);
+            async move {
+                let hub = T3Hub::new(Arc::clone(cfg), Arc::clone(secrets));
+                run_agent_requests(client, cfg, &hub, pusher, secrets, "w0", at, 300, retries)
+                    .await
+                    .unwrap();
+            }
+        };
+        let request = |id: &'static str| {
+            let client = &client;
+            async move {
+                client
+                    .request_agent(
+                        id,
+                        "do",
+                        CLUSTER_TARGET,
+                        "Clean up",
+                        "",
+                        "",
+                        "david-pixel",
+                        now,
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let outcome = |id: &'static str| {
+            let client = &client;
+            async move {
+                client
+                    .request_outcome(RequestTable::AgentRequests, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let record = |id: &'static str| {
+            let client = &client;
+            async move {
+                client
+                    .launch_record(RequestTable::AgentRequests, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+
+        // An older app on the phone claimed d1 and went quiet.
+        request("d1").await;
+        assert!(
+            client
+                .claim_agent_request("d1", "device:david-phone", now, now - 300)
+                .await
+                .unwrap()
+        );
+        // The first pass finds T3 down: the owner is still asked, before
+        // the claim that would forget the phone held it. A restart (no
+        // backoff in memory) then finds the question, never a fresh launch.
+        {
+            let dead = Arc::new(Config {
+                cluster_machine: "david-server".into(),
+                t3_url: "http://127.0.0.1:9/mcp".into(),
+                ..Default::default()
+            });
+            let hub = T3Hub::new(Arc::clone(&dead), Arc::clone(&secrets));
+            run_agent_requests(
+                &client,
+                &dead,
+                &hub,
+                &pusher,
+                &secrets,
+                "w0",
+                now + 390,
+                300,
+                &Retries::default(),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(record("d1").await.state, LaunchState::Uncertain);
+        pass(now + 400).await;
+        assert_eq!(t3.launch_calls(), 0, "nothing launched unasked");
+        assert!(outcome("d1").await.done_at.is_none());
+        assert_eq!(record("d1").await.state, LaunchState::Uncertain);
+        let questions = client.list_open_questions().await.unwrap();
+        assert_eq!(questions.len(), 1);
+        assert_eq!(
+            questions[0].question_id,
+            "prism.relaunch.agent_requests.d1.1"
+        );
+        assert!(
+            questions[0].payload.contains("david-phone"),
+            "{}",
+            questions[0].payload
+        );
+        pass(now + 800).await;
+        assert_eq!(t3.launch_calls(), 0);
+        // Their yes launches it, once.
+        client
+            .answer_relaunch("prism.relaunch.agent_requests.d1.1", true, now + 900)
+            .await
+            .unwrap();
+        pass(now + 1200).await;
+        assert_eq!(t3.launch_calls(), 1);
+        assert!(!outcome("d1").await.thread_id.is_empty());
+        assert_eq!(record("d1").await.attempt, 2);
+
+        // Round 2 launched l1 and recorded it under the request's one key;
+        // this runner restarted since.
+        request("l1").await;
+        assert!(
+            client
+                .claim_agent_request("l1", "w0", now, now - 300)
+                .await
+                .unwrap()
+        );
+        client
+            .set_setting(
+                "prism.launch.agent_requests.l1",
+                &json!({
+                    "table": "agent_requests", "requestId": "l1", "state": "launched",
+                    "runner": "host:david-mb", "machine": "cluster", "client": "david-server",
+                    "host": "david-server", "startedAt": now, "attempt": 1,
+                    "threadId": "t-legacy", "link": "t3-thread://v2/env/t-legacy",
+                })
+                .to_string(),
+                now,
+            )
+            .await
+            .unwrap();
+        pass(now + 1300).await;
+        let done = outcome("l1").await;
+        assert_eq!(done.thread_id, "t-legacy", "the recorded thread is reused");
+        assert!(done.error.is_empty(), "{}", done.error);
+        assert_eq!(t3.launch_calls(), 1);
+
+        // Round 2 recorded the owner's yes for l2, with no arguments.
+        request("l2").await;
+        assert!(
+            client
+                .claim_agent_request("l2", "w0", now, now - 300)
+                .await
+                .unwrap()
+        );
+        client
+            .set_setting(
+                "prism.launch.agent_requests.l2",
+                &json!({
+                    "table": "agent_requests", "requestId": "l2", "state": "relaunch",
+                    "runner": "host:david-mb", "machine": "cluster", "client": "david-server",
+                    "host": "david-server", "title": "Clean up", "startedAt": now,
+                    "attempt": 1,
+                })
+                .to_string(),
+                now,
+            )
+            .await
+            .unwrap();
+        pass(now + 1400).await;
+        assert_eq!(t3.launch_calls(), 2);
+        let again = t3.launches.lock().unwrap()[1].clone();
+        let message = again["message"].as_str().unwrap();
+        assert!(message.contains("Clean up"), "{again}");
+        assert_eq!(record("l2").await.attempt, 2);
+        assert_eq!(record("l2").await.state, LaunchState::Launched);
+        assert!(!outcome("l2").await.thread_id.is_empty());
+        pass(now + 1500).await;
+        assert_eq!(t3.launch_calls(), 2);
+    }
+
+    /// One request run twice at once on one replica (the leader's pass and
+    /// a retry, or a host's) launches once: the in-process guard keeps the
+    /// second out while the first runs, and a runner that read "no record"
+    /// before another recorded its start loses the compare-and-set and
+    /// launches nothing.
+    #[tokio::test]
+    async fn concurrent_runs_of_one_request_on_one_replica_launch_once() {
+        use crate::testutil::{FakeT3, serve};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .unwrap();
+        let t3 = FakeT3::default();
+        let cfg = Arc::new(Config {
+            cluster_machine: "david-server".into(),
+            t3_url: format!("{}/mcp", serve(t3.router()).await),
+            ..Default::default()
+        });
+        let secrets: Secrets = Arc::new(|_| Some("t3-token".into()));
+        let pusher = Pusher::new("", "", Arc::clone(&secrets));
+        let now = 1_800_000_000;
+        client
+            .request_agent(
+                "r1",
+                "do",
+                CLUSTER_TARGET,
+                "Clean up",
+                "",
+                "",
+                "david-pixel",
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            client
+                .claim_agent_request("r1", "w0", now, now - 300)
+                .await
+                .unwrap()
+        );
+        let req = client
+            .held_agent_requests("w0")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.request_id == "r1")
+            .unwrap();
+        // Two hubs: two MCP sessions, so T3's own dedupe never helps.
+        let (hub1, hub2) = (
+            T3Hub::new(Arc::clone(&cfg), Arc::clone(&secrets)),
+            T3Hub::new(Arc::clone(&cfg), Arc::clone(&secrets)),
+        );
+        let (a, b) = tokio::join!(
+            process_agent_request(&client, &cfg, &hub1, &pusher, &secrets, "w0", now, &req),
+            process_agent_request(&client, &cfg, &hub2, &pusher, &secrets, "w0", now, &req),
+        );
+        let mut ran = [a.unwrap(), b.unwrap()];
+        ran.sort_by_key(|r| matches!(r, Ran::Waiting(_)));
+        assert_eq!(ran[0], Ran::Done);
+        assert!(matches!(ran[1], Ran::Waiting(_)), "{:?}", ran[1]);
+        assert_eq!(t3.launch_calls(), 1);
+        // The record is there now: a runner that read none loses.
+        let mut stale = hub2
+            .plan_agent(CLUSTER_TARGET, "Do: Clean up", "x", "k", None, "")
+            .await
+            .unwrap();
+        stale.table = "agent_requests".into();
+        stale.request_id = "r1".into();
+        assert!(matches!(
+            hub2.launch_recorded(&client, None, stale, now).await,
+            Err(LaunchError::Pending(_))
+        ));
+        assert_eq!(t3.launch_calls(), 1);
+        // And a later run reuses the thread.
+        assert_eq!(
+            process_agent_request(&client, &cfg, &hub2, &pusher, &secrets, "w0", now + 1, &req)
+                .await
+                .unwrap(),
+            Ran::Done
+        );
+        assert_eq!(t3.launch_calls(), 1);
+    }
+
+    /// Re-review 6: T3's failures keep their code. Only a refusal ends a
+    /// request; a failure that may pass (`orchestration_error`, no code)
+    /// leaves it pending and tried again, before the launch (nothing
+    /// written) and on it (its outcome unknown, so it is looked for); and a
+    /// thread T3 fails to read is no thread "not found".
+    #[tokio::test]
+    async fn only_a_refusal_ends_a_request_and_other_t3_failures_are_retried() {
+        use crate::testutil::{FakeT3, serve};
+        use rocky_prism::LaunchState;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .unwrap();
+        let t3 = FakeT3::default();
+        let cfg = Arc::new(Config {
+            cluster_machine: "david-server".into(),
+            t3_url: format!("{}/mcp", serve(t3.router()).await),
+            ..Default::default()
+        });
+        let secrets: Secrets = Arc::new(|_| Some("t3-token".into()));
+        let pusher = Pusher::new("", "", Arc::clone(&secrets));
+        let retries = Retries::default();
+        let hub = T3Hub::new(Arc::clone(&cfg), Arc::clone(&secrets));
+        let now = 1_800_000_000;
+        let fail = |tool: &str, code: &str| {
+            t3.failing_tools.lock().unwrap().insert(
+                tool.to_string(),
+                (code.to_string(), format!("{tool} failed")),
+            );
+        };
+        let heal = || t3.failing_tools.lock().unwrap().clear();
+        let outcome = |id: &'static str| {
+            let client = &client;
+            async move {
+                client
+                    .request_outcome(RequestTable::AgentRequests, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let pass = |at: i64| {
+            let (client, cfg, hub, secrets, pusher, retries) =
+                (&client, &cfg, &hub, &secrets, &pusher, &retries);
+            async move {
+                run_agent_requests(client, cfg, hub, pusher, secrets, "w0", at, 300, retries)
+                    .await
+                    .unwrap();
+            }
+        };
+        let request = |id: &'static str, at: i64| {
+            let client = &client;
+            async move {
+                client
+                    .request_agent(
+                        id,
+                        "do",
+                        CLUSTER_TARGET,
+                        "Clean up",
+                        "",
+                        "",
+                        "david-pixel",
+                        at,
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // Before the launch: pending, no record, nothing but the claim.
+        request("r1", now).await;
+        fail("orchestrator_capabilities", "orchestration_error");
+        pass(now).await;
+        let r1 = outcome("r1").await;
+        assert!(r1.done_at.is_none() && r1.error.is_empty(), "{r1:?}");
+        assert!(
+            client
+                .launch_record(RequestTable::AgentRequests, "r1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let settings = client.list_settings().await.unwrap();
+        pass(now + 10).await;
+        assert_eq!(client.list_settings().await.unwrap(), settings);
+        assert_eq!(outcome("r1").await, r1);
+        assert_eq!(t3.launch_calls(), 0);
+        // T3 is fine again: launched once.
+        heal();
+        pass(now + 30).await;
+        assert_eq!(t3.launch_calls(), 1);
+        assert!(outcome("r1").await.done_at.is_some());
+        assert!(outcome("r1").await.error.is_empty());
+
+        // On the launch: its outcome is unknown, so the request waits and
+        // its next run looks for the thread; a read T3 fails is no "not
+        // found", so nobody is asked yet.
+        request("r2", now + 40).await;
+        fail("t3_thread_launch", "orchestration_error");
+        pass(now + 40).await;
+        let r2 = outcome("r2").await;
+        assert!(r2.done_at.is_none() && r2.error.is_empty(), "{r2:?}");
+        assert_eq!(
+            client
+                .launch_record(RequestTable::AgentRequests, "r2")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            LaunchState::Started
+        );
+        heal();
+        fail("t3_thread_read", "orchestration_error");
+        pass(now + 100).await;
+        assert!(outcome("r2").await.done_at.is_none());
+        assert!(client.list_open_questions().await.unwrap().is_empty());
+        // T3 reads again and has no such thread: the owner decides.
+        heal();
+        pass(now + 200).await;
+        assert_eq!(client.list_open_questions().await.unwrap().len(), 1);
+        assert!(outcome("r2").await.done_at.is_none());
+
+        // A refusal ends the request with T3's reason.
+        request("r3", now + 300).await;
+        fail("t3_thread_launch", "capability_denied");
+        pass(now + 300).await;
+        let r3 = outcome("r3").await;
+        assert!(r3.done_at.is_some(), "{r3:?}");
+        assert!(!r3.error.is_empty());
+        assert_eq!(t3.launch_calls(), 1);
     }
 
     #[tokio::test]
@@ -991,9 +1985,19 @@ mod tests {
         // The Mac's launch first, on its own: each fake T3 numbers its
         // threads from thread-1, so a cluster launch would reuse its ID.
         request("host", AUTO_CHOICE, "host:david-mb/project-on-mac").await;
-        run_agent_requests(&client, &cfg, &hub, &pusher, &secrets, "w0", now, 300)
-            .await
-            .unwrap();
+        run_agent_requests(
+            &client,
+            &cfg,
+            &hub,
+            &pusher,
+            &secrets,
+            "w0",
+            now,
+            300,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
         let named = client
             .request_outcome(RequestTable::AgentRequests, "host")
             .await
@@ -1013,9 +2017,19 @@ mod tests {
         ] {
             request(id, target, project).await;
         }
-        run_agent_requests(&client, &cfg, &hub, &pusher, &secrets, "w0", now, 300)
-            .await
-            .unwrap();
+        run_agent_requests(
+            &client,
+            &cfg,
+            &hub,
+            &pusher,
+            &secrets,
+            "w0",
+            now,
+            300,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
         {
             let mac_calls = mac.launches.lock().unwrap();
             assert_eq!(mac_calls.len(), 1);
@@ -1112,16 +2126,18 @@ mod tests {
         assert!(outcome("s1").await.done_at.is_some());
 
         // A placement profile picked as the model launches in that profile.
-        hub.launch_agent_thread(
-            CLUSTER_TARGET,
-            "x",
-            "x",
-            "k1",
-            Some(json!({"instanceId": "placement", "model": "coding"})),
-            "",
-        )
-        .await
-        .unwrap();
+        let planned = hub
+            .plan_agent(
+                CLUSTER_TARGET,
+                "x",
+                "x",
+                "k1",
+                Some(json!({"instanceId": "placement", "model": "coding"})),
+                "",
+            )
+            .await
+            .unwrap();
+        hub.launch_unrecorded(&planned).await.unwrap();
         let launch = t3.launches.lock().unwrap()[0].clone();
         assert_eq!(launch["placementProfile"], "coding");
         assert!(launch.get("modelSelection").is_none(), "{launch}");
@@ -1213,8 +2229,7 @@ mod tests {
             .unwrap();
         let cfg = std::sync::Arc::new(Config::parse(r#"{"machines": {}}"#).unwrap());
         let secrets: Secrets = std::sync::Arc::new(|_: &str| None);
-        let hub = T3Hub::new(cfg, secrets.clone());
-        let pusher = Pusher::new("", "", secrets);
+        let hub = T3Hub::new(cfg, secrets);
         let state = AgentWatchState::default();
         let now = 1_800_000_000_i64;
 
@@ -1231,9 +2246,7 @@ mod tests {
         // agent stays active however long its T3 is away.
         let mut at = now;
         while at < now + 12 * 60 * 60 {
-            watch_agents(&client, &hub, &pusher, &state, at)
-                .await
-                .unwrap();
+            state.scan(&client, &hub, at, |_| true).await.unwrap();
             let next = state.next_check("t-unreachable");
             assert!(next > at && next - at <= MAX_FAILURE_BACKOFF_SECS);
             at = next;
@@ -1252,9 +2265,7 @@ mod tests {
             })
             .await
             .unwrap();
-        watch_agents(&client, &hub, &pusher, &state, at)
-            .await
-            .unwrap();
+        state.scan(&client, &hub, at, |_| true).await.unwrap();
         assert!(state.entries.lock().expect("state").is_empty());
     }
 }

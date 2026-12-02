@@ -1164,9 +1164,7 @@ mod tests {
                 .await
                 .with_host_api(&ingress)
                 .with_apk_store(ApkStore::Local),
-            crate::host::HealthAnswer {
-                machine: "david-mm-linz".into(),
-            },
+            crate::host::HealthAnswer::shared("david-mm-linz"),
             crate::host_api::TraefikAccess::default(),
         );
         tokio::spawn({
@@ -1342,9 +1340,7 @@ mod tests {
         );
         let host = crate::host_api::host_router(
             host_state,
-            crate::host::HealthAnswer {
-                machine: "david-mm-linz".into(),
-            },
+            crate::host::HealthAnswer::shared("david-mm-linz"),
             crate::host_api::TraefikAccess::default(),
         );
 
@@ -1408,9 +1404,7 @@ mod tests {
                     (k == "PRISM_EVENT_KEY").then(|| String::from_utf8(KEY.to_vec()).unwrap())
                 },
             ),
-            crate::host::HealthAnswer {
-                machine: "david-mm-linz".into(),
-            },
+            crate::host::HealthAnswer::shared("david-mm-linz"),
             crate::host_api::TraefikAccess::default(),
         );
         let data = apk("relay");

@@ -148,7 +148,8 @@ pub async fn scan_listed_questions(
         .await
         .map_err(|e| e.to_string())?;
     for q in open {
-        let src_key = format!("{}\x00{}", q.client, q.via);
+        let (source, via) = t3.thread_route(&q.host, &q.client, &q.via);
+        let src_key = format!("{source}\x00{via}");
         if covered_sources.contains(&src_key)
             && !seen_questions.contains(&q.question_id)
             && !unread_threads.contains(&q.thread_id)
@@ -199,7 +200,30 @@ pub async fn run_question_answers(
         .claimable_question_answers(now - claim_timeout)
         .await
         .map_err(|e| e.to_string())?;
+    // A leader that hasn't probed every host yet leaves unclaimed requests
+    // alone ([`rocky_prism::PrismClient::hosts_unjudged`]).
+    let unjudged = client.hosts_unjudged().await.map_err(|e| e.to_string())?;
     for item in items {
+        if unjudged && item.claimed_by.is_none() {
+            continue;
+        }
+        if item.claimed_by.is_none()
+            && let Some(host) = client
+                .question_answer_host(&item.question_id, now)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            client
+                .handoff_unclaimed(
+                    rocky_prism::RequestTable::QuestionAnswers,
+                    &item.request_id,
+                    &host.machine,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+
         if !client
             .claim_question_answer(&item.request_id, worker, now, now - claim_timeout)
             .await
@@ -266,6 +290,14 @@ pub async fn process_question_answer(
     else {
         return Err("Not found.".into());
     };
+    // Prism's own question: whether to launch a request again whose launch
+    // never reported back (`rocky_prism::launches`). No T3 asked it.
+    if let Some(answer) = rocky_prism::relaunch_answer(&q.question_id, &req.answers_json) {
+        return client
+            .answer_relaunch(&q.question_id, answer?, now)
+            .await
+            .map_err(|e| e.to_string());
+    }
     let input: serde_json::Map<String, Value> = serde_json::from_str(&req.answers_json)
         .map_err(|_| "Answers are strings or lists of strings.".to_string())?;
     let request: PendingRequest = serde_json::from_str(&q.payload).unwrap_or_default();
@@ -284,10 +316,11 @@ pub async fn process_question_answer(
         } => message.clone(),
         _ => format!("T3 on {place} does not answer. Try again, or answer in T3."),
     };
+    let (source, via) = t3.thread_route(&q.host, &q.client, &q.via);
     let listed = t3
         .call(
-            &q.client,
-            &q.via,
+            source,
+            via,
             "t3_pending_request",
             json!({"action": "list", "threadId": q.thread_id}),
         )
@@ -302,8 +335,8 @@ pub async fn process_question_answer(
     }
     if let Err(err) = t3
         .call(
-            &q.client,
-            &q.via,
+            source,
+            via,
             "t3_pending_request",
             json!({
                 "action": "respond",
@@ -314,8 +347,9 @@ pub async fn process_question_answer(
         )
         .await
     {
-        if let crate::t3::T3Error::Tool(message) = &err
-            && GONE_MESSAGES.iter().any(|m| message.contains(m))
+        if let crate::t3::T3Error::Tool { code, message } = &err
+            && (code == crate::t3::THREAD_NOT_FOUND
+                || GONE_MESSAGES.iter().any(|m| message.contains(m)))
         {
             close_question_with_push(client, pusher, &q, "closed", now).await?;
             return Err("Not found.".into());

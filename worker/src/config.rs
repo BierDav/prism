@@ -202,6 +202,17 @@ pub struct Config {
     pub devices: BTreeMap<String, DeviceConfig>,
     #[serde(default)]
     pub publish: PublishConfig,
+    /// Set only in the config the leader publishes to the hosts and devices
+    /// ([`crate::direct::leader_config`]), by a leader that leaves each
+    /// host's T3 to its `prism host` (P10 step 6): that leader's identity,
+    /// `<worker>@<node>`. A host scans its own T3, and says so in
+    /// `/health`, only while this names the leader the replica's leader mark
+    /// (`prism.leader`) names. A leader rolled back to an older binary
+    /// republishes the config without it, and one that takes over from
+    /// another names itself in the mark: either way a stale value hands the
+    /// hosts nothing, and they leave the scans and the catalogue to it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_scans_by: String,
 }
 
 impl Config {

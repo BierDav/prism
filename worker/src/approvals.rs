@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-const APPROVAL_NAMESPACE: &str = "approval@prism.quickme.at";
+pub(crate) const APPROVAL_NAMESPACE: &str = "approval@prism.quickme.at";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalOption {
@@ -440,11 +440,20 @@ pub async fn register_t3_client_session(
 
 /// Scans every unexpired T3 client session for pending approvals.
 pub async fn scan_approvals(client: &PrismClient, pusher: &Pusher, now: i64) -> Result<(), String> {
+    scan_approvals_except(client, pusher, now, &BTreeSet::new()).await
+}
+
+pub(crate) async fn scan_approvals_except(
+    client: &PrismClient,
+    pusher: &Pusher,
+    now: i64,
+    owned: &BTreeSet<String>,
+) -> Result<(), String> {
     let sessions = client
         .list_t3_client_sessions(now)
         .await
         .map_err(|e| e.to_string())?;
-    for session in sessions {
+    for session in sessions.into_iter().filter(|s| !owned.contains(&s.machine)) {
         if let Err(err) = scan_one_session(client, pusher, &session, now).await {
             eprintln!(
                 "prism-worker: approval scan failed for {}: {err}",
@@ -456,7 +465,7 @@ pub async fn scan_approvals(client: &PrismClient, pusher: &Pusher, now: i64) -> 
 }
 
 /// Scans one T3 client session for approvals: a `prism host` scans its own
-/// T3 with its own session while the cluster is away.
+/// T3 with its own session.
 pub async fn scan_session(
     client: &PrismClient,
     pusher: &Pusher,
@@ -573,7 +582,30 @@ pub async fn run_approval_answers(
         .claimable_approval_answers(now - claim_timeout)
         .await
         .map_err(|e| e.to_string())?;
+    // A leader that hasn't probed every host yet leaves unclaimed requests
+    // alone ([`rocky_prism::PrismClient::hosts_unjudged`]).
+    let unjudged = client.hosts_unjudged().await.map_err(|e| e.to_string())?;
     for item in items {
+        if unjudged && item.claimed_by.is_none() {
+            continue;
+        }
+        if item.claimed_by.is_none()
+            && let Some(host) = client
+                .approval_answer_host(&item.approval_id, now)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            client
+                .handoff_unclaimed(
+                    rocky_prism::RequestTable::ApprovalAnswers,
+                    &item.request_id,
+                    &host.machine,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+
         if !client
             .claim_approval_answer(&item.request_id, worker, now, now - claim_timeout)
             .await
@@ -862,7 +894,7 @@ fn write_ssh_string(buf: &mut Vec<u8>, data: &[u8]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Made with OpenSSH: `ssh-keygen -Y sign -n approval@prism.quickme.at -f <key> msg`.
@@ -985,7 +1017,7 @@ pMZ7xb55wXBX9xiwAX8SsvOGQ5CPFK5e709uzUNI0CAG3vTXsM
         }
     }
 
-    mod mock_t3 {
+    pub(crate) mod mock_t3 {
         use axum::{
             Router,
             extract::{
@@ -1013,7 +1045,11 @@ pMZ7xb55wXBX9xiwAX8SsvOGQ5CPFK5e709uzUNI0CAG3vTXsM
         }
 
         pub async fn start(t3: T3) -> String {
-            let app = Router::new()
+            crate::testutil::serve(router(t3)).await
+        }
+
+        pub fn router(t3: T3) -> Router {
+            Router::new()
                 .route("/.well-known/t3/environment", get(|h: HeaderMap| async move {
                     if !authed(&h) { return (axum::http::StatusCode::UNAUTHORIZED, "").into_response(); }
                     r#"{"environmentId":"env","label":"david-server"}"#.into_response()
@@ -1043,11 +1079,7 @@ pMZ7xb55wXBX9xiwAX8SsvOGQ5CPFK5e709uzUNI0CAG3vTXsM
                         }
                     }) as Response
                 }))
-                .with_state(t3);
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            format!("http://{addr}")
+                .with_state(t3)
         }
     }
 
@@ -1231,90 +1263,5 @@ pMZ7xb55wXBX9xiwAX8SsvOGQ5CPFK5e709uzUNI0CAG3vTXsM
         .await
         .expect("decline");
         assert_eq!(*t3.decisions.lock().unwrap(), ["decline"]);
-    }
-    /// The workers are unreachable: the phone answers with its own client
-    /// session, not the workers', and the answer is its own request.
-    #[tokio::test]
-    async fn a_device_answers_with_its_own_client_session() {
-        use crate::direct::{
-            CONFIG_SETTING, DeviceSession, Direct, KIND_CLIENT, device_config, session_key,
-        };
-        let (_dir, client, cfg, _pusher, t3, key) = harness().await;
-        let client = std::sync::Arc::new(client);
-        client
-            .set_setting(CONFIG_SETTING, &device_config(&cfg), NOW)
-            .await
-            .unwrap();
-        let origin = cfg.machines["david-server"].t3_url.clone();
-        // Registration records T3's environment, as for the workers' session.
-        let environment = sessions(&client).await[0].environment_id.clone();
-        assert!(!environment.is_empty());
-        let session = |token: &str| DeviceSession {
-            origin: origin.clone(),
-            token: token.into(),
-            environment_id: environment.clone(),
-            expires_at: NOW + 3600,
-        };
-        let open = client.list_open_approvals(None).await.unwrap();
-        let id = open[0].approval_id.clone();
-        let mut view: serde_json::Value = serde_json::from_str(&open[0].payload).unwrap();
-        view["decision"] = "accept".into();
-        let message = serde_json::to_vec(&view).unwrap();
-        let (_, sig) = app_signature(&key, APPROVAL_NAMESPACE, &message);
-        let encoded = data_encoding::BASE64.encode(&message);
-        let clock: crate::leader::Clock = std::sync::Arc::new(|| NOW);
-        let key_name = session_key("david-pixel", "david-server", KIND_CLIENT);
-
-        // A session T3 refuses: the answer fails and nothing is decided.
-        client
-            .set_setting(
-                &key_name,
-                &serde_json::to_string(&session("revoked")).unwrap(),
-                NOW,
-            )
-            .await
-            .unwrap();
-        client
-            .request_approval_answer("ans-1", &id, &encoded, &sig, "david-pixel", NOW)
-            .await
-            .unwrap();
-        let direct = Direct::open(std::sync::Arc::clone(&client), "david-pixel", clock.clone())
-            .await
-            .unwrap();
-        assert!(direct.approval_answer("ans-1").await.unwrap());
-        let failed = client
-            .request_outcome(rocky_prism::RequestTable::ApprovalAnswers, "ans-1")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!failed.error.is_empty());
-        assert!(t3.decisions.lock().unwrap().is_empty());
-
-        // Its own valid session: T3 gets the decision once.
-        client
-            .set_setting(
-                &key_name,
-                &serde_json::to_string(&session("client-token")).unwrap(),
-                NOW,
-            )
-            .await
-            .unwrap();
-        client
-            .request_approval_answer("ans-2", &id, &encoded, &sig, "david-pixel", NOW)
-            .await
-            .unwrap();
-        let direct = Direct::open(std::sync::Arc::clone(&client), "david-pixel", clock)
-            .await
-            .unwrap();
-        assert!(direct.approval_answer("ans-2").await.unwrap());
-        let done = client
-            .request_outcome(rocky_prism::RequestTable::ApprovalAnswers, "ans-2")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(done.error.is_empty(), "{}", done.error);
-        assert_eq!(done.claimed_by.as_deref(), Some("device:david-pixel"));
-        assert_eq!(*t3.decisions.lock().unwrap(), ["accept"]);
-        assert!(!direct.approval_answer("ans-2").await.unwrap());
     }
 }

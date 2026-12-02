@@ -1,6 +1,6 @@
 use super::*;
 use crate::auth::{admin_token, machine_token};
-use crate::host::health_router;
+use crate::host::{HealthAnswer, health_router};
 use crate::testutil::{FakeNtfy, FakeT3, serve};
 use axum::body::Body;
 use axum::http::Request as HttpRequest;
@@ -64,9 +64,7 @@ async fn the_host_serves_the_api_to_everyone_and_admin_to_loopback_only() {
     );
     let app = host_router(
         state,
-        HealthAnswer {
-            machine: "david-mb".into(),
-        },
+        HealthAnswer::shared("david-mb"),
         TraefikAccess::with_token("edge-token"),
     );
     let machine = machine_token(KEY, "david-tp").expect("token");
@@ -118,9 +116,7 @@ async fn the_host_serves_the_api_to_everyone_and_admin_to_loopback_only() {
             "",
             env(&vars),
         ),
-        HealthAnswer {
-            machine: "david-mb".into(),
-        },
+        HealthAnswer::shared("david-mb"),
         TraefikAccess::default(),
     );
     for peer in [netbird, local] {
@@ -250,9 +246,7 @@ async fn the_host_reads_its_config_from_fleet_only() {
             "",
             env(&key_vars),
         ),
-        HealthAnswer {
-            machine: "david-mm-linz".into(),
-        },
+        HealthAnswer::shared("david-mm-linz"),
         TraefikAccess::default(),
     );
     let tp = machine_token(KEY, "david-tp").expect("token");
@@ -414,9 +408,7 @@ async fn a_host_takes_the_machines_checks_and_the_leader_pushes_them() {
     let netbird = netbird_like_address();
     let mut binds = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
     binds.extend(netbird.iter().map(|ip| SocketAddr::from((*ip, 0))));
-    let answer = HealthAnswer {
-        machine: "david-mb".into(),
-    };
+    let answer = HealthAnswer::shared("david-mb");
     let served = serve_api(
         &binds,
         host_router(state, answer.clone(), TraefikAccess::default()),
