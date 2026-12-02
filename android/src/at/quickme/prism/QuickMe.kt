@@ -170,9 +170,10 @@ internal object QuickMe {
         val app = c.applicationContext
         Accounts.run("Signing out of QuickMe…") {
             PrismApi.call(app) { quickMeSignOut() }
+            MatrixAuth.signOutNow(app)
             providerTokens.clear()
             status = PrismApi.call(app) { quickMe() }
-            Accounts.notice = "Signed out of QuickMe; its mail accounts are removed."
+            Accounts.notice = "Signed out of QuickMe; its mail accounts and Matrix session are removed."
         }
     }
 

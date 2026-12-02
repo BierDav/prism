@@ -191,7 +191,7 @@ internal object MatrixAuth {
                 Log.w(TAG, "the session ended (${if ("invalid_grant" in error) "invalid_grant" else "invalid_client"})")
                 save(c, null)
                 Accounts.scope.launch { MatrixCrypto.forget(c.applicationContext, s.deviceId) }
-                Accounts.error = "Matrix's sign-in has ended. Connect Matrix again on the Phone tab."
+                Accounts.error = "Matrix's sign-in has ended. Sign in to QuickMe again on the Phone tab."
                 return null
             }
             throw e
@@ -208,16 +208,22 @@ internal object MatrixAuth {
     private fun expiry(expiresIn: Long): Long = if (expiresIn > 0) System.currentTimeMillis() + expiresIn * 1000 else 0L
 
     /** Forgets the session here and revokes it at MAS (best effort). */
+    suspend fun signOutNow(c: Context) {
+        val app = c.applicationContext
+        val s = lock.withLock { session(app).also { save(app, null) } }
+        if (s != null) MatrixCrypto.forget(app, s.deviceId)
+        if (s != null && s.revocationEndpoint.isNotEmpty()) {
+            runCatching {
+                Http.postForm(s.revocationEndpoint, OAuth.form(listOf("token" to s.refreshToken, "token_type_hint" to "refresh_token", "client_id" to s.clientId)))
+            }.onFailure { Log.w(TAG, "revoking: ${it.javaClass.simpleName}") }
+        }
+    }
+
+    /** Forgets the session here and revokes it at MAS (best effort). */
     fun signOut(c: Context) {
         val app = c.applicationContext
         Accounts.run("Signing out of Matrix…") {
-            val s = lock.withLock { session(app).also { save(app, null) } }
-            if (s != null) MatrixCrypto.forget(app, s.deviceId)
-            if (s != null && s.revocationEndpoint.isNotEmpty()) {
-                runCatching {
-                    Http.postForm(s.revocationEndpoint, OAuth.form(listOf("token" to s.refreshToken, "token_type_hint" to "refresh_token", "client_id" to s.clientId)))
-                }.onFailure { Log.w(TAG, "revoking: ${it.javaClass.simpleName}") }
-            }
+            signOutNow(app)
             Accounts.notice = "Signed out of Matrix."
         }
     }
@@ -228,7 +234,7 @@ internal class MasMatrixToken(private val app: Context, private val deviceId: St
     override val available: Boolean get() = MatrixAuth.session(app)?.deviceId == deviceId
 
     override suspend fun current(): String =
-        MatrixAuth.activeSession(app, deviceId)?.accessToken ?: throw IllegalStateException("Matrix isn't signed in any more. Connect Matrix on Prism's Phone tab.")
+        MatrixAuth.activeSession(app, deviceId)?.accessToken ?: throw IllegalStateException("Matrix isn't signed in any more. Sign in to QuickMe on Prism's Phone tab.")
 
     override suspend fun refreshed(stale: String): String? = MatrixAuth.refreshed(app, deviceId, stale)
 }
