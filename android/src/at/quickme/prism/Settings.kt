@@ -30,7 +30,7 @@ object Settings {
         "relay_url", "relay_token", "t3_url", "prism_url", "rocky_provisioning", "rocky_peers", "device_name",
         "telemetry_url", "telemetry_user", "telemetry_password", "netbird_setup_key", "netbird_management_url",
         "background_restricted", "background_charging_only", "activity_recognition_denied", "background_exempt", "hotspot_key",
-        "assistant_url", "assistant_api_key", "assistant_model", "dictation_model", "dictation_language", "matrix_homeserver", "matrix_access_token",
+        "assistant_url", "assistant_api_key", "assistant_model", "dictation_model", "dictation_language",
         "call_mac", "watch_name",
     )
 
@@ -225,12 +225,4 @@ object Settings {
     /** The language Claude's dictation listens for (a tag such as "de"; German also takes English and mixed speech). */
     @JvmStatic
     fun dictationLanguage(c: Context): String = get(c, "dictation_language").ifEmpty { "de" }
-
-    /** The owner's Matrix homeserver (client-server API base URL), for the assistant's Matrix tools. */
-    @JvmStatic
-    fun matrixHomeserver(c: Context): String = get(c, "matrix_homeserver")
-
-    /** The owner's Matrix access token; the assistant reads and sends Matrix messages as the owner. */
-    @JvmStatic
-    fun matrixAccessToken(c: Context): String = get(c, "matrix_access_token")
 }
