@@ -115,6 +115,10 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   /v1/presence`, docs/prism-api.md "Presence").
 - `thread_finishes(thread_id, environment_id, host, client, via, title, run_id, state, status, body, finished_at, updated_at)`:
   the T3 threads the leader may tell the phone about ("Finished threads").
+- `running_threads(thread_id, environment_id, host, client, via, project_id, project_name, project_icon, title, status, created_at, updated_at, seen_at)`:
+  every top-level T3 thread running on every host, for the apps' Assistant
+  page, and `project_icons(project_id, revision, mime, data, checked_at)`:
+  their projects' favicons ("Running threads").
 - `subscriptions(subscription_id, title, description, script, schedule, timezone, urgency, enabled, created_by, created_at, updated_at, run_requested_at, deleted)`:
   the owner's subscriptions, which devices write (a save replaces the row;
   a delete leaves a tombstone for 30 days, so a late save from another
@@ -1732,6 +1736,36 @@ So a turn that ends while the owner sits at the Mac waits; if the idle
 minute then runs out without input, the Mac writes `present` false and the
 turn is sent retroactively. A thread that runs again supersedes a turn still
 held. Rows stay a week.
+
+## Running threads
+
+The same scans keep `running_threads` (`worker/src/threads.rs`,
+`rocky-prism/src/running_threads.rs`) for the apps' Assistant page
+(`GET /v1/threads`, docs/prism-api.md): one row per top-level thread listed
+active (running, about to, or waiting for the owner), Prism's agents
+included, subagents and delegated work not. The leader writes the threads
+of the T3s it scans, each `prism host` those of its own T3. A row names
+the route its scan reached it through (`client`, `via`), and keeps that
+route while it still lists the thread, so a thread two routes see doesn't
+flap between them.
+
+A scan writes a row only when what the apps show changed (status, title,
+project, host) or it last confirmed it 5 minutes ago (`seen_at`), so a
+running thread costs a write every 5 minutes, not every 30 seconds. A row
+whose route answered without listing it is deleted at once; one nobody
+confirmed for 15 minutes (its host and the leader both lost its T3) is no
+longer shown and is pruned.
+
+Each scan asks every T3 with such a thread for its projects
+(`t3_project_list`) for the project's ID as Prism names it, its name and
+the icon chosen in T3 (`projectIcon`). For a project without one, T3 shows
+the favicon it finds in the workspace (`faviconPath`); the scan fetches it
+through T3's client API with the client session of the host the thread runs
+on (`assets.createUrl` with `{"_tag": "project-favicon", "cwd":
+<workspaceRoot>}`, then the signed `/api/assets/…` file), at most once an
+hour per project and only when T3's `fileRevision` changed, into
+`project_icons` (base64). A file over 48 KiB is not kept: Rocky's frames are
+small, and the apps then draw their own icon.
 
 ## Publications
 

@@ -130,6 +130,12 @@ Each slice ships and is verified on its own.
    on Android and macOS, with its host, project and status; tapping opens
    it; the prompt box starts a lobby thread. Verified: threads started on
    david-mb and david-tp both appear, delegates don't.
+   *Built:* the scans replicate `running_threads` and the projects'
+   favicons (`project_icons`), the replica answers `GET /v1/threads`
+   (docs/prism-api.md, "Threads"), and the apps have an Assistant tab whose
+   threads show their project's icon in T3. Until the lobby (slice 5) the
+   prompt box starts a thread as the phone's assistant does (`target` and
+   `projectId` `auto`).
 2. **Moving Spaces.** `prism space move` with an explicit target. Verified:
    a Space with a commit, an uncommitted change and an untracked file moves
    from david-mb to david-tp and back, its micro-app URL keeps working, and

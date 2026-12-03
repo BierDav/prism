@@ -46,6 +46,7 @@ class MainActivity : ComponentActivity() {
         /** Opens this alert (its id, a Long) on the Alerts tab. */
         const val EXTRA_ALERT = "alertId"
         const val TAB_ALERTS = "alerts"
+        const val TAB_ASSISTANT = "assistant"
         const val TAB_MACHINES = "machines"
         const val TAB_SUBSCRIPTIONS = "subscriptions"
         const val TAB_PHONE = "phone"
@@ -132,6 +133,7 @@ class MainActivity : ComponentActivity() {
 
 enum class Tab(val key: String, val label: String, private val glyph: ImageVector) {
     Alerts(MainActivity.TAB_ALERTS, "Alerts", PrismIcons.Prism),
+    Assistant(MainActivity.TAB_ASSISTANT, "Assistant", PrismIcons.Sparkle),
     Machines(MainActivity.TAB_MACHINES, "Machines", PrismIcons.Server),
     Subscriptions(MainActivity.TAB_SUBSCRIPTIONS, "Subscriptions", PrismIcons.Bell),
     Phone(MainActivity.TAB_PHONE, "Phone", PrismIcons.Phone);
@@ -159,6 +161,7 @@ private fun Home(
     val machines = remember { MachinesState() }
     val questions = remember { QuestionsState() }
     val subscriptions = remember { SubscriptionsState() }
+    val threads = remember { AssistantState() }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -178,6 +181,7 @@ private fun Home(
             scope.launch { alerts.load(context) }
             scope.launch { questions.load(context) }
             scope.launch { subscriptions.load(context) }
+            scope.launch { threads.load(context) }
             scope.launch { Approver.load(context) }
         }
         PrismPush.listen(reload)
@@ -200,11 +204,13 @@ private fun Home(
     HomeScaffold(
         nav, alerts, pending, questions,
         subscriptions = subscriptions,
+        threads = threads,
         snackbar = snackbar,
         tabContent = { t, padding ->
             val show: (String) -> Unit = { text -> scope.launch { snackbar.showSnackbar(text) } }
             when (t) {
                 Tab.Alerts -> AlertsTab(alerts, padding, show, onOpen = nav::openAlert, selected = nav.alert)
+                Tab.Assistant -> AssistantTab(threads, padding, show)
                 Tab.Machines -> {
                     MachinesPoll(machines)
                     MachinesTab(machines, padding)

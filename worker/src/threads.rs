@@ -16,8 +16,10 @@
 use crate::push::Pusher;
 use crate::t3::T3Hub;
 use rocky_prism::{
-    FinishDecision, Notification, PrismClient, THREAD_ACTIVE, THREAD_HELD, THREAD_SEEN,
-    THREAD_SENT, THREAD_SKIPPED, ThreadFinishRow, finish_decision, truncate,
+    FinishDecision, Notification, PROJECT_ICON_CHECK_SECS, PROJECT_ICON_MAX_BYTES, PrismClient,
+    ProjectIconRow, RUNNING_THREAD_REFRESH_SECS, RunningThreadRow, T3ClientSessionRow,
+    THREAD_ACTIVE, THREAD_HELD, THREAD_SEEN, THREAD_SENT, THREAD_SKIPPED, ThreadFinishRow,
+    finish_decision, truncate,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -63,6 +65,9 @@ pub struct ListedThread {
     pub latest_run_id: String,
     #[serde(default, deserialize_with = "null_default")]
     pub parent_thread_id: String,
+    /// T3's ID of the thread's project (empty: none).
+    #[serde(default, deserialize_with = "null_default")]
+    pub project_id: String,
     #[serde(default)]
     pub delegated_from: Option<Value>,
     #[serde(default, deserialize_with = "null_default")]
@@ -74,7 +79,7 @@ pub struct ListedThread {
 impl ListedThread {
     /// A thread of its own, which the owner started or an agent made as a
     /// new top-level thread, not a subagent or delegated work.
-    fn top_level(&self) -> bool {
+    pub(crate) fn top_level(&self) -> bool {
         self.parent_thread_id.is_empty() && self.delegated_from.as_ref().is_none_or(Value::is_null)
     }
 }
@@ -416,6 +421,317 @@ pub async fn track_thread_finishes(
     Ok(())
 }
 
+/// A T3 project as the Assistant page shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProjectInfo {
+    /// Prism's project ID: `repo:<canonical key>`, else `host:<machine>/<T3 ID>`.
+    pub id: String,
+    pub name: String,
+    /// The icon chosen in T3 (`projectIcon`, JSON), empty: none.
+    pub icon: String,
+    /// Where T3 looks for its favicon, and the file it found (empty: none).
+    pub workspace_root: String,
+    pub favicon_path: String,
+}
+
+/// A T3's projects, per T3 project ID.
+type ProjectNames = BTreeMap<String, ProjectInfo>;
+
+/// [`ProjectNames`] of `src`'s T3; None when it doesn't answer.
+async fn project_names(t3: &T3Hub, src: &SourceThreads) -> Option<ProjectNames> {
+    let mut out = ProjectNames::new();
+    let mut cursor: Option<u64> = None;
+    for _ in 0..10 {
+        let mut args = json!({"limit": 100});
+        if let Some(c) = cursor {
+            args["cursor"] = json!(c);
+        }
+        let list = t3
+            .call(&src.client, &src.via, "t3_project_list", args)
+            .await
+            .ok()?;
+        for p in list["projects"].as_array().into_iter().flatten() {
+            let id = p["id"].as_str().unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let name = p["title"]
+                .as_str()
+                .or_else(|| p["name"].as_str())
+                .unwrap_or_default();
+            let prism_id = match p
+                .pointer("/repositoryIdentity/canonicalKey")
+                .and_then(Value::as_str)
+                .filter(|k| !k.is_empty())
+            {
+                Some(key) => format!("repo:{key}"),
+                None => format!("host:{}/{id}", src.host),
+            };
+            let icon = p
+                .get("projectIcon")
+                .filter(|v| v.is_object())
+                .map(Value::to_string)
+                .unwrap_or_default();
+            let text = |k: &str| p[k].as_str().unwrap_or_default().to_string();
+            out.insert(
+                id.to_string(),
+                ProjectInfo {
+                    id: prism_id,
+                    name: name.to_string(),
+                    icon,
+                    workspace_root: text("workspaceRoot"),
+                    favicon_path: text("faviconPath"),
+                },
+            );
+        }
+        let next = list["nextCursor"].as_u64();
+        if next.is_none() || next <= cursor {
+            break;
+        }
+        cursor = next;
+    }
+    Some(out)
+}
+
+/// What a scan changes in `running_threads`: the rows to write and the
+/// threads to forget. `existing` is every row (`list_running_thread_rows`),
+/// `projects` the project names per route (`client\0via`) that answered.
+///
+/// One row per top-level thread listed active, through the route its row
+/// already names while that route still lists it (a thread two routes see
+/// doesn't flap between them), else preferring the direct one. A row is
+/// written only when what the apps show changed or it was last confirmed
+/// [`RUNNING_THREAD_REFRESH_SECS`] ago. A row whose route answered without
+/// listing it is forgotten.
+pub(crate) fn plan_running_threads(
+    existing: &[RunningThreadRow],
+    listing: &[SourceThreads],
+    projects: &BTreeMap<String, ProjectNames>,
+    now: i64,
+) -> (Vec<RunningThreadRow>, Vec<String>) {
+    let existing: BTreeMap<&str, &RunningThreadRow> =
+        existing.iter().map(|r| (r.thread_id.as_str(), r)).collect();
+    let mut covered = BTreeSet::new();
+    let mut collapsed: BTreeMap<&str, (&SourceThreads, &ListedThread)> = BTreeMap::new();
+    let mut listed_on: BTreeMap<&str, BTreeMap<String, &SourceThreads>> = BTreeMap::new();
+    for src in listing {
+        let Some(threads) = &src.threads else {
+            continue;
+        };
+        covered.insert(src.key());
+        for t in threads {
+            if t.thread_id.is_empty() || !t.top_level() {
+                continue;
+            }
+            listed_on
+                .entry(t.thread_id.as_str())
+                .or_default()
+                .insert(src.key(), src);
+            match collapsed.get(t.thread_id.as_str()) {
+                Some((have, _)) if have.via.is_empty() || !src.via.is_empty() => {}
+                _ => {
+                    collapsed.insert(t.thread_id.as_str(), (src, t));
+                }
+            }
+        }
+    }
+
+    let mut save = Vec::new();
+    for (id, (mut src, t)) in collapsed.iter().map(|(id, v)| (*id, *v)) {
+        let old = existing.get(id).copied();
+        if let Some(stay) = old.and_then(|o| listed_on[id].get(&o.route())) {
+            src = stay;
+        }
+        let names = projects.get(&src.key());
+        let (project_id, project_name, project_icon) = if t.project_id.is_empty() {
+            Default::default()
+        } else if let Some(found) = names.and_then(|n| n.get(&t.project_id)) {
+            (found.id.clone(), found.name.clone(), found.icon.clone())
+        } else if let Some(o) = old.filter(|o| names.is_none() && !o.project_id.is_empty()) {
+            // The project list didn't answer this time: keep what we knew.
+            (
+                o.project_id.clone(),
+                o.project_name.clone(),
+                o.project_icon.clone(),
+            )
+        } else {
+            (
+                format!("host:{}/{}", src.host, t.project_id),
+                String::new(),
+                String::new(),
+            )
+        };
+        let row = RunningThreadRow {
+            thread_id: id.to_string(),
+            environment_id: src.environment_of(t),
+            host: src.host.clone(),
+            client: src.client.clone(),
+            via: src.via.clone(),
+            project_id,
+            project_name,
+            project_icon,
+            title: t.title.clone(),
+            status: t.status.clone(),
+            created_at: parse_time(&t.created_at).unwrap_or(0),
+            updated_at: parse_time(&t.updated_at).unwrap_or(0),
+            seen_at: now,
+        };
+        if old.is_some_and(|o| {
+            o.route() == row.route()
+                && o.same_view(&row)
+                && now - o.seen_at < RUNNING_THREAD_REFRESH_SECS
+        }) {
+            continue;
+        }
+        save.push(row);
+    }
+    let remove = existing
+        .values()
+        .filter(|r| covered.contains(&r.route()) && !collapsed.contains_key(r.thread_id.as_str()))
+        .map(|r| r.thread_id.clone())
+        .collect();
+    (save, remove)
+}
+
+/// Keeps `running_threads` to the top-level threads `listing` shows running
+/// ([`plan_running_threads`]), with their projects' names and icons from each
+/// T3, and their favicons in `project_icons` ([`refresh_project_icons`])
+/// through the T3 client `sessions` of the hosts they run on.
+pub async fn track_running_threads(
+    client: &PrismClient,
+    t3: &T3Hub,
+    listing: &[SourceThreads],
+    sessions: &[T3ClientSessionRow],
+    now: i64,
+) -> Result<(), String> {
+    let mut projects = BTreeMap::new();
+    for src in listing {
+        let with_project = src
+            .threads
+            .as_ref()
+            .is_some_and(|ts| ts.iter().any(|t| t.top_level() && !t.project_id.is_empty()));
+        if with_project && let Some(names) = project_names(t3, src).await {
+            projects.insert(src.key(), names);
+        }
+    }
+    let existing = client
+        .list_running_thread_rows()
+        .await
+        .map_err(|e| e.to_string())?;
+    let (save, remove) = plan_running_threads(&existing, listing, &projects, now);
+    client
+        .apply_running_threads(&save, &remove)
+        .await
+        .map_err(|e| e.to_string())?;
+    // The projects of the threads listed now, on the host each runs on.
+    let mut shown = BTreeMap::new();
+    for src in listing {
+        let (Some(threads), Some(names)) = (&src.threads, projects.get(&src.key())) else {
+            continue;
+        };
+        for t in threads.iter().filter(|t| t.top_level()) {
+            if let Some(p) = names.get(&t.project_id) {
+                shown
+                    .entry(p.id.clone())
+                    .or_insert((src.host.clone(), p.clone()));
+            }
+        }
+    }
+    refresh_project_icons(client, shown.into_values().collect(), sessions, now).await
+}
+
+/// Fetches the favicon T3 shows for each of `projects` (on the host named
+/// with it) that has none chosen in T3, through T3's client API: a signed
+/// URL from `assets.createUrl` (`project-favicon`), then the file. Asked
+/// again only [`PROJECT_ICON_CHECK_SECS`] after the last check, downloaded
+/// only when T3's `fileRevision` changed; a failure keeps what was there
+/// until the next check.
+pub(crate) async fn refresh_project_icons(
+    client: &PrismClient,
+    projects: Vec<(String, ProjectInfo)>,
+    sessions: &[T3ClientSessionRow],
+    now: i64,
+) -> Result<(), String> {
+    let wanted: Vec<_> = projects
+        .into_iter()
+        .filter(|(_, p)| {
+            p.icon.is_empty() && !p.workspace_root.is_empty() && !p.favicon_path.is_empty()
+        })
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let have: BTreeMap<String, ProjectIconRow> = client
+        .list_project_icons()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|r| (r.project_id.clone(), r))
+        .collect();
+    for (host, p) in wanted {
+        let old = have.get(&p.id);
+        if old.is_some_and(|o| now - o.checked_at < PROJECT_ICON_CHECK_SECS) {
+            continue;
+        }
+        let Some(session) = sessions.iter().find(|s| s.machine == host) else {
+            continue;
+        };
+        let mut row = old.cloned().unwrap_or_else(|| ProjectIconRow {
+            project_id: p.id.clone(),
+            ..ProjectIconRow::default()
+        });
+        row.checked_at = now;
+        if let Ok((revision, mime, data)) = fetch_favicon(session, &p, old).await {
+            row.revision = revision;
+            if let Some((mime, data)) = mime.zip(data) {
+                row.mime = mime;
+                row.data = data;
+            }
+        }
+        client
+            .save_project_icon(&row)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// T3's revision of `p`'s favicon and, when it differs from `old`'s, its
+/// media type and bytes (base64; empty when over [`PROJECT_ICON_MAX_BYTES`]).
+async fn fetch_favicon(
+    session: &T3ClientSessionRow,
+    p: &ProjectInfo,
+    old: Option<&ProjectIconRow>,
+) -> Result<(String, Option<String>, Option<String>), String> {
+    use data_encoding::BASE64;
+    let rpc = crate::approvals::T3Rpc::new(&session.origin, &session.token);
+    let minted = rpc
+        .call(
+            "assets.createUrl",
+            json!({"resource": {
+                "_tag": "project-favicon",
+                "cwd": p.workspace_root,
+                "path": p.favicon_path,
+            }}),
+        )
+        .await?;
+    let url = minted["relativeUrl"].as_str().unwrap_or_default();
+    if !url.starts_with("/api/assets/") {
+        return Err("T3 gave no favicon URL".into());
+    }
+    let revision = minted["fileRevision"]
+        .as_str()
+        .filter(|r| !r.is_empty())
+        .unwrap_or(url)
+        .to_string();
+    if old.is_some_and(|o| o.revision == revision) {
+        return Ok((revision, None, None));
+    }
+    let (mime, bytes) = rpc.get_bytes(url, PROJECT_ICON_MAX_BYTES).await?;
+    let data = bytes.map(|b| BASE64.encode(&b)).unwrap_or_default();
+    Ok((revision, Some(mime), Some(data)))
+}
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReadMeta {
@@ -618,10 +934,15 @@ pub async fn deliver_thread_finishes(
     Ok(())
 }
 
-/// Forgets threads that ended, or stopped changing, a week ago.
+/// Forgets threads that ended, or stopped changing, a week ago, and running
+/// threads nobody confirmed for [`rocky_prism::RUNNING_THREAD_STALE_SECS`].
 pub async fn prune_thread_finishes(client: &PrismClient, now: i64) -> Result<(), String> {
     client
         .prune_thread_finishes(now - KEEP_SECS)
+        .await
+        .map_err(|e| e.to_string())?;
+    client
+        .prune_running_threads(now - rocky_prism::RUNNING_THREAD_STALE_SECS)
         .await
         .map_err(|e| e.to_string())
 }
@@ -981,6 +1302,314 @@ mod tests {
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["body"], "Done over the direct route.");
         assert_eq!(r.state("t1").await, THREAD_SENT);
+    }
+
+    #[tokio::test]
+    async fn running_threads_list_every_top_level_thread_with_its_project() {
+        let r = rig().await;
+        r.client
+            .save_agent(&AgentRow {
+                thread_id: "prism-agent".into(),
+                client: "david-server".into(),
+                state: "active".into(),
+                ..AgentRow::default()
+            })
+            .await
+            .unwrap();
+        r.list(
+            "owner",
+            "running",
+            "r1",
+            NOW,
+            json!({"projectId": "project-platform", "createdAt": iso(NOW - 60)}),
+        );
+        r.list(
+            "prism-agent",
+            "waiting",
+            "r2",
+            NOW,
+            json!({"createdAt": iso(NOW - 30)}),
+        );
+        r.list(
+            "child",
+            "running",
+            "r",
+            NOW,
+            json!({"parentThreadId": "owner"}),
+        );
+        r.list(
+            "delegated",
+            "running",
+            "r",
+            NOW,
+            json!({"delegatedFrom": {"threadId": "owner"}}),
+        );
+        let track = |now: i64| {
+            let r = &r;
+            async move {
+                let listing = list_active(&r.hub).await;
+                track_running_threads(&r.client, &r.hub, &listing, &[], now)
+                    .await
+                    .unwrap();
+            }
+        };
+        track(NOW).await;
+        let shown = r.client.list_running_threads(NOW).await.unwrap();
+        let ids: Vec<&str> = shown.iter().map(|t| t.thread_id.as_str()).collect();
+        // Prism's own agents are threads of their own too; subagents and
+        // delegated work are not. Newest first.
+        assert_eq!(ids, ["prism-agent", "owner"]);
+        let owner = &shown[1];
+        assert_eq!(owner.host, "david-server");
+        assert_eq!(owner.environment_id, "env-mb");
+        assert_eq!(owner.status, "running");
+        assert_eq!(owner.title, "Title owner");
+        assert_eq!(
+            owner.project_id,
+            "repo:gitea.quickme.at/x/selfhosted-platform"
+        );
+        assert_eq!(owner.project_name, "selfhosted-platform");
+        assert_eq!(owner.project_icon, "");
+        assert_eq!(shown[0].project_id, "");
+
+        // Its turn ended: gone at the next scan.
+        r.list("owner", "completed", "r1", NOW + 20, json!({}));
+        track(NOW + 30).await;
+        let ids: Vec<String> = r
+            .client
+            .list_running_threads(NOW + 30)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.thread_id)
+            .collect();
+        assert_eq!(ids, ["prism-agent"]);
+
+        // A T3 that doesn't answer forgets nothing; its rows go stale.
+        r.t3.list_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        track(NOW + 60).await;
+        assert_eq!(
+            r.client.list_running_threads(NOW + 60).await.unwrap().len(),
+            1
+        );
+        let later = NOW + rocky_prism::RUNNING_THREAD_STALE_SECS + 1;
+        assert!(
+            r.client
+                .list_running_threads(later)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// T3's client API for favicons: `assets.createUrl` over the WebSocket
+    /// and the signed file; counts both, the file `favicon` at `revision`.
+    #[derive(Clone, Default)]
+    struct FaviconT3 {
+        mints: Arc<std::sync::atomic::AtomicUsize>,
+        downloads: Arc<std::sync::atomic::AtomicUsize>,
+        revision: Arc<std::sync::Mutex<String>>,
+        favicon: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    async fn favicon_t3(t3: FaviconT3) -> String {
+        use axum::extract::ws::{Message as WsMessage, WebSocketUpgrade};
+        use axum::response::IntoResponse;
+        use std::sync::atomic::Ordering::SeqCst;
+        let app = axum::Router::new()
+            .route(
+                "/ws",
+                axum::routing::get(
+                    |axum::extract::State(t3): axum::extract::State<FaviconT3>, ws: WebSocketUpgrade| async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            if let Some(Ok(WsMessage::Text(raw))) = socket.recv().await {
+                                let v: Value = serde_json::from_str(&raw).unwrap();
+                                assert_eq!(v["tag"], "assets.createUrl");
+                                assert_eq!(v["payload"]["resource"]["_tag"], "project-favicon");
+                                assert_eq!(v["payload"]["resource"]["cwd"], "/srv/selfhosted-platform");
+                                t3.mints.fetch_add(1, SeqCst);
+                                let revision = t3.revision.lock().unwrap().clone();
+                                let reply = json!({"_tag": "Exit", "requestId": "1", "exit": {"_tag": "Success",
+                                    "value": {"relativeUrl": "/api/assets/signed-token/favicon.png",
+                                              "expiresAt": 1, "fileRevision": revision}}});
+                                let _ = socket.send(WsMessage::Text(reply.to_string().into())).await;
+                            }
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/api/assets/signed-token/favicon.png",
+                axum::routing::get(|axum::extract::State(t3): axum::extract::State<FaviconT3>| async move {
+                    t3.downloads.fetch_add(1, SeqCst);
+                    let body = t3.favicon.lock().unwrap().clone();
+                    ([(axum::http::header::CONTENT_TYPE, "image/png")], body).into_response()
+                }),
+            )
+            .with_state(t3);
+        serve(app).await
+    }
+
+    #[tokio::test]
+    async fn favicons_come_from_t3_and_only_again_when_they_changed() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let r = rig().await;
+        let t3 = FaviconT3::default();
+        *t3.revision.lock().unwrap() = "rev-1".into();
+        *t3.favicon.lock().unwrap() = b"\x89PNG first".to_vec();
+        let origin = favicon_t3(t3.clone()).await;
+        let sessions = [T3ClientSessionRow {
+            machine: "david-mb".into(),
+            origin,
+            token: "client-token".into(),
+            environment_id: "env-mb".into(),
+            expires_at: NOW + 3600,
+        }];
+        let platform = ProjectInfo {
+            id: "repo:gitea.quickme.at/x/selfhosted-platform".into(),
+            name: "selfhosted-platform".into(),
+            workspace_root: "/srv/selfhosted-platform".into(),
+            favicon_path: "/srv/selfhosted-platform/favicon.png".into(),
+            ..ProjectInfo::default()
+        };
+        // One with an icon chosen in T3, one without a favicon, one on a
+        // host without a session: none of them is asked for.
+        let chosen = ProjectInfo {
+            id: "repo:x/chosen".into(),
+            icon: r#"{"kind":"emoji","emoji":"🚀"}"#.into(),
+            ..platform.clone()
+        };
+        let plain = ProjectInfo {
+            id: "repo:x/plain".into(),
+            favicon_path: String::new(),
+            ..platform.clone()
+        };
+        let projects = |at: &str| {
+            vec![
+                (at.to_string(), platform.clone()),
+                ("david-mb".to_string(), chosen.clone()),
+                ("david-mb".to_string(), plain.clone()),
+                (
+                    "david-tp".to_string(),
+                    ProjectInfo {
+                        id: "repo:x/elsewhere".into(),
+                        ..platform.clone()
+                    },
+                ),
+            ]
+        };
+        refresh_project_icons(&r.client, projects("david-mb"), &sessions, NOW)
+            .await
+            .unwrap();
+        let icon = r
+            .client
+            .project_icon(&platform.id)
+            .await
+            .unwrap()
+            .expect("favicon kept");
+        assert_eq!(icon.mime, "image/png");
+        assert_eq!(icon.revision, "rev-1");
+        assert_eq!(
+            data_encoding::BASE64.decode(icon.data.as_bytes()).unwrap(),
+            b"\x89PNG first"
+        );
+        assert_eq!(r.client.list_project_icons().await.unwrap().len(), 1);
+        assert_eq!((t3.mints.load(SeqCst), t3.downloads.load(SeqCst)), (1, 1));
+
+        // Within the hour: not asked again.
+        refresh_project_icons(&r.client, projects("david-mb"), &sessions, NOW + 60)
+            .await
+            .unwrap();
+        assert_eq!(t3.mints.load(SeqCst), 1);
+        // An hour later, unchanged: asked, not downloaded.
+        let later = NOW + PROJECT_ICON_CHECK_SECS;
+        refresh_project_icons(&r.client, projects("david-mb"), &sessions, later)
+            .await
+            .unwrap();
+        assert_eq!((t3.mints.load(SeqCst), t3.downloads.load(SeqCst)), (2, 1));
+        // Changed, and too large to keep: no picture, so the apps draw T3's other icon.
+        *t3.revision.lock().unwrap() = "rev-2".into();
+        *t3.favicon.lock().unwrap() = vec![0; PROJECT_ICON_MAX_BYTES + 1];
+        let again = later + PROJECT_ICON_CHECK_SECS;
+        refresh_project_icons(&r.client, projects("david-mb"), &sessions, again)
+            .await
+            .unwrap();
+        assert_eq!(t3.downloads.load(SeqCst), 2);
+        assert_eq!(r.client.project_icon(&platform.id).await.unwrap(), None);
+    }
+
+    #[test]
+    fn running_threads_are_written_only_when_they_change_or_need_confirming() {
+        let listed = |status: &str, via: &str| SourceThreads {
+            client: "david-server".into(),
+            via: via.into(),
+            host: "david-mb".into(),
+            threads: Some(vec![ListedThread {
+                thread_id: "t1".into(),
+                title: "Fix the build".into(),
+                status: status.into(),
+                link: "[T](t3-thread://v2/env-mb/t1)".into(),
+                updated_at: iso(NOW),
+                ..ListedThread::default()
+            }]),
+        };
+        let none = BTreeMap::new();
+        let (save, remove) = plan_running_threads(&[], &[listed("running", "")], &none, NOW);
+        assert_eq!(save.len(), 1);
+        assert!(remove.is_empty());
+        let row = save[0].clone();
+        assert_eq!(
+            (row.host.as_str(), row.environment_id.as_str()),
+            ("david-mb", "env-mb")
+        );
+
+        // Unchanged, and T3's own update time moving on: nothing to write.
+        let mut busier = listed("running", "");
+        busier.threads.as_mut().unwrap()[0].updated_at = iso(NOW + 25);
+        let existing = std::slice::from_ref(&row);
+        assert!(
+            plan_running_threads(existing, &[busier.clone()], &none, NOW + 30)
+                .0
+                .is_empty()
+        );
+        // A second route listing it too doesn't move it.
+        let both = [listed("running", "env-relay"), busier.clone()];
+        assert!(
+            plan_running_threads(existing, &both, &none, NOW + 30)
+                .0
+                .is_empty()
+        );
+        // Confirmed again after the refresh interval.
+        let due = NOW + RUNNING_THREAD_REFRESH_SECS;
+        assert_eq!(
+            plan_running_threads(existing, &[busier], &none, due)
+                .0
+                .len(),
+            1
+        );
+        // A change the apps show is written at once.
+        let waiting = plan_running_threads(existing, &[listed("waiting", "")], &none, NOW + 30).0;
+        assert_eq!(waiting[0].status, "waiting");
+        // Another route answering without it leaves it alone; its own route
+        // answering without it forgets it.
+        let other = SourceThreads {
+            threads: Some(Vec::new()),
+            ..listed("running", "env-relay")
+        };
+        assert!(
+            plan_running_threads(existing, &[other], &none, NOW + 30)
+                .1
+                .is_empty()
+        );
+        let empty = SourceThreads {
+            threads: Some(Vec::new()),
+            ..listed("running", "")
+        };
+        assert_eq!(
+            plan_running_threads(existing, &[empty], &none, NOW + 30).1,
+            ["t1"]
+        );
     }
 
     #[test]

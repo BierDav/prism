@@ -913,7 +913,25 @@ private fun Assist(
         shown = session.conversationId.takeIf { !session.transcript.isEmpty },
         nowSeconds = System.currentTimeMillis() / 1000,
     )
-    val stripChats = recent.map { at.quickme.prism.assistant.RecentChat(it.id, at.quickme.prism.assistant.ChatLabeler.label(context, it.id), it.running, it.createdAt) }
+    // Chats that are T3 threads in a project show that project's icon in T3.
+    var threadProjects by remember { mutableStateOf<Map<String, at.quickme.prism.shared.ProjectLook>>(emptyMap()) }
+    LaunchedEffect(Unit) {
+        suspend fun load() {
+            threadProjects = try {
+                PrismApi.call(context) { threads() }.mapNotNull { t -> t.projectLook?.let { t.id to it } }.toMap()
+            } catch (e: PrismError) {
+                threadProjects
+            }
+        }
+        load()
+        PrismApi.changes(listOf("running_threads", "project_icons")).collect { load() }
+    }
+    val stripChats = recent.map {
+        at.quickme.prism.assistant.RecentChat(
+            it.id, at.quickme.prism.assistant.ChatLabeler.label(context, it.id), it.running, it.createdAt,
+            project = threadProjects[it.id],
+        )
+    }
     // Chats without a label (another device's, or one whose labeling failed)
     // get one, asked again each minute until they have it; each opens at once.
     LaunchedEffect(recent.map { it.id }) {

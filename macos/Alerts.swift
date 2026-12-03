@@ -159,6 +159,13 @@ final class PrismStore: ObservableObject {
     /// The last Stop that failed, for the Published section.
     @Published var publicationError: String?
 
+    /// The Assistant tab: every top-level T3 thread running on every host, nil until loaded.
+    @Published private(set) var threads: [RunningThread]?
+    @Published private(set) var startingThread = false
+    @Published var threadError: String?
+    /// Decoded project favicons, by project and revision (nil: it didn't load).
+    @Published private var favicons: [String: NSImage?] = [:]
+
     /// The Subscriptions tab: nil until loaded.
     @Published private(set) var subscriptions: SubscriptionList?
     @Published private(set) var subscriptionsError: String?
@@ -334,7 +341,7 @@ final class PrismStore: ObservableObject {
     private static let shownTables = [
         "alerts", "alert_actions", "agents", "approvals", "machines", "settings", "hosts",
         "subscriptions", "subscription_state", "subscription_events", "publications",
-        "automations", "micro_apps", "micro_app_spaces",
+        "automations", "micro_apps", "micro_app_spaces", "running_threads", "project_icons",
     ]
 
     private func log(_ text: String) {
@@ -403,6 +410,7 @@ final class PrismStore: ObservableObject {
                 }
                 // From the replica too; a failure keeps the last list.
                 if let fresh = try? await client.publications() { publications = fresh }
+                if let fresh = try? await client.threads() { threads = fresh }
                 updated = Date()
                 connection = .connected
             } catch {
@@ -526,6 +534,46 @@ final class PrismStore: ObservableObject {
                 refresh()
             }
         }
+    }
+
+    // MARK: - Threads
+
+    /// Starts a thread for `text` on the machine and project Prism picks, as
+    /// the phone's assistant does (target and project `auto`).
+    func startThread(_ text: String, onSuccess: @escaping @MainActor () -> Void) {
+        guard let client, !startingThread else { return }
+        startingThread = true
+        threadError = nil
+        let requestID = PrismClient.companion.requestId()
+        Task {
+            defer { startingThread = false }
+            do {
+                _ = try await client.startAgent(
+                    task: "do", target: "auto", request: text, requestId: requestID, model: nil, projectId: "auto")
+                onSuccess()
+                refresh()
+            } catch {
+                threadError = error.text
+            }
+        }
+    }
+
+    private static func faviconKey(_ look: ProjectLook) -> String { "\(look.projectId)\u{0}\(look.favicon)" }
+
+    /// The project's favicon, once loaded (``loadFavicon(_:)``).
+    func favicon(_ look: ProjectLook) -> NSImage? { favicons[Self.faviconKey(look)] ?? nil }
+
+    /// Loads the project's favicon from the replica, once per revision.
+    func loadFavicon(_ look: ProjectLook) async {
+        let key = Self.faviconKey(look)
+        guard let client, favicons[key] == nil else { return }
+        guard let favicon = try? await client.projectFavicon(projectId: look.projectId),
+              favicon.revision == look.favicon
+        else {
+            favicons[key] = .some(nil)
+            return
+        }
+        favicons[key] = .some(NSImage(data: Data(favicon.bytes())))
     }
 
     // MARK: - Machines & Metrics
@@ -864,6 +912,19 @@ final class PrismStore: ObservableObject {
         ]
         store.metricsTime = Date(epoch: now)
         store.subscriptions = sampleSubscriptions(now: now)
+        func thread(_ id: String, _ host: String, _ project: String, _ title: String, _ status: String, since minutes: Double,
+                    icon: ProjectIcon? = nil) -> RunningThread {
+            RunningThread(
+                id: id, environmentId: "sample-env", host: host, projectId: project.isEmpty ? "" : "repo:sample/\(project)",
+                project: project, projectIcon: icon, projectFavicon: "", title: title, status: status, agentId: "",
+                createdAt: ago(minutes), updatedAt: ago(minutes / 2))
+        }
+        store.threads = [
+            thread("t1", "david-mb", "prism", "Assistant page lists every running thread", "running", since: 4),
+            thread("t2", "david-server", "fleet", "Fix #412 KubeNodeNotReady", "waiting", since: 15,
+                   icon: ProjectIcon(kind: "emoji", emoji: "🛠️", text: "", name: "", color: "")),
+            thread("t3", "david-tp", "", "Weather tomorrow in Linz", "running", since: 30),
+        ]
         func publication(_ id: String, _ machine: String, _ name: String, _ code: String, _ target: String, _ title: String,
                          since minutes: Double, authenticated: Bool = false, deadline: Double = 0, endedMinutesAgo: Double = 0,
                          endReason: String = "") -> Publication {

@@ -175,6 +175,19 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
         })
     }
 
+    /** Every top-level T3 thread running on every host, newest first (docs/prism-api.md, "Threads"). */
+    @Throws(Exception::class)
+    suspend fun threads(): List<RunningThread> =
+        decode(send("GET", "/v1/threads"), RunningThreadList.serializer()).threads
+
+    /** The favicon T3 shows for [projectId], or null when Prism keeps none. */
+    @Throws(Exception::class)
+    suspend fun projectFavicon(projectId: String): ProjectFavicon? = try {
+        decode(send("GET", "/v1/projects/${T3Links.encode(projectId)}/favicon"), ProjectFavicon.serializer())
+    } catch (e: PrismError) {
+        if (e.status == 404) null else throw e
+    }
+
     /** The open questions, oldest first. */
     @Throws(Exception::class)
     suspend fun questions(): List<Question> =

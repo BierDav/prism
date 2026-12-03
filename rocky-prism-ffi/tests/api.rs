@@ -4,7 +4,7 @@
 
 use rocky_prism::{
     AGENT_STOP, AgentRow, AlertActionOutcome, ApprovalRow, MachineRow, NewPublication,
-    PUBLICATION_AUTHENTICATED, PrismClient, QuestionRow,
+    PUBLICATION_AUTHENTICATED, PrismClient, ProjectIconRow, QuestionRow, RunningThreadRow,
 };
 use rocky_prism_ffi::{ApiRequest, Replica, open_provisioned_replica};
 use rocky_sdk::Network;
@@ -279,6 +279,49 @@ async fn the_phone_reads_and_acts_through_its_replica() {
         })
         .await
         .expect("question");
+    // Two threads running on david-mb: Prism's agent t-1 and one the owner
+    // started in T3, plus one no scan confirmed for an hour.
+    let running =
+        |id: &str, project: (&str, &str), created_at: i64, seen_at: i64| RunningThreadRow {
+            thread_id: id.into(),
+            environment_id: "env-mb".into(),
+            host: "david-mb".into(),
+            client: "david-mb".into(),
+            project_id: project.0.into(),
+            project_name: project.1.into(),
+            title: format!("Title {id}"),
+            status: "running".into(),
+            created_at,
+            updated_at: created_at,
+            seen_at,
+            ..RunningThreadRow::default()
+        };
+    worker
+        .apply_running_threads(
+            &[
+                running("t-1", ("", ""), now() - 60, now()),
+                running(
+                    "owner",
+                    ("repo:gitea.quickme.at/x/prism", "prism"),
+                    now() - 30,
+                    now(),
+                ),
+                running("gone", ("", ""), now() - 10, now() - 3600),
+            ],
+            &[],
+        )
+        .await
+        .expect("running threads");
+    worker
+        .save_project_icon(&ProjectIconRow {
+            project_id: "repo:gitea.quickme.at/x/prism".into(),
+            revision: "rev-1".into(),
+            mime: "image/png".into(),
+            data: "iVBORw0KGgo=".into(),
+            checked_at: now(),
+        })
+        .await
+        .expect("favicon");
     let approval = json!({"id": "a-1", "title": "Run rm", "source": "claude", "requestedAt": now(),
         "expiresAt": 0, "summary": "", "details": "", "thread": null,
         "options": [{"decision": "accept", "label": "Allow"}], "decision": null});
@@ -388,6 +431,35 @@ async fn the_phone_reads_and_acts_through_its_replica() {
         questions["questions"][0]["questions"][0]["options"][0]["description"],
         "warm"
     );
+    let threads = eventually(&on_phone, "/v1/threads", |b| {
+        b["threads"].as_array().is_some_and(|a| a.len() == 2)
+    })
+    .await;
+    assert_eq!(threads["threads"][0]["id"], "owner");
+    assert_eq!(threads["threads"][0]["project"], "prism");
+    assert_eq!(
+        threads["threads"][0]["projectId"],
+        "repo:gitea.quickme.at/x/prism"
+    );
+    assert_eq!(threads["threads"][0]["environmentId"], "env-mb");
+    assert_eq!(threads["threads"][0]["host"], "david-mb");
+    assert_eq!(threads["threads"][0]["status"], "running");
+    assert_eq!(threads["threads"][0]["agentId"], "");
+    assert_eq!(threads["threads"][1]["id"], "t-1");
+    assert_eq!(threads["threads"][1]["agentId"], "t-1");
+    assert_eq!(threads["threads"][0]["projectFavicon"], "rev-1");
+    assert_eq!(threads["threads"][0]["projectIcon"], Value::Null);
+    assert_eq!(threads["threads"][1]["projectFavicon"], "");
+    let favicon = eventually(
+        &on_phone,
+        "/v1/projects/repo%3Agitea.quickme.at%2Fx%2Fprism/favicon",
+        |b| b["revision"] == "rev-1",
+    )
+    .await;
+    assert_eq!(favicon["mime"], "image/png");
+    assert_eq!(favicon["data"], "iVBORw0KGgo=");
+    let (status, _) = call(&on_phone, "GET", "/v1/projects/repo%3Anone/favicon", None).await;
+    assert_eq!(status, 404);
     let approvals = eventually(&on_phone, "/v1/approvals", |b| {
         b["approvals"].as_array().is_some_and(|a| !a.is_empty())
     })

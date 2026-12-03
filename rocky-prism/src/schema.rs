@@ -11,12 +11,15 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// the agents' shared memory (rocky-prism/src/memories.rs). Version 8 added
 /// `saved_tools` and `saved_tool_revisions`. Version 9 added `automations`,
 /// background Bun/TS scripts with optional micro-app cards. Version 10
-/// added `spaces` for isolated worktrees. Version 11 adds `micro_apps`
-/// and `micro_app_spaces` for registrations and wake requests. All are
+/// added `spaces` for isolated worktrees. Version 11 added `micro_apps`
+/// and `micro_app_spaces` for registrations and wake requests. Version 12
+/// adds `running_threads`, the top-level T3 threads running on every host,
+/// and `project_icons`, their projects' favicons
+/// (rocky-prism/src/running_threads.rs). All are
 /// additive changes, which the first issuer opening with them publishes as a
 /// `continue` seal and every other replica follows (docs/worker.md,
 /// "Schema changes").
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -981,6 +984,65 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 .column(Column::new("revision", Affinity::Integer).required())
                 .column(Column::new("suspended", Affinity::Integer).required())
                 .column(Column::new("wake_requested", Affinity::Integer).required()),
+        )
+        .table(
+            // The top-level T3 threads running on every host, for the apps'
+            // Assistant page (rocky-prism/src/running_threads.rs): one row per
+            // thread, written by the scans (worker/src/threads.rs) when what
+            // the apps show changes or every few minutes to confirm it.
+            Table::replayed("running_threads")
+                .column(Column::new("thread_id", Affinity::Text).required())
+                .column(
+                    Column::new("environment_id", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("host", Affinity::Text).required().default(""))
+                .column(Column::new("client", Affinity::Text).required().default(""))
+                .column(Column::new("via", Affinity::Text).required().default(""))
+                .column(
+                    Column::new("project_id", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("project_name", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("project_icon", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("title", Affinity::Text).required().default(""))
+                .column(Column::new("status", Affinity::Text).required().default(""))
+                .column(
+                    Column::new("created_at", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(
+                    Column::new("updated_at", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(Column::new("seen_at", Affinity::Integer).required()),
+        )
+        .table(
+            // The favicon T3 shows for a project without a chosen icon, one
+            // row per Prism project ID, base64 in `data` (empty: none, or too
+            // large to keep), refreshed by the same scans.
+            Table::replayed("project_icons")
+                .column(Column::new("project_id", Affinity::Text).required())
+                .column(
+                    Column::new("revision", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("mime", Affinity::Text).required().default(""))
+                .column(Column::new("data", Affinity::Text).required().default(""))
+                .column(Column::new("checked_at", Affinity::Integer).required()),
         )
         .build()
         .map_err(|err| PrismError::Storage(err.to_string()))
