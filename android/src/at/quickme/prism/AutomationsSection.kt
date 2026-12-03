@@ -22,11 +22,133 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import at.quickme.prism.shared.Automation
 import at.quickme.prism.shared.MicroApp
+import at.quickme.prism.shared.SpaceOverview
+import at.quickme.prism.shared.SpaceThread
 import at.quickme.prism.ui.SectionHeader
 import at.quickme.prism.ui.dpadStop
 
 /**
- * Adds the **Automations & Apps** card list to a [LazyListScope]:
+ * Adds the **Spaces** card list to a [LazyListScope] for the Garden tab:
+ * each Space shows its name, host, status badge, clickable micro-app URL,
+ * and a compact list of attached T3 threads.
+ */
+internal fun LazyListScope.spacesItems(
+    spaces: List<SpaceOverview>,
+    onOpenUrl: (String) -> Unit,
+) {
+    if (spaces.isEmpty()) return
+
+    item(key = "h-spaces") {
+        SectionHeader("Spaces", Modifier.padding(start = 4.dp)) {
+            Text(
+                "${spaces.size}",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+
+    itemsIndexed(spaces, key = { _, s -> "space-" + s.id }) { i, space ->
+        SpaceCard(
+            space = space,
+            shape = segmentShape(i, spaces.size),
+            onOpenUrl = onOpenUrl,
+        )
+    }
+}
+
+@Composable
+private fun SpaceCard(
+    space: SpaceOverview,
+    shape: Shape,
+    onOpenUrl: (String) -> Unit,
+) {
+    Surface(
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth().dpadStop(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    space.displayTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                StatusBadge(
+                    status = space.status.ifBlank { "creating" },
+                    enabled = space.status.equals("running", ignoreCase = true),
+                )
+            }
+            if (space.host.isNotBlank()) {
+                Text(
+                    space.host + if (space.branch.isNotBlank()) " · ${space.branch}" else "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (space.microAppUrl.isNotBlank()) {
+                TextButton(
+                    onClick = { onOpenUrl(space.microAppUrl) },
+                    modifier = Modifier.align(Alignment.Start),
+                ) {
+                    Text(space.microAppUrl, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (space.threads.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    space.threads.forEach { thread ->
+                        SpaceThreadRow(thread = thread, onOpenUrl = onOpenUrl)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpaceThreadRow(
+    thread: SpaceThread,
+    onOpenUrl: (String) -> Unit,
+) {
+    val label = buildString {
+        append(thread.displayTitle)
+        if (thread.status.isNotBlank()) append(" (${thread.status})")
+    }
+    if (thread.link.isNotBlank()) {
+        TextButton(onClick = { onOpenUrl(thread.link) }) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    } else {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(vertical = 2.dp),
+        )
+    }
+}
+
+/**
+ * Adds the **Automations** card list to a [LazyListScope]:
  * - Each [Automation] renders its micro-app card (title, subtitle, status badge,
  *   enable/disable switch, and clickable URL if exposed).
  * - Each registered [MicroApp] renders its card (title, subtitle, Space state
@@ -43,7 +165,7 @@ internal fun LazyListScope.automationsAndAppsItems(
     if (total == 0) return
 
     item(key = "h-automations-apps") {
-        SectionHeader("Automations & Apps", Modifier.padding(start = 4.dp)) {
+        SectionHeader("Automations", Modifier.padding(start = 4.dp)) {
             Text(
                 "$total",
                 style = MaterialTheme.typography.labelLarge,

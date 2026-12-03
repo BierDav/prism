@@ -60,3 +60,34 @@ data class MicroApp(
     val displaySubtitle: String
         get() = card.subtitle.ifBlank { machine }
 }
+
+/** A T3 thread attached to a Space. */
+@Serializable
+data class SpaceThread(
+    val threadId: String,
+    val title: String = "",
+    val status: String = "",
+    val link: String = "",
+    val updatedAt: Long = 0,
+) {
+    val displayTitle: String
+        get() = title.ifBlank { threadId }
+}
+
+/** An isolated Space workspace with its micro-app URL and attached T3 threads. */
+@Serializable
+data class SpaceOverview(
+    val id: String,
+    val name: String = "",
+    val host: String = "",
+    val status: String = "creating",
+    val workPath: String = "",
+    val repoUrl: String = "",
+    val branch: String = "",
+    val microAppUrl: String = "",
+    val threads: List<SpaceThread> = emptyList(),
+    val updatedAt: Long = 0,
+) {
+    val displayTitle: String
+        get() = name.ifBlank { id }
+}

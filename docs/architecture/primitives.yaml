@@ -29,7 +29,8 @@ primitives:
       - docs/assistant-audio.md
       - docs/calls.md
       - docs/pixel-buds.md
-    adrs: []
+    adrs:
+      - docs/decisions/0002-inbox-and-garden.md
 
   - id: macos-app
     group: clients
@@ -39,7 +40,8 @@ primitives:
       - macos/
     docs:
       - docs/direct-fix.md
-    adrs: []
+    adrs:
+      - docs/decisions/0002-inbox-and-garden.md
 
   - id: shared-kmp
     group: clients
@@ -48,7 +50,8 @@ primitives:
     code:
       - shared/
     docs: []
-    adrs: []
+    adrs:
+      - docs/decisions/0002-inbox-and-garden.md
 
   - id: prism-cli-and-host
     group: runtime
@@ -155,7 +158,8 @@ primitives:
     docs:
       - docs/spaces.md
       - docs/proposals/lobby-and-scheduler.md
-    adrs: []
+    adrs:
+      - docs/decisions/0002-inbox-and-garden.md
 
   - id: running-threads
     group: runtime
@@ -203,7 +207,8 @@ primitives:
       - rocky-prism-ffi/
       - uniffi-bindgen/
     docs: []
-    adrs: []
+    adrs:
+      - docs/decisions/0002-inbox-and-garden.md
 
   - id: cluster-deploy
     group: infra
@@ -224,4 +229,5 @@ primitives:
       - worker/src/automations.rs
     docs:
       - docs/automations.md
-    adrs: []
+    adrs:
+      - docs/decisions/0002-inbox-and-garden.md

@@ -253,11 +253,11 @@ struct PopoutView: View {
 
         var title: String {
             switch self {
-            case .alerts: "Alerts"
+            case .alerts: "Inbox"
             case .assistant: "Assistant"
             case .machines: "Machines"
             case .profiles: "Profiles"
-            case .subscriptions: "Subscriptions"
+            case .subscriptions: "Garden"
             case .wifi: "Wi-Fi"
             }
         }

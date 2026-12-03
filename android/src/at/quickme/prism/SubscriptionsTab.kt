@@ -71,6 +71,7 @@ import at.quickme.prism.shared.Automation
 import at.quickme.prism.shared.MicroApp
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
+import at.quickme.prism.shared.SpaceOverview
 import at.quickme.prism.shared.Subscription
 import at.quickme.prism.shared.SubscriptionDraft
 import at.quickme.prism.shared.SubscriptionEvent
@@ -99,6 +100,7 @@ class SubscriptionsState {
     /** The subscription an action runs on, until it is done. */
     var busy by mutableStateOf<String?>(null)
 
+    var spaces by mutableStateOf<List<SpaceOverview>>(emptyList())
     var automations by mutableStateOf<List<Automation>>(emptyList())
     var microApps by mutableStateOf<List<MicroApp>>(emptyList())
     var automationBusy by mutableStateOf<String?>(null)
@@ -119,6 +121,7 @@ class SubscriptionsState {
         }
         runCatching {
             val replica = PrismApi.replica(c) ?: return@runCatching
+            spaces = replica.listSpaces()
             automations = replica.listAutomations()
             microApps = replica.listMicroApps()
         }
@@ -190,6 +193,7 @@ fun SubscriptionsTab(
         state.list, state.error, state.loading, enrolled, padding,
         onOpen = { open = it.id },
         onOpenEvent = { openLink(context, it.url, show) },
+        spaces = state.spaces,
         automations = state.automations,
         microApps = state.microApps,
         automationBusy = state.automationBusy,
@@ -245,6 +249,7 @@ internal fun SubscriptionsContent(
     padding: PaddingValues,
     onOpen: (Subscription) -> Unit,
     onOpenEvent: (SubscriptionEvent) -> Unit,
+    spaces: List<SpaceOverview> = emptyList(),
     automations: List<Automation> = emptyList(),
     microApps: List<MicroApp> = emptyList(),
     automationBusy: String? = null,
@@ -263,6 +268,10 @@ internal fun SubscriptionsContent(
             return@LazyColumn
         }
         error?.let { item { ErrorCard(it) } }
+        spacesItems(
+            spaces = spaces,
+            onOpenUrl = onOpenUrl,
+        )
         automationsAndAppsItems(
             automations = automations,
             microApps = microApps,

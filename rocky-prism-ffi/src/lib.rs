@@ -17,6 +17,8 @@
 
 use rocky_prism::automations::AutomationRow;
 use rocky_prism::micro_apps::{MicroAppKind, MicroAppSpaceState, RegisteredMicroApp};
+use rocky_prism::phase3::AgentRow;
+use rocky_prism::spaces::SpaceRow;
 use rocky_prism::{
     PlacementPolicy, PrismClient, PrismError, PutPlacementProfileRequest,
     SetPlacementActionsRequest,
@@ -180,6 +182,88 @@ fn micro_app_json(app: &RegisteredMicroApp, state: MicroAppSpaceState) -> serde_
         "ephemeral": app.config.ephemeral,
         "state": state,
         "url": url,
+    })
+}
+
+fn agent_matches_space(agent: &AgentRow, space: &SpaceRow) -> bool {
+    if agent.target == space.id
+        || agent.target == space.name
+        || (!space.work_path.is_empty() && agent.target == space.work_path)
+    {
+        return true;
+    }
+    if !space.host.is_empty() && agent.host == space.host {
+        if !space.work_path.is_empty() && agent.request_text.contains(&space.work_path) {
+            return true;
+        }
+        if !space.name.is_empty()
+            && agent
+                .title
+                .to_ascii_lowercase()
+                .contains(&space.name.to_ascii_lowercase())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn space_overview_json(
+    space: &SpaceRow,
+    apps: &[RegisteredMicroApp],
+    agents: &[AgentRow],
+) -> serde_json::Value {
+    let micro_app_url = apps
+        .iter()
+        .find(|app| {
+            app.config.kind == MicroAppKind::Http
+                && (app.config.space_id.as_deref() == Some(space.id.as_str())
+                    || app.config.space_id.as_deref() == Some(space.name.as_str())
+                    || (app.machine == space.host && app.config.name == space.name))
+        })
+        .map(|app| format!("https://{}.quickme.at", app.config.name))
+        .unwrap_or_default();
+
+    let mut matched: Vec<&AgentRow> = agents
+        .iter()
+        .filter(|a| agent_matches_space(a, space))
+        .collect();
+    matched.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let threads: Vec<serde_json::Value> = matched
+        .into_iter()
+        .take(10)
+        .map(|a| {
+            let title = if a.title.is_empty() {
+                a.request_text.as_str()
+            } else {
+                a.title.as_str()
+            };
+            let status = if a.run_status.is_empty() {
+                a.state.as_str()
+            } else {
+                a.run_status.as_str()
+            };
+            serde_json::json!({
+                "threadId": a.thread_id,
+                "title": title,
+                "status": status,
+                "link": a.link,
+                "updatedAt": a.updated_at,
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "id": space.id,
+        "name": space.name,
+        "host": space.host,
+        "status": space.status,
+        "workPath": space.work_path,
+        "repoUrl": space.repo_url,
+        "branch": space.branch,
+        "microAppUrl": micro_app_url,
+        "threads": threads,
+        "updatedAt": space.updated_at,
     })
 }
 
@@ -492,6 +576,22 @@ impl Replica {
                 .apps
                 .iter()
                 .map(|app| micro_app_json(app, registry.state(app)))
+                .collect();
+            Ok(serde_json::to_string(&views)?)
+        })
+        .await
+    }
+
+    /// Lists all active Spaces with their registered micro-app URL and attached T3 threads, as JSON.
+    pub async fn list_spaces(&self) -> Result<String, ReplicaError> {
+        let client = self.client().await?;
+        on_runtime(async move {
+            let spaces = client.list_spaces().await?;
+            let registry = client.micro_app_registry().await?;
+            let agents = client.list_agents().await.unwrap_or_default();
+            let views: Vec<serde_json::Value> = spaces
+                .iter()
+                .map(|space| space_overview_json(space, &registry.apps, &agents))
                 .collect();
             Ok(serde_json::to_string(&views)?)
         })

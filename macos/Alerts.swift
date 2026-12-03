@@ -172,7 +172,8 @@ final class PrismStore: ObservableObject {
     /// Subscriptions with an action on the way.
     @Published private(set) var subscriptionBusy: Set<String> = []
     @Published var subscriptionActionError: String?
-    /// Background automations and exposed micro-apps from the local replica.
+    /// Active Spaces, background automations, and exposed micro-apps from the local replica.
+    @Published private(set) var spaces: [SpaceOverview] = []
     @Published private(set) var automations: [Automation] = []
     @Published private(set) var microApps: [MicroApp] = []
     @Published private(set) var automationBusy: Set<String> = []
@@ -424,6 +425,9 @@ final class PrismStore: ObservableObject {
 
     private func loadAutomationsAndApps() async {
         guard let replica else { return }
+        if let freshSpaces = try? await replica.listSpaces() {
+            spaces = freshSpaces
+        }
         if let freshAutomations = try? await replica.listAutomations() {
             automations = freshAutomations
         }

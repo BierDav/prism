@@ -156,3 +156,96 @@ async fn automations_and_micro_apps_round_trip() {
 
     replica.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn spaces_list_with_micro_app_and_threads() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("prism").to_string_lossy().into_owned();
+
+    {
+        let client = rocky_prism::PrismClient::open_or_create(path.clone(), None)
+            .await
+            .expect("open rocky-prism");
+        client
+            .create_space(
+                rocky_prism::spaces::NewSpace {
+                    id: "sp-prism".into(),
+                    name: "prism".into(),
+                    repo_url: "https://gitea.quickme.at/david/prism.git".into(),
+                    branch: "main".into(),
+                    host: "david-mb".into(),
+                    work_path: String::new(),
+                    flake_ref: String::new(),
+                },
+                1000,
+            )
+            .await
+            .expect("create space");
+        client
+            .update_space_status("sp-prism", rocky_prism::spaces::SPACE_RUNNING, 1010)
+            .await
+            .expect("running space");
+        client
+            .register_micro_app(
+                "david-mb",
+                &rocky_prism::micro_apps::MicroAppConfig {
+                    name: "prism-preview".into(),
+                    kind: rocky_prism::micro_apps::MicroAppKind::Http,
+                    port: 3000,
+                    command: None,
+                    auth: rocky_prism::micro_apps::MicroAppAuth::Owner,
+                    card: rocky_prism::micro_apps::MicroAppCard {
+                        title: "Prism Preview".into(),
+                        subtitle: String::new(),
+                        icon: String::new(),
+                    },
+                    space_id: Some("sp-prism".into()),
+                    ephemeral: false,
+                },
+            )
+            .await
+            .expect("register micro-app");
+        client
+            .save_agent(&rocky_prism::phase3::AgentRow {
+                thread_id: "thr-42".into(),
+                kind: "task".into(),
+                title: "Refactor Inbox & Garden".into(),
+                target: "sp-prism".into(),
+                host: "david-mb".into(),
+                link: "https://t3.quickme.at/thread/thr-42".into(),
+                state: "running".into(),
+                run_status: "running".into(),
+                updated_at: 1020,
+                ..rocky_prism::phase3::AgentRow::default()
+            })
+            .await
+            .expect("upsert agent");
+        client.close().await.expect("close rocky-prism");
+    }
+
+    let replica = open_replica(path, false).await.expect("open ffi replica");
+    let spaces: serde_json::Value =
+        serde_json::from_str(&replica.list_spaces().await.expect("list spaces"))
+            .expect("spaces json");
+    let list = spaces.as_array().expect("spaces array");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], "sp-prism");
+    assert_eq!(list[0]["name"], "prism");
+    assert_eq!(list[0]["host"], "david-mb");
+    assert_eq!(list[0]["status"], "running");
+    assert_eq!(list[0]["workPath"], "/work/prism");
+    assert_eq!(
+        list[0]["repoUrl"],
+        "https://gitea.quickme.at/david/prism.git"
+    );
+    assert_eq!(list[0]["branch"], "main");
+    assert_eq!(list[0]["microAppUrl"], "https://prism-preview.quickme.at");
+    let threads = list[0]["threads"].as_array().expect("threads array");
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0]["threadId"], "thr-42");
+    assert_eq!(threads[0]["title"], "Refactor Inbox & Garden");
+    assert_eq!(threads[0]["status"], "running");
+    assert_eq!(threads[0]["link"], "https://t3.quickme.at/thread/thr-42");
+
+    replica.shutdown().await.expect("shutdown");
+}

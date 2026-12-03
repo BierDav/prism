@@ -41,12 +41,12 @@ struct SubscriptionsView: View {
             EmptyState(title: "Waiting for Prism's replica…", detail: nil, loading: true)
         default:
             if let list = store.subscriptions {
-                if list.subscriptions.isEmpty && list.events.isEmpty && store.automations.isEmpty && store.microApps.isEmpty {
+                if list.subscriptions.isEmpty && list.events.isEmpty && store.spaces.isEmpty && store.automations.isEmpty && store.microApps.isEmpty {
                     emptyState
                 } else {
                     self.list(list)
                 }
-            } else if !store.automations.isEmpty || !store.microApps.isEmpty {
+            } else if !store.spaces.isEmpty || !store.automations.isEmpty || !store.microApps.isEmpty {
                 self.list(SubscriptionList(subscriptions: [], events: []))
             } else if let error = store.subscriptionsError {
                 EmptyState(symbol: "exclamationmark.icloud", title: "No subscriptions", detail: error, tint: .orange)
@@ -74,8 +74,14 @@ struct SubscriptionsView: View {
                         .padding(.horizontal, 14)
                         .padding(.top, 8)
                 }
+                if !store.spaces.isEmpty {
+                    heading("Spaces", count: store.spaces.count)
+                    ForEach(store.spaces, id: \.id) { space in
+                        SpaceCardRow(space: space)
+                    }
+                }
                 if !store.automations.isEmpty || !store.microApps.isEmpty {
-                    heading("Automations & Apps", count: store.automations.count + store.microApps.count)
+                    heading("Automations", count: store.automations.count + store.microApps.count)
                     ForEach(store.automations, id: \.id) { automation in
                         AutomationCardRow(
                             automation: automation,
@@ -630,7 +636,66 @@ enum CronText {
 }
 
 
-// MARK: - Automations & Apps
+// MARK: - Spaces, Automations & Apps
+
+private struct SpaceCardRow: View {
+    let space: SpaceOverview
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(space.displayTitle)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                StatusPill(
+                    text: space.status.isEmpty ? "creating" : space.status,
+                    enabled: space.status.lowercased() == "running"
+                )
+            }
+            if !space.host.isEmpty {
+                Text(space.branch.isEmpty ? space.host : "\(space.host) · \(space.branch)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            if let url = PrismStore.openableURL(space.microAppUrl) {
+                Button {
+                    NSWorkspace.shared.open(url)
+                } label: {
+                    Label(space.microAppUrl, systemImage: "arrow.up.right.square")
+                        .font(.caption)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.link)
+            }
+            if !space.threads.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(space.threads, id: \.threadId) { thread in
+                        let label = thread.status.isEmpty ? thread.displayTitle : "\(thread.displayTitle) (\(thread.status))"
+                        if let url = PrismStore.openableURL(thread.link) {
+                            Button {
+                                NSWorkspace.shared.open(url)
+                            } label: {
+                                Label(label, systemImage: "bubble.left.and.bubble.right")
+                                    .font(.caption2)
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.link)
+                        } else {
+                            Label(label, systemImage: "bubble.left.and.bubble.right")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+    }
+}
 
 private struct AutomationCardRow: View {
     let automation: Automation
