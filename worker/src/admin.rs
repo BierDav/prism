@@ -28,13 +28,13 @@
 //! The `prism_` device tokens (`prism device-token`) are gone: the apps read
 //! everything from their own replica and never used them.
 
-use crate::auth::verify_admin_token;
+use crate::authorize::{HttpRoutes, SurfacePermission};
 use crate::http::AppState;
 use axum::{
     Json,
     body::Bytes,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -59,33 +59,6 @@ pub(crate) fn unavailable(what: &str, err: impl std::fmt::Display) -> Response {
     )
 }
 
-pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-}
-
-#[allow(clippy::result_large_err)]
-fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
-    let Some(key) = state.event_key.as_deref().filter(|k| !k.is_empty()) else {
-        return Err(error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "The admin API needs the worker's PRISM_EVENT_KEY.",
-            "unavailable",
-        ));
-    };
-    if bearer(headers).is_some_and(|t| verify_admin_token(key, t)) {
-        return Ok(());
-    }
-    Err(error(
-        StatusCode::UNAUTHORIZED,
-        "This needs Prism's admin token; run prism where PRISM_EVENT_KEY is, in a prism-worker pod.",
-        "unauthorized",
-    ))
-}
-
 #[derive(Deserialize)]
 struct PairBody {
     #[serde(default)]
@@ -98,10 +71,7 @@ struct PairBody {
 
 /// `POST /v1/t3/pair`: pairs the worker with a machine's T3. Refusals are
 /// 200 with `paired: false`, so `prism pair` prints T3's answer as Go did.
-pub async fn post_pair(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
+pub async fn post_pair(State(state): State<AppState>, body: Bytes) -> Response {
     if body.len() > MAX_ADMIN_BODY {
         return error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -134,10 +104,7 @@ pub async fn post_pair(State(state): State<AppState>, headers: HeaderMap, body: 
 }
 
 /// `GET /v1/rocky/contact`: returns this worker's Rocky node ID and contact string.
-pub async fn get_rocky_contact(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
+pub async fn get_rocky_contact(State(state): State<AppState>) -> Response {
     let node = match state.client.node().await {
         Ok(node) => node,
         Err(err) => return unavailable("rocky node", err),
@@ -166,14 +133,7 @@ struct InviteBody {
 
 /// `POST /v1/rocky/invite`: creates an online Rocky invitation and returns it
 /// along with this worker's contact string.
-pub async fn post_rocky_invite(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
+pub async fn post_rocky_invite(State(state): State<AppState>, body: Bytes) -> Response {
     if body.len() > MAX_ADMIN_BODY {
         return error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -279,14 +239,7 @@ struct PeersBody {
 }
 
 /// `POST /v1/rocky/peers`: adds Rocky peer contact strings to this worker.
-pub async fn post_rocky_peers(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
+pub async fn post_rocky_peers(State(state): State<AppState>, body: Bytes) -> Response {
     if body.len() > MAX_ADMIN_BODY {
         return error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -310,10 +263,7 @@ pub async fn post_rocky_peers(
 /// `GET /v1/rocky/members`: every Rocky member and their devices, to find the
 /// nodes of replaced or deleted pods. Only an admin lists them, so another
 /// worker asks pod 0.
-pub async fn get_rocky_members(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
+pub async fn get_rocky_members(State(state): State<AppState>) -> Response {
     match state.client.members().await {
         Ok(rocky_prism::Members::Listed(members)) => {
             (StatusCode::OK, Json(json!({ "members": members }))).into_response()
@@ -341,10 +291,7 @@ pub async fn get_rocky_members(State(state): State<AppState>, headers: HeaderMap
 /// that completed, synced every scope and pulled nothing means this replica
 /// holds everything X held then: the check before a replica is retired
 /// (docs/rocky-v73-migration.md). A pass that reached no peer is `503`.
-pub async fn get_rocky_sync(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
+pub async fn get_rocky_sync(State(state): State<AppState>) -> Response {
     let pass = match state.client.sync_pass().await {
         Ok(pass) => pass,
         Err(err) => return unavailable("rocky sync pass", err),
@@ -374,13 +321,7 @@ pub async fn get_rocky_sync(State(state): State<AppState>, headers: HeaderMap) -
 /// approved}]}`: new devices asking to link to this worker's person. Moving
 /// the owner's worker to a new replica file links a new owner device
 /// (`prism-worker link-owner`) to pod 0, whose person is the owner.
-pub async fn get_rocky_link_requests(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
+pub async fn get_rocky_link_requests(State(state): State<AppState>) -> Response {
     match state.client.link_requests().await {
         Ok(requests) => (StatusCode::OK, Json(json!({ "requests": requests }))).into_response(),
         Err(err) => unavailable("rocky link requests", err),
@@ -555,10 +496,7 @@ pub(crate) fn promotions_and_demotions(
 /// `GET /v1/rocky/mesh-leader` → `{"leader": "...", "epoch": N, "previous":
 /// "...", "idle": {"epoch": N, "by": "..."}}`: the replicated mesh leadership
 /// state.
-pub async fn get_mesh_leader(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
+pub async fn get_mesh_leader(State(state): State<AppState>) -> Response {
     match state.client.mesh_leader_state().await {
         Ok(mesh) => (StatusCode::OK, Json(mesh)).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
@@ -571,12 +509,8 @@ pub async fn get_mesh_leader(State(state): State<AppState>, headers: HeaderMap) 
 /// so the new leader does not wait for a dead previous leader.
 pub async fn put_mesh_leader(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
     let Some(leader) = body.get("leader").and_then(serde_json::Value::as_str) else {
         return (StatusCode::BAD_REQUEST, "leader (string) is required").into_response();
     };
@@ -603,10 +537,7 @@ pub async fn put_mesh_leader(
 /// an admin, and (on an admin) the pods and hosts that still wait for the
 /// root holder, the gone ones that are still admins, and the replaced ones
 /// ([`superseded`]; `make-admins` demotes those only when named in `demote`).
-pub async fn get_rocky_admins(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
+pub async fn get_rocky_admins(State(state): State<AppState>) -> Response {
     let me = match state.client.admin_status().await {
         Ok(me) => me,
         Err(err) => return unavailable("rocky admin status", err),
@@ -635,12 +566,13 @@ pub async fn get_rocky_admins(State(state): State<AppState>, headers: HeaderMap)
 /// ingress exposes: the root holder's admin promotion, so the root key
 /// never travels through prism.quickme.at.
 pub fn internal_router(state: AppState) -> axum::Router {
-    axum::Router::new()
+    HttpRoutes::new(state)
         .route(
             "/v1/rocky/admins",
+            SurfacePermission::Admin,
             axum::routing::get(get_rocky_admins).post(post_rocky_admins),
         )
-        .with_state(state)
+        .into_router()
 }
 
 #[derive(Deserialize)]
@@ -670,14 +602,7 @@ struct AdminsBody {
 /// another answers 403 `not_admin`
 /// rather than pass the root key on. The admin token (from
 /// `PRISM_EVENT_KEY`) lets a caller ask; the root key is the real gate.
-pub async fn post_rocky_admins(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
+pub async fn post_rocky_admins(State(state): State<AppState>, body: Bytes) -> Response {
     if body.len() > MAX_ADMIN_BODY {
         return error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -925,7 +850,12 @@ pub async fn make_admins_command(
     } else {
         json!({ "root": root, "people": people })
     };
-    let resp = http.post(&url).bearer_auth(token).json(&payload).send().await?;
+    let resp = http
+        .post(&url)
+        .bearer_auth(token)
+        .json(&payload)
+        .send()
+        .await?;
     let status = resp.status();
     let body: serde_json::Value = resp.json().await.unwrap_or_default();
     println!("{}", serde_json::to_string_pretty(&body)?);
@@ -952,14 +882,7 @@ struct ApproveLinkBody {
 
 /// `POST /v1/rocky/approve-link` `{device, code}`: approves a new device of
 /// this worker's person, once its code matches the one the new device shows.
-pub async fn post_rocky_approve_link(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
+pub async fn post_rocky_approve_link(State(state): State<AppState>, body: Bytes) -> Response {
     if body.len() > MAX_ADMIN_BODY {
         return error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -1005,14 +928,7 @@ struct UnlinkBody {
 /// member devices of replaced or deleted pods, so no peer keeps dialing them.
 /// Only the database's issuer (the device that created it) ends another
 /// person's device, so another worker passes the whole request to pod 0.
-pub async fn post_rocky_unlink(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
+pub async fn post_rocky_unlink(State(state): State<AppState>, body: Bytes) -> Response {
     if body.len() > MAX_ADMIN_BODY {
         return error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -1182,10 +1098,7 @@ async fn unlink_nodes(client: &rocky_prism::PrismClient, nodes: Vec<String>) -> 
 }
 
 /// `GET /v1/machines`: how the worker reaches each machine.
-pub async fn get_machines(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
+pub async fn get_machines(State(state): State<AppState>) -> Response {
     match crate::machines::list_machines(
         &state.client,
         &state.cfg,
@@ -1203,13 +1116,9 @@ pub async fn get_machines(State(state): State<AppState>, headers: HeaderMap) -> 
 /// removes an account's temporary placement limit (`prism account-limit`).
 pub async fn put_account_limit(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(account): Path<String>,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
     if body.len() > MAX_ADMIN_BODY {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "Body too large.", "invalid");
     }
@@ -1221,12 +1130,8 @@ pub async fn put_account_limit(
 
 pub async fn delete_account_limit(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(account): Path<String>,
 ) -> Response {
-    if let Err(resp) = require_admin(&state, &headers) {
-        return resp;
-    }
     account_limit(&state, &account, None).await
 }
 

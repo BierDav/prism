@@ -7,6 +7,7 @@
 //! the publications at `GET /traefik` with its token ([`TraefikAccess`]),
 //! on loopback too.
 
+use crate::authorize::{HttpRoutes, SurfacePermission};
 use crate::config::Config;
 use crate::host::{SharedHealth, host_health_router};
 use crate::http::AppState;
@@ -140,13 +141,16 @@ pub fn host_router_with_mesh(
     traefik: TraefikAccess,
     mesh_health: Option<crate::mesh::Health>,
 ) -> Router {
-    let edge = Router::new()
-        .route("/traefik", get(crate::publications::get_traefik))
-        .with_state(state.clone())
-        .route_layer(middleware::from_fn_with_state(traefik, traefik_only));
-    let public = crate::http::api_routes().with_state(state.clone());
-    let admin = crate::http::admin_routes()
-        .with_state(state.clone())
+    let edge = HttpRoutes::new(state.clone())
+        .with_edge_token(traefik.token)
+        .route(
+            "/traefik",
+            SurfacePermission::EdgeConfig,
+            get(crate::publications::get_traefik),
+        )
+        .into_router();
+    let public = crate::http::api_routes(state.clone());
+    let admin = crate::http::admin_routes(state.clone())
         .merge(crate::admin::internal_router(state))
         .route_layer(middleware::from_fn(loopback_only));
     host_health_router(answer, mesh_health)
@@ -192,34 +196,6 @@ async fn loopback_only(request: Request, next: Next) -> Response {
         Json(json!({
             "error": "Prism's admin routes answer on loopback only. Run prism on the host itself.",
             "code": "loopback_only",
-        })),
-    )
-        .into_response()
-}
-
-async fn traefik_only(
-    axum::extract::State(access): axum::extract::State<TraefikAccess>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let bearer = request
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim);
-    let token_ok = match (&access.token, bearer) {
-        (Some(want), Some(got)) => crate::http::constant_time_eq(want.as_bytes(), got.as_bytes()),
-        _ => false,
-    };
-    if token_ok {
-        return next.run(request).await;
-    }
-    (
-        StatusCode::UNAUTHORIZED,
-        Json(json!({
-            "error": "GET /traefik needs the edge's token (PRISM_HOST_TRAEFIK_TOKEN).",
-            "code": "traefik_token",
         })),
     )
         .into_response()

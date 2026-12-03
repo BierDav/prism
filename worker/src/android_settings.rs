@@ -9,12 +9,13 @@
 //! Values are never logged.
 
 use crate::admin::{error, unavailable};
-use crate::http::{AppState, require_machine_token};
+use crate::authorize::MachineIdentity;
+use crate::http::AppState;
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use rocky_prism::{Notification, SettingRow};
@@ -101,22 +102,11 @@ async fn stored(state: &AppState, device: &str) -> Result<Option<AndroidSettings
 }
 
 /// `PUT /v1/android/settings` (publisher only) → `{device, changed}`.
-pub async fn put_settings(
+pub(crate) async fn put_settings(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(MachineIdentity(publisher)): Extension<MachineIdentity>,
     body: Bytes,
 ) -> Response {
-    let publisher = match require_machine_token(&state, &headers) {
-        Ok(m) if state.cfg.android_publishers.iter().any(|p| p == &m) => m,
-        _ => {
-            eprintln!("prism-worker: rejected Android settings");
-            return error(
-                StatusCode::UNAUTHORIZED,
-                "Only a publisher machine may set a device's settings.",
-                "unauthorized",
-            );
-        }
-    };
     if body.len() > MAX_BODY {
         return error(
             StatusCode::BAD_REQUEST,
