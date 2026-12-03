@@ -74,6 +74,31 @@ primitives:
       - docs/quickme.md
     adrs: []
 
+  - id: surface-authorization
+    group: runtime
+    name: Surface authorization
+    summary: Worker HTTP routes declare typed permissions checked by a shared authorization gate.
+    code:
+      - worker/src/authorize.rs
+      - worker/src/http.rs
+    docs:
+      - docs/worker.md
+      - docs/proposals/agent-platform.md
+    adrs:
+      - docs/decisions/0001-vendor-agnostic-platform.md
+
+  - id: credential-proxy
+    group: runtime
+    name: Credential proxy
+    summary: Authorized outbound HTTPS with server-side credentials and exact per-integration host allowlists.
+    code:
+      - worker/src/credential_proxy.rs
+    docs:
+      - docs/worker.md
+      - docs/proposals/agent-platform.md
+    adrs:
+      - docs/decisions/0001-vendor-agnostic-platform.md
+
   - id: rocky-prism
     group: sync
     name: Rocky Prism core
