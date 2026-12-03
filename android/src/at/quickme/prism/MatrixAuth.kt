@@ -6,6 +6,10 @@
 // refreshed shortly before they expire and when the homeserver refuses one.
 // The assistant's Matrix tools use them (MasMatrixToken): signing in here is
 // the only way the phone reaches Matrix.
+// While the Matrix SDK's client is open (MatrixCrypto), the SDK refreshes the
+// tokens itself and hands them back (adopt): MAS rotates the refresh token, so
+// two refreshers would revoke each other, and the SDK can't take a new token
+// into a running client, which a verification in progress needs.
 
 package at.quickme.prism
 
@@ -45,6 +49,10 @@ internal object MatrixAuth {
     private val lock = Mutex()
     private var signOutGen = 0L
 
+    /** The device whose tokens the SDK refreshes now (handToSdk), or null. */
+    @Volatile
+    private var sdkOwner: String? = null
+
     /** The signed-in device's tokens (never shown, never logged). */
     @Serializable
     data class Session(
@@ -81,7 +89,7 @@ internal object MatrixAuth {
         return current
     }
 
-    private fun save(c: Context, s: Session?) {
+    private fun save(c: Context, s: Session?) = synchronized(this) {
         if (s == null) secrets(c).clear() else secrets(c).put(SESSION to json.encodeToString(Session.serializer(), s))
         current = s
         loaded = true
@@ -185,7 +193,7 @@ internal object MatrixAuth {
     /** A usable session for this device, refreshed before its access token expires. */
     suspend fun activeSession(c: Context, deviceId: String): Session? = lock.withLock {
         val s = session(c)?.takeIf { it.deviceId == deviceId } ?: return@withLock null
-        if (s.expiresAt != 0L && s.expiresAt - System.currentTimeMillis() <= EARLY_MS && s.refreshToken.isNotEmpty()) {
+        if (sdkOwner != deviceId && s.expiresAt != 0L && s.expiresAt - System.currentTimeMillis() <= EARLY_MS && s.refreshToken.isNotEmpty()) {
             refresh(c, s)
         } else {
             s
@@ -193,9 +201,47 @@ internal object MatrixAuth {
     }
 
     /** The homeserver refused [stale]: return the new token for the same device, if possible. */
-    suspend fun refreshed(c: Context, deviceId: String, stale: String): String? = lock.withLock {
+    suspend fun refreshed(c: Context, deviceId: String, stale: String): String? {
+        if (sdkOwner == deviceId) {
+            // The SDK refreshes: one authenticated request through it meets the
+            // same refusal, refreshes, and hands the tokens back (adopt).
+            fun fresh() = session(c)?.takeIf { it.deviceId == deviceId }?.accessToken?.takeIf { it != stale }
+            fresh()?.let { return it }
+            MatrixCrypto.nudgeRefresh(deviceId)
+            if (sdkOwner == deviceId) return fresh()
+        }
+        return lock.withLock {
+            val s = session(c)?.takeIf { it.deviceId == deviceId } ?: return@withLock null
+            if (s.accessToken != stale) s.accessToken else if (s.refreshToken.isEmpty()) null else refresh(c, s)?.accessToken
+        }
+    }
+
+    /**
+     * For MatrixCrypto opening its client: the session to restore, fresh enough
+     * for its first requests. From here on the SDK refreshes it (adopt) until
+     * [takeBack].
+     */
+    suspend fun handToSdk(c: Context, deviceId: String): Session? = lock.withLock {
         val s = session(c)?.takeIf { it.deviceId == deviceId } ?: return@withLock null
-        if (s.accessToken != stale) s.accessToken else if (s.refreshToken.isEmpty()) null else refresh(c, s)?.accessToken
+        val fresh = if (sdkOwner != deviceId && s.expiresAt != 0L && s.expiresAt - System.currentTimeMillis() <= EARLY_MS && s.refreshToken.isNotEmpty()) {
+            refresh(c, s)
+        } else {
+            s
+        }
+        if (fresh != null) sdkOwner = deviceId
+        fresh
+    }
+
+    /** The SDK refreshed the tokens. Not under [lock]: a caller holding it may be waiting for this. */
+    fun adopt(c: Context, deviceId: String, accessToken: String, refreshToken: String?) = synchronized(this) {
+        val s = session(c)?.takeIf { it.deviceId == deviceId } ?: return@synchronized
+        // The SDK doesn't say when the new token expires; a refusal refreshes it.
+        save(c, s.copy(accessToken = accessToken, refreshToken = refreshToken?.ifEmpty { null } ?: s.refreshToken, expiresAt = 0L))
+    }
+
+    /** MatrixCrypto closed its client: refreshing is MatrixAuth's again. */
+    fun takeBack(deviceId: String) {
+        if (sdkOwner == deviceId) sdkOwner = null
     }
 
     /** Under [lock]. MAS rotates the refresh token too. */
