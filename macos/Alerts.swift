@@ -343,6 +343,7 @@ final class PrismStore: ObservableObject {
         "alerts", "alert_actions", "agents", "approvals", "machines", "settings", "hosts",
         "subscriptions", "subscription_state", "subscription_events", "publications",
         "automations", "micro_apps", "micro_app_spaces", "running_threads", "project_icons",
+        "spaces", "space_threads",
     ]
 
     private func log(_ text: String) {

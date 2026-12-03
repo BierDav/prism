@@ -152,11 +152,53 @@ async fn automations_and_micro_apps_round_trip() {
     assert_eq!(apps[0]["name"], "dash");
     assert_eq!(apps[0]["card"]["title"], "Ops Dashboard");
     assert_eq!(apps[0]["state"], "active");
-    assert_eq!(apps[0]["url"], "https://dash.quickme.at");
+    assert_eq!(apps[0]["url"], "https://dash.quickme.at/");
 
     replica.shutdown().await.expect("shutdown");
 }
 
+fn http_app(name: &str, space_id: Option<&str>) -> rocky_prism::micro_apps::MicroAppConfig {
+    rocky_prism::micro_apps::MicroAppConfig {
+        name: name.into(),
+        kind: rocky_prism::micro_apps::MicroAppKind::Http,
+        port: 3000,
+        command: None,
+        auth: rocky_prism::micro_apps::MicroAppAuth::Owner,
+        card: rocky_prism::micro_apps::MicroAppCard {
+            title: name.into(),
+            subtitle: String::new(),
+            icon: String::new(),
+        },
+        space_id: space_id.map(str::to_owned),
+        ephemeral: false,
+    }
+}
+
+async fn running_space(client: &rocky_prism::PrismClient, id: &str, name: &str, host: &str) {
+    client
+        .create_space(
+            rocky_prism::spaces::NewSpace {
+                id: id.into(),
+                name: name.into(),
+                repo_url: "https://gitea.quickme.at/david/prism.git".into(),
+                branch: "main".into(),
+                host: host.into(),
+                work_path: String::new(),
+                flake_ref: String::new(),
+            },
+            1000,
+        )
+        .await
+        .expect("create space");
+    client
+        .update_space_status(id, rocky_prism::spaces::SPACE_RUNNING, 1010)
+        .await
+        .expect("running space");
+}
+
+/// Garden's Spaces: threads by the explicit `space_threads` association
+/// (written the way `POST /v1/spaces/{id}/threads` writes it), micro-apps
+/// by registering machine and `space_id`, URLs under the configured domain.
 #[tokio::test]
 async fn spaces_list_with_micro_app_and_threads() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -166,60 +208,109 @@ async fn spaces_list_with_micro_app_and_threads() {
         let client = rocky_prism::PrismClient::open_or_create(path.clone(), None)
             .await
             .expect("open rocky-prism");
+        running_space(&client, "sp-preview", "preview", "dev-a").await;
+        running_space(&client, "sp-preview-api", "preview-api", "dev-a").await;
+        running_space(&client, "sp-gone", "gone", "dev-a").await;
+        running_space(&client, "sp-other", "other", "dev-a").await;
         client
-            .create_space(
-                rocky_prism::spaces::NewSpace {
-                    id: "sp-prism".into(),
-                    name: "prism".into(),
-                    repo_url: "https://gitea.quickme.at/david/prism.git".into(),
-                    branch: "main".into(),
-                    host: "david-mb".into(),
-                    work_path: String::new(),
-                    flake_ref: String::new(),
-                },
+            .set_setting(
+                prism_worker::publications::PUBLISH_LINKS_SETTING,
+                r#"{"domain":"apps.example.org","shortHost":"example.org"}"#,
                 1000,
             )
             .await
-            .expect("create space");
+            .expect("publish links");
+
+        // `preview`'s own app, registered by its host for its id.
         client
-            .update_space_status("sp-prism", rocky_prism::spaces::SPACE_RUNNING, 1010)
+            .register_micro_app("dev-a", &http_app("preview-app", Some("sp-preview")))
             .await
-            .expect("running space");
+            .expect("register preview app");
+        // Another machine's app for the same id: not `preview`'s.
         client
-            .register_micro_app(
-                "david-mb",
-                &rocky_prism::micro_apps::MicroAppConfig {
-                    name: "prism-preview".into(),
-                    kind: rocky_prism::micro_apps::MicroAppKind::Http,
-                    port: 3000,
-                    command: None,
-                    auth: rocky_prism::micro_apps::MicroAppAuth::Owner,
-                    card: rocky_prism::micro_apps::MicroAppCard {
-                        title: "Prism Preview".into(),
-                        subtitle: String::new(),
-                        icon: String::new(),
-                    },
-                    space_id: Some("sp-prism".into()),
-                    ephemeral: false,
-                },
-            )
+            .register_micro_app("dev-b", &http_app("intruder", Some("sp-preview-api")))
             .await
-            .expect("register micro-app");
+            .expect("register dev-b app");
+        // An app named like a Space but for a deleted Space.
+        client
+            .register_micro_app("dev-a", &http_app("other", Some("sp-gone")))
+            .await
+            .expect("register gone app");
+        client.delete_space("sp-gone", 1015).await.expect("delete");
+
+        // Prism launched this one: the launcher's agent row names the
+        // machine in `target` (worker/src/agents.rs) and the thread is
+        // attached to `preview-api` explicitly.
         client
             .save_agent(&rocky_prism::phase3::AgentRow {
                 thread_id: "thr-42".into(),
                 kind: "task".into(),
-                title: "Refactor Inbox & Garden".into(),
-                target: "sp-prism".into(),
-                host: "david-mb".into(),
-                link: "https://t3.quickme.at/thread/thr-42".into(),
-                state: "running".into(),
+                title: "Fix preview-api tests".into(),
+                target: "dev-a".into(),
+                host: "dev-a".into(),
+                environment_id: "env-a".into(),
+                link: "t3-thread://v2/env-a/thr-42".into(),
+                state: "active".into(),
                 run_status: "running".into(),
                 updated_at: 1020,
                 ..rocky_prism::phase3::AgentRow::default()
             })
             .await
             .expect("upsert agent");
+        // A thread on the same host mentioning `preview` but never attached.
+        client
+            .save_agent(&rocky_prism::phase3::AgentRow {
+                thread_id: "thr-stray".into(),
+                kind: "task".into(),
+                title: "preview cleanup".into(),
+                target: "dev-a".into(),
+                host: "dev-a".into(),
+                request_text: "cd /work/preview".into(),
+                state: "active".into(),
+                updated_at: 1021,
+                ..rocky_prism::phase3::AgentRow::default()
+            })
+            .await
+            .expect("upsert stray agent");
+        client
+            .attach_thread_to_space(
+                rocky_prism::AttachSpaceThread {
+                    space_id: "sp-preview-api".into(),
+                    thread_id: "thr-42".into(),
+                    attached_by: "dev-a".into(),
+                    ..Default::default()
+                },
+                1022,
+            )
+            .await
+            .expect("attach launched thread");
+        // A thread started directly in T3 (no agent row), attached to `preview`.
+        client
+            .save_thread_finish(&rocky_prism::ThreadFinishRow {
+                thread_id: "t3-direct".into(),
+                environment_id: "env-a".into(),
+                host: "dev-a".into(),
+                title: "Polish the preview banner".into(),
+                state: "sent".into(),
+                status: "completed".into(),
+                finished_at: 1030,
+                updated_at: 1031,
+                ..Default::default()
+            })
+            .await
+            .expect("thread finish");
+        client
+            .attach_thread_to_space(
+                rocky_prism::AttachSpaceThread {
+                    space_id: "sp-preview".into(),
+                    thread_id: "t3-direct".into(),
+                    attached_by: "dev-a".into(),
+                    ..Default::default()
+                },
+                1032,
+            )
+            .await
+            .expect("attach direct thread");
         client.close().await.expect("close rocky-prism");
     }
 
@@ -228,24 +319,58 @@ async fn spaces_list_with_micro_app_and_threads() {
         serde_json::from_str(&replica.list_spaces().await.expect("list spaces"))
             .expect("spaces json");
     let list = spaces.as_array().expect("spaces array");
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0]["id"], "sp-prism");
-    assert_eq!(list[0]["name"], "prism");
-    assert_eq!(list[0]["host"], "david-mb");
-    assert_eq!(list[0]["status"], "running");
-    assert_eq!(list[0]["workPath"], "/work/prism");
+    assert_eq!(list.len(), 3, "the deleted Space is gone: {list:?}");
+    let by_name = |name: &str| {
+        list.iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("{name} in {list:?}"))
+    };
+
+    let preview = by_name("preview");
+    assert_eq!(preview["id"], "sp-preview");
+    assert_eq!(preview["host"], "dev-a");
+    assert_eq!(preview["status"], "running");
+    assert_eq!(preview["workPath"], "/work/preview");
+    assert_eq!(preview["branch"], "main");
+    assert_eq!(preview["microAppName"], "preview-app");
     assert_eq!(
-        list[0]["repoUrl"],
-        "https://gitea.quickme.at/david/prism.git"
+        preview["microAppUrl"],
+        "https://preview-app.apps.example.org/"
     );
-    assert_eq!(list[0]["branch"], "main");
-    assert_eq!(list[0]["microAppUrl"], "https://prism-preview.quickme.at");
-    let threads = list[0]["threads"].as_array().expect("threads array");
-    assert_eq!(threads.len(), 1);
+    let threads = preview["threads"].as_array().expect("threads array");
+    assert_eq!(threads.len(), 1, "{threads:?}");
+    assert_eq!(threads[0]["threadId"], "t3-direct");
+    assert_eq!(threads[0]["title"], "Polish the preview banner");
+    assert_eq!(threads[0]["status"], "completed");
+    assert_eq!(threads[0]["host"], "dev-a");
+    assert_eq!(threads[0]["environmentId"], "env-a");
+
+    let api = by_name("preview-api");
+    assert_eq!(api["microAppUrl"], "", "dev-b's app is not dev-a's Space's");
+    let threads = api["threads"].as_array().expect("threads array");
+    assert_eq!(threads.len(), 1, "{threads:?}");
     assert_eq!(threads[0]["threadId"], "thr-42");
-    assert_eq!(threads[0]["title"], "Refactor Inbox & Garden");
+    assert_eq!(threads[0]["title"], "Fix preview-api tests");
     assert_eq!(threads[0]["status"], "running");
-    assert_eq!(threads[0]["link"], "https://t3.quickme.at/thread/thr-42");
+    assert_eq!(threads[0]["environmentId"], "env-a");
+
+    let other = by_name("other");
+    assert_eq!(other["microAppUrl"], "", "no match by name");
+    assert!(other["threads"].as_array().expect("threads").is_empty());
+
+    let apps: serde_json::Value =
+        serde_json::from_str(&replica.list_micro_apps().await.expect("micro-apps"))
+            .expect("apps json");
+    let urls: Vec<&str> = apps
+        .as_array()
+        .expect("apps")
+        .iter()
+        .filter_map(|a| a["url"].as_str())
+        .collect();
+    assert!(
+        urls.contains(&"https://preview-app.apps.example.org/"),
+        "{urls:?}"
+    );
 
     replica.shutdown().await.expect("shutdown");
 }

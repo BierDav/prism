@@ -24,8 +24,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use rocky_prism::{
-    NewSpace, PrismError, SPACE_CREATING, SPACE_DELETED, SPACE_RUNNING, SPACE_SUSPENDED, SpaceRow,
-    default_space_work_path, is_valid_space_id, is_valid_space_name, retry_unavailable,
+    AttachSpaceThread, NewSpace, PrismError, SPACE_CREATING, SPACE_DELETED, SPACE_RUNNING,
+    SPACE_SUSPENDED, SpaceRow, SpaceThreadRow, default_space_work_path, is_valid_space_id,
+    is_valid_space_name, retry_unavailable,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -663,6 +664,78 @@ pub(crate) async fn wake_space(
     }
 }
 
+fn space_thread_json(t: &SpaceThreadRow) -> Value {
+    json!({
+        "threadId": t.thread_id,
+        "spaceId": t.space_id,
+        "host": t.host,
+        "environmentId": t.environment_id,
+        "title": t.title,
+        "attachedBy": t.attached_by,
+        "attachedAt": t.attached_at,
+        "detached": t.detached,
+        "updatedAt": t.updated_at,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AttachThreadRequest {
+    thread_id: String,
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    environment_id: String,
+    #[serde(default)]
+    title: String,
+}
+
+/// `POST /v1/spaces/{id}/threads`: attaches a T3 thread to the Space (and
+/// moves it from any other), the explicit association Garden shows threads
+/// by. What starts or delegates a thread into a Space calls this, or
+/// [`rocky_prism::PrismClient::attach_thread_to_space`] directly.
+pub(crate) async fn attach_thread(
+    State(state): State<AppState>,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let req: AttachThreadRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return refuse(StatusCode::BAD_REQUEST, "invalid", format!("bad json: {e}")),
+    };
+    let attach = AttachSpaceThread {
+        space_id: id,
+        thread_id: req.thread_id,
+        host: req.host,
+        environment_id: req.environment_id,
+        title: req.title,
+        attached_by: machine,
+    };
+    let now = (state.now_fn)();
+    match retry_unavailable(|| state.client.attach_thread_to_space(attach.clone(), now)).await {
+        Ok(row) => Json(json!({"thread": space_thread_json(&row)})).into_response(),
+        Err(e) => storage_response(e),
+    }
+}
+
+/// `DELETE /v1/spaces/{id}/threads/{thread}`: detaches a thread from the Space.
+pub(crate) async fn detach_thread(
+    State(state): State<AppState>,
+    AxumPath((id, thread)): AxumPath<(String, String)>,
+) -> Response {
+    let now = (state.now_fn)();
+    match retry_unavailable(|| state.client.detach_thread_from_space(&id, &thread, now)).await {
+        Ok(row) => Json(json!({"thread": space_thread_json(&row)})).into_response(),
+        Err(PrismError::NotFound) => refuse(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "that thread is not attached to this space",
+        ),
+        Err(e) => storage_response(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,6 +1006,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_attach_and_detach_thread() {
+        let (_dir, app, token) = test_app().await;
+        let send = |method: &str, uri: &str, body: Option<Value>| {
+            let mut b = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"));
+            if body.is_some() {
+                b = b.header("content-type", "application/json");
+            }
+            b.body(body.map_or_else(Body::empty, |v| Body::from(v.to_string())))
+                .unwrap()
+        };
+        let resp = app
+            .clone()
+            .oneshot(send(
+                "POST",
+                "/v1/spaces",
+                Some(json!({"id": "sp-1", "name": "preview"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        // Unknown Space -> 404.
+        let resp = app
+            .clone()
+            .oneshot(send(
+                "POST",
+                "/v1/spaces/nope/threads",
+                Some(json!({"threadId": "thr-1"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let resp = app
+            .clone()
+            .oneshot(send(
+                "POST",
+                "/v1/spaces/sp-1/threads",
+                Some(json!({"threadId": "thr-1", "environmentId": "env-mb"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["thread"]["spaceId"], "sp-1");
+        assert_eq!(v["thread"]["host"], "david-mb");
+        assert_eq!(v["thread"]["attachedBy"], "david-mb");
+
+        let resp = app
+            .clone()
+            .oneshot(send("DELETE", "/v1/spaces/sp-1/threads/thr-1", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = app
+            .oneshot(send("DELETE", "/v1/spaces/sp-1/threads/thr-1", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn consume_pending_wakes_wakes_hosted_space_and_clears_request() {
         let dir = tempfile::tempdir().expect("tempdir");
         let client = Arc::new(
@@ -980,7 +1119,11 @@ mod tests {
             .await
             .expect("register");
         client
-            .set_micro_app_space_state("dev-a", "sp-demo", rocky_prism::MicroAppSpaceState::Suspended)
+            .set_micro_app_space_state(
+                "dev-a",
+                "sp-demo",
+                rocky_prism::MicroAppSpaceState::Suspended,
+            )
             .await
             .expect("suspend micro app");
         client

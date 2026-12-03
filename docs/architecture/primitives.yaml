@@ -154,6 +154,7 @@ primitives:
     summary: Replicated /work/<space> worktrees with pinned Nix devshells and P8 strict credential & filesystem denylist.
     code:
       - rocky-prism/src/spaces.rs
+      - rocky-prism/src/space_threads.rs
       - worker/src/spaces.rs
     docs:
       - docs/spaces.md

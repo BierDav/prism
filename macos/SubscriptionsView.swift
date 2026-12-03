@@ -1,10 +1,12 @@
-// The popout's Subscriptions tab: the small scripts the phone's assistant
-// writes, which the leading worker runs on a cron schedule and which notify
-// with an urgency (docs/prism-api.md, "Subscriptions"; shared/:
-// Subscriptions.kt), and the notifications they sent. Click one for its
-// description, schedule, urgency (changeable), last log and error, and its
-// script; pause or resume it, run it now, or delete it. They are created by
-// asking the phone's assistant ("Notify me when …").
+// The popout's Garden tab (ADR 0002): the Spaces with their own micro-app
+// and attached T3 threads, then one list of trigger → action rules. A
+// subscription is a rule whose action notifies: the small scripts the
+// phone's assistant writes, which the leading worker runs on a cron schedule
+// (docs/prism-api.md, "Subscriptions"; shared/: Subscriptions.kt). An
+// automation runs a script. Click a subscription for its description,
+// schedule, urgency (changeable), last log and error, and its script; pause
+// or resume it, run it now, or delete it. What rules send is the Inbox's
+// (AlertsView). Micro-apps no Space owns are listed apart, as Apps.
 
 import AppKit
 import PrismShared
@@ -41,7 +43,7 @@ struct SubscriptionsView: View {
             EmptyState(title: "Waiting for Prism's replica…", detail: nil, loading: true)
         default:
             if let list = store.subscriptions {
-                if list.subscriptions.isEmpty && list.events.isEmpty && store.spaces.isEmpty && store.automations.isEmpty && store.microApps.isEmpty {
+                if list.subscriptions.isEmpty && store.spaces.isEmpty && store.automations.isEmpty && store.microApps.isEmpty {
                     emptyState
                 } else {
                     self.list(list)
@@ -49,7 +51,7 @@ struct SubscriptionsView: View {
             } else if !store.spaces.isEmpty || !store.automations.isEmpty || !store.microApps.isEmpty {
                 self.list(SubscriptionList(subscriptions: [], events: []))
             } else if let error = store.subscriptionsError {
-                EmptyState(symbol: "exclamationmark.icloud", title: "No subscriptions", detail: error, tint: .orange)
+                EmptyState(symbol: "exclamationmark.icloud", title: "No rules", detail: error, tint: .orange)
             } else {
                 EmptyState(title: "Loading…", detail: nil, loading: true)
             }
@@ -58,12 +60,13 @@ struct SubscriptionsView: View {
 
     private var emptyState: some View {
         EmptyState(
-            symbol: "bell.and.waves.left.and.right", title: "No subscriptions",
-            detail: "Ask the phone's assistant: \"Notify me when …\". It writes a small script that Prism runs on a schedule and that notifies you here and on the phone.")
+            symbol: "bell.and.waves.left.and.right", title: "Nothing growing yet",
+            detail: "Ask the phone's assistant: \"Notify me when …\". It writes a rule that Prism runs on a schedule and that notifies you in the Inbox and on the phone.")
     }
 
     private func list(_ list: SubscriptionList) -> some View {
-        let byID = Dictionary(list.subscriptions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let rules = Rules.shared.of(subscriptions: list.subscriptions, automations: store.automations)
+        let apps = Rules.shared.standaloneApps(apps: store.microApps, spaces: store.spaces)
         return PopoutScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 if let error = store.automationActionError ?? store.subscriptionActionError ?? store.subscriptionsError {
@@ -80,36 +83,31 @@ struct SubscriptionsView: View {
                         SpaceCardRow(space: space)
                     }
                 }
-                if !store.automations.isEmpty || !store.microApps.isEmpty {
-                    heading("Automations", count: store.automations.count + store.microApps.count)
-                    ForEach(store.automations, id: \.id) { automation in
-                        AutomationCardRow(
-                            automation: automation,
-                            busy: store.automationBusy.contains(automation.id)
-                        ) { enabled in
-                            store.setAutomationEnabled(automation, enabled)
-                        }
-                    }
-                    ForEach(store.microApps, id: \.name) { app in
-                        MicroAppCardRow(app: app)
-                    }
-                }
-                heading("Subscriptions", count: list.subscriptions.count)
-                if list.subscriptions.isEmpty {
+                heading("Automations", count: rules.count)
+                if rules.isEmpty {
                     emptyState
                 }
-                ForEach(list.subscriptions) { subscription in
-                    SubscriptionRow(
-                        store: store, subscription: subscription, expanded: expanded == subscription.id,
-                        busy: store.subscriptionBusy.contains(subscription.id)
-                    ) {
-                        toggle(subscription.id)
+                ForEach(rules, id: \.key) { rule in
+                    if let watch = rule as? RuleWatch {
+                        SubscriptionRow(
+                            store: store, subscription: watch.subscription, expanded: expanded == watch.subscription.id,
+                            busy: store.subscriptionBusy.contains(watch.subscription.id)
+                        ) {
+                            toggle(watch.subscription.id)
+                        }
+                    } else if let run = rule as? RuleRun {
+                        AutomationCardRow(
+                            automation: run.automation,
+                            busy: store.automationBusy.contains(run.automation.id)
+                        ) { enabled in
+                            store.setAutomationEnabled(run.automation, enabled)
+                        }
                     }
                 }
-                if !list.events.isEmpty {
-                    heading("Recent notifications", count: list.events.count)
-                    ForEach(list.events.prefix(30)) { event in
-                        EventRow(event: event, subscription: byID[event.subscriptionId])
+                if !apps.isEmpty {
+                    heading("Apps", count: apps.count)
+                    ForEach(apps, id: \.name) { app in
+                        MicroAppCardRow(app: app)
                     }
                 }
             }
@@ -221,9 +219,9 @@ private struct SubscriptionRow: View {
         }
     }
 
-    /// "every 15 minutes · ran 6 minutes ago · next in 9 minutes".
+    /// "every 15 minutes → Notify · ran 6 minutes ago · next in 9 minutes".
     private func meta(now: Date) -> String {
-        var parts = [CronText.describe(subscription.schedule)]
+        var parts = ["\(CronText.describe(subscription.schedule)) → \(Rules.shared.notifyAction(urgency: subscription.urgency))"]
         if subscription.lastRunAt > 0 {
             parts.append("ran " + RelativeTime.text(subscription.lastRunAt, now: now))
         } else {
@@ -413,7 +411,7 @@ private struct CodeBox: View {
 
 // MARK: - A notification
 
-private struct EventRow: View {
+struct EventRow: View {
     let event: SubscriptionEvent
     let subscription: PrismSubscription?
     @State private var hovering = false
@@ -481,7 +479,7 @@ private struct EventRow: View {
 
 // MARK: - Urgency
 
-private struct UrgencyBadge: View {
+struct UrgencyBadge: View {
     let urgency: String
 
     var body: some View {
@@ -672,7 +670,7 @@ private struct SpaceCardRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(space.threads, id: \.threadId) { thread in
                         let label = thread.status.isEmpty ? thread.displayTitle : "\(thread.displayTitle) (\(thread.status))"
-                        if let url = PrismStore.openableURL(thread.link) {
+                        if let url = thread.appLink.flatMap(URL.init(string:)) {
                             Button {
                                 NSWorkspace.shared.open(url)
                             } label: {
@@ -681,6 +679,7 @@ private struct SpaceCardRow: View {
                                     .lineLimit(1)
                             }
                             .buttonStyle(.link)
+                            .help("Open in T3 Code")
                         } else {
                             Label(label, systemImage: "bubble.left.and.bubble.right")
                                 .font(.caption2)
@@ -721,6 +720,10 @@ private struct AutomationCardRow: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
                     }
+                    Text("\(Rules.shared.automationTrigger(a: automation)) → \(Rules.shared.automationAction(a: automation))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 8)
                 Toggle("", isOn: Binding(

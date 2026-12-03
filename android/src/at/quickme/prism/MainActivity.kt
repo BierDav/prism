@@ -209,7 +209,10 @@ private fun Home(
         tabContent = { t, padding ->
             val show: (String) -> Unit = { text -> scope.launch { snackbar.showSnackbar(text) } }
             when (t) {
-                Tab.Alerts -> AlertsTab(alerts, padding, show, onOpen = nav::openAlert, selected = nav.alert)
+                Tab.Alerts -> AlertsTab(
+                    alerts, padding, show, onOpen = nav::openAlert, selected = nav.alert,
+                    notifications = subscriptions.list,
+                )
                 Tab.Assistant -> AssistantTab(threads, padding, show)
                 Tab.Machines -> {
                     MachinesPoll(machines)

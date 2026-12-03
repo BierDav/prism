@@ -100,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     /// A notification about an agent opens its thread in T3 Code; one about
     /// a publication opens its https link. A subscription's stops its ringing
-    /// and opens its link (http/https only), else the Subscriptions tab;
+    /// and opens its link (http/https only), else the Inbox;
     /// dismissing a ringing one stops it too.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
@@ -121,7 +121,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                     if let url {
                         NSWorkspace.shared.open(url)
                     } else {
-                        AppDelegate.openPopout(on: .subscriptions)
+                        // The Inbox shows what automations sent (ADR 0002).
+                        AppDelegate.openPopout(on: .alerts)
                     }
                 }
             }
