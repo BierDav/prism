@@ -42,7 +42,7 @@ const FORWARDED: [&str; 3] = [
     "x-prometheus-remote-write-version",
 ];
 
-fn upstream_client() -> &'static reqwest::Client {
+pub(crate) fn upstream_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
