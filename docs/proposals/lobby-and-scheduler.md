@@ -66,6 +66,13 @@ example `cargo test -p prism-worker`), wall seconds, CPU seconds and the
 host's load while it ran. Each `prism host` also reports its live load:
 CPU, memory, running threads and running Spaces.
 
+Built in slice 3 (docs/worker.md, "Workload records and host load"): each
+host reads the commands and turns from its own T3's thread activity, so no
+command is wrapped. That source has no command start times (the start is
+the end of the item before it) and no CPU seconds (left NULL; the host's
+CPU load over the run is recorded instead). The live load is in each
+host's `/health` answer, and once a minute in ClickHouse.
+
 **What it learns.** For each host a speed factor per workload key: how much
 faster or slower the same workload ran there than across the fleet, fit
 from repeated runs and decayed over time (an exponential moving average, so

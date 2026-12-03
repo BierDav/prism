@@ -207,6 +207,27 @@ async fn list(
     Some(threads)
 }
 
+/// The threads on `machine`'s own T3 whose turn ended, the `limit` that
+/// changed last (None: it didn't answer).
+pub(crate) async fn list_ended_on(
+    t3: &T3Hub,
+    machine: &str,
+    limit: usize,
+) -> Option<Vec<ListedThread>> {
+    let src = SourceThreads {
+        client: machine.into(),
+        host: machine.into(),
+        ..SourceThreads::default()
+    };
+    list(
+        t3,
+        &src,
+        &["idle", "completed", "failed", "interrupted", "cancelled"],
+        Some(limit),
+    )
+    .await
+}
+
 /// The active threads on every T3 Prism reaches.
 pub async fn list_active(t3: &T3Hub) -> Vec<SourceThreads> {
     list_active_sources(t3, sources(t3).await).await

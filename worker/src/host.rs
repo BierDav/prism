@@ -63,8 +63,8 @@ use crate::push::Pusher;
 use crate::t3::{Secrets, T3Hub};
 use rocky_prism::{
     HOST_HEALTH_PORT, HOST_PROBE_EVERY_SECS, HOST_STALE_SECS, HOST_TABLES, HOST_WAIT_ALERT_SECS,
-    HostEntry, HostEventReport, HostState, PrismClient, Probe, RequestTable, T3ClientSessionRow,
-    host_claim,
+    HostEntry, HostEventReport, HostLoad, HostState, PrismClient, Probe, RequestTable,
+    T3ClientSessionRow, host_claim,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -654,7 +654,25 @@ pub struct HostWork {
     pub advertised: SharedHealth,
     /// Lifecycle manager for Spaces hosted on this machine.
     pub space_lifecycle: crate::spaces::SpaceLifecycle,
+    /// Where its workload records and load go (`run_records_url` in its
+    /// local config); None: it only answers its load in `/health`.
+    pub workload_log: Option<Arc<crate::workloads::WorkloadLog>>,
 }
+
+/// What [`HostWork::measure`] keeps between ticks.
+#[derive(Default)]
+pub struct Measuring {
+    sampler: crate::host_load::Sampler,
+    history: crate::host_load::LoadHistory,
+    harvester: crate::workloads::Harvester,
+    ticks: u64,
+    running_threads: u32,
+    running_spaces: u32,
+    load_written_at: Option<i64>,
+}
+
+/// How often the host writes its load to ClickHouse.
+const LOAD_WRITE_EVERY_SECS: i64 = 60;
 
 /// The leader's code as this host runs it: the published config with only
 /// this machine's T3 reachable, through the host's own session.
@@ -685,6 +703,65 @@ impl HostWork {
             retries: Default::default(),
             advertised,
             space_lifecycle: Default::default(),
+            workload_log: None,
+        }
+    }
+
+    /// One tick of measuring, every [`rocky_prism::HOST_LOAD_EVERY_SECS`]:
+    /// samples the host's load into `/health` and its history (written to
+    /// ClickHouse once a minute), and every other tick reads its own T3's
+    /// thread activity for the builds, tests and turns that ended
+    /// ([`crate::workloads`]), each with the load while it ran. Runs
+    /// whatever the leader hands this host: no other process reads this
+    /// T3's activity.
+    pub async fn measure(&self, m: &mut Measuring) {
+        let now = (self.now)();
+        if let Some(reading) = crate::host_load::read()
+            && let Some(load) = m
+                .sampler
+                .sample(reading, m.running_threads, m.running_spaces, now)
+        {
+            m.history.push(load.clone());
+            self.advertised
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .load = Some(load.clone());
+            if let Some(log) = &self.workload_log
+                && m.load_written_at
+                    .is_none_or(|at| now - at >= LOAD_WRITE_EVERY_SECS)
+            {
+                log.load(&self.machine, &load);
+                m.load_written_at = Some(now);
+            }
+        }
+        m.ticks += 1;
+        if m.ticks % 2 != 1 {
+            return;
+        }
+        let spaces = self.client.list_spaces().await.unwrap_or_default();
+        m.running_spaces = spaces
+            .iter()
+            .filter(|s| s.host == self.machine && s.status == rocky_prism::SPACE_RUNNING)
+            .count() as u32;
+        if self.t3.mcp_token.is_none() {
+            return;
+        }
+        let r = match self.runner().await {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("prism-worker: host measuring: {err}");
+                return;
+            }
+        };
+        let round = m
+            .harvester
+            .round(&r.hub, &self.machine, &spaces, &m.history, now)
+            .await;
+        if let Some(n) = round.running_threads {
+            m.running_threads = n;
+        }
+        if let Some(log) = &self.workload_log {
+            log.workloads(&round.records);
         }
     }
 
@@ -1844,7 +1921,7 @@ pub async fn keep_mesh(client: &PrismClient, known: &mut BTreeSet<String>) -> us
 /// in memory with the answer, so a host rolled back to an older binary is
 /// scanned by the leader again on the next probe, with nothing replicated
 /// to change.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HealthAnswer {
     pub machine: String,
@@ -1863,6 +1940,13 @@ pub struct HealthAnswer {
     /// as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leading: bool,
+    /// Its live load ([`HostLoad`], sampled every
+    /// [`rocky_prism::HOST_LOAD_EVERY_SECS`] by [`crate::host_load`]); left
+    /// out before the first sample and by older binaries. Probers keep it
+    /// in memory ([`PrismClient::note_host_load`]), so the leader knows
+    /// every host's load without a replicated write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<HostLoad>,
 }
 
 impl HealthAnswer {
@@ -1881,6 +1965,7 @@ impl HealthAnswer {
             scans: Vec::new(),
             runs,
             leading: false,
+            load: None,
         }
     }
 
@@ -1966,14 +2051,14 @@ pub(crate) enum Reach {
 
 /// One probe of `host`'s `/health`, at most [`HOST_PROBE_TIMEOUT`] in all
 /// whatever `http`'s own timeout ([`probe_host`] says what each outcome
-/// means), with what an answer said it scans ([`HealthAnswer::scans`]).
-async fn reach_host(http: &reqwest::Client, host: &HostEntry) -> (Reach, Vec<String>) {
+/// means), with the answer when it answered as that machine.
+async fn reach_host(http: &reqwest::Client, host: &HostEntry) -> (Reach, Option<HealthAnswer>) {
     let deadline = tokio::time::Instant::now() + HOST_PROBE_TIMEOUT;
     let Ok(url) = url::Url::parse(&host.health) else {
-        return (Reach::Probe(Probe::Unknown), Vec::new());
+        return (Reach::Probe(Probe::Unknown), None);
     };
     if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
-        return (Reach::Probe(Probe::Unknown), Vec::new());
+        return (Reach::Probe(Probe::Unknown), None);
     }
     let netbird = matches!(url.host(), Some(url::Host::Ipv4(ip)) if in_netbird_range(ip));
     if let Some(url::Host::Domain(name)) = url.host() {
@@ -1981,10 +2066,10 @@ async fn reach_host(http: &reqwest::Client, host: &HostEntry) -> (Reach, Vec<Str
         let Ok(Ok(mut addrs)) =
             tokio::time::timeout_at(deadline, tokio::net::lookup_host((name, port))).await
         else {
-            return (Reach::Probe(Probe::Unknown), Vec::new());
+            return (Reach::Probe(Probe::Unknown), None);
         };
         if addrs.next().is_none() {
-            return (Reach::Probe(Probe::Unknown), Vec::new());
+            return (Reach::Probe(Probe::Unknown), None);
         }
     }
     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1992,18 +2077,25 @@ async fn reach_host(http: &reqwest::Client, host: &HostEntry) -> (Reach, Vec<Str
     // client's: the probe's deadline is the one that counts.
     let resp = match http.get(url).timeout(left).send().await {
         Ok(resp) => resp,
-        Err(err) if no_route(&err) => return (Reach::NoRoute { netbird }, Vec::new()),
-        Err(_) => return (Reach::Probe(Probe::Failed), Vec::new()),
+        Err(err) if no_route(&err) => return (Reach::NoRoute { netbird }, None),
+        Err(_) => return (Reach::Probe(Probe::Failed), None),
     };
     if !resp.status().is_success() {
-        return (Reach::Probe(Probe::Failed), Vec::new());
+        return (Reach::Probe(Probe::Failed), None);
     }
     match resp.json::<HealthAnswer>().await {
         Ok(a) if a.machine.eq_ignore_ascii_case(&host.machine) => {
-            (Reach::Probe(Probe::Answered), a.capabilities())
+            (Reach::Probe(Probe::Answered), Some(a))
         }
-        _ => (Reach::Probe(Probe::Failed), Vec::new()),
+        _ => (Reach::Probe(Probe::Failed), None),
     }
+}
+
+/// Keeps what an answered probe of `machine` said, in memory: what it
+/// scans and runs, and its live load.
+fn note_answer(client: &PrismClient, machine: &str, answer: HealthAnswer) {
+    client.note_host_load(machine, answer.load.as_ref());
+    client.note_host_scans(machine, &answer.capabilities());
 }
 
 /// Whether a request failed because this machine has no route to the
@@ -2090,9 +2182,9 @@ pub async fn probe_hosts(
     let round: Vec<(String, Reach)> = futures_util::future::join_all(probes)
         .await
         .into_iter()
-        .map(|(machine, (reach, scans))| {
-            if reach == Reach::Probe(Probe::Answered) {
-                client.note_host_scans(&machine, &scans);
+        .map(|(machine, (reach, answer))| {
+            if let Some(answer) = answer {
+                note_answer(client, &machine, answer);
             }
             (machine, reach)
         })
@@ -2142,9 +2234,9 @@ pub(crate) async fn probe_judged(
     route: NetbirdRoute,
     now: i64,
 ) -> Probe {
-    let (reach, scans) = reach_host(http, host).await;
-    if reach == Reach::Probe(Probe::Answered) {
-        client.note_host_scans(&host.machine, &scans);
+    let (reach, answer) = reach_host(http, host).await;
+    if let Some(answer) = answer {
+        note_answer(client, &host.machine, answer);
     }
     let probe = match reach {
         Reach::Probe(probe) => probe,
@@ -2371,6 +2463,15 @@ pub async fn main() -> Result<(), Failure> {
     });
     // The host API (P10 step 3) on /health's listeners, `/health` included.
     let (cfg, source) = crate::host_api::host_config(env)?;
+    let workload_log = crate::workloads::WorkloadLog::from_config(
+        &cfg,
+        &crate::auth::configured_secrets(&cfg, true),
+    );
+    if workload_log.is_none() {
+        eprintln!(
+            "prism-worker: host: no run_records_url: workloads and load are measured but not written"
+        );
+    }
     let apk_store = crate::android::ApkStore::from_env(env)?;
     let state = crate::host_api::host_state(
         Arc::clone(&client),
@@ -2448,6 +2549,7 @@ pub async fn main() -> Result<(), Failure> {
     work.health = settings.health_url.clone();
     work.dns_name = settings.dns_name.clone();
     work.advertised = advertised;
+    work.workload_log = workload_log;
     let netbird_task = netbird_listener.map(|listener| {
         tokio::spawn(async move {
             if let Err(err) = forward_rocky(listener, rocky_bind).await {
@@ -2524,6 +2626,7 @@ async fn run(
         tokio::spawn(run_requests(Arc::clone(&work))),
         tokio::spawn(run_scans(Arc::clone(&work))),
         tokio::spawn(run_registration(Arc::clone(&work))),
+        tokio::spawn(run_measuring(Arc::clone(&work))),
         tokio::spawn(watch_hosts(
             Arc::clone(&work.client),
             work.machine.clone(),
@@ -2569,6 +2672,17 @@ async fn run_scans(work: Arc<HostWork>) {
     loop {
         scans.tick().await;
         work.scan().await;
+    }
+}
+
+async fn run_measuring(work: Arc<HostWork>) {
+    let every = Duration::from_secs(rocky_prism::HOST_LOAD_EVERY_SECS.unsigned_abs());
+    let mut ticks = tokio::time::interval(every);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut m = Measuring::default();
+    loop {
+        ticks.tick().await;
+        work.measure(&mut m).await;
     }
 }
 
@@ -2797,6 +2911,45 @@ mod tests {
         assert!(!is_netbird_interface(b"tailscale0"));
         #[cfg(target_os = "linux")]
         assert!(is_netbird_interface(b"nb-wt0"));
+    }
+
+    /// Slice 3: a host's live load reaches every prober's memory with its
+    /// answer, and an answer without it (an older binary) forgets it.
+    #[tokio::test]
+    async fn probers_keep_the_load_a_host_answers() {
+        let health = crate::testutil::FakeHealth::start("david-tp").await;
+        let now = chrono::Utc::now().timestamp();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = replica_with_host(dir.path(), &health.url, now).await;
+        let http = reqwest::Client::new();
+        let load = HostLoad {
+            at: now,
+            cpus: 16,
+            cpu_busy: 0.42,
+            load_avg1: 6.5,
+            memory_total_bytes: 64 << 30,
+            memory_used_bytes: 20 << 30,
+            running_threads: 3,
+            running_spaces: 2,
+        };
+        health.set_load(Some(load.clone()));
+        probe_hosts(&client, &http, "", NetbirdRoute::Node, now).await;
+        assert_eq!(client.host_load("david-tp"), Some(load));
+        assert_eq!(client.host_load("david-mb"), None);
+        health.set_load(None);
+        probe_hosts(&client, &http, "", NetbirdRoute::Node, now + 30).await;
+        assert_eq!(client.host_load("david-tp"), None);
+        // `/health` says `load` in camelCase, and leaves it out before the first sample.
+        let mut answer = HealthAnswer::new("david-tp", &HostT3::default());
+        answer.load = Some(HostLoad::default());
+        let json = serde_json::to_value(&answer).expect("json");
+        assert_eq!(json["load"]["runningSpaces"], 0);
+        assert!(
+            serde_json::to_value(HealthAnswer::new("david-tp", &HostT3::default()))
+                .expect("json")
+                .get("load")
+                .is_none()
+        );
     }
 
     /// `/health` answers the machine name and nothing else: no node key.
