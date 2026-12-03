@@ -15,7 +15,6 @@
 //! - `POST /v1/automations/{id}/start` — start the automation script
 //! - `POST /v1/automations/{id}/stop` — stop the automation script
 
-use crate::auth::machine_token;
 use crate::authorize::MachineIdentity;
 use crate::http::AppState;
 use axum::{
@@ -84,7 +83,7 @@ impl AutomationManager {
 
     /// Derives a scoped token for an automation script from the host's event key.
     pub fn scoped_token(event_key: Option<&[u8]>, automation_id: &str) -> Option<String> {
-        event_key.and_then(|key| machine_token(key, &format!("automation:{automation_id}")).ok())
+        event_key.and_then(|key| crate::auth::automation_token(key, automation_id).ok())
     }
 
     /// Writes the automation's TypeScript source to disk and spawns it with
