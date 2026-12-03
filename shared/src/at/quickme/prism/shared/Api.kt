@@ -953,9 +953,8 @@ data class PlacementMove(
 data class RunningThreadList(val threads: List<RunningThread> = emptyList())
 
 /**
- * A top-level T3 thread running on a dev host (the owner's, or one an agent
- * started as a thread of its own; never a subagent or delegated work), as the
- * scans last saw it: up to 30 seconds behind T3.
+ * A top-level T3 thread on a dev host, either running as of the latest scan
+ * or kept visible because it recently answered a steer.
  */
 @Serializable
 data class RunningThread(
@@ -976,15 +975,18 @@ data class RunningThread(
      */
     val projectFavicon: String = "",
     val title: String = "",
-    /** T3's status: `preparing`, `queued`, `starting`, `running` or `waiting` (asks the owner). */
+    /** T3's status while active, or `answered` for a recent answer after the thread stops. */
     val status: String = "",
     /** The thread's ID when Prism started it (`GET /v1/agents/{id}`), else empty. */
     val agentId: String = "",
     val createdAt: Long = 0,
     val updatedAt: Long = 0,
+    val active: Boolean = true,
+    val report: ThreadReport? = null,
+    val lastAnswer: ThreadAnswer? = null,
 ) {
     /** It waits for the owner: a question or an approval. */
-    val waiting: Boolean get() = status == "waiting"
+    val waiting: Boolean get() = active && status == "waiting"
 
     /** What the list shows for it: its title, else its project, else "T3 thread". */
     val label: String get() = title.trim().ifEmpty { project.trim().ifEmpty { "T3 thread" } }
@@ -993,6 +995,52 @@ data class RunningThread(
     val projectLook: ProjectLook? get() =
         if (projectId.isEmpty()) null else ProjectLook(projectId, project, projectIcon, projectFavicon)
 }
+
+@Serializable
+data class ThreadReport(
+    @SerialName("task_list") val taskList: List<ReportTask> = emptyList(),
+    val metrics: List<ReportMetric> = emptyList(),
+    val screenshots: List<ReportScreenshot> = emptyList(),
+    val status: String = "",
+) {
+    val hasWidgets: Boolean get() = status.isNotBlank() || taskList.isNotEmpty() || metrics.isNotEmpty() || screenshots.isNotEmpty()
+}
+
+@Serializable
+data class ReportTask(val label: String, val status: String)
+
+@Serializable
+data class ReportMetric(
+    val name: String,
+    val value: Double,
+    val unit: String? = null,
+    val delta: Double? = null,
+) {
+    val summary: String get() = buildString {
+        append(name)
+        append(' ')
+        append(value.toString().removeSuffix(".0"))
+        if (!unit.isNullOrBlank()) append(" $unit")
+        if (delta != null) {
+            append(" (")
+            if (delta > 0) append('+')
+            append(delta.toString().removeSuffix(".0"))
+            append(')')
+        }
+    }
+}
+
+@Serializable
+data class ReportScreenshot(
+    @SerialName("url_or_data") val urlOrData: String,
+    val caption: String? = null,
+)
+
+@Serializable
+data class ThreadAnswer(
+    @SerialName("answer_text") val answerText: String,
+    @SerialName("answered_at_ms") val answeredAtMs: Long,
+)
 
 /**
  * How T3 draws a project, in its order: the icon chosen in T3 ([icon]),

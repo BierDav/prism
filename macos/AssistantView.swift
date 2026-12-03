@@ -9,6 +9,7 @@
 // memory per revision); a thread without either shows a plain symbol.
 
 import AppKit
+import ImageIO
 import PrismShared
 import SwiftUI
 
@@ -57,30 +58,44 @@ struct AssistantView: View {
     }
 
     private func list(_ threads: [RunningThread]) -> some View {
-        PopoutScrollView {
+        let running = threads.filter(\.active)
+        let answered = threads.filter { !$0.active }
+        return PopoutScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 6) {
-                    SectionLabel("Running")
-                    Text("\(threads.count)")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.tertiary)
+                if !running.isEmpty {
+                    section("Running", threads: running, count: running.count)
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 10)
-                .padding(.bottom, 5)
-                VStack(spacing: 0) {
-                    ForEach(Array(threads.enumerated()), id: \.element.id) { index, thread in
-                        if index > 0 { Divider().padding(.leading, 36) }
-                        ThreadRow(store: store, thread: thread)
-                    }
+                if !answered.isEmpty {
+                    section("Recent steer answers", threads: answered)
                 }
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.quaternary.opacity(0.6)))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.separator, lineWidth: 1))
-                .padding(.horizontal, 14)
             }
             .padding(.bottom, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private func section(_ title: String, threads: [RunningThread], count: Int? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                SectionLabel(title)
+                if let count {
+                    Text("\(count)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.top, 10)
+            .padding(.bottom, 5)
+            VStack(spacing: 0) {
+                ForEach(Array(threads.enumerated()), id: \.element.id) { index, thread in
+                    if index > 0 { Divider().padding(.leading, 36) }
+                    ThreadRow(store: store, thread: thread)
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.quaternary.opacity(0.6)))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.separator, lineWidth: 1))
+        }
+        .padding(.horizontal, 14)
     }
 }
 
@@ -91,6 +106,13 @@ private struct ThreadRow: View {
     private var url: URL? { T3Links.shared.app(environmentId: thread.environmentId, threadId: thread.id).flatMap(URL.init(string:)) }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            ThreadUpdates(thread: thread)
+        }
+    }
+
+    private var header: some View {
         Button {
             if let url { NSWorkspace.shared.open(url) }
         } label: {
@@ -102,12 +124,14 @@ private struct ThreadRow: View {
                         .lineLimit(2)
                         .truncationMode(.tail)
                     HStack(spacing: 4) {
-                        Circle().fill(thread.waiting ? Color.orange : Color.green).frame(width: 6, height: 6)
+                        if thread.active {
+                            Circle().fill(thread.waiting ? Color.orange : Color.green).frame(width: 6, height: 6)
+                        }
                         if !thread.host.isEmpty { HostBadge(host: thread.host) }
                         Text(visible(thread.project.isEmpty ? "No project" : thread.project))
                         Text("·").foregroundStyle(.tertiary)
                         Text(Self.status(thread.status))
-                        if thread.createdAt > 0 {
+                        if thread.active && thread.createdAt > 0 {
                             Text("·").foregroundStyle(.tertiary)
                             Text(Date(epoch: thread.createdAt), format: .relative(presentation: .named))
                         }
@@ -138,6 +162,127 @@ private struct ThreadRow: View {
         case "preparing", "queued", "starting": "Starting"
         default: status.capitalized
         }
+    }
+}
+
+private struct ThreadUpdates: View {
+    let thread: RunningThread
+
+    var body: some View {
+        let report = thread.report.flatMap { $0.hasWidgets ? $0 : nil }
+        if report != nil || thread.lastAnswer != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                if let report {
+                    if !report.status.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(visibleLines(report.status))
+                    }
+                    ForEach(Array(report.taskList.enumerated()), id: \.offset) { _, task in
+                        taskRow(task)
+                    }
+                    if !report.metrics.isEmpty {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 5, alignment: .leading)], spacing: 5) {
+                            ForEach(Array(report.metrics.enumerated()), id: \.offset) { _, metric in
+                                Text(visible(metric.summary))
+                                    .font(.caption2.monospacedDigit())
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 4)
+                                    .background(.quaternary, in: Capsule())
+                            }
+                        }
+                    }
+                    if !report.screenshots.isEmpty {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 6, alignment: .topLeading)], spacing: 6) {
+                            ForEach(Array(report.screenshots.enumerated()), id: \.offset) { _, screenshot in
+                                ScreenshotThumbnail(screenshot: screenshot)
+                            }
+                        }
+                    }
+                }
+                if let answer = thread.lastAnswer {
+                    if report != nil { Divider() }
+                    HStack(spacing: 4) {
+                        Text("Steer answer").fontWeight(.semibold)
+                        Text("·")
+                        Text(Date(timeIntervalSince1970: Double(answer.answeredAtMs) / 1000), format: .relative(presentation: .named))
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    Text(visibleLines(answer.answerText))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .font(.caption)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func taskRow(_ task: ReportTask) -> some View {
+        let (symbol, state, tint): (String, String, Color) = switch task.status {
+        case "done": ("checkmark.circle.fill", "Done", .accentColor)
+        case "in_progress": ("circle.lefthalf.filled", "In progress", .orange)
+        case "failed": ("xmark.circle.fill", "Failed", .red)
+        default: ("circle", "Pending", .secondary)
+        }
+        return HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Image(systemName: symbol)
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
+            Text(visible(task.label))
+                .accessibilityValue(state)
+        }
+    }
+}
+
+private struct ScreenshotThumbnail: View {
+    let screenshot: ReportScreenshot
+
+    var body: some View {
+        let caption = screenshot.caption ?? ""
+        VStack(alignment: .leading, spacing: 3) {
+            thumbnail
+                .frame(maxWidth: .infinity)
+                .frame(height: 60)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .accessibilityLabel("Screenshot")
+            if !caption.isEmpty {
+                Text(visible(caption)).font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var thumbnail: some View {
+        if let url = URL(string: screenshot.urlOrData), url.scheme?.lowercased() == "https" {
+            AsyncImage(url: url) { image in
+                image.resizable().scaledToFit()
+            } placeholder: {
+                placeholder
+            }
+        } else if let image = inlineImage() {
+            Image(decorative: image, scale: 1).resizable().scaledToFit()
+        } else {
+            placeholder
+        }
+    }
+
+    private var placeholder: some View {
+        Image(systemName: "photo").foregroundStyle(.secondary)
+    }
+
+    private func inlineImage() -> CGImage? {
+        let source = screenshot.urlOrData
+        guard source.hasPrefix("data:image/"), let comma = source.firstIndex(of: ","),
+              let data = Data(base64Encoded: String(source[source.index(after: comma)...])),
+              let image = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(image, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 360,
+        ] as CFDictionary)
     }
 }
 

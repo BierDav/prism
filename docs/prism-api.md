@@ -410,7 +410,10 @@ leader for the T3s no `prism host` scans, each `prism host` for its own
 (docs/worker.md, "Running threads"). The list is read from the replica, so
 it is fast and lags T3 by up to half a minute; a thread no scan confirmed
 for 15 minutes (its host and the leader both lost its T3) is left out.
-Reload it when the replica's `running_threads` or `project_icons` change.
+After the running threads it lists, most recent answer first, the threads
+that answered a steer in the last 24 hours and are no longer running
+(`active: false`). Reload it when the replica's `running_threads`,
+`project_icons`, `thread_reports` or `thread_answers` change.
 
 ```json
 {
@@ -428,7 +431,14 @@ Reload it when the replica's `running_threads` or `project_icons` change.
       "agentId": "",
       "createdAt": 1763470000,
       "updatedAt": 1763470100,
-      "seenAt": 1763470120
+      "seenAt": 1763470120,
+      "active": true,
+      "report": {
+        "task_list": [{"label": "Run tests", "status": "in_progress"}],
+        "metrics": [{"name": "P95", "value": 12.5, "unit": "ms", "delta": -3.1}],
+        "status": "Running the suite"
+      },
+      "lastAnswer": null
     }
   ]
 }
@@ -441,7 +451,10 @@ Reload it when the replica's `running_threads` or `project_icons` change.
 | `projectIcon` | The icon chosen for the project in T3 (`{"kind": "emoji", "emoji"}`, `{"kind": "monogram" \| "lucide", "text" \| "name", "color"}`, as in the agent options), or null. |
 | `projectFavicon` | When no icon is chosen: the revision of the picture T3 shows for the project, the favicon it finds in the workspace, to load with `GET /v1/projects/{projectId}/favicon`; empty when there is none, or it is larger than 48 KiB. |
 | `title` | T3's title of the thread. |
-| `status` | `preparing`, `queued`, `starting`, `running`, or `waiting` (it asks the owner: a question or an approval). |
+| `status` | `preparing`, `queued`, `starting`, `running`, or `waiting` (it asks the owner: a question or an approval); `answered` for a thread kept only for its answer. |
+| `active` | `true` while a scan lists it, `false` for a thread kept only for its recent steer answer. |
+| `report` | The widgets the thread reported (`task_list`, `metrics`, `screenshots`, `status`), only those it set, or null; only while it is active (docs/thread-reporting.md). |
+| `lastAnswer` | Its latest answer to a steer, `{"answer_text", "answered_at_ms"}` (milliseconds), or null. |
 | `agentId` | The thread's ID when Prism started it (`GET /v1/agents/{id}`), else `""`. |
 | `createdAt`, `updatedAt` | T3's times of the thread, as the scan last wrote them (`updatedAt` up to 5 minutes behind). |
 | `seenAt` | When a scan last confirmed it. |
@@ -453,6 +466,10 @@ for a thread without either, the app's own icon. `GET
 (`image/png`, `image/x-icon`, `image/svg+xml`, …), base64 in `data`, or
 `404` when Prism keeps none. It comes from the replica too, so keep the
 decoded picture per project and revision rather than on disk.
+
+A thread reports its progress and answers steers with `POST
+/v1/threads/{id}/report` and `POST /v1/threads/{id}/answer` on the machine
+API, with its dev host's machine token (docs/thread-reporting.md).
 
 Start a thread with `POST /v1/agents` (`"target": "auto"`, `"projectId":
 "auto"`), as the phone's assistant does; it shows in the list at the next

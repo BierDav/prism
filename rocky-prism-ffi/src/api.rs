@@ -941,15 +941,7 @@ impl Api {
             &a.target
         };
         let environment = link_environment(&a.link).unwrap_or_else(|| a.environment_id.clone());
-        let host = if !a.host.is_empty() {
-            a.host.clone()
-        } else if !a.environment_id.is_empty() && target != CLUSTER_TARGET {
-            target.to_string()
-        } else if !a.client.is_empty() {
-            a.client.clone()
-        } else {
-            self.cluster_machine.clone()
-        };
+        let host = prism_worker::thread_reporting::agent_host(a, &self.cluster_machine);
         json!({
             "id": a.thread_id,
             "task": a.kind,
@@ -1038,7 +1030,37 @@ impl Api {
             Some(a) => (a.status, parse(&a.items_json)),
             None => (String::new(), json!([])),
         };
-        let items = if items.is_array() { items } else { json!([]) };
+        let mut items = match items {
+            Value::Array(items) => items,
+            _ => Vec::new(),
+        };
+        let host = prism_worker::thread_reporting::agent_host(&agent, &self.cluster_machine);
+        if let Some(answer) = self
+            .client
+            .last_thread_answer(host, id, now_unix() * 1000)
+            .await?
+        {
+            // T3 may also include the same reply in its own transcript.
+            let already_visible = items
+                .iter()
+                .rev()
+                .take_while(|item| item["type"] != "user_message")
+                .any(|item| {
+                    item["type"] == "assistant_message" && item["text"] == answer.answer_text
+                });
+            if !already_visible {
+                items.push(json!({
+                    "id": format!("prism:steer-answer:{}", answer.answered_at_ms),
+                    "type": "assistant_message",
+                    "status": "completed",
+                    "title": "Steer answer",
+                    "text": answer.answer_text,
+                }));
+                if items.len() > prism_worker::agents::ACTIVITY_ITEMS {
+                    items.remove(0);
+                }
+            }
+        }
         let mut out = json!({"agent": self.agent_view(&agent), "status": status, "items": items});
         // The thread's own status, an A2UI surface it published with the
         // Prism SDK (worker/src/agent_status.rs validated it).
@@ -1291,43 +1313,9 @@ impl Api {
 
     // --- Threads ------------------------------------------------------------
 
-    /// Every top-level T3 thread running on every host
-    /// (rocky-prism's `running_threads`), newest first.
+    /// Running T3 threads and recently answered threads, from the replica.
     async fn threads(&self) -> Result<Reply, ApiError> {
-        let rows = self.client.list_running_threads(now_unix()).await?;
-        let favicons: std::collections::BTreeMap<String, String> = self
-            .client
-            .list_project_icons()
-            .await?
-            .into_iter()
-            .filter(|i| !i.data.is_empty())
-            .map(|i| (i.project_id, i.revision))
-            .collect();
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let agent = self.client.get_agent(&r.thread_id).await?.is_some();
-            let icon = serde_json::from_str::<Value>(&r.project_icon)
-                .ok()
-                .filter(Value::is_object)
-                .unwrap_or(Value::Null);
-            let favicon = favicons.get(&r.project_id).cloned().unwrap_or_default();
-            out.push(json!({
-                "id": r.thread_id,
-                "environmentId": r.environment_id,
-                "host": r.host,
-                "projectId": r.project_id,
-                "project": r.project_name,
-                "projectIcon": icon,
-                "projectFavicon": favicon,
-                "title": r.title,
-                "status": r.status,
-                "agentId": if agent { r.thread_id.as_str() } else { "" },
-                "createdAt": r.created_at,
-                "updatedAt": r.updated_at,
-                "seenAt": r.seen_at,
-            }));
-        }
-        ok(json!({"threads": out}))
+        ok(prism_worker::thread_reporting::thread_list(&self.client, now_unix() * 1000).await?)
     }
 
     /// The favicon T3 shows for a project (rocky-prism's `project_icons`).
