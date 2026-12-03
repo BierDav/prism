@@ -2558,10 +2558,14 @@ async fn run_registration(work: Arc<HostWork>) {
     let mut mesh = tokio::time::interval(MESH_EVERY);
     mesh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_check = String::new();
+    let tools_dir = crate::saved_tools::default_tools_dir();
     loop {
         mesh.tick().await;
         if let Err(err) = work.register().await {
             eprintln!("prism-worker: host registration failed: {err}");
+        }
+        if let Err(err) = crate::saved_tools::sync_saved_tools(&work.client, &tools_dir).await {
+            eprintln!("prism-worker: saved tools materialization failed: {err}");
         }
         match work.report_replica().await {
             Ok(check) if check.summary != last_check => {

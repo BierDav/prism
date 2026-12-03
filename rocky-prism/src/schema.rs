@@ -7,11 +7,12 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// finished T3 threads while the owner is away from their Macs; version 5
 /// added `publications`, the services machines publish for a while; version
 /// 6 added the subscriptions' tables (`subscriptions`, `subscription_state`,
-/// `subscription_events`, `subscription_tests`). All are
-/// additive changes, which the first issuer opening with them publishes as a
-/// `continue` seal and every other replica follows (docs/worker.md,
-/// "Schema changes").
-pub const SCHEMA_VERSION: u32 = 6;
+/// `subscription_events`, `subscription_tests`); version 7 added
+/// `saved_tools` and `saved_tool_revisions` for saved scripts/packages as
+/// first-class tools. All are additive changes, which the first issuer
+/// opening with them publishes as a `continue` seal and every other replica
+/// follows (docs/worker.md, "Schema changes").
+pub const SCHEMA_VERSION: u32 = 7;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -801,6 +802,70 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                         .default(""),
                 )
                 .column(Column::new("error", Affinity::Text).required().default("")),
+        )
+        .table(
+            // Saved scripts / packages as first-class tools (v1): current
+            // active version per tool name, synced P2P via Rocky.
+            Table::replayed("saved_tools")
+                .column(Column::new("name", Affinity::Text).required())
+                .column(
+                    Column::new("version", Affinity::Integer)
+                        .required()
+                        .default(1),
+                )
+                .column(
+                    Column::new("description", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("tags", Affinity::Text).required().default("[]"))
+                .column(
+                    Column::new("signature", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("scopes", Affinity::Text)
+                        .required()
+                        .default("[]"),
+                )
+                .column(Column::new("source", Affinity::Text).required().default(""))
+                .column(Column::new("updated_at", Affinity::Integer).required())
+                .column(
+                    Column::new("updated_by", Affinity::Text)
+                        .required()
+                        .default(""),
+                ),
+        )
+        .table(
+            // Revision history for `saved_tools`, preserved on every version
+            // bump so any previous version can be rolled back to.
+            Table::replayed("saved_tool_revisions")
+                .column(Column::new("name", Affinity::Text).required())
+                .column(Column::new("version", Affinity::Integer).required())
+                .column(
+                    Column::new("description", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("tags", Affinity::Text).required().default("[]"))
+                .column(
+                    Column::new("signature", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("scopes", Affinity::Text)
+                        .required()
+                        .default("[]"),
+                )
+                .column(Column::new("source", Affinity::Text).required().default(""))
+                .column(Column::new("updated_at", Affinity::Integer).required())
+                .column(
+                    Column::new("updated_by", Affinity::Text)
+                        .required()
+                        .default(""),
+                ),
         )
         .build()
         .map_err(|err| PrismError::Storage(err.to_string()))
