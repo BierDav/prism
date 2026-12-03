@@ -17,13 +17,15 @@
 //! The host authenticates the upgrade with its machine token
 //! (`Authorization: Bearer`), as for the POST.
 
-use crate::http::{AppState, MAX_SYNC_BODY_BYTES, require_machine_token, run_placement_sync};
+use crate::authorize::MachineIdentity;
+use crate::http::{AppState, MAX_SYNC_BODY_BYTES, run_placement_sync};
 use axum::{
+    Extension,
     extract::{
         State,
         ws::{Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
     },
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -62,15 +64,11 @@ const INVALID_PARAMS: i64 = -32602;
 /// The sync failed on Prism's side (as the POST's 503): try again.
 const SYNC_FAILED: i64 = -32000;
 
-pub async fn placement_stream(
+pub(crate) async fn placement_stream(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    let machine = match require_machine_token(&state, &headers) {
-        Ok(machine) => machine,
-        Err(resp) => return resp,
-    };
     let Ok(upgrade) = upgrade else {
         return (StatusCode::UPGRADE_REQUIRED, "WebSocket upgrade required").into_response();
     };

@@ -1737,16 +1737,64 @@ webhook route and token mounted through the transition. Verify that every
 host reaches Alertmanager and ClickHouse through NetBird and can probe each
 worker via the existing Rocky ingress.
 
+## Credential proxy
+
+The Worker's HTTP router declares a permission for each route. The
+`ProxyFetch` permission on `POST /v1/proxy/fetch` requires
+`Authorization: Bearer <PRISM_PROXY_TOKEN>`. This token grants access to the
+Worker's configured proxy integrations.
+
+Add integrations to the Worker's `PRISM_CONFIG`:
+
+```json
+{
+  "proxy_integrations": [
+    {
+      "name": "tickets",
+      "allowed_hosts": ["api.example.net"],
+      "auth_header_name": "Authorization",
+      "secret_ref": "TICKETS_API_TOKEN"
+    }
+  ]
+}
+```
+
+Set `PRISM_PROXY_TOKEN` and `TICKETS_API_TOKEN` through `secret_files`,
+their corresponding `_FILE` environment variables, or environment variables
+with those names. The integration secret is the complete upstream header
+value, including a scheme such as `Bearer` when the service expects one.
+The Worker reads the integration secret after it validates the destination.
+The replicated device config omits the integration entries.
+
+Send a JSON body with `integration` and `url`. Optional fields are `method`
+(default `GET`), `body` (a UTF-8 string), `accept`, and `content_type`.
+Methods are `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, and `OPTIONS`.
+The Worker constructs the outbound headers from these fields and the
+integration config.
+
+The proxy accepts HTTPS on port 443. Each integration lists exact DNS names
+or IP literals. An allowed DNS name must resolve only to public addresses
+outside the Worker's directly attached networks. An explicitly listed IP
+literal can also reach a private address. The Worker connects to the checked
+addresses, verifies the server's TLS certificate, and refuses redirects.
+Each listed host is trusted with that integration's credential.
+
+A successful request returns JSON with the upstream `status` and UTF-8
+`body`. Requests are limited to 256 KiB and upstream bodies to 2 MiB.
+Proxy errors have an `error` message and a machine-readable `code`.
+Upstream failures return a gateway error with a fixed message.
+
 ## Environment
 
 Beyond the network settings above:
 
 | Variable | Use |
 | --- | --- |
-| `PRISM_CONFIG` | The config file (default `/config/config.json`; without it and without the file, defaults). The worker reads `push`, `cluster_machine`, `machines`, `ssh_runners`, `ssh_user`, `t3_url`, `t3_workspace`, `machine_instructions`, `alertmanager_url`, `reconcile_grace_seconds`, `reconcile_uptime_seconds`, `netbird_domain`, `t3_web_port`, `metrics_url`, `metrics_user`, `telemetry_url`, `telemetry_user`, `placement_log_url`, `run_records_url`, `usage_url`, `text_generation`, `android_publishers`, `devices` and `publish`. |
+| `PRISM_CONFIG` | The config file (default `/config/config.json`; without it and without the file, defaults). The worker reads `push`, `cluster_machine`, `machines`, `ssh_runners`, `ssh_user`, `t3_url`, `t3_workspace`, `machine_instructions`, `alertmanager_url`, `reconcile_grace_seconds`, `reconcile_uptime_seconds`, `netbird_domain`, `t3_web_port`, `metrics_url`, `metrics_user`, `telemetry_url`, `telemetry_user`, `placement_log_url`, `run_records_url`, `usage_url`, `text_generation`, `android_publishers`, `devices`, `publish`, and `proxy_integrations`. |
 | `PRISM_EVENT_KEY(_FILE)` | The key machine tokens and the admin token derive from. `prism` in the pod reads it too. |
 | `T3_ACCESS_TOKEN(_FILE)` | Prism's session with the cluster machine's T3 (or the secret its `t3_token` names). |
 | `PRISM_PUSH_TOKEN(_FILE)` | ntfy's publish token. |
+| `PRISM_PROXY_TOKEN(_FILE)` | Bearer credential for the credential proxy. |
 | `PRISM_ALERTS_TOKEN(_FILE)` | Optional: the bearer token Alertmanager's webhook must carry. |
 | `PRISM_METRICS_PASSWORD(_FILE)` | Password of `metrics_user` (ClickHouse's `telemetry_reader`), for host metrics (PromQL, `metrics_url`) and the accounts' usage (`usage_url`, which needs `SELECT` on `ai_usage.account_limits`). |
 | `PRISM_TEXT_GENERATION_KEY(_FILE)` | API key for OpenAI-compatible text generation (magic picks). |

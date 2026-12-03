@@ -13,13 +13,14 @@
 //!   `publication.live` (once the process saw the edge reach it) and
 //!   `publication.ended`.
 
+use crate::authorize::{HttpRoutes, MachineIdentity, SurfacePermission};
 use crate::config::{Config, PublishConfig};
-use crate::http::{AppState, require_machine_token};
+use crate::http::AppState;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -177,15 +178,11 @@ fn lease(asked: i64) -> i64 {
 }
 
 /// `POST /v1/publications` (machine token).
-pub async fn post_publication(
+pub(crate) async fn post_publication(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
     body: Bytes,
 ) -> Response {
-    let machine = match require_machine_token(&state, &headers) {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
     let cfg = &state.cfg.publish;
     let Some(address) = cfg.machines.get(&machine) else {
         return refuse(
@@ -331,16 +328,12 @@ struct RenewBody {
 
 /// `PUT /v1/publications/{id}`: renews the lease (machine token). A
 /// publication that ended answers 200 with `state: ended`: the process stops.
-pub async fn put_publication(
+pub(crate) async fn put_publication(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
     body: Bytes,
 ) -> Response {
-    let machine = match require_machine_token(&state, &headers) {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
     let req: RenewBody = if body.is_empty() {
         RenewBody::default()
     } else {
@@ -362,15 +355,11 @@ pub async fn put_publication(
 }
 
 /// `DELETE /v1/publications/{id}`: the process ends it (machine token).
-pub async fn delete_publication(
+pub(crate) async fn delete_publication(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
 ) -> Response {
-    let machine = match require_machine_token(&state, &headers) {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
     let now = (state.now_fn)();
     let client = &state.client;
     match retry_unavailable(|| {
@@ -526,9 +515,9 @@ pub(crate) async fn get_traefik(State(state): State<AppState>) -> Response {
 /// cluster reaches: what edge Traefik polls, and the root holder's admin
 /// promotion ([`crate::admin::internal_router`]).
 pub fn edge_router(state: AppState) -> Router {
-    Router::new()
-        .route("/traefik", get(get_traefik))
-        .with_state(state.clone())
+    HttpRoutes::new(state.clone())
+        .route("/traefik", SurfacePermission::None, get(get_traefik))
+        .into_router()
         .merge(crate::admin::internal_router(state))
 }
 

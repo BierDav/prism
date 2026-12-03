@@ -16,16 +16,15 @@
 //! provisioning is its identity (docs/prism-api.md). The check needs no
 //! database, so a push never waits on Rocky's storage.
 
-use crate::admin::error;
+use crate::authorize::TelemetryCredential;
 use crate::http::AppState;
 use axum::{
+    Extension,
     body::Bytes,
     extract::State,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use data_encoding::BASE64;
-use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -54,52 +53,15 @@ fn upstream_client() -> &'static reqwest::Client {
     })
 }
 
-/// The basic auth credential in `headers`, if any.
-fn basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
-    let encoded = headers
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Basic ")?
-        .trim();
-    let decoded = String::from_utf8(BASE64.decode(encoded.as_bytes()).ok()?).ok()?;
-    let (user, password) = decoded.split_once(':')?;
-    Some((user.to_string(), password.to_string()))
-}
-
-/// Compares digests, so neither the content nor the length of the password
-/// shows in how long a refusal takes.
-fn same_secret(given: &str, expected: &str) -> bool {
-    let (a, b) = (Sha256::digest(given), Sha256::digest(expected));
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
-}
-
 /// `POST /v1/telemetry/write` → the upstream's status, with an empty body.
-pub async fn post_write(
+pub(crate) async fn post_write(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Extension(TelemetryCredential(password)): Extension<TelemetryCredential>,
     body: Bytes,
 ) -> Response {
     let url = state.cfg.telemetry_url.trim();
     let user = state.cfg.telemetry_user.as_str();
-    let Some(password) = (state.secrets)(PASSWORD_SECRET).filter(|_| !url.is_empty()) else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Telemetry is not configured on this worker.",
-            "unavailable",
-        );
-    };
-    if !basic_auth(&headers).is_some_and(|(u, p)| u == user && same_secret(&p, &password)) {
-        eprintln!("prism-worker: rejected a telemetry write");
-        return error(
-            StatusCode::UNAUTHORIZED,
-            "The telemetry credential is wrong.",
-            "unauthorized",
-        );
-    }
     if body.len() > MAX_BODY {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }

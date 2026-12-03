@@ -4,6 +4,7 @@
 //! are ignored.
 
 use crate::auth::is_valid_machine_name;
+pub use crate::credential_proxy::IntegrationConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -156,6 +157,9 @@ pub struct Config {
     /// Credential name to file path, for the host's server duties.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secret_files: BTreeMap<String, String>,
+    /// Worker-only credential proxy integrations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_integrations: Vec<IntegrationConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fork_kit_forks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -310,6 +314,7 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), String> {
+        crate::credential_proxy::validate_integrations(&self.proxy_integrations)?;
         if !self.quickme_refresher.is_empty() && !is_valid_machine_name(&self.quickme_refresher) {
             return Err("quickme_refresher must be a node name".into());
         }
