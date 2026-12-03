@@ -52,10 +52,6 @@ pub struct AppState {
     pub mesh_health: crate::mesh::Health,
     /// Where placement decisions are written, when configured.
     pub placement_log: Option<Arc<crate::placement_log::PlacementLog>>,
-    /// Where tool runs are written, when configured.
-    pub(crate) run_log: Option<Arc<crate::run_records::RunLog>>,
-    /// Present only on the private callback router for a single tool run.
-    pub(crate) tool_run: Option<Arc<crate::tools_api::ActiveRun>>,
     /// Where placement reads the accounts' usage, when configured.
     pub usage: Option<Arc<crate::usage::UsageSource>>,
     /// Where `GET /v1/machines/metrics` reads host metrics from ClickHouse,
@@ -85,8 +81,6 @@ impl AppState {
             eligible: watch::channel(Eligibility::Ready).1,
             mesh_health: Default::default(),
             placement_log: None,
-            run_log: None,
-            tool_run: None,
             usage: None,
             metrics: None,
             automations: Arc::new(crate::automations::AutomationManager::new(
@@ -120,7 +114,6 @@ impl AppState {
     pub fn with_config(mut self, cfg: Arc<Config>) -> Self {
         self.placement_log =
             crate::placement_log::PlacementLog::from_config(&cfg, &self.secrets, &self.node);
-        self.run_log = crate::run_records::RunLog::from_config(&cfg, &self.secrets);
         self.usage = crate::usage::UsageSource::from_config(&cfg, &self.secrets);
         self.metrics = crate::metrics::HostMetricsSource::from_config(
             Arc::clone(&cfg),
@@ -186,26 +179,6 @@ pub fn router(state: AppState) -> Router {
 /// The machine and device routes served by a worker pod or a `prism host`.
 pub fn api_routes(state: AppState) -> Router {
     HttpRoutes::new(state)
-        .route(
-            "/v1/tools",
-            Permission::SavedTools,
-            get(crate::tools_api::search),
-        )
-        .route(
-            "/v1/tools/{name}",
-            Permission::SavedTools,
-            get(crate::tools_api::info).put(crate::tools_api::save),
-        )
-        .route(
-            "/v1/tools/{name}/run",
-            Permission::SavedTools,
-            post(crate::tools_api::run),
-        )
-        .route(
-            "/v1/tools/{name}/rollback",
-            Permission::SavedTools,
-            post(crate::tools_api::rollback),
-        )
         .dedupe_posts()
         .route("/v1/health", Permission::None, get(v1_health))
         .route(

@@ -1,8 +1,8 @@
 //! Unified run records with side-effect-safe retries, in ClickHouse
 //! (`observability.prism_run_records`).
 //!
-//! A run is one execution of a step that may write to the outside world: a
-//! saved tool, an automation, a push, a mail sent for a subscription. A
+//! A run is one execution of a step that may write to the outside world,
+//! such as an automation, a push, or mail sent for a subscription. A
 //! `RunTracker` follows it: the step calls `record_external_write()` before
 //! (or right after) each non-idempotent write, such as a message sent or a
 //! payment made, and finishes with `finish_ok()` or `finish_with_error()`.
@@ -46,9 +46,9 @@ pub enum RunStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RunRecord {
     pub run_id: String,
-    /// What runs: `tool`, `automation`, `push`, ….
+    /// What runs, for example `automation` or `push`.
     pub kind: String,
-    /// Which one of its kind, e.g. the saved tool's name.
+    /// Which one of its kind, for example the automation's name.
     pub name: String,
     pub status: RunStatus,
     /// Non-idempotent writes to the outside world so far.
@@ -250,7 +250,7 @@ mod tests {
         let started_at = DateTime::from_timestamp_millis(100_250).unwrap();
         RunTracker::start_at(
             "run-1".into(),
-            "tool",
+            "automation",
             "send-invoice",
             "david-mb",
             started_at,
@@ -317,7 +317,7 @@ mod tests {
             row,
             json!({
                 "run_id": "run-1",
-                "kind": "tool",
+                "kind": "automation",
                 "name": "send-invoice",
                 "status": "failed_after_side_effect",
                 "external_write_count": 1,
@@ -332,8 +332,8 @@ mod tests {
 
     #[test]
     fn run_ids_are_unique() {
-        let a = RunTracker::start("tool", "x", "h");
-        let b = RunTracker::start("tool", "x", "h");
+        let a = RunTracker::start("automation", "x", "h");
+        let b = RunTracker::start("automation", "x", "h");
         assert_eq!(a.record().run_id.len(), 32);
         assert_ne!(a.record().run_id, b.record().run_id);
     }

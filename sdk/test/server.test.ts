@@ -30,10 +30,6 @@ beforeAll(() => {
           body: `${body.integration} ${body.url} ${body.body ?? ""}`,
         });
       }
-      if (req.method === "POST" && url.pathname === "/v1/tools/echo/run") {
-        const { args } = (await req.json()) as { args: unknown };
-        return Response.json({ runId: "run_42", result: args });
-      }
       return Response.json({ error: "no such route", code: "not_found" }, { status: 404 });
     },
   });
@@ -41,10 +37,6 @@ beforeAll(() => {
 });
 
 afterAll(() => server.stop(true));
-
-test("runs a tool over HTTP", async () => {
-  expect(await client.tools.run("echo", { n: 1 })).toEqual({ runId: "run_42", result: { n: 1 } });
-});
 
 test("proxies a fetch over HTTP", async () => {
   const res = await client.fetch("chat", "https://chat.example/api", { method: "POST", body: "hi" });
@@ -54,10 +46,10 @@ test("proxies a fetch over HTTP", async () => {
 
 test("a 401 surfaces Prism's error", async () => {
   const anon = new PrismClient({ url: `http://127.0.0.1:${server.port}`, sources: { env: {}, readFile: () => "{}" } });
-  await expect(anon.tools.info("echo")).rejects.toMatchObject({ code: "unauthorized", status: 401 });
+  await expect(anon.fetch("chat", "https://chat.example/api")).rejects.toMatchObject({ code: "unauthorized", status: 401 });
 });
 
 test("a refused connection is a network error", async () => {
   const dead = new PrismClient({ url: "http://127.0.0.1:1", token: "t", sources: { env: {}, readFile: () => "{}" } });
-  await expect(dead.tools.search("x")).rejects.toMatchObject({ code: "network", status: 0 });
+  await expect(dead.fetch("chat", "https://chat.example/api")).rejects.toMatchObject({ code: "network", status: 0 });
 });

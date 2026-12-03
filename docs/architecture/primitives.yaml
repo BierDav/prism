@@ -77,7 +77,7 @@ primitives:
   - id: prism-sdk
     group: runtime
     name: Prism SDK (@prism/sdk)
-    summary: Scripting-first TypeScript SDK on Bun (saved tools, credential proxy fetch, on-demand docs discovery, shared memory).
+    summary: Scripting-first TypeScript SDK on Bun with credential proxy fetch, on-demand docs discovery, and shared memory.
     code:
       - sdk/
     docs:
@@ -153,21 +153,6 @@ primitives:
     docs:
       - docs/rocky-v72-migration.md
       - docs/rocky-v73-migration.md
-    adrs: []
-
-  - id: saved-tools
-    group: sync
-    name: Saved tools
-    summary: Versioned TypeScript tools in Rocky with HTTP search, save, rollback, scoped Bun execution, and typed @prism/tools wrappers.
-    code:
-      - rocky-prism/src/saved_tools.rs
-      - worker/src/saved_tools.rs
-      - worker/src/tools_api.rs
-      - worker/src/run_tool.ts
-    docs:
-      - docs/saved-tools.md
-      - docs/prism-sdk.md
-      - docs/proposals/agent-platform.md
     adrs: []
 
   - id: rocky-prism-ffi
