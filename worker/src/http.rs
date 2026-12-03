@@ -57,6 +57,8 @@ pub struct AppState {
     /// Where `GET /v1/machines/metrics` reads host metrics from ClickHouse,
     /// when configured.
     pub metrics: Option<Arc<crate::metrics::HostMetricsSource>>,
+    /// Manages background Bun/TS automation scripts on `prism host`.
+    pub automations: Arc<crate::automations::AutomationManager>,
 }
 
 pub type PeerHttp = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -81,6 +83,10 @@ impl AppState {
             placement_log: None,
             usage: None,
             metrics: None,
+            automations: Arc::new(crate::automations::AutomationManager::new(
+                PathBuf::from("./local/prism"),
+                "http://127.0.0.1:7412",
+            )),
         }
     }
 
@@ -230,6 +236,28 @@ pub fn api_routes(state: AppState) -> Router {
             get(crate::memories::get_memory)
                 .put(crate::memories::put_memory)
                 .delete(crate::memories::delete_memory),
+        )
+        .route(
+            "/v1/automations",
+            Permission::DevHost,
+            get(crate::automations::list_automations).put(crate::automations::upsert_automation),
+        )
+        .route(
+            "/v1/automations/{id}",
+            Permission::DevHost,
+            get(crate::automations::get_automation)
+                .put(crate::automations::put_automation)
+                .delete(crate::automations::delete_automation),
+        )
+        .route(
+            "/v1/automations/{id}/start",
+            Permission::DevHost,
+            post(crate::automations::start_automation),
+        )
+        .route(
+            "/v1/automations/{id}/stop",
+            Permission::DevHost,
+            post(crate::automations::stop_automation),
         )
         .route(
             "/v1/t3/client-session",

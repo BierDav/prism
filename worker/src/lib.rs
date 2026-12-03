@@ -10,6 +10,7 @@ pub mod android_settings;
 pub mod approvals;
 pub mod auth;
 mod authorize;
+pub mod automations;
 mod ci_watch;
 pub mod config;
 pub mod contacts;
