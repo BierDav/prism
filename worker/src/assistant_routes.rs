@@ -53,6 +53,7 @@ impl AssistantRouteRecord {
                 | "local_open_app"
                 | "local_setting"
                 | "local_multi"
+                | "koog"
                 | "t3_fallback"
         ) {
             return Err("Invalid route_taken.");
@@ -375,14 +376,17 @@ mod tests {
         fallback["jev_call2_result_json"] = json!("");
         fallback["route_taken"] = json!("t3_fallback");
         fallback["fallback_reason"] = json!("low_confidence");
+        let mut koog = fallback.clone();
+        koog["route_taken"] = json!("koog");
+        koog["fallback_reason"] = json!("no_capability");
 
         for (telemetry_url, placement_log_url, payload, expected) in [
             (sql_url.as_str(), "", record(), vec![record()]),
             (
                 "http://127.0.0.1:1/write",
                 sql_url.as_str(),
-                json!([record(), fallback]),
-                vec![record(), fallback],
+                json!([record(), fallback, koog]),
+                vec![record(), fallback, koog],
             ),
         ] {
             let (app, _dir) = worker(telemetry_url, placement_log_url).await;
