@@ -300,12 +300,12 @@ pub fn api_routes(state: AppState) -> Router {
         )
         .route(
             "/v1/memories",
-            Permission::DevHost,
+            Permission::MemoryRead,
             get(crate::memories::list_memories),
         )
         .route(
             "/v1/memories/{key}",
-            Permission::DevHost,
+            Permission::MemoryWrite,
             get(crate::memories::get_memory)
                 .put(crate::memories::put_memory)
                 .delete(crate::memories::delete_memory),

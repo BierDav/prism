@@ -410,6 +410,65 @@ impl SpaceLifecycle {
     }
 }
 
+/// Consumes pending micro-app wake requests for Spaces hosted on `machine`.
+///
+/// For each pending `space_id`, loads the Space from Rocky, verifies it is
+/// hosted on `machine` and not deleted, invokes [`SpaceLifecycle::wake`],
+/// transitions the Space status to `running`, and marks the micro-app space
+/// state as `Active` (clearing the pending wake request).
+pub async fn consume_pending_wakes(
+    client: &rocky_prism::PrismClient,
+    machine: &str,
+    lifecycle: &SpaceLifecycle,
+    now: i64,
+) -> Result<Vec<String>, String> {
+    let pending = client
+        .pending_micro_app_wakes(machine)
+        .await
+        .map_err(|e| format!("list pending micro-app wakes: {e}"))?;
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut woken = Vec::new();
+    for space_id in pending {
+        let space = match client.get_space(&space_id).await {
+            Ok(Some(space)) => space,
+            Ok(None) => continue,
+            Err(err) => {
+                eprintln!("prism-worker: wake consumer: load space {space_id}: {err}");
+                continue;
+            }
+        };
+        if space.host != machine || space.status == SPACE_DELETED {
+            continue;
+        }
+        if let Err(err) = lifecycle.wake(&space) {
+            eprintln!("prism-worker: wake consumer: wake space {space_id}: {err}");
+            continue;
+        }
+        if let Err(err) =
+            retry_unavailable(|| client.update_space_status(&space_id, SPACE_RUNNING, now)).await
+        {
+            eprintln!("prism-worker: wake consumer: mark space {space_id} running: {err}");
+            continue;
+        }
+        if let Err(err) = retry_unavailable(|| {
+            client.set_micro_app_space_state(
+                machine,
+                &space_id,
+                rocky_prism::MicroAppSpaceState::Active,
+            )
+        })
+        .await
+        {
+            eprintln!("prism-worker: wake consumer: mark micro-app space {space_id} active: {err}");
+            continue;
+        }
+        woken.push(space_id);
+    }
+    Ok(woken)
+}
+
 // ---------------------------------------------------------------------------
 // HTTP handlers (/v1/spaces)
 // ---------------------------------------------------------------------------
@@ -871,5 +930,106 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn consume_pending_wakes_wakes_hosted_space_and_clears_request() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = Arc::new(
+            PrismClient::open_or_create(dir.path().display().to_string(), None)
+                .await
+                .expect("open_or_create"),
+        );
+        let work = dir.path().join("work");
+        let space_dir = work.join("demo");
+        let policy = SpacePolicy::new(Some(dir.path().join("home")), work);
+        let lifecycle = SpaceLifecycle::new(policy);
+
+        // Create and suspend a Space hosted on "dev-a".
+        let space = client
+            .create_space(
+                NewSpace {
+                    id: "sp-demo".into(),
+                    name: "demo".into(),
+                    repo_url: String::new(),
+                    branch: "main".into(),
+                    host: "dev-a".into(),
+                    work_path: space_dir.display().to_string(),
+                    flake_ref: String::new(),
+                },
+                1_700_000_000,
+            )
+            .await
+            .expect("create_space");
+        lifecycle.create(&space).expect("create dir");
+        lifecycle.suspend(&space).expect("suspend dir");
+        assert!(space_dir.join(SUSPEND_MARKER).exists());
+        client
+            .update_space_status("sp-demo", SPACE_SUSPENDED, 1_700_000_001)
+            .await
+            .expect("suspend row");
+
+        // Register a micro-app for sp-demo, suspend it, and queue a wake request.
+        let app_cfg = crate::micro_apps::parse_micro_app_config(
+            "prism-app.json",
+            r#"{"name":"demo","kind":"http","port":47000,"auth":"owner","space_id":"sp-demo","card":{"title":"Demo","subtitle":"App","icon":"box"}}"#,
+        )
+        .expect("parse micro app");
+        client
+            .register_micro_app("dev-a", &app_cfg)
+            .await
+            .expect("register");
+        client
+            .set_micro_app_space_state("dev-a", "sp-demo", rocky_prism::MicroAppSpaceState::Suspended)
+            .await
+            .expect("suspend micro app");
+        client
+            .request_micro_app_wake("dev-a", "sp-demo")
+            .await
+            .expect("request wake");
+
+        // Another machine does not consume dev-a's wakes.
+        let mut other_host = crate::host::HostWork::new(
+            Arc::clone(&client),
+            "dev-b",
+            crate::host::HostT3::default(),
+        );
+        other_host.space_lifecycle = lifecycle.clone();
+        assert!(
+            other_host
+                .consume_space_wakes()
+                .await
+                .expect("dev-b consume")
+                .is_empty()
+        );
+        assert!(space_dir.join(SUSPEND_MARKER).exists());
+
+        // dev-a consumes the wake request, invokes SpaceLifecycle::wake, marks
+        // the Space running, and clears the pending wake.
+        let mut host = crate::host::HostWork::new(
+            Arc::clone(&client),
+            "dev-a",
+            crate::host::HostT3::default(),
+        );
+        host.space_lifecycle = lifecycle;
+        let woken = host.consume_space_wakes().await.expect("dev-a consume");
+        assert_eq!(woken, vec!["sp-demo".to_string()]);
+        assert!(!space_dir.join(SUSPEND_MARKER).exists());
+        assert_eq!(
+            client
+                .get_space("sp-demo")
+                .await
+                .expect("get_space")
+                .expect("exists")
+                .status,
+            SPACE_RUNNING
+        );
+        assert!(
+            client
+                .pending_micro_app_wakes("dev-a")
+                .await
+                .expect("pending")
+                .is_empty()
+        );
     }
 }

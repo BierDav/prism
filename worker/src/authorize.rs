@@ -1,5 +1,5 @@
 use crate::admin::error;
-use crate::auth::{verify_admin_token, verify_machine_token};
+use crate::auth::{verify_admin_token, verify_automation_token, verify_machine_token};
 use crate::http::{AppState, Replays, dedupe_replays};
 use crate::telemetry::PASSWORD_SECRET;
 use axum::{
@@ -25,8 +25,12 @@ pub(crate) enum SurfacePermission {
     ReleasePublisher,
     SettingsPublisher,
     Admin,
+    #[allow(dead_code)]
+    ToolsRun,
     ProxyFetch,
     ToolProxy,
+    MemoryRead,
+    MemoryWrite,
     ClusterAlerts,
     TelemetryWrite,
     EdgeConfig,
@@ -136,23 +140,55 @@ pub(crate) fn authorize(
                 "unauthorized",
             ))
         }
+        Permission::ToolsRun | Permission::MemoryRead | Permission::MemoryWrite => {
+            let key = key.ok_or_else(|| {
+                (StatusCode::SERVICE_UNAVAILABLE, "event API not configured").into_response()
+            })?;
+            if let Some(id) = bearer.and_then(|token| verify_automation_token(key, token)) {
+                return Ok(Grant::Machine(MachineIdentity(format!("automation:{id}"))));
+            }
+            let name = bearer
+                .and_then(|token| verify_machine_token(key, token))
+                .ok_or_else(|| (StatusCode::UNAUTHORIZED, "invalid token").into_response())?;
+            if !state.cfg.publish.machines.contains_key(&name) {
+                return Err(error(
+                    StatusCode::FORBIDDEN,
+                    format!("{name} may not use this API: only dev hosts (publish.machines) may"),
+                    "forbidden",
+                ));
+            }
+            Ok(Grant::Machine(MachineIdentity(name)))
+        }
         Permission::ProxyFetch => {
-            let expected = (state.secrets)(PROXY_TOKEN_SECRET)
-                .filter(|secret| !secret.is_empty())
-                .ok_or_else(|| {
+            let expected = (state.secrets)(PROXY_TOKEN_SECRET).filter(|secret| !secret.is_empty());
+            if expected.is_none() && key.is_none() {
+                return Err(error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The credential proxy is unavailable.",
+                    "unavailable",
+                ));
+            }
+            if let Some(id) = key
+                .zip(bearer)
+                .and_then(|(key, token)| verify_automation_token(key, token))
+            {
+                let _ = id;
+                return Ok(Grant::Allowed);
+            }
+            if let Some(expected) = expected {
+                return require_bearer(bearer, &expected, || {
                     error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "The credential proxy is unavailable.",
-                        "unavailable",
+                        StatusCode::UNAUTHORIZED,
+                        "The credential proxy requires a valid bearer token.",
+                        "unauthorized",
                     )
-                })?;
-            require_bearer(bearer, &expected, || {
-                error(
-                    StatusCode::UNAUTHORIZED,
-                    "The credential proxy requires a valid bearer token.",
-                    "unauthorized",
-                )
-            })
+                });
+            }
+            Err(error(
+                StatusCode::UNAUTHORIZED,
+                "The credential proxy requires a valid bearer token.",
+                "unauthorized",
+            ))
         }
         Permission::ToolProxy => {
             let denied = || {
@@ -412,5 +448,58 @@ mod tests {
             panic!("the machine permission must pass the verified identity to the handler");
         };
         assert_eq!(name, "test-host");
+    }
+
+    #[tokio::test]
+    async fn automation_tokens_grant_sdk_permissions_and_never_admin() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(
+            PrismClient::open_or_create(dir.path().display().to_string(), None)
+                .await
+                .unwrap(),
+        );
+        let key = b"prism-test-event-key-0123456789abcdef";
+        let auto = crate::auth::automation_token(key, "nightly-sync").unwrap();
+        let state = AppState::new(client, Some(key.to_vec())).with_secrets(Arc::new(|_| None));
+
+        let check = |permission, token: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            authorize(
+                AuthorizationContext {
+                    state: &state,
+                    headers: &headers,
+                    edge_token: Some("edge-secret"),
+                },
+                permission,
+            )
+            .map_err(|response| response.status())
+        };
+
+        use SurfacePermission as P;
+        for sdk_perm in [P::ToolsRun, P::MemoryRead, P::MemoryWrite] {
+            let Ok(Grant::Machine(MachineIdentity(id))) = check(sdk_perm, &auto) else {
+                panic!("automation token must be allowed for {sdk_perm:?}");
+            };
+            assert_eq!(id, "automation:nightly-sync");
+        }
+        assert!(matches!(check(P::ProxyFetch, &auto), Ok(Grant::Allowed)));
+
+        for denied in [
+            P::Admin,
+            P::Machine,
+            P::DevHost,
+            P::ReleasePublisher,
+            P::SettingsPublisher,
+            P::EdgeConfig,
+        ] {
+            assert!(
+                matches!(check(denied, &auto), Err(StatusCode::UNAUTHORIZED)),
+                "automation token must be rejected on {denied:?}"
+            );
+        }
     }
 }

@@ -97,6 +97,54 @@ pub fn verify_machine_token(key: &[u8], token: &str) -> Option<String> {
     Some(machine.to_string())
 }
 
+/// What an automation token's HMAC covers before the automation's id.
+const AUTOMATION_HMAC_PREFIX: &[u8] = b"prism-automation:";
+/// Wire prefix of a scoped automation token (`automation:<id>.<hex_sig>`).
+const AUTOMATION_TOKEN_PREFIX: &str = "automation:";
+
+pub fn is_valid_automation_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Derives a scoped bearer token (`automation:<id>.<sig>`) for an automation
+/// script from Prism's event key.
+pub fn automation_token(key: &[u8], automation_id: &str) -> Result<String, String> {
+    if key.len() < 32 {
+        return Err("the event key must be at least 32 bytes".into());
+    }
+    if !is_valid_automation_id(automation_id) {
+        return Err(format!("invalid automation id {automation_id:?}"));
+    }
+    let mut mac =
+        HmacSha256::new_from_slice(key).map_err(|err| format!("invalid HMAC key: {err}"))?;
+    mac.update(AUTOMATION_HMAC_PREFIX);
+    mac.update(automation_id.as_bytes());
+    let sig = hex::encode(mac.finalize().into_bytes());
+    Ok(format!("{AUTOMATION_TOKEN_PREFIX}{automation_id}.{sig}"))
+}
+
+/// Verifies a scoped automation bearer token (`automation:<id>.<sig>`) and
+/// returns the automation id it belongs to.
+pub fn verify_automation_token(key: &[u8], token: &str) -> Option<String> {
+    let rest = token.strip_prefix(AUTOMATION_TOKEN_PREFIX)?;
+    let (id, sig_hex) = rest.split_once('.')?;
+    if !is_valid_automation_id(id) || key.len() < 32 {
+        return None;
+    }
+    let sig_bytes = hex::decode(sig_hex).ok()?;
+    let mut mac = HmacSha256::new_from_slice(key).ok()?;
+    mac.update(AUTOMATION_HMAC_PREFIX);
+    mac.update(id.as_bytes());
+    mac.verify_slice(&sig_bytes).ok()?;
+    Some(id.to_string())
+}
+
 /// The admin token's prefix. It has no dot, so it is never a machine token.
 const ADMIN_PREFIX: &str = "admin:";
 
@@ -207,5 +255,33 @@ mod tests {
         let vars = env(&[("PRISM_EVENT_KEY_FILE", "/nonexistent/prism-key".into())]);
         assert_eq!(secret_from("PRISM_EVENT_KEY", vars), None);
         assert_eq!(secret_from("PRISM_EVENT_KEY", env(&[])), None);
+    }
+
+    #[test]
+    fn automation_tokens_verify_and_are_isolated_from_machine_and_admin_tokens() {
+        let token = automation_token(KEY.as_bytes(), "auto_daily-sync").expect("automation token");
+        assert!(token.starts_with("automation:auto_daily-sync."));
+        assert_eq!(
+            verify_automation_token(KEY.as_bytes(), &token).as_deref(),
+            Some("auto_daily-sync")
+        );
+        // Wrong key or tampered id is rejected.
+        assert_eq!(
+            verify_automation_token(b"another-key-that-must-not-be-used-xx", &token),
+            None
+        );
+        let forged = token.replace("auto_daily-sync.", "other.");
+        assert_eq!(verify_automation_token(KEY.as_bytes(), &forged), None);
+        // Never verifies as machine or admin token.
+        assert_eq!(verify_machine_token(KEY.as_bytes(), &token), None);
+        assert!(!verify_admin_token(KEY.as_bytes(), &token));
+        // Machine and admin tokens never verify as automation tokens.
+        assert_eq!(verify_automation_token(KEY.as_bytes(), MACHINE_TOKEN), None);
+        assert_eq!(verify_automation_token(KEY.as_bytes(), ADMIN_TOKEN), None);
+        // Invalid automation ids are rejected.
+        assert!(automation_token(KEY.as_bytes(), "").is_err());
+        assert!(automation_token(KEY.as_bytes(), "bad:id").is_err());
+        assert!(automation_token(KEY.as_bytes(), "bad.id").is_err());
+        assert!(automation_token(b"short", "auto-1").is_err());
     }
 }
