@@ -38,6 +38,8 @@ object PrismPush {
         "alerts", "alert_actions", "agents", "agent_activity", "questions", "approvals", "machines", "projects",
         "profiles", "profile_entries", "actions", "policy", "settings", "call_requests",
         "subscriptions", "subscription_state", "subscription_events", "publications", "running_threads",
+        // Garden's Spaces, their threads and micro-apps, and the automations.
+        "spaces", "space_threads", "micro_apps", "micro_app_spaces", "automations",
     )
 
     const val CHANNEL_CRITICAL = "alerts-critical"
@@ -327,7 +329,8 @@ object PrismPush {
         val tap = if (link.isNotEmpty()) {
             PendingIntent.getActivity(c, tag.hashCode(), Intent(Intent.ACTION_VIEW, Uri.parse(link)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), flags)
         } else {
-            PendingIntent.getActivity(c, tag.hashCode(), MainActivity.intent(c, MainActivity.TAB_SUBSCRIPTIONS), flags)
+            // Without a link it is the Inbox's to show (ADR 0002), not Garden's.
+            PendingIntent.getActivity(c, tag.hashCode(), MainActivity.intent(c, MainActivity.TAB_ALERTS), flags)
         }
         val channel = when (urgency) {
             Urgency.SILENT -> CHANNEL_SUB_SILENT

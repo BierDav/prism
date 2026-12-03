@@ -3,6 +3,14 @@
 //   ./kotlin test -m android (AppTest.kt)
 
 import at.quickme.prism.core.Schedule
+import at.quickme.prism.shared.Automation
+import at.quickme.prism.shared.MicroApp
+import at.quickme.prism.shared.MicroAppCard
+import at.quickme.prism.shared.Rule
+import at.quickme.prism.shared.Rules
+import at.quickme.prism.shared.SpaceOverview
+import at.quickme.prism.shared.SpaceThread
+import at.quickme.prism.shared.Subscription
 
 private var failed = 0
 
@@ -62,6 +70,26 @@ internal fun subscriptionsChecks() {
     check(Schedule.until(now + 12 * 60, now) == "in 12 min", "minutes")
     check(Schedule.until(now + 3 * 3600, now) == "in 3 h", "hours")
     check(Schedule.until(now + 3 * 86400, now) == "in 3 days", "days")
+
+    // --- Garden: subscriptions and automations are one list of rules (ADR 0002) ---
+    val rules = Rules.of(
+        listOf(Subscription("s1", title = "Theo's t3skills", urgency = "ring"), Subscription("s2", title = "Zed", enabled = false)),
+        listOf(
+            Automation("a1", name = "backup", triggerKind = "interval", intervalSecs = 300),
+            Automation("a2", name = "Dash", microApp = MicroAppCard(title = "Dashboard")),
+        ),
+    )
+    check(rules.map { it.key } == listOf("a-a1", "a-a2", "s-s1", "s-s2"), "one list, enabled first, by title: ${rules.map { it.key }}")
+    check(rules.count { it is Rule.Watch } == 2 && rules.count { it is Rule.Run } == 2, "both kinds in the one list")
+    check(rules.first { it.key == "s-s1" }.action == "Ring the phone", "a subscription's action notifies")
+    check(Rules.automationTrigger(Automation("a1", triggerKind = "interval", intervalSecs = 300)) == "Every 5 min", "interval trigger")
+    check(Rules.automationTrigger(Automation("a2")) == "Always on", "daemon trigger")
+    check(rules.first { it.key == "a-a2" }.action == "Run script · serve Dashboard", "automation action names its micro-app")
+    val spaces = listOf(SpaceOverview("sp-1", name = "preview", microAppName = "preview-app"))
+    val apps = listOf(MicroApp("preview-app"), MicroApp("solo"))
+    check(Rules.standaloneApps(apps, spaces).map { it.name } == listOf("solo"), "a Space's own app is not listed again")
+    check(SpaceThread("thr-1", environmentId = "env a").appLink == "t3code://threads/env%20a/thr-1", "a Space thread opens in T3")
+    check(SpaceThread("thr-1").appLink == null, "no environment, no T3 link")
 
     println(if (failed == 0) "all passed" else "$failed failed")
     kotlin.check(failed == 0) { "Subscriptions: $failed failed" }

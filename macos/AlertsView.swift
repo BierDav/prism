@@ -68,18 +68,23 @@ struct AlertsView: View {
         case .connecting where store.alerts.isEmpty:
             EmptyState(title: "Connecting…", detail: nil, loading: true)
         default:
-            if store.alerts.isEmpty && store.tasks.isEmpty {
-                EmptyState(symbol: "checkmark.seal.fill", title: "All clear", detail: "No open alerts or machine events.", tint: .green)
+            if store.alerts.isEmpty && store.tasks.isEmpty && notifications.isEmpty {
+                EmptyState(symbol: "checkmark.seal.fill", title: "All clear", detail: "No open alerts, machine events or notifications.", tint: .green)
             } else {
                 list
             }
         }
     }
 
+    /// What automations sent (subscriptions' and machines' notifications), newest first.
+    private var notifications: [SubscriptionEvent] {
+        Array((store.subscriptions?.events ?? []).prefix(30))
+    }
+
     private var list: some View {
         PopoutScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                if store.alerts.isEmpty {
+                if store.alerts.isEmpty && store.tasks.isEmpty {
                     EmptyState(symbol: "checkmark.seal.fill", title: "All clear", detail: nil, tint: .green)
                 }
                 ForEach(store.grouped, id: \.category) { group in
@@ -110,6 +115,23 @@ struct AlertsView: View {
                     .padding(.bottom, 5)
                     AgentList(agents: store.tasks, showTarget: true)
                         .padding(.horizontal, 14)
+                }
+                if !notifications.isEmpty {
+                    let rules = Dictionary(
+                        (store.subscriptions?.subscriptions ?? []).map { ($0.id, $0) },
+                        uniquingKeysWith: { first, _ in first })
+                    HStack(spacing: 6) {
+                        SectionLabel("Notifications")
+                        Text("\(notifications.count)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+                    .padding(.bottom, 3)
+                    ForEach(notifications) { event in
+                        EventRow(event: event, subscription: rules[event.subscriptionId])
+                    }
                 }
             }
             .padding(.bottom, 8)

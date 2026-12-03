@@ -17,6 +17,8 @@
 
 use rocky_prism::automations::AutomationRow;
 use rocky_prism::micro_apps::{MicroAppKind, MicroAppSpaceState, RegisteredMicroApp};
+use rocky_prism::space_threads::SpaceThreadView;
+use rocky_prism::spaces::SpaceRow;
 use rocky_prism::{
     PlacementPolicy, PrismClient, PrismError, PutPlacementProfileRequest,
     SetPlacementActionsRequest,
@@ -163,12 +165,35 @@ fn automation_json(row: AutomationRow) -> serde_json::Value {
     })
 }
 
-fn micro_app_json(app: &RegisteredMicroApp, state: MicroAppSpaceState) -> serde_json::Value {
-    let url = if app.config.kind == MicroAppKind::Http {
-        format!("https://{}.quickme.at", app.config.name)
+/// The domain micro-apps and publications are served under, as the leader
+/// writes it (`publish.links`, worker/src/publications.rs); `quickme.at`
+/// until it has.
+async fn publish_domain(client: &PrismClient) -> String {
+    client
+        .get_setting(prism_worker::publications::PUBLISH_LINKS_SETTING)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v["domain"].as_str().map(str::to_owned))
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| api::PUBLISH_DOMAIN.to_owned())
+}
+
+/// An HTTP micro-app's URL, as the worker routes it (`PublishConfig::url`).
+fn micro_app_url(app: &RegisteredMicroApp, domain: &str) -> String {
+    if app.config.kind == MicroAppKind::Http {
+        format!("https://{}.{domain}/", app.config.name)
     } else {
         String::new()
-    };
+    }
+}
+
+fn micro_app_json(
+    app: &RegisteredMicroApp,
+    state: MicroAppSpaceState,
+    domain: &str,
+) -> serde_json::Value {
     serde_json::json!({
         "name": app.config.name,
         "machine": app.machine,
@@ -179,7 +204,59 @@ fn micro_app_json(app: &RegisteredMicroApp, state: MicroAppSpaceState) -> serde_
         "spaceId": app.config.space_id,
         "ephemeral": app.config.ephemeral,
         "state": state,
-        "url": url,
+        "url": micro_app_url(app, domain),
+    })
+}
+
+/// A Space's micro-app: an HTTP app registered by the Space's own host for
+/// exactly this Space's id. Nothing is matched by name.
+fn space_micro_app<'a>(
+    space: &SpaceRow,
+    apps: &'a [RegisteredMicroApp],
+) -> Option<&'a RegisteredMicroApp> {
+    apps.iter().find(|app| {
+        app.config.kind == MicroAppKind::Http
+            && app.machine == space.host
+            && app.config.space_id.as_deref() == Some(space.id.as_str())
+    })
+}
+
+fn space_overview_json(
+    space: &SpaceRow,
+    apps: &[RegisteredMicroApp],
+    threads: &[SpaceThreadView],
+    domain: &str,
+) -> serde_json::Value {
+    let micro_app = space_micro_app(space, apps);
+    let threads: Vec<serde_json::Value> = threads
+        .iter()
+        .filter(|t| t.space_id == space.id)
+        .take(10)
+        .map(|t| {
+            serde_json::json!({
+                "threadId": t.thread_id,
+                "title": t.title,
+                "status": t.status,
+                "running": t.running,
+                "host": t.host,
+                "environmentId": t.environment_id,
+                "updatedAt": t.updated_at,
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "id": space.id,
+        "name": space.name,
+        "host": space.host,
+        "status": space.status,
+        "workPath": space.work_path,
+        "repoUrl": space.repo_url,
+        "branch": space.branch,
+        "microAppName": micro_app.map(|a| a.config.name.clone()).unwrap_or_default(),
+        "microAppUrl": micro_app.map(|a| micro_app_url(a, domain)).unwrap_or_default(),
+        "threads": threads,
+        "updatedAt": space.updated_at,
     })
 }
 
@@ -476,8 +553,7 @@ impl Replica {
     ) -> Result<String, ReplicaError> {
         let client = self.client().await?;
         on_runtime(async move {
-            let row =
-                retrying(|| client.set_automation_enabled(&id, enabled, now_unix())).await?;
+            let row = retrying(|| client.set_automation_enabled(&id, enabled, now_unix())).await?;
             Ok(serde_json::to_string(&automation_json(row))?)
         })
         .await
@@ -488,10 +564,30 @@ impl Replica {
         let client = self.client().await?;
         on_runtime(async move {
             let registry = client.micro_app_registry().await?;
+            let domain = publish_domain(&client).await;
             let views: Vec<serde_json::Value> = registry
                 .apps
                 .iter()
-                .map(|app| micro_app_json(app, registry.state(app)))
+                .map(|app| micro_app_json(app, registry.state(app), &domain))
+                .collect();
+            Ok(serde_json::to_string(&views)?)
+        })
+        .await
+    }
+
+    /// Lists all active Spaces with their micro-app URL (registered by the
+    /// Space's host for its id) and the T3 threads attached to them
+    /// (`space_threads`, ADR 0002), as JSON.
+    pub async fn list_spaces(&self) -> Result<String, ReplicaError> {
+        let client = self.client().await?;
+        on_runtime(async move {
+            let spaces = client.list_spaces().await?;
+            let registry = client.micro_app_registry().await?;
+            let threads = client.space_thread_views(now_unix()).await?;
+            let domain = publish_domain(&client).await;
+            let views: Vec<serde_json::Value> = spaces
+                .iter()
+                .map(|space| space_overview_json(space, &registry.apps, &threads, &domain))
                 .collect();
             Ok(serde_json::to_string(&views)?)
         })
