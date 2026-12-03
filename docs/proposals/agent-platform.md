@@ -675,6 +675,30 @@ chosen without one.
 4. **Spaces and `http` tunnels**, then PR preview links (stories 1-5).
 5. **macOS slots and `desktop` tunnels (full-screen remote desktop over QUIC).**
 
+## Platform primitives (Kody study, owner decisions of 2026-12-03)
+
+Settled decisions from reviewing Kody's architecture and adapting what fits Prism's owner-only, local-first model:
+
+1. **Scripting-first Prism SDK + on-demand API docs.** Instead of a large static MCP tool catalog or a remote MCP `execute` sandbox, Prism exposes a typed TypeScript SDK (`@prism/sdk`) and progressive on-demand API docs discovery. Agents write and run normal scripts in their native shell/runtime.
+2. **Zero-secret-exposure credential proxy.** Raw OAuth tokens and API keys never enter agent prompts or Space filesystems. Outbound credentialed requests go through Prism's authenticated proxy, which injects secrets server-side and enforces a strict **per-integration host allowlist** to prevent token exfiltration.
+3. **One authorization gate on every surface.** Every HTTP route, SDK operation, and capability declares its required permission at definition time and passes through a single `authorize()` check.
+4. **Strict vendor-agnostic platform rule.** No provider-named types, branches, or handlers (e.g. `github-*`, `google-*`) in Prism's core platform code. Provider differences are expressed as generic configuration/presets over the credential proxy and SDK (see [ADR 0001](../decisions/0001-vendor-agnostic-platform.md)).
+5. **Space isolation (Slice 4, P8).** Spaces enforce a strict **credential & filesystem denylist** (`~/.ssh`, `~/.gnupg`, `sops`/admin keys, `prism-root.key`, and other Spaces' worktrees are never accessible). Named host escape-hatch capabilities are not included for now.
+6. **Micro-App Exposure primitive (replaces `prism publish`).** Every project a Space owns defines how it exposes itself as a micro-app in a config file using Prism's exposure primitives:
+   - PR previews launch a Space *without* an agent and start its micro-app.
+   - Temporary orchestrator dashboards and status views are just temporary projects with the same micro-app exposure definition.
+   - `prism publish` is dropped and unified into this primitive.
+7. **Saved Scripts / Packages as First-Class Tools (v1):**
+   - **Storage & sync:** Pure Rocky (`saved_tools` table: `name`, monotonic `version`, `description`, `tags`, TS signature, declared `scopes`, compact TS `source` with no `node_modules` blobs, revision history for rollback). Syncs P2P over NetBird even when Gitea/the cluster is down.
+   - **Runtime & surface:** TypeScript on Bun, **SDK-only** (no `prism tools` CLI).
+   - **Discovery & invocation:** `prism.tools.search / info / save / run` is the core bridge (`run()` is the single execution, auth-gate, and audit boundary). `prism host` watches Rocky and materializes thin typed ES wrappers (`@prism/tools`) into each Space so agents get `import { myTool } from '@prism/tools'` with full TS typechecking.
+   - **Lifecycle:** Frictionless `prism.tools.save(...)` validates types/metadata, bumps the version in Rocky, and publishes immediately; safety is enforced at execution time by the single auth gate and credential proxy. Purely on-demand in v1.
+8. **Automation Layer.** A collection of background scripts with access to the Prism SDK that can also carry the same micro-app definition (e.g. to receive webhooks or render a status card). All automations are listed in Prism clients with their micro-app cards. Explicitly *"flexible, temporary Kubernetes"*: anything that needs long-term stability and reliability graduates to real Kubernetes.
+9. **Observability & Memory.**
+   - **Unified Run Records + side-effect-safe retries** stored in ClickHouse (tracking outbound non-idempotent writes so a step that fails after a side effect never silently retries and double-sends).
+   - **Shared cross-agent memory (verify-first)** decoupled from individual chat threads or harness sessions.
+10. **Explicitly dropped:** Hierarchical agent profiles, trigger enablements, and a versioned file store (anything needing versioning becomes a Git repo).
+
 ## Open questions for the council
 
 1. Lobby: a Prism role that runs native harness turns per message on any
