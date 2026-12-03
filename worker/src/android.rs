@@ -5,9 +5,10 @@
 //! on the data volume of the worker that took the upload and is streamed,
 //! never held in memory: the pod's limit is 256 MiB.
 
-use crate::http::{AppState, require_machine_token};
+use crate::authorize::MachineIdentity;
+use crate::http::AppState;
 use axum::{
-    Json,
+    Extension, Json,
     body::Body,
     extract::{Query, State},
     http::{HeaderMap, StatusCode, header},
@@ -571,23 +572,13 @@ async fn receive_apk(body: Body, tmp: &Path, size: u64, sha: &str) -> Result<(),
 
 /// `PUT /v1/android/release?package=&versionCode=&versionName=&sha256=`:
 /// a publisher machine uploads a new version.
-pub async fn put_release(
+pub(crate) async fn put_release(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Extension(MachineIdentity(publisher)): Extension<MachineIdentity>,
     Query(q): Query<BTreeMap<String, String>>,
     body: Body,
 ) -> Response {
-    let publisher = match require_machine_token(&state, &headers) {
-        Ok(m) if state.cfg.android_publishers.iter().any(|p| p == &m) => m,
-        _ => {
-            eprintln!("prism-worker: rejected an Android upload");
-            return error(
-                StatusCode::UNAUTHORIZED,
-                "Only a publisher machine may upload.",
-                "unauthorized",
-            );
-        }
-    };
     let pkg = match request_package(&q) {
         Ok(p) => p,
         Err(resp) => return resp,
