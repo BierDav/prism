@@ -71,6 +71,9 @@ import at.quickme.prism.shared.Automation
 import at.quickme.prism.shared.MicroApp
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
+import at.quickme.prism.shared.Rules
+import at.quickme.prism.shared.SpaceOverview
+import at.quickme.prism.shared.SpaceThread
 import at.quickme.prism.shared.Subscription
 import at.quickme.prism.shared.SubscriptionDraft
 import at.quickme.prism.shared.SubscriptionEvent
@@ -90,7 +93,7 @@ import at.quickme.prism.ui.listPadding
 import at.quickme.prism.ui.prism
 import kotlinx.coroutines.launch
 
-/** What the Subscriptions tab shows: loaded from the API, kept across tab switches. */
+/** What Garden (and the Inbox's notifications) show: loaded from the API and the replica, kept across tab switches. */
 class SubscriptionsState {
     var list by mutableStateOf<SubscriptionList?>(null)
     var error by mutableStateOf<String?>(null)
@@ -99,6 +102,7 @@ class SubscriptionsState {
     /** The subscription an action runs on, until it is done. */
     var busy by mutableStateOf<String?>(null)
 
+    var spaces by mutableStateOf<List<SpaceOverview>>(emptyList())
     var automations by mutableStateOf<List<Automation>>(emptyList())
     var microApps by mutableStateOf<List<MicroApp>>(emptyList())
     var automationBusy by mutableStateOf<String?>(null)
@@ -119,6 +123,7 @@ class SubscriptionsState {
         }
         runCatching {
             val replica = PrismApi.replica(c) ?: return@runCatching
+            spaces = replica.listSpaces()
             automations = replica.listAutomations()
             microApps = replica.listMicroApps()
         }
@@ -189,12 +194,13 @@ fun SubscriptionsTab(
     SubscriptionsContent(
         state.list, state.error, state.loading, enrolled, padding,
         onOpen = { open = it.id },
-        onOpenEvent = { openLink(context, it.url, show) },
+        spaces = state.spaces,
         automations = state.automations,
         microApps = state.microApps,
         automationBusy = state.automationBusy,
         onToggleAutomation = { a, on -> scope.launch { state.setAutomationEnabled(context, a, on, show) } },
         onOpenUrl = { url -> openLink(context, url, show) },
+        onOpenThread = { t -> openThread(context, t, show) },
     )
     val s = open?.let { id -> state.list?.subscriptions?.firstOrNull { it.id == id } }
     if (s != null) {
@@ -235,7 +241,25 @@ internal fun openLink(c: Context, url: String, show: (String) -> Unit = {}) {
     }
 }
 
-/** The tab as it shows [list]; the live tab and the previews pass it in. */
+/** Opens a Space's thread in T3 Code (its app, else T3's web app in [T3Activity]). */
+internal fun openThread(c: Context, t: SpaceThread, show: (String) -> Unit = {}) {
+    val intent = T3Activity.intent(c, t.host, t.environmentId, t.threadId)
+    if (intent == null) {
+        show("Prism doesn't know where \"${t.displayTitle}\" runs yet")
+        return
+    }
+    try {
+        c.startActivity(intent)
+    } catch (e: ActivityNotFoundException) {
+        show("Nothing on this phone opens T3 threads")
+    }
+}
+
+/**
+ * Garden as it shows [list]: Spaces, then subscriptions and automations as
+ * one list of rules, then the apps no Space owns. Notifications are the
+ * Inbox's (AlertsTab). The live tab and the previews pass it in.
+ */
 @Composable
 internal fun SubscriptionsContent(
     list: SubscriptionList?,
@@ -244,12 +268,13 @@ internal fun SubscriptionsContent(
     enrolled: Boolean,
     padding: PaddingValues,
     onOpen: (Subscription) -> Unit,
-    onOpenEvent: (SubscriptionEvent) -> Unit,
+    spaces: List<SpaceOverview> = emptyList(),
     automations: List<Automation> = emptyList(),
     microApps: List<MicroApp> = emptyList(),
     automationBusy: String? = null,
     onToggleAutomation: (Automation, Boolean) -> Unit = { _, _ -> },
     onOpenUrl: (String) -> Unit = {},
+    onOpenThread: (SpaceThread) -> Unit = {},
 ) {
     val now = System.currentTimeMillis() / 1000
     LazyColumn(
@@ -263,54 +288,49 @@ internal fun SubscriptionsContent(
             return@LazyColumn
         }
         error?.let { item { ErrorCard(it) } }
-        automationsAndAppsItems(
-            automations = automations,
-            microApps = microApps,
-            busyId = automationBusy,
-            onToggleAutomation = onToggleAutomation,
+        spacesItems(
+            spaces = spaces,
             onOpenUrl = onOpenUrl,
+            onOpenThread = onOpenThread,
         )
         val subs = list?.subscriptions
+        val rules = Rules.of(subs.orEmpty(), automations)
+        val apps = Rules.standaloneApps(microApps, spaces)
         when {
-            list == null && loading -> item {
+            list == null && loading && rules.isEmpty() -> item {
                 Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) {
                     ContainedLoadingIndicator(Modifier.size(72.dp))
                 }
             }
-            subs != null && subs.isEmpty() -> item {
+            rules.isEmpty() && spaces.isEmpty() && apps.isEmpty() && list != null -> item {
                 EmptyState(
-                    PrismIcons.Bell, "Nothing watched yet",
+                    PrismIcons.Bell, "Nothing growing yet",
                     "Ask the assistant to keep an eye on something: “Notify me when Theo updates t3skills”, " +
-                        "“Ring my phone when Alexander's email arrives”. It writes a small script that Prism runs " +
-                        "on a schedule, and it shows up here.",
+                        "“Ring my phone when Alexander's email arrives”. It writes a rule that Prism runs " +
+                        "on a schedule, and it shows up here with your Spaces and automations.",
                 )
             }
-            subs != null -> {
-                item(key = "h-subs") {
-                    SectionHeader("Watching", Modifier.padding(start = 4.dp)) {
-                        Text("${subs.size}", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            else -> {
+                rulesItems(
+                    rules = rules,
+                    busyId = automationBusy,
+                    onToggleAutomation = onToggleAutomation,
+                    onOpenUrl = onOpenUrl,
+                    watchRow = { s, shape -> SubscriptionRow(s, shape, now) { onOpen(s) } },
+                )
+                if (rules.isNotEmpty()) {
+                    item(key = "hint") {
+                        Text(
+                            "New ones come from the assistant: “Notify me when …”. It can also list and delete them. " +
+                                "What they send lands in the Inbox.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 4.dp, top = 8.dp, end = 4.dp),
+                        )
                     }
                 }
-                itemsIndexed(subs, key = { _, s -> "s-" + s.id }) { i, s ->
-                    SubscriptionRow(s, segmentShape(i, subs.size), now) { onOpen(s) }
-                }
-                item(key = "hint") {
-                    Text(
-                        "New ones come from the assistant: “Notify me when …”. It can also list and delete them.",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 4.dp, top = 8.dp, end = 4.dp),
-                    )
-                }
             }
         }
-        val events = list?.events.orEmpty().take(50)
-        if (events.isNotEmpty()) {
-            val names = subs.orEmpty().associate { it.id to it.displayTitle }
-            item(key = "h-events") { SectionHeader("Recent notifications", Modifier.padding(start = 4.dp, top = 16.dp)) }
-            itemsIndexed(events, key = { _, e -> "e-" + e.id }) { i, e ->
-                EventRow(e, names[e.subscriptionId] ?: e.source.takeIf { it.isNotEmpty() }?.let { "from $it" }, segmentShape(i, events.size), now) { onOpenEvent(e) }
-            }
-        }
+        appsItems(apps = apps, onOpenUrl = onOpenUrl)
     }
 }
 
@@ -386,11 +406,7 @@ private fun SubscriptionRow(s: Subscription, shape: Shape, now: Long, onClick: (
                     Text(s.description, style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant, maxLines = 2,
                         overflow = TextOverflow.Ellipsis)
                 }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Icon(PrismIcons.Clock, null, Modifier.size(14.dp), tint = c.onSurfaceVariant)
-                    Text(Schedule.describe(s.schedule), style = MaterialTheme.typography.labelLarge, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis)
-                }
+                RuleLine(Schedule.describe(s.schedule), Rules.notifyAction(s.urgency))
                 Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     UrgencyChip(s.urgency)
                     Text(runStatus(s, now), style = MaterialTheme.typography.labelMedium, color = c.onSurfaceVariant, maxLines = 1,
@@ -406,7 +422,7 @@ private fun SubscriptionRow(s: Subscription, shape: Shape, now: Long, onClick: (
 }
 
 @Composable
-private fun EventRow(e: SubscriptionEvent, from: String?, shape: Shape, now: Long, onClick: () -> Unit) {
+internal fun EventRow(e: SubscriptionEvent, from: String?, shape: Shape, now: Long, onClick: () -> Unit) {
     val c = MaterialTheme.colorScheme
     val tone = urgencyTone(e.urgency)
     val content: @Composable () -> Unit = {

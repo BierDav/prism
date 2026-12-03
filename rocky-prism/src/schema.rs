@@ -13,13 +13,14 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// background Bun/TS scripts with optional micro-app cards. Version 10
 /// added `spaces` for isolated worktrees. Version 11 added `micro_apps`
 /// and `micro_app_spaces` for registrations and wake requests. Version 12
-/// adds `running_threads`, the top-level T3 threads running on every host,
+/// added `running_threads`, the top-level T3 threads running on every host,
 /// and `project_icons`, their projects' favicons
-/// (rocky-prism/src/running_threads.rs). All are
+/// (rocky-prism/src/running_threads.rs). Version 13 adds `space_threads`,
+/// which T3 thread belongs to which Space. All are
 /// additive changes, which the first issuer opening with them publishes as a
 /// `continue` seal and every other replica follows (docs/worker.md,
 /// "Schema changes").
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -1043,6 +1044,34 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 .column(Column::new("mime", Affinity::Text).required().default(""))
                 .column(Column::new("data", Affinity::Text).required().default(""))
                 .column(Column::new("checked_at", Affinity::Integer).required()),
+        )
+        .table(
+            // Which T3 thread belongs to which Space (rocky-prism/src/space_threads.rs):
+            // one row per thread, replaced on every attach, move or detach
+            // (`detached` makes it a tombstone); reads keep the newest
+            // `updated_at`.
+            Table::replayed("space_threads")
+                .column(Column::new("thread_id", Affinity::Text).required())
+                .column(Column::new("space_id", Affinity::Text).required())
+                .column(Column::new("host", Affinity::Text).required().default(""))
+                .column(
+                    Column::new("environment_id", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("title", Affinity::Text).required().default(""))
+                .column(
+                    Column::new("attached_by", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("attached_at", Affinity::Integer).required())
+                .column(
+                    Column::new("detached", Affinity::Integer)
+                        .required()
+                        .default(false),
+                )
+                .column(Column::new("updated_at", Affinity::Integer).required()),
         )
         .build()
         .map_err(|err| PrismError::Storage(err.to_string()))

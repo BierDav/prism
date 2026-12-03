@@ -255,6 +255,16 @@ pub fn api_routes(state: AppState) -> Router {
             post(crate::spaces::wake_space),
         )
         .route(
+            "/v1/spaces/{id}/threads",
+            Permission::Machine,
+            post(crate::spaces::attach_thread),
+        )
+        .route(
+            "/v1/spaces/{id}/threads/{thread}",
+            Permission::Machine,
+            axum::routing::delete(crate::spaces::detach_thread),
+        )
+        .route(
             "/v1/notify",
             Permission::Machine,
             post(post_notify).layer(DefaultBodyLimit::max(MAX_NOTIFY_BODY_BYTES + 1)),

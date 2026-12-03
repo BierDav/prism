@@ -84,14 +84,17 @@ private fun SampleTab(
     alert: Long?,
 ) {
     when (t) {
-        Tab.Alerts -> AlertsTab(alerts, padding, show = {}, onOpen = {}, selected = alert, enrolled = enrolled)
+        Tab.Alerts -> AlertsTab(
+            alerts, padding, show = {}, onOpen = {}, selected = alert, enrolled = enrolled,
+            notifications = subscriptions.list,
+        )
         Tab.Assistant -> AssistantContent(
             threads.threads, threads.error, loading = false, enrolled = enrolled, padding = padding,
             draft = "", onDraft = {}, sending = false, onSend = {}, onOpen = {},
         )
         Tab.Machines -> MachinesTab(machines, padding, enrolled = enrolled)
         Tab.Subscriptions -> SubscriptionsContent(
-            subscriptions.list, subscriptions.error, subscriptions.loading, enrolled, padding, onOpen = {}, onOpenEvent = {},
+            subscriptions.list, subscriptions.error, subscriptions.loading, enrolled, padding, onOpen = {},
         )
         Tab.Phone -> PhoneContent(
             padding, remember { Sample.phoneStatus("vps-falkenstein") }, "1.0 (1)",

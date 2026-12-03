@@ -132,10 +132,10 @@ class MainActivity : ComponentActivity() {
 }
 
 enum class Tab(val key: String, val label: String, private val glyph: ImageVector) {
-    Alerts(MainActivity.TAB_ALERTS, "Alerts", PrismIcons.Prism),
+    Alerts(MainActivity.TAB_ALERTS, "Inbox", PrismIcons.Prism),
     Assistant(MainActivity.TAB_ASSISTANT, "Assistant", PrismIcons.Sparkle),
     Machines(MainActivity.TAB_MACHINES, "Machines", PrismIcons.Server),
-    Subscriptions(MainActivity.TAB_SUBSCRIPTIONS, "Subscriptions", PrismIcons.Bell),
+    Subscriptions(MainActivity.TAB_SUBSCRIPTIONS, "Garden", PrismIcons.Bell),
     Phone(MainActivity.TAB_PHONE, "Phone", PrismIcons.Phone);
 
     /** The tab's name; the Phone tab is "TV" on a TV. */
@@ -209,7 +209,10 @@ private fun Home(
         tabContent = { t, padding ->
             val show: (String) -> Unit = { text -> scope.launch { snackbar.showSnackbar(text) } }
             when (t) {
-                Tab.Alerts -> AlertsTab(alerts, padding, show, onOpen = nav::openAlert, selected = nav.alert)
+                Tab.Alerts -> AlertsTab(
+                    alerts, padding, show, onOpen = nav::openAlert, selected = nav.alert,
+                    notifications = subscriptions.list,
+                )
                 Tab.Assistant -> AssistantTab(threads, padding, show)
                 Tab.Machines -> {
                     MachinesPoll(machines)

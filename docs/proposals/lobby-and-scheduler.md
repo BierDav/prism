@@ -48,7 +48,10 @@ machine is right for which work.
      existing running Space of that repository and branch, otherwise a new
      one on the host the scheduler picks;
   3. delegate into the Space with T3's `delegate_task` on that host's
-     environment and project (no new T3 fork feature, P3);
+     environment and project (no new T3 fork feature, P3), and attach the
+     child thread to the Space (`POST /v1/spaces/{id}/threads`, or
+     `PrismClient::attach_thread_to_space` on the host; docs/spaces.md,
+     "Threads") so Garden lists it under that Space;
   4. stay the conversation the owner sees, and report the result.
 - The voice quick-question path (slice 3, 2.5 s target) stays separate. When
   it decides a task is bigger than a quick answer, it hands the prompt to a

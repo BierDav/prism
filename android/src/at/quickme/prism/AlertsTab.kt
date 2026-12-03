@@ -1,5 +1,7 @@
-// Prism's open alerts and machine events, grouped by category.
-// Tapping an alert opens it (AlertScreen): beside the list where there is room.
+// The Inbox (ADR 0002): Prism's open alerts and machine events, grouped by
+// category, then the notifications automations sent (subscriptions' and
+// machines'). Tapping an alert opens it (AlertScreen): beside the list where
+// there is room; tapping a notification opens its link.
 
 package at.quickme.prism
 
@@ -62,6 +64,7 @@ import at.quickme.prism.ui.tone
 import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.Alert
 import at.quickme.prism.shared.PrismError
+import at.quickme.prism.shared.SubscriptionList
 import at.quickme.prism.shared.groupAlerts
 import kotlinx.coroutines.launch
 import at.quickme.prism.shared.Severity as AlertLevel
@@ -99,7 +102,10 @@ fun AlertsTab(
     /** The alert open beside the list, if any. */
     selected: Long? = null,
     enrolled: Boolean = PrismApi.enrolled(LocalContext.current),
+    /** The automations' recent notifications (and their rules' names), newest first. */
+    notifications: SubscriptionList? = null,
 ) {
+    val context = LocalContext.current
     // No pull to refresh: Home reloads on resume, on every push and every 30 s.
     Box(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding())) {
         LazyColumn(
@@ -113,14 +119,15 @@ fun AlertsTab(
             }
             state.error?.let { err -> item { ErrorCard(err) } }
             val alerts = state.alerts
+            val events = notifications?.events.orEmpty().take(50)
             when {
-                alerts == null && state.loading -> item {
+                alerts == null && state.loading && events.isEmpty() -> item {
                     Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) {
                         ContainedLoadingIndicator(Modifier.size(72.dp))
                     }
                 }
-                alerts != null && alerts.isEmpty() -> item {
-                    EmptyState(PrismIcons.Shield, "All quiet", "No open alerts on the cluster or the machines.")
+                alerts != null && alerts.isEmpty() && events.isEmpty() -> item {
+                    EmptyState(PrismIcons.Shield, "All quiet", "No open alerts on the cluster or the machines, and nothing from your automations.")
                 }
                 alerts != null -> {
                     // Groups with a critical alert first, then in the contract's order;
@@ -140,7 +147,20 @@ fun AlertsTab(
                     }
                 }
             }
-
+            if (events.isNotEmpty()) {
+                val now = System.currentTimeMillis() / 1000
+                val names = notifications?.subscriptions.orEmpty().associate { it.id to it.displayTitle }
+                item(key = "h-events") {
+                    SectionHeader("Notifications", Modifier.padding(start = 4.dp, top = 16.dp)) {
+                        Text("${events.size}", style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                itemsIndexed(events, key = { _, e -> "e-" + e.id }) { i, e ->
+                    val from = names[e.subscriptionId] ?: e.source.takeIf { it.isNotEmpty() }?.let { "from $it" }
+                    EventRow(e, from, segmentShape(i, events.size), now) { openLink(context, e.url, show) }
+                }
+            }
         }
     }
 }

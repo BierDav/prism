@@ -96,7 +96,7 @@ const CLUSTER_MACHINE_SETTING: &str = "cluster_machine";
 const PUBLICATION_RECENT_SECS: i64 = 24 * 60 * 60;
 /// The links' domain and short host while the leader has written none
 /// (`publish.links`, worker/src/publications.rs).
-const PUBLISH_DOMAIN: &str = "quickme.at";
+pub(crate) const PUBLISH_DOMAIN: &str = "quickme.at";
 
 struct Reply {
     status: i32,

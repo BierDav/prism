@@ -15,6 +15,7 @@ pub mod publications;
 pub mod rank;
 pub mod running_threads;
 pub mod schema;
+pub mod space_threads;
 pub mod spaces;
 pub mod subscriptions;
 pub mod types;
@@ -50,6 +51,7 @@ pub use rank::{
 };
 pub use running_threads::*;
 pub use schema::{SCHEMA_VERSION, prism_schema};
+pub use space_threads::*;
 pub use spaces::*;
 pub use subscriptions::*;
 pub use types::*;

@@ -127,6 +127,11 @@ class PrismReplica private constructor(private val replica: Replica, private val
     suspend fun listMicroApps(): List<MicroApp> =
         json.decodeFromString(ListSerializer(MicroApp.serializer()), replica.listMicroApps())
 
+    /** Lists all active Spaces with their micro-app URL and attached T3 threads. */
+    @Throws(Exception::class)
+    suspend fun listSpaces(): List<SpaceOverview> =
+        json.decodeFromString(ListSerializer(SpaceOverview.serializer()), replica.listSpaces())
+
     /** Creates or replaces a profile; entries are stored in order. */
     @Throws(Exception::class)
     suspend fun savePlacementProfile(id: String, label: String, entries: List<PlacementEntry>): Placement {
