@@ -68,7 +68,6 @@ pub fn configured_secrets(cfg: &crate::config::Config, host: bool) -> crate::t3:
 }
 
 /// Derives the event API token of a machine from Prism's event key.
-#[cfg(test)]
 pub fn machine_token(key: &[u8], machine: &str) -> Result<String, String> {
     if key.len() < 32 {
         return Err("the event key must be at least 32 bytes".into());

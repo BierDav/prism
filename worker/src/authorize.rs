@@ -78,9 +78,7 @@ pub(crate) fn authorize(
             {
                 return Err(error(
                     StatusCode::FORBIDDEN,
-                    format!(
-                        "{name} may not use the owner's memory: only the dev hosts (publish.machines) may"
-                    ),
+                    format!("{name} may not use this API: only dev hosts (publish.machines) may"),
                     "forbidden",
                 ));
             }
