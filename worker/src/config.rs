@@ -160,9 +160,6 @@ pub struct Config {
     /// Server-side credential proxy integrations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proxy_integrations: Vec<IntegrationConfig>,
-    /// Saved-tool scopes granted to each dev host by this server.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub tool_scopes: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fork_kit_forks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

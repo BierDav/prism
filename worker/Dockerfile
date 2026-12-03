@@ -20,7 +20,6 @@ FROM runtime AS prebuilt
 COPY prism-worker prism /
 
 FROM docker.io/library/rust:1.99-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS chef
-COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 # Rocky's bundled SQLite generates its bindings with bindgen.
 RUN apt-get update && apt-get install -y --no-install-recommends libclang-dev clang \
     && rm -rf /var/lib/apt/lists/*

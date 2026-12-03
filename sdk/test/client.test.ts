@@ -14,87 +14,23 @@ async function rejection(promise: Promise<unknown>): Promise<PrismError> {
 
 describe("requests", () => {
   test("send the bearer token and JSON", async () => {
-    const { client, calls } = mockClient(() => json({ name: "x", version: 2 }));
-    await client.tools.save({ name: "x", description: "d", source: "export default () => 1" });
+    const { client, calls } = mockClient(() => json({ memory: { key: "x", version: 2 } }));
+    await client.memory.save({ key: "x", content: "a note" });
     expect(calls[0]!.headers.get("authorization")).toBe("Bearer tok");
     expect(calls[0]!.headers.get("content-type")).toBe("application/json");
   });
 
   test("a loopback client without a token sends no Authorization header", async () => {
-    const { client, calls } = mockClient(() => json({ tools: [] }), { url: "http://127.0.0.1:7412", token: "" });
-    await client.tools.search("x");
+    const { client, calls } = mockClient(() => json({ memories: [] }), { url: "http://127.0.0.1:7412", token: "" });
+    await client.memory.search("x");
     expect(calls[0]!.headers.has("authorization")).toBe(false);
-  });
-});
-
-describe("tools", () => {
-  test("search", async () => {
-    const tools = [{ name: "openIssues", version: 3, description: "d", tags: [], signature: "() => Promise<void>" }];
-    const { client, calls } = mockClient(() => json({ tools }));
-    expect(await client.tools.search("issues", { limit: 5 })).toEqual(tools);
-    expect(calls[0]!.method).toBe("GET");
-    expect(calls[0]!.url.pathname).toBe("/v1/tools");
-    expect(calls[0]!.url.searchParams.get("q")).toBe("issues");
-    expect(calls[0]!.url.searchParams.get("limit")).toBe("5");
-  });
-
-  test("info escapes the name", async () => {
-    const { client, calls } = mockClient(() => json({ name: "a/b" }));
-    await client.tools.info("a/b");
-    expect(calls[0]!.url.pathname).toBe("/v1/tools/a%2Fb");
-  });
-
-  test("save sends the validated body with a PUT", async () => {
-    const { client, calls } = mockClient(() => json({ name: "openIssues", version: 4 }));
-    const saved = await client.tools.save({
-      name: "openIssues",
-      description: "Open issues",
-      source: "export default async () => []",
-      scopes: ["proxy:issues"],
-    });
-    expect(saved).toEqual({ name: "openIssues", version: 4 });
-    expect(calls[0]!.method).toBe("PUT");
-    expect(calls[0]!.url.pathname).toBe("/v1/tools/openIssues");
-    expect(calls[0]!.body).toEqual({
-      name: "openIssues",
-      description: "Open issues",
-      source: "export default async () => []",
-      scopes: ["proxy:issues"],
-      tags: [],
-    });
-  });
-
-  test("save rejects bad input before any request", async () => {
-    const { client, calls } = mockClient(() => json({}));
-    expect((await rejection(client.tools.save({ name: "open-issues", description: "d", source: "s" }))).message).toMatch(/JavaScript identifier/);
-    expect((await rejection(client.tools.save({ name: "ok", description: " ", source: "s" }))).code).toBe("invalid");
-    expect((await rejection(client.tools.save({ name: "ok", description: "d", source: "" }))).message).toMatch(/source/);
-    expect((await rejection(client.tools.save({ name: "ok", description: "d", source: "s", scopes: [""] }))).message).toMatch(/scopes/);
-    expect(calls).toHaveLength(0);
-  });
-
-  test("run posts the arguments and returns result and run id", async () => {
-    const { client, calls } = mockClient(() => json({ runId: "run_1", result: [1, 2] }));
-    const run = await client.tools.run<number[]>("sum", { a: 1 });
-    expect(run).toEqual({ runId: "run_1", result: [1, 2] });
-    expect(calls[0]!.method).toBe("POST");
-    expect(calls[0]!.url.pathname).toBe("/v1/tools/sum/run");
-    expect(calls[0]!.body).toEqual({ args: { a: 1 } });
-  });
-
-  test("a scope refusal keeps Prism's error text and code", async () => {
-    const { client } = mockClient(() => json({ error: "openIssues needs scope proxy:issues", code: "forbidden" }, 403));
-    const err = await rejection(client.tools.run("openIssues"));
-    expect(err.status).toBe(403);
-    expect(err.code).toBe("forbidden");
-    expect(err.message).toContain("openIssues needs scope proxy:issues");
   });
 });
 
 describe("errors", () => {
   test("a non-JSON error derives its code from the status", async () => {
     const { client } = mockClient(() => new Response("bad gateway", { status: 502 }));
-    const err = await rejection(client.tools.info("x"));
+    const err = await rejection(client.memory.get("x"));
     expect(err).toMatchObject({ status: 502, code: "unavailable" });
     expect(err.message).toContain("bad gateway");
   });
@@ -108,7 +44,7 @@ describe("errors", () => {
     const { client } = mockClient(() => {
       throw new TypeError("connection refused");
     });
-    const err = await rejection(client.tools.search("x"));
+    const err = await rejection(client.memory.search("x"));
     expect(err).toMatchObject({ status: 0, code: "network" });
     expect(err.message).toContain("connection refused");
   });
@@ -121,12 +57,12 @@ describe("errors", () => {
       },
       { timeoutMs: 5 },
     );
-    expect((await rejection(client.tools.search("x"))).message).toContain("no answer within 5 ms");
+    expect((await rejection(client.memory.search("x"))).message).toContain("no answer within 5 ms");
   });
 
   test("a 2xx answer that is not JSON fails loudly", async () => {
     const { client } = mockClient(() => new Response("<html>", { status: 200 }));
-    expect((await rejection(client.tools.info("x"))).message).toContain("not JSON");
+    expect((await rejection(client.memory.get("x"))).message).toContain("not JSON");
   });
 });
 

@@ -18,70 +18,12 @@ export const GENERATED_DOCS: DocEntry[] = [
     "related": []
   },
   {
-    "topic": "tools.search",
-    "title": "prism.tools.search()",
-    "summary": "Finds saved tools by name, description or tag.",
-    "signature": "prism.tools.search(query: string, options?: SearchOptions): Promise<ToolSummary[]>",
-    "source": "sdk",
-    "body": "Finds saved tools by name, description or tag. Returns compact summaries with each tool's TypeScript signature; load the source with `info`.",
-    "examples": [
-      "const hits = await prism.tools.search(\"open pull requests\");\nfor (const t of hits) console.log(t.name, t.signature);"
-    ],
-    "related": [
-      "types.ToolSummary",
-      "types.SearchOptions"
-    ]
-  },
-  {
-    "topic": "tools.info",
-    "title": "prism.tools.info()",
-    "summary": "Loads one saved tool: its declared scopes, its source and who saved it last.",
-    "signature": "prism.tools.info(name: string): Promise<ToolInfo>",
-    "source": "sdk",
-    "body": "Loads one saved tool: its declared scopes, its source and who saved it last.",
-    "examples": [
-      "const tool = await prism.tools.info(\"summarizeAlerts\");\nconsole.log(tool.version, tool.scopes, tool.source);"
-    ],
-    "related": [
-      "types.ToolInfo"
-    ]
-  },
-  {
-    "topic": "tools.save",
-    "title": "prism.tools.save()",
-    "summary": "Saves a script as a tool, or a new version of an existing one.",
-    "signature": "prism.tools.save(input: SaveToolInput): Promise<SavedTool>",
-    "source": "sdk",
-    "body": "Saves a script as a tool, or a new version of an existing one. Prism validates the name, metadata and types, bumps the version and publishes it at once (it syncs to every host through Rocky and appears in `@prism/tools`). Safety is enforced when it runs, not when it is saved.",
-    "examples": [
-      "await prism.tools.save({\n  name: \"openIssues\",\n  description: \"Open issues of a repository\",\n  scopes: [\"proxy:issues\"],\n  source: `import { prism } from \"@prism/sdk\";\nexport default async ({ repo }: { repo: string }) =>\n  (await prism.fetch(\"issues\", \\`https://git.example.com/api/v1/repos/\\${repo}/issues\\`)).json();`,\n});"
-    ],
-    "related": [
-      "types.SaveToolInput",
-      "types.SavedTool"
-    ]
-  },
-  {
-    "topic": "tools.run",
-    "title": "prism.tools.run()",
-    "summary": "Runs a saved tool on the Prism host with JSON arguments.",
-    "signature": "prism.tools.run<T = unknown>(name: string, args: unknown = {}): Promise<ToolRun<T>>",
-    "source": "sdk",
-    "body": "Runs a saved tool on the Prism host with JSON arguments. This is the single execution boundary: Prism checks the tool's scopes against the caller, records the run, and returns the tool's JSON result.",
-    "examples": [
-      "const { result, runId } = await prism.tools.run<string[]>(\"openIssues\", { repo: \"me/app\" });"
-    ],
-    "related": [
-      "types.ToolRun"
-    ]
-  },
-  {
     "topic": "docs.search",
     "title": "prism.docs.search()",
     "summary": "Searches the API docs and returns short hits (topic, title, summary, signature), so an agent loads only what it needs.",
     "signature": "prism.docs.search(query: string, options: SearchOptions & { scope?: \"sdk\" | \"all\" } = {}): Promise<DocHit[]>",
     "source": "sdk",
-    "body": "Searches the API docs and returns short hits (topic, title, summary, signature), so an agent loads only what it needs. With `scope: \"sdk\"` it searches only the SDK's own docs, offline; the default `\"all\"` adds the Prism host's topics (integrations, saved tools).",
+    "body": "Searches the API docs and returns short hits (topic, title, summary, signature), so an agent loads only what it needs. With `scope: \"sdk\"` it searches only the SDK's own docs, offline; the default `\"all\"` adds topics from the Prism host, such as integrations.",
     "examples": [
       "const hits = await prism.docs.search(\"credential proxy\");\nconst entry = await prism.docs.get(hits[0].topic);"
     ],
@@ -96,7 +38,7 @@ export const GENERATED_DOCS: DocEntry[] = [
     "summary": "Loads one docs topic in full: body, signature, examples and related topics.",
     "signature": "prism.docs.get(topic: string): Promise<DocEntry>",
     "source": "sdk",
-    "body": "Loads one docs topic in full: body, signature, examples and related topics. SDK topics (like `tools.run` or `types.ToolInfo`) answer offline; other topics come from the Prism host.",
+    "body": "Loads one docs topic in full: body, signature, examples and related topics. SDK topics (like `memory.get` or `types.MemoryEntry`) answer offline; other topics come from the Prism host.",
     "examples": [
       "const doc = await prism.docs.get(\"fetch\");\nconsole.log(doc.signature, doc.examples[0]);"
     ],
@@ -159,58 +101,6 @@ export const GENERATED_DOCS: DocEntry[] = [
     "related": [
       "types.DeleteMemoryOptions"
     ]
-  },
-  {
-    "topic": "types.ToolSummary",
-    "title": "ToolSummary",
-    "summary": "A saved tool as search lists it: enough to decide whether to load it.",
-    "signature": "interface ToolSummary {\n  name: string;\n  /** Monotonic; bumped by every save. */\n  version: number;\n  description: string;\n  tags: string[];\n  /** TypeScript signature of the tool's default export, e.g. `(args: { repo: string }) => Promise<string>`. */\n  signature: string;\n}",
-    "source": "sdk",
-    "body": "A saved tool as search lists it: enough to decide whether to load it.",
-    "examples": [],
-    "related": []
-  },
-  {
-    "topic": "types.ToolInfo",
-    "title": "ToolInfo",
-    "summary": "A saved tool with everything needed to call or edit it.",
-    "signature": "interface ToolInfo extends ToolSummary {\n  /** Permissions the tool declared; `run()` checks them at execution time. */\n  scopes: string[];\n  /** Compact TypeScript source (no node_modules). */\n  source: string;\n  /** Unix seconds. */\n  updatedAt: number;\n  /** Device or agent that saved this version. */\n  updatedBy: string;\n}",
-    "source": "sdk",
-    "body": "A saved tool with everything needed to call or edit it.",
-    "examples": [],
-    "related": [
-      "types.ToolSummary"
-    ]
-  },
-  {
-    "topic": "types.SaveToolInput",
-    "title": "SaveToolInput",
-    "summary": "Input of `prism.tools.save`.",
-    "signature": "interface SaveToolInput {\n  /** A valid JS identifier: it becomes `import { name } from '@prism/tools'`. */\n  name: string;\n  description: string;\n  /** TypeScript source whose default export is the tool function. */\n  source: string;\n  scopes?: string[];\n  tags?: string[];\n}",
-    "source": "sdk",
-    "body": "Input of `prism.tools.save`.",
-    "examples": [],
-    "related": []
-  },
-  {
-    "topic": "types.SavedTool",
-    "title": "SavedTool",
-    "summary": "What a save published.",
-    "signature": "interface SavedTool {\n  name: string;\n  version: number;\n}",
-    "source": "sdk",
-    "body": "What a save published.",
-    "examples": [],
-    "related": []
-  },
-  {
-    "topic": "types.ToolRun",
-    "title": "ToolRun",
-    "summary": "One finished `prism.tools.run`.",
-    "signature": "interface ToolRun<T = unknown> {\n  /** Audit id of this run (run records). */\n  runId: string;\n  result: T;\n}",
-    "source": "sdk",
-    "body": "One finished `prism.tools.run`.",
-    "examples": [],
-    "related": []
   },
   {
     "topic": "types.DocHit",

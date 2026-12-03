@@ -42,7 +42,6 @@ pub mod quickme;
 pub mod rocky_route;
 pub mod rocky_status;
 pub mod run_records;
-pub mod saved_tools;
 pub mod spaces;
 #[cfg(feature = "scripts")]
 pub mod subscriptions;
@@ -51,5 +50,4 @@ pub mod telemetry;
 #[cfg(test)]
 mod testutil;
 pub mod threads;
-mod tools_api;
 pub mod usage;

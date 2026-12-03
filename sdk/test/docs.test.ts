@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { generate, OUTPUT } from "../scripts/gen-docs.ts";
-import { DocsApi, MemoryApi, PrismError, ToolsApi } from "../src/index.ts";
+import { DocsApi, MemoryApi, PrismError } from "../src/index.ts";
 import { LOCAL_DOCS } from "../src/docs/registry.ts";
 import { json, mockClient } from "./helpers.ts";
 
@@ -19,12 +19,11 @@ describe("generated docs", () => {
     const methods = (proto: object) =>
       Object.getOwnPropertyNames(proto).filter((n) => n !== "constructor" && typeof (proto as Record<string, unknown>)[n] === "function");
     const expected = [
-      ...methods(ToolsApi.prototype).map((m) => `tools.${m}`),
       ...methods(DocsApi.prototype).map((m) => `docs.${m}`),
       ...methods(MemoryApi.prototype).map((m) => `memory.${m}`),
       "fetch",
     ];
-    expect(expected).toHaveLength(11);
+    expect(expected).toHaveLength(7);
     for (const topic of expected) expect(topics.has(topic)).toBe(true);
   });
 
@@ -35,13 +34,13 @@ describe("generated docs", () => {
   });
 
   test("method entries carry their TS signature and link the types they use", () => {
-    const save = LOCAL_DOCS.find((d) => d.topic === "tools.save")!;
-    expect(save.signature).toBe("prism.tools.save(input: SaveToolInput): Promise<SavedTool>");
-    expect(save.related).toEqual(["types.SaveToolInput", "types.SavedTool"]);
+    const save = LOCAL_DOCS.find((d) => d.topic === "memory.save")!;
+    expect(save.signature).toBe("prism.memory.save(input: SaveMemoryInput): Promise<MemoryEntry>");
+    expect(save.related).toEqual(["types.MemoryEntry", "types.SaveMemoryInput"]);
     expect(save.examples.length).toBeGreaterThan(0);
-    const info = LOCAL_DOCS.find((d) => d.topic === "types.ToolInfo")!;
-    expect(info.signature).toStartWith("interface ToolInfo extends ToolSummary {");
-    expect(info.signature).toContain("scopes: string[];");
+    const input = LOCAL_DOCS.find((d) => d.topic === "types.SaveMemoryInput")!;
+    expect(input.signature).toStartWith("interface SaveMemoryInput {");
+    expect(input.signature).toContain("expectedVersion?: number;");
   });
 });
 
@@ -57,8 +56,8 @@ describe("prism.docs.search", () => {
 
   test("an exact topic name ranks first", async () => {
     const { client } = offline();
-    const hits = await client.docs.search("tools.run", { scope: "sdk" });
-    expect(hits[0]!.topic).toBe("tools.run");
+    const hits = await client.docs.search("memory.save", { scope: "sdk" });
+    expect(hits[0]!.topic).toBe("memory.save");
   });
 
   test("prefix matches find related words", async () => {
@@ -108,11 +107,11 @@ describe("prism.docs.search", () => {
 describe("prism.docs.get", () => {
   test("SDK topics load offline in full", async () => {
     const { client, calls } = offline();
-    const doc = await client.docs.get("tools.search");
-    expect(doc.signature).toBe("prism.tools.search(query: string, options?: SearchOptions): Promise<ToolSummary[]>");
-    expect(doc.body).toContain("Finds saved tools");
-    expect(doc.related).toContain("types.ToolSummary");
-    expect((await client.docs.get("types.ToolSummary")).signature).toContain("signature: string;");
+    const doc = await client.docs.get("memory.get");
+    expect(doc.signature).toBe("prism.memory.get(key: string): Promise<MemoryEntry>");
+    expect(doc.body).toContain("Loads one memory by key");
+    expect(doc.related).toContain("types.MemoryEntry");
+    expect((await client.docs.get("types.MemoryEntry")).signature).toContain("verifiedAt: number;");
     expect((await client.docs.get("Overview")).topic).toBe("overview");
     expect(calls).toHaveLength(0);
   });

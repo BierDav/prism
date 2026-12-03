@@ -5,7 +5,7 @@
 
 import { PrismClient } from "./client.ts";
 
-export { PrismClient, ToolsApi, DocsApi, MemoryApi, type PrismClientOptions } from "./client.ts";
+export { PrismClient, DocsApi, MemoryApi, type PrismClientOptions } from "./client.ts";
 export { PrismError, type PrismErrorCode } from "./errors.ts";
 export { resolveConfig, isLoopbackUrl, LOCAL_HOST_API, DEFAULT_CLIENT_CONFIG, type ResolvedConfig } from "./config.ts";
 export type * from "./types.ts";

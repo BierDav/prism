@@ -1,7 +1,7 @@
 # Prism SDK (`@prism/sdk`)
 
 The scripting-first surface of the agent platform
-(docs/proposals/agent-platform.md, "Platform primitives", items 1, 2, 7 and 9).
+(docs/proposals/agent-platform.md, "Platform primitives", items 1, 2 and 9).
 Agents write normal TypeScript and run it with Bun. They don't load a large
 MCP tool catalog. The code is in `sdk/`.
 
@@ -51,11 +51,6 @@ single `authorize()` gate (platform primitive 3).
 
 | SDK call | Route | Request | Answer |
 | --- | --- | --- | --- |
-| `tools.search(q, {limit})` | `GET /v1/tools?q=&limit=` | | `{"tools": ToolSummary[]}` |
-| `tools.info(name)` | `GET /v1/tools/{name}` | | `ToolInfo` with `revisions` |
-| `tools.save(input)` | `PUT /v1/tools/{name}` | `{name, description, source, scopes, tags}` | `{name, version}` |
-| `tools.run(name, args)` | `POST /v1/tools/{name}/run` | `{args}` | `{runId, result}` |
-| | `POST /v1/tools/{name}/rollback` | `{version}` | `{name, version}` |
 | `fetch(integration, url, init)` | `POST /v1/proxy/fetch` | see below | see below |
 | `docs.search(q)` | `GET /v1/docs?q=&limit=` | | `{"hits": DocHit[]}` |
 | `docs.get(topic)` | `GET /v1/docs/{topic}` | | `DocEntry` |
@@ -64,30 +59,8 @@ single `authorize()` gate (platform primitive 3).
 | `memory.save(input)` | `PUT /v1/memories/{key}` | `{content, tags?, expectedVersion?, sourceAgent?}` | `{"memory": MemoryEntry}` |
 | `memory.delete(key, {expectedVersion})` | `DELETE /v1/memories/{key}[?expectedVersion=N]` | | `204 No Content` |
 
-The SDK's own docs topics (`prism.docs.get("types.ToolInfo")`) define the
+The SDK's own docs topics (`prism.docs.get("types.MemoryEntry")`) define the
 shapes, generated from `sdk/src/types.ts`.
-
-### Saved tools
-
-Saved-tool routes require the machine bearer token of a dev host listed in
-`publish.machines`. A GET with no query lists tools by name. Queries return
-up to 100 matches. The info response includes a `revisions` array with
-`version`, `updatedAt`, and `updatedBy` for each revision, oldest first.
-
-`tools.save` validates the request before sending it. The name becomes a
-named export from `@prism/tools`. Rocky also requires it to start with a
-lowercase ASCII letter, to contain only ASCII letters, digits or underscores,
-and to fit its [saved-tool naming rules](saved-tools.md). The server accepts an
-optional `signature` in the HTTP request and defaults to
-`(args: unknown) => Promise<unknown>`. Both saves and rollbacks publish a new
-version in Rocky.
-
-`tools.run` passes the JSON arguments to the saved module's default export.
-The host runs the tool in Bun and returns its JSON result, using `null` for
-an undefined return value. The host checks the calling machine's
-`tool_scopes` grants against the scopes declared by the tool. A missing grant
-answers `403 forbidden`. See [saved-tool execution](saved-tools.md#execution)
-for configuration and run records.
 
 ### Credential proxy
 
@@ -129,13 +102,13 @@ types its signature uses.
 
 - **SDK topics** answer offline from the registry in `sdk/src/docs/`. These
   are concept topics (`overview`, `config`, `errors`), one topic for each SDK
-  method (`fetch`, `tools.run`, …) and one for each wire type
-  (`types.ToolInfo`, …). `sdk/scripts/gen-docs.ts` generates method and type
+  method (`fetch`, `memory.get`, …) and one for each wire type
+  (`types.MemoryEntry`, …). `sdk/scripts/gen-docs.ts` generates method and type
   entries from the JSDoc and TypeScript signatures in `sdk/src/client.ts` and
   `sdk/src/types.ts`. A test fails when the generated file is stale, and
   another fails when a public method has no topic.
-- **Host topics** come from `GET /v1/docs`, for example integrations or saved
-  tools. `docs.search` merges them after the SDK hits by default. Pass
+- **Host topics**, such as integration documentation, come from `GET /v1/docs`.
+  `docs.search` merges them after the SDK hits by default. Pass
   `{ scope: "sdk" }` to stay offline. `docs.get` asks the host only for topics
   the SDK does not have.
 

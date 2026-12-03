@@ -138,7 +138,6 @@ struct FetchResponse {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProxyError {
     InvalidRequest,
-    ScopeDenied,
     UnknownIntegration,
     HostDenied,
     CredentialUnavailable,
@@ -156,11 +155,6 @@ impl IntoResponse for ProxyError {
                 StatusCode::BAD_REQUEST,
                 "Invalid proxy request.",
                 "invalid_request",
-            ),
-            ScopeDenied => (
-                StatusCode::FORBIDDEN,
-                "The run does not have scope for this integration.",
-                "forbidden",
             ),
             UnknownIntegration => (
                 StatusCode::NOT_FOUND,
@@ -286,10 +280,6 @@ fn upstream_client(host: &str, addresses: &[SocketAddr]) -> reqwest::ClientBuild
 }
 
 async fn fetch(state: &AppState, req: FetchRequest) -> Result<FetchResponse, ProxyError> {
-    let run = state.tool_run.as_deref();
-    if run.is_some_and(|run| !run.allows_integration(&req.integration)) {
-        return Err(ProxyError::ScopeDenied);
-    }
     let integration = state
         .cfg
         .proxy_integrations
@@ -320,7 +310,7 @@ async fn fetch(state: &AppState, req: FetchRequest) -> Result<FetchResponse, Pro
     .https_only(true)
     .build()
     .map_err(|_| ProxyError::Upstream)?;
-    let mut request = http.request(method.clone(), url);
+    let mut request = http.request(method, url);
     if let Some(accept) = req.accept {
         request = request.header(header::ACCEPT, accept);
     }
@@ -344,10 +334,6 @@ async fn fetch(state: &AppState, req: FetchRequest) -> Result<FetchResponse, Pro
     credential.set_sensitive(true);
     request.headers_mut().insert(name, credential);
 
-    // Count before sending because an upstream timeout can leave the outcome unknown.
-    if run.is_some_and(|run| !run.begin_proxy_request(&method)) {
-        return Err(ProxyError::ScopeDenied);
-    }
     let response = http
         .execute(request)
         .await

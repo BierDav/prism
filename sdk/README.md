@@ -1,13 +1,12 @@
 # @prism/sdk
 
-The scripting-first TypeScript SDK for Prism. It covers saved tools, the
-zero-secret credential proxy, on-demand API docs and shared memory.
+The scripting-first TypeScript SDK for Prism covers the credential proxy,
+on-demand API docs and shared memory.
 
 ```ts
 import { prism } from "@prism/sdk";
 
-await prism.docs.search("save a tool");            // what can I do?
-await prism.tools.run("openIssues", { repo: "me/app" });
+await prism.docs.search("credential proxy", { scope: "sdk" });
 await prism.fetch("issues", "https://git.example.com/api/v1/issues");
 await prism.memory.search("staging database");
 ```

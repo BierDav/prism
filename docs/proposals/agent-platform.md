@@ -688,11 +688,7 @@ Settled decisions from reviewing Kody's architecture and adapting what fits Pris
    - PR previews launch a Space *without* an agent and start its micro-app.
    - Temporary orchestrator dashboards and status views are just temporary projects with the same micro-app exposure definition.
    - `prism publish` is dropped and unified into this primitive.
-7. **Saved Scripts / Packages as First-Class Tools (v1):**
-   - **Storage & sync:** Pure Rocky (`saved_tools` table: `name`, monotonic `version`, `description`, `tags`, TS signature, declared `scopes`, compact TS `source` with no `node_modules` blobs, revision history for rollback). Syncs P2P over NetBird even when Gitea/the cluster is down.
-   - **Runtime & surface:** TypeScript on Bun, **SDK-only** (no `prism tools` CLI).
-   - **Discovery & invocation:** `prism.tools.search / info / save / run` is the core bridge (`run()` is the single execution, auth-gate, and audit boundary). `prism host` watches Rocky and materializes thin typed ES wrappers (`@prism/tools`) into each Space so agents get `import { myTool } from '@prism/tools'` with full TS typechecking.
-   - **Lifecycle:** Frictionless `prism.tools.save(...)` validates types/metadata, bumps the version in Rocky, and publishes immediately; safety is enforced at execution time by the single auth gate and credential proxy. Purely on-demand in v1.
+7. **Saved Tools was intentionally removed.** The owner controls Prism and adds shared capabilities by changing Prism directly.
 8. **Automation Layer.** A collection of background scripts with access to the Prism SDK that can also carry the same micro-app definition (e.g. to receive webhooks or render a status card). All automations are listed in Prism clients with their micro-app cards. Explicitly *"flexible, temporary Kubernetes"*: anything that needs long-term stability and reliability graduates to real Kubernetes.
 9. **Observability & Memory.**
    - **Unified Run Records + side-effect-safe retries** stored in ClickHouse (tracking outbound non-idempotent writes so a step that fails after a side effect never silently retries and double-sends).

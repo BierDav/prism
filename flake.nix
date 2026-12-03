@@ -33,8 +33,6 @@
           ./cli
           ./rocky-prism
           ./rocky-prism-ffi
-          ./sdk/package.json
-          ./sdk/src
           ./uniffi-bindgen
           ./worker
         ];
@@ -111,7 +109,6 @@
           # Rocky's SQLite (libsqlite3-sys) generates its bindings with bindgen.
           nativeBuildInputs = [
             pkgs.rustPlatform.bindgenHook
-            pkgs.bun
             pkgs.makeWrapper
           ];
           postInstall = ''

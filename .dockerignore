@@ -7,8 +7,4 @@
 !rocky-prism-ffi
 !uniffi-bindgen
 !worker
-!sdk
-sdk/*
-!sdk/package.json
-!sdk/src
 **/target
