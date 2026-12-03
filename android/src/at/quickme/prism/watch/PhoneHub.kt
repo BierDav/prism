@@ -400,6 +400,17 @@ object PhoneHub {
             var lastLines: List<AssistLine> = emptyList()
             try {
                 at.quickme.prism.PushService.inForeground(app) {
+                    if (resumeId == null) {
+                        when (val local = at.quickme.prism.assistant.LocalRouter(app).tryHandle(r.text)) {
+                            is at.quickme.prism.assistant.LocalRouteResult.Handled -> {
+                                lastLines = listOf(AssistLine("answer", local.text))
+                                send(app, node, AssistUpdate(r.id, lastLines, false))
+                                spoken.answer("local-${r.id}", local.text)
+                                return@inForeground
+                            }
+                            is at.quickme.prism.assistant.LocalRouteResult.Fallback -> Unit
+                        }
+                    }
                     val model = AgentProfile.model(app, AssistantProfile.get(app))
                     var agent = if (resumeId != null) {
                         PrismApi.call(app) { sendToAgent(resumeId, r.text, r.id) }

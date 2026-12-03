@@ -53,6 +53,19 @@ object ScreenContext {
         return "https://$t"
     }
 
+    private val DEICTIC_WORD = Regex("\\b(?:this|here|page|screen|chat|hier|bildschirm|seite)\\b", RegexOption.IGNORE_CASE)
+    private val DEICTIC_DIES = Regex("\\bdies\\p{L}*", RegexOption.IGNORE_CASE)
+
+    /**
+     * Whether [request] refers to what is currently on screen ("this", "here",
+     * "page", "screen", "chat", "dies*", "hier", "bildschirm", "seite").
+     * Used to gate `[Screen context]` injection so unrelated prompts stay lean.
+     */
+    fun isDeictic(request: String): Boolean {
+        if (request.isBlank()) return false
+        return DEICTIC_WORD.containsMatchIn(request) || DEICTIC_DIES.containsMatchIn(request)
+    }
+
     /** [u] for the model's context, one line: "Under the overlay the owner has Firefox open, showing https://…" */
     fun describe(u: Under): String = buildString {
         append("Under the overlay the owner has ").append(u.app.ifBlank { u.pkg }).append(" open")

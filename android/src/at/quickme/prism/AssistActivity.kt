@@ -1045,6 +1045,19 @@ private fun Assist(
                     sendError = "Unlock the phone to send."
                     return@launch
                 }
+                if (files.isEmpty() && request.isNotEmpty()) {
+                    when (val local = at.quickme.prism.assistant.LocalRouter(context.applicationContext, from = { context }).tryHandle(request)) {
+                        is at.quickme.prism.assistant.LocalRouteResult.Handled -> {
+                            if (spoken == null) {
+                                memory.clearDraft()
+                                text = ""
+                            }
+                            sendError = local.text
+                            return@launch
+                        }
+                        is at.quickme.prism.assistant.LocalRouteResult.Fallback -> Unit
+                    }
+                }
                 val agent = PrismApi.call(context) {
                     startAgent("do", payload.target, payload.text, payload.id, payload.model, payload.project)
                 }

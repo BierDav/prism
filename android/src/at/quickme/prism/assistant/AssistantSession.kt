@@ -214,8 +214,8 @@ class AssistantSession(
      */
     fun post(text: String): Turns.Sent = turns.post(
         Steering(text),
-        capture = { capture.capture() },
-        lookup = { PhoneIndex.found(app, text) },
+        capture = { null },
+        lookup = { null },
     )
 
     /**
@@ -224,13 +224,12 @@ class AssistantSession(
      * stands in for it.
      */
     private suspend fun send(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?) =
-        // Capture the screen at send time (not later when a tool asks); an action on a surface names nothing new.
         turns.send(
             Steering(text, attachments, shown),
             background,
             tap,
-            capture = { capture.capture() },
-            lookup = { if (shown == null) PhoneIndex.found(app, text) else null },
+            capture = { null },
+            lookup = { null },
         )
 
     private suspend fun runTurn(t: Turns.Turn) {
