@@ -214,6 +214,7 @@ import at.quickme.prism.shared.ProjectIcon
 import at.quickme.prism.shared.ProfileChoice
 import at.quickme.prism.assistant.AssistAttachment
 import at.quickme.prism.assistant.AssistHistory
+import at.quickme.prism.assistant.AssistantRouteSource
 import at.quickme.prism.assistant.AssistantSession
 import at.quickme.prism.assistant.AssistantTranscript
 import at.quickme.prism.assistant.ConversationStore
@@ -223,6 +224,8 @@ import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.Attached
 import at.quickme.prism.assistant.AttachmentReader
 import at.quickme.prism.assistant.Grants
+import at.quickme.prism.assistant.LocalRouteResult
+import at.quickme.prism.assistant.LocalRouter
 import at.quickme.prism.assistant.Browser
 import at.quickme.prism.assistant.PhoneScreenCapture
 import at.quickme.prism.assistant.Read
@@ -1046,8 +1049,10 @@ private fun Assist(
                     return@launch
                 }
                 if (files.isEmpty() && request.isNotEmpty()) {
-                    when (val local = at.quickme.prism.assistant.LocalRouter(context.applicationContext, from = { context }).tryHandle(request)) {
-                        is at.quickme.prism.assistant.LocalRouteResult.Handled -> {
+                    val source = if (fromBuds) AssistantRouteSource.BUDS else AssistantRouteSource.OVERLAY
+                    val router = LocalRouter(context.applicationContext, from = { context })
+                    when (val local = router.tryHandle(request, source)) {
+                        is LocalRouteResult.Handled -> {
                             if (spoken == null) {
                                 memory.clearDraft()
                                 text = ""
@@ -1055,7 +1060,7 @@ private fun Assist(
                             sendError = local.text
                             return@launch
                         }
-                        is at.quickme.prism.assistant.LocalRouteResult.Fallback -> Unit
+                        is LocalRouteResult.Fallback -> Unit
                     }
                 }
                 val agent = PrismApi.call(context) {

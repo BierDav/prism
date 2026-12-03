@@ -672,6 +672,14 @@ result as a JSON value encoded in a string. Either JSON field can be an
 empty string when the data is unavailable. Use an empty branch name when
 Call 2 was skipped, and include a reason for `t3_fallback`.
 
+The phone sends one row per completed local routing attempt in the background
+when telemetry credentials are configured. `device` identifies the phone that
+ran the router, including when a request came from the watch or earbuds.
+When both Call 2 branches run, the row lists their names separated by a comma,
+sums their token counts, reports the longer call's duration, and stores the
+results by branch. `total_ms` covers routing and local execution up to the
+handoff to T3 or the local response.
+
 Provision the table in ClickHouse before sending decisions.
 
 ```sql

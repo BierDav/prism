@@ -14,6 +14,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
 /** Typed local intent produced by the Jev router. */
@@ -85,6 +86,8 @@ data class JevAnswer(
 
 data class JevResponse(
     val answers: Map<String, JevAnswer>,
+    val inputTokens: Long = 0,
+    val outputTokens: Long = 0,
 ) {
     fun probability(id: String): Double? = answers[id]?.probability
     fun choice(id: String): String? = answers[id]?.choice
@@ -183,7 +186,11 @@ object JevProtocol {
             }
             else -> Unit
         }
-        return JevResponse(map)
+        val usage = root["usage"] as? JsonObject
+        fun tokens(key: String): Long = sequenceOf(usage?.get(key), root[key])
+            .mapNotNull { (it as? JsonPrimitive)?.longOrNull }
+            .firstOrNull { it in 0..UInt.MAX_VALUE.toLong() } ?: 0
+        return JevResponse(map, inputTokens = tokens("input_tokens"), outputTokens = tokens("output_tokens"))
     }
 
     private fun parseAnswerObject(id: String, obj: JsonObject): JevAnswer {

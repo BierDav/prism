@@ -114,6 +114,7 @@ primitives:
     name: Assistant routing telemetry
     summary: Records Android Assistant routing decisions and Jev timings and token counts in ClickHouse.
     code:
+      - android/src/at/quickme/prism/assistant/AssistantRouteTelemetry.kt
       - worker/src/assistant_routes.rs
     docs:
       - docs/worker.md

@@ -19,6 +19,9 @@ import at.quickme.prism.PrismApi
 import at.quickme.prism.PrismPush
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.AUTO
+import at.quickme.prism.assistant.AssistantRouteSource
+import at.quickme.prism.assistant.LocalRouteResult
+import at.quickme.prism.assistant.LocalRouter
 import at.quickme.prism.shared.ActivityItem
 import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.Approval
@@ -401,14 +404,14 @@ object PhoneHub {
             try {
                 at.quickme.prism.PushService.inForeground(app) {
                     if (resumeId == null) {
-                        when (val local = at.quickme.prism.assistant.LocalRouter(app).tryHandle(r.text)) {
-                            is at.quickme.prism.assistant.LocalRouteResult.Handled -> {
+                        when (val local = LocalRouter(app).tryHandle(r.text, AssistantRouteSource.WATCH)) {
+                            is LocalRouteResult.Handled -> {
                                 lastLines = listOf(AssistLine("answer", local.text))
                                 send(app, node, AssistUpdate(r.id, lastLines, false))
                                 spoken.answer("local-${r.id}", local.text)
                                 return@inForeground
                             }
-                            is at.quickme.prism.assistant.LocalRouteResult.Fallback -> Unit
+                            is LocalRouteResult.Fallback -> Unit
                         }
                     }
                     val model = AgentProfile.model(app, AssistantProfile.get(app))

@@ -37,23 +37,23 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 
-class LocalActionExecutor(
+internal class LocalActionExecutor(
     private val app: Context,
     private val from: () -> Context = { app },
     private val jev: JevClient = JevClient(app),
 ) {
     sealed class ActionResult {
-        data class Done(val text: String) : ActionResult()
-        data class Fallback(val reason: String) : ActionResult()
+        data class Done(val text: String, val disambiguation: Boolean = false) : ActionResult()
+        data class Fallback(val reason: String, val error: Boolean = false) : ActionResult()
     }
 
-    suspend fun execute(capability: LocalCapability, utterance: String): ActionResult = when (capability) {
+    suspend fun execute(capability: LocalCapability, utterance: String, record: (JevCall) -> Unit): ActionResult = when (capability) {
         LocalCapability.CALL -> executeCall(utterance)
         LocalCapability.MESSAGE -> executeMessage(utterance)
-        LocalCapability.SMARTHOME -> executeSmartHome(utterance)
+        LocalCapability.SMARTHOME -> executeSmartHome(utterance, record)
         LocalCapability.WEATHER -> executeWeather(utterance)
         LocalCapability.OPEN_APP -> executeOpenApp(utterance)
-        LocalCapability.DEVICE_SETTING -> executeDeviceSetting(utterance)
+        LocalCapability.DEVICE_SETTING -> executeDeviceSetting(utterance, record)
     }
 
     // -------------------------------------------------------------------------
@@ -67,20 +67,20 @@ class LocalActionExecutor(
         if (matched.isEmpty()) return ActionResult.Fallback("no_contact_matched")
         if (matched.size > 1) {
             val names = matched.take(5).joinToString(", ") { it.name }
-            return ActionResult.Done("Several contacts match: $names. Who should I call?")
+            return ActionResult.Done("Several contacts match: $names. Who should I call?", disambiguation = true)
         }
         val person = matched.single()
         val contacts = Contacts(app)
         val (name, number) = try {
             withContext(Dispatchers.IO) { contacts.resolve(person.name) }
         } catch (e: ToolArgumentException) {
-            return ActionResult.Done(e.message ?: "Which number for ${person.name}?")
+            return ActionResult.Done(e.message ?: "Which number for ${person.name}?", disambiguation = true)
         }
         val guard = TurnGuard.turn(null)
         try {
             guard.allow(app, Tools.CALL, mapOf("to" to number))
         } catch (e: ToolArgumentException) {
-            return ActionResult.Done(e.message ?: "Confirm calling $name.")
+            return ActionResult.Done(e.message ?: "Confirm calling $name.", disambiguation = true)
         }
         Grants.require(app, Manifest.permission.CALL_PHONE)
         withContext(Dispatchers.Main) {
@@ -92,7 +92,7 @@ class LocalActionExecutor(
     // -------------------------------------------------------------------------
     // Smart Home (is_smarthome > 0.7)
     // -------------------------------------------------------------------------
-    private suspend fun executeSmartHome(utterance: String): ActionResult {
+    private suspend fun executeSmartHome(utterance: String, record: (JevCall) -> Unit): ActionResult {
         val client = GoogleHome.ready(app, from())
         val things = GoogleHome.things(client)
         if (things.isEmpty()) return ActionResult.Fallback("no_smarthome_devices")
@@ -106,7 +106,7 @@ class LocalActionExecutor(
             (rooms + things.map { it.info.name }).distinct().take(24)
         } else emptyList()
 
-        val details = jev.classifySmartHome(utterance, candidates)
+        val details = jev.classifySmartHome(utterance, candidates, record)
         val action = details.choice("home_action")?.lowercase()
         val kind = details.choice("home_kind")?.lowercase()?.takeIf { it != "all" }
         val wholeHome = details.boolean("home_whole_home") == true || SmartHome.wholeHome(utterance)
@@ -205,8 +205,8 @@ class LocalActionExecutor(
     // -------------------------------------------------------------------------
     // Device Setting (is_device_setting > 0.7)
     // -------------------------------------------------------------------------
-    private suspend fun executeDeviceSetting(utterance: String): ActionResult {
-        val details = jev.classifyDeviceSetting(utterance)
+    private suspend fun executeDeviceSetting(utterance: String, record: (JevCall) -> Unit): ActionResult {
+        val details = jev.classifyDeviceSetting(utterance, record)
         val kind = details.choice("setting_kind")?.lowercase()
             ?: return ActionResult.Fallback("unknown_setting_kind")
         val on = details.boolean("setting_on") ?: true
