@@ -74,6 +74,17 @@ primitives:
       - docs/quickme.md
     adrs: []
 
+  - id: run-records
+    group: runtime
+    name: Unified run records
+    summary: Tracks non-idempotent external writes to guard retries and records run outcomes in ClickHouse.
+    code:
+      - worker/src/run_records.rs
+    docs:
+      - docs/worker.md
+      - docs/proposals/agent-platform.md
+    adrs: []
+
   - id: rocky-prism
     group: sync
     name: Rocky Prism core
