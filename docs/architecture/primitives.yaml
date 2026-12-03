@@ -131,6 +131,7 @@ primitives:
       - worker/src/spaces.rs
     docs:
       - docs/spaces.md
+      - docs/proposals/lobby-and-scheduler.md
     adrs: []
 
   - id: micro-apps
