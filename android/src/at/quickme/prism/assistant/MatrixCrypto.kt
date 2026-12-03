@@ -95,11 +95,13 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
             activePairing = this
             scope.launch(Dispatchers.IO) {
                 try {
+                    Log.i("MatrixCrypto", "device pairing: opening client")
                     val c = openClient()
                     if (closed) return@launch
                     client = c
-                    c.syncOnceV2(SyncSettingsV2(timeoutMs = 0uL))
+                    Log.i("MatrixCrypto", "device pairing: waiting for E2EE init")
                     c.encryption().use { it.waitForE2eeInitializationTasks() }
+                    Log.i("MatrixCrypto", "device pairing: starting syncV2")
                     val handle = c.syncV2(
                         SyncSettingsV2(timeoutMs = 30_000uL),
                         object : SyncListenerV2 {
@@ -215,6 +217,7 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                             delay(500)
                         }
                     }
+                    Log.i("MatrixCrypto", "device pairing: requesting device verification")
                     _state.compareAndSet(PairingState.Starting, PairingState.WaitingForDevice)
                     ctrl.requestDeviceVerification()
                 } catch (e: CancellationException) {
@@ -291,7 +294,6 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
         DevicePairing(scope, cleanupScope).also { it.start() }
 
     suspend fun status(): EncryptionStatus = withClient { client ->
-        client.syncOnceV2(SyncSettingsV2(timeoutMs = 0uL))
         client.encryption().use { encryption ->
             encryption.waitForE2eeInitializationTasks()
             EncryptionStatus(
