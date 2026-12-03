@@ -1288,7 +1288,9 @@ impl HostWork {
         }
         if self.t3.mcp_token.is_some() {
             let listing = crate::threads::list_active_on(&r.hub, &self.machine).await;
-            crate::leader::scan_threads(&self.client, &r.hub, &r.pusher, &listing, now).await;
+            let sessions: Vec<_> = self.client_session().into_iter().collect();
+            crate::leader::scan_threads(&self.client, &r.hub, &r.pusher, &listing, &sessions, now)
+                .await;
             if let Err(err) = self
                 .agent_watch
                 .scan(&self.client, &r.hub, now, |a| {

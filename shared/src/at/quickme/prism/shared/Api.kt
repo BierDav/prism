@@ -901,6 +901,78 @@ data class PlacementMove(
 )
 
 /** Links into T3 Code (docs/prism-api.md, "Open the thread"). */
+/** GET /v1/threads. */
+@Serializable
+data class RunningThreadList(val threads: List<RunningThread> = emptyList())
+
+/**
+ * A top-level T3 thread running on a dev host (the owner's, or one an agent
+ * started as a thread of its own; never a subagent or delegated work), as the
+ * scans last saw it: up to 30 seconds behind T3.
+ */
+@Serializable
+data class RunningThread(
+    /** The T3 thread's ID. */
+    val id: String,
+    /** The T3 environment it lives in; with [id] it opens the thread ([T3Links]). */
+    val environmentId: String = "",
+    /** The machine that runs it. */
+    val host: String = "",
+    /** Its project as `GET /v1/projects` names it, and the project's name; empty: none. */
+    val projectId: String = "",
+    val project: String = "",
+    /** The icon chosen for the project in T3; null: none chosen. */
+    val projectIcon: ProjectIcon? = null,
+    /**
+     * The revision of the project's favicon (the picture T3 shows when no
+     * icon is chosen), loaded with [PrismClient.projectFavicon]; empty: none.
+     */
+    val projectFavicon: String = "",
+    val title: String = "",
+    /** T3's status: `preparing`, `queued`, `starting`, `running` or `waiting` (asks the owner). */
+    val status: String = "",
+    /** The thread's ID when Prism started it (`GET /v1/agents/{id}`), else empty. */
+    val agentId: String = "",
+    val createdAt: Long = 0,
+    val updatedAt: Long = 0,
+) {
+    /** It waits for the owner: a question or an approval. */
+    val waiting: Boolean get() = status == "waiting"
+
+    /** What the list shows for it: its title, else its project, else "T3 thread". */
+    val label: String get() = title.trim().ifEmpty { project.trim().ifEmpty { "T3 thread" } }
+
+    /** The icon T3 shows for its project, if it has a project. */
+    val projectLook: ProjectLook? get() =
+        if (projectId.isEmpty()) null else ProjectLook(projectId, project, projectIcon, projectFavicon)
+}
+
+/**
+ * How T3 draws a project, in its order: the icon chosen in T3 ([icon]),
+ * else the favicon of its workspace ([favicon], a revision to load with
+ * [PrismClient.projectFavicon]), else its name's monogram. A thread without
+ * a project has none; the apps draw their own icon for it.
+ */
+data class ProjectLook(val projectId: String, val name: String, val icon: ProjectIcon?, val favicon: String) {
+    /** T3 draws a picture: the favicon, unless an icon is chosen. */
+    val usesFavicon: Boolean get() = icon == null && favicon.isNotEmpty()
+}
+
+/** GET /v1/projects/{id}/favicon: the picture T3 shows for a project, as T3 served it. */
+@Serializable
+data class ProjectFavicon(
+    val projectId: String,
+    /** T3's revision of the file; a cache of the picture is good while it stays. */
+    val revision: String = "",
+    /** `image/png`, `image/svg+xml`, `image/x-icon`, … */
+    val mime: String = "",
+    /** The file, base64. */
+    val data: String = "",
+) {
+    @OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
+    fun bytes(): ByteArray = kotlin.io.encoding.Base64.decode(data)
+}
+
 object T3Links {
     /** `t3code://threads/<environment>/<thread>`, each part percent-encoded; null without both. */
     fun app(environmentId: String, threadId: String): String? =

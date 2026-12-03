@@ -251,6 +251,39 @@ impl T3Rpc {
             .map_err(|e| format!("T3 client GET {path} decode {} bytes: {e}", body.len()))
     }
 
+    /// A file T3 serves (a signed `/api/assets/…` URL): its media type and its
+    /// bytes, or None when it is larger than `max` bytes.
+    pub async fn get_bytes(
+        &self,
+        path: &str,
+        max: usize,
+    ) -> Result<(String, Option<Vec<u8>>), String> {
+        let resp = self
+            .http
+            .get(format!("{}{path}", self.origin))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|e| format!("T3 client GET {path} failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("T3 client GET {path}: HTTP {}", resp.status()));
+        }
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.split(';').next().unwrap_or("").trim().to_string())
+            .unwrap_or_default();
+        if resp.content_length().is_some_and(|n| n > max as u64) {
+            return Ok((mime, None));
+        }
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("T3 client GET {path} read body: {e}"))?;
+        Ok((mime, (body.len() <= max).then(|| body.to_vec())))
+    }
+
     pub async fn call(&self, method: &str, payload: Value) -> Result<Value, String> {
         let ws_url = if let Some(rest) = self.origin.strip_prefix("https://") {
             format!("wss://{rest}/ws?orchestrationProtocol=2")
