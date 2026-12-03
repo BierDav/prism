@@ -85,7 +85,7 @@ Body:
 | `wifi` | the phone is on a Wi-Fi network (wireless debugging needs one) |
 | `netbird` | an interface has a NetBird address (100.64.0.0/10); `null` if unknown |
 | `adb_wifi` | `Settings.Global adb_wifi_enabled`; `null` if Prism may not read it |
-| `adb_port` | with `down` and `pair`: wireless debugging's TLS port, from `service.adb.tls.port` if readable, else from mDNS (`_adb-tls-connect._tcp`, this phone's own addresses only, as Shizuku's manager finds it); `null` if unknown (the cluster then scans), and always with `up` |
+| `adb_port` | with `down` and `pair`: wireless debugging's TLS port, from `service.adb.tls.port` if readable, else from mDNS (`_adb-tls-connect._tcp`, this phone's own addresses only, as Shizuku's manager finds it); on the watch from loopback instead (`AdbdPort.kt`: the port that answers adb's CNXN with STLS), since the Pixel Watch app runs a watch's mDNS on the phone, where Android 17 opens its device picker for it; `null` if unknown (the cluster then scans), and always with `up` |
 | `adb_tcp` | `5555` when `service.adb.tcp.port` reads 5555 (through the server when it runs, else SystemProperties or getprop if an app may read it), else `null` |
 | `app_version` | Prism's version code |
 | `time` | Unix seconds |
