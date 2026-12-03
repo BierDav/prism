@@ -1,0 +1,67 @@
+## Intent
+
+<!-- Overarching goal of this change — what it is for, not how it works. -->
+
+**Door:** `two-way` | `one-way`
+<!--
+`two-way`: cheap to reverse — ship and change if wrong.
+`one-way`: expensive to undo (stored Rocky shapes, public contracts, deleted user data) — spend the review here.
+-->
+
+**Cleanup:** `none` | `needed` | `done`
+<!--
+`none`: no leftover old lane.
+`needed`: migration left something to delete later — fill What to delete below.
+`done`: leftovers already removed in this PR.
+-->
+
+**What to delete:** <!-- only when Cleanup is `needed` -->
+
+## Why
+
+<!-- Why this change is needed. -->
+
+## Summary
+
+<!-- What changed. Short bullets are fine. -->
+
+## Featured screenshot(s)
+
+<!--
+Only if there are relevant and interesting UI changes.
+Add a one-line caption under each image. No secrets visible.
+-->
+
+## Referenced issues and PRs
+
+<!--
+Use a GitHub closing keyword (Fixes / Closes / Resolves #1234) when this PR
+actually fixes an issue so merge auto-closes it. A bare #1234 mention does not
+close issues. For related work that this PR does not fully fix, use a
+non-closing reference (Related to #1234, or a plain link). Never write
+"does not close #N" — GitHub still treats the substring "close #N" as a
+closing keyword.
+-->
+
+## Testing
+
+<!-- What you ran or verified (unit tests, check scripts, live host/device verification).
+     Reviewers: scrutinize test-expectation/assertion changes made in the same
+     PR as the code they test; push back when an assertion was rewritten to
+     match a behavior change without justification. -->
+
+### New tests
+
+No new tests needed.
+
+<!-- Or, for each new long-lived test: the behavior it protects and why existing
+     tests do not cover it. -->
+
+### Variants checked
+
+<!-- Security fixes only; delete otherwise. Where else the same pattern could
+     live and what you found. -->
+
+## System changes
+
+<!-- Optional for non-trivial work: primitives touched (see docs/architecture/primitives.yaml) and risk (composes / extends / adds). -->

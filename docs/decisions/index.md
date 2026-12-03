@@ -1,0 +1,7 @@
+# Architecture Decision Records (ADRs)
+
+Durable decisions that shape Prism's primitives. When adding or superseding an ADR, update this index and [docs/architecture/primitives.yaml](../architecture/primitives.yaml) in the same PR.
+
+| ADR | Title | Status | Date |
+| --- | --- | --- | --- |
+| [0001](0001-vendor-agnostic-platform.md) | Vendor-agnostic platform core | accepted | 2026-12-03 |
