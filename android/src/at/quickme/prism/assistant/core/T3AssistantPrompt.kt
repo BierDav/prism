@@ -38,7 +38,9 @@ object T3AssistantPrompt {
         val trimmed = request.trim()
         if (trimmed.isNotEmpty()) parts.add(trimmed)
         val screen = screenContext.trim()
-        if (screen.isNotEmpty()) {
+        val includeScreen = screen.isNotEmpty() &&
+            (ScreenContext.isDeictic(trimmed) || attachments.any { it.screenshot })
+        if (includeScreen) {
             parts.add("[Screen context]\n$screen")
         }
         if (attachments.isNotEmpty()) {

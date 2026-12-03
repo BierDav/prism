@@ -1,0 +1,353 @@
+// Deterministic local action executor for the Jev fast local assistant router.
+// Handles Call, Smart Home, Weather, Open App, Device Setting, and Messaging
+// without creating a T3 thread or running a full agent loop.
+
+package at.quickme.prism.assistant
+
+import android.Manifest
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.net.Uri
+import at.quickme.prism.Settings
+import at.quickme.prism.assistant.core.JevProtocol
+import at.quickme.prism.assistant.core.LocalCapability
+import at.quickme.prism.assistant.core.Lookup
+import at.quickme.prism.assistant.core.Matrix
+import at.quickme.prism.assistant.core.SmartHome
+import at.quickme.prism.assistant.core.ToolArgumentException
+import at.quickme.prism.assistant.core.Tools
+import at.quickme.prism.assistant.core.Weather
+import at.quickme.prism.assistant.core.WeatherDay
+import at.quickme.prism.shell.Shell
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
+
+class LocalActionExecutor(
+    private val app: Context,
+    private val from: () -> Context = { app },
+    private val jev: JevClient = JevClient(app),
+) {
+    sealed class ActionResult {
+        data class Done(val text: String) : ActionResult()
+        data class Fallback(val reason: String) : ActionResult()
+    }
+
+    suspend fun execute(capability: LocalCapability, utterance: String): ActionResult = when (capability) {
+        LocalCapability.CALL -> executeCall(utterance)
+        LocalCapability.MESSAGE -> executeMessage(utterance)
+        LocalCapability.SMARTHOME -> executeSmartHome(utterance)
+        LocalCapability.WEATHER -> executeWeather(utterance)
+        LocalCapability.OPEN_APP -> executeOpenApp(utterance)
+        LocalCapability.DEVICE_SETTING -> executeDeviceSetting(utterance)
+    }
+
+    // -------------------------------------------------------------------------
+    // Call (is_call > 0.7)
+    // -------------------------------------------------------------------------
+    private suspend fun executeCall(utterance: String): ActionResult {
+        val people = withContext(Dispatchers.IO) {
+            PhoneIndex.people(app).ifEmpty { PhoneIndex.peopleNow(app) }
+        }
+        val matched = Lookup.people(utterance, people)
+        if (matched.isEmpty()) return ActionResult.Fallback("no_contact_matched")
+        if (matched.size > 1) {
+            val names = matched.take(5).joinToString(", ") { it.name }
+            return ActionResult.Done("Several contacts match: $names. Who should I call?")
+        }
+        val person = matched.single()
+        val contacts = Contacts(app)
+        val (name, number) = try {
+            withContext(Dispatchers.IO) { contacts.resolve(person.name) }
+        } catch (e: ToolArgumentException) {
+            return ActionResult.Done(e.message ?: "Which number for ${person.name}?")
+        }
+        val guard = TurnGuard.turn(null)
+        try {
+            guard.allow(app, Tools.CALL, mapOf("to" to number))
+        } catch (e: ToolArgumentException) {
+            return ActionResult.Done(e.message ?: "Confirm calling $name.")
+        }
+        Grants.require(app, Manifest.permission.CALL_PHONE)
+        withContext(Dispatchers.Main) {
+            app.launch(Intent(Intent.ACTION_CALL, Uri.fromParts("tel", number, null)))
+        }
+        return ActionResult.Done("Calling $name ($number).")
+    }
+
+    // -------------------------------------------------------------------------
+    // Smart Home (is_smarthome > 0.7)
+    // -------------------------------------------------------------------------
+    private suspend fun executeSmartHome(utterance: String): ActionResult {
+        val client = GoogleHome.ready(app, from())
+        val things = GoogleHome.things(client)
+        if (things.isEmpty()) return ActionResult.Fallback("no_smarthome_devices")
+
+        val rooms = things.map { it.info.room }.filter { it.isNotEmpty() }.distinct()
+        val localDevices = SmartHome.find(utterance, things.map { it.info })
+        val localRoom = SmartHome.room(utterance, rooms)
+        val localMiss = localDevices.isEmpty() && localRoom == null && !SmartHome.wholeHome(utterance)
+
+        val candidates = if (localMiss) {
+            (rooms + things.map { it.info.name }).distinct().take(24)
+        } else emptyList()
+
+        val details = jev.classifySmartHome(utterance, candidates)
+        val action = details.choice("home_action")?.lowercase()
+        val kind = details.choice("home_kind")?.lowercase()?.takeIf { it != "all" }
+        val wholeHome = details.boolean("home_whole_home") == true || SmartHome.wholeHome(utterance)
+        val jevTarget = details.choice("home_target")
+
+        val change = when (action) {
+            "on" -> GoogleHome.Change(on = true)
+            "off" -> GoogleHome.Change(on = false)
+            "dim" -> GoogleHome.Change(on = true, brightness = 30)
+            "brighten" -> GoogleHome.Change(on = true, brightness = 100)
+            else -> return ActionResult.Fallback("unsupported_home_action:$action")
+        }
+
+        fun ofKind(list: List<GoogleHome.Thing>, k: String?) =
+            if (k == null || k == "all") list else list.filter { SmartHome.group(it.info.kind) == k }
+
+        val targetThings = when {
+            wholeHome -> ofKind(things, kind)
+            localDevices.isNotEmpty() -> {
+                val found = things.filter { t -> localDevices.any { it.id == t.info.id } }
+                ofKind(found, kind).ifEmpty { found }
+            }
+            localRoom != null -> ofKind(things.filter { it.info.room == localRoom }, kind)
+            !jevTarget.isNullOrBlank() -> {
+                val byRoom = things.filter { it.info.room.equals(jevTarget, ignoreCase = true) }
+                if (byRoom.isNotEmpty()) ofKind(byRoom, kind)
+                else things.filter { it.info.name.equals(jevTarget, ignoreCase = true) }
+            }
+            else -> emptyList()
+        }.filter { it.online && GoogleHome.can(it, change) }
+
+        if (targetThings.isEmpty()) return ActionResult.Fallback("no_matching_smarthome_targets")
+
+        coroutineScope {
+            targetThings.map { t -> async { GoogleHome.apply(t, change) } }.awaitAll()
+        }
+        val names = targetThings.joinToString(", ") { it.info.name }
+        val verb = when (action) {
+            "on" -> "Turned on"
+            "off" -> "Turned off"
+            "dim" -> "Dimmed"
+            else -> "Brightened"
+        }
+        return ActionResult.Done("$verb $names.")
+    }
+
+    // -------------------------------------------------------------------------
+    // Weather (is_weather > 0.7)
+    // -------------------------------------------------------------------------
+    private suspend fun executeWeather(utterance: String): ActionResult {
+        val day = JevProtocol.parseWeatherDay(utterance)
+        val loc = currentLocation(app) ?: return ActionResult.Fallback("no_location")
+        val card = WeatherService.at(loc.latitude, loc.longitude, "Here")
+        val text = when (day) {
+            WeatherDay.NOW -> "${card.place}: ${Weather.deg(card.temperature)}, ${Weather.condition(card.code).lowercase()}."
+            WeatherDay.TODAY -> Weather.summary(card)
+            WeatherDay.TOMORROW -> {
+                val d = card.days.getOrNull(1)
+                if (d != null) "Tomorrow in ${card.place}: ${Weather.deg(d.low)}–${Weather.deg(d.high)}, ${Weather.condition(d.code).lowercase()}."
+                else Weather.summary(card)
+            }
+            WeatherDay.WEEK -> {
+                val upcoming = card.days.joinToString(", ") { d ->
+                    "${d.day} ${Weather.deg(d.low)}–${Weather.deg(d.high)} ${Weather.condition(d.code).lowercase()}"
+                }
+                "${card.place}: $upcoming."
+            }
+        }
+        return ActionResult.Done(text)
+    }
+
+    // -------------------------------------------------------------------------
+    // Open App (is_open_app > 0.7)
+    // -------------------------------------------------------------------------
+    private suspend fun executeOpenApp(utterance: String): ActionResult {
+        val apps = withContext(Dispatchers.IO) {
+            val pm = app.packageManager
+            pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                .map { it.loadLabel(pm).toString() to it.activityInfo.packageName }
+                .distinctBy { it.second }
+        }
+        val low = utterance.lowercase()
+        val words = Lookup.words(utterance).toSet()
+        val pick = apps.filter { (label, _) ->
+            val l = label.lowercase()
+            l.length >= 2 && (l in low || Lookup.words(l).let { lw -> lw.isNotEmpty() && lw.all { it in words } })
+        }.maxByOrNull { it.first.length }
+            ?: return ActionResult.Fallback("no_app_matched")
+
+        val intent = app.packageManager.getLaunchIntentForPackage(pick.second)
+            ?: return ActionResult.Fallback("app_not_launchable")
+        withContext(Dispatchers.Main) { app.launch(intent) }
+        return ActionResult.Done("Opened ${pick.first}.")
+    }
+
+    // -------------------------------------------------------------------------
+    // Device Setting (is_device_setting > 0.7)
+    // -------------------------------------------------------------------------
+    private suspend fun executeDeviceSetting(utterance: String): ActionResult {
+        val details = jev.classifyDeviceSetting(utterance)
+        val kind = details.choice("setting_kind")?.lowercase()
+            ?: return ActionResult.Fallback("unknown_setting_kind")
+        val on = details.boolean("setting_on") ?: true
+
+        return when (kind) {
+            "flashlight" -> {
+                val cameras = app.getSystemService(CameraManager::class.java)
+                val id = cameras.cameraIdList.firstOrNull {
+                    val ch = cameras.getCameraCharacteristics(it)
+                    ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
+                        ch.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+                } ?: return ActionResult.Fallback("no_flashlight")
+                cameras.setTorchMode(id, on)
+                ActionResult.Done("Flashlight ${if (on) "on" else "off"}.")
+            }
+            "dnd" -> {
+                val nm = app.getSystemService(NotificationManager::class.java)
+                if (Shell.available()) {
+                    val r = withContext(Dispatchers.IO) {
+                        Shell.run(10_000, "cmd", "notification", "set_dnd", if (on) "priority" else "off")
+                    }
+                    if (r.ok()) return ActionResult.Done("Do Not Disturb is ${if (on) "on" else "off"}.")
+                }
+                if (nm.isNotificationPolicyAccessGranted && android.os.Build.VERSION.SDK_INT < 35) {
+                    nm.setInterruptionFilter(
+                        if (on) NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                        else NotificationManager.INTERRUPTION_FILTER_ALL,
+                    )
+                    ActionResult.Done("Do Not Disturb is ${if (on) "on" else "off"}.")
+                } else {
+                    ActionResult.Fallback("dnd_not_permitted")
+                }
+            }
+            "volume_up", "volume_down", "mute", "unmute" -> {
+                val audio = app.getSystemService(AudioManager::class.java)
+                val direction = when (kind) {
+                    "volume_up" -> AudioManager.ADJUST_RAISE
+                    "volume_down" -> AudioManager.ADJUST_LOWER
+                    "mute" -> AudioManager.ADJUST_MUTE
+                    else -> AudioManager.ADJUST_UNMUTE
+                }
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+                val label = when (kind) {
+                    "volume_up" -> "Volume up."
+                    "volume_down" -> "Volume down."
+                    "mute" -> "Muted."
+                    else -> "Unmuted."
+                }
+                ActionResult.Done(label)
+            }
+            else -> ActionResult.Fallback("unsupported_setting:$kind")
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Messaging (is_message > 0.7)
+    // 1. Resolve 1..N recipients locally via Lookup.people() + Lookup.chats() / Lookup.rooms()
+    // 2. Fetch last 8 messages per target roomId in parallel via MatrixClient.messages(roomId, limit = 8)
+    // 3. Make ONE fast, tool-less completion call returning [{"roomId": "!...", "body": "..."}]
+    // 4. Send in parallel via MatrixClient.send(roomId, body)
+    // -------------------------------------------------------------------------
+    private suspend fun executeMessage(utterance: String): ActionResult {
+        val apiKey = Settings.assistantApiKey(app)
+        if (apiKey.isBlank()) return ActionResult.Fallback("no_assistant_api_key")
+        val matrix = PhoneIndex.matrixClient(app)
+        if (!matrix.configured) return ActionResult.Fallback("matrix_not_configured")
+
+        val people = withContext(Dispatchers.IO) { PhoneIndex.people(app) }
+        val rooms = withContext(Dispatchers.IO) { PhoneIndex.rooms(app).orEmpty() }
+        if (rooms.isEmpty()) return ActionResult.Fallback("no_cached_rooms")
+
+        val matchedPeople = Lookup.people(utterance, people)
+        val personRooms = matchedPeople.mapNotNull { p -> Lookup.chats(p, rooms).firstOrNull() }
+        val seenIds = personRooms.map { it.id }.toSet()
+        val extraRooms = Lookup.rooms(utterance, rooms, skip = seenIds)
+        val targetRooms = (personRooms + extraRooms).distinctBy { it.id }.take(5)
+        if (targetRooms.isEmpty()) return ActionResult.Fallback("no_message_recipient")
+
+        val me = runCatching { matrix.me() }.getOrDefault("")
+        val contexts: List<Pair<Matrix.Room, List<Matrix.Message>>> = coroutineScope {
+            targetRooms.map { room ->
+                async {
+                    val history = runCatching { matrix.messages(room.id, limit = 8) }.getOrDefault(emptyList())
+                    room to history
+                }
+            }.awaitAll()
+        }
+
+        val prompt = buildString {
+            append("User request: ").append(utterance).append("\n\n")
+            append("Candidate rooms and recent messages:\n")
+            for ((room, msgs) in contexts) {
+                append("- roomId: ").append(room.id).append(" | name: ").append(room.name).append("\n")
+                for (m in msgs) {
+                    val who = if (m.sender == me) "Me" else m.senderName
+                    append("  ").append(who).append(": ").append(m.text).append("\n")
+                }
+            }
+            append("\nReturn ONLY a JSON array of messages to send: [{\"roomId\": \"!...\", \"body\": \"...\"}]. Match the user's language and tone.")
+        }
+
+        val model = Settings.dictationModel(app)
+        val url = Settings.assistantUrl(app).trimEnd('/') + "/v1/chat/completions"
+        val reqBody = buildJsonObject {
+            put("model", model)
+            put("temperature", 0.2)
+            put("messages", buildJsonArray {
+                add(buildJsonObject {
+                    put("role", "user")
+                    put("content", prompt)
+                })
+            })
+        }.toString()
+
+        val rawResp = Http.request(
+            "POST",
+            url,
+            reqBody,
+            mapOf("Authorization" to "Bearer $apiKey"),
+        )
+        val content = extractCompletionContent(rawResp)
+            ?: return ActionResult.Fallback("empty_completion")
+        val planned = JevProtocol.parsePlannedMessages(content)
+            .filter { p -> targetRooms.any { it.id == p.roomId } }
+        if (planned.isEmpty()) return ActionResult.Fallback("no_planned_messages")
+
+        val roomNames = targetRooms.associate { it.id to it.name }
+        coroutineScope {
+            planned.map { msg -> async { matrix.send(msg.roomId, msg.body) } }.awaitAll()
+        }
+        val summary = planned.joinToString("\n") { msg ->
+            "Sent to ${roomNames[msg.roomId] ?: msg.roomId}: \"${msg.body}\""
+        }
+        return ActionResult.Done(summary)
+    }
+
+    private fun extractCompletionContent(raw: String): String? = runCatching {
+        val root = Json.parseToJsonElement(raw) as? JsonObject ?: return null
+        val choices = root["choices"] as? JsonArray ?: return null
+        val first = choices.firstOrNull() as? JsonObject ?: return null
+        val message = first["message"] as? JsonObject ?: return null
+        (message["content"] as? JsonPrimitive)?.contentOrNull
+    }.getOrNull()
+}
