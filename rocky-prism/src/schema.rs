@@ -11,11 +11,12 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// the agents' shared memory (rocky-prism/src/memories.rs). Version 8 added
 /// `saved_tools` and `saved_tool_revisions`. Version 9 added `automations`,
 /// background Bun/TS scripts with optional micro-app cards. Version 10
-/// adds `spaces` for isolated worktrees. All are
+/// added `spaces` for isolated worktrees. Version 11 adds `micro_apps`
+/// and `micro_app_spaces` for registrations and wake requests. All are
 /// additive changes, which the first issuer opening with them publishes as a
 /// `continue` seal and every other replica follows (docs/worker.md,
 /// "Schema changes").
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -968,6 +969,22 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 )
                 .column(Column::new("created_at", Affinity::Integer).required())
                 .column(Column::new("updated_at", Affinity::Integer).required()),
+        )
+        .table(
+            Table::replayed("micro_apps")
+                .column(Column::new("name", Affinity::Text).required())
+                .column(Column::new("machine", Affinity::Text).required())
+                // A whole registration or an empty tombstone.
+                .column(Column::new("config", Affinity::Text).required())
+                .column(Column::new("revision", Affinity::Integer).required()),
+        )
+        .table(
+            Table::replayed("micro_app_spaces")
+                .column(Column::new("machine", Affinity::Text).required())
+                .column(Column::new("space_id", Affinity::Text).required())
+                .column(Column::new("revision", Affinity::Integer).required())
+                .column(Column::new("suspended", Affinity::Integer).required())
+                .column(Column::new("wake_requested", Affinity::Integer).required()),
         )
         .build()
         .map_err(|err| PrismError::Storage(err.to_string()))

@@ -134,6 +134,7 @@ pub struct PrismClient {
     /// Serialises this process's memory writes (memories.rs), so the version
     /// a write checks is still the current one when it writes.
     pub(crate) memories_lock: tokio::sync::Mutex<()>,
+    pub(crate) micro_apps_lock: tokio::sync::Mutex<()>,
     /// What this process's probes of the hosts' `/health` found
     /// ([`crate::hosts::HostLiveness`]): kept in memory only, since every
     /// replicated write costs every replica, phones included.
@@ -277,6 +278,7 @@ impl PrismClient {
             assistant_lock: tokio::sync::Mutex::new(()),
             publications_lock: tokio::sync::Mutex::new(()),
             memories_lock: tokio::sync::Mutex::new(()),
+            micro_apps_lock: tokio::sync::Mutex::new(()),
             liveness: std::sync::Mutex::default(),
             launching: std::sync::Mutex::default(),
         }
