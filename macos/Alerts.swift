@@ -165,6 +165,11 @@ final class PrismStore: ObservableObject {
     /// Subscriptions with an action on the way.
     @Published private(set) var subscriptionBusy: Set<String> = []
     @Published var subscriptionActionError: String?
+    /// Background automations and exposed micro-apps from the local replica.
+    @Published private(set) var automations: [Automation] = []
+    @Published private(set) var microApps: [MicroApp] = []
+    @Published private(set) var automationBusy: Set<String> = []
+    @Published var automationActionError: String?
     /// A `ring` notification repeats its sound until clicked or the popout opens.
     @Published private(set) var ringing = false
     private var ringTimer: Timer?
@@ -329,6 +334,7 @@ final class PrismStore: ObservableObject {
     private static let shownTables = [
         "alerts", "alert_actions", "agents", "approvals", "machines", "settings", "hosts",
         "subscriptions", "subscription_state", "subscription_events", "publications",
+        "automations", "micro_apps", "micro_app_spaces",
     ]
 
     private func log(_ text: String) {
@@ -404,6 +410,33 @@ final class PrismStore: ObservableObject {
             }
             // Apart: a replica without them yet keeps the alerts.
             await loadSubscriptions(client)
+            await loadAutomationsAndApps()
+        }
+    }
+
+    private func loadAutomationsAndApps() async {
+        guard let replica else { return }
+        if let freshAutomations = try? await replica.listAutomations() {
+            automations = freshAutomations
+        }
+        if let freshApps = try? await replica.listMicroApps() {
+            microApps = freshApps
+        }
+    }
+
+    /// Enables or disables a background automation in the local replica.
+    func setAutomationEnabled(_ automation: Automation, _ enabled: Bool) {
+        guard let replica, !automationBusy.contains(automation.id) else { return }
+        automationBusy.insert(automation.id)
+        automationActionError = nil
+        Task {
+            defer { automationBusy.remove(automation.id) }
+            do {
+                let updated = try await replica.setAutomationEnabled(id: automation.id, enabled: enabled)
+                automations = automations.map { $0.id == updated.id ? updated : $0 }
+            } catch {
+                automationActionError = error.localizedDescription
+            }
         }
     }
 

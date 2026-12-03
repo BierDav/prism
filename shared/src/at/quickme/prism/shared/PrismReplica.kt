@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -110,6 +111,21 @@ class PrismReplica private constructor(private val replica: Replica, private val
 
     @Throws(Exception::class)
     suspend fun placement(): Placement = json.decodeFromString(Placement.serializer(), replica.placement(clusterMachine))
+
+    /** Lists all automations with their micro-app card metadata. */
+    @Throws(Exception::class)
+    suspend fun listAutomations(): List<Automation> =
+        json.decodeFromString(ListSerializer(Automation.serializer()), replica.listAutomations())
+
+    /** Enables or disables an automation by [id], returning the updated automation. */
+    @Throws(Exception::class)
+    suspend fun setAutomationEnabled(id: String, enabled: Boolean): Automation =
+        json.decodeFromString(Automation.serializer(), replica.setAutomationEnabled(id, enabled))
+
+    /** Lists all registered micro-apps with their card metadata and Space state. */
+    @Throws(Exception::class)
+    suspend fun listMicroApps(): List<MicroApp> =
+        json.decodeFromString(ListSerializer(MicroApp.serializer()), replica.listMicroApps())
 
     /** Creates or replaces a profile; entries are stored in order. */
     @Throws(Exception::class)

@@ -67,6 +67,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import at.quickme.prism.core.Schedule
+import at.quickme.prism.shared.Automation
+import at.quickme.prism.shared.MicroApp
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.Subscription
@@ -97,6 +99,10 @@ class SubscriptionsState {
     /** The subscription an action runs on, until it is done. */
     var busy by mutableStateOf<String?>(null)
 
+    var automations by mutableStateOf<List<Automation>>(emptyList())
+    var microApps by mutableStateOf<List<MicroApp>>(emptyList())
+    var automationBusy by mutableStateOf<String?>(null)
+
     /** Active subscriptions whose last run failed: the tab's badge. */
     fun failingCount() = list?.subscriptions?.count { it.enabled && it.failing } ?: 0
 
@@ -110,6 +116,25 @@ class SubscriptionsState {
             error = e.message
         } finally {
             loading = false
+        }
+        runCatching {
+            val replica = PrismApi.replica(c) ?: return@runCatching
+            automations = replica.listAutomations()
+            microApps = replica.listMicroApps()
+        }
+    }
+
+    suspend fun setAutomationEnabled(c: Context, a: Automation, on: Boolean, show: (String) -> Unit) {
+        if (automationBusy != null) return
+        automationBusy = a.id
+        try {
+            val replica = PrismApi.replica(c) ?: return
+            val updated = replica.setAutomationEnabled(a.id, on)
+            automations = automations.map { if (it.id == a.id) updated else it }
+        } catch (e: Exception) {
+            show(e.message ?: "Could not update automation.")
+        } finally {
+            automationBusy = null
         }
     }
 
@@ -165,6 +190,11 @@ fun SubscriptionsTab(
         state.list, state.error, state.loading, enrolled, padding,
         onOpen = { open = it.id },
         onOpenEvent = { openLink(context, it.url, show) },
+        automations = state.automations,
+        microApps = state.microApps,
+        automationBusy = state.automationBusy,
+        onToggleAutomation = { a, on -> scope.launch { state.setAutomationEnabled(context, a, on, show) } },
+        onOpenUrl = { url -> openLink(context, url, show) },
     )
     val s = open?.let { id -> state.list?.subscriptions?.firstOrNull { it.id == id } }
     if (s != null) {
@@ -215,6 +245,11 @@ internal fun SubscriptionsContent(
     padding: PaddingValues,
     onOpen: (Subscription) -> Unit,
     onOpenEvent: (SubscriptionEvent) -> Unit,
+    automations: List<Automation> = emptyList(),
+    microApps: List<MicroApp> = emptyList(),
+    automationBusy: String? = null,
+    onToggleAutomation: (Automation, Boolean) -> Unit = { _, _ -> },
+    onOpenUrl: (String) -> Unit = {},
 ) {
     val now = System.currentTimeMillis() / 1000
     LazyColumn(
@@ -228,6 +263,13 @@ internal fun SubscriptionsContent(
             return@LazyColumn
         }
         error?.let { item { ErrorCard(it) } }
+        automationsAndAppsItems(
+            automations = automations,
+            microApps = microApps,
+            busyId = automationBusy,
+            onToggleAutomation = onToggleAutomation,
+            onOpenUrl = onOpenUrl,
+        )
         val subs = list?.subscriptions
         when {
             list == null && loading -> item {
