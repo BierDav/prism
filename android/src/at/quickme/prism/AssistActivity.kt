@@ -757,12 +757,10 @@ private fun Assist(
             return@LaunchedEffect
         }
         val (id, request, project, spoken) = memory.starting() ?: return@LaunchedEffect
-        if (!session.configured) {
-            agentId = null
-            agentTitle = request
-            pending.add(request)
-            starting = AssistantRequest(id, AUTO, AgentProfile.model(context), project, request, spoken = spoken)
-        }
+        agentId = null
+        agentTitle = request
+        pending.add(request)
+        starting = AssistantRequest(id, AUTO, AgentProfile.model(context, AssistantProfile.get(context)), project, request, spoken = spoken)
     }
 
     // A start still waiting for the leader: ask again until it ran.
@@ -983,53 +981,41 @@ private fun Assist(
     }
 
     /**
-     * Sends [spoken] or the typed text, with what is attached: a follow-up to
-     * the agent shown, or a new agent on the machine and project Prism picks,
-     * with the assistant's profile (Phone › Profiles › Actions). Attachments
-     * alone are a request too.
+     * Sends [spoken] or the typed text, with screen context and what is
+     * attached: a follow-up to the T3 thread shown, or a new T3 thread on the
+     * machine and project Prism picks, with the Assistant placement profile
+     * (Phone › Profiles › Actions). Attachments alone are a request too.
      */
     fun send(spoken: String? = null) {
         val request = (spoken ?: text).trim()
         val files = attached.map { it.attachment }
         if (request.isEmpty() && files.isEmpty()) return
-        if (session.configured) {
-            if (reading > 0 || leaving) return
-            menuOpen = false
-            sendError = null
-            if (spoken == null) keyboard?.hide()
-            view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-            // Gemini's sound as a spoken request goes out.
-            if (spoken != null) voice.earcons.thinking()
-            val spokenTurn = spoken != null
-            if (spokenTurn) voiceTurn = true
-            scope.launch {
-                try {
-                    if (!unlock()) {
-                        sendError = "Unlock the phone to send."
-                        return@launch
-                    }
-                    // Voice input sends directly without touching any typed draft.
-                    if (spoken == null) {
-                        memory.clearDraft()
-                        text = ""
-                    }
-                    attached.removeAll { it.attachment in files }
-                    session.send(request, files)
-                } finally {
-                    if (spokenTurn) voiceTurn = false
-                }
-            }
-            return
-        }
         if (sending || reading > 0 || starting != null || leaving) return
         menuOpen = false
-        if (spoken != null) voice.earcons.thinking()
-        agentId?.let { return reply(it, request, files, spoken = spoken != null) }
-        val model = AgentProfile.model(context)
+        val spokenTurn = spoken != null
+        if (spokenTurn) {
+            voice.earcons.thinking()
+            voiceTurn = true
+        }
+        val screenContext = PrismAssistantSession.current?.under?.let {
+            at.quickme.prism.assistant.core.ScreenContext.describe(it)
+        }.orEmpty()
+        val prompt = at.quickme.prism.assistant.core.T3AssistantPrompt.format(
+            request = request,
+            screenContext = screenContext,
+            attachments = files.map {
+                at.quickme.prism.assistant.core.AttachmentSummary(it.name, it.mimeType, it.bytes, it.screenshot)
+            },
+        )
+        agentId?.let {
+            reply(it, prompt, files, spoken = spokenTurn)
+            return
+        }
+        val model = AgentProfile.model(context, AssistantProfile.get(context))
         val payload = (
-            previous?.takeIf { it.target == AUTO && it.text == request && it.model == model && it.attachments == files }
-                ?: AssistantRequest(PrismClient.requestId(), AUTO, model, AUTO, request, files)
-            ).copy(spoken = spoken != null)
+            previous?.takeIf { it.target == AUTO && it.text == prompt && it.model == model && it.attachments == files }
+                ?: AssistantRequest(PrismClient.requestId(), AUTO, model, AUTO, prompt, files)
+            ).copy(spoken = spokenTurn)
         previous = payload
         sending = true
         sendError = null
@@ -1050,7 +1036,7 @@ private fun Assist(
                     text = ""
                 }
                 attached.removeAll { it.attachment in payload.attachments }
-                // The overlay stays and follows the agent.
+                // The overlay stays and follows the T3 thread.
                 pending.clear()
                 if (request.isNotEmpty()) pending.add(request)
                 agentTitle = request.ifEmpty { payload.attachments.firstOrNull()?.name.orEmpty() }
@@ -1063,6 +1049,7 @@ private fun Assist(
                 sendError = e.message
             } finally {
                 sending = false
+                if (spokenTurn) voiceTurn = false
             }
         }
     }
@@ -1110,18 +1097,20 @@ private fun Assist(
         if (callLine == null && text.isEmpty() && voice.permitted()) startListening(if (fromBuds) ::close else null)
     }
 
-    // Opened by a hold on Pixel Buds: the answers are read aloud as they
-    // come (Speaker.kt), an opening sentence and then the answer after the
-    // tools. Never when the power button opened it; there the speaker button
-    // under an answer reads it. Nor during a call (CallGuard.kt): it would
-    // sound into the call.
+    // Opened by a hold on Pixel Buds: the T3 thread's answers are read aloud
+    // as they come (Speaker.kt). Never when the power button opened it; nor
+    // during a call (CallGuard.kt): it would sound into the call.
     if (fromBuds && callLine == null) {
-        val read = remember(session) {
-            session.transcript.entries.filterIsInstance<at.quickme.prism.assistant.core.Entry.Answer>().mapTo(HashSet()) { it.id }
-        }
-        LaunchedEffect(session, session.transcript) {
-            for (e in session.transcript.entries) {
-                if (e is at.quickme.prism.assistant.core.Entry.Answer && read.add(e.id)) Speaker.enqueue(context, e.id, e.text)
+        val read = remember(agentId) { HashSet<String>() }
+        LaunchedEffect(agentId, activity?.items, activity?.agent?.active) {
+            val items = activity?.items.orEmpty()
+            val active = activity?.agent?.active == true
+            for ((i, item) in items.withIndex()) {
+                if (item.type != "assistant_message" || item.text.isBlank()) continue
+                val streaming = active && i == items.lastIndex && item.status == "running"
+                if (!streaming && read.add(item.id)) {
+                    Speaker.enqueue(context, item.id, item.text)
+                }
             }
         }
     }
@@ -1315,11 +1304,11 @@ private fun Assist(
                 ),
         )
         val following = agentId != null || starting != null
-        val chatting = session.configured && !session.transcript.isEmpty
+        val chatting = false
         // Gemini's card spans the screen while an answer shows (its response
         // page, 16 dp from the sides) or the keyboard is up, and sits back in
         // its margins otherwise.
-        val answering = following || chatting
+        val answering = following
         haloAnswering[0] = answering
         // The halo's blend as a chat closes (above) wants a frame each frame.
         val haloWasAnswering = remember { BooleanArray(1) }
@@ -1390,21 +1379,20 @@ private fun Assist(
         ) = AssistComposer(
             text = text,
             onText = { text = it; sendError = null },
-            canSend = (if (session.configured) true else starting == null) && reading == 0,
-            sending = sending || session.running || session.preparing,
+            canSend = starting == null && reading == 0,
+            sending = sending,
             onSend = { send() },
-            onStop = if ((session.running || session.preparing) && !sending) ({ session.stop() }) else null,
+            onStop = if (activity?.agent?.active == true && !sending) (::stopAgent) else null,
             animate = !reducedMotion,
             flat = flat,
             error = if (showError) error else null,
             onDismissError = ::dismissError,
-            placeholder = if (following && !session.configured) "Reply to the agent" else "Ask Prism",
+            placeholder = if (following) "Reply to the agent" else "Ask Prism",
             voice = voice,
             onMic = ::listen,
             attachments = attached,
             onRemove = { attached.remove(it) },
-            // Only the assistant reads attachments; a T3 agent gets text.
-            attach = if (session.configured && !ghost) attachActions else null,
+            attach = if (!ghost) attachActions else null,
             menuOpen = menuOpen,
             onMenu = { menuOpen = it },
             // The halo goes round the card alone, as Gemini's (its input
@@ -1558,9 +1546,7 @@ private fun Assist(
                             modifier = Modifier.fillMaxWidth().keepWidth(transition.targetState == androidx.compose.animation.EnterExitState.PostExit).then(rise).chipEnter(0),
                         )
                     } else if (!following) {
-                        // Gemini's chips above its card are the recent chats, above (stripShown).
-                        // Full width with no height, so a chat that opens grows only upwards.
-                        if (!session.configured) NotSetUp(Modifier.chipEnter(0).then(rest)) else Box(Modifier.fillMaxWidth())
+                        Box(Modifier.fillMaxWidth())
                     } else AgentConversation(
                         title = agentTitle.ifEmpty { activity?.agent?.title?.takeIf { it.isNotEmpty() } ?: "Agent" },
                         activity = activity,
