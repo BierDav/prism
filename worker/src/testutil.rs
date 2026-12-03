@@ -32,6 +32,7 @@ pub struct FakeHealth {
     pub url: String,
     scans: Arc<Mutex<Vec<String>>>,
     runs: Arc<Mutex<Vec<String>>>,
+    load: Arc<Mutex<Option<rocky_prism::HostLoad>>>,
     election: Arc<Mutex<Option<crate::mesh::Health>>>,
 }
 
@@ -47,6 +48,8 @@ impl FakeHealth {
         let flag = Arc::clone(&up);
         let said = Arc::clone(&scans);
         let can = Arc::clone(&runs);
+        let load: Arc<Mutex<Option<rocky_prism::HostLoad>>> = Arc::default();
+        let reports = Arc::clone(&load);
         let machine = machine.to_string();
         let election: Arc<Mutex<Option<crate::mesh::Health>>> = Arc::default();
         let state = Arc::clone(&election);
@@ -63,6 +66,7 @@ impl FakeHealth {
                     scans: said.lock().expect("scans").clone(),
                     runs: can.lock().expect("runs").clone(),
                     leading,
+                    load: reports.lock().expect("load").clone(),
                 };
                 let up = flag.load(std::sync::atomic::Ordering::SeqCst);
                 async move {
@@ -79,8 +83,15 @@ impl FakeHealth {
             up,
             scans,
             runs,
+            load,
             election,
         }
+    }
+
+    /// The live load it answers ([`crate::host::HealthAnswer::load`]): None
+    /// is a binary from before slice 3, or no sample yet.
+    pub fn set_load(&self, load: Option<rocky_prism::HostLoad>) {
+        *self.load.lock().expect("load") = load;
     }
 
     pub fn publish(&self, election: &crate::leader::Leader) {
