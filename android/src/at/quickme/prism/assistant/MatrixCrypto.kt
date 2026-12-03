@@ -9,9 +9,12 @@ import at.quickme.prism.assistant.core.Matrix
 import at.quickme.prism.assistant.core.ToolArgumentException
 import java.io.File
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,12 +26,16 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.matrix.rustcomponents.sdk.BackupState
 import org.matrix.rustcomponents.sdk.Client
 import org.matrix.rustcomponents.sdk.ClientBuildException
 import org.matrix.rustcomponents.sdk.ClientBuilder
 import org.matrix.rustcomponents.sdk.ClientException
+import org.matrix.rustcomponents.sdk.ClientSessionDelegate
 import org.matrix.rustcomponents.sdk.EventOrTransactionId
+import org.matrix.rustcomponents.sdk.LogLevel
 import org.matrix.rustcomponents.sdk.MsgLikeKind
 import org.matrix.rustcomponents.sdk.ProfileDetails
 import org.matrix.rustcomponents.sdk.RecoveryException
@@ -41,15 +48,17 @@ import org.matrix.rustcomponents.sdk.SessionVerificationData
 import org.matrix.rustcomponents.sdk.SessionVerificationRequestDetails
 import org.matrix.rustcomponents.sdk.SlidingSyncVersion
 import org.matrix.rustcomponents.sdk.SqliteStoreBuilder
-import org.matrix.rustcomponents.sdk.SyncListenerV2
-import org.matrix.rustcomponents.sdk.SyncResponseV2
-import org.matrix.rustcomponents.sdk.SyncSettingsV2
+import org.matrix.rustcomponents.sdk.SyncService
+import org.matrix.rustcomponents.sdk.SyncServiceState
+import org.matrix.rustcomponents.sdk.SyncServiceStateObserver
 import org.matrix.rustcomponents.sdk.TaskHandle
 import org.matrix.rustcomponents.sdk.TimelineDiff
 import org.matrix.rustcomponents.sdk.TimelineItem
 import org.matrix.rustcomponents.sdk.TimelineItemContent
 import org.matrix.rustcomponents.sdk.TimelineListener
+import org.matrix.rustcomponents.sdk.TracingConfiguration
 import org.matrix.rustcomponents.sdk.VerificationState
+import org.matrix.rustcomponents.sdk.initPlatform
 import org.matrix.rustsdk.Android as MatrixAndroid
 import uniffi.matrix_sdk.BackupDownloadStrategy
 import uniffi.matrix_sdk_base.EncryptionState
@@ -87,7 +96,9 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
 
         private var client: Client? = null
         private var controller: SessionVerificationController? = null
-        private var syncHandle: TaskHandle? = null
+        @Volatile
+        private var pairingSync: LiveSync? = null
+        private var syncWatch: Job? = null
         @Volatile
         private var closed = false
 
@@ -101,14 +112,22 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                     client = c
                     Log.i("MatrixCrypto", "device pairing: waiting for E2EE init")
                     c.encryption().use { it.waitForE2eeInitializationTasks() }
-                    Log.i("MatrixCrypto", "device pairing: starting syncV2")
-                    val handle = c.syncV2(
-                        SyncSettingsV2(timeoutMs = 30_000uL),
-                        object : SyncListenerV2 {
-                            override fun onUpdate(response: SyncResponseV2) = Unit
-                        },
-                    )
-                    syncHandle = handle
+                    // The encryption loop of the sliding sync brings the other
+                    // device's to-device verification events in seconds.
+                    Log.i("MatrixCrypto", "device pairing: starting sliding sync")
+                    val l = acquireSync(c)
+                    pairingSync = l
+                    if (closed) {
+                        stopSync()
+                        return@launch
+                    }
+                    syncWatch = scope.launch(Dispatchers.IO) {
+                        l.failed.first { it }
+                        if (!closed && pairingSync === l && _state.value !is PairingState.Verified && _state.value !is PairingState.Cancelled) {
+                            stopSync()
+                            _state.value = PairingState.Failed("Lost connection to Matrix while verifying. Try again.")
+                        }
+                    }
                     val ctrl = c.getSessionVerificationController()
                     if (closed) {
                         ctrl.close()
@@ -198,25 +217,7 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                         activePairing = this@DevicePairing
                         ctrl.setDelegate(delegate)
                     }
-                    if (closed || handle.isFinished()) {
-                        if (!closed) {
-                            stopSync()
-                            _state.value = PairingState.Failed("Lost connection to Matrix while verifying. Try again.")
-                        }
-                        return@launch
-                    }
-                    scope.launch(Dispatchers.IO) {
-                        while (!closed && syncHandle === handle) {
-                            if (handle.isFinished()) {
-                                if (!closed && _state.value !is PairingState.Verified && _state.value !is PairingState.Cancelled) {
-                                    stopSync()
-                                    _state.value = PairingState.Failed("Lost connection to Matrix while verifying. Try again.")
-                                }
-                                break
-                            }
-                            delay(500)
-                        }
-                    }
+                    if (closed) return@launch
                     Log.i("MatrixCrypto", "device pairing: requesting device verification")
                     _state.compareAndSet(PairingState.Starting, PairingState.WaitingForDevice)
                     ctrl.requestDeviceVerification()
@@ -224,7 +225,7 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                     if (!closed) close()
                     throw e
                 } catch (e: Exception) {
-                    Log.w("MatrixCrypto", "device pairing failed: ${e.javaClass.simpleName}")
+                    Log.w("MatrixCrypto", "device pairing failed: ${e.javaClass.simpleName}: ${e.message}")
                     close()
                     _state.value = PairingState.Failed(e.message ?: "Could not start Matrix device pairing.")
                 }
@@ -269,10 +270,11 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
         }
 
         private fun stopSync() {
-            val handle = syncHandle
-            syncHandle = null
-            runCatching { handle?.cancel() }
-            runCatching { handle?.close() }
+            val l = pairingSync
+            pairingSync = null
+            syncWatch?.cancel()
+            syncWatch = null
+            if (l != null) releaseSync(l)
         }
 
         private fun cleanup() {
@@ -336,35 +338,55 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
     }
 
     suspend fun recover(key: String) = withClient { client ->
-        client.syncOnceV2(SyncSettingsV2(timeoutMs = 0uL))
-        client.encryption().use { encryption ->
-            encryption.waitForE2eeInitializationTasks()
-            try {
-                encryption.recover(key.trim())
-            } catch (_: RecoveryException) {
-                throw ToolArgumentException("Matrix couldn't restore its keys. Check your recovery key and connection, then try again.")
+        val l = acquireSync(client)
+        try {
+            withTimeoutOrNull(SYNC_WAIT_MS) { l.state.first { it == SyncServiceState.RUNNING } }
+            client.encryption().use { encryption ->
+                encryption.waitForE2eeInitializationTasks()
+                try {
+                    encryption.recover(key.trim())
+                } catch (_: RecoveryException) {
+                    throw ToolArgumentException("Matrix couldn't restore its keys. Check your recovery key and connection, then try again.")
+                }
             }
+        } finally {
+            releaseSync(l)
         }
     }
 
     private suspend fun <T> inRoom(roomId: String, action: suspend (Room) -> T): T = withClient { client ->
-        client.syncOnceV2(SyncSettingsV2(timeoutMs = 0uL))
-        val room = client.getRoom(roomId) ?: throw ToolArgumentException("Prism's Matrix device hasn't joined this room.")
-        room.use {
-            if (room.encryptionState() != EncryptionState.ENCRYPTED) {
-                throw ToolArgumentException("Matrix didn't confirm encryption for this room on Prism's device.")
+        val l = acquireSync(client)
+        try {
+            // Subscribe to the room so the sliding sync brings it first, then wait
+            // for it; rooms the store already knows are there right away.
+            runCatching { l.service.roomListService().use { it.setRoomSubscriptions(listOf(roomId)) } }
+            val room = withTimeoutOrNull(SYNC_WAIT_MS) {
+                var found = client.getRoom(roomId)
+                while (found == null && !l.failed.value) {
+                    delay(250)
+                    found = client.getRoom(roomId)
+                }
+                found
+            } ?: throw if (l.failed.value) {
+                IllegalStateException("Matrix couldn't sync. Check the connection and QuickMe sign-in on Prism's Phone tab.")
+            } else {
+                ToolArgumentException("Prism's Matrix device hasn't joined this room.")
             }
-            action(room)
+            room.use {
+                if (room.latestEncryptionState() != EncryptionState.ENCRYPTED) {
+                    throw ToolArgumentException("Matrix didn't confirm encryption for this room on Prism's device.")
+                }
+                action(room)
+            }
+        } finally {
+            releaseSync(l)
         }
     }
 
     private suspend fun openClient(): Client = withContext(Dispatchers.IO) {
         lock.withLock {
-            val auth = MatrixAuth.activeSession(app, deviceId)
-                ?: throw ToolArgumentException("Sign in to QuickMe on Prism's Phone tab to use encrypted chats.")
             try {
-                active?.takeIf { it.deviceId == deviceId && it.token == auth.accessToken }?.client
-                    ?: open(auth).also { active = OpenDevice(deviceId, auth.accessToken, it) }
+                current()
             } catch (_: ClientBuildException) {
                 throw IllegalStateException("Prism couldn't open its Matrix store or reach the homeserver.")
             } catch (_: ClientException) {
@@ -375,12 +397,8 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
 
     private suspend fun <T> withClient(action: suspend (Client) -> T): T = withContext(Dispatchers.IO) {
         lock.withLock {
-            val auth = MatrixAuth.activeSession(app, deviceId)
-                ?: throw ToolArgumentException("Sign in to QuickMe on Prism's Phone tab to use encrypted chats.")
             try {
-                val client = active?.takeIf { it.deviceId == deviceId && it.token == auth.accessToken }?.client
-                    ?: open(auth).also { active = OpenDevice(deviceId, auth.accessToken, it) }
-                action(client)
+                action(current())
             } catch (_: ClientBuildException) {
                 throw IllegalStateException("Prism couldn't open its Matrix store or reach the homeserver.")
             } catch (_: ClientException) {
@@ -390,10 +408,37 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
         }
     }
 
+    /**
+     * Under [lock]: this device's open client, or a new one. The client lives
+     * until sign-out (forget) and refreshes its own tokens (MatrixAuth.adopt),
+     * so a verification or sync in progress keeps working across refreshes.
+     */
+    private suspend fun current(): Client {
+        if (MatrixAuth.session(app)?.deviceId != deviceId) {
+            throw ToolArgumentException("Sign in to QuickMe on Prism's Phone tab to use encrypted chats.")
+        }
+        active?.takeIf { it.deviceId == deviceId }?.let { return it.client }
+        active?.let { old ->
+            dropSync(old.client)
+            old.client.close()
+            MatrixAuth.takeBack(old.deviceId)
+        }
+        active = null
+        val auth = MatrixAuth.handToSdk(app, deviceId)
+            ?: throw ToolArgumentException("Sign in to QuickMe on Prism's Phone tab to use encrypted chats.")
+        val client = try {
+            open(auth)
+        } catch (e: Throwable) {
+            MatrixAuth.takeBack(deviceId)
+            throw e
+        }
+        active = OpenDevice(deviceId, client)
+        return client
+    }
+
     private suspend fun open(auth: MatrixAuth.Session): Client {
         MatrixAndroid.init(app)
-        active?.client?.close()
-        active = null
+        initTracing()
         val path = store(app, deviceId)
         val prefs = SecretPrefs(app, "matrix-crypto")
         val key = prefs.get(deviceId)?.let { Base64.decode(it, Base64.NO_WRAP) } ?: run {
@@ -412,7 +457,7 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                 ClientBuilder()
                     .homeserverUrl(auth.homeserver)
                     .sqliteStore(encryptedStore)
-                    .disableAutomaticTokenRefresh()
+                    .setSessionDelegate(SessionKeeper(app))
                     .autoEnableBackups(false)
                     .autoEnableCrossSigning(false)
                     .backupDownloadStrategy(BackupDownloadStrategy.AFTER_DECRYPTION_FAILURE)
@@ -421,8 +466,9 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
             }
         }
         try {
-            // MatrixAuth alone rotates the MAS refresh token, for both the REST and SDK paths.
-            client.restoreSession(Session(auth.accessToken, null, user, deviceId, auth.homeserver, null, SlidingSyncVersion.NONE))
+            // The SDK refreshes through MAS with the client ID MAS gave this install.
+            val oauth = buildJsonObject { put("client_id", auth.clientId) }.toString()
+            client.restoreSession(Session(auth.accessToken, auth.refreshToken, user, deviceId, auth.homeserver, oauth, SlidingSyncVersion.NATIVE))
             return client
         } catch (e: Throwable) {
             client.close()
@@ -481,11 +527,152 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
         }
     }
 
-    private class OpenDevice(val deviceId: String, val token: String, val client: Client)
+    private class OpenDevice(val deviceId: String, val client: Client)
+
+    /** The SDK's refreshed tokens go to MatrixAuth, which keeps them for every path. */
+    private class SessionKeeper(private val app: Context) : ClientSessionDelegate {
+        override fun saveSessionInKeychain(session: Session) =
+            MatrixAuth.adopt(app, session.deviceId, session.accessToken, session.refreshToken)
+
+        override fun retrieveSessionFromKeychain(userId: String): Session {
+            val s = MatrixAuth.session(app) ?: throw ClientException.Generic("Matrix isn't signed in.", null)
+            val oauth = buildJsonObject { put("client_id", s.clientId) }.toString()
+            return Session(s.accessToken, s.refreshToken, userId, s.deviceId, s.homeserver, oauth, SlidingSyncVersion.NATIVE)
+        }
+    }
 
     companion object {
+        /** Sync-service restarts after errors before the sync counts as failed. */
+        private const val MAX_SYNC_RESTARTS = 3
+
+        /** How long the chat tools wait for the sync to bring a room. */
+        private const val SYNC_WAIT_MS = 20_000L
+
+        /** How long the sync keeps running after its last user, for follow-up calls. */
+        private const val SYNC_IDLE_MS = 120_000L
+
+        /**
+         * The open client's sliding sync (as Element X syncs), shared by device
+         * pairing and the chat tools. A /v3 sync would start with a full initial
+         * sync of every room, which the homeserver doesn't finish within the
+         * request timeout for an account with many bridged rooms.
+         */
+        private class LiveSync(val client: Client, val service: SyncService) {
+            val state = MutableStateFlow(SyncServiceState.IDLE)
+            /** Set when the sync kept failing; the next user starts a new one. */
+            val failed = MutableStateFlow(false)
+            var observer: TaskHandle? = null
+            var users = 0
+            var errors = 0
+            var idle: Job? = null
+        }
+
+        private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val syncLock = Mutex()
+        private var live: LiveSync? = null
+
+        private suspend fun acquireSync(client: Client): LiveSync = syncLock.withLock {
+            live?.let { l ->
+                if (l.client === client && !l.failed.value) {
+                    l.idle?.cancel()
+                    l.idle = null
+                    l.users++
+                    return@withLock l
+                }
+                live = null
+                stopLive(l)
+            }
+            val service = client.syncService().withOfflineMode().finish()
+            val l = LiveSync(client, service)
+            l.observer = service.state(object : SyncServiceStateObserver {
+                override fun onUpdate(state: SyncServiceState) = onLiveState(l, state)
+            })
+            l.users = 1
+            live = l
+            service.start()
+            l
+        }
+
+        /** The service reports ERROR when a request fails (OFFLINE recovers by itself). */
+        private fun onLiveState(l: LiveSync, state: SyncServiceState) {
+            Log.i("MatrixCrypto", "sync $state")
+            l.state.value = state
+            when (state) {
+                SyncServiceState.RUNNING -> l.errors = 0
+                SyncServiceState.ERROR -> syncScope.launch {
+                    val attempt = syncLock.withLock {
+                        if (live === l && l.users > 0 && l.errors < MAX_SYNC_RESTARTS) ++l.errors else 0
+                    }
+                    if (attempt == 0) {
+                        l.failed.value = true
+                        return@launch
+                    }
+                    delay(2_000L * attempt)
+                    if (live === l) runCatching { l.service.start() }
+                }
+                else -> Unit
+            }
+        }
+
+        private fun releaseSync(l: LiveSync) {
+            syncScope.launch {
+                syncLock.withLock {
+                    if (live !== l || --l.users > 0) return@withLock
+                    l.idle = syncScope.launch {
+                        delay(SYNC_IDLE_MS)
+                        syncLock.withLock {
+                            if (live === l && l.users == 0) {
+                                live = null
+                                l.idle = null
+                                stopLive(l)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /** Stops the sync of [client] before the client closes. */
+        private suspend fun dropSync(client: Client) = syncLock.withLock {
+            live?.takeIf { it.client === client }?.let {
+                live = null
+                stopLive(it)
+            }
+        }
+
+        private suspend fun stopLive(l: LiveSync) {
+            l.idle?.cancel()
+            l.idle = null
+            runCatching { l.observer?.cancel() }
+            runCatching { l.observer?.close() }
+            runCatching { l.service.stop() }
+            runCatching { l.service.close() }
+        }
+
         private val lock = Mutex()
+        @Volatile
         private var active: OpenDevice? = null
+        private val tracing = AtomicBoolean(false)
+
+        /** The SDK's own warnings and errors in logcat (it logs nothing otherwise). */
+        private fun initTracing() {
+            if (!tracing.compareAndSet(false, true)) return
+            runCatching {
+                initPlatform(TracingConfiguration(LogLevel.WARN, emptyList(), emptyList(), true, null, null), false)
+            }.onFailure { Log.w("MatrixCrypto", "Matrix SDK logging unavailable: ${it.javaClass.simpleName}") }
+        }
+        /**
+         * MatrixAuth's REST path got a refusal while the SDK owns the tokens:
+         * one authenticated request through the SDK meets it too, and the SDK
+         * refreshes and hands the tokens back. Not under [lock], which a long
+         * call may hold.
+         */
+        internal suspend fun nudgeRefresh(deviceId: String) = withContext(Dispatchers.IO) {
+            val c = active?.takeIf { it.deviceId == deviceId }?.client ?: return@withContext
+            runCatching { c.encryption().use { it.backupExistsOnServer() } }
+                .onFailure { Log.w("MatrixCrypto", "token refresh through the SDK: ${it.javaClass.simpleName}") }
+        }
+
         private val pairingLock = Any()
         private var activePairing: DevicePairing? = null
 
@@ -494,9 +681,13 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
         internal suspend fun forget(app: Context, deviceId: String) = withContext(Dispatchers.IO) {
             lock.withLock {
                 if (active?.deviceId == deviceId) {
-                    active?.client?.close()
+                    active?.client?.let {
+                        dropSync(it)
+                        it.close()
+                    }
                     active = null
                 }
+                MatrixAuth.takeBack(deviceId)
                 SecretPrefs(app, "matrix-crypto").put(deviceId to null)
                 if (!store(app, deviceId).deleteRecursively()) Log.w("MatrixCrypto", "Could not delete the local store")
             }
