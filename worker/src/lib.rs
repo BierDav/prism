@@ -29,6 +29,7 @@ pub mod magic;
 pub mod memories;
 pub mod mesh;
 pub mod metrics;
+pub mod micro_apps;
 mod net;
 pub mod pairing;
 pub mod placement_log;
