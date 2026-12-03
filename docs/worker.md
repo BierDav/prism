@@ -541,6 +541,26 @@ The worker keeps the paths that outside callers use:
   is no longer the contact's, `503` no Gmail token or one without the
   contacts scope, `424` a write Google failed (it may have
   happened: check before retrying, which the client doesn't do for 4xx)
+- `GET /v1/memories[?q=]`, `GET|PUT|DELETE /v1/memories/{key}`: the
+  agents' shared memory (machine token of a dev host, one in
+  `publish.machines`; worker/src/memories.rs, rocky-prism/src/memories.rs,
+  table `memories`). It is the owner's, tied to no chat thread or harness
+  session. A key is letters, digits, `.`, `_`, `-` and `:` (at most 128
+  bytes). `GET ?q=` keeps the memories whose key, content or tags hold all
+  the words (those found by key or tag first, then the newest). A memory is
+  `{key, content, tags, version, verifiedAt, updatedAt, sourceAgent}`.
+  Writes are verify-first: `PUT` takes `{content, tags?, expectedVersion?,
+  sourceAgent?}`, where `expectedVersion` is the version the agent read and
+  checked; without it the key must be new (`201`). A missing or stale
+  version answers `409` with `current`, the memory as it is now, to verify
+  before writing again; a successful write raises the version by one and
+  sets `verifiedAt`. `DELETE` takes an optional `?expectedVersion=` (`409`
+  when stale) and leaves a tombstone, so a re-created key's versions keep
+  counting and a writer holding an old version can't overwrite it.
+  `sourceAgent` is the machine, then `/<sourceAgent>` when given (header
+  `X-Prism-Agent` for a `DELETE`). One worker serialises its own writes;
+  two workers accepting the same version before they sync keep the newer
+  row everywhere
 - `GET /health`, `GET /v1/health` (`503` only while the replica is
   incomplete; it reads nothing, so a busy database never delays it)
 

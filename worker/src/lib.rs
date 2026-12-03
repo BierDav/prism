@@ -23,6 +23,7 @@ pub mod leader;
 pub mod lease;
 pub mod machines;
 pub mod magic;
+pub mod memories;
 pub mod mesh;
 pub mod metrics;
 pub mod pairing;
