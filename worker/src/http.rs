@@ -209,6 +209,26 @@ pub fn api_routes(state: AppState) -> Router {
                 .delete(crate::publications::delete_publication),
         )
         .route(
+            "/v1/spaces",
+            Permission::Machine,
+            get(crate::spaces::list_spaces).post(crate::spaces::create_space),
+        )
+        .route(
+            "/v1/spaces/{id}",
+            Permission::Machine,
+            get(crate::spaces::get_space).delete(crate::spaces::delete_space),
+        )
+        .route(
+            "/v1/spaces/{id}/suspend",
+            Permission::Machine,
+            post(crate::spaces::suspend_space),
+        )
+        .route(
+            "/v1/spaces/{id}/wake",
+            Permission::Machine,
+            post(crate::spaces::wake_space),
+        )
+        .route(
             "/v1/notify",
             Permission::Machine,
             post(post_notify).layer(DefaultBodyLimit::max(MAX_NOTIFY_BODY_BYTES + 1)),

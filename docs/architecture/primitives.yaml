@@ -122,6 +122,17 @@ primitives:
     adrs:
       - docs/decisions/0001-vendor-agnostic-platform.md
 
+  - id: spaces
+    group: runtime
+    name: Spaces (isolated workspaces)
+    summary: Replicated /work/<space> worktrees with pinned Nix devshells and P8 strict credential & filesystem denylist.
+    code:
+      - rocky-prism/src/spaces.rs
+      - worker/src/spaces.rs
+    docs:
+      - docs/spaces.md
+    adrs: []
+
   - id: rocky-prism
     group: sync
     name: Rocky Prism core
