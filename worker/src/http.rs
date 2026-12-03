@@ -164,7 +164,8 @@ pub fn router(state: AppState) -> Router {
 
 /// The routes every Prism server answers, a worker pod or a `prism host`:
 /// the machines' (machine token: events, ping, notify, T3 sessions,
-/// placement, publications, APK uploads, phone settings), the devices'
+/// placement, publications, contacts, shared memory, APK uploads, phone
+/// settings), the devices'
 /// (`/v1/health`, APK downloads, the phone's metrics, host metrics).
 pub fn api_routes() -> Router<AppState> {
     Router::new()
@@ -204,6 +205,13 @@ pub fn api_routes() -> Router<AppState> {
             get(crate::contacts::get_contact)
                 .patch(crate::contacts::update_contact)
                 .delete(crate::contacts::delete_contact),
+        )
+        .route("/v1/memories", get(crate::memories::list_memories))
+        .route(
+            "/v1/memories/{key}",
+            get(crate::memories::get_memory)
+                .put(crate::memories::put_memory)
+                .delete(crate::memories::delete_memory),
         )
         .route("/v1/t3/client-session", put(put_t3_client_session))
         .route("/v1/t3/device-session", put(put_t3_device_session))
