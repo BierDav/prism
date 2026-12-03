@@ -13,10 +13,9 @@ const doc = await prism.docs.get(hits[0].topic);           // one full topic
 const res = await prism.fetch("issues", "https://git.example.com/api/v1/repos/me/app/issues");
 ```
 
-This document is the HTTP contract between the SDK and the Prism host. The
-SDK side is implemented and tested. **The host routes below are not served
-yet.** Until `prism host` serves them, every call except the SDK's own docs
-(`prism.docs.*` on SDK topics) fails with `not_found` or `network`.
+This document defines the HTTP contract between the SDK and the Prism host.
+SDK documentation topics are available offline. Host documentation discovery
+at `/v1/docs` is still pending.
 
 ## Configuration
 
@@ -53,9 +52,10 @@ single `authorize()` gate (platform primitive 3).
 | SDK call | Route | Request | Answer |
 | --- | --- | --- | --- |
 | `tools.search(q, {limit})` | `GET /v1/tools?q=&limit=` | | `{"tools": ToolSummary[]}` |
-| `tools.info(name)` | `GET /v1/tools/{name}` | | `ToolInfo` |
+| `tools.info(name)` | `GET /v1/tools/{name}` | | `ToolInfo` with `revisions` |
 | `tools.save(input)` | `PUT /v1/tools/{name}` | `{name, description, source, scopes, tags}` | `{name, version}` |
 | `tools.run(name, args)` | `POST /v1/tools/{name}/run` | `{args}` | `{runId, result}` |
+| | `POST /v1/tools/{name}/rollback` | `{version}` | `{name, version}` |
 | `fetch(integration, url, init)` | `POST /v1/proxy/fetch` | see below | see below |
 | `docs.search(q)` | `GET /v1/docs?q=&limit=` | | `{"hits": DocHit[]}` |
 | `docs.get(topic)` | `GET /v1/docs/{topic}` | | `DocEntry` |
@@ -69,13 +69,25 @@ shapes, generated from `sdk/src/types.ts`.
 
 ### Saved tools
 
-`tools.save` checks the input on the client before it sends anything. `name`
-must be a JavaScript identifier, because it becomes
-`import { name } from '@prism/tools'`. `description` and `source` must not be
-empty. `scopes` and `tags` must be lists of non-empty strings. The host stores
-the tool in Rocky's `saved_tools` table, bumps its `version` and publishes it
-at once. `tools.run` is the single execution, authorization and audit
-boundary. A run without the scopes the tool declares answers `403 forbidden`.
+Saved-tool routes require the machine bearer token of a dev host listed in
+`publish.machines`. A GET with no query lists tools by name. Queries return
+up to 100 matches. The info response includes a `revisions` array with
+`version`, `updatedAt`, and `updatedBy` for each revision, oldest first.
+
+`tools.save` validates the request before sending it. The name becomes a
+named export from `@prism/tools`. Rocky also requires it to start with a
+lowercase ASCII letter, to contain only ASCII letters, digits or underscores,
+and to fit its [saved-tool naming rules](saved-tools.md). The server accepts an
+optional `signature` in the HTTP request and defaults to
+`(args: unknown) => Promise<unknown>`. Both saves and rollbacks publish a new
+version in Rocky.
+
+`tools.run` passes the JSON arguments to the saved module's default export.
+The host runs the tool in Bun and returns its JSON result, using `null` for
+an undefined return value. The host checks the calling machine's
+`tool_scopes` grants against the scopes declared by the tool. A missing grant
+answers `403 forbidden`. See [saved-tool execution](saved-tools.md#execution)
+for configuration and run records.
 
 ### Credential proxy
 

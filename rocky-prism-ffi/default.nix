@@ -31,6 +31,8 @@ let
       ../cli
       ../rocky-prism
       ../rocky-prism-ffi
+      ../sdk/package.json
+      ../sdk/src
       ../uniffi-bindgen
       ../worker
     ];

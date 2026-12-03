@@ -72,6 +72,7 @@ pub fn device_config(cfg: &Config) -> String {
     c.quickme_url.clear();
     c.secret_files.clear();
     c.proxy_integrations.clear();
+    c.tool_scopes.clear();
     c.fork_kit_forks.clear();
     c.ci_watch.clear();
     c.usage_url.clear();

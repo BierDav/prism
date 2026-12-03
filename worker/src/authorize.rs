@@ -21,10 +21,12 @@ pub(crate) enum SurfacePermission {
     None,
     Machine,
     DevHost,
+    SavedTools,
     ReleasePublisher,
     SettingsPublisher,
     Admin,
     ProxyFetch,
+    ToolProxy,
     ClusterAlerts,
     TelemetryWrite,
     EdgeConfig,
@@ -67,14 +69,32 @@ pub(crate) fn authorize(
         .map(str::trim);
     match permission {
         Permission::None => Ok(Grant::Allowed),
-        Permission::Machine | Permission::DevHost => {
+        Permission::Machine | Permission::DevHost | Permission::SavedTools => {
             let key = key.ok_or_else(|| {
-                (StatusCode::SERVICE_UNAVAILABLE, "event API not configured").into_response()
+                if permission == Permission::SavedTools {
+                    error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "The event API is unavailable.",
+                        "unavailable",
+                    )
+                } else {
+                    (StatusCode::SERVICE_UNAVAILABLE, "event API not configured").into_response()
+                }
             })?;
             let name = bearer
                 .and_then(|token| verify_machine_token(key, token))
-                .ok_or_else(|| (StatusCode::UNAUTHORIZED, "invalid token").into_response())?;
-            if permission == Permission::DevHost && !state.cfg.publish.machines.contains_key(&name)
+                .ok_or_else(|| {
+                    if permission == Permission::SavedTools {
+                        error(
+                            StatusCode::UNAUTHORIZED,
+                            "Saved tools require a dev host bearer token.",
+                            "unauthorized",
+                        )
+                    } else {
+                        (StatusCode::UNAUTHORIZED, "invalid token").into_response()
+                    }
+                })?;
+            if permission != Permission::Machine && !state.cfg.publish.machines.contains_key(&name)
             {
                 return Err(error(
                     StatusCode::FORBIDDEN,
@@ -134,6 +154,17 @@ pub(crate) fn authorize(
                 )
             })
         }
+        Permission::ToolProxy => {
+            let denied = || {
+                error(
+                    StatusCode::UNAUTHORIZED,
+                    "This proxy requires the active tool run's token.",
+                    "unauthorized",
+                )
+            };
+            let run = state.tool_run.as_ref().ok_or_else(denied)?;
+            require_bearer(bearer, &run.token, denied)
+        }
         Permission::ClusterAlerts => match state.alerts_token.as_deref() {
             Some(expected) => require_bearer(bearer, expected, || {
                 StatusCode::UNAUTHORIZED.into_response()
@@ -184,6 +215,22 @@ pub(crate) fn authorize(
             require_bearer(bearer, expected, denied)
         }
     }
+}
+
+/// Intersect the machine's permissions with the integrations on this server.
+pub(crate) fn allows_tool_scope(state: &AppState, machine: &MachineIdentity, scope: &str) -> bool {
+    scope.strip_prefix("proxy:").is_some_and(|integration| {
+        state
+            .cfg
+            .tool_scopes
+            .get(&machine.0)
+            .is_some_and(|granted| granted.iter().any(|grant| grant == scope))
+            && state
+                .cfg
+                .proxy_integrations
+                .iter()
+                .any(|config| config.name == integration)
+    })
 }
 
 #[allow(clippy::result_large_err)]
