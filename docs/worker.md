@@ -526,6 +526,126 @@ GROUP BY run_id, kind, name, host, started_at
 HAVING countIf(status != 'running') = 0
 ```
 
+## Workload records and host load
+
+Slice 3 of [the scheduler proposal](proposals/lobby-and-scheduler.md): the
+measurements a later slice fits each host's speed per workload from. Nothing
+here names a host or an OS for the scheduler; it learns from these numbers.
+
+**Live load.** Every `prism host` samples its load every 15 seconds
+(`worker/src/host_load.rs`): logical CPUs, the share of them busy since the
+sample before, the one-minute load average, memory total and in use (`/proc`
+on Linux; Mach host statistics and `sysctl` on macOS), the threads running on
+its T3 (status `preparing`, `starting` or `running`, subagents included) and
+its Spaces in status `running`. It answers the last sample in `/health` as
+`load` (`rocky_prism::HostLoad`), so the leader knows every host's load from
+its probes without a replicated write; the T3 placement reports keep only
+running threads per model. Once a minute it also writes the sample to
+ClickHouse, `observability.prism_host_load`.
+
+**Workload records.** Every 30 seconds a host with an MCP session reads its
+own T3's thread activity (`t3_thread_read`, view `activity`) for the threads
+that changed: every active thread and every thread that ended in the last 10
+minutes, subagents and delegated work included (`worker/src/workloads.rs`).
+It records:
+
+- each command whose normalized key is a build or a test
+  (`normalize_command`: `cargo`, `./kotlin`/`amper`, `gradle`, `nix build`,
+  `nix flake check`, `go`, `swift`, `xcodebuild`, `npm`/`pnpm`/`yarn`/`bun`
+  scripts, `make`, `pytest` and the like). The key keeps the program, the
+  subcommand and the target selectors (`cargo test -p prism-worker`,
+  `./kotlin test -m android`, `nix build .#x`, a test filter) and drops
+  environment assignments, wrappers (`time`, `timeout`, `nix develop -c`,
+  `bash -c`), redirections, output filters after a pipe and output-only
+  flags; worktree paths become relative (a `cd worker &&` stays), and temp
+  paths, home directories, hashes, UUIDs, ports and timestamps are replaced.
+  The raw command line is never stored.
+- each turn (`recentRuns`), with the key `agent turn` and its model.
+
+Each record carries the host, the repository (T3's
+`repositoryIdentity.canonicalKey` of the thread's project, such as
+`github.com/bierdav/prism`, else the Space's repository, else the project's
+title), wall seconds, the exit code and success, and the host's load while it
+ran (the mean of the samples in that span, the most threads running at once).
+
+What T3's activity can't give: a command item has no start time, so its
+start is the end of the item before it (the model's reasoning or the
+previous command), never before its turn started (`start_estimated`). That
+includes the moment the model took to issue the command, a second or two,
+and two commands run in parallel may be shortened by their overlap. A
+command started in the background ends, for T3, when it starts, and is left
+out. CPU seconds are not available, so `cpu_seconds` is NULL; the host's
+CPU load over the span is recorded instead. A thread's first read after the
+host starts takes its newest 100 items only.
+
+The rows go to `run_records_url` with the telemetry credential, as the run
+records do, from the host's own config file (`PRISM_HOST_CONFIG`). Without
+it a host still answers its load in `/health`. Re-reading the same activity
+after a restart writes the same rows again, which `ReplacingMergeTree`
+collapses, keeping the copy with the most load samples.
+
+Provision both tables in selfhosted-platform's
+`manifests/cliproxy-analytics/schema.sql` before setting `run_records_url`
+on the hosts (a separate step on the cluster):
+
+```sql
+CREATE TABLE observability.prism_workloads (
+  host LowCardinality(String),
+  thread_id String,
+  item_id String,
+  repository LowCardinality(String),
+  kind Enum8('build' = 1, 'test' = 2, 'turn' = 3),
+  workload_key String,
+  model LowCardinality(String),
+  started_at DateTime64(3, 'UTC'),
+  ended_at DateTime64(3, 'UTC'),
+  wall_seconds Float64,
+  cpu_seconds Nullable(Float64),
+  start_estimated Bool,
+  exit_code Nullable(Int32),
+  succeeded Bool,
+  load_samples UInt32,
+  load_cpus UInt32,
+  load_cpu_busy Nullable(Float64),
+  load_avg1 Nullable(Float64),
+  load_memory_used Nullable(Float64),
+  load_running_threads Nullable(UInt32),
+  recorded_at DateTime64(3, 'UTC')
+) ENGINE = ReplacingMergeTree(load_samples)
+ORDER BY (host, thread_id, item_id)
+TTL toDateTime(ended_at) + INTERVAL 365 DAY;
+
+CREATE TABLE observability.prism_host_load (
+  at DateTime64(3, 'UTC'),
+  host LowCardinality(String),
+  cpus UInt32,
+  cpu_busy Float64,
+  load_avg1 Float64,
+  memory_total_bytes UInt64,
+  memory_used_bytes UInt64,
+  running_threads UInt32,
+  running_spaces UInt32
+) ENGINE = MergeTree
+ORDER BY (host, at)
+TTL toDateTime(at) + INTERVAL 180 DAY;
+```
+
+The same workload on two hosts, with both hosts' times (slice 3's check):
+
+```sql
+SELECT repository, workload_key, host, count() AS runs,
+       round(median(wall_seconds), 1) AS median_s,
+       round(avg(load_cpu_busy), 2) AS cpu_busy
+FROM observability.prism_workloads FINAL
+WHERE kind != 'turn' AND succeeded AND ended_at > now() - INTERVAL 7 DAY
+  AND (repository, workload_key) IN (
+    SELECT repository, workload_key FROM observability.prism_workloads
+    WHERE kind != 'turn' AND succeeded AND ended_at > now() - INTERVAL 7 DAY
+    GROUP BY repository, workload_key HAVING uniqExact(host) > 1)
+GROUP BY repository, workload_key, host
+ORDER BY repository, workload_key, median_s
+```
+
 ## HTTP on prism.quickme.at
 
 The worker keeps the paths that outside callers use:
@@ -1193,7 +1313,9 @@ besides agents and follow-ups, whatever the config says (`fixes` and
 from before P10 step 6 says nothing and runs only agents and follow-ups).
 Probers keep both in memory with the answer; neither is registered in the
 replica. A host with a config file also answers `leading`: it runs the
-leader's work when `mesh.leader` names it.
+leader's work when `mesh.leader` names it. A host also answers its live
+`load` (see "Workload records and host load"), which probers keep in memory
+(`PrismClient::host_load`) like `scans`.
 Every worker pod and every host probes every registered host every 30 seconds;
 the phone and the Macs probe a host when they need to know (before writing a
 request for it, a fix or an answer that may go to it, and before taking one
@@ -1798,7 +1920,7 @@ Beyond the network settings above:
 | `PRISM_ALERTS_TOKEN(_FILE)` | Optional: the bearer token Alertmanager's webhook must carry. |
 | `PRISM_METRICS_PASSWORD(_FILE)` | Password of `metrics_user` (ClickHouse's `telemetry_reader`), for host metrics (PromQL, `metrics_url`) and the accounts' usage (`usage_url`, which needs `SELECT` on `ai_usage.account_limits`). |
 | `PRISM_TEXT_GENERATION_KEY(_FILE)` | API key for OpenAI-compatible text generation (magic picks). |
-| `PRISM_TELEMETRY_PASSWORD(_FILE)` | The password for `telemetry_user` (default `prism_phone`). Used for phone telemetry (`POST /v1/telemetry/write` and `telemetry_url`), placement decisions (`placement_log_url`), and run records (`run_records_url`). |
+| `PRISM_TELEMETRY_PASSWORD(_FILE)` | The password for `telemetry_user` (default `prism_phone`). Used for phone telemetry (`POST /v1/telemetry/write` and `telemetry_url`), placement decisions (`placement_log_url`), and run records and workload records (`run_records_url`). |
 | `PRISM_ROCKY_STATUS_EVERY` | Seconds between the checks of Rocky's status (default 60; `0` turns them off; "Rocky's own status"). |
 | `PRISM_LEADER_LEASE` | The Lease's name (default `prism-worker-leader`). |
 | `PRISM_LEADER_NAMESPACE` | Its namespace (default: the pod's own). |

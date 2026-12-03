@@ -673,6 +673,9 @@ chosen without one.
        forwarding, the webhook, the telemetry pass-through). Verified again
        after Argo CD has synced, and both names no longer resolve.
 4. **Spaces and `http` tunnels**, then PR preview links (stories 1-5).
+   One entry without project or host selection, the learned scheduler and
+   moving Spaces: [lobby-and-scheduler.md](lobby-and-scheduler.md)
+   (owner decisions of 2026-12-03).
 5. **macOS slots and `desktop` tunnels (full-screen remote desktop over QUIC).**
 
 ## Platform primitives (Kody study, owner decisions of 2026-12-03)

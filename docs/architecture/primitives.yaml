@@ -97,6 +97,18 @@ primitives:
       - docs/proposals/agent-platform.md
     adrs: []
 
+  - id: workload-measuring
+    group: runtime
+    name: Workload records and host load
+    summary: Hosts record builds, tests and turns from their T3 activity with normalized workload keys and live load, in ClickHouse, for the learned scheduler.
+    code:
+      - worker/src/workloads.rs
+      - worker/src/host_load.rs
+    docs:
+      - docs/worker.md
+      - docs/proposals/lobby-and-scheduler.md
+    adrs: []
+
   - id: surface-authorization
     group: runtime
     name: Surface authorization
@@ -131,6 +143,7 @@ primitives:
       - worker/src/spaces.rs
     docs:
       - docs/spaces.md
+      - docs/proposals/lobby-and-scheduler.md
     adrs: []
 
   - id: micro-apps

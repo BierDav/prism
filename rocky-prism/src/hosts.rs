@@ -351,6 +351,35 @@ impl From<bool> for Probe {
     }
 }
 
+/// A host's live load, as its `prism host` samples it every
+/// [`HOST_LOAD_EVERY_SECS`] and answers it in `/health`
+/// (`prism_worker::host_load`). Probers keep the last one in memory
+/// ([`PrismClient::host_load`]); nothing about it is replicated. The
+/// scheduler (docs/proposals/lobby-and-scheduler.md) reads it to predict a
+/// host's load penalty, the same readings the workload records carry.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostLoad {
+    /// When it was sampled (Unix seconds).
+    pub at: i64,
+    /// Logical CPUs.
+    pub cpus: u32,
+    /// The share of all CPUs busy since the sample before, 0 to 1.
+    pub cpu_busy: f64,
+    /// The one-minute load average.
+    pub load_avg1: f64,
+    pub memory_total_bytes: u64,
+    /// Memory in use: total minus what the OS could hand out now.
+    pub memory_used_bytes: u64,
+    /// Threads running on its T3 (subagents and delegates included).
+    pub running_threads: u32,
+    /// Spaces on it in status `running`.
+    pub running_spaces: u32,
+}
+
+/// How often a host samples its [`HostLoad`].
+pub const HOST_LOAD_EVERY_SECS: i64 = 15;
+
 /// What this process's probes found, per machine: in memory only, so
 /// liveness costs the replicated history nothing.
 #[derive(Clone, Debug, Default)]
@@ -366,6 +395,8 @@ pub struct HostLiveness {
     silent: BTreeMap<String, i64>,
     /// What each machine's last answer said it scans ([`SCAN_T3`]).
     scans: BTreeMap<String, Vec<String>>,
+    /// The live load each machine's last answer reported ([`HostLoad`]).
+    loads: BTreeMap<String, HostLoad>,
 }
 
 impl HostLiveness {
@@ -423,6 +454,17 @@ impl HostLiveness {
         self.scans
             .get(machine)
             .is_some_and(|s| s.iter().any(|x| x == scan))
+    }
+
+    fn note_load(&mut self, machine: &str, load: Option<&HostLoad>) {
+        match load {
+            Some(load) => {
+                self.loads.insert(machine.to_string(), load.clone());
+            }
+            None => {
+                self.loads.remove(machine);
+            }
+        }
     }
 
     /// Whether a machine other than `machine` answered at or after `since`.
@@ -700,6 +742,27 @@ impl PrismClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .note_scans(machine, scans);
+    }
+
+    /// Records the live load `machine`'s answered probe reported, in memory
+    /// only (None: its binary reports none, or it has no sample yet).
+    pub fn note_host_load(&self, machine: &str, load: Option<&HostLoad>) {
+        self.liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note_load(machine, load);
+    }
+
+    /// The live load `machine`'s last answered probe reported. Says nothing
+    /// about whether it is live now ([`PrismClient::host_state`]); its
+    /// [`HostLoad::at`] says how old the sample is.
+    pub fn host_load(&self, machine: &str) -> Option<HostLoad> {
+        self.liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .loads
+            .get(machine)
+            .cloned()
     }
 
     /// Whether `machine`'s last answered probe said it scans `scan` itself.
