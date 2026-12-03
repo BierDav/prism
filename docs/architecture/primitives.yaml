@@ -164,3 +164,14 @@ primitives:
     docs:
       - docs/worker.md
     adrs: []
+
+  - id: automations
+    group: runtime
+    name: Automation Layer
+    summary: Background Bun/TS scripts with @prism/sdk access and optional micro-app cards ("flexible temporary Kubernetes").
+    code:
+      - rocky-prism/src/automations.rs
+      - worker/src/automations.rs
+    docs:
+      - docs/automations.md
+    adrs: []

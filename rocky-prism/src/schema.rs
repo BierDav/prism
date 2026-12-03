@@ -8,12 +8,13 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// added `publications`, the services machines publish for a while; version
 /// 6 added the subscriptions' tables (`subscriptions`, `subscription_state`,
 /// `subscription_events`, `subscription_tests`); version 7 added `memories`,
-/// the agents' shared memory (rocky-prism/src/memories.rs). Version 8 adds
-/// `saved_tools` and `saved_tool_revisions`. All are
+/// the agents' shared memory (rocky-prism/src/memories.rs). Version 8 added
+/// `saved_tools` and `saved_tool_revisions`. Version 9 adds `automations`,
+/// background Bun/TS scripts with optional micro-app cards. All are
 /// additive changes, which the first issuer opening with them publishes as a
 /// `continue` seal and every other replica follows (docs/worker.md,
 /// "Schema changes").
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -896,6 +897,52 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                         .required()
                         .default(""),
                 ),
+        )
+        .table(
+            // Background Bun/TS automation scripts with optional micro-app cards
+            // (rocky-prism/src/automations.rs). One row per `id`, replaced on
+            // every write; reads keep the newest `updated_at`.
+            Table::replayed("automations")
+                .column(Column::new("automation_id", Affinity::Text).required())
+                .column(Column::new("name", Affinity::Text).required())
+                .column(
+                    Column::new("description", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("source", Affinity::Text).required().default(""))
+                .column(
+                    Column::new("trigger_kind", Affinity::Text)
+                        .required()
+                        .default("daemon"),
+                )
+                .column(
+                    Column::new("interval_secs", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(
+                    Column::new("micro_app_json", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("enabled", Affinity::Integer)
+                        .required()
+                        .default(true),
+                )
+                .column(Column::new("host", Affinity::Text).required().default(""))
+                .column(
+                    Column::new("status", Affinity::Text)
+                        .required()
+                        .default("stopped"),
+                )
+                .column(
+                    Column::new("last_error", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("updated_at", Affinity::Integer).required()),
         )
         .build()
         .map_err(|err| PrismError::Storage(err.to_string()))
