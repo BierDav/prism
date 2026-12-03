@@ -453,8 +453,18 @@ fun TranscriptEntry(
         is Entry.Answer -> MarkdownText(e.text)
         is Entry.Step -> StepLine(e)
         is Entry.Problem -> ProblemLine(e.text)
-        is Entry.Ui -> if (!e.hidden) CompositionLocalProvider(LocalFollowedAgent provides agent, LocalNow provides now) {
-            A2uiSurface(host, e.surface.surfaceId)
+        is Entry.Ui -> if (!e.hidden) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (e.tool == Tools.ESCALATE_T3 && e.trusted) {
+                Text(
+                    Transcript.TRANSFER_NOTE,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                )
+            }
+            CompositionLocalProvider(LocalFollowedAgent provides agent, LocalNow provides now) {
+                A2uiSurface(host, e.surface.surfaceId)
+            }
         }
         // Transcripts are migrated when read (Transcript.migrated); a stray old card still shows.
         is Entry.Shown -> CompositionLocalProvider(LocalFollowedAgent provides agent, LocalNow provides now, LocalCardsAct provides false) {

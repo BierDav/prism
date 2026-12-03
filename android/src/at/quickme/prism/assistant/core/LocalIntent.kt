@@ -57,7 +57,7 @@ enum class LocalCapability(val id: String) {
 
 sealed class RouteDecision {
     data class Local(val capabilities: List<LocalCapability>) : RouteDecision()
-    data class Fallback(val reason: String) : RouteDecision()
+    data class Fallback(val reason: String, val needsAgent: Boolean = false) : RouteDecision()
 }
 
 /** A question sent to Jev (`jev-1.14.0`). */
@@ -111,7 +111,7 @@ object JevProtocol {
         JevQuestion.Bool(LocalCapability.WEATHER.id, "Is the user asking about the weather?"),
         JevQuestion.Bool(LocalCapability.OPEN_APP.id, "Does the user want to open an app on the phone?"),
         JevQuestion.Bool(LocalCapability.DEVICE_SETTING.id, "Does the user want to change a phone setting like flashlight, volume, or do not disturb?"),
-        JevQuestion.Bool(NEEDS_AGENT_ID, "Does this require a full AI agent, web search, reasoning, screen context, or multi-step work?"),
+        JevQuestion.Bool(NEEDS_AGENT_ID, "Does this need a full T3 agent for coding, work in a Space or repository, or substantial multi-step work? Simple questions, quick read-only lookups (including web, phone, mail, or chat), and local actions do not."),
     )
 
     /** Call 2 (Smart Home): action, kind, whole-home, plus optional device/room choice. */
@@ -218,7 +218,7 @@ object JevProtocol {
     fun route(response: JevResponse): RouteDecision {
         val needsAgent = response.probability(NEEDS_AGENT_ID) ?: 0.0
         if (needsAgent > NEEDS_AGENT_THRESHOLD) {
-            return RouteDecision.Fallback("needs_agent=$needsAgent")
+            return RouteDecision.Fallback("needs_agent=$needsAgent", needsAgent = true)
         }
         val matched = LocalCapability.entries.filter { cap ->
             (response.probability(cap.id) ?: 0.0) > CAPABILITY_THRESHOLD

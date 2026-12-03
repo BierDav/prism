@@ -204,8 +204,6 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
 
     fun show(s: AssistantSession) {
         s.attach(context)
-        s.onHandoff = { _, _ -> }
-        s.followed = { null }
         session = s
     }
 
@@ -265,11 +263,11 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
         val shown = session
         HistoryChat(
             transcript = shown?.transcript ?: Transcript(),
-            running = shown?.running == true || shown?.preparing == true,
+            running = shown?.running == true,
             loading = opening,
             error = openError,
             // Only the chat asked for, once it is there, takes what is typed.
-            configured = shown?.configured ?: true,
+            configured = true,
             canSend = shown != null,
             text = text,
             onText = { text = it },

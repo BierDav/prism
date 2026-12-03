@@ -11,17 +11,17 @@ package at.quickme.prism.watch
 
 import android.content.Context
 import android.util.Log
-import at.quickme.prism.AgentProfile
 import at.quickme.prism.Approver
-import at.quickme.prism.AssistantProfile
 import at.quickme.prism.Metrics
 import at.quickme.prism.PrismApi
-import at.quickme.prism.PrismPush
 import at.quickme.prism.Settings
-import at.quickme.prism.assistant.AUTO
 import at.quickme.prism.assistant.AssistantRouteSource
-import at.quickme.prism.assistant.LocalRouteResult
-import at.quickme.prism.assistant.LocalRouter
+import at.quickme.prism.assistant.AssistantSession
+import at.quickme.prism.assistant.ConversationStore
+import at.quickme.prism.assistant.Turns
+import at.quickme.prism.assistant.core.Entry
+import at.quickme.prism.assistant.core.Tools
+import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.shared.ActivityItem
 import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.Approval
@@ -274,9 +274,10 @@ object PhoneHub {
             }
             Watch.ASSIST_STOP -> scope.launch(Dispatchers.Main) {
                 if (assistId == String(data)) {
+                    assistSent?.cancel()
                     assistJob?.cancel()
                     speech?.cancel()
-                    val runningId = watchAgentId
+                    val runningId = watchSession?.agentId
                     if (runningId != null) {
                         scope.launch {
                             runCatching { PrismApi.call(app) { stopAgent(runningId, PrismClient.requestId()) } }
@@ -376,83 +377,95 @@ object PhoneHub {
         }
     }
 
-    // --- The assistant, for the watch (T3 threads) ---
+    // --- The assistant, for the watch ---
 
-    private const val WATCH_RESUME_MS = 60_000L
     private const val WATCH_POLL_MS = 1000L
+    private const val WATCH_CONVERSATION = "conversation"
 
     private var assistJob: Job? = null // main thread
+    private var assistSent: Turns.Sent? = null // main thread
     private var assistId: String? = null // main thread
-    /** The T3 thread the watch is currently talking to, resumed within [WATCH_RESUME_MS]. */
-    private var watchAgentId: String? = null // main thread
-    private var watchAgentAt: Long = 0L // main thread
-    /** The running turn's answers, read aloud on the watch (WatchSpeech.kt). */
+    private var watchSession: AssistantSession? = null // main thread
     private var speech: PhoneSpeech? = null // main thread
 
-    /** Runs one turn of the T3 assistant thread for the watch, telling it how the turn goes. */
+    private suspend fun watchConversation(app: Context, fresh: Boolean): AssistantSession {
+        val prefs = app.getSharedPreferences("watch-assistant", Context.MODE_PRIVATE)
+        val stored = if (fresh) null else prefs.getString(WATCH_CONVERSATION, null)
+        return if (stored == null) {
+            AssistantSession(app, resume = false)
+        } else {
+            AssistantSession.live(stored) ?: try {
+                val snapshot = ConversationStore.load(app, stored)
+                AssistantSession.live(stored) ?: AssistantSession(app, resume = false).also { it.open(snapshot) }
+            } catch (e: PrismError) {
+                if (e.status != 404 && e.status != 410) throw e
+                AssistantSession(app, resume = false)
+            }
+        }
+    }
+
+    /** Runs one assistant turn and, after a transfer, streams the T3 thread's work. */
     private fun assist(app: Context, node: String, r: AssistRequest) {
+        assistSent?.cancel()
+        assistSent = null
         assistJob?.cancel()
         speech?.cancel()
-        val now = System.currentTimeMillis()
-        val resumeId = if (!r.fresh && now - watchAgentAt <= WATCH_RESUME_MS) watchAgentId else null
-        if (resumeId == null) watchAgentId = null
+        watchSession = null
         assistId = r.id
         val spoken = PhoneSpeech(app, node, r.id).also { speech = it }
         assistJob = scope.launch(Dispatchers.Main) {
-            val spokenIds = HashSet<String>()
             var lastLines: List<AssistLine> = emptyList()
+            var lastSent: AssistUpdate? = null
+            suspend fun publish(lines: List<AssistLine>, running: Boolean = true) {
+                lastLines = lines
+                val update = AssistUpdate(r.id, lines, running)
+                if (update != lastSent) send(app, node, update)
+                lastSent = update
+            }
             try {
                 at.quickme.prism.PushService.inForeground(app) {
-                    if (resumeId == null) {
-                        when (val local = LocalRouter(app).tryHandle(r.text, AssistantRouteSource.WATCH)) {
-                            is LocalRouteResult.Handled -> {
-                                lastLines = listOf(AssistLine("answer", local.text))
-                                send(app, node, AssistUpdate(r.id, lastLines, false))
-                                spoken.answer("local-${r.id}", local.text)
-                                return@inForeground
-                            }
-                            is LocalRouteResult.Fallback -> Unit
+                    val session = watchConversation(app, r.fresh).also { watchSession = it }
+                    val from = session.transcript.entries.size
+                    val existingItems = session.agentId?.let { id ->
+                        try {
+                            PrismApi.call(app) { agentActivity(id) }.items.mapTo(HashSet()) { it.id }
+                        } catch (e: PrismError) {
+                            emptySet()
+                        }
+                    }.orEmpty()
+                    // A Stop or newer ask can cancel a queued message as well as a running turn.
+                    val sent = session.post(r.text, source = AssistantRouteSource.WATCH, requestId = r.id)
+                    assistSent = sent
+                    val prefs = app.getSharedPreferences("watch-assistant", Context.MODE_PRIVATE)
+                    prefs.edit().putString(WATCH_CONVERSATION, session.conversationId).apply()
+
+                    val ticker = launch {
+                        while (isActive) {
+                            publish(assistantLines(session.transcript.entries.drop(from)))
+                            delay(ASSIST_EVERY_MS)
                         }
                     }
-                    val model = AgentProfile.model(app, AssistantProfile.get(app))
-                    var agent = if (resumeId != null) {
-                        PrismApi.call(app) { sendToAgent(resumeId, r.text, r.id) }
-                    } else {
-                        PrismApi.call(app) { startAgent("do", AUTO, r.text, r.id, model, AUTO) }
+                    try {
+                        sent.join()
+                    } finally {
+                        ticker.cancel()
                     }
-                    PrismPush.changed()
-                    var wait = 1500L
-                    while (agent.id.isEmpty() && isActive) {
-                        delay(wait)
-                        agent = PrismApi.call(app) { startAgent("do", AUTO, r.text, r.id, model, AUTO) }
-                        wait = minOf(wait * 2, 5000L)
-                    }
-                    val id = agent.id
-                    if (id.isEmpty()) return@inForeground
-                    watchAgentId = id
-                    watchAgentAt = System.currentTimeMillis()
-                    // For a resumed thread, skip items already present before this turn.
-                    var startIndex = if (resumeId != null) {
-                        runCatching { PrismApi.call(app) { agentActivity(id) }.items.size }.getOrDefault(0)
-                    } else 0
-                    var lastSent: AssistUpdate? = null
+                    val entries = session.transcript.entries.drop(from)
+                    val lines = assistantLines(entries)
+                    entries.filterIsInstance<Entry.Answer>().forEach { spoken.answer(it.id, it.text) }
+                    val id = session.agentId
+                    publish(lines)
+                    if (id == null || entries.lastOrNull() is Entry.Problem) return@inForeground
+                    val spokenIds = HashSet<String>()
                     while (isActive) {
                         val activity = PrismApi.call(app) { agentActivity(id) }
-                        watchAgentAt = System.currentTimeMillis()
-                        val items = activity.items
-                        if (startIndex > items.size) startIndex = 0
-                        val turnItems = items.drop(startIndex)
                         val active = activity.agent.active
-                        lastLines = activityLines(turnItems)
-                        val update = AssistUpdate(r.id, lastLines, active)
-                        if (update != lastSent) {
-                            send(app, node, update)
-                            lastSent = update
-                        }
-                        for ((i, item) in turnItems.withIndex()) {
+                        val items = activity.items.filter { it.id !in existingItems }
+                        val preface = if (entries.any { it is Entry.User }) lines else listOf(AssistLine("user", r.text)) + lines
+                        publish(preface + activityLines(items.filterNot { it.type == "user_message" }), active)
+                        for (item in items) {
                             if (item.type != "assistant_message" || item.text.isBlank()) continue
-                            val streaming = active && i == turnItems.lastIndex && item.status == "running"
-                            if (!streaming && spokenIds.add(item.id)) {
+                            if ((!active || item.status != "running") && spokenIds.add(item.id)) {
                                 spoken.answer(item.id, item.text)
                             }
                         }
@@ -467,9 +480,25 @@ object PhoneHub {
             } finally {
                 spoken.finish()
                 withContext(kotlinx.coroutines.NonCancellable) {
-                    send(app, node, AssistUpdate(r.id, lastLines, false))
+                    val final = AssistUpdate(r.id, lastLines, false)
+                    if (final != lastSent) send(app, node, final)
                 }
             }
+        }
+    }
+
+    private fun assistantLines(entries: List<Entry>): List<AssistLine> = entries.mapNotNull { e ->
+        when (e) {
+            is Entry.User -> AssistLine("user", e.text)
+            is Entry.Answer -> AssistLine("answer", e.text)
+            is Entry.Step -> AssistLine("step", e.label, running = e.running, failed = e.failed)
+            is Entry.Problem -> AssistLine("problem", e.text)
+            is Entry.Ui -> when {
+                e.tool == Tools.ESCALATE_T3 && e.trusted -> AssistLine("system", Transcript.TRANSFER_NOTE)
+                e.hidden -> AssistLine("step", e.label.ifEmpty { Tools.label(e.tool) })
+                else -> AssistLine("card", Tools.label(e.tool))
+            }
+            is Entry.Shown -> AssistLine("card", Tools.label(e.tool))
         }
     }
 

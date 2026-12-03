@@ -670,7 +670,9 @@ Use Unix milliseconds in `ts_ms` and `overlay`, `watch`, or `buds` in
 with capability names as keys and values from 0 to 1. Send the Call 2
 result as a JSON value encoded in a string. Either JSON field can be an
 empty string when the data is unavailable. Use an empty branch name when
-Call 2 was skipped, and include a reason for `t3_fallback`.
+Call 2 was skipped. When Jev falls through, `route_taken` is `koog` for
+Koog inference or `t3_fallback` for a direct T3 thread. Both carry the local
+router's reason.
 
 The phone sends one row per completed local routing attempt in the background
 when telemetry credentials are configured. `device` identifies the phone that

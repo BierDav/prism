@@ -117,7 +117,7 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
             val started = entries.firstOrNull { it.id == id } as? Entry.Step
             val done: Entry = when {
                 event.card != null && !event.failed -> Entry.Ui(
-                    id, event.tool, CardSurfaces.surface(event.card, id), trusted = true, hidden = true,
+                    id, event.tool, CardSurfaces.surface(event.card, id), trusted = true, hidden = event.tool != Tools.ESCALATE_T3,
                     label = started?.label ?: Tools.label(event.tool),
                 )
                 ui?.created != null -> Entry.Ui(id, event.tool, ui.created)
@@ -189,6 +189,30 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
     /** A line saying what the owner did on a card ("Calling Anna"), done. */
     fun did(tool: String, label: String): Transcript = add { Entry.Step(it, tool, label, running = false) }
 
+    /** The transfer record also supplies the divider and is saved with the transcript. */
+    fun beginTransfer(card: HandoffCard): Transcript {
+        if (t3Handoff() != null) return this
+        return add { Entry.Ui(it, Tools.ESCALATE_T3, CardSurfaces.surface(card, it), trusted = true) }
+    }
+
+    fun bindThread(entryId: String, agentId: String, title: String): Transcript {
+        val (id, card) = t3Handoff() ?: return this
+        if (id != entryId || card.agentId.isNotEmpty() || agentId.isBlank()) return this
+        return withCard(id, card.copy(agentId = agentId, title = title.ifBlank { card.title }))
+    }
+
+    /** Older conversations can already have a saved hand-off card. */
+    fun t3Handoff(): Pair<String, HandoffCard>? {
+        val handoffs = entries.asReversed().mapNotNull { e ->
+            (e as? Entry.Ui)?.takeIf { it.trusted && it.tool in HANDOFF_TOOLS }
+                ?.let { CardSurfaces.card(it.surface) as? HandoffCard }?.let { e to it }
+        }
+        return (handoffs.lastOrNull { (e, _) -> e.tool == Tools.ESCALATE_T3 }
+            ?: handoffs.firstOrNull { (_, card) -> card.agentId.isNotBlank() }
+            ?: handoffs.firstOrNull { (_, card) -> card.requestId.isNotBlank() && card.failed.isBlank() })
+            ?.let { (e, card) -> e.id to card }
+    }
+
     /** The newest hand-off to a T3 agent that the T3 tools made, with its entry's ID. */
     fun latestHandoff(): Pair<String, HandoffCard>? =
         entries.asReversed().firstNotNullOfOrNull { e ->
@@ -210,6 +234,7 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
     companion object {
         /** How a tool's card's surfaceId starts (its tool call's): never one show_ui may use. */
         const val TOOL_SURFACE = "tool:"
+        const val TRANSFER_NOTE = "Session transferred to T3 thread"
 
         /**
          * The short name of the card of entry [entryId] ("tool:" and its call),
@@ -226,7 +251,7 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
 }
 
 /** The tools whose cards are hand-offs the overlay follows (and resumes starting). */
-private val HANDOFF_TOOLS = setOf(Tools.START_T3, Tools.SEND_T3)
+private val HANDOFF_TOOLS = setOf(Tools.START_T3, Tools.SEND_T3, Tools.ESCALATE_T3)
 
 /** How much of a failed tool's message its line keeps. */
 private const val DETAIL_CHARS = 300

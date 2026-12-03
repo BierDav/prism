@@ -11,6 +11,7 @@ import android.content.Context
 import android.util.Log
 import at.quickme.prism.assistant.LocalActionExecutor.ActionResult
 import at.quickme.prism.assistant.core.LocalCapability
+import at.quickme.prism.assistant.core.LocalRouteResult
 import at.quickme.prism.assistant.core.RouteDecision
 import at.quickme.prism.assistant.core.ScreenContext
 import kotlin.time.TimeSource
@@ -18,14 +19,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-
-sealed class LocalRouteResult {
-    /** Handled locally without starting a T3 thread. */
-    data class Handled(val text: String) : LocalRouteResult()
-
-    /** Not handled locally; caller should fall through to T3 thread. */
-    data class Fallback(val reason: String) : LocalRouteResult()
-}
 
 internal class LocalRouter(
     private val app: Context,
@@ -35,9 +28,9 @@ internal class LocalRouter(
 ) {
     /**
      * Attempts to route and execute [utterance] locally via Jev.
-     * Unhandled actions and execution errors fall through to T3.
+     * Unhandled actions and execution errors fall through to the next tier.
      */
-    suspend fun tryHandle(utterance: String, source: AssistantRouteSource): LocalRouteResult {
+    suspend fun tryHandle(utterance: String, source: AssistantRouteSource, koogConfigured: Boolean): LocalRouteResult {
         val tsMs = System.currentTimeMillis()
         val start = TimeSource.Monotonic.markNow()
         val trimmed = utterance.trim()
@@ -52,7 +45,7 @@ internal class LocalRouter(
         }
         val failures = executions.mapNotNull { it.result as? ActionResult.Fallback }
         val result = when {
-            decision is RouteDecision.Fallback -> LocalRouteResult.Fallback(decision.reason)
+            decision is RouteDecision.Fallback -> LocalRouteResult.Fallback(decision.reason, decision.needsAgent)
             handled.isEmpty() -> LocalRouteResult.Fallback(
                 failures.joinToString(",") { it.reason }.ifEmpty { "no_local_action_succeeded" },
             )
@@ -60,7 +53,7 @@ internal class LocalRouter(
         }
 
         val routeTaken = when (handled.size) {
-            0 -> "t3_fallback"
+            0 -> if ((result as LocalRouteResult.Fallback).useKoog(koogConfigured)) "koog" else "t3_fallback"
             1 -> when (handled.single().first) {
                 LocalCapability.CALL -> "local_call"
                 LocalCapability.MESSAGE -> "local_message"

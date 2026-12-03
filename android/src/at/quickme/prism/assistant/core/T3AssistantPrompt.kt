@@ -21,6 +21,14 @@ data class AttachmentSummary(
 
 object T3AssistantPrompt {
     private const val MAX_INLINE_TEXT_BYTES = 16 * 1024
+    private const val MAX_THREAD_CHARS = 10_000
+
+    /** The worker's limit is in Unicode code points. */
+    fun fit(prompt: String): String {
+        if (prompt.codePointCount(0, prompt.length) <= MAX_THREAD_CHARS) return prompt
+        val end = prompt.offsetByCodePoints(0, MAX_THREAD_CHARS - Conversations.CUT.length)
+        return prompt.substring(0, end) + Conversations.CUT
+    }
 
     /**
      * Builds the prompt sent to a T3 thread.
@@ -33,13 +41,15 @@ object T3AssistantPrompt {
         request: String,
         screenContext: String = "",
         attachments: List<AttachmentSummary> = emptyList(),
+        /** The owner's wording when [request] is a handoff written by Koog. */
+        screenRequest: String = request,
     ): String {
         val parts = ArrayList<String>()
         val trimmed = request.trim()
         if (trimmed.isNotEmpty()) parts.add(trimmed)
         val screen = screenContext.trim()
         val includeScreen = screen.isNotEmpty() &&
-            (ScreenContext.isDeictic(trimmed) || attachments.any { it.screenshot })
+            (ScreenContext.isDeictic(screenRequest) || attachments.any { it.screenshot })
         if (includeScreen) {
             parts.add("[Screen context]\n$screen")
         }

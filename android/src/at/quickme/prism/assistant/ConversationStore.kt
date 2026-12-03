@@ -90,6 +90,8 @@ object ConversationStore {
     )
     /** Guards the files; held only to read or write them, never across a call to the replica. */
     private val files = Mutex()
+    /** Enqueue snapshots on disk in the order the main thread published them. */
+    private val writer = Dispatchers.IO.limitedParallelism(1)
     /** One sender at a time, so every save builds on the revision the one before committed. */
     private val sending = Mutex()
     private var retry: Job? = null
@@ -137,16 +139,29 @@ object ConversationStore {
     fun save(c: Context, s: ConversationSnapshot) {
         val app = c.applicationContext
         remember(s)
-        scope.launch {
-            files.withLock {
-                if (tombstoned(app, s.id)) return@launch
-                val f = file(app, s.id, JSON)
-                write(f, (read(f) ?: Outbox()).queued(s, PrismClient.requestId()))
-                keep(app, s)
-            }
-            changed()
-            send(app)
+        scope.launch(writer) {
+            if (persist(app, s)) scope.launch { send(app) }
         }
+    }
+
+    /** A launch must have a recoverable request ID before its remote side effect. */
+    internal suspend fun saveBeforeLaunch(c: Context, s: ConversationSnapshot): Boolean {
+        val app = c.applicationContext
+        val saved = withContext(writer) { persist(app, s) }
+        if (saved) {
+            remember(s)
+            scope.launch { send(app) }
+        }
+        return saved
+    }
+
+    private suspend fun persist(app: Context, s: ConversationSnapshot): Boolean = files.withLock {
+        if (tombstoned(app, s.id)) return@withLock false
+        val f = file(app, s.id, JSON)
+        write(f, (read(f) ?: Outbox()).queued(s, PrismClient.requestId()))
+        keep(app, s)
+        changed()
+        true
     }
 
     /**

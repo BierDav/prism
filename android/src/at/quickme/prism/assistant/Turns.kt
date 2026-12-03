@@ -27,6 +27,7 @@
 package at.quickme.prism.assistant
 
 import at.quickme.prism.assistant.core.OwnerTap
+import at.quickme.prism.shared.PrismClient
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
@@ -53,6 +54,8 @@ data class Steering(
     val shown: String? = null,
     val found: String? = null,
     val screenshot: AssistAttachment? = null,
+    val source: AssistantRouteSource? = null,
+    val requestId: String = PrismClient.requestId(),
 )
 
 class Turns(
@@ -203,8 +206,8 @@ class Turns(
         message: Steering,
         background: Boolean = false,
         tap: OwnerTap? = null,
-        capture: suspend () -> AssistAttachment? = { null },
-        lookup: suspend () -> String? = { null },
+        capture: (suspend () -> AssistAttachment?)? = null,
+        lookup: (suspend () -> String?)? = null,
     ) {
         withContext(main) { post(message, background, tap, capture, lookup) }.join()
     }
@@ -223,21 +226,25 @@ class Turns(
         message: Steering,
         background: Boolean = false,
         tap: OwnerTap? = null,
-        capture: suspend () -> AssistAttachment? = { null },
-        lookup: suspend () -> String? = { null },
+        capture: (suspend () -> AssistAttachment?)? = null,
+        lookup: (suspend () -> String?)? = null,
     ): Sent {
         val s = Sent(conversation(), message, background, tap)
         synchronized(queue) { queue.addLast(s) }
+        if (capture == null && lookup == null) {
+            prepared(s, message)
+            return s
+        }
         updatePreparing()
         // Undispatched: the capture starts now, as the owner sends.
         // Capture and lookup run on IO outside the inner coroutineScope so a
         // stalled blocking call (e.g. a wedged shell Binder) is abandoned at
         // [prepareTimeoutMs] without hanging the queue.
         val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val shotDeferred = if (message.screenshot != null || background) null else scope.async(Dispatchers.IO) {
+            val shotDeferred = if (capture == null || message.screenshot != null || background) null else scope.async(Dispatchers.IO) {
                 runCatching { capture() }.getOrNull()
             }
-            val foundDeferred = if (message.found != null) null else scope.async(Dispatchers.IO) {
+            val foundDeferred = if (lookup == null || message.found != null) null else scope.async(Dispatchers.IO) {
                 runCatching { lookup() }.getOrNull()
             }
             // They run in the turns' scope, not this job's: a Stop that cancels

@@ -10,8 +10,8 @@
 // this process (live): the overlay and the history screen share it, so two
 // never write over each other, and a turn goes on when its screen is left.
 //
-// Without assistant_api_key it isn't configured, and the overlay starts T3
-// agents directly, as before the assistant.
+// Jev handles local actions, Koog answers simpler requests, and a transfer
+// binds this conversation to a T3 thread for every later turn.
 
 package at.quickme.prism.assistant
 
@@ -26,8 +26,12 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import at.quickme.prism.AgentProfile
+import at.quickme.prism.AssistantProfile
 import at.quickme.prism.AudioContext
 import at.quickme.prism.PrismApi
+import at.quickme.prism.PrismAssistantSession
+import at.quickme.prism.PrismPush
 import at.quickme.prism.Settings
 import at.quickme.prism.T3Activity
 import at.quickme.prism.assistant.a2ui.SurfaceHost
@@ -49,7 +53,10 @@ import at.quickme.prism.assistant.core.Problems
 import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.SettingCard
 import at.quickme.prism.assistant.core.SystemPrompt
-import at.quickme.prism.assistant.core.Lookup
+import at.quickme.prism.assistant.core.AssistantRoute
+import at.quickme.prism.assistant.core.AttachmentSummary
+import at.quickme.prism.assistant.core.T3AssistantPrompt
+import at.quickme.prism.assistant.core.assistantRoute
 import at.quickme.prism.assistant.core.ScreenContext
 import at.quickme.prism.assistant.core.Toggles
 import at.quickme.prism.assistant.core.Args
@@ -60,6 +67,9 @@ import java.io.ByteArrayOutputStream
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import at.quickme.prism.shared.Agent
+import at.quickme.prism.shared.PrismClient
+import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.StoredEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -102,9 +112,8 @@ class AssistantSession(
     var running by mutableStateOf(false)
         private set
 
-    /** At least one message of this conversation is preparing (capture/lookup). */
-    var preparing by mutableStateOf(false)
-        private set
+    internal val handoff get() = transcript.t3Handoff()
+    internal val agentId: String? get() = handoff?.second?.agentId?.takeIf { it.isNotBlank() }
 
     /** The conversation's ID in Rocky (Conversations.newId). */
     var conversationId: String = (if (resume) memory.conversation() else null) ?: Conversations.newId()
@@ -122,196 +131,252 @@ class AssistantSession(
     /** What the owner did by hand on the cards since the last turn, for the next one. */
     private val notes = HandNotes()
     private var storing: Job? = null
-    /** Its turns: one at a time; what is sent meanwhile steers it (Turns). */
+    /** Route each message in order, against the conversation left by the preceding turn. */
     private val turns = Turns(
         turnScope,
         Dispatchers.Main.immediate,
         { conversationId },
         { running = it },
         ::runTurn,
-        onPreparing = { preparing = it },
-        onPrepareTimeout = { what -> Log.w(TAG, "turn preparation timed out ($what); blocking IO thread may remain") },
     )
 
     init {
         hold(null)
-        PhoneIndex.refresh(app)
     }
-
-    /** The T3 agent the overlay follows (its ID and title), for the model's context. */
-    var followed: () -> Pair<String, String>? = { null }
-
-    /** A hand-off happened: the overlay follows its agent ([HandoffCard.agentId] empty while it starts). */
-    var onHandoff: (entryId: String, card: HandoffCard) -> Unit = { _, _ -> }
 
     private val matrix get() = PhoneIndex.matrixClient(app)
     private var matrixClient: MatrixClient? = null
 
-    /**
-     * What is open under the overlay (core/ScreenContext.kt), an Element
-     * chat with its Matrix room when exactly one of the owner's rooms has its
-     * name; "" when Android didn't say.
-     */
-    private fun underneath(): String {
-        val under = at.quickme.prism.PrismAssistantSession.current?.under ?: return ""
-        val room = under.chat.takeIf { it.isNotEmpty() }?.let { chat ->
-            PhoneIndex.rooms(app).orEmpty().filter { it.name.equals(chat, ignoreCase = true) || Lookup.bare(it.name).equals(chat, ignoreCase = true) }.singleOrNull()
-        }
-        return ScreenContext.describe(room?.let { under.copy(roomId = it.id) } ?: under)
+    /** Older overlay versions saved a direct T3 launch separately from the chat. */
+    internal fun restoreHandoff(card: HandoffCard) {
+        if (!transcript.isEmpty) return
+        if (card.request.isNotBlank()) apply(Event.Said(card.request))
+        transcript = transcript.beginTransfer(card)
+        save()
+        store(now = true)
     }
 
-    /**
-     * The harness for a turn, asking [model] (AssistantModel); [background]: a
-     * met wait's turn (Waiter), no one looking; [tap]: the owner's tap on a
-     * surface that started the turn, which may confirm one action during a
-     * call (CallGuard).
-     */
-    private fun harness(model: String, background: Boolean = false, tap: OwnerTap? = null, turnCapture: ScreenCapture = ScreenCapture.None): Harness {
+    private fun harness(
+        model: String,
+        turn: Turns.Turn,
+        screen: String,
+        turnCapture: ScreenCapture,
+    ): Harness {
         val m = matrix.also { matrixClient = it }
+        val phone = phoneTools(context, turnCapture, TurnGuard.turn(turn.tap))
+        val mail = mailTools(app)
+        val chat = matrixTools(m)
+        val tools = if (turn.background) {
+            phone.filterNot { it.name == Tools.SCREENSHOT } + homeTools(app) { context } + chat + mail + t3Tools(app) + webTools(app) +
+                waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app) + browserTools(app) { context } +
+                uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
+        } else {
+            (phone + mail + chat).filter { it.name in readOnlyTools || it.name == Tools.SCREENSHOT && turnCapture != ScreenCapture.None } +
+                webTools(app) + escalationTool(turn, screen)
+        }
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
-            tools = phoneTools(context, turnCapture, TurnGuard.turn(tap)) + homeTools(app) { context } + matrixTools(m) + mailTools(app) + t3Tools(app) + webTools(app) +
-                waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app) + browserTools(app) { context } + uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null }),
+            tools = tools,
             systemPrompt = {
-                SystemPrompt.build(
-                    SystemPrompt.Context(
-                        now = ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy, HH:mm", Locale.ENGLISH)),
-                        timeZone = ZonedDateTime.now().zone.id,
-                        device = Settings.deviceName(app),
-                        battery = batteryText(app),
-                        matrix = m.configured,
-                        followedAgent = followed(),
-                        background = background,
-                        call = AudioContext.now(app).describe(),
-                        screen = if (background) "" else underneath(),
-                    ),
+                val state = SystemPrompt.Context(
+                    now = ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy, HH:mm", Locale.ENGLISH)),
+                    timeZone = ZonedDateTime.now().zone.id,
+                    device = Settings.deviceName(app),
+                    battery = batteryText(app),
+                    matrix = m.configured,
+                    background = turn.background,
+                    call = AudioContext.now(app).describe(),
+                    screen = screen,
                 )
+                if (turn.background) SystemPrompt.build(state) else SystemPrompt.quickAnswer(state)
             },
             prepareImage = ::scaleImage,
         )
     }
 
-    /**
-     * One turn: [text] and [attachments] to the assistant, the transcript
-     * updated as it works. Runs in [turnScope] so it keeps going if the
-     * overlay closes; suspending here waits for the turn to finish without
-     * cancelling it when the caller's scope ends. If a turn is already
-     * running, the message steers it (Turns), or starts the next turn if
-     * that one ends first; this returns once the turn that took it ended.
-     * The message belongs to this conversation from the moment it is sent:
-     * deleted or cleared meanwhile, it runs nowhere.
-     * [background]: a met wait continues the conversation (Waiter), with no screen.
-     */
+    private fun escalationTool(turn: Turns.Turn, screen: String) = object : AssistantTool(
+        Tools.ESCALATE_T3,
+        "Transfer this conversation to a T3 thread for coding, Space work, or other substantial multi-step tasks. This ends your turn.",
+        required = listOf(stringParam("request", "The owner's task with relevant context, ready for T3 to continue")),
+    ) {
+        override suspend fun run(args: Args): ToolOutput {
+            val request = formatForThread(args.string("request"), screen, turn.message.attachments, turn.message.text)
+            // Recording the tool result commits the transfer before any remote launch.
+            return ToolOutput(Transcript.TRANSFER_NOTE, newHandoff(request))
+        }
+    }
+
+    /** Sends and waits for this turn. Closing the calling screen leaves it running. */
     suspend fun send(text: String, attachments: List<AssistAttachment> = emptyList(), shown: String? = null, background: Boolean = false) =
         send(text, attachments, shown, background, tap = null)
 
-    /**
-     * [send] without the wait, on the main thread: the message's handle, to
-     * wait for its turn ([Turns.Sent.join]) or take it back
-     * ([Turns.Sent.cancel]: still preparing or queued, it never starts;
-     * taken, its turn stops). The watch's ask, which its Stop or a newer ask
-     * replaces.
-     */
-    fun post(text: String): Turns.Sent = turns.post(
-        Steering(text),
-        capture = { null },
-        lookup = { null },
-    )
+    internal fun post(
+        text: String,
+        attachments: List<AssistAttachment> = emptyList(),
+        source: AssistantRouteSource,
+        requestId: String = PrismClient.requestId(),
+    ): Turns.Sent = turns.post(Steering(text, attachments, source = source, requestId = requestId))
 
-    /**
-     * [send], for a turn the owner's [tap] on a surface started ([act]): only
-     * here does a turn carry one, so nothing typed, spoken or said by a tool
-     * stands in for it.
-     */
     private suspend fun send(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?) =
         turns.send(
-            Steering(text, attachments, shown),
+            Steering(text, attachments, shown, source = AssistantRouteSource.OVERLAY.takeIf { shown == null && !background }),
             background,
             tap,
-            capture = { null },
-            lookup = { null },
         )
 
     private suspend fun runTurn(t: Turns.Turn) {
-        // The conversation this turn belongs to: once it is deleted
-        // ([dropDeleted]), nothing of the turn reaches the next one.
         val mine = t.conversation
-        val (text, attachments, shown, found) = t.message
-        val timing = TurnTiming()
-        val model = AssistantModel.forTurn(app)
-        if (model == null) {
-            // No model set: the assistant doesn't run, and says why.
-            Log.w(TAG, "assistant turn refused: no model set")
+        val (text, attachments, shown) = t.message
+        val mayUseScreen = !t.background && t.message.source != AssistantRouteSource.WATCH &&
+            (ScreenContext.isDeictic(text) || attachments.any { it.screenshot })
+        val screen = if (mayUseScreen) PrismAssistantSession.current?.under?.let(ScreenContext::describe).orEmpty() else ""
+        val configuredForTurn = configured
+        try {
+            val route = assistantRoute(transcript, configuredForTurn) {
+                val source = t.message.source
+                if (source == null || attachments.isNotEmpty() || text.isBlank()) null
+                else LocalRouter(app, from = { context }).tryHandle(text, source, configuredForTurn)
+            }
+            if (conversationId != mine) return
+            when (route) {
+                is AssistantRoute.Thread -> {
+                    val id = startThread(mine, route.entryId, route.handoff) ?: return
+                    val prompt = formatForThread(text, screen, attachments)
+                    PrismApi.call(app) { sendToAgent(id, T3AssistantPrompt.fit(prompt), t.message.requestId) }
+                    activeAt = nowSeconds()
+                    PrismPush.changed()
+                }
+                is AssistantRoute.Local -> {
+                    apply(Event.Said(shown ?: text))
+                    apply(Event.Answer(route.answer))
+                }
+                AssistantRoute.Koog -> {
+                    val lazyCapture = if (mayUseScreen) ScreenCapture { withContext(Dispatchers.IO) { capture.capture() } } else ScreenCapture.None
+                    runKoog(t, screen, lazyCapture)
+                    if (conversationId != mine) return
+                    handoff?.takeIf { (_, card) -> card.agentId.isBlank() }?.let { (id, card) ->
+                        startThread(mine, id, card)
+                    }
+                }
+                AssistantRoute.StartThread -> {
+                    val previous = transcript.entries.takeLast(8).mapNotNull { entry ->
+                        when (entry) {
+                            is Entry.User -> "Owner: " + entry.text.take(1200)
+                            is Entry.Answer -> "Prism: " + entry.text.take(1200)
+                            else -> null
+                        }
+                    }
+                    val prompt = formatForThread(text, screen, attachments) +
+                        previous.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "\n\n[Earlier conversation]\n").orEmpty()
+                    apply(Event.Said(shown ?: text, attachments.map { it.name }))
+                    val card = newHandoff(prompt, t.message.requestId, text)
+                    transcript = transcript.beginTransfer(card)
+                    save()
+                    val (id, transfer) = checkNotNull(handoff)
+                    startThread(mine, id, transfer)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: PrismError) {
+            if (conversationId == mine) apply(Event.Failed(e.message ?: "The assistant request failed."))
+        } catch (e: Exception) {
+            Log.w(TAG, "assistant route failed (${e.javaClass.simpleName})")
+            if (conversationId == mine) apply(Event.Failed("The assistant request failed."))
+        } finally {
             if (conversationId == mine) {
                 transcript = transcript.settled()
-                    .after(Event.Said(shown ?: text, attachments.map { it.name }))
-                    .after(Event.Failed(Problems.NO_MODEL))
                 save()
+                store(now = true)
             }
+        }
+    }
+
+    private fun newHandoff(request: String, requestId: String = PrismClient.requestId(), title: String = "") =
+        HandoffCard(T3AssistantPrompt.fit(request), requestId, title = title, profile = AssistantProfile.get(app).orEmpty())
+
+    private fun formatForThread(
+        text: String,
+        screen: String,
+        attachments: List<AssistAttachment>,
+        screenRequest: String = text,
+    ): String = T3AssistantPrompt.format(
+        text, screen, attachments.map { AttachmentSummary(it.name, it.mimeType, it.bytes, it.screenshot) }, screenRequest,
+    )
+
+    /** The same persisted request ID is retried when the leader is still launching the thread. */
+    private suspend fun startThread(mine: String, entryId: String, card: HandoffCard): String? {
+        if (card.agentId.isNotBlank()) return card.agentId
+        storing?.cancel()
+        if (!ConversationStore.saveBeforeLaunch(app, snapshot()) || conversationId != mine) return null
+        val model = AgentProfile.model(app, card.profile.ifEmpty { null })
+        var wait = 1500L
+        while (conversationId == mine) {
+            val agent: Agent = PrismApi.call(app) {
+                startAgent("do", AUTO, card.request, card.requestId, model, card.project)
+            }
+            if (conversationId != mine) return null
+            if (agent.id.isNotBlank()) {
+                transcript = transcript.bindThread(entryId, agent.id, agent.title)
+                save()
+                store(now = true)
+                PrismPush.changed()
+                return agentId
+            }
+            delay(wait)
+            wait = (wait * 2).coerceAtMost(5000L)
+        }
+        return null
+    }
+
+    private suspend fun runKoog(t: Turns.Turn, screen: String, turnCapture: ScreenCapture) {
+        val mine = t.conversation
+        val (text, attachments, shown) = t.message
+        val model = AssistantModel.forTurn(app)
+        if (conversationId != mine) return
+        if (model == null) {
+            apply(Event.Said(shown ?: text, attachments.map { it.name }))
+            apply(Event.Failed(Problems.NO_MODEL))
             return
         }
-        val note = notes.take()
-        // The screen at send time for the first screenshot after each message;
-        // a live capture after that, through the session's capture as it is
-        // then (the overlay's, or once it closed, the shell snapshot alone).
-        val harness = harness(model, t.background, t.tap, ScreenCapture { t.takeScreenshot() ?: if (t.background) null else capture.capture() })
+        val timing = TurnTiming()
+        val harness = harness(model, t, screen, turnCapture)
         try {
             val result = harness.run(
                 history, text, attachments,
                 emit = { e -> timing.saw(e); withContext(Dispatchers.Main) { if (conversationId == mine) apply(e) } },
                 saved = { if (conversationId == mine) { history = it; save() } },
-                note = note,
+                note = notes.take(),
                 shown = shown,
-                found = found,
-                drain = t::drain,
-                drainFinal = t::awaitDrain,
             )
             if (conversationId == mine) history = result
         } catch (e: CancellationException) {
-            if (conversationId == mine) transcript = transcript.settled()
             throw e
         } catch (e: Exception) {
-            // Never the exception itself: a gateway's error body can echo what it was sent.
             val problem = Problems.of(
                 e.message.orEmpty(), model,
                 connection = e is java.io.IOException || e.cause is java.io.IOException,
             )
-            // The sentence the owner reads, never the error's body: logcat
-            // keeps what went wrong for later.
             Log.w(TAG, "assistant turn failed (${e.javaClass.simpleName}): $problem")
-            if (conversationId == mine) transcript = transcript.settled().after(Event.Failed(problem))
+            if (conversationId == mine) apply(Event.Failed(problem))
         } finally {
-            // What is still queued starts the next turn (Turns.ended), after this.
             timing.done()
-            if (conversationId == mine) {
-                save()
-                store(now = true)
-            }
             harness.close()
         }
     }
 
-    /**
-     * Stops the turn that is running (the owner's stop): what it did so far
-     * stays, the transcript settles where it got to, and any steering message
-     * still queued starts a follow-up turn so nothing sent is lost.
-     */
-    fun stop() {
-        turns.stop()
-    }
+    /** Stops the active turn; the queue still belongs to this conversation. */
+    fun stop() = turns.stop()
 
-    /**
-     * Opens the connection to the gateway while the owner speaks
-     * (Harness.warm) and picks the Assistant profile's model
-     * (AssistantModel), so the turn's first request needn't. Off the main
-     * thread; nothing without a key.
-     */
+    /** Warms the gateway and model selection while the owner speaks. */
     fun warm() {
-        if (!configured) return
+        if (!configured || handoff != null) return
         val url = Settings.assistantUrl(app)
         storeScope.launch(Dispatchers.IO) { Harness.warm(url) }
-        storeScope.launch(Dispatchers.IO) { AssistantModel.refresh(app) }
-        PhoneIndex.refresh(app)
+        storeScope.launch(Dispatchers.IO) {
+            AssistantModel.refresh(app)
+            PhoneIndex.refresh(app)
+        }
         Waiter.poke(app)
     }
 
@@ -349,23 +414,6 @@ class AssistantSession(
         activeAt = nowSeconds()
         // The owner said what it is about: the strip's label (once per chat).
         if (e is Event.Said) ChatLabeler.ensure(app, conversationId, transcript)
-        if (e is Event.ToolFinished && e.card is HandoffCard && !e.failed) {
-            transcript.latestHandoff()?.let { (id, card) -> onHandoff(id, card) }
-        }
-        save()
-    }
-
-    /** The start of entry [entryId] was refused: its card says why and it isn't asked again. */
-    fun failedStart(entryId: String, why: String) {
-        val card = transcript.card(entryId) as? HandoffCard ?: return
-        transcript = transcript.withCard(entryId, card.copy(failed = why))
-        save()
-    }
-
-    /** The hand-off of entry [entryId] now has its agent (it was still starting). */
-    fun started(entryId: String, agentId: String, title: String) {
-        val card = transcript.card(entryId) as? HandoffCard ?: return
-        transcript = transcript.withCard(entryId, card.copy(agentId = agentId, title = title.ifEmpty { card.title }))
         save()
     }
 
@@ -444,7 +492,7 @@ class AssistantSession(
         return when (val r = UiActions.route(entry.surface, action, entry.trusted)) {
             is UiActions.Route.Turn -> {
                 if (running) return "Prism is still answering; try again in a moment."
-                if (!configured) return "The assistant isn't set up on this phone."
+                if (!configured && handoff == null) return "The assistant isn't set up on this phone."
                 actionScope.launch { send(r.prompt, emptyList(), r.shown, background = false, tap = OwnerTap.of(action)) }
                 null
             }
@@ -586,8 +634,6 @@ class AssistantSession(
         if (attached > 0) return
         context = app
         capture = capture.withoutScreen()
-        onHandoff = { _, _ -> }
-        followed = { null }
     }
 
     /**
@@ -663,6 +709,10 @@ class AssistantSession(
 
     companion object {
         private const val TAG = "PrismAssistant"
+        private val readOnlyTools = setOf(
+            Tools.WEATHER, Tools.FIND_CONTACTS, Tools.CALL_HISTORY, Tools.CALENDAR,
+            Tools.MATRIX_ROOMS, Tools.MATRIX_READ, Tools.MAIL_ACCOUNTS, Tools.MAIL_LIST, Tools.MAIL_READ,
+        )
         /** Where the time of a spoken turn goes, in logcat (VoiceInput logs there too). */
         const val LATENCY = "PrismLatency"
         private const val STORE_AFTER_MS = 1500L
