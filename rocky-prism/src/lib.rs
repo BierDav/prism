@@ -14,6 +14,7 @@ pub mod publications;
 pub mod rank;
 pub mod saved_tools;
 pub mod schema;
+pub mod spaces;
 pub mod subscriptions;
 pub mod types;
 pub mod weekly;
@@ -44,6 +45,7 @@ pub use rank::{
 };
 pub use saved_tools::*;
 pub use schema::{SCHEMA_VERSION, prism_schema};
+pub use spaces::*;
 pub use subscriptions::*;
 pub use types::*;
 pub use weekly::{ANTIGRAVITY, WeeklyActivation, account_of, is_third_party_model};
