@@ -37,8 +37,12 @@ internal object AdbdPort {
     private const val A_CNXN = 0x4e584e43
     private const val A_STLS = 0x534c5453
 
-    /** adbd's wireless-debugging port, trying [hint] first; null if none listens. Blocks: not on the main thread. */
-    fun find(hint: Int?): Int? {
+    /**
+     * adbd's wireless-debugging port, trying [hint] first; null if none
+     * listens. [skip] is never probed (the pairing port: a stray connection
+     * would use up one of its attempts). Blocks: not on the main thread.
+     */
+    fun find(hint: Int?, skip: Int? = null): Int? {
         if (hint != null && isAdbdTls(hint)) return hint
         val (low, high) = range()
         val started = System.nanoTime()
@@ -47,7 +51,7 @@ internal object AdbdPort {
             Thread({
                 var port = low + t
                 while (port <= high && found.get() == 0) {
-                    if (port != hint && isAdbdTls(port)) found.compareAndSet(0, port)
+                    if (port != hint && port != skip && isAdbdTls(port)) found.compareAndSet(0, port)
                     port += THREADS
                 }
             }, "prism-adbd-port-$t").apply {
