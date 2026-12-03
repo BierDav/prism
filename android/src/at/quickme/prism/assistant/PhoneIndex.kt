@@ -35,9 +35,6 @@ internal object PhoneIndex {
     private const val PEOPLE_MS = 10 * 60_000L
     private const val ROOMS_MS = 10 * 60_000L
     private const val AGENTS_MS = 30_000L
-    /** Agents older than this are read again before a turn, for at most [AGENTS_WAIT_MS]. */
-    private const val AGENTS_STALE_MS = 2 * 60_000L
-    private const val AGENTS_WAIT_MS = 1_500L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -81,14 +78,12 @@ internal object PhoneIndex {
         }
     }
 
-    /** What the phone has for [text], framed for the model; null for nothing. Never waits long. */
+    /** What the phone has for [text], framed for the model; null for nothing. Never blocks on network. */
     suspend fun found(c: Context, text: String): String? = withContext(Dispatchers.IO) {
         val app = c.applicationContext
         val started = SystemClock.elapsedRealtime()
         val people = people(app)
-        val agents = agents?.takeIf { it.age() < AGENTS_STALE_MS }?.value
-            ?: withTimeoutOrNull(AGENTS_WAIT_MS) { runCatching { readAgents(app) }.getOrNull() }
-            ?: agents?.value.orEmpty()
+        val agents = agents?.value.orEmpty()
         refresh(app)
         val found = Lookup.find(text, people, rooms(app).orEmpty(), agents)
         Log.i(AssistantSession.LATENCY, "lookup: ${found.people.size} contacts, ${found.rooms.size} rooms, ${found.agents.size} agents in ${SystemClock.elapsedRealtime() - started}ms")
