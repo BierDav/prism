@@ -73,7 +73,7 @@ pub fn netbird_address(address: &str) -> bool {
         .is_ok_and(|ip| ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 0x40)
 }
 
-fn reserved(cfg: &PublishConfig, name: &str) -> bool {
+pub(crate) fn reserved(cfg: &PublishConfig, name: &str) -> bool {
     RESERVED.contains(&name) || cfg.reserved.iter().any(|r| r == name)
 }
 
@@ -226,6 +226,16 @@ pub(crate) async fn post_publication(
             StatusCode::CONFLICT,
             format!("{name}.{} belongs to the cluster", cfg.domain),
         );
+    }
+    match state.client.micro_app_registry().await {
+        Ok(registry) if crate::micro_apps::claims_hostname(&registry, &name) => {
+            return refuse(
+                StatusCode::CONFLICT,
+                format!("{name}.{} belongs to a micro-app", cfg.domain),
+            );
+        }
+        Ok(_) => {}
+        Err(err) => return storage_response(err),
     }
     if req.authenticated && cfg.auth_url.is_empty() {
         return refuse(
@@ -394,23 +404,6 @@ pub fn traefik_config(cfg: &PublishConfig, live: &[PublicationRow]) -> Value {
         }),
     );
     let auth = !cfg.auth_url.is_empty();
-    if auth && live.iter().any(PublicationRow::authenticated) {
-        // oauth2-proxy answers 202 for the signed-in owner and sends anyone
-        // else to QuickMe's sign-in (manifests/auth-pilot/publish-auth.yaml
-        // in selfhosted-platform). Unreachable, it fails closed.
-        middlewares.insert(
-            "publication-auth".into(),
-            json!({"forwardAuth": {
-                "address": format!("{}/", cfg.auth_url.trim_end_matches('/')),
-                "trustForwardHeader": false,
-                "authRequestHeaders": ["Cookie"],
-            }}),
-        );
-        services.insert(
-            "publication-auth".into(),
-            json!({"loadBalancer": {"servers": [{"url": cfg.auth_url}], "passHostHeader": true}}),
-        );
-    }
     for p in live {
         let id = format!("publication-{}", p.name);
         let host = format!("{}.{}", p.name, cfg.domain);
@@ -495,17 +488,57 @@ pub fn traefik_config(cfg: &PublishConfig, live: &[PublicationRow]) -> Value {
             json!({"redirectRegex": {"regex": "^.*$", "replacement": cfg.url(&p.name), "permanent": false}}),
         );
     }
-    json!({"http": {"routers": routers, "services": services, "middlewares": middlewares}})
+    let mut config =
+        json!({"http": {"routers": routers, "services": services, "middlewares": middlewares}});
+    if auth && live.iter().any(PublicationRow::authenticated) {
+        add_owner_auth(&mut config["http"], cfg);
+    }
+    config
+}
+
+pub(crate) fn add_owner_auth(http: &mut Value, cfg: &PublishConfig) {
+    // oauth2-proxy answers 202 for the signed-in owner and sends anyone else
+    // to QuickMe's sign-in. An unreachable proxy fails closed.
+    http["middlewares"]["publication-auth"] = json!({"forwardAuth": {
+        "address": format!("{}/", cfg.auth_url.trim_end_matches('/')),
+        "trustForwardHeader": false,
+        "authRequestHeaders": ["Cookie"],
+    }});
+    http["services"]["publication-auth"] = json!({"loadBalancer": {
+        "servers": [{"url": cfg.auth_url}],
+        "passHostHeader": true,
+    }});
 }
 
 pub(crate) async fn get_traefik(State(state): State<AppState>) -> Response {
     let now = (state.now_fn)();
-    match state.client.live_publications(now).await {
-        Ok(live) => Json(traefik_config(&state.cfg.publish, &live)).into_response(),
+    let cfg = &state.cfg.publish;
+    match tokio::try_join!(
+        state.client.live_publications(now),
+        state.client.micro_app_registry(),
+    ) {
+        Ok((live, registry)) => {
+            // A race across replicas can register both types under one
+            // hostname. Neither route should win over the other.
+            let unclaimed: Vec<_> = live
+                .iter()
+                .filter(|row| !crate::micro_apps::claims_hostname(&registry, &row.name))
+                .cloned()
+                .collect();
+            let mut config = traefik_config(cfg, &unclaimed);
+            crate::micro_apps::add_traefik_routes(
+                &mut config["http"],
+                cfg,
+                &registry,
+                &live,
+                state.event_key.as_deref(),
+            );
+            Json(config).into_response()
+        }
         // An error keeps Traefik's last configuration: leases lapse there
         // only once the replica answers again.
         Err(err) => {
-            eprintln!("prism-worker: publications for Traefik: {err}");
+            eprintln!("prism-worker: exposure routes for Traefik: {err}");
             (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response()
         }
     }

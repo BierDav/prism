@@ -4,7 +4,7 @@
 //! The worker's machine and device API shares the host's health listeners
 //! (the NetBird address and loopback; a wildcard bind serves `/health`
 //! alone). Admin requests must connect over loopback. Edge Traefik reads
-//! the publications at `GET /traefik` with its token ([`TraefikAccess`]),
+//! the exposure routes at `GET /traefik` with its token ([`TraefikAccess`]),
 //! on loopback too.
 
 use crate::authorize::{HttpRoutes, SurfacePermission};
@@ -150,12 +150,14 @@ pub fn host_router_with_mesh(
         )
         .into_router();
     let public = crate::http::api_routes(state.clone());
+    let holding = crate::micro_apps::holding_route().with_state(state.clone());
     let admin = crate::http::admin_routes(state.clone())
         .merge(crate::admin::internal_router(state))
         .route_layer(middleware::from_fn(loopback_only));
     host_health_router(answer, mesh_health)
         .merge(public)
         .merge(edge)
+        .merge(holding)
         .merge(admin)
 }
 
