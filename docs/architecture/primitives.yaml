@@ -133,6 +133,18 @@ primitives:
       - docs/rocky-v73-migration.md
     adrs: []
 
+  - id: saved-tools
+    group: sync
+    name: Saved tools
+    summary: Versioned TS tools in Rocky (save, search, rollback) and the typed @prism/tools wrappers prism host materializes from them.
+    code:
+      - rocky-prism/src/saved_tools.rs
+      - worker/src/saved_tools.rs
+    docs:
+      - docs/saved-tools.md
+      - docs/proposals/agent-platform.md
+    adrs: []
+
   - id: rocky-prism-ffi
     group: sync
     name: Rocky Prism FFI bindings
