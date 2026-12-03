@@ -9,12 +9,13 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// 6 added the subscriptions' tables (`subscriptions`, `subscription_state`,
 /// `subscription_events`, `subscription_tests`); version 7 added `memories`,
 /// the agents' shared memory (rocky-prism/src/memories.rs). Version 8 added
-/// `saved_tools` and `saved_tool_revisions`. Version 9 adds `automations`,
-/// background Bun/TS scripts with optional micro-app cards. All are
+/// `saved_tools` and `saved_tool_revisions`. Version 9 added `automations`,
+/// background Bun/TS scripts with optional micro-app cards. Version 10
+/// adds `spaces` for isolated worktrees. All are
 /// additive changes, which the first issuer opening with them publishes as a
 /// `continue` seal and every other replica follows (docs/worker.md,
 /// "Schema changes").
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -942,6 +943,30 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                         .required()
                         .default(""),
                 )
+                .column(Column::new("updated_at", Affinity::Integer).required()),
+        )
+        .table(
+            // Isolated agent & build workspaces (rocky-prism/src/spaces.rs):
+            // one row per Space, keyed by `id`, with a worktree at `/work/<space>`
+            // and an optional pinned Nix devshell (`flake_ref`).
+            Table::replayed("spaces")
+                .column(Column::new("space_id", Affinity::Text).required())
+                .column(Column::new("name", Affinity::Text).required())
+                .column(
+                    Column::new("repo_url", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("branch", Affinity::Text).required().default(""))
+                .column(Column::new("host", Affinity::Text).required())
+                .column(Column::new("work_path", Affinity::Text).required())
+                .column(Column::new("status", Affinity::Text).required())
+                .column(
+                    Column::new("flake_ref", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("created_at", Affinity::Integer).required())
                 .column(Column::new("updated_at", Affinity::Integer).required()),
         )
         .build()
