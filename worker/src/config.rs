@@ -189,6 +189,11 @@ pub struct Config {
     /// with the telemetry credential. Empty turns the log off.
     #[serde(default)]
     pub placement_log_url: String,
+    /// ClickHouse's HTTP interface, where run records go
+    /// (`observability.prism_run_records`, `run_records.rs`), with the
+    /// telemetry credential. Empty turns them off.
+    #[serde(default)]
+    pub run_records_url: String,
     /// ClickHouse's HTTP interface, where placement reads every gateway
     /// account's usage (`ai_usage.account_limits`, `usage.rs`) as
     /// `metrics_user`. Empty: placement ranks with the hosts' own readings.
