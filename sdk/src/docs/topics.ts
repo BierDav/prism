@@ -38,7 +38,7 @@ export const CONCEPT_DOCS: DocEntry[] = [
     body: [
       "Codes: `invalid` (400), `unauthorized` (401), `forbidden` (403, e.g. a tool run without its scopes), `not_found` (404), `conflict` (409), `unavailable` (503 and other 5xx), `network` (no answer; status 0) and `config` (the client cannot be set up).",
       "The message carries Prism's `error` text, which is written for the owner and safe to show.",
-      "`prism.fetch` is the exception for upstream answers: a non-2xx status from the upstream service comes back as a normal Response; only refusals by the proxy throw.",
+      "`prism.fetch` returns 2xx upstream answers as a normal Response; proxy refusals and upstream errors or redirects throw PrismError.",
     ].join("\n\n"),
     examples: [
       'import { PrismError } from "@prism/sdk";\ntry {\n  await prism.tools.info("missing");\n} catch (err) {\n  if (err instanceof PrismError && err.code === "not_found") console.log("no such tool");\n  else throw err;\n}',

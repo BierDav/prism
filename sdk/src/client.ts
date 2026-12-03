@@ -6,6 +6,7 @@ import { resolveConfig, type ConfigSources } from "./config.ts";
 import { PrismError, errorFromResponse } from "./errors.ts";
 import { getLocalDoc, searchLocalDocs } from "./docs/registry.ts";
 import type {
+  DeleteMemoryOptions,
   DocEntry,
   DocHit,
   MemoryEntry,
@@ -56,21 +57,10 @@ function searchQuery(query: string, options: SearchOptions = {}): string {
   return params.toString();
 }
 
-function toBase64(bytes: Uint8Array): string {
-  return Buffer.from(bytes).toString("base64");
-}
-
-function fromBase64(text: string): Uint8Array<ArrayBuffer> {
-  return new Uint8Array(Buffer.from(text, "base64"));
-}
-
 /** The answer the credential proxy wraps an upstream response in. */
 interface ProxyAnswer {
   status: number;
-  statusText?: string;
-  headers?: Record<string, string>;
-  body?: string;
-  bodyEncoding?: "base64";
+  body: string;
 }
 
 export class PrismClient {
@@ -132,10 +122,10 @@ export class PrismClient {
    * Makes an outbound HTTP request with an integration's credentials, without
    * the script ever seeing them. Prism's credential proxy injects the secret
    * server-side and only lets the request through to hosts on that
-   * integration's allowlist. Returns the upstream answer as a standard
-   * `Response` (a non-2xx upstream status is not an error); a refusal by the
-   * proxy itself (unknown integration, host not allowed) throws a PrismError.
-   * Do not set `Authorization` yourself: the proxy replaces it.
+   * integration's allowlist. Returns the 2xx upstream answer as a standard
+   * `Response`; a refusal by the proxy (unknown integration, host not allowed)
+   * or an upstream error/redirect throws a PrismError. Only `accept` and
+   * `content-type` headers are forwarded; do not set `Authorization` yourself.
    *
    * @topic fetch
    * @example
@@ -156,28 +146,24 @@ export class PrismClient {
     } catch (err) {
       throw new PrismError(`fetch: ${(err as Error).message}`, "invalid", 0, { cause: err });
     }
-    const headers: Record<string, string> = {};
-    request.headers.forEach((value, key) => {
-      headers[key] = value;
-    });
-    const raw = request.body ? new Uint8Array(await request.arrayBuffer()) : undefined;
+    const accept = request.headers.get("accept") ?? undefined;
+    const contentType = request.headers.get("content-type") ?? undefined;
+    const body = request.body ? await request.text() : undefined;
     const answer = await this.call<ProxyAnswer>("POST", "/v1/proxy/fetch", {
       integration,
       url: request.url,
       method: request.method,
-      headers,
-      ...(raw ? { body: toBase64(raw), bodyEncoding: "base64" } : {}),
+      ...(body !== undefined ? { body } : {}),
+      ...(accept !== undefined ? { accept } : {}),
+      ...(contentType !== undefined ? { content_type: contentType } : {}),
     });
     if (typeof answer?.status !== "number") {
       throw new PrismError("POST /v1/proxy/fetch: answer has no upstream status", "invalid", 200);
     }
-    const bytes = answer.body === undefined ? null : answer.bodyEncoding === "base64" ? fromBase64(answer.body) : new TextEncoder().encode(answer.body);
     // Response rejects a body on null-body statuses (204, 304, …).
     const nullBody = [101, 103, 204, 205, 304].includes(answer.status);
-    return new Response(nullBody ? null : bytes, {
+    return new Response(nullBody ? null : (answer.body ?? ""), {
       status: answer.status,
-      statusText: answer.statusText ?? "",
-      headers: answer.headers ?? {},
     });
   }
 }
@@ -319,46 +305,68 @@ export class MemoryApi {
 
   /**
    * Searches the shared memory every agent reads and writes, independent of
-   * threads or harness sessions. Memories can go stale: check `verifiedAt`
-   * and verify a memory before acting on it.
+   * threads or harness sessions. Omit `query` (or pass `""`) to list all
+   * memories. Memories can go stale: check `verifiedAt` and verify a memory
+   * before acting on it.
    *
    * @topic memory.search
    * @example
    * const notes = await prism.memory.search("staging database", { limit: 5 });
    */
-  async search(query: string, options?: SearchOptions): Promise<MemoryEntry[]> {
-    requireText(query, "query");
-    const answer = await this.#client.call<{ memories: MemoryEntry[] }>("GET", `/v1/memory?${searchQuery(query, options)}`);
-    return answer.memories ?? [];
+  async search(query = "", options?: SearchOptions): Promise<MemoryEntry[]> {
+    if (typeof query !== "string") {
+      throw new PrismError("query must be a string", "invalid");
+    }
+    const trimmed = query.trim();
+    const path = trimmed ? `/v1/memories?${new URLSearchParams({ q: trimmed }).toString()}` : "/v1/memories";
+    const answer = await this.#client.call<{ memories: MemoryEntry[] }>("GET", path);
+    const memories = answer.memories ?? [];
+    return options?.limit === undefined ? memories : memories.slice(0, options.limit);
   }
 
   /**
-   * Loads one memory by id.
+   * Loads one memory by key.
    *
    * @topic memory.get
    */
-  async get(id: string): Promise<MemoryEntry> {
-    requireText(id, "id");
-    return this.#client.call<MemoryEntry>("GET", `/v1/memory/${seg(id)}`);
+  async get(key: string): Promise<MemoryEntry> {
+    requireText(key, "key");
+    const answer = await this.#client.call<{ memory: MemoryEntry }>("GET", `/v1/memories/${seg(key)}`);
+    return answer.memory;
   }
 
   /**
-   * Saves a new memory, or updates one when `id` is set. Pass
-   * `verified: true` after checking that a memory still holds.
+   * Saves a new memory or updates an existing one (verify-first). Omit
+   * `expectedVersion` when creating a new memory; pass the version you read
+   * and verified when updating. A version mismatch throws `409 conflict`.
    *
    * @topic memory.save
    * @example
-   * await prism.memory.save({ content: "Staging DB moved to db-2.internal", tags: ["staging"], verified: true });
+   * await prism.memory.save({ key: "staging.db", content: "Staging DB moved to db-2.internal", tags: ["staging"] });
    */
   async save(input: SaveMemoryInput): Promise<MemoryEntry> {
+    const key = requireText(input?.key, "key");
     const body = {
       content: requireText(input?.content, "content"),
       tags: requireStrings(input.tags, "tags"),
-      ...(input.verified ? { verified: true } : {}),
+      ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+      ...(input.sourceAgent !== undefined ? { sourceAgent: input.sourceAgent } : {}),
     };
-    if (input.id !== undefined) {
-      return this.#client.call<MemoryEntry>("PUT", `/v1/memory/${seg(requireText(input.id, "id"))}`, body);
-    }
-    return this.#client.call<MemoryEntry>("POST", "/v1/memory", body);
+    const answer = await this.#client.call<{ memory: MemoryEntry }>("PUT", `/v1/memories/${seg(key)}`, body);
+    return answer.memory;
+  }
+
+  /**
+   * Deletes one memory by key. Pass `expectedVersion` to guard against
+   * deleting a memory that changed since you read it (`409 conflict`).
+   *
+   * @topic memory.delete
+   * @example
+   * await prism.memory.delete("staging.db", { expectedVersion: 2 });
+   */
+  async delete(key: string, options?: DeleteMemoryOptions): Promise<void> {
+    requireText(key, "key");
+    const qs = options?.expectedVersion !== undefined ? `?${new URLSearchParams({ expectedVersion: String(options.expectedVersion) }).toString()}` : "";
+    await this.#client.call<void>("DELETE", `/v1/memories/${seg(key)}${qs}`);
   }
 }
