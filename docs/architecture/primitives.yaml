@@ -1,0 +1,106 @@
+# Prism system primitives map (taxonomy)
+#
+# Stable vocabulary of Prism's core primitives, their code roots, docs, and ADRs.
+# Update this file only when adding, removing, or materially reshaping a primitive
+# or adding/superseding an ADR. Validate with:
+#   python3 scripts/check-primitives.py
+
+version: 1
+
+groups:
+  - id: clients
+    name: Client apps & surfaces
+  - id: runtime
+    name: Host & worker runtimes
+  - id: sync
+    name: Local-first sync & state
+  - id: infra
+    name: Deployment & tooling
+
+primitives:
+  - id: android-app
+    group: clients
+    name: Android app
+    summary: Native Android client (Rocky replica, voice, approvals, questions, notifications).
+    code:
+      - android/
+    docs:
+      - docs/android-enrollment.md
+      - docs/assistant-audio.md
+      - docs/calls.md
+      - docs/pixel-buds.md
+    adrs: []
+
+  - id: macos-app
+    group: clients
+    name: macOS app
+    summary: Native macOS client (Rocky replica, approvals, notifications).
+    code:
+      - macos/
+    docs:
+      - docs/direct-fix.md
+    adrs: []
+
+  - id: shared-kmp
+    group: clients
+    name: Shared Kotlin Multiplatform library
+    summary: Shared client models and logic used across Android and macOS.
+    code:
+      - shared/
+    docs: []
+    adrs: []
+
+  - id: prism-cli-and-host
+    group: runtime
+    name: Prism CLI & prism host
+    summary: Unified prism binary serving CLI commands and the resident dev-host daemon.
+    code:
+      - cli/
+    docs:
+      - docs/prism-api.md
+      - docs/proposals/agent-platform.md
+    adrs:
+      - docs/decisions/0001-vendor-agnostic-platform.md
+
+  - id: prism-worker
+    group: runtime
+    name: Prism worker (cluster)
+    summary: Cluster worker pods (Rocky replicas, leader loop, HTTP API, T3 scans, pushes) being phased out under P10.
+    code:
+      - worker/
+    docs:
+      - docs/worker.md
+      - docs/placement.md
+      - docs/quickme.md
+    adrs: []
+
+  - id: rocky-prism
+    group: sync
+    name: Rocky Prism core
+    summary: Rocky CRDT schema, client wrapper, sync, sealing, and phase 3 claiming logic.
+    code:
+      - rocky-prism/
+    docs:
+      - docs/rocky-v72-migration.md
+      - docs/rocky-v73-migration.md
+    adrs: []
+
+  - id: rocky-prism-ffi
+    group: sync
+    name: Rocky Prism FFI bindings
+    summary: UniFFI Rust-to-Kotlin/Swift bindings for the Android and macOS apps.
+    code:
+      - rocky-prism-ffi/
+      - uniffi-bindgen/
+    docs: []
+    adrs: []
+
+  - id: cluster-deploy
+    group: infra
+    name: Cluster deployment manifests
+    summary: Kubernetes manifests and jobs for prism-worker (to be retired under P10).
+    code:
+      - deploy/
+    docs:
+      - docs/worker.md
+    adrs: []
