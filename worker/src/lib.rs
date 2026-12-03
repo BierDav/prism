@@ -8,6 +8,7 @@ pub mod agents;
 pub mod android;
 pub mod android_settings;
 pub mod approvals;
+mod assistant_routes;
 pub mod auth;
 mod authorize;
 pub mod automations;

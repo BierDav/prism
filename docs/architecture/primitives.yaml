@@ -109,6 +109,16 @@ primitives:
       - docs/proposals/lobby-and-scheduler.md
     adrs: []
 
+  - id: assistant-routing-telemetry
+    group: runtime
+    name: Assistant routing telemetry
+    summary: Records Android Assistant routing decisions and Jev timings and token counts in ClickHouse.
+    code:
+      - worker/src/assistant_routes.rs
+    docs:
+      - docs/worker.md
+    adrs: []
+
   - id: surface-authorization
     group: runtime
     name: Surface authorization

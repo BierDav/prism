@@ -650,6 +650,87 @@ GROUP BY repository, workload_key, host
 ORDER BY repository, workload_key, median_s
 ```
 
+## Assistant routing decisions
+
+Android sends one routing decision or a nonempty JSON array to
+`POST /v1/telemetry/assistant-routes`, with the same Basic auth as phone
+metrics and a 64 KiB request limit. The worker validates the whole request
+before accepting it. It returns `400` for invalid records, `413` for a body
+over the limit, and `202` when it starts a background ClickHouse write.
+Failed inserts are logged by the worker.
+
+The worker uses the existing `telemetry_user` and password for the insert.
+When `telemetry_url` ends in `/write` or `/api/v1/write`, the worker uses
+`placement_log_url` for SQL. On a shared listener without a placement log
+URL, it removes the remote-write suffix. A SQL URL in `telemetry_url` can
+also be used directly.
+
+Use Unix milliseconds in `ts_ms` and `overlay`, `watch`, or `buds` in
+`source`. Send Noul probabilities as a JSON object encoded in a string,
+with capability names as keys and values from 0 to 1. Send the Call 2
+result as a JSON value encoded in a string. Either JSON field can be an
+empty string when the data is unavailable. Use an empty branch name when
+Call 2 was skipped, and include a reason for `t3_fallback`.
+
+Provision the table in ClickHouse before sending decisions.
+
+```sql
+CREATE TABLE IF NOT EXISTS observability.prism_assistant_routes (
+  ts_ms Int64,
+  device String,
+  source LowCardinality(String),
+  utterance_len UInt32,
+  deictic_screen Bool,
+  jev_call1_ms UInt32,
+  jev_call1_input_tokens UInt32,
+  jev_call1_output_tokens UInt32,
+  jev_call1_probs_json String,
+  jev_call2_branch LowCardinality(String),
+  jev_call2_ms UInt32,
+  jev_call2_input_tokens UInt32,
+  jev_call2_output_tokens UInt32,
+  jev_call2_result_json String,
+  route_taken LowCardinality(String),
+  fallback_reason String,
+  total_ms UInt32,
+  outcome LowCardinality(String)
+) ENGINE = MergeTree
+ORDER BY (ts_ms, device);
+```
+
+Compare seven days of Jev decisions by Call 2 branch, including decisions
+that skipped Call 2. Supply input and output prices in dollars per million
+tokens as ClickHouse query parameters to estimate the combined cost of both
+Jev calls. The fallback counts show where to look when tuning thresholds.
+
+```sql
+WITH per_reason AS (
+  SELECT if(empty(jev_call2_branch), '(no Call 2)', jev_call2_branch) AS branch,
+         route_taken = 't3_fallback' AS fell_back,
+         if(fell_back, fallback_reason, '') AS reason,
+         count() AS decisions,
+         sum(total_ms) AS latency_ms,
+         sum(jev_call1_input_tokens) + sum(jev_call2_input_tokens) AS input_tokens,
+         sum(jev_call1_output_tokens) + sum(jev_call2_output_tokens) AS output_tokens
+  FROM observability.prism_assistant_routes
+  WHERE ts_ms >= toUnixTimestamp64Milli(now64(3) - INTERVAL 7 DAY)
+  GROUP BY branch, fell_back, reason
+)
+SELECT branch,
+       sum(decisions) AS branch_hits,
+       round(100.0 * branch_hits / sum(branch_hits) OVER (), 2) AS hit_pct,
+       round(sum(latency_ms) / branch_hits, 1) AS avg_total_ms,
+       sum(input_tokens) AS branch_input_tokens,
+       sum(output_tokens) AS branch_output_tokens,
+       round((branch_input_tokens * {input_usd_per_million:Float64}
+            + branch_output_tokens * {output_usd_per_million:Float64}) / 1000000, 6)
+         AS estimated_cost_usd,
+       groupArrayIf((reason, decisions), fell_back) AS fallback_reason_counts
+FROM per_reason
+GROUP BY branch
+ORDER BY branch_hits DESC;
+```
+
 ## HTTP on prism.quickme.at
 
 The worker keeps the paths that outside callers use:
@@ -709,6 +790,9 @@ The worker keeps the paths that outside callers use:
   never waits on Rocky's storage. It answers with the upstream's status
   (`502` when the upstream refuses the worker's credential or is
   unreachable, `504` after 10 s, `503` until configured).
+- `POST /v1/telemetry/assistant-routes` records Android Assistant decisions
+  in ClickHouse using the phone's telemetry credential. See
+  [Assistant routing decisions](#assistant-routing-decisions).
 - `POST /v1/publications`, `PUT|DELETE /v1/publications/{id}`: `prism
   publish` creates, renews and ends a publication (machine token, "Publications")
 - `GET|POST /v1/contacts`, `GET|PATCH|DELETE /v1/contacts/{id}`: `prism
@@ -1954,7 +2038,7 @@ Beyond the network settings above:
 | `PRISM_ALERTS_TOKEN(_FILE)` | Optional: the bearer token Alertmanager's webhook must carry. |
 | `PRISM_METRICS_PASSWORD(_FILE)` | Password of `metrics_user` (ClickHouse's `telemetry_reader`), for host metrics (PromQL, `metrics_url`) and the accounts' usage (`usage_url`, which needs `SELECT` on `ai_usage.account_limits`). |
 | `PRISM_TEXT_GENERATION_KEY(_FILE)` | API key for OpenAI-compatible text generation (magic picks). |
-| `PRISM_TELEMETRY_PASSWORD(_FILE)` | The password for `telemetry_user` (default `prism_phone`). Used for phone telemetry (`POST /v1/telemetry/write` and `telemetry_url`), placement decisions (`placement_log_url`), and run records and workload records (`run_records_url`). |
+| `PRISM_TELEMETRY_PASSWORD(_FILE)` | The password for `telemetry_user` (default `prism_phone`). Used for phone metrics and assistant routing decisions, placement decisions (`placement_log_url`), and run records and workload records (`run_records_url`). |
 | `PRISM_ROCKY_STATUS_EVERY` | Seconds between the checks of Rocky's status (default 60; `0` turns them off; "Rocky's own status"). |
 | `PRISM_LEADER_LEASE` | The Lease's name (default `prism-worker-leader`). |
 | `PRISM_LEADER_NAMESPACE` | Its namespace (default: the pod's own). |
