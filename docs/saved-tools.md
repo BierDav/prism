@@ -2,8 +2,8 @@
 
 Saved tools are small TypeScript scripts an agent saves once and calls again
 by name (docs/proposals/agent-platform.md, "Platform primitives", item 7).
-This first version covers storage, versioning and typed wrappers. The wrappers
-need a server-side implementation of `prism.tools.run`.
+Use `prism.tools` to search, inspect, save and run them, or call them through
+the typed `@prism/tools` wrappers.
 
 ## Storage (`rocky-prism/src/saved_tools.rs`)
 
@@ -50,8 +50,28 @@ most 64 KiB, no bundled dependencies), `updated_at` and `updated_by`.
 | `package.json` | Names the package `@prism/tools` (types `index.d.ts`, code `index.ts`) |
 | `.prism-tools` | Marks the directory as Prism's |
 
-A tool's source never reaches the host's files. The only part of a tool that
-reaches runnable code is its name, which is checked again before writing,
-because rows can come from any replica. Wrappers for deleted tools, and any
-other stray files, are removed. If the directory already holds files and has
-no `.prism-tools` marker, `prism host` leaves it alone.
+Wrappers contain the validated tool name and delegate execution to the SDK.
+Wrappers for deleted tools and other stray files are removed. If the
+directory already holds files and has no `.prism-tools` marker, `prism host`
+leaves it alone.
+
+## Execution
+
+The worker and `prism host` serve the [saved tools API](prism-sdk.md#saved-tools).
+A run executes the current saved version as a TypeScript module and awaits
+its default export. Bun runs as the serving Prism process's OS user, so the
+dev hosts allowed to invoke this API and the saved scripts they run must be trusted.
+The worker image and Nix package supply Bun. Source builds use Bun from `PATH`.
+
+The runner supplies `PRISM_URL` and an ephemeral `PRISM_TOKEN` to the bundled
+`@prism/sdk`. The token works only for that run's loopback credential proxy
+and only for integrations declared as `proxy:<integration>` in the tool's
+`scopes`. Grant those scopes to the calling machine in the executing
+server's config, for example `"tool_scopes": {"dev-host": ["proxy:issues"]}`.
+Configure the corresponding `proxy_integrations` and secret on that server.
+Tools can leave `scopes` empty to run without proxy access.
+
+Runs have a 25-second Bun execution timeout and a 2 MiB JSON result limit.
+Prism returns a `runId` for each execution and sends running and final
+records to ClickHouse when `run_records_url` is set. The proxy records
+outbound writes before sending them. Each run request launches one attempt.

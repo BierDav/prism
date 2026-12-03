@@ -21,6 +21,8 @@ on:
       - cli/**
       - rocky-prism/**
       - rocky-prism-ffi/**
+      - sdk/package.json
+      - sdk/src/**
       - uniffi-bindgen/**
       - worker/**
       - .config/nextest.toml
@@ -76,6 +78,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
       # nextest runs the tests side by side, this shard's slice of them; its
       # ci profile (.config/nextest.toml) gives a failed test up to two more
       # attempts, for the timing-sensitive sync tests.
@@ -145,6 +150,7 @@ jobs:
             -f worker/Dockerfile --target prebuilt --load -t "$IMAGE:$ARCH_TAG" dist
           docker run --rm "$IMAGE:$ARCH_TAG" --help
           docker run --rm --entrypoint /prism "$IMAGE:$ARCH_TAG" --help
+          docker run --rm --entrypoint /usr/local/bin/bun "$IMAGE:$ARCH_TAG" --version
           config="$(docker image inspect --format '{{.Config.User}} {{json .Config.Entrypoint}} {{.Architecture}}' "$IMAGE:$ARCH_TAG")"
           echo "$config"
           [ "$config" = '65532 ["/prism-worker"] ${{ matrix.arch }}' ]
@@ -200,7 +206,7 @@ jobs:
           # Only a newer commit that builds a worker image owns the pin.
           for attempt in 1 2 3 4; do
             git fetch origin main
-            if [ -n "$(git log --format=%H "${SHA}..origin/main" -- Cargo.toml Cargo.lock cli rocky-prism rocky-prism-ffi uniffi-bindgen worker .config/nextest.toml .dockerignore .github/workflows/worker.yaml)" ]; then
+            if [ -n "$(git log --format=%H "${SHA}..origin/main" -- Cargo.toml Cargo.lock cli rocky-prism rocky-prism-ffi sdk/package.json sdk/src uniffi-bindgen worker .config/nextest.toml .dockerignore .github/workflows/worker.yaml)" ]; then
               echo "a newer worker build on main owns the pin"
               exit 0
             fi

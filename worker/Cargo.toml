@@ -32,7 +32,8 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "fs"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "fs", "process"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 toml = "0.5"
 url = "2"
@@ -54,5 +55,4 @@ axum = { version = "0.8", features = ["ws"] }
 http-body-util = "0.1"
 p256 = { version = "0.13", features = ["ecdsa"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
-tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

@@ -158,12 +158,15 @@ primitives:
   - id: saved-tools
     group: sync
     name: Saved tools
-    summary: Versioned TS tools in Rocky (save, search, rollback) and the typed @prism/tools wrappers prism host materializes from them.
+    summary: Versioned TypeScript tools in Rocky with HTTP search, save, rollback, scoped Bun execution, and typed @prism/tools wrappers.
     code:
       - rocky-prism/src/saved_tools.rs
       - worker/src/saved_tools.rs
+      - worker/src/tools_api.rs
+      - worker/src/run_tool.ts
     docs:
       - docs/saved-tools.md
+      - docs/prism-sdk.md
       - docs/proposals/agent-platform.md
     adrs: []
 
