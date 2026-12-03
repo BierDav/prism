@@ -679,7 +679,7 @@ chosen without one.
 
 Settled decisions from reviewing Kody's architecture and adapting what fits Prism's owner-only, local-first model:
 
-1. **Scripting-first Prism SDK + on-demand API docs.** Instead of a large static MCP tool catalog or a remote MCP `execute` sandbox, Prism exposes a typed TypeScript SDK (`@prism/sdk`) and progressive on-demand API docs discovery. Agents write and run normal scripts in their native shell/runtime.
+1. **Scripting-first Prism SDK + on-demand API docs.** Instead of a large static MCP tool catalog or a remote MCP `execute` sandbox, Prism exposes a typed TypeScript SDK (`@prism/sdk`) and progressive on-demand API docs discovery. Agents write and run normal scripts in their native shell/runtime. The SDK and its HTTP contract: [docs/prism-sdk.md](../prism-sdk.md).
 2. **Zero-secret-exposure credential proxy.** Raw OAuth tokens and API keys never enter agent prompts or Space filesystems. Outbound credentialed requests go through Prism's authenticated proxy, which injects secrets server-side and enforces a strict **per-integration host allowlist** to prevent token exfiltration.
 3. **One authorization gate on every surface.** Every HTTP route, SDK operation, and capability declares its required permission at definition time and passes through a single `authorize()` check.
 4. **Strict vendor-agnostic platform rule.** No provider-named types, branches, or handlers (e.g. `github-*`, `google-*`) in Prism's core platform code. Provider differences are expressed as generic configuration/presets over the credential proxy and SDK (see [ADR 0001](../decisions/0001-vendor-agnostic-platform.md)).

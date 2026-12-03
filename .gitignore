@@ -9,3 +9,6 @@ worker/target/
 /build/
 /android/jniLibs/
 .kotlin/
+
+# @prism/sdk (sdk/)
+/sdk/node_modules/
