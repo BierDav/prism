@@ -2426,6 +2426,10 @@ pub async fn main() -> Result<(), Failure> {
             every,
         ));
     }
+    // Rocky's saved tools as the read-only `@prism/tools` package
+    // (`~/.prism/tools`, or `PRISM_HOST_TOOLS_DIR`; `off` turns it off).
+    let saved_tools = crate::saved_tools::tools_dir(|k| std::env::var(k).ok())
+        .map(|dir| tokio::spawn(crate::saved_tools::watch(Arc::clone(&client), dir)));
     let mut work = HostWork::new(Arc::clone(&client), &settings.machine, settings.t3.clone());
     work.aliases = settings.aliases.clone();
     work.data_dir = PathBuf::from(&settings.data_dir);
@@ -2441,6 +2445,10 @@ pub async fn main() -> Result<(), Failure> {
         })
     });
     let stopped = run(Arc::new(work), stop).await;
+    if let Some(task) = saved_tools {
+        task.abort();
+        let _ = task.await;
+    }
     if let Some(task) = netbird_task {
         task.abort();
         let _ = task.await;

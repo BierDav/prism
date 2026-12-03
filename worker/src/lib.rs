@@ -40,6 +40,7 @@ pub mod quickme;
 pub mod rocky_route;
 pub mod rocky_status;
 pub mod run_records;
+pub mod saved_tools;
 #[cfg(feature = "scripts")]
 pub mod subscriptions;
 pub mod t3;
