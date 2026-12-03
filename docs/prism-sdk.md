@@ -59,9 +59,10 @@ single `authorize()` gate (platform primitive 3).
 | `fetch(integration, url, init)` | `POST /v1/proxy/fetch` | see below | see below |
 | `docs.search(q)` | `GET /v1/docs?q=&limit=` | | `{"hits": DocHit[]}` |
 | `docs.get(topic)` | `GET /v1/docs/{topic}` | | `DocEntry` |
-| `memory.search(q, {limit})` | `GET /v1/memory?q=&limit=` | | `{"memories": MemoryEntry[]}` |
-| `memory.get(id)` | `GET /v1/memory/{id}` | | `MemoryEntry` |
-| `memory.save(input)` | `POST /v1/memory`, or `PUT /v1/memory/{id}` with `id` | `{content, tags, verified?}` | `MemoryEntry` |
+| `memory.search(q?, {limit})` | `GET /v1/memories[?q=]` | | `{"memories": MemoryEntry[]}` |
+| `memory.get(key)` | `GET /v1/memories/{key}` | | `{"memory": MemoryEntry}` |
+| `memory.save(input)` | `PUT /v1/memories/{key}` | `{content, tags?, expectedVersion?, sourceAgent?}` | `{"memory": MemoryEntry}` |
+| `memory.delete(key, {expectedVersion})` | `DELETE /v1/memories/{key}[?expectedVersion=N]` | | `204 No Content` |
 
 The SDK's own docs topics (`prism.docs.get("types.ToolInfo")`) define the
 shapes, generated from `sdk/src/types.ts`.
@@ -86,27 +87,26 @@ request to the host:
   "integration": "issues",
   "url": "https://git.example.com/api/v1/issues",
   "method": "POST",
-  "headers": {"content-type": "application/json"},
-  "body": "<base64>",
-  "bodyEncoding": "base64"
+  "body": "{\"title\":\"bug\"}",
+  "accept": "application/json",
+  "content_type": "application/json"
 }
 ```
 
-`body` and `bodyEncoding` are left out when the request has no body. The host
-injects the integration's secret server-side and replaces any `Authorization`
-header. It forwards the request only when the host is on that integration's
-allowlist (platform primitive 2). It answers with the upstream response in an
-envelope:
+`body`, `accept`, and `content_type` are left out when not set on the request.
+The host injects the integration's secret server-side and forwards the request
+only when the host is on that integration's allowlist (platform primitive 2).
+It answers with the 2xx upstream response in an envelope:
 
 ```json
-{"status": 200, "statusText": "OK", "headers": {"content-type": "application/json"}, "body": "<base64>", "bodyEncoding": "base64"}
+{"status": 200, "body": "{\"ok\":true}"}
 ```
 
-The SDK returns the upstream response as a normal `Response`. An upstream
-non-2xx status is not an error. A refusal by the proxy itself, such as an
-unknown integration or a host not on the allowlist, is a Prism error
-(`403 forbidden` or `404 not_found`), and the SDK throws it. Integrations are
-generic configuration, not provider-named code (ADR 0001).
+The SDK returns the 2xx upstream response as a normal `Response`. A refusal by
+the proxy itself (such as an unknown integration `404 unknown_integration` or a
+host not on the allowlist `403 host_denied`) or an upstream error/redirect
+(`502 upstream_failed` / `502 redirect`) is a Prism error, and the SDK throws
+it. Integrations are generic configuration, not provider-named code (ADR 0001).
 
 ### Docs discovery
 
@@ -130,8 +130,10 @@ types its signature uses.
 ### Memory
 
 Memory is shared across agents and does not belong to any thread or harness
-session (platform primitive 9). Entries carry `verifiedAt`. Verify a stale
-memory before you act on it, then save it again with `verified: true`.
+session (platform primitive 9). Entries are keyed by `key` and carry `version`
+and `verifiedAt`. Writes are verify-first: omit `expectedVersion` when creating
+a new memory, or pass the `version` you read and verified when updating or
+deleting (`409 conflict` on mismatch).
 
 ## Development
 

@@ -17,13 +17,17 @@ beforeAll(() => {
         return Response.json({ error: "who are you?", code: "unauthorized" }, { status: 401 });
       }
       if (req.method === "POST" && url.pathname === "/v1/proxy/fetch") {
-        const body = (await req.json()) as { integration: string; url: string; body?: string };
-        const sent = body.body ? Buffer.from(body.body, "base64").toString() : "";
+        const body = (await req.json()) as {
+          integration: string;
+          url: string;
+          method?: string;
+          body?: string;
+          accept?: string;
+          content_type?: string;
+        };
         return Response.json({
           status: 200,
-          headers: { "content-type": "text/plain" },
-          body: Buffer.from(`${body.integration} ${body.url} ${sent}`).toString("base64"),
-          bodyEncoding: "base64",
+          body: `${body.integration} ${body.url} ${body.body ?? ""}`,
         });
       }
       if (req.method === "POST" && url.pathname === "/v1/tools/echo/run") {
@@ -44,8 +48,8 @@ test("runs a tool over HTTP", async () => {
 
 test("proxies a fetch over HTTP", async () => {
   const res = await client.fetch("chat", "https://chat.example/api", { method: "POST", body: "hi" });
+  expect(res.status).toBe(200);
   expect(await res.text()).toBe("chat https://chat.example/api hi");
-  expect(res.headers.get("content-type")).toBe("text/plain");
 });
 
 test("a 401 surfaces Prism's error", async () => {

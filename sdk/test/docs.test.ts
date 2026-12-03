@@ -24,7 +24,7 @@ describe("generated docs", () => {
       ...methods(MemoryApi.prototype).map((m) => `memory.${m}`),
       "fetch",
     ];
-    expect(expected).toHaveLength(10);
+    expect(expected).toHaveLength(11);
     for (const topic of expected) expect(topics.has(topic)).toBe(true);
   });
 

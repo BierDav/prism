@@ -132,36 +132,40 @@ describe("errors", () => {
 
 describe("fetch through the credential proxy", () => {
   test("wraps the request and unwraps the upstream answer", async () => {
-    const upstream = Buffer.from(JSON.stringify([{ id: 1 }])).toString("base64");
     const { client, calls } = mockClient(() =>
-      json({ status: 201, statusText: "Created", headers: { "content-type": "application/json", "x-up": "1" }, body: upstream, bodyEncoding: "base64" }),
+      json({ status: 201, body: JSON.stringify([{ id: 1 }]) }),
     );
     const res = await client.fetch("issues", "https://git.example.com/api/v1/issues", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify({ title: "t" }),
     });
     expect(res.status).toBe(201);
-    expect(res.statusText).toBe("Created");
-    expect(res.headers.get("x-up")).toBe("1");
     expect(await res.json()).toEqual([{ id: 1 }]);
 
     expect(calls[0]!.method).toBe("POST");
     expect(calls[0]!.url.pathname).toBe("/v1/proxy/fetch");
-    const sent = calls[0]!.body as Record<string, unknown>;
-    expect(sent).toMatchObject({ integration: "issues", url: "https://git.example.com/api/v1/issues", method: "POST", bodyEncoding: "base64" });
-    expect((sent.headers as Record<string, string>)["content-type"]).toBe("application/json");
-    expect(Buffer.from(sent.body as string, "base64").toString()).toBe('{"title":"t"}');
+    expect(calls[0]!.body).toEqual({
+      integration: "issues",
+      url: "https://git.example.com/api/v1/issues",
+      method: "POST",
+      body: '{"title":"t"}',
+      accept: "application/json",
+      content_type: "application/json",
+    });
   });
 
-  test("a GET sends no body and an upstream error stays a Response", async () => {
-    const { client, calls } = mockClient(() => json({ status: 404, body: "missing" }));
+  test("a GET sends no body and omits unset optional fields", async () => {
+    const { client, calls } = mockClient(() => json({ status: 200, body: "ok" }));
     const res = await client.fetch("issues", new URL("https://git.example.com/x"));
-    expect(res.ok).toBe(false);
-    expect(res.status).toBe(404);
-    expect(await res.text()).toBe("missing");
-    expect(calls[0]!.body).toMatchObject({ method: "GET" });
-    expect((calls[0]!.body as Record<string, unknown>).body).toBeUndefined();
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("ok");
+    expect(calls[0]!.body).toEqual({
+      integration: "issues",
+      url: "https://git.example.com/x",
+      method: "GET",
+    });
   });
 
   test("a 204 upstream answer has no body", async () => {
@@ -172,9 +176,9 @@ describe("fetch through the credential proxy", () => {
   });
 
   test("a proxy refusal throws", async () => {
-    const { client } = mockClient(() => json({ error: "evil.example is not on the allowlist of issues", code: "forbidden" }, 403));
+    const { client } = mockClient(() => json({ error: "The destination is outside the integration's allowlist.", code: "host_denied" }, 403));
     const err = await rejection(client.fetch("issues", "https://evil.example/steal"));
-    expect(err.code).toBe("forbidden");
+    expect(err.code).toBe("host_denied");
     expect(err.message).toContain("allowlist");
   });
 
@@ -187,33 +191,73 @@ describe("fetch through the credential proxy", () => {
 });
 
 describe("memory", () => {
-  const entry = { id: "m1", content: "c", tags: ["t"], author: "agent", createdAt: 1, updatedAt: 2, verifiedAt: 0 };
+  const entry = {
+    key: "host.david-mm",
+    content: "The GPU is an M4 Max",
+    tags: ["hardware"],
+    version: 1,
+    verifiedAt: 100,
+    updatedAt: 100,
+    sourceAgent: "david-mm/claude:t1",
+  };
 
-  test("search", async () => {
+  test("search with query and without query", async () => {
     const { client, calls } = mockClient(() => json({ memories: [entry] }));
-    expect(await client.memory.search("staging")).toEqual([entry]);
-    expect(calls[0]!.url.pathname).toBe("/v1/memory");
-    expect(calls[0]!.url.searchParams.get("q")).toBe("staging");
+    expect(await client.memory.search("gpu")).toEqual([entry]);
+    expect(calls[0]!.url.pathname).toBe("/v1/memories");
+    expect(calls[0]!.url.searchParams.get("q")).toBe("gpu");
+
+    expect(await client.memory.search()).toEqual([entry]);
+    expect(calls[1]!.url.pathname).toBe("/v1/memories");
+    expect(calls[1]!.url.searchParams.has("q")).toBe(false);
   });
 
-  test("get", async () => {
-    const { client, calls } = mockClient(() => json(entry));
-    expect(await client.memory.get("m1")).toEqual(entry);
-    expect(calls[0]!.url.pathname).toBe("/v1/memory/m1");
+  test("search applies limit client-side", async () => {
+    const { client } = mockClient(() => json({ memories: [entry, { ...entry, key: "k2" }] }));
+    expect(await client.memory.search("", { limit: 1 })).toEqual([entry]);
   });
 
-  test("save creates with POST and updates with PUT", async () => {
-    const { client, calls } = mockClient(() => json(entry));
-    await client.memory.save({ content: "c", tags: ["t"] });
-    await client.memory.save({ id: "m1", content: "c2", verified: true });
-    expect(calls[0]!).toMatchObject({ method: "POST", body: { content: "c", tags: ["t"] } });
-    expect(calls[0]!.url.pathname).toBe("/v1/memory");
-    expect(calls[1]!).toMatchObject({ method: "PUT", body: { content: "c2", tags: [], verified: true } });
-    expect(calls[1]!.url.pathname).toBe("/v1/memory/m1");
+  test("get unwraps { memory }", async () => {
+    const { client, calls } = mockClient(() => json({ memory: entry }));
+    expect(await client.memory.get("host.david-mm")).toEqual(entry);
+    expect(calls[0]!.url.pathname).toBe("/v1/memories/host.david-mm");
   });
 
-  test("save rejects empty content", async () => {
-    const { client } = mockClient(() => json(entry));
-    expect((await rejection(client.memory.save({ content: "" }))).code).toBe("invalid");
+  test("save creates and updates with PUT /v1/memories/{key}", async () => {
+    const { client, calls } = mockClient(() => json({ memory: entry }));
+    expect(await client.memory.save({ key: "host.david-mm", content: "c", tags: ["hardware"], sourceAgent: "claude:t1" })).toEqual(entry);
+    expect(await client.memory.save({ key: "host.david-mm", content: "c2", expectedVersion: 1 })).toEqual(entry);
+
+    expect(calls[0]!).toMatchObject({
+      method: "PUT",
+      body: { content: "c", tags: ["hardware"], sourceAgent: "claude:t1" },
+    });
+    expect(calls[0]!.url.pathname).toBe("/v1/memories/host.david-mm");
+
+    expect(calls[1]!).toMatchObject({
+      method: "PUT",
+      body: { content: "c2", tags: [], expectedVersion: 1 },
+    });
+    expect(calls[1]!.url.pathname).toBe("/v1/memories/host.david-mm");
+  });
+
+  test("delete sends DELETE /v1/memories/{key} with optional expectedVersion", async () => {
+    const { client, calls } = mockClient(() => new Response(null, { status: 204 }));
+    await client.memory.delete("host.david-mm");
+    await client.memory.delete("host.david-mm", { expectedVersion: 2 });
+
+    expect(calls[0]!.method).toBe("DELETE");
+    expect(calls[0]!.url.pathname).toBe("/v1/memories/host.david-mm");
+    expect(calls[0]!.url.searchParams.has("expectedVersion")).toBe(false);
+
+    expect(calls[1]!.method).toBe("DELETE");
+    expect(calls[1]!.url.pathname).toBe("/v1/memories/host.david-mm");
+    expect(calls[1]!.url.searchParams.get("expectedVersion")).toBe("2");
+  });
+
+  test("save rejects empty key or content", async () => {
+    const { client } = mockClient(() => json({ memory: entry }));
+    expect((await rejection(client.memory.save({ key: "", content: "c" }))).code).toBe("invalid");
+    expect((await rejection(client.memory.save({ key: "k", content: "" }))).code).toBe("invalid");
   });
 });
