@@ -51,6 +51,27 @@ private fun objectTests() {
     val agent = alert.agents.single()
     check(agent.status == "waiting" && agent.active && agent.displayTitle == "Agent") { "agent: $agent" }
     check(agent.link == "t3code://threads/65bb/mcp%3Alaunch%3A9e47") { "link: ${agent.link}" }
+    // GET /v1/threads (rocky-prism-ffi's api.rs).
+    val threads = json.decodeFromString(
+        RunningThreadList.serializer(),
+        """{"threads":[{"id":"t1","environmentId":"65bb","host":"david-mb","projectId":"repo:x/prism","project":"prism",
+           "title":"Fix the build","status":"waiting","agentId":"","createdAt":100,"updatedAt":120,"seenAt":130,"future":1},
+          {"id":"t2","status":"running","project":"prism","title":"  "}]}""",
+    ).threads
+    check(threads.size == 2 && threads[0].waiting && threads[0].label == "Fix the build") { "threads: $threads" }
+    check(T3Links.app(threads[0].environmentId, threads[0].id) == "t3code://threads/65bb/t1") { "thread link" }
+    check(!threads[1].waiting && threads[1].label == "prism" && threads[1].host.isEmpty()) { "thread: ${threads[1]}" }
+    check(threads[1].projectLook == null) { "no project, no project icon" }
+    val look = json.decodeFromString(
+        RunningThread.serializer(),
+        """{"id":"t3","projectId":"repo:x/prism","project":"prism","projectIcon":null,"projectFavicon":"rev-1"}""",
+    ).projectLook
+    check(look != null && look.usesFavicon && look.favicon == "rev-1") { "favicon look: $look" }
+    val chosen = json.decodeFromString(
+        RunningThread.serializer(),
+        """{"id":"t4","projectId":"repo:x/prism","projectIcon":{"kind":"emoji","emoji":"🚀"},"projectFavicon":"rev-1"}""",
+    ).projectLook
+    check(chosen != null && !chosen.usesFavicon && chosen.icon?.emoji == "🚀") { "chosen icon wins: $chosen" }
     // GET /v1/publications' objects (rocky-prism-ffi's api.rs).
     val publication = json.decodeFromString(
         Publication.serializer(),
@@ -230,6 +251,15 @@ private suspend fun clientTests() {
     check(sent.last().body == """{"task":"do","target":"runner/oracle","request":"check","requestId":"r5","projectId":"","model":{"instanceId":"codex","model":"a/b"}}""") {
         "start with selections: ${sent.last()}"
     }
+
+    answer = PrismResponse(200, """{"threads":[{"id":"t1","host":"david-tp","status":"running"}]}""")
+    check(client.threads().single().host == "david-tp")
+    check(sent.last().let { it.path == "/v1/threads" && it.method == "GET" }) { "threads: ${sent.last()}" }
+    answer = PrismResponse(200, """{"projectId":"repo:x/prism","revision":"r","mime":"image/png","data":"AQID"}""")
+    check(client.projectFavicon("repo:x/prism")?.bytes()?.toList() == listOf<Byte>(1, 2, 3))
+    check(sent.last().path == "/v1/projects/repo%3Ax%2Fprism/favicon") { "favicon: ${sent.last()}" }
+    answer = PrismResponse(404, """{"error":"Not found.","code":"not_found"}""")
+    check(client.projectFavicon("repo:x/none") == null)
 
     answer = PrismResponse(409, """{"error":"#7 is no longer open. Give an instruction to work on it anyway.","code":"conflict"}""")
     val conflict = runCatching { client.fix(7, null, "r3") }.exceptionOrNull()

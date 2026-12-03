@@ -50,6 +50,7 @@ import at.quickme.prism.shared.ProjectIcon
 import at.quickme.prism.shared.Question
 import at.quickme.prism.shared.QuestionItem
 import at.quickme.prism.shared.QuestionOption
+import at.quickme.prism.shared.RunningThread
 import at.quickme.prism.shared.Reasoning
 import at.quickme.prism.shared.Subscription
 import at.quickme.prism.shared.SubscriptionDraft
@@ -473,6 +474,27 @@ object Sample {
     private fun ask(header: String, question: String, multi: Boolean, vararg options: Pair<String, String>) =
         QuestionItem(header.lowercase(), header, question, multi, options.map { (l, d) -> QuestionOption(l, d) })
 
+    /** Threads running on the dev hosts (the Assistant tab). */
+    internal fun runningThreads(): List<RunningThread> {
+        val now = now()
+        return listOf(
+            RunningThread(
+                "sample-t1", "sample-env", "david-mb", "repo:gitea.quickme.at/david/prism", "prism",
+                title = "Assistant page lists every running thread", status = "running", createdAt = now - 240, updatedAt = now - 5,
+            ),
+            RunningThread(
+                "sample-a1", "sample-env", "david-server", "repo:gitea.quickme.at/david/fleet", "fleet",
+                projectIcon = ProjectIcon("emoji", emoji = "🛠️"),
+                title = "Fix #412 KubeNodeNotReady", status = "waiting", agentId = "a1", createdAt = now - 900, updatedAt = now - 140,
+            ),
+            RunningThread(
+                "sample-t2", "sample-env-tp", "david-tp", "", "",
+                title = "Weather tomorrow in Linz", status = "running",
+                createdAt = now - 1800, updatedAt = now - 30,
+            ),
+        )
+    }
+
     internal fun questions(): List<Question> = listOf(
         Question(
             "req-rollback", threadId = "sample-a1", environmentId = "sample-env", host = "david-server",
@@ -668,6 +690,7 @@ state.open = open;"""
                     }
                 }
                 r.method == "GET" && path == "/v1/questions" -> buildJsonObject { put("questions", encode(questions())) }
+                r.method == "GET" && path == "/v1/threads" -> buildJsonObject { put("threads", encode(runningThreads())) }
                 r.method == "POST" && path.startsWith("/v1/questions/") && path.endsWith("/answer") -> {
                     answered.add(java.net.URLDecoder.decode(path.split("/")[3], "UTF-8"))
                     buildJsonObject { put("ok", true) }

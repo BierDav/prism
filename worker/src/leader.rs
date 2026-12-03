@@ -358,7 +358,13 @@ impl LeaderWork {
             t3.load_paired_sessions(&sessions);
         }
         let listing = crate::threads::list_active_except(t3, &owned).await;
-        scan_threads(&self.client, t3, &self.pusher, &listing, now).await;
+        // The hosts' T3 client sessions: the running threads' favicons.
+        let sessions = self
+            .client
+            .list_t3_client_sessions(now)
+            .await
+            .unwrap_or_default();
+        scan_threads(&self.client, t3, &self.pusher, &listing, &sessions, now).await;
         if let Err(err) = self
             .agent_watch
             .scan(&self.client, t3, now, |a| {
@@ -801,6 +807,7 @@ pub(crate) async fn scan_threads(
     t3: &T3Hub,
     pusher: &Pusher,
     listing: &[crate::threads::SourceThreads],
+    sessions: &[rocky_prism::T3ClientSessionRow],
     now: i64,
 ) {
     if let Err(err) =
@@ -810,6 +817,11 @@ pub(crate) async fn scan_threads(
     }
     if let Err(err) = crate::threads::track_thread_finishes(client, t3, listing, now).await {
         eprintln!("prism-worker: finished-thread tracker failed: {err}");
+    }
+    if let Err(err) =
+        crate::threads::track_running_threads(client, t3, listing, sessions, now).await
+    {
+        eprintln!("prism-worker: running-thread tracker failed: {err}");
     }
 }
 

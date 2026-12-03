@@ -92,7 +92,14 @@ import at.quickme.prism.geminiChip
 import at.quickme.prism.geminiPalette
 
 /** A chat in the strip: its [label] (null until the model gave it), whether a turn is [running], when it began (Unix s). */
-data class RecentChat(val id: String, val label: ChatLabel?, val running: Boolean, val createdAt: Long)
+/** [project]: the T3 project of a chat that is a T3 thread in a project; its icon replaces the generated one. */
+data class RecentChat(
+    val id: String,
+    val label: ChatLabel?,
+    val running: Boolean,
+    val createdAt: Long,
+    val project: at.quickme.prism.shared.ProjectLook? = null,
+)
 
 object RecentChats {
     /** How long a chat stays in the strip after it was last active. */
@@ -275,18 +282,31 @@ private fun ChatChip(chat: RecentChat, selected: Boolean, arrives: Boolean, onCl
                     .labelMask(reveal, sweep),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    label.icon,
-                    style = TextStyle(fontFamily = MaterialSymbols, fontSize = 20.sp, lineHeight = 20.sp, letterSpacing = 0.sp),
-                    color = fg,
-                    maxLines = 1,
-                    modifier = Modifier.graphicsLayer { scaleX = pop.value; scaleY = pop.value },
-                )
+                // The project's own icon in T3 where the chat has one, else the generated one.
+                at.quickme.prism.ui.ProjectIconView(
+                    chat.project,
+                    Modifier.graphicsLayer { scaleX = pop.value; scaleY = pop.value },
+                    size = 20.dp,
+                ) {
+                    ChatGlyph(label, fg, Modifier.graphicsLayer { scaleX = pop.value; scaleY = pop.value })
+                }
                 Spacer(Modifier.width(6.dp))
                 Text(label.word, style = MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp), color = fg, maxLines = 1)
             }
         }
     }
+}
+
+/** A chat's generated icon ([ChatLabeler]): its Material Symbols glyph at [size]. */
+@Composable
+fun ChatGlyph(label: ChatLabel, color: Color, modifier: Modifier = Modifier, size: androidx.compose.ui.unit.TextUnit = 20.sp) {
+    Text(
+        label.icon,
+        style = TextStyle(fontFamily = MaterialSymbols, fontSize = size, lineHeight = size, letterSpacing = 0.sp),
+        color = color,
+        maxLines = 1,
+        modifier = modifier,
+    )
 }
 
 /**

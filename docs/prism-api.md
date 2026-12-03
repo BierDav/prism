@@ -363,6 +363,65 @@ first:
 
 `GET /v1/agents/{id}` returns one Agent.
 
+## Threads
+
+`GET /v1/threads` lists every top-level T3 thread running on every dev host,
+newest first (by when it started): the threads the owner or an agent
+started as threads of their own, never subagents (`parentThreadId`) or
+delegated work (`delegatedFrom`). Prism's own agents are among them. The
+scans that collect questions (below) list them every 30 seconds: the
+leader for the T3s no `prism host` scans, each `prism host` for its own
+(docs/worker.md, "Running threads"). The list is read from the replica, so
+it is fast and lags T3 by up to half a minute; a thread no scan confirmed
+for 15 minutes (its host and the leader both lost its T3) is left out.
+Reload it when the replica's `running_threads` or `project_icons` change.
+
+```json
+{
+  "threads": [
+    {
+      "id": "mcp:launch:9e47…",
+      "environmentId": "65bb4709-a12d-4923-9b69-89f7f77f0fc9",
+      "host": "david-mb",
+      "projectId": "repo:gitea.quickme.at/david/prism",
+      "project": "prism",
+      "projectIcon": null,
+      "projectFavicon": "1f3a…",
+      "title": "Fix the failing test",
+      "status": "running",
+      "agentId": "",
+      "createdAt": 1763470000,
+      "updatedAt": 1763470100,
+      "seenAt": 1763470120
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `environmentId`, `host` | The thread, where it lives and the machine that runs it: open it as an agent's thread ("Open the thread"). |
+| `projectId`, `project` | Its project as `GET /v1/projects` names it (`repo:<key>` or `host:<machine>/<id>`), and the project's name; both empty for a thread without a project. |
+| `projectIcon` | The icon chosen for the project in T3 (`{"kind": "emoji", "emoji"}`, `{"kind": "monogram" \| "lucide", "text" \| "name", "color"}`, as in the agent options), or null. |
+| `projectFavicon` | When no icon is chosen: the revision of the picture T3 shows for the project, the favicon it finds in the workspace, to load with `GET /v1/projects/{projectId}/favicon`; empty when there is none, or it is larger than 48 KiB. |
+| `title` | T3's title of the thread. |
+| `status` | `preparing`, `queued`, `starting`, `running`, or `waiting` (it asks the owner: a question or an approval). |
+| `agentId` | The thread's ID when Prism started it (`GET /v1/agents/{id}`), else `""`. |
+| `createdAt`, `updatedAt` | T3's times of the thread, as the scan last wrote them (`updatedAt` up to 5 minutes behind). |
+| `seenAt` | When a scan last confirmed it. |
+
+Draw a thread's project as T3 does: the chosen icon, else the favicon, and
+for a thread without either, the app's own icon. `GET
+/v1/projects/{projectId}/favicon` (percent-encode the ID) answers
+`{"projectId", "revision", "mime", "data"}`: the file as T3 served it
+(`image/png`, `image/x-icon`, `image/svg+xml`, …), base64 in `data`, or
+`404` when Prism keeps none. It comes from the replica too, so keep the
+decoded picture per project and revision rather than on disk.
+
+Start a thread with `POST /v1/agents` (`"target": "auto"`, `"projectId":
+"auto"`), as the phone's assistant does; it shows in the list at the next
+scan.
+
 ## Questions
 
 The server collects every pending T3 user question (an agent asking the owner

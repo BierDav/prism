@@ -441,6 +441,8 @@ impl Api {
                 self.agent_options(query(&q, "target").unwrap_or("")).await
             }
             ("GET", ["v1", "projects"]) => self.projects().await,
+            ("GET", ["v1", "threads"]) => self.threads().await,
+            ("GET", ["v1", "projects", id, "favicon"]) => self.project_favicon(id).await,
             ("GET", ["v1", "questions"]) => self.questions().await,
             ("POST", ["v1", "questions", id, "answer"]) => self.answer_question(id, &body).await,
             ("GET", ["v1", "approvals"]) => self.approvals().await,
@@ -1165,6 +1167,60 @@ impl Api {
             })
             .collect();
         ok(json!({"projects": projects}))
+    }
+
+    // --- Threads ------------------------------------------------------------
+
+    /// Every top-level T3 thread running on every host
+    /// (rocky-prism's `running_threads`), newest first.
+    async fn threads(&self) -> Result<Reply, ApiError> {
+        let rows = self.client.list_running_threads(now_unix()).await?;
+        let favicons: std::collections::BTreeMap<String, String> = self
+            .client
+            .list_project_icons()
+            .await?
+            .into_iter()
+            .filter(|i| !i.data.is_empty())
+            .map(|i| (i.project_id, i.revision))
+            .collect();
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let agent = self.client.get_agent(&r.thread_id).await?.is_some();
+            let icon = serde_json::from_str::<Value>(&r.project_icon)
+                .ok()
+                .filter(Value::is_object)
+                .unwrap_or(Value::Null);
+            let favicon = favicons.get(&r.project_id).cloned().unwrap_or_default();
+            out.push(json!({
+                "id": r.thread_id,
+                "environmentId": r.environment_id,
+                "host": r.host,
+                "projectId": r.project_id,
+                "project": r.project_name,
+                "projectIcon": icon,
+                "projectFavicon": favicon,
+                "title": r.title,
+                "status": r.status,
+                "agentId": if agent { r.thread_id.as_str() } else { "" },
+                "createdAt": r.created_at,
+                "updatedAt": r.updated_at,
+                "seenAt": r.seen_at,
+            }));
+        }
+        ok(json!({"threads": out}))
+    }
+
+    /// The favicon T3 shows for a project (rocky-prism's `project_icons`).
+    async fn project_favicon(&self, id: &str) -> Result<Reply, ApiError> {
+        let Some(icon) = self.client.project_icon(id).await? else {
+            return Err(ApiError::not_found());
+        };
+        ok(json!({
+            "projectId": icon.project_id,
+            "revision": icon.revision,
+            "mime": icon.mime,
+            "data": icon.data,
+        }))
     }
 
     // --- Questions and approvals -------------------------------------------
