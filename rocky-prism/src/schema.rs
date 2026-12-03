@@ -8,11 +8,12 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// added `publications`, the services machines publish for a while; version
 /// 6 added the subscriptions' tables (`subscriptions`, `subscription_state`,
 /// `subscription_events`, `subscription_tests`); version 7 added `memories`,
-/// the agents' shared memory (rocky-prism/src/memories.rs). All are
+/// the agents' shared memory (rocky-prism/src/memories.rs). Version 8 adds
+/// `saved_tools` and `saved_tool_revisions`. All are
 /// additive changes, which the first issuer opening with them publishes as a
 /// `continue` seal and every other replica follows (docs/worker.md,
 /// "Schema changes").
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -834,6 +835,66 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                     Column::new("deleted", Affinity::Integer)
                         .required()
                         .default(false),
+                ),
+        )
+        .table(
+            // Saved tools (rocky-prism/src/saved_tools.rs): the head of each
+            // tool, one row per name, replaced on every save, rollback or
+            // delete (`deleted` makes it a tombstone). `tags` and `scopes`
+            // are JSON arrays of strings; `signature` is the TS function
+            // type `prism host` types its wrapper with.
+            Table::replayed("saved_tools")
+                .column(Column::new("name", Affinity::Text).required())
+                .column(Column::new("version", Affinity::Integer).required())
+                .column(
+                    Column::new("description", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("tags", Affinity::Text).required().default("[]"))
+                .column(Column::new("signature", Affinity::Text).required())
+                .column(
+                    Column::new("scopes", Affinity::Text)
+                        .required()
+                        .default("[]"),
+                )
+                .column(Column::new("source", Affinity::Text).required())
+                .column(Column::new("updated_at", Affinity::Integer).required())
+                .column(
+                    Column::new("updated_by", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("deleted", Affinity::Integer)
+                        .required()
+                        .default(false),
+                ),
+        )
+        .table(
+            // Every version of every saved tool, appended on each save or
+            // rollback and never rewritten: what a rollback restores.
+            Table::replayed("saved_tool_revisions")
+                .column(Column::new("name", Affinity::Text).required())
+                .column(Column::new("version", Affinity::Integer).required())
+                .column(
+                    Column::new("description", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("tags", Affinity::Text).required().default("[]"))
+                .column(Column::new("signature", Affinity::Text).required())
+                .column(
+                    Column::new("scopes", Affinity::Text)
+                        .required()
+                        .default("[]"),
+                )
+                .column(Column::new("source", Affinity::Text).required())
+                .column(Column::new("updated_at", Affinity::Integer).required())
+                .column(
+                    Column::new("updated_by", Affinity::Text)
+                        .required()
+                        .default(""),
                 ),
         )
         .build()
