@@ -74,6 +74,18 @@ primitives:
       - docs/quickme.md
     adrs: []
 
+  - id: prism-sdk
+    group: runtime
+    name: Prism SDK (@prism/sdk)
+    summary: Scripting-first TypeScript SDK on Bun (saved tools, credential proxy fetch, on-demand docs discovery, shared memory).
+    code:
+      - sdk/
+    docs:
+      - docs/prism-sdk.md
+      - docs/proposals/agent-platform.md
+    adrs:
+      - docs/decisions/0001-vendor-agnostic-platform.md
+
   - id: rocky-prism
     group: sync
     name: Rocky Prism core
