@@ -343,6 +343,7 @@ final class PrismStore: ObservableObject {
         "alerts", "alert_actions", "agents", "approvals", "machines", "settings", "hosts",
         "subscriptions", "subscription_state", "subscription_events", "publications",
         "automations", "micro_apps", "micro_app_spaces", "running_threads", "project_icons",
+        "thread_reports", "thread_answers",
         "spaces", "space_threads",
     ]
 
@@ -918,17 +919,29 @@ final class PrismStore: ObservableObject {
         store.metricsTime = Date(epoch: now)
         store.subscriptions = sampleSubscriptions(now: now)
         func thread(_ id: String, _ host: String, _ project: String, _ title: String, _ status: String, since minutes: Double,
-                    icon: ProjectIcon? = nil) -> RunningThread {
+                    icon: ProjectIcon? = nil, active: Bool = true, report: ThreadReport? = nil,
+                    answer: ThreadAnswer? = nil) -> RunningThread {
             RunningThread(
                 id: id, environmentId: "sample-env", host: host, projectId: project.isEmpty ? "" : "repo:sample/\(project)",
                 project: project, projectIcon: icon, projectFavicon: "", title: title, status: status, agentId: "",
-                createdAt: ago(minutes), updatedAt: ago(minutes / 2))
+                createdAt: ago(minutes), updatedAt: ago(minutes / 2), active: active, report: report, lastAnswer: answer)
         }
         store.threads = [
-            thread("t1", "david-mb", "prism", "Assistant page lists every running thread", "running", since: 4),
+            thread("t1", "david-mb", "prism", "Assistant page lists every running thread", "running", since: 4,
+                   report: ThreadReport(
+                       taskList: [
+                           ReportTask(label: "Store reports apart from scans", status: "done"),
+                           ReportTask(label: "Render widgets on both apps", status: "in_progress"),
+                           ReportTask(label: "Open the PR", status: "pending"),
+                       ],
+                       metrics: [ReportMetric(name: "Tests", value: 412, unit: nil, delta: nil)],
+                       screenshots: [],
+                       status: "Running the Android suite")),
             thread("t2", "david-server", "fleet", "Fix #412 KubeNodeNotReady", "waiting", since: 15,
                    icon: ProjectIcon(kind: "emoji", emoji: "🛠️", text: "", name: "", color: "")),
             thread("t3", "david-tp", "", "Weather tomorrow in Linz", "running", since: 30),
+            thread("t4", "david-mb", "prism", "Check the benchmark", "answered", since: 90, active: false,
+                   answer: ThreadAnswer(answerText: "P95 is down to 12.5 ms.", answeredAtMs: ago(20) * 1000)),
         ]
         func publication(_ id: String, _ machine: String, _ name: String, _ code: String, _ target: String, _ title: String,
                          since minutes: Double, authenticated: Bool = false, deadline: Double = 0, endedMinutesAgo: Double = 0,

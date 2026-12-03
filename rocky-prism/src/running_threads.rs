@@ -110,6 +110,23 @@ fn running_row(r: &Row) -> RunningThreadRow {
 }
 
 impl PrismClient {
+    /// The scanner's latest metadata for a thread, even if it is now stale.
+    pub async fn get_running_thread_row(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<RunningThreadRow>, PrismError> {
+        let mut rows = self.db.query(
+            &format!("SELECT {COLUMNS} FROM running_threads WHERE thread_id = ? ORDER BY seen_at DESC, host DESC LIMIT 1"),
+            params![thread_id.to_owned()],
+        ).await.map_err(storage_err)?;
+        Ok(rows
+            .next()
+            .await
+            .map_err(storage_err)?
+            .as_ref()
+            .map(running_row))
+    }
+
     /// Every row, the newest confirmation per thread, stale ones too.
     pub async fn list_running_thread_rows(&self) -> Result<Vec<RunningThreadRow>, PrismError> {
         let mut rows = self

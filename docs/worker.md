@@ -119,6 +119,10 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   every top-level T3 thread running on every host, for the apps' Assistant
   page, and `project_icons(project_id, revision, mime, data, checked_at)`:
   their projects' favicons ("Running threads").
+- `thread_reports(thread_id, host, widget, payload_json, updated_at_ms)` and
+  `thread_answers(thread_id, host, thread_json, answer_text, answered_at_ms)`:
+  the widgets T3 threads report and their answers to steers, apart from
+  `running_threads` so scans keep them (docs/thread-reporting.md; 7 days).
 - `subscriptions(subscription_id, title, description, script, schedule, timezone, urgency, enabled, created_by, created_at, updated_at, run_requested_at, deleted)`:
   the owner's subscriptions, which devices write (a save replaces the row;
   a delete leaves a tombstone for 30 days, so a late save from another
@@ -775,6 +779,10 @@ The worker keeps the paths that outside callers use:
 - `GET /v1/t3/device-sessions`, `PUT /v1/t3/device-session`: T3 hosts
   pairing every device with their T3 (`prism register-t3-devices`, machine
   token; docs/direct-fix.md)
+- `GET /v1/threads`, `POST /v1/threads/{id}/report`, `POST
+  /v1/threads/{id}/answer`: the running-thread list and T3 threads' progress
+  widgets and steer answers (machine token of a dev host, which may only
+  touch its own threads; docs/thread-reporting.md)
 - `GET /v1/t3/mcp-session`, `PUT /v1/t3/mcp-session`: a T3 host registering
   the workers' own MCP session with its T3 (`prism register-t3-mcp`, machine
   token), the `t3_sessions` row `prism pair` stores by hand. `GET` answers
@@ -2052,6 +2060,13 @@ on (`assets.createUrl` with `{"_tag": "project-favicon", "cwd":
 hour per project and only when T3's `fileRevision` changed, into
 `project_icons` (base64). A file over 48 KiB is not kept: Rocky's frames are
 small, and the apps then draw their own icon.
+
+Threads report progress widgets and steer answers through `POST
+/v1/threads/{id}/report` and `/answer` (machine token, dev hosts only,
+`worker/src/thread_reporting.rs`). Those land in `thread_reports` and
+`thread_answers`, keyed by host and thread, which the scans never touch, so
+a rewritten row keeps them. The leader prunes them after 7 days with the
+running threads (docs/thread-reporting.md).
 
 ## Publications
 

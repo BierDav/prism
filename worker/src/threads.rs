@@ -944,6 +944,10 @@ pub async fn prune_thread_finishes(client: &PrismClient, now: i64) -> Result<(),
     client
         .prune_running_threads(now - rocky_prism::RUNNING_THREAD_STALE_SECS)
         .await
+        .map_err(|e| e.to_string())?;
+    client
+        .prune_thread_reporting(now * 1000)
+        .await
         .map_err(|e| e.to_string())
 }
 

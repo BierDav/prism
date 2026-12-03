@@ -62,6 +62,24 @@ private fun objectTests() {
     check(T3Links.app(threads[0].environmentId, threads[0].id) == "t3code://threads/65bb/t1") { "thread link" }
     check(!threads[1].waiting && threads[1].label == "prism" && threads[1].host.isEmpty()) { "thread: ${threads[1]}" }
     check(threads[1].projectLook == null) { "no project, no project icon" }
+    val reported = json.decodeFromString(
+        RunningThread.serializer(),
+        """{"id":"t3","report":{"task_list":[{"label":"Run tests","status":"done"}],
+            "metrics":[{"name":"P95","value":12.5,"unit":"ms","delta":-3.1}],
+            "screenshots":[{"url_or_data":"https://assets.example/screen.png","caption":"Preview"}],"status":"Suite passed"},
+            "lastAnswer":{"answer_text":"All tests passed.","answered_at_ms":1800000000000}}""",
+    )
+    val report = checkNotNull(reported.report)
+    check(reported.active && report.hasWidgets && report.taskList.single().status == "done")
+    check(report.metrics.single().summary == "P95 12.5 ms (-3.1)")
+    check(report.screenshots.single().urlOrData.endsWith("/screen.png"))
+    check(reported.lastAnswer?.answeredAtMs == 1800000000000L)
+    val retained = json.decodeFromString(
+        RunningThread.serializer(),
+        """{"id":"t4","active":false,"status":"answered","report":null,
+            "lastAnswer":{"answer_text":"All tests passed.","answered_at_ms":1800000000000}}""",
+    )
+    check(!retained.active && !retained.waiting && retained.lastAnswer?.answerText == "All tests passed.")
     val look = json.decodeFromString(
         RunningThread.serializer(),
         """{"id":"t3","projectId":"repo:x/prism","project":"prism","projectIcon":null,"projectFavicon":"rev-1"}""",

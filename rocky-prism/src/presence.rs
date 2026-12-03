@@ -217,6 +217,23 @@ impl PrismClient {
         Ok(by_device.into_values().collect())
     }
 
+    /// The latest metadata for a watched thread, including ended turns.
+    pub async fn get_thread_finish(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<ThreadFinishRow>, PrismError> {
+        let mut rows = self.db.query(
+            &format!("SELECT {FINISH_COLUMNS} FROM thread_finishes WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1"),
+            params![thread_id.to_owned()],
+        ).await.map_err(storage_err)?;
+        Ok(rows
+            .next()
+            .await
+            .map_err(storage_err)?
+            .as_ref()
+            .map(finish_row))
+    }
+
     /// The watched threads, the newest row per thread; `states` empty: all.
     pub async fn list_thread_finishes(
         &self,

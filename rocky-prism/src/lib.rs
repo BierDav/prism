@@ -20,6 +20,7 @@ pub mod schema;
 pub mod space_threads;
 pub mod spaces;
 pub mod subscriptions;
+pub mod thread_reporting;
 pub mod types;
 pub mod weekly;
 
@@ -64,5 +65,6 @@ pub use schema::{SCHEMA_VERSION, prism_schema};
 pub use space_threads::*;
 pub use spaces::*;
 pub use subscriptions::*;
+pub use thread_reporting::*;
 pub use types::*;
 pub use weekly::{ANTIGRAVITY, WeeklyActivation, account_of, is_third_party_model};

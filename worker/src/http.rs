@@ -224,6 +224,25 @@ pub fn api_routes(state: AppState) -> Router {
         )
         .route("/v1/ping", Permission::Machine, get(ping))
         .route(
+            "/v1/threads",
+            Permission::DevHost,
+            get(crate::thread_reporting::get_threads),
+        )
+        .route(
+            "/v1/threads/{id}/report",
+            Permission::DevHost,
+            post(crate::thread_reporting::post_report).layer(DefaultBodyLimit::max(
+                crate::thread_reporting::MAX_REPORT_BYTES,
+            )),
+        )
+        .route(
+            "/v1/threads/{id}/answer",
+            Permission::DevHost,
+            post(crate::thread_reporting::post_answer).layer(DefaultBodyLimit::max(
+                crate::thread_reporting::MAX_ANSWER_BYTES,
+            )),
+        )
+        .route(
             "/v1/publications",
             Permission::Machine,
             post(crate::publications::post_publication),

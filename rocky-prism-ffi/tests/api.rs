@@ -10,6 +10,7 @@ use prism_worker::{
 use rocky_prism::{
     AGENT_STOP, AgentRow, AlertActionOutcome, ApprovalRow, MachineRow, NewPublication,
     PUBLICATION_AUTHENTICATED, PrismClient, ProjectIconRow, QuestionRow, RunningThreadRow,
+    ThreadAnswer, ThreadAnswerRow, ThreadReport,
 };
 use rocky_prism_ffi::{ApiRequest, Replica, open_provisioned_replica};
 use rocky_sdk::Network;
@@ -310,10 +311,12 @@ async fn the_phone_reads_and_acts_through_its_replica() {
             seen_at,
             ..RunningThreadRow::default()
         };
+    let mut prism_thread = running("t-1", ("", ""), now() - 60, now());
+    prism_thread.host = "david-mm".into();
     worker
         .apply_running_threads(
             &[
-                running("t-1", ("", ""), now() - 60, now()),
+                prism_thread.clone(),
                 running(
                     "owner",
                     ("repo:gitea.quickme.at/x/prism", "prism"),
@@ -464,6 +467,55 @@ async fn the_phone_reads_and_acts_through_its_replica() {
     assert_eq!(threads["threads"][0]["projectFavicon"], "rev-1");
     assert_eq!(threads["threads"][0]["projectIcon"], Value::Null);
     assert_eq!(threads["threads"][1]["projectFavicon"], "");
+    let answer = ThreadAnswer {
+        answer_text: "The build is green.".into(),
+        answered_at_ms: now() * 1000,
+    };
+    worker
+        .update_thread_report(
+            "david-mm",
+            "t-1",
+            ThreadReport {
+                status: Some("Build complete".into()),
+                ..Default::default()
+            },
+            answer.answered_at_ms,
+        )
+        .await
+        .expect("report");
+    worker
+        .save_thread_answer(&ThreadAnswerRow {
+            thread: prism_thread,
+            answer,
+        })
+        .await
+        .expect("answer");
+    let threads = eventually(&on_phone, "/v1/threads", |b| {
+        b["threads"][1]["lastAnswer"]["answer_text"] == "The build is green."
+            && b["threads"][1]["report"]["status"] == "Build complete"
+    })
+    .await;
+    assert_eq!(threads["threads"][1]["active"], true);
+    let chat = eventually(&on_phone, "/v1/agents/t-1/activity", |b| {
+        b["items"][0]["text"] == "The build is green."
+    })
+    .await;
+    assert_eq!(chat["items"][0]["type"], "assistant_message");
+
+    worker
+        .apply_running_threads(&[], &["t-1".into()])
+        .await
+        .expect("finish");
+    let retained = eventually(&on_phone, "/v1/threads", |b| {
+        b["threads"][1]["active"] == false
+    })
+    .await;
+    assert_eq!(
+        retained["threads"][1]["lastAnswer"]["answer_text"],
+        "The build is green."
+    );
+    assert!(retained["threads"][1]["report"].is_null());
+
     let favicon = eventually(
         &on_phone,
         "/v1/projects/repo%3Agitea.quickme.at%2Fx%2Fprism/favicon",

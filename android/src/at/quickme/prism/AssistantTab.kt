@@ -14,22 +14,31 @@
 package at.quickme.prism
 
 import android.content.Context
+import android.graphics.BitmapFactory
+import android.util.Base64
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -39,13 +48,21 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,8 +73,11 @@ import at.quickme.prism.assistant.core.T3AssistantPrompt
 import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
+import at.quickme.prism.shared.ReportScreenshot
+import at.quickme.prism.shared.ReportTask
 import at.quickme.prism.shared.RunningThread
 import at.quickme.prism.ui.EmptyState
+import at.quickme.prism.ui.GeminiIcons
 import at.quickme.prism.ui.Health
 import at.quickme.prism.ui.HostBadge
 import at.quickme.prism.ui.PrismIcons
@@ -66,8 +86,12 @@ import at.quickme.prism.ui.SectionHeader
 import at.quickme.prism.ui.StatusDot
 import at.quickme.prism.ui.ago
 import at.quickme.prism.ui.listPadding
+import java.net.URL
+import javax.net.ssl.HttpsURLConnection
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** What the Assistant tab shows: loaded from the API, kept across tab switches. */
 class AssistantState {
@@ -146,7 +170,7 @@ object AssistantThreads {
     fun detail(t: RunningThread, now: Long): String = listOfNotNull(
         t.project.trim().ifEmpty { "No project" },
         status(t.status),
-        ago(t.createdAt, now).takeIf { it.isNotEmpty() }?.let { "started $it" },
+        ago(t.createdAt, now).takeIf { t.active && it.isNotEmpty() }?.let { "started $it" },
     ).joinToString(" · ")
 
     /** What the snackbar says once a start went out. */
@@ -172,7 +196,7 @@ fun AssistantTab(
     // Live: every sync or write that touches the threads reloads the list.
     LaunchedEffect(Unit) {
         state.load(context)
-        PrismApi.changes(listOf("running_threads", "project_icons", "agents")).conflate().collect { state.load(context) }
+        PrismApi.changes(listOf("running_threads", "project_icons", "agents", "thread_reports", "thread_answers")).conflate().collect { state.load(context) }
     }
     AssistantContent(
         threads = state.threads,
@@ -237,13 +261,22 @@ fun AssistantContent(
                 )
             }
             else -> {
-                item(key = "header") {
-                    SectionHeader(
-                        if (threads.size == 1) "1 thread running" else "${threads.size} threads running",
-                        Modifier.padding(start = 4.dp, top = 8.dp),
-                    )
+                val (running, answered) = threads.partition { it.active }
+                if (running.isNotEmpty()) {
+                    item(key = "running") {
+                        SectionHeader(
+                            if (running.size == 1) "1 thread running" else "${running.size} threads running",
+                            Modifier.padding(start = 4.dp, top = 8.dp),
+                        )
+                    }
+                    items(running, key = { "thread:${it.id}" }) { t -> ThreadRow(t, now, onClick = { onOpen(t) }) }
                 }
-                items(threads, key = { "thread:${it.id}" }) { t -> ThreadRow(t, now, onClick = { onOpen(t) }) }
+                if (answered.isNotEmpty()) {
+                    item(key = "answered") {
+                        SectionHeader("Recent steer answers", Modifier.padding(start = 4.dp, top = 8.dp))
+                    }
+                    items(answered, key = { "thread:${it.id}" }) { t -> ThreadRow(t, now, onClick = { onOpen(t) }) }
+                }
                 if (error != null) item(key = "stale") {
                     Text(
                         "Not updated: $error", style = MaterialTheme.typography.labelMedium,
@@ -294,28 +327,161 @@ private fun ThreadRow(t: RunningThread, now: Long, onClick: () -> Unit) {
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        Row(
-            Modifier.clickable(role = Role.Button, onClickLabel = "Open in T3", onClick = onClick).padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            ThreadIcon(t)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(t.label, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    StatusDot(if (t.waiting) Health.Busy else Health.Good, size = 8.dp)
-                    if (t.host.isNotEmpty()) HostBadge(t.host)
-                    Text(
-                        AssistantThreads.detail(t, now), style = MaterialTheme.typography.labelMedium,
-                        color = if (t.waiting) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
+        Column {
+            Row(
+                Modifier.clickable(role = Role.Button, onClickLabel = "Open in T3", onClick = onClick).padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                ThreadIcon(t)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(t.label, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (t.active) StatusDot(if (t.waiting) Health.Busy else Health.Good, size = 8.dp)
+                        if (t.host.isNotEmpty()) HostBadge(t.host)
+                        Text(
+                            AssistantThreads.detail(t, now), style = MaterialTheme.typography.labelMedium,
+                            color = if (t.waiting) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
+                Icon(PrismIcons.OpenInNew, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Icon(PrismIcons.OpenInNew, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            ThreadUpdates(t, now)
         }
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ThreadUpdates(thread: RunningThread, now: Long) {
+    val report = thread.report?.takeIf { it.hasWidgets }
+    val answer = thread.lastAnswer
+    if (report == null && answer == null) return
+
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    Column(
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (report != null) {
+            if (report.status.isNotBlank()) Text(report.status, style = type.bodySmall)
+            if (report.taskList.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    report.taskList.forEach { ReportTaskRow(it) }
+                }
+            }
+            if (report.metrics.isNotEmpty()) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    report.metrics.forEach { metric ->
+                        Surface(shape = MaterialTheme.shapes.extraLarge, color = colors.secondaryContainer) {
+                            Text(metric.summary, Modifier.padding(horizontal = 8.dp, vertical = 4.dp), style = type.labelSmall)
+                        }
+                    }
+                }
+            }
+            if (report.screenshots.isNotEmpty()) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    report.screenshots.forEach { ScreenshotThumbnail(it) }
+                }
+            }
+        }
+        if (answer != null) {
+            if (report != null) HorizontalDivider(color = colors.outlineVariant)
+            val age = ago(answer.answeredAtMs / 1000, now)
+            Text(
+                if (age.isEmpty()) "Steer answer" else "Steer answer · $age",
+                style = type.labelMedium, color = colors.onSurfaceVariant,
+            )
+            SelectionContainer { Text(answer.answerText, style = type.bodySmall) }
+        }
+    }
+}
+
+@Composable
+private fun ReportTaskRow(task: ReportTask) {
+    val colors = MaterialTheme.colorScheme
+    val (mark, label, tint) = when (task.status) {
+        "done" -> Triple("✓", "Done", colors.primary)
+        "in_progress" -> Triple("◐", "In progress", colors.tertiary)
+        "failed" -> Triple("×", "Failed", colors.error)
+        else -> Triple("○", "Pending", colors.onSurfaceVariant)
+    }
+    Row(
+        Modifier.semantics(mergeDescendants = true) { stateDescription = label },
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(mark, Modifier.width(16.dp).clearAndSetSemantics {}, color = tint, style = MaterialTheme.typography.bodySmall)
+        Text(task.label, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun ScreenshotThumbnail(screenshot: ReportScreenshot) {
+    val source = screenshot.urlOrData
+    val image by produceState<ImageBitmap?>(null, source) {
+        value = null
+        value = withContext(Dispatchers.IO) { loadScreenshot(source) }
+    }
+    val caption = screenshot.caption?.takeIf { it.isNotBlank() }
+    Column(Modifier.width(116.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Surface(
+            Modifier.fillMaxWidth().height(72.dp).clip(MaterialTheme.shapes.small),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
+            val bitmap = image
+            if (bitmap == null) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(GeminiIcons.Photo, "Screenshot", Modifier.size(20.dp))
+                }
+            } else {
+                Image(bitmap, if (caption == null) "Screenshot" else null, contentScale = ContentScale.Fit)
+            }
+        }
+        if (caption != null) Text(caption, style = MaterialTheme.typography.labelSmall)
+    }
+}
+
+private const val SCREENSHOT_MAX_BYTES = 8 * 1024 * 1024
+
+/** Cap both the download and the decoded size for an Assistant thumbnail. */
+private fun loadScreenshot(source: String): ImageBitmap? = runCatching {
+    val bytes = when {
+        source.startsWith("data:image/") -> Base64.decode(source.substringAfter(','), Base64.DEFAULT)
+        source.startsWith("https://", ignoreCase = true) -> {
+            val connection = URL(source).openConnection() as HttpsURLConnection
+            try {
+                connection.connectTimeout = 10_000
+                connection.readTimeout = 15_000
+                connection.inputStream.use { input ->
+                    // readNBytes needs API 33; the app supports 31.
+                    val out = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(16 * 1024)
+                    while (out.size() <= SCREENSHOT_MAX_BYTES) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        out.write(buffer, 0, n)
+                    }
+                    out.toByteArray()
+                }
+            } finally {
+                connection.disconnect()
+            }
+        }
+        else -> return@runCatching null
+    }
+    if (bytes.size > SCREENSHOT_MAX_BYTES) return@runCatching null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+    var sample = 1
+    val longest = maxOf(bounds.outWidth, bounds.outHeight)
+    while (longest / sample > 640) sample *= 2
+    val options = BitmapFactory.Options().apply { inSampleSize = sample }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()
+}.getOrNull()
 
 /**
  * The thread's icon: its project's icon in T3 (ProjectIconView), else the

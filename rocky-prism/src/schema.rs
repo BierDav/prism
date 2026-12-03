@@ -18,11 +18,12 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// (rocky-prism/src/running_threads.rs). Version 13 adds `space_threads`,
 /// which T3 thread belongs to which Space. Version 14 adds `agent_status`
 /// and `outbound_messages`, what T3 threads publish through the Prism SDK
-/// (rocky-prism/src/agent_status.rs). All are
+/// (rocky-prism/src/agent_status.rs). Version 15 adds `thread_reports` and
+/// `thread_answers`, which keep Assistant updates between scans. All are
 /// additive changes, which the first issuer opening with them publishes as a
 /// `continue` seal and every other replica follows (docs/worker.md,
 /// "Schema changes").
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 15;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -1173,6 +1174,22 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                         .required()
                         .default(0),
                 ),
+        )
+        .table(
+            Table::replayed("thread_reports")
+                .column(Column::new("thread_id", Affinity::Text).required())
+                .column(Column::new("host", Affinity::Text).required())
+                .column(Column::new("widget", Affinity::Text).required())
+                .column(Column::new("payload_json", Affinity::Text).required())
+                .column(Column::new("updated_at_ms", Affinity::Integer).required()),
+        )
+        .table(
+            Table::replayed("thread_answers")
+                .column(Column::new("thread_id", Affinity::Text).required())
+                .column(Column::new("host", Affinity::Text).required())
+                .column(Column::new("thread_json", Affinity::Text).required())
+                .column(Column::new("answer_text", Affinity::Text).required())
+                .column(Column::new("answered_at_ms", Affinity::Integer).required()),
         )
         .build()
         .map_err(|err| PrismError::Storage(err.to_string()))

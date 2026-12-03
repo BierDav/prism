@@ -23,7 +23,7 @@ const FORGET_IDLE_SECS: i64 = 3 * 24 * 60 * 60;
 /// Cap on exponential backoff between failed agent checks.
 const MAX_FAILURE_BACKOFF_SECS: i64 = 10 * 60;
 const MAX_LAST_MESSAGE: usize = 4000;
-const ACTIVITY_ITEMS: usize = 40;
+pub const ACTIVITY_ITEMS: usize = 40;
 const ACTIVITY_TEXT: usize = 4000;
 const ACTIVITY_STEP_TEXT: usize = 300;
 /// The `settings` key the apps store the default launch model under.
