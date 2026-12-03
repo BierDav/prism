@@ -11,12 +11,7 @@ import type {
   DocHit,
   MemoryEntry,
   SaveMemoryInput,
-  SaveToolInput,
-  SavedTool,
   SearchOptions,
-  ToolInfo,
-  ToolRun,
-  ToolSummary,
 } from "./types.ts";
 
 export interface PrismClientOptions {
@@ -31,8 +26,6 @@ export interface PrismClientOptions {
   /** Where configuration comes from (tests pass their own). */
   sources?: ConfigSources;
 }
-
-const TOOL_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
 const seg = (value: string) => encodeURIComponent(value);
 
@@ -69,8 +62,6 @@ export class PrismClient {
   readonly #timeoutMs: number;
   readonly #fetch: typeof fetch;
 
-  /** Saved scripts as first-class tools. */
-  readonly tools: ToolsApi;
   /** Progressive, on-demand API docs. */
   readonly docs: DocsApi;
   /** Shared cross-agent memory. */
@@ -82,7 +73,6 @@ export class PrismClient {
     this.#token = config.token;
     this.#timeoutMs = options.timeoutMs ?? 30_000;
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
-    this.tools = new ToolsApi(this);
     this.docs = new DocsApi(this);
     this.memory = new MemoryApi(this);
   }
@@ -168,87 +158,6 @@ export class PrismClient {
   }
 }
 
-export class ToolsApi {
-  readonly #client: PrismClient;
-  constructor(client: PrismClient) {
-    this.#client = client;
-  }
-
-  /**
-   * Finds saved tools by name, description or tag. Returns compact summaries
-   * with each tool's TypeScript signature; load the source with `info`.
-   *
-   * @topic tools.search
-   * @example
-   * const hits = await prism.tools.search("open pull requests");
-   * for (const t of hits) console.log(t.name, t.signature);
-   */
-  async search(query: string, options?: SearchOptions): Promise<ToolSummary[]> {
-    requireText(query, "query");
-    const answer = await this.#client.call<{ tools: ToolSummary[] }>("GET", `/v1/tools?${searchQuery(query, options)}`);
-    return answer.tools ?? [];
-  }
-
-  /**
-   * Loads one saved tool: its declared scopes, its source and who saved it last.
-   *
-   * @topic tools.info
-   * @example
-   * const tool = await prism.tools.info("summarizeAlerts");
-   * console.log(tool.version, tool.scopes, tool.source);
-   */
-  async info(name: string): Promise<ToolInfo> {
-    requireText(name, "name");
-    return this.#client.call<ToolInfo>("GET", `/v1/tools/${seg(name)}`);
-  }
-
-  /**
-   * Saves a script as a tool, or a new version of an existing one. Prism
-   * validates the name, metadata and types, bumps the version and publishes
-   * it at once (it syncs to every host through Rocky and appears in
-   * `@prism/tools`). Safety is enforced when it runs, not when it is saved.
-   *
-   * @topic tools.save
-   * @example
-   * await prism.tools.save({
-   *   name: "openIssues",
-   *   description: "Open issues of a repository",
-   *   scopes: ["proxy:issues"],
-   *   source: `import { prism } from "@prism/sdk";
-   * export default async ({ repo }: { repo: string }) =>
-   *   (await prism.fetch("issues", \`https://git.example.com/api/v1/repos/\${repo}/issues\`)).json();`,
-   * });
-   */
-  async save(input: SaveToolInput): Promise<SavedTool> {
-    const name = requireText(input?.name, "name");
-    if (!TOOL_NAME.test(name)) {
-      throw new PrismError(`name must be a JavaScript identifier (it becomes an export of @prism/tools): ${name}`, "invalid");
-    }
-    const body = {
-      name,
-      description: requireText(input.description, "description"),
-      source: requireText(input.source, "source"),
-      scopes: requireStrings(input.scopes, "scopes"),
-      tags: requireStrings(input.tags, "tags"),
-    };
-    return this.#client.call<SavedTool>("PUT", `/v1/tools/${seg(name)}`, body);
-  }
-
-  /**
-   * Runs a saved tool on the Prism host with JSON arguments. This is the
-   * single execution boundary: Prism checks the tool's scopes against the
-   * caller, records the run, and returns the tool's JSON result.
-   *
-   * @topic tools.run
-   * @example
-   * const { result, runId } = await prism.tools.run<string[]>("openIssues", { repo: "me/app" });
-   */
-  async run<T = unknown>(name: string, args: unknown = {}): Promise<ToolRun<T>> {
-    requireText(name, "name");
-    return this.#client.call<ToolRun<T>>("POST", `/v1/tools/${seg(name)}/run`, { args });
-  }
-}
-
 export class DocsApi {
   readonly #client: PrismClient;
   constructor(client: PrismClient) {
@@ -259,7 +168,7 @@ export class DocsApi {
    * Searches the API docs and returns short hits (topic, title, summary,
    * signature), so an agent loads only what it needs. With `scope: "sdk"`
    * it searches only the SDK's own docs, offline; the default `"all"` adds
-   * the Prism host's topics (integrations, saved tools).
+   * topics from the Prism host, such as integrations.
    *
    * @topic docs.search
    * @example
@@ -280,7 +189,7 @@ export class DocsApi {
 
   /**
    * Loads one docs topic in full: body, signature, examples and related
-   * topics. SDK topics (like `tools.run` or `types.ToolInfo`) answer offline;
+   * topics. SDK topics (like `memory.get` or `types.MemoryEntry`) answer offline;
    * other topics come from the Prism host.
    *
    * @topic docs.get

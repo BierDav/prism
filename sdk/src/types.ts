@@ -2,53 +2,6 @@
 // `scripts/gen-docs.ts` copies every exported interface here into the docs
 // registry, so keep each one documented and self-contained.
 
-/** A saved tool as search lists it: enough to decide whether to load it. */
-export interface ToolSummary {
-  name: string;
-  /** Monotonic; bumped by every save. */
-  version: number;
-  description: string;
-  tags: string[];
-  /** TypeScript signature of the tool's default export, e.g. `(args: { repo: string }) => Promise<string>`. */
-  signature: string;
-}
-
-/** A saved tool with everything needed to call or edit it. */
-export interface ToolInfo extends ToolSummary {
-  /** Permissions the tool declared; `run()` checks them at execution time. */
-  scopes: string[];
-  /** Compact TypeScript source (no node_modules). */
-  source: string;
-  /** Unix seconds. */
-  updatedAt: number;
-  /** Device or agent that saved this version. */
-  updatedBy: string;
-}
-
-/** Input of `prism.tools.save`. */
-export interface SaveToolInput {
-  /** A valid JS identifier: it becomes `import { name } from '@prism/tools'`. */
-  name: string;
-  description: string;
-  /** TypeScript source whose default export is the tool function. */
-  source: string;
-  scopes?: string[];
-  tags?: string[];
-}
-
-/** What a save published. */
-export interface SavedTool {
-  name: string;
-  version: number;
-}
-
-/** One finished `prism.tools.run`. */
-export interface ToolRun<T = unknown> {
-  /** Audit id of this run (run records). */
-  runId: string;
-  result: T;
-}
-
 /** A compact docs search hit; load the full entry with `prism.docs.get(topic)`. */
 export interface DocHit {
   topic: string;

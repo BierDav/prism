@@ -11,11 +11,11 @@ export const CONCEPT_DOCS: DocEntry[] = [
     source: "sdk",
     body: [
       'Import the ready client with `import { prism } from "@prism/sdk"` and run scripts with Bun.',
-      "Namespaces: `prism.tools` (saved scripts as tools), `prism.fetch` (credentialed requests through the proxy), `prism.docs` (these docs), `prism.memory` (shared cross-agent memory).",
+      "Use `prism.fetch` for credentialed requests, `prism.docs` for API documentation, and `prism.memory` for shared cross-agent memory.",
       "Load docs progressively: `prism.docs.search(query)` returns short hits; `prism.docs.get(topic)` loads one topic with its signature, examples and related topics.",
     ].join("\n\n"),
-    examples: ['import { prism } from "@prism/sdk";\nconst hits = await prism.docs.search("save a tool");'],
-    related: ["config", "errors", "tools.search", "fetch", "docs.search", "memory.search"],
+    examples: ['import { prism } from "@prism/sdk";\nconst hits = await prism.docs.search("shared memory", { scope: "sdk" });'],
+    related: ["config", "errors", "fetch", "docs.search", "memory.search"],
   },
   {
     topic: "config",
@@ -36,12 +36,12 @@ export const CONCEPT_DOCS: DocEntry[] = [
     summary: "Every failure throws a PrismError with an HTTP status and a code.",
     source: "sdk",
     body: [
-      "Codes: `invalid` (400), `unauthorized` (401), `forbidden` (403, e.g. a tool run without its scopes), `not_found` (404), `conflict` (409), `unavailable` (503 and other 5xx), `network` (no answer; status 0) and `config` (the client cannot be set up).",
+      "Codes: `invalid` (400), `unauthorized` (401), `forbidden` (403), `not_found` (404), `conflict` (409), `unavailable` (503 and other 5xx), `network` (no answer; status 0) and `config` (the client cannot be set up).",
       "The message carries Prism's `error` text, which is written for the owner and safe to show.",
       "`prism.fetch` returns 2xx upstream answers as a normal Response; proxy refusals and upstream errors or redirects throw PrismError.",
     ].join("\n\n"),
     examples: [
-      'import { PrismError } from "@prism/sdk";\ntry {\n  await prism.tools.info("missing");\n} catch (err) {\n  if (err instanceof PrismError && err.code === "not_found") console.log("no such tool");\n  else throw err;\n}',
+      'import { prism, PrismError } from "@prism/sdk";\ntry {\n  await prism.memory.get("missing");\n} catch (err) {\n  if (err instanceof PrismError && err.code === "not_found") console.log("no such memory");\n  else throw err;\n}',
     ],
     related: ["overview", "fetch"],
   },

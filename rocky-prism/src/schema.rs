@@ -841,11 +841,8 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 ),
         )
         .table(
-            // Saved tools (rocky-prism/src/saved_tools.rs): the head of each
-            // tool, one row per name, replaced on every save, rollback or
-            // delete (`deleted` makes it a tombstone). `tags` and `scopes`
-            // are JSON arrays of strings; `signature` is the TS function
-            // type `prism host` types its wrapper with.
+            // Legacy saved-tool heads. Keep both table definitions for
+            // compatibility with existing v11 replicas.
             Table::replayed("saved_tools")
                 .column(Column::new("name", Affinity::Text).required())
                 .column(Column::new("version", Affinity::Integer).required())
@@ -875,8 +872,7 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 ),
         )
         .table(
-            // Every version of every saved tool, appended on each save or
-            // rollback and never rewritten: what a rollback restores.
+            // Legacy saved-tool revision history.
             Table::replayed("saved_tool_revisions")
                 .column(Column::new("name", Affinity::Text).required())
                 .column(Column::new("version", Affinity::Integer).required())

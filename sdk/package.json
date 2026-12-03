@@ -1,7 +1,7 @@
 {
   "name": "@prism/sdk",
   "version": "0.1.0",
-  "description": "Scripting-first TypeScript SDK for Prism: saved tools, the credential proxy, on-demand API docs and shared memory.",
+  "description": "Scripting-first TypeScript SDK for Prism covering the credential proxy, on-demand API docs and shared memory.",
   "private": true,
   "type": "module",
   "license": "MIT",

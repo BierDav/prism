@@ -470,7 +470,7 @@ checks, Fork Kit, CI and subscription alerts keep their own resolution paths.
 ## Run records
 
 `worker/src/run_records.rs` follows one run of a step that writes to the
-outside world (a saved tool, an automation, a push), as the platform
+outside world (such as an automation or a push), as the platform
 proposal's item 9 asks. The step calls `RunTracker::record_external_write()`
 for each non-idempotent write (a message sent, a payment made), before the
 write when its outcome may stay unknown, and ends with `finish_ok()` or
