@@ -145,9 +145,26 @@ object WatchAdb {
     /** The port a channel's target means on the watch, if it listens. */
     private fun port(target: String): Int? = when (target) {
         "tcp" -> 5555
-        "tls" -> at.quickme.prism.shell.Signal.tlsPort()
+        "tls" -> tlsPort()
         "pair" -> at.quickme.prism.shell.Pairing.pairingPort()
         else -> null
+    }
+
+    /**
+     * Wireless debugging's port, checked now: Signal's may be stale or not yet
+     * found. While the pairing dialog is open only the known port is tried, and
+     * once the code is sent the scan skips the pairing port, so the probe
+     * never uses up a pairing attempt.
+     */
+    private fun tlsPort(): Int? {
+        val hint = at.quickme.prism.shell.Signal.tlsPort()
+        val pairing = at.quickme.prism.shell.Pairing.state // SENT keeps the port the code went to
+        val skip = pairing.port ?: at.quickme.prism.shell.Pairing.pairingPort()
+        return when (pairing.phase) {
+            at.quickme.prism.shell.Pairing.Phase.WAITING, at.quickme.prism.shell.Pairing.Phase.SENDING ->
+                hint?.takeIf { it != skip && at.quickme.prism.shell.AdbdPort.isAdbdTls(it) }
+            else -> at.quickme.prism.shell.AdbdPort.find(hint, skip)
+        }
     }
 
     /** The watch's process started (WatchSide.start): Wi-Fi for wireless debugging while the cluster can't reach adbd. */

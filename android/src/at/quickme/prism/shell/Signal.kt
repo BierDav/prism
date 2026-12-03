@@ -93,10 +93,13 @@ internal object Signal {
     private val wifi: MutableSet<Network> = Collections.synchronizedSet(HashSet())
     private val networks: MutableSet<Network> = Collections.synchronizedSet(HashSet())
     private var down = false // handler thread only
-    private var adbPort: Int? = null // handler thread only
+    @Volatile private var adbPort: Int? = null // written on the handler thread; the watch's bridge reads it
     private var discovery: NsdManager.DiscoveryListener? = null // handler thread only
     private val toResolve = ArrayList<NsdServiceInfo>() // handler thread only
     private var resolving = false // handler thread only
+    private var probing = false // handler thread only (the watch)
+    private var probeAgain = false // handler thread only: asked for while a probe ran
+    private val PAIRING = setOf(Pairing.Phase.WAITING, Pairing.Phase.SENDING, Pairing.Phase.SENT)
     private var keepalive: PendingIntent? = null
 
     // Fixed instances, so removeCallbacks finds them.
@@ -516,6 +519,7 @@ internal object Signal {
      * server is up.
      */
     private fun startDiscovery() {
+        if (at.quickme.prism.watch.Watch.on(app)) return probeLoopback()
         if (discovery != null) return
         val nsd = app.getSystemService(NsdManager::class.java)
         val listener = object : NsdManager.DiscoveryListener {
@@ -548,6 +552,33 @@ internal object Signal {
             return
         }
         h.postDelayed(STOP_DISCOVERY, DISCOVERY_MS)
+    }
+
+    /**
+     * The watch: its own port from loopback (AdbdPort), as mDNS there opens
+     * a picker on the phone. Not while the owner pairs: the probe's bytes
+     * would reach the pairing port too.
+     */
+    private fun probeLoopback() {
+        if (Pairing.state.phase in PAIRING) return
+        if (probing) {
+            probeAgain = true // adbd may bind behind the running scan
+            return
+        }
+        probing = true
+        probeAgain = false
+        val hint = adbPort
+        Thread({
+            val port = AdbdPort.find(hint)
+            h.post {
+                probing = false
+                if (port != null) found(port)
+                if (probeAgain) probeLoopback()
+            }
+        }, "prism-adbd-port").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private fun stopDiscovery() {
