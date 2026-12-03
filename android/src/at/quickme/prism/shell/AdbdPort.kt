@@ -43,7 +43,7 @@ internal object AdbdPort {
      * would use up one of its attempts). Blocks: not on the main thread.
      */
     fun find(hint: Int?, skip: Int? = null): Int? {
-        if (hint != null && isAdbdTls(hint)) return hint
+        if (hint != null && hint != skip && isAdbdTls(hint)) return hint
         val (low, high) = range()
         val started = System.nanoTime()
         val found = AtomicInteger(0)

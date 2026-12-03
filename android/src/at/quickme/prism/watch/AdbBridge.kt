@@ -158,10 +158,12 @@ object WatchAdb {
      */
     private fun tlsPort(): Int? {
         val hint = at.quickme.prism.shell.Signal.tlsPort()
-        return when (at.quickme.prism.shell.Pairing.state.phase) {
+        val pairing = at.quickme.prism.shell.Pairing.state // SENT keeps the port the code went to
+        val skip = pairing.port ?: at.quickme.prism.shell.Pairing.pairingPort()
+        return when (pairing.phase) {
             at.quickme.prism.shell.Pairing.Phase.WAITING, at.quickme.prism.shell.Pairing.Phase.SENDING ->
-                hint?.takeIf { at.quickme.prism.shell.AdbdPort.isAdbdTls(it) }
-            else -> at.quickme.prism.shell.AdbdPort.find(hint, skip = at.quickme.prism.shell.Pairing.pairingPort())
+                hint?.takeIf { it != skip && at.quickme.prism.shell.AdbdPort.isAdbdTls(it) }
+            else -> at.quickme.prism.shell.AdbdPort.find(hint, skip)
         }
     }
 
