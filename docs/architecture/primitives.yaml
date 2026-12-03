@@ -50,6 +50,18 @@ primitives:
     docs: []
     adrs: []
 
+  - id: prism-sdk
+    group: clients
+    name: Prism TypeScript SDK (@prism/sdk)
+    summary: Scripting-first TypeScript/Bun SDK with saved tools, zero-secret credential proxy fetch, cross-agent memory, and on-demand API docs discovery.
+    code:
+      - sdk/
+    docs:
+      - sdk/README.md
+      - docs/proposals/agent-platform.md
+    adrs:
+      - docs/decisions/0001-vendor-agnostic-platform.md
+
   - id: prism-cli-and-host
     group: runtime
     name: Prism CLI & prism host
