@@ -467,6 +467,65 @@ Alerts still arrive via the `POST /alerts/cluster` webhook and reconcile against
 the cluster's authenticated alerts API is tracked for a follow-up PR. Local host
 checks, Fork Kit, CI and subscription alerts keep their own resolution paths.
 
+## Run records
+
+`worker/src/run_records.rs` follows one run of a step that writes to the
+outside world (a saved tool, an automation, a push), as the platform
+proposal's item 9 asks. The step calls `RunTracker::record_external_write()`
+for each non-idempotent write (a message sent, a payment made), before the
+write when its outcome may stay unknown, and ends with `finish_ok()` or
+`finish_with_error()`:
+
+| Ends | Writes so far | `safe_to_repeat` | Status | `should_retry()` |
+| --- | --- | --- | --- | --- |
+| ok | any | any | `succeeded` | no |
+| error | 0 | any | `failed` | yes |
+| error | ≥ 1 | true | `failed` | yes |
+| error | ≥ 1 | false | `failed_after_side_effect` | no |
+
+A caller must check `should_retry()` before retrying. When it sees
+`failed_after_side_effect`, it can surface the failure for inspection or
+reconcile the external write before deciding what to do next.
+
+Call `RunLog::started()` with the tracker at the start and
+`RunLog::finished()` with the final record. The writer sends both rows to
+ClickHouse's `observability.prism_run_records` at `run_records_url` with
+the placement log's telemetry credential.
+Rows go in the background. An unreachable ClickHouse leaves a diagnostic
+in the worker log. A lone `running` row means the outcome is unknown. The
+run may still be active, or the final row may have been lost. The retry
+decision uses the tracker's in-memory state.
+
+Provision the table in selfhosted-platform's
+`manifests/cliproxy-analytics/schema.sql` before setting `run_records_url`.
+
+```sql
+CREATE TABLE observability.prism_run_records (
+  run_id String,
+  kind LowCardinality(String),
+  name String,
+  status Enum8('running' = 1, 'succeeded' = 2, 'failed' = 3,
+               'failed_after_side_effect' = 4),
+  external_write_count UInt32,
+  safe_to_repeat Bool,
+  started_at DateTime64(3, 'UTC'),
+  duration_ms UInt64,
+  error String,
+  host LowCardinality(String)
+) ENGINE = MergeTree
+ORDER BY (started_at, run_id)
+TTL toDateTime(started_at) + INTERVAL 180 DAY
+```
+
+This query lists runs from the past day whose final row has yet to arrive.
+
+```sql
+SELECT run_id, kind, name, host, started_at FROM observability.prism_run_records
+WHERE started_at > now() - INTERVAL 1 DAY
+GROUP BY run_id, kind, name, host, started_at
+HAVING countIf(status != 'running') = 0
+```
+
 ## HTTP on prism.quickme.at
 
 The worker keeps the paths that outside callers use:
@@ -1002,7 +1061,7 @@ reachable from the dev hosts:
 ```
 
 It keeps publication, machine and publisher settings aligned with the workers;
-omit optional URLs (`metrics_url`, `usage_url`, `placement_log_url`,
+omit optional URLs (`metrics_url`, `usage_url`, `placement_log_url`, `run_records_url`,
 `telemetry_url`) when not enabled. Only local fleet config is trusted: the host
 never loads publisher allowlists, publication policy or server connections from
 replicated Rocky settings. Without `/etc/prism/config.json`, those features stay
@@ -1684,14 +1743,14 @@ Beyond the network settings above:
 
 | Variable | Use |
 | --- | --- |
-| `PRISM_CONFIG` | The config file (default `/config/config.json`; without it and without the file, defaults). The worker reads `push`, `cluster_machine`, `machines`, `ssh_runners`, `ssh_user`, `t3_url`, `t3_workspace`, `machine_instructions`, `alertmanager_url`, `reconcile_grace_seconds`, `reconcile_uptime_seconds`, `netbird_domain`, `t3_web_port`, `metrics_url`, `metrics_user`, `telemetry_url`, `telemetry_user`, `placement_log_url`, `usage_url`, `text_generation`, `android_publishers`, `devices` and `publish`. |
+| `PRISM_CONFIG` | The config file (default `/config/config.json`; without it and without the file, defaults). The worker reads `push`, `cluster_machine`, `machines`, `ssh_runners`, `ssh_user`, `t3_url`, `t3_workspace`, `machine_instructions`, `alertmanager_url`, `reconcile_grace_seconds`, `reconcile_uptime_seconds`, `netbird_domain`, `t3_web_port`, `metrics_url`, `metrics_user`, `telemetry_url`, `telemetry_user`, `placement_log_url`, `run_records_url`, `usage_url`, `text_generation`, `android_publishers`, `devices` and `publish`. |
 | `PRISM_EVENT_KEY(_FILE)` | The key machine tokens and the admin token derive from. `prism` in the pod reads it too. |
 | `T3_ACCESS_TOKEN(_FILE)` | Prism's session with the cluster machine's T3 (or the secret its `t3_token` names). |
 | `PRISM_PUSH_TOKEN(_FILE)` | ntfy's publish token. |
 | `PRISM_ALERTS_TOKEN(_FILE)` | Optional: the bearer token Alertmanager's webhook must carry. |
 | `PRISM_METRICS_PASSWORD(_FILE)` | Password of `metrics_user` (ClickHouse's `telemetry_reader`), for host metrics (PromQL, `metrics_url`) and the accounts' usage (`usage_url`, which needs `SELECT` on `ai_usage.account_limits`). |
 | `PRISM_TEXT_GENERATION_KEY(_FILE)` | API key for OpenAI-compatible text generation (magic picks). |
-| `PRISM_TELEMETRY_PASSWORD(_FILE)` | The phone's telemetry password (`telemetry_user`, default `prism_phone`): what `POST /v1/telemetry/write` checks and sends on to `telemetry_url`, and what the workers write their placement decisions with (`placement_log_url`, `docs/placement.md`). |
+| `PRISM_TELEMETRY_PASSWORD(_FILE)` | The password for `telemetry_user` (default `prism_phone`). Used for phone telemetry (`POST /v1/telemetry/write` and `telemetry_url`), placement decisions (`placement_log_url`), and run records (`run_records_url`). |
 | `PRISM_ROCKY_STATUS_EVERY` | Seconds between the checks of Rocky's status (default 60; `0` turns them off; "Rocky's own status"). |
 | `PRISM_LEADER_LEASE` | The Lease's name (default `prism-worker-leader`). |
 | `PRISM_LEADER_NAMESPACE` | Its namespace (default: the pod's own). |

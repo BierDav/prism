@@ -75,6 +75,7 @@ pub fn device_config(cfg: &Config) -> String {
     c.ci_watch.clear();
     c.usage_url.clear();
     c.placement_log_url.clear();
+    c.run_records_url.clear();
     c.telemetry_url.clear();
     c.metrics_url.clear();
     c.metrics_user.clear();
