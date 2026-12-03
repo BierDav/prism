@@ -13,13 +13,14 @@
 //! A contact is the People API's `Person` with `id` added: its
 //! `resourceName` without `people/`.
 
-use crate::http::{AppState, require_machine_token};
+use crate::authorize::MachineIdentity;
+use crate::http::AppState;
 use crate::quickme::MailTokens;
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use serde_json::{Map, Value, json};
@@ -454,9 +455,8 @@ pub fn matches(p: &Value, q: &str) -> bool {
 }
 
 /// The People API for [machine], a dev host, or why not.
-async fn people(state: &AppState, headers: &HeaderMap) -> Result<People, Box<Response>> {
-    let machine = require_machine_token(state, headers).map_err(Box::new)?;
-    if !state.cfg.publish.machines.contains_key(&machine) {
+async fn people(state: &AppState, machine: &str) -> Result<People, Box<Response>> {
+    if !state.cfg.publish.machines.contains_key(machine) {
         return Err(Refusal::new(
             StatusCode::FORBIDDEN,
             format!("{machine} may not use the owner's contacts: only the dev hosts (publish.machines) may"),
@@ -478,12 +478,12 @@ fn json_body(body: &Bytes) -> Result<Value, Box<Response>> {
     })
 }
 
-pub async fn list_contacts(
+pub(crate) async fn list_contacts(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let people = match people(&state, &headers).await {
+    let people = match people(&state, &machine).await {
         Ok(p) => p,
         Err(r) => return *r,
     };
@@ -497,12 +497,12 @@ pub async fn list_contacts(
     }
 }
 
-pub async fn create_contact(
+pub(crate) async fn create_contact(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
     body: Bytes,
 ) -> Response {
-    let people = match people(&state, &headers).await {
+    let people = match people(&state, &machine).await {
         Ok(p) => p,
         Err(r) => return *r,
     };
@@ -516,12 +516,12 @@ pub async fn create_contact(
     }
 }
 
-pub async fn get_contact(
+pub(crate) async fn get_contact(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
     Path(id): Path<String>,
 ) -> Response {
-    let people = match people(&state, &headers).await {
+    let people = match people(&state, &machine).await {
         Ok(p) => p,
         Err(r) => return *r,
     };
@@ -531,13 +531,13 @@ pub async fn get_contact(
     }
 }
 
-pub async fn update_contact(
+pub(crate) async fn update_contact(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let people = match people(&state, &headers).await {
+    let people = match people(&state, &machine).await {
         Ok(p) => p,
         Err(r) => return *r,
     };
@@ -551,12 +551,12 @@ pub async fn update_contact(
     }
 }
 
-pub async fn delete_contact(
+pub(crate) async fn delete_contact(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
     Path(id): Path<String>,
 ) -> Response {
-    let people = match people(&state, &headers).await {
+    let people = match people(&state, &machine).await {
         Ok(p) => p,
         Err(r) => return *r,
     };

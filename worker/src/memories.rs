@@ -14,9 +14,10 @@
 //! - `DELETE /v1/memories/{key}[?expectedVersion=N]`: deletes it (`409`
 //!   when it is no longer at `N`).
 
-use crate::http::{AppState, require_machine_token};
+use crate::authorize::MachineIdentity;
+use crate::http::AppState;
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
@@ -69,22 +70,6 @@ async fn conflict(state: &AppState, key: &str, msg: String) -> Response {
         .into_response()
 }
 
-/// The calling dev host, or why not.
-#[allow(clippy::result_large_err)]
-fn dev_host(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
-    let machine = require_machine_token(state, headers)?;
-    if !state.cfg.publish.machines.contains_key(&machine) {
-        return Err(refuse(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            format!(
-                "{machine} may not use the owner's memory: only the dev hosts (publish.machines) may"
-            ),
-        ));
-    }
-    Ok(machine)
-}
-
 /// Who wrote it: the machine, then the agent it names.
 fn source(machine: &str, agent: Option<&str>) -> String {
     match agent.map(str::trim).filter(|a| !a.is_empty()) {
@@ -93,14 +78,10 @@ fn source(machine: &str, agent: Option<&str>) -> String {
     }
 }
 
-pub async fn list_memories(
+pub(crate) async fn list_memories(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = dev_host(&state, &headers) {
-        return r;
-    }
     let query = q.get("q").map(String::as_str).unwrap_or("");
     match state.client.search_memories(query).await {
         Ok(found) => Json(json!({"memories": found.iter().map(memory_json).collect::<Vec<_>>()}))
@@ -109,14 +90,7 @@ pub async fn list_memories(
     }
 }
 
-pub async fn get_memory(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(key): Path<String>,
-) -> Response {
-    if let Err(r) = dev_host(&state, &headers) {
-        return r;
-    }
+pub(crate) async fn get_memory(State(state): State<AppState>, Path(key): Path<String>) -> Response {
     match state.client.get_memory(&key).await {
         Ok(Some(m)) => Json(json!({"memory": memory_json(&m)})).into_response(),
         Ok(None) => storage_response(PrismError::NotFound),
@@ -136,16 +110,12 @@ struct PutMemory {
     source_agent: Option<String>,
 }
 
-pub async fn put_memory(
+pub(crate) async fn put_memory(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
     Path(key): Path<String>,
     body: Bytes,
 ) -> Response {
-    let machine = match dev_host(&state, &headers) {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
     let req: PutMemory = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -184,16 +154,13 @@ pub async fn put_memory(
     }
 }
 
-pub async fn delete_memory(
+pub(crate) async fn delete_memory(
     State(state): State<AppState>,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
     headers: HeaderMap,
     Path(key): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let machine = match dev_host(&state, &headers) {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
     let expected = match q.get("expectedVersion").map(|v| v.parse::<i64>()) {
         None => None,
         Some(Ok(v)) => Some(v),

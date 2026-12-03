@@ -1,10 +1,10 @@
 use crate::approvals::register_t3_client_session;
-use crate::auth::verify_machine_token;
+use crate::authorize::{HttpRoutes, MachineIdentity, SurfacePermission as Permission};
 use crate::config::Config;
 use crate::health::Eligibility;
 use crate::rocky_route::{RockyRoute, rocky_upgrade};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
@@ -146,102 +146,143 @@ impl AppState {
 
 /// The worker's router: the routes only a worker pod serves (its liveness
 /// and readiness probes, the apps' `/rocky/<pod>` links, Alertmanager's
-/// webhook), then [`api_routes`] and [`admin_routes`], which `prism host`
+/// webhook, and the credential proxy), then [`api_routes`] and [`admin_routes`], which `prism host`
 /// serves as well (`crate::host_api`).
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/health", get(health))
-        .route("/ready", get(ready))
-        .route("/rocky/{node}", get(rocky_upgrade))
+    HttpRoutes::new(state.clone())
+        .route("/health", Permission::None, get(health))
+        .route("/ready", Permission::None, get(ready))
+        .route("/rocky/{node}", Permission::None, get(rocky_upgrade))
         .route(
             "/alerts/cluster",
+            Permission::ClusterAlerts,
             post(alerts_cluster).layer(DefaultBodyLimit::max(MAX_WEBHOOK_BYTES + 1)),
         )
-        .merge(api_routes())
-        .merge(admin_routes())
-        .with_state(state)
+        .route(
+            "/v1/proxy/fetch",
+            Permission::ProxyFetch,
+            post(crate::credential_proxy::post_fetch).layer(DefaultBodyLimit::max(
+                crate::credential_proxy::MAX_REQUEST_BYTES,
+            )),
+        )
+        .into_router()
+        .merge(api_routes(state.clone()))
+        .merge(admin_routes(state))
 }
 
-/// The routes every Prism server answers, a worker pod or a `prism host`:
-/// the machines' (machine token: events, ping, notify, T3 sessions,
-/// placement, publications, contacts, shared memory, APK uploads, phone
-/// settings), the devices'
-/// (`/v1/health`, APK downloads, the phone's metrics, host metrics).
-pub fn api_routes() -> Router<AppState> {
-    Router::new()
-        .route("/v1/health", get(v1_health))
+/// The machine and device routes served by a worker pod or a `prism host`.
+pub fn api_routes(state: AppState) -> Router {
+    HttpRoutes::new(state)
+        .dedupe_posts()
+        .route("/v1/health", Permission::None, get(v1_health))
         .route(
             "/v1/placement/sync",
+            Permission::Machine,
             post(placement_sync).layer(DefaultBodyLimit::max(MAX_SYNC_BODY_BYTES + 1)),
         )
         .route(
             "/v1/placement/stream",
+            Permission::Machine,
             get(crate::placement_stream::placement_stream),
         )
         .route(
             "/v1/events",
+            Permission::Machine,
             post(post_event).layer(DefaultBodyLimit::max(MAX_EVENT_BODY_BYTES + 1)),
         )
-        .route("/v1/ping", get(ping))
+        .route("/v1/ping", Permission::Machine, get(ping))
         .route(
             "/v1/publications",
+            Permission::Machine,
             post(crate::publications::post_publication),
         )
         .route(
             "/v1/publications/{id}",
+            Permission::Machine,
             put(crate::publications::put_publication)
                 .delete(crate::publications::delete_publication),
         )
         .route(
             "/v1/notify",
+            Permission::Machine,
             post(post_notify).layer(DefaultBodyLimit::max(MAX_NOTIFY_BODY_BYTES + 1)),
         )
         .route(
             "/v1/contacts",
+            Permission::Machine,
             get(crate::contacts::list_contacts).post(crate::contacts::create_contact),
         )
         .route(
             "/v1/contacts/{id}",
+            Permission::Machine,
             get(crate::contacts::get_contact)
                 .patch(crate::contacts::update_contact)
                 .delete(crate::contacts::delete_contact),
         )
-        .route("/v1/memories", get(crate::memories::list_memories))
+        .route(
+            "/v1/memories",
+            Permission::DevHost,
+            get(crate::memories::list_memories),
+        )
         .route(
             "/v1/memories/{key}",
+            Permission::DevHost,
             get(crate::memories::get_memory)
                 .put(crate::memories::put_memory)
                 .delete(crate::memories::delete_memory),
         )
-        .route("/v1/t3/client-session", put(put_t3_client_session))
-        .route("/v1/t3/device-session", put(put_t3_device_session))
-        .route("/v1/t3/device-sessions", get(get_t3_device_sessions))
+        .route(
+            "/v1/t3/client-session",
+            Permission::Machine,
+            put(put_t3_client_session),
+        )
+        .route(
+            "/v1/t3/device-session",
+            Permission::Machine,
+            put(put_t3_device_session),
+        )
+        .route(
+            "/v1/t3/device-sessions",
+            Permission::Machine,
+            get(get_t3_device_sessions),
+        )
         .route(
             "/v1/t3/mcp-session",
+            Permission::Machine,
             get(get_t3_mcp_session).put(put_t3_mcp_session),
         )
         .route(
             "/v1/android/release",
-            get(crate::android::get_release).put(crate::android::put_release),
+            Permission::None,
+            get(crate::android::get_release),
+        )
+        .route(
+            "/v1/android/release",
+            Permission::ReleasePublisher,
+            put(crate::android::put_release),
         )
         .route(
             "/v1/android/release.apk",
+            Permission::None,
             get(crate::android::get_release_apk),
         )
         .route(
             "/v1/android/settings",
+            Permission::SettingsPublisher,
             put(crate::android_settings::put_settings),
         )
         .route(
             "/v1/telemetry/write",
+            Permission::TelemetryWrite,
             post(crate::telemetry::post_write)
                 .layer(DefaultBodyLimit::max(crate::telemetry::MAX_BODY + 1)),
         )
-        .route("/v1/machines/metrics", get(get_machine_metrics))
-        .layer(axum::middleware::from_fn_with_state(
-            Replays::default(),
-            dedupe_replays,
-        ))
+        .route(
+            "/v1/machines/metrics",
+            Permission::None,
+            get(get_machine_metrics),
+        )
+        .into_router()
 }
 
 /// The `Idempotency-Key` a client sends with a POST: the answers this
@@ -350,32 +391,69 @@ pub async fn dedupe_replays(
 
 /// The owner's admin routes (the admin token, `crate::admin`): a worker
 /// serves them on its HTTP port, a `prism host` on loopback only.
-pub fn admin_routes() -> Router<AppState> {
-    Router::new()
-        .route("/v1/t3/pair", post(crate::admin::post_pair))
-        .route("/v1/machines", get(crate::admin::get_machines))
-        .route("/v1/rocky/contact", get(crate::admin::get_rocky_contact))
-        .route("/v1/rocky/invite", post(crate::admin::post_rocky_invite))
-        .route("/v1/rocky/peers", post(crate::admin::post_rocky_peers))
-        .route("/v1/rocky/members", get(crate::admin::get_rocky_members))
-        .route("/v1/rocky/sync", get(crate::admin::get_rocky_sync))
-        .route("/v1/rocky/unlink", post(crate::admin::post_rocky_unlink))
+pub fn admin_routes(state: AppState) -> Router {
+    HttpRoutes::new(state)
+        .route(
+            "/v1/t3/pair",
+            Permission::Admin,
+            post(crate::admin::post_pair),
+        )
+        .route(
+            "/v1/machines",
+            Permission::Admin,
+            get(crate::admin::get_machines),
+        )
+        .route(
+            "/v1/rocky/contact",
+            Permission::Admin,
+            get(crate::admin::get_rocky_contact),
+        )
+        .route(
+            "/v1/rocky/invite",
+            Permission::Admin,
+            post(crate::admin::post_rocky_invite),
+        )
+        .route(
+            "/v1/rocky/peers",
+            Permission::Admin,
+            post(crate::admin::post_rocky_peers),
+        )
+        .route(
+            "/v1/rocky/members",
+            Permission::Admin,
+            get(crate::admin::get_rocky_members),
+        )
+        .route(
+            "/v1/rocky/sync",
+            Permission::Admin,
+            get(crate::admin::get_rocky_sync),
+        )
+        .route(
+            "/v1/rocky/unlink",
+            Permission::Admin,
+            post(crate::admin::post_rocky_unlink),
+        )
         .route(
             "/v1/rocky/link-requests",
+            Permission::Admin,
             get(crate::admin::get_rocky_link_requests),
         )
         .route(
             "/v1/rocky/mesh-leader",
+            Permission::Admin,
             get(crate::admin::get_mesh_leader).put(crate::admin::put_mesh_leader),
         )
         .route(
             "/v1/rocky/approve-link",
+            Permission::Admin,
             post(crate::admin::post_rocky_approve_link),
         )
         .route(
             "/v1/placement/account-limits/{account}",
+            Permission::Admin,
             put(crate::admin::put_account_limit).delete(crate::admin::delete_account_limit),
         )
+        .into_router()
 }
 
 async fn health(State(state): State<AppState>) -> Json<crate::mesh::Answer> {
@@ -446,16 +524,6 @@ async fn alerts_cluster(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Some(expected) = state.alerts_token.as_deref() {
-        let given = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::trim);
-        if !given.is_some_and(|g| constant_time_eq(g.as_bytes(), expected.as_bytes())) {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
-    }
     // As the Go server: a body without a length, empty or over 2 MiB is refused.
     let length = headers
         .get(axum::http::header::CONTENT_LENGTH)
@@ -482,29 +550,11 @@ async fn alerts_cluster(
     }
 }
 
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 async fn placement_sync(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
     body: Bytes,
 ) -> Response {
-    let Some(key) = state.event_key.as_deref().filter(|k| !k.is_empty()) else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "event API not configured").into_response();
-    };
-    let auth_header = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let Some(token) = auth_header.strip_prefix("Bearer ").map(str::trim) else {
-        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
-    };
-    let Some(machine) = verify_machine_token(key, token) else {
-        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
-    };
-
     if body.len() > MAX_SYNC_BODY_BYTES {
         return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
     }
@@ -574,31 +624,12 @@ pub(crate) async fn run_placement_sync(
     }
 }
 
-#[allow(clippy::result_large_err)]
-pub(crate) fn require_machine_token(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<String, Response> {
-    let Some(key) = state.event_key.as_deref().filter(|k| !k.is_empty()) else {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "event API not configured").into_response());
-    };
-    let auth_header = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let Some(token) = auth_header.strip_prefix("Bearer ").map(str::trim) else {
-        return Err((StatusCode::UNAUTHORIZED, "invalid token").into_response());
-    };
-    verify_machine_token(key, token)
-        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "invalid token").into_response())
-}
-
 /// Machine check reports (`prism run`).
-async fn post_event(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    let machine = match require_machine_token(&state, &headers) {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
+async fn post_event(
+    State(state): State<AppState>,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
+    body: Bytes,
+) -> Response {
     if body.len() > MAX_EVENT_BODY_BYTES {
         return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
     }
@@ -667,11 +698,11 @@ struct NotifyRequest {
 /// subscriptions' notifications are, with the machine as its source, and
 /// posted by the leader within a second (`subscription.fired`), so it rings
 /// the phone when its urgency is `ring`.
-async fn post_notify(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    let machine = match require_machine_token(&state, &headers) {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
+async fn post_notify(
+    State(state): State<AppState>,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
+    body: Bytes,
+) -> Response {
     if body.len() > MAX_NOTIFY_BODY_BYTES {
         return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
     }
@@ -746,11 +777,8 @@ async fn post_notify(State(state): State<AppState>, headers: HeaderMap, body: By
 }
 
 /// `prism` checks its machine token (`GET /v1/ping`).
-async fn ping(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    match require_machine_token(&state, &headers) {
-        Ok(machine) => (StatusCode::OK, Json(json!({ "machine": machine }))).into_response(),
-        Err(resp) => resp,
-    }
+async fn ping(Extension(MachineIdentity(machine)): Extension<MachineIdentity>) -> Response {
+    Json(json!({ "machine": machine })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -769,13 +797,9 @@ struct ClientSessionPayload {
 /// Registers a machine's T3 client API session (`prism register-t3`).
 async fn put_t3_client_session(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
     body: Bytes,
 ) -> Response {
-    let machine = match require_machine_token(&state, &headers) {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
     let req: ClientSessionPayload = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid JSON").into_response(),
@@ -799,13 +823,9 @@ async fn put_t3_client_session(
 /// register-t3-devices`, `crate::direct`).
 async fn put_t3_device_session(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
     body: Bytes,
 ) -> Response {
-    let machine = match require_machine_token(&state, &headers) {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
     let Ok(payload) = serde_json::from_slice(&body) else {
         return (StatusCode::BAD_REQUEST, "invalid JSON").into_response();
     };
@@ -824,11 +844,10 @@ async fn put_t3_device_session(
 }
 
 /// When the devices' sessions with this machine's T3 expire.
-async fn get_t3_device_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let machine = match require_machine_token(&state, &headers) {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
+async fn get_t3_device_sessions(
+    State(state): State<AppState>,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
+) -> Response {
     match crate::direct::device_session_expiries(
         &state.client,
         &state.cfg,
@@ -848,11 +867,10 @@ async fn get_t3_device_sessions(State(state): State<AppState>, headers: HeaderMa
 
 /// Whether the workers want an MCP session from this machine, and when
 /// theirs expires (`prism register-t3-mcp`).
-async fn get_t3_mcp_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let machine = match require_machine_token(&state, &headers) {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
+async fn get_t3_mcp_session(
+    State(state): State<AppState>,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
+) -> Response {
     match crate::pairing::host_session_state(&state.client, &state.cfg, &machine, (state.now_fn)())
         .await
     {
@@ -869,13 +887,9 @@ async fn get_t3_mcp_session(State(state): State<AppState>, headers: HeaderMap) -
 /// machine minted itself (`prism register-t3-mcp`).
 async fn put_t3_mcp_session(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
     body: Bytes,
 ) -> Response {
-    let machine = match require_machine_token(&state, &headers) {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
     let Ok(payload) = serde_json::from_slice(&body) else {
         return (StatusCode::BAD_REQUEST, "invalid JSON").into_response();
     };
