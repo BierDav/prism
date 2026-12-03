@@ -1,0 +1,21 @@
+# Checks docs/architecture/primitives.yaml against the tree on every pull
+# request and push to main: every primitive's code, docs and ADR paths must
+# exist (scripts/check-primitives.py, stdlib only, seconds to run).
+name: Primitives map
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: primitives-check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate primitives.yaml
+        run: python3 scripts/check-primitives.py
