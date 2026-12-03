@@ -23,7 +23,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-internal enum class AssistantRouteSource(val wireName: String) {
+enum class AssistantRouteSource(val wireName: String) {
     OVERLAY("overlay"), WATCH("watch"), BUDS("buds"),
 }
 
