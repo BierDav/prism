@@ -41,11 +41,13 @@ struct SubscriptionsView: View {
             EmptyState(title: "Waiting for Prism's replica…", detail: nil, loading: true)
         default:
             if let list = store.subscriptions {
-                if list.subscriptions.isEmpty && list.events.isEmpty {
+                if list.subscriptions.isEmpty && list.events.isEmpty && store.automations.isEmpty && store.microApps.isEmpty {
                     emptyState
                 } else {
                     self.list(list)
                 }
+            } else if !store.automations.isEmpty || !store.microApps.isEmpty {
+                self.list(SubscriptionList(subscriptions: [], events: []))
             } else if let error = store.subscriptionsError {
                 EmptyState(symbol: "exclamationmark.icloud", title: "No subscriptions", detail: error, tint: .orange)
             } else {
@@ -64,13 +66,27 @@ struct SubscriptionsView: View {
         let byID = Dictionary(list.subscriptions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return PopoutScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                if let error = store.subscriptionActionError ?? store.subscriptionsError {
+                if let error = store.automationActionError ?? store.subscriptionActionError ?? store.subscriptionsError {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .lineLimit(3)
                         .padding(.horizontal, 14)
                         .padding(.top, 8)
+                }
+                if !store.automations.isEmpty || !store.microApps.isEmpty {
+                    heading("Automations & Apps", count: store.automations.count + store.microApps.count)
+                    ForEach(store.automations, id: \.id) { automation in
+                        AutomationCardRow(
+                            automation: automation,
+                            busy: store.automationBusy.contains(automation.id)
+                        ) { enabled in
+                            store.setAutomationEnabled(automation, enabled)
+                        }
+                    }
+                    ForEach(store.microApps, id: \.name) { app in
+                        MicroAppCardRow(app: app)
+                    }
                 }
                 heading("Subscriptions", count: list.subscriptions.count)
                 if list.subscriptions.isEmpty {
@@ -610,5 +626,123 @@ enum CronText {
         default: suffix = "th"
         }
         return "\(n)\(suffix)"
+    }
+}
+
+
+// MARK: - Automations & Apps
+
+private struct AutomationCardRow: View {
+    let automation: Automation
+    let busy: Bool
+    let onToggle: (Bool) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(automation.displayTitle)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                        StatusPill(
+                            text: automation.displayStatus.isEmpty ? (automation.enabled ? "running" : "stopped") : automation.displayStatus,
+                            enabled: automation.enabled
+                        )
+                    }
+                    if !automation.displaySubtitle.isEmpty {
+                        Text(automation.displaySubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(
+                    get: { automation.enabled },
+                    set: { onToggle($0) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .disabled(busy)
+            }
+            if let url = PrismStore.openableURL(automation.displayUrl) {
+                Button {
+                    NSWorkspace.shared.open(url)
+                } label: {
+                    Label(automation.displayUrl, systemImage: "arrow.up.right.square")
+                        .font(.caption)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.link)
+            }
+            if !automation.lastError.isEmpty {
+                Text(automation.lastError)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+    }
+}
+
+private struct MicroAppCardRow: View {
+    let app: MicroApp
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(app.displayTitle)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                StatusPill(
+                    text: app.state.isEmpty ? "active" : app.state,
+                    enabled: app.state != "suspended"
+                )
+            }
+            if !app.displaySubtitle.isEmpty {
+                Text(app.displaySubtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            if let url = PrismStore.openableURL(app.url) {
+                Button {
+                    NSWorkspace.shared.open(url)
+                } label: {
+                    Label(app.url, systemImage: "arrow.up.right.square")
+                        .font(.caption)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.link)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+    }
+}
+
+private struct StatusPill: View {
+    let text: String
+    let enabled: Bool
+
+    private var tint: Color {
+        switch text.lowercased() {
+        case "error": return .red
+        case "stopped", "suspended": return .secondary
+        default: return enabled ? .green : .secondary
+        }
+    }
+
+    var body: some View {
+        Text(text.capitalized)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(tint.opacity(0.14), in: Capsule())
     }
 }

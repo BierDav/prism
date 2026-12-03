@@ -60,3 +60,99 @@ async fn writes_read_back_and_survive_reopening() {
     assert!(view.contains("\"night\""), "{view}");
     reopened.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn automations_and_micro_apps_round_trip() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("prism").to_string_lossy().into_owned();
+
+    // Seed an automation and a registered micro-app via rocky-prism directly.
+    {
+        let client = rocky_prism::PrismClient::open_or_create(path.clone(), None)
+            .await
+            .expect("open rocky-prism");
+        client
+            .upsert_automation(
+                &rocky_prism::automations::UpsertAutomation {
+                    id: "pr-digest".into(),
+                    name: "PR Digest".into(),
+                    description: "Hourly PR summary".into(),
+                    source: "console.log('hi')".into(),
+                    trigger_kind: rocky_prism::automations::TRIGGER_INTERVAL.into(),
+                    interval_secs: 3600,
+                    micro_app: Some(rocky_prism::automations::MicroAppCard {
+                        title: "PR Digest".into(),
+                        subtitle: "Hourly summary".into(),
+                        url: "https://pr-digest.quickme.at".into(),
+                        status: "running".into(),
+                    }),
+                    enabled: true,
+                    host: "david-mb".into(),
+                },
+                1000,
+            )
+            .await
+            .expect("upsert automation");
+        client
+            .register_micro_app(
+                "david-mb",
+                &rocky_prism::micro_apps::MicroAppConfig {
+                    name: "dash".into(),
+                    kind: rocky_prism::micro_apps::MicroAppKind::Http,
+                    port: 8080,
+                    command: None,
+                    auth: rocky_prism::micro_apps::MicroAppAuth::Owner,
+                    card: rocky_prism::micro_apps::MicroAppCard {
+                        title: "Ops Dashboard".into(),
+                        subtitle: "Cluster metrics".into(),
+                        icon: "chart.bar".into(),
+                    },
+                    space_id: Some("ops".into()),
+                    ephemeral: false,
+                },
+            )
+            .await
+            .expect("register micro-app");
+        client.close().await.expect("close rocky-prism");
+    }
+
+    let replica = open_replica(path, false).await.expect("open ffi replica");
+
+    let automations: serde_json::Value =
+        serde_json::from_str(&replica.list_automations().await.expect("list automations"))
+            .expect("automations json");
+    let list = automations.as_array().expect("array");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], "pr-digest");
+    assert_eq!(list[0]["enabled"], true);
+    assert_eq!(list[0]["microApp"]["title"], "PR Digest");
+    assert_eq!(list[0]["microApp"]["url"], "https://pr-digest.quickme.at");
+
+    let toggled: serde_json::Value = serde_json::from_str(
+        &replica
+            .set_automation_enabled("pr-digest".into(), false)
+            .await
+            .expect("disable automation"),
+    )
+    .expect("toggled json");
+    assert_eq!(toggled["enabled"], false);
+
+    assert!(matches!(
+        replica
+            .set_automation_enabled("does-not-exist".into(), true)
+            .await,
+        Err(ReplicaError::NotFound)
+    ));
+
+    let micro_apps: serde_json::Value =
+        serde_json::from_str(&replica.list_micro_apps().await.expect("list micro apps"))
+            .expect("micro apps json");
+    let apps = micro_apps.as_array().expect("apps array");
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0]["name"], "dash");
+    assert_eq!(apps[0]["card"]["title"], "Ops Dashboard");
+    assert_eq!(apps[0]["state"], "active");
+    assert_eq!(apps[0]["url"], "https://dash.quickme.at");
+
+    replica.shutdown().await.expect("shutdown");
+}

@@ -15,6 +15,8 @@
 //! those (`Api.kt`), so the apps decode them with the serializers they use
 //! for the server, and keep one model while both paths exist.
 
+use rocky_prism::automations::AutomationRow;
+use rocky_prism::micro_apps::{MicroAppKind, MicroAppSpaceState, RegisteredMicroApp};
 use rocky_prism::{
     PlacementPolicy, PrismClient, PrismError, PutPlacementProfileRequest,
     SetPlacementActionsRequest,
@@ -142,6 +144,43 @@ fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or_default()
+}
+
+fn automation_json(row: AutomationRow) -> serde_json::Value {
+    let micro_app = row.micro_app();
+    serde_json::json!({
+        "id": row.id,
+        "name": row.name,
+        "description": row.description,
+        "triggerKind": row.trigger_kind,
+        "intervalSecs": row.interval_secs,
+        "microApp": micro_app,
+        "enabled": row.enabled,
+        "host": row.host,
+        "status": row.status,
+        "lastError": row.last_error,
+        "updatedAt": row.updated_at,
+    })
+}
+
+fn micro_app_json(app: &RegisteredMicroApp, state: MicroAppSpaceState) -> serde_json::Value {
+    let url = if app.config.kind == MicroAppKind::Http {
+        format!("https://{}.quickme.at", app.config.name)
+    } else {
+        String::new()
+    };
+    serde_json::json!({
+        "name": app.config.name,
+        "machine": app.machine,
+        "kind": app.config.kind,
+        "port": app.config.port,
+        "auth": app.config.auth,
+        "card": app.config.card,
+        "spaceId": app.config.space_id,
+        "ephemeral": app.config.ephemeral,
+        "state": state,
+        "url": url,
+    })
 }
 
 /// A QR code: `size` × `size` modules, row by row, `true` for dark.
@@ -416,6 +455,47 @@ impl Replica {
         let client = self.client().await?;
         on_runtime(async move { retrying(|| client.set_placement_policy(policy.clone())).await })
             .await
+    }
+
+    /// Lists all automations with their parsed micro-app card metadata, as JSON.
+    pub async fn list_automations(&self) -> Result<String, ReplicaError> {
+        let client = self.client().await?;
+        on_runtime(async move {
+            let rows = client.list_automations().await?;
+            let views: Vec<serde_json::Value> = rows.into_iter().map(automation_json).collect();
+            Ok(serde_json::to_string(&views)?)
+        })
+        .await
+    }
+
+    /// Enables or disables an automation by `id`, returning the updated automation as JSON.
+    pub async fn set_automation_enabled(
+        &self,
+        id: String,
+        enabled: bool,
+    ) -> Result<String, ReplicaError> {
+        let client = self.client().await?;
+        on_runtime(async move {
+            let row =
+                retrying(|| client.set_automation_enabled(&id, enabled, now_unix())).await?;
+            Ok(serde_json::to_string(&automation_json(row))?)
+        })
+        .await
+    }
+
+    /// Lists all registered micro-apps with their card metadata and Space state, as JSON.
+    pub async fn list_micro_apps(&self) -> Result<String, ReplicaError> {
+        let client = self.client().await?;
+        on_runtime(async move {
+            let registry = client.micro_app_registry().await?;
+            let views: Vec<serde_json::Value> = registry
+                .apps
+                .iter()
+                .map(|app| micro_app_json(app, registry.state(app)))
+                .collect();
+            Ok(serde_json::to_string(&views)?)
+        })
+        .await
     }
 
     /// Answers an app's Prism API request (`docs/prism-api.md`) from this
