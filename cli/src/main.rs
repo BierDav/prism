@@ -13,6 +13,7 @@ mod devices;
 mod flags;
 mod publish;
 mod run;
+mod space;
 mod token;
 
 use client::{Client, Env, EventReport, process_env, text};
@@ -55,6 +56,13 @@ const USAGE: &str = r#"Usage:
       forwarder's address. --authenticated lets only the owner through,
       signed in with QuickMe. It keeps trying without the network and takes
       a lapsed publication back. Only the dev hosts may publish.
+  prism space move <id> --to <host>
+      Move a Space to another dev host between turns: its commits as a Git
+      bundle, its uncommitted changes as a patch, its untracked files (not
+      the ignored ones) and its Claude Code sessions. The target recreates
+      /work/<space> and warms its devshell; the Space's micro-apps follow.
+      Refused while a thread attached to the Space is running. Runs on a
+      dev host (its local host API, as publish does).
   prism host [check]
       Run this dev host's part of the Prism mesh until stopped: a replica of
       Prism's database with a listener on NetBird, which runs the requests
@@ -159,6 +167,18 @@ fn dispatch(argv: &[String], env: Env) -> i32 {
             Ok(client) => publish::run(args, client),
             Err(err) => fail(err),
         },
+        "space" => {
+            if let Err(err) = space::parse(args) {
+                return fail(err);
+            }
+            match Client::publish_from_env(env).and_then(|c| space::run(args, c)) {
+                Ok(text) => {
+                    println!("{text}");
+                    0
+                }
+                Err(err) => fail(err),
+            }
+        }
         "token" => {
             if args.len() != 1 {
                 return fail("usage: prism token <machine>");

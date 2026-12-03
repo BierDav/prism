@@ -125,10 +125,13 @@ primitives:
   - id: spaces
     group: runtime
     name: Spaces (isolated workspaces)
-    summary: Replicated /work/<space> worktrees with pinned Nix devshells and P8 strict credential & filesystem denylist.
+    summary: Replicated /work/<space> worktrees with pinned Nix devshells, P8 strict credential & filesystem denylist, and moves between dev hosts (Git bundle plus a patch).
     code:
       - rocky-prism/src/spaces.rs
       - worker/src/spaces.rs
+      - worker/src/space_move.rs
+      - worker/src/space_move
+      - cli/src/space.rs
     docs:
       - docs/spaces.md
       - docs/proposals/lobby-and-scheduler.md

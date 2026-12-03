@@ -59,6 +59,8 @@ pub struct AppState {
     pub metrics: Option<Arc<crate::metrics::HostMetricsSource>>,
     /// Manages background Bun/TS automation scripts on `prism host`.
     pub automations: Arc<crate::automations::AutomationManager>,
+    /// Moves Spaces to and from this machine; only a `prism host` has one.
+    pub space_mover: Option<Arc<crate::space_move::SpaceMover>>,
 }
 
 pub type PeerHttp = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -87,7 +89,13 @@ impl AppState {
                 PathBuf::from("./local/prism"),
                 "http://127.0.0.1:7412",
             )),
+            space_mover: None,
         }
+    }
+
+    pub fn with_space_mover(mut self, mover: Arc<crate::space_move::SpaceMover>) -> Self {
+        self.space_mover = Some(mover);
+        self
     }
 
     pub fn with_eligibility(mut self, eligible: watch::Receiver<Eligibility>) -> Self {
@@ -253,6 +261,21 @@ pub fn api_routes(state: AppState) -> Router {
             "/v1/spaces/{id}/wake",
             Permission::Machine,
             post(crate::spaces::wake_space),
+        )
+        .route(
+            "/v1/spaces/{id}/move",
+            Permission::DevHost,
+            post(crate::space_move::move_space),
+        )
+        .route(
+            "/v1/spaces/{id}/receive",
+            Permission::DevHost,
+            post(crate::space_move::receive_space),
+        )
+        .route(
+            "/v1/spaces/{id}/receive/abort",
+            Permission::DevHost,
+            post(crate::space_move::abort_receive),
         )
         .route(
             "/v1/notify",

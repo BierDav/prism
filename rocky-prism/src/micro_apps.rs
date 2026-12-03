@@ -103,10 +103,10 @@ pub enum MicroAppSpaceState {
     Suspended,
 }
 
-struct AppRow {
-    machine: String,
-    config: Option<MicroAppConfig>,
-    revision: i64,
+pub(crate) struct AppRow {
+    pub(crate) machine: String,
+    pub(crate) config: Option<MicroAppConfig>,
+    pub(crate) revision: i64,
 }
 
 #[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
@@ -136,7 +136,7 @@ impl MicroAppRegistry {
 }
 
 impl PrismClient {
-    async fn micro_app_rows(&self) -> Result<BTreeMap<String, AppRow>, PrismError> {
+    pub(crate) async fn micro_app_rows(&self) -> Result<BTreeMap<String, AppRow>, PrismError> {
         let mut rows = self
             .db
             .query(

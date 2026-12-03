@@ -133,10 +133,7 @@ fn merge(have: SpaceRow, other: SpaceRow) -> SpaceRow {
 }
 
 impl PrismClient {
-    async fn space_rows(
-        &self,
-        id: Option<&str>,
-    ) -> Result<BTreeMap<String, SpaceRow>, PrismError> {
+    async fn space_rows(&self, id: Option<&str>) -> Result<BTreeMap<String, SpaceRow>, PrismError> {
         let mut rows = match id {
             Some(id) => {
                 self.db
@@ -321,6 +318,162 @@ impl PrismClient {
         Ok(row)
     }
 
+    /// Starts a move: `from` must host the Space and it must be `running` or
+    /// `suspended`. Writes `moving` and returns the row as it was before, so
+    /// a failed move can restore it ([`PrismClient::restore_space_after_move`]).
+    pub async fn begin_space_move(
+        &self,
+        id: &str,
+        from: &str,
+        now: i64,
+    ) -> Result<SpaceRow, PrismError> {
+        let Some(before) = self
+            .space_rows(Some(id))
+            .await?
+            .remove(id)
+            .filter(|s| s.status != SPACE_DELETED)
+        else {
+            return Err(PrismError::NotFound);
+        };
+        if before.host != from {
+            return Err(PrismError::Conflict(format!(
+                "space {id:?} is on {:?}, not {from:?}",
+                before.host
+            )));
+        }
+        if !matches!(before.status.as_str(), SPACE_RUNNING | SPACE_SUSPENDED) {
+            return Err(PrismError::Conflict(format!(
+                "space {id:?} is {}: only a running or suspended Space moves",
+                before.status
+            )));
+        }
+        let mut row = before.clone();
+        row.status = SPACE_MOVING.to_owned();
+        row.updated_at = now.max(before.updated_at + 1);
+        self.write_space(&row).await?;
+        Ok(before)
+    }
+
+    /// Commits a move in one write: the Space's `host` becomes `to` and its
+    /// status `running`, and every micro-app `from` registered for this Space
+    /// is registered by `to` instead, so its edge route, its suspend state
+    /// and its wakes follow the Space (docs/micro-apps.md).
+    ///
+    /// Fails with [`PrismError::Conflict`] unless the Space is `moving` on
+    /// `from`.
+    pub async fn commit_space_move(
+        &self,
+        id: &str,
+        from: &str,
+        to: &str,
+        now: i64,
+    ) -> Result<SpaceRow, PrismError> {
+        let _guard = self.micro_apps_lock.lock().await;
+        let Some(mut row) = self
+            .space_rows(Some(id))
+            .await?
+            .remove(id)
+            .filter(|s| s.status != SPACE_DELETED)
+        else {
+            return Err(PrismError::NotFound);
+        };
+        if row.host != from || row.status != SPACE_MOVING {
+            return Err(PrismError::Conflict(format!(
+                "space {id:?} is {} on {:?}, not moving from {from:?}",
+                row.status, row.host
+            )));
+        }
+        row.host = to.to_owned();
+        row.status = SPACE_RUNNING.to_owned();
+        row.updated_at = now.max(row.updated_at + 1);
+        let mut apps = Vec::new();
+        for (name, app) in self.micro_app_rows().await? {
+            let Some(config) = app.config else { continue };
+            if app.machine == from && config.space_id.as_deref() == Some(id) {
+                let encoded = serde_json::to_string(&config)
+                    .map_err(|err| PrismError::Storage(err.to_string()))?;
+                apps.push((name, encoded, app.revision + 1));
+            }
+        }
+        let r = row.clone();
+        let to = to.to_owned();
+        self.db
+            .write(async move |tx| {
+                tx.execute(
+                    "DELETE FROM spaces WHERE space_id = ?",
+                    params![r.id.clone()],
+                )
+                .await?;
+                let row_id = tx.next_id("spaces").await?;
+                tx.execute(
+                    &format!(
+                        "INSERT INTO spaces (id, {COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    params![
+                        row_id,
+                        r.id,
+                        r.name,
+                        r.repo_url,
+                        r.branch,
+                        r.host,
+                        r.work_path,
+                        r.status,
+                        r.flake_ref,
+                        r.created_at,
+                        r.updated_at,
+                    ],
+                )
+                .await?;
+                for (name, config, revision) in apps {
+                    tx.execute(
+                        "DELETE FROM micro_apps WHERE name = ?",
+                        params![name.clone()],
+                    )
+                    .await?;
+                    let app_id = tx.next_id("micro_apps").await?;
+                    tx.execute(
+                        "INSERT INTO micro_apps (id, name, machine, config, revision) VALUES (?, ?, ?, ?, ?)",
+                        params![app_id, name, to.clone(), config, revision],
+                    )
+                    .await?;
+                }
+                Ok::<_, rocky_sdk::Error>(())
+            })
+            .await
+            .map_err(storage_err)?;
+        Ok(row)
+    }
+
+    /// Undoes a failed move: the Space goes back to `host` with `status`
+    /// (the row [`PrismClient::begin_space_move`] returned). Only a Space
+    /// still `moving` on `host` is restored, so a committed move is never
+    /// undone; returns `None` when there was nothing to restore.
+    pub async fn restore_space_after_move(
+        &self,
+        before: &SpaceRow,
+        now: i64,
+    ) -> Result<Option<SpaceRow>, PrismError> {
+        let Some(mut row) = self
+            .space_rows(Some(&before.id))
+            .await?
+            .remove(&before.id)
+            .filter(|s| s.status != SPACE_DELETED)
+        else {
+            return Ok(None);
+        };
+        if row.status != SPACE_MOVING || row.host != before.host {
+            return Ok(None);
+        }
+        row.status = if before.status == SPACE_MOVING {
+            SPACE_RUNNING.to_owned()
+        } else {
+            before.status.clone()
+        };
+        row.updated_at = now.max(row.updated_at + 1);
+        self.write_space(&row).await?;
+        Ok(Some(row))
+    }
+
     /// Marks the Space with `id` as `deleted` (tombstone).
     ///
     /// Returns the deleted [`SpaceRow`], or [`PrismError::NotFound`] if it
@@ -385,6 +538,132 @@ mod tests {
             merge(row(SPACE_CREATING, 10), row(SPACE_RUNNING, 20)).status,
             SPACE_RUNNING
         );
+    }
+
+    fn app(name: &str, space_id: &str) -> crate::micro_apps::MicroAppConfig {
+        crate::micro_apps::MicroAppConfig {
+            name: name.into(),
+            kind: crate::micro_apps::MicroAppKind::Http,
+            port: 47000,
+            command: None,
+            auth: crate::micro_apps::MicroAppAuth::Owner,
+            card: crate::micro_apps::MicroAppCard {
+                title: "Demo".into(),
+                subtitle: String::new(),
+                icon: String::new(),
+            },
+            space_id: Some(space_id.into()),
+            ephemeral: false,
+        }
+    }
+
+    async fn running_space(client: &PrismClient) -> SpaceRow {
+        client
+            .create_space(
+                NewSpace {
+                    id: "sp-m".into(),
+                    name: "mover".into(),
+                    host: "dev-a".into(),
+                    ..NewSpace::default()
+                },
+                100,
+            )
+            .await
+            .expect("create");
+        client
+            .update_space_status("sp-m", SPACE_RUNNING, 101)
+            .await
+            .expect("running")
+    }
+
+    #[tokio::test]
+    async fn commit_moves_the_row_and_its_micro_apps() {
+        let (_dir, client) = open().await;
+        running_space(&client).await;
+        client
+            .register_micro_app("dev-a", &app("mover-app", "sp-m"))
+            .await
+            .expect("register own app");
+        client
+            .register_micro_app("dev-a", &app("other-app", "sp-other"))
+            .await
+            .expect("register other app");
+
+        // Only the hosting machine may start a move.
+        assert!(matches!(
+            client.begin_space_move("sp-m", "dev-b", 102).await,
+            Err(PrismError::Conflict(_))
+        ));
+        let before = client
+            .begin_space_move("sp-m", "dev-a", 102)
+            .await
+            .expect("begin");
+        assert_eq!(before.status, SPACE_RUNNING);
+        let moving = client.get_space("sp-m").await.unwrap().unwrap();
+        assert_eq!(moving.status, SPACE_MOVING);
+        // A second move is refused while one is under way.
+        assert!(matches!(
+            client.begin_space_move("sp-m", "dev-a", 103).await,
+            Err(PrismError::Conflict(_))
+        ));
+
+        let moved = client
+            .commit_space_move("sp-m", "dev-a", "dev-b", 104)
+            .await
+            .expect("commit");
+        assert_eq!(
+            (moved.host.as_str(), moved.status.as_str()),
+            ("dev-b", SPACE_RUNNING)
+        );
+        assert_eq!(client.get_space("sp-m").await.unwrap(), Some(moved));
+
+        let registry = client.micro_app_registry().await.expect("registry");
+        let machine_of = |name: &str| {
+            registry
+                .apps
+                .iter()
+                .find(|a| a.config.name == name)
+                .map(|a| a.machine.clone())
+        };
+        assert_eq!(machine_of("mover-app").as_deref(), Some("dev-b"));
+        assert_eq!(machine_of("other-app").as_deref(), Some("dev-a"));
+
+        // A committed move is never undone, and can't be committed twice.
+        assert_eq!(
+            client.restore_space_after_move(&before, 105).await.unwrap(),
+            None
+        );
+        assert!(matches!(
+            client
+                .commit_space_move("sp-m", "dev-a", "dev-b", 106)
+                .await,
+            Err(PrismError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn restore_returns_a_failed_move_to_its_host() {
+        let (_dir, client) = open().await;
+        running_space(&client).await;
+        client
+            .register_micro_app("dev-a", &app("mover-app", "sp-m"))
+            .await
+            .expect("register");
+        let before = client
+            .begin_space_move("sp-m", "dev-a", 102)
+            .await
+            .expect("begin");
+        let restored = client
+            .restore_space_after_move(&before, 103)
+            .await
+            .expect("restore")
+            .expect("was moving");
+        assert_eq!(
+            (restored.host.as_str(), restored.status.as_str()),
+            ("dev-a", SPACE_RUNNING)
+        );
+        let registry = client.micro_app_registry().await.expect("registry");
+        assert_eq!(registry.apps[0].machine, "dev-a");
     }
 
     #[tokio::test]
@@ -462,8 +741,17 @@ mod tests {
         // Delete hides it from get & list.
         let deleted = client.delete_space("sp-1", 1030).await.expect("delete");
         assert_eq!(deleted.status, SPACE_DELETED);
-        assert_eq!(client.get_space("sp-1").await.expect("get after delete"), None);
-        assert!(client.list_spaces().await.expect("list after delete").is_empty());
+        assert_eq!(
+            client.get_space("sp-1").await.expect("get after delete"),
+            None
+        );
+        assert!(
+            client
+                .list_spaces()
+                .await
+                .expect("list after delete")
+                .is_empty()
+        );
 
         // Second delete returns NotFound.
         assert!(matches!(

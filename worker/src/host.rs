@@ -654,6 +654,8 @@ pub struct HostWork {
     pub advertised: SharedHealth,
     /// Lifecycle manager for Spaces hosted on this machine.
     pub space_lifecycle: crate::spaces::SpaceLifecycle,
+    /// Moves Spaces to and from this machine (shared with the host API).
+    pub space_mover: Option<Arc<crate::space_move::SpaceMover>>,
 }
 
 /// The leader's code as this host runs it: the published config with only
@@ -685,6 +687,22 @@ impl HostWork {
             retries: Default::default(),
             advertised,
             space_lifecycle: Default::default(),
+            space_mover: None,
+        }
+    }
+
+    /// Settles moves this host left half done: its own `moving` rows no
+    /// move runs for go back to `running`, and received copies of moves
+    /// that didn't land go ([`crate::space_move::SpaceMover`]).
+    pub async fn settle_space_moves(&self) {
+        let Some(mover) = &self.space_mover else {
+            return;
+        };
+        for id in mover.recover_outgoing(&self.client, (self.now)()).await {
+            eprintln!("prism-worker: host: space {id} was left moving; it stays on this host");
+        }
+        for id in mover.sweep_incoming(&self.client).await {
+            eprintln!("prism-worker: host: removed the copy of space {id}: its move didn't land");
         }
     }
 
@@ -2372,6 +2390,13 @@ pub async fn main() -> Result<(), Failure> {
     // The host API (P10 step 3) on /health's listeners, `/health` included.
     let (cfg, source) = crate::host_api::host_config(env)?;
     let apk_store = crate::android::ApkStore::from_env(env)?;
+    let space_mover = Arc::new(crate::space_move::SpaceMover::for_host(
+        &settings.machine,
+        Path::new(&settings.data_dir),
+        &settings.t3,
+        Arc::new(cfg.clone()),
+        env,
+    ));
     let state = crate::host_api::host_state(
         Arc::clone(&client),
         &settings.machine,
@@ -2380,7 +2405,8 @@ pub async fn main() -> Result<(), Failure> {
         &settings.cluster_url,
         env,
     )
-    .with_apk_store(apk_store);
+    .with_apk_store(apk_store)
+    .with_space_mover(Arc::clone(&space_mover));
     let traefik = crate::host_api::TraefikAccess::from_env(env);
     eprintln!(
         "prism-worker: host API on {:?} (admin routes on loopback only), {source}{}{}; {}; {}",
@@ -2448,6 +2474,7 @@ pub async fn main() -> Result<(), Failure> {
     work.health = settings.health_url.clone();
     work.dns_name = settings.dns_name.clone();
     work.advertised = advertised;
+    work.space_mover = Some(space_mover);
     let netbird_task = netbird_listener.map(|listener| {
         tokio::spawn(async move {
             if let Err(err) = forward_rocky(listener, rocky_bind).await {
@@ -2560,6 +2587,7 @@ async fn run_requests(work: Arc<HostWork>) {
         if let Err(err) = work.consume_space_wakes().await {
             eprintln!("prism-worker: host space wakes: {err}");
         }
+        work.settle_space_moves().await;
     }
 }
 

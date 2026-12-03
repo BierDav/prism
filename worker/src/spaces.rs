@@ -24,8 +24,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use rocky_prism::{
-    NewSpace, PrismError, SPACE_CREATING, SPACE_DELETED, SPACE_RUNNING, SPACE_SUSPENDED, SpaceRow,
-    default_space_work_path, is_valid_space_id, is_valid_space_name, retry_unavailable,
+    NewSpace, PrismError, SPACE_CREATING, SPACE_DELETED, SPACE_MOVING, SPACE_RUNNING,
+    SPACE_SUSPENDED, SpaceRow, default_space_work_path, is_valid_space_id, is_valid_space_name,
+    retry_unavailable,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -302,7 +303,7 @@ impl SpaceLifecycle {
 
     /// Validates that `space.work_path` is permitted by `self.policy` and
     /// resides inside `self.policy.work_root`.
-    fn validate_work_path(&self, space: &SpaceRow) -> Result<PathBuf, String> {
+    pub(crate) fn validate_work_path(&self, space: &SpaceRow) -> Result<PathBuf, String> {
         let wp = PathBuf::from(&space.work_path);
         if !wp.is_absolute() {
             return Err(format!("work_path must be absolute: {}", space.work_path));
@@ -439,7 +440,7 @@ pub async fn consume_pending_wakes(
                 continue;
             }
         };
-        if space.host != machine || space.status == SPACE_DELETED {
+        if space.host != machine || matches!(space.status.as_str(), SPACE_DELETED | SPACE_MOVING) {
             continue;
         }
         if let Err(err) = lifecycle.wake(&space) {
@@ -477,7 +478,7 @@ fn refuse(status: StatusCode, code: &str, msg: impl Into<String>) -> Response {
     (status, Json(json!({"error": msg.into(), "code": code}))).into_response()
 }
 
-fn space_json(s: &SpaceRow) -> Value {
+pub(crate) fn space_json(s: &SpaceRow) -> Value {
     json!({
         "id": s.id,
         "name": s.name,
@@ -501,6 +502,19 @@ fn storage_response(err: PrismError) -> Response {
             eprintln!("prism-worker: space storage failed: {other}");
             refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again")
         }
+    }
+}
+
+/// A moving Space is neither suspended nor deleted until the move ends
+/// (`crate::space_move`).
+async fn refuse_while_moving(state: &AppState, id: &str) -> Option<Response> {
+    match state.client.get_space(id).await {
+        Ok(Some(space)) if space.status == SPACE_MOVING => Some(refuse(
+            StatusCode::CONFLICT,
+            "invalid_state",
+            "the Space is moving; try again once the move ends",
+        )),
+        _ => None,
     }
 }
 
@@ -617,6 +631,9 @@ pub(crate) async fn delete_space(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    if let Some(refusal) = refuse_while_moving(&state, &id).await {
+        return refusal;
+    }
     let now = (state.now_fn)();
     match retry_unavailable(|| state.client.delete_space(&id, now)).await {
         Ok(space) => Json(json!({"space": space_json(&space)})).into_response(),
@@ -629,6 +646,9 @@ pub(crate) async fn suspend_space(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    if let Some(refusal) = refuse_while_moving(&state, &id).await {
+        return refusal;
+    }
     let now = (state.now_fn)();
     match retry_unavailable(|| state.client.update_space_status(&id, SPACE_SUSPENDED, now)).await {
         Ok(space) => Json(json!({"space": space_json(&space)})).into_response(),
@@ -980,7 +1000,11 @@ mod tests {
             .await
             .expect("register");
         client
-            .set_micro_app_space_state("dev-a", "sp-demo", rocky_prism::MicroAppSpaceState::Suspended)
+            .set_micro_app_space_state(
+                "dev-a",
+                "sp-demo",
+                rocky_prism::MicroAppSpaceState::Suspended,
+            )
             .await
             .expect("suspend micro app");
         client

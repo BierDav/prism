@@ -70,6 +70,16 @@ share the pending request for that Space. After the runner starts the Space
 and its apps, reporting it active clears the wake. The holding page reloads
 until Traefik picks up the active route.
 
+## Moving a Space
+
+A Space's micro-apps follow it to another host. The Rocky write that
+commits a move ([Spaces](spaces.md#moving-a-space-workersrcspace_movers))
+also makes the target the registering machine of every micro-app the source
+registered with that `space_id`, so the edge routes to the target's NetBird
+address from its next poll, wakes are queued for the target, and only the
+target may update or remove the registration. The target's project runner
+starts the app there.
+
 ## PR previews
 
 `pr_preview_config(repo, pr_number, branch)` returns a checkout description
