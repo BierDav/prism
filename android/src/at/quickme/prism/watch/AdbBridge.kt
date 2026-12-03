@@ -145,7 +145,9 @@ object WatchAdb {
     /** The port a channel's target means on the watch, if it listens. */
     private fun port(target: String): Int? = when (target) {
         "tcp" -> 5555
-        "tls" -> at.quickme.prism.shell.Signal.tlsPort()
+        // Checked now (the cluster connects after any pairing, so the probe
+        // misses the pairing port): Signal's port may be stale or not yet found.
+        "tls" -> at.quickme.prism.shell.AdbdPort.find(at.quickme.prism.shell.Signal.tlsPort())
         "pair" -> at.quickme.prism.shell.Pairing.pairingPort()
         else -> null
     }
