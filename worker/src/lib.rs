@@ -51,4 +51,5 @@ pub mod telemetry;
 #[cfg(test)]
 mod testutil;
 pub mod threads;
+mod tools_api;
 pub mod usage;

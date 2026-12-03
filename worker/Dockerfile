@@ -9,7 +9,10 @@
 #   `prism-worker` and `prism` as the context. CI does this: it tests and
 #   builds natively on an x64 and an arm64 runner, outside Docker, with a
 #   cargo cache (.github/workflows/worker.yaml).
+FROM docker.io/oven/bun:1.4.4-debian@sha256:93d5032fe06d163427822dc1598f420363759bb18155c9cc90eb1be05a64a19e AS bun
+
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2 AS runtime
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 EXPOSE 7411 8080
 ENTRYPOINT ["/prism-worker"]
 
@@ -17,6 +20,7 @@ FROM runtime AS prebuilt
 COPY prism-worker prism /
 
 FROM docker.io/library/rust:1.99-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS chef
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 # Rocky's bundled SQLite generates its bindings with bindgen.
 RUN apt-get update && apt-get install -y --no-install-recommends libclang-dev clang \
     && rm -rf /var/lib/apt/lists/*
