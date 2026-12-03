@@ -652,6 +652,8 @@ pub struct HostWork {
     retries: crate::launches::Retries,
     /// What its `/health` answers; [`HostWork::scan`] sets what it scans.
     pub advertised: SharedHealth,
+    /// Lifecycle manager for Spaces hosted on this machine.
+    pub space_lifecycle: crate::spaces::SpaceLifecycle,
 }
 
 /// The leader's code as this host runs it: the published config with only
@@ -682,7 +684,20 @@ impl HostWork {
             agent_watch: Default::default(),
             retries: Default::default(),
             advertised,
+            space_lifecycle: Default::default(),
         }
+    }
+
+    /// Polls and consumes pending micro-app wake requests for Spaces hosted on
+    /// this machine, invoking [`crate::spaces::SpaceLifecycle::wake`].
+    pub async fn consume_space_wakes(&self) -> Result<Vec<String>, String> {
+        crate::spaces::consume_pending_wakes(
+            &self.client,
+            &self.machine,
+            &self.space_lifecycle,
+            (self.now)(),
+        )
+        .await
     }
 
     /// The claim this host's requests carry.
@@ -2549,6 +2564,9 @@ async fn run_requests(work: Arc<HostWork>) {
                 last_wait = err;
             }
             Err(_) => {}
+        }
+        if let Err(err) = work.consume_space_wakes().await {
+            eprintln!("prism-worker: host space wakes: {err}");
         }
     }
 }
