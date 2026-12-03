@@ -352,6 +352,12 @@ pub fn api_routes(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(crate::telemetry::MAX_BODY + 1)),
         )
         .route(
+            "/v1/telemetry/assistant-routes",
+            Permission::TelemetryWrite,
+            post(crate::assistant_routes::post_routes)
+                .layer(DefaultBodyLimit::max(crate::assistant_routes::MAX_BODY)),
+        )
+        .route(
             "/v1/machines/metrics",
             Permission::None,
             get(get_machine_metrics),
