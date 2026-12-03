@@ -7,11 +7,12 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// finished T3 threads while the owner is away from their Macs; version 5
 /// added `publications`, the services machines publish for a while; version
 /// 6 added the subscriptions' tables (`subscriptions`, `subscription_state`,
-/// `subscription_events`, `subscription_tests`). All are
+/// `subscription_events`, `subscription_tests`); version 7 added `memories`,
+/// the agents' shared memory (rocky-prism/src/memories.rs). All are
 /// additive changes, which the first issuer opening with them publishes as a
 /// `continue` seal and every other replica follows (docs/worker.md,
 /// "Schema changes").
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -801,6 +802,39 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                         .default(""),
                 )
                 .column(Column::new("error", Affinity::Text).required().default("")),
+        )
+        .table(
+            // The owner's memory that every agent shares
+            // (rocky-prism/src/memories.rs): one row per `key`, personal and
+            // tied to no chat thread or harness session. Every write names
+            // the `version` it read (verify first) and raises it by one;
+            // `deleted` makes it a tombstone, so a deleted key's versions
+            // keep counting up. `tags` is a JSON array of strings.
+            Table::replayed("memories")
+                .column(Column::new("key", Affinity::Text).required())
+                .column(
+                    Column::new("content", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("tags", Affinity::Text).required().default("[]"))
+                .column(
+                    Column::new("verified_at", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(Column::new("updated_at", Affinity::Integer).required())
+                .column(
+                    Column::new("source_agent", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("version", Affinity::Integer).required())
+                .column(
+                    Column::new("deleted", Affinity::Integer)
+                        .required()
+                        .default(false),
+                ),
         )
         .build()
         .map_err(|err| PrismError::Storage(err.to_string()))
