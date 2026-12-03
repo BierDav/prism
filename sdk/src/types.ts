@@ -70,24 +70,35 @@ export interface DocEntry extends DocHit {
 
 /** One shared, cross-agent memory. */
 export interface MemoryEntry {
-  id: string;
+  key: string;
   content: string;
   tags: string[];
-  /** Who wrote it (agent, thread or device). */
-  author: string;
-  createdAt: number;
-  updatedAt: number;
-  /** Unix seconds of the last time someone confirmed it still holds; 0 if never. Verify before acting on stale memories. */
+  /** Monotonic version incremented on every write; pass as `expectedVersion` when updating. */
+  version: number;
+  /** Unix seconds of the last time someone verified it still holds. */
   verifiedAt: number;
+  /** Unix seconds of the last write. */
+  updatedAt: number;
+  /** Machine and optional agent that wrote this version (e.g. `david-mm/claude:t1`). */
+  sourceAgent: string;
 }
 
-/** Input of `prism.memory.save`; pass `id` to update an existing memory. */
+/** Input of `prism.memory.save`; pass `expectedVersion` when updating an existing memory. */
 export interface SaveMemoryInput {
-  id?: string;
+  /** Unique memory key (e.g. `host.david-mm` or `prefs.editor`). */
+  key: string;
   content: string;
   tags?: string[];
-  /** Mark the memory as just verified. */
-  verified?: boolean;
+  /** Version the caller read and verified; omit when creating a new memory. */
+  expectedVersion?: number;
+  /** Optional agent identifier appended to the machine name in `sourceAgent`. */
+  sourceAgent?: string;
+}
+
+/** Options of `prism.memory.delete`. */
+export interface DeleteMemoryOptions {
+  /** Version the caller read and verified; a mismatch returns `409 conflict`. */
+  expectedVersion?: number;
 }
 
 /** Options of the search calls. */

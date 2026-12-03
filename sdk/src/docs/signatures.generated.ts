@@ -10,7 +10,7 @@ export const GENERATED_DOCS: DocEntry[] = [
     "summary": "Makes an outbound HTTP request with an integration's credentials, without the script ever seeing them.",
     "signature": "prism.fetch(integration: string, url: string | URL, init?: RequestInit): Promise<Response>",
     "source": "sdk",
-    "body": "Makes an outbound HTTP request with an integration's credentials, without the script ever seeing them. Prism's credential proxy injects the secret server-side and only lets the request through to hosts on that integration's allowlist. Returns the upstream answer as a standard `Response` (a non-2xx upstream status is not an error); a refusal by the proxy itself (unknown integration, host not allowed) throws a PrismError. Do not set `Authorization` yourself: the proxy replaces it.",
+    "body": "Makes an outbound HTTP request with an integration's credentials, without the script ever seeing them. Prism's credential proxy injects the secret server-side and only lets the request through to hosts on that integration's allowlist. Returns the 2xx upstream answer as a standard `Response`; a refusal by the proxy (unknown integration, host not allowed) or an upstream error/redirect throws a PrismError. Only `accept` and `content-type` headers are forwarded; do not set `Authorization` yourself.",
     "examples": [
       "const res = await prism.fetch(\"issues\", \"https://git.example.com/api/v1/repos/me/app/issues?state=open\");\nconst issues = await res.json();",
       "await prism.fetch(\"chat\", \"https://chat.example.com/api/messages\", {\n  method: \"POST\",\n  headers: { \"content-type\": \"application/json\" },\n  body: JSON.stringify({ text: \"deploy finished\" }),\n});"
@@ -108,9 +108,9 @@ export const GENERATED_DOCS: DocEntry[] = [
     "topic": "memory.search",
     "title": "prism.memory.search()",
     "summary": "Searches the shared memory every agent reads and writes, independent of threads or harness sessions.",
-    "signature": "prism.memory.search(query: string, options?: SearchOptions): Promise<MemoryEntry[]>",
+    "signature": "prism.memory.search(query = \"\", options?: SearchOptions): Promise<MemoryEntry[]>",
     "source": "sdk",
-    "body": "Searches the shared memory every agent reads and writes, independent of threads or harness sessions. Memories can go stale: check `verifiedAt` and verify a memory before acting on it.",
+    "body": "Searches the shared memory every agent reads and writes, independent of threads or harness sessions. Omit `query` (or pass `\"\"`) to list all memories. Memories can go stale: check `verifiedAt` and verify a memory before acting on it.",
     "examples": [
       "const notes = await prism.memory.search(\"staging database\", { limit: 5 });"
     ],
@@ -122,10 +122,10 @@ export const GENERATED_DOCS: DocEntry[] = [
   {
     "topic": "memory.get",
     "title": "prism.memory.get()",
-    "summary": "Loads one memory by id.",
-    "signature": "prism.memory.get(id: string): Promise<MemoryEntry>",
+    "summary": "Loads one memory by key.",
+    "signature": "prism.memory.get(key: string): Promise<MemoryEntry>",
     "source": "sdk",
-    "body": "Loads one memory by id.",
+    "body": "Loads one memory by key.",
     "examples": [],
     "related": [
       "types.MemoryEntry"
@@ -134,16 +134,30 @@ export const GENERATED_DOCS: DocEntry[] = [
   {
     "topic": "memory.save",
     "title": "prism.memory.save()",
-    "summary": "Saves a new memory, or updates one when `id` is set.",
+    "summary": "Saves a new memory or updates an existing one (verify-first).",
     "signature": "prism.memory.save(input: SaveMemoryInput): Promise<MemoryEntry>",
     "source": "sdk",
-    "body": "Saves a new memory, or updates one when `id` is set. Pass `verified: true` after checking that a memory still holds.",
+    "body": "Saves a new memory or updates an existing one (verify-first). Omit `expectedVersion` when creating a new memory; pass the version you read and verified when updating. A version mismatch throws `409 conflict`.",
     "examples": [
-      "await prism.memory.save({ content: \"Staging DB moved to db-2.internal\", tags: [\"staging\"], verified: true });"
+      "await prism.memory.save({ key: \"staging.db\", content: \"Staging DB moved to db-2.internal\", tags: [\"staging\"] });"
     ],
     "related": [
       "types.MemoryEntry",
       "types.SaveMemoryInput"
+    ]
+  },
+  {
+    "topic": "memory.delete",
+    "title": "prism.memory.delete()",
+    "summary": "Deletes one memory by key.",
+    "signature": "prism.memory.delete(key: string, options?: DeleteMemoryOptions): Promise<void>",
+    "source": "sdk",
+    "body": "Deletes one memory by key. Pass `expectedVersion` to guard against deleting a memory that changed since you read it (`409 conflict`).",
+    "examples": [
+      "await prism.memory.delete(\"staging.db\", { expectedVersion: 2 });"
+    ],
+    "related": [
+      "types.DeleteMemoryOptions"
     ]
   },
   {
@@ -224,7 +238,7 @@ export const GENERATED_DOCS: DocEntry[] = [
     "topic": "types.MemoryEntry",
     "title": "MemoryEntry",
     "summary": "One shared, cross-agent memory.",
-    "signature": "interface MemoryEntry {\n  id: string;\n  content: string;\n  tags: string[];\n  /** Who wrote it (agent, thread or device). */\n  author: string;\n  createdAt: number;\n  updatedAt: number;\n  /** Unix seconds of the last time someone confirmed it still holds; 0 if never. Verify before acting on stale memories. */\n  verifiedAt: number;\n}",
+    "signature": "interface MemoryEntry {\n  key: string;\n  content: string;\n  tags: string[];\n  /** Monotonic version incremented on every write; pass as `expectedVersion` when updating. */\n  version: number;\n  /** Unix seconds of the last time someone verified it still holds. */\n  verifiedAt: number;\n  /** Unix seconds of the last write. */\n  updatedAt: number;\n  /** Machine and optional agent that wrote this version (e.g. `david-mm/claude:t1`). */\n  sourceAgent: string;\n}",
     "source": "sdk",
     "body": "One shared, cross-agent memory.",
     "examples": [],
@@ -233,10 +247,20 @@ export const GENERATED_DOCS: DocEntry[] = [
   {
     "topic": "types.SaveMemoryInput",
     "title": "SaveMemoryInput",
-    "summary": "Input of `prism.memory.save`; pass `id` to update an existing memory.",
-    "signature": "interface SaveMemoryInput {\n  id?: string;\n  content: string;\n  tags?: string[];\n  /** Mark the memory as just verified. */\n  verified?: boolean;\n}",
+    "summary": "Input of `prism.memory.save`; pass `expectedVersion` when updating an existing memory.",
+    "signature": "interface SaveMemoryInput {\n  /** Unique memory key (e.g. `host.david-mm` or `prefs.editor`). */\n  key: string;\n  content: string;\n  tags?: string[];\n  /** Version the caller read and verified; omit when creating a new memory. */\n  expectedVersion?: number;\n  /** Optional agent identifier appended to the machine name in `sourceAgent`. */\n  sourceAgent?: string;\n}",
     "source": "sdk",
-    "body": "Input of `prism.memory.save`; pass `id` to update an existing memory.",
+    "body": "Input of `prism.memory.save`; pass `expectedVersion` when updating an existing memory.",
+    "examples": [],
+    "related": []
+  },
+  {
+    "topic": "types.DeleteMemoryOptions",
+    "title": "DeleteMemoryOptions",
+    "summary": "Options of `prism.memory.delete`.",
+    "signature": "interface DeleteMemoryOptions {\n  /** Version the caller read and verified; a mismatch returns `409 conflict`. */\n  expectedVersion?: number;\n}",
+    "source": "sdk",
+    "body": "Options of `prism.memory.delete`.",
     "examples": [],
     "related": []
   },
