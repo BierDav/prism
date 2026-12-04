@@ -611,7 +611,7 @@ export class MailApi {
     if (!input.text && !input.html) {
       throw new PrismError("mail.send requires text or html", "invalid");
     }
-    const answer = await this.#client.call<{ sent: SentMail }>("POST", "/v1/mail/send", {
+    const payload: Record<string, unknown> = {
       to,
       cc,
       bcc,
@@ -622,8 +622,42 @@ export class MailApi {
       ...(input.inReplyTo ? { inReplyTo: input.inReplyTo } : {}),
       ...(input.references?.length ? { references: input.references } : {}),
       ...(input.attachments?.length ? { attachments: input.attachments } : {}),
-    });
-    return answer.sent;
+      ...(input.approvalId ? { approvalId: input.approvalId } : {}),
+    };
+    const first = await this.#client.call<{
+      sent?: SentMail;
+      approval?: { approvalId: string; state: string };
+    }>("POST", "/v1/mail/send", payload);
+    if (first.sent) return first.sent;
+    const approvalId = first.approval?.approvalId;
+    if (!approvalId) {
+      throw new PrismError("POST /v1/mail/send: missing approvalId", "invalid", 202);
+    }
+    const deadline = Date.now() + (input.approvalTimeoutMs ?? 900_000);
+    const interval = Math.max(10, input.approvalIntervalMs ?? 2_000);
+    for (;;) {
+      const status = await this.#client.call<{
+        approval: { approvalId: string; state: string };
+      }>("GET", `/v1/mail/approvals/${seg(approvalId)}`);
+      const state = status.approval?.state;
+      if (state === "approved") {
+        const final = await this.#client.call<{ sent: SentMail }>("POST", "/v1/mail/send", {
+          ...payload,
+          approvalId,
+        });
+        return final.sent;
+      }
+      if (state === "declined") {
+        throw new PrismError("The owner declined sending this email.", "approval_denied", 403);
+      }
+      if (state === "expired") {
+        throw new PrismError("The email send approval expired.", "approval_expired", 410);
+      }
+      if (Date.now() + interval > deadline) {
+        throw new PrismError("Timed out waiting for the owner to approve sending this email.", "approval_timeout", 408);
+      }
+      await new Promise((resolve) => setTimeout(resolve, interval));
+    }
   }
 
   /**

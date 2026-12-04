@@ -143,4 +143,67 @@ describe("prism.mail", () => {
     const { client } = mockClient(() => json({}));
     await expect(client.mail.send({ to: "a@b.com", subject: "Hi" })).rejects.toBeInstanceOf(PrismError);
   });
+
+  test("mail.send waits for owner approval and sends with approvalId", async () => {
+    let step = 0;
+    const { client, calls } = mockClient(() => {
+      step += 1;
+      if (step === 1) {
+        return json({ approval: { approvalId: "mail:abc", state: "awaiting_approval" } }, 202);
+      }
+      if (step === 2) {
+        return json({ approval: { approvalId: "mail:abc", state: "approved" } }, 200);
+      }
+      return json({
+        sent: {
+          messageId: "<approved@example.com>",
+          account: "me@example.com",
+          to: ["alice@example.com"],
+          cc: [],
+          subject: "Approved",
+        },
+      });
+    });
+    const sent = await client.mail.send({
+      to: "alice@example.com",
+      subject: "Approved",
+      text: "Hello",
+      approvalIntervalMs: 10,
+    });
+    expect(sent.messageId).toBe("<approved@example.com>");
+    expect(calls).toHaveLength(3);
+    expect((calls[2]?.body as Record<string, unknown>).approvalId).toBe("mail:abc");
+  });
+
+  test("mail.send throws approval_denied when owner declines", async () => {
+    let step = 0;
+    const { client } = mockClient(() => {
+      step += 1;
+      if (step === 1) return json({ approval: { approvalId: "mail:d1", state: "awaiting_approval" } }, 202);
+      return json({ approval: { approvalId: "mail:d1", state: "declined" } }, 200);
+    });
+    try {
+      await client.mail.send({ to: "a@b.com", subject: "No", text: "Hi", approvalIntervalMs: 10 });
+      throw new Error("expected throw");
+    } catch (err) {
+      expect(err).toBeInstanceOf(PrismError);
+      expect((err as PrismError).code).toBe("approval_denied");
+    }
+  });
+
+  test("mail.send throws approval_expired when approval expires", async () => {
+    let step = 0;
+    const { client } = mockClient(() => {
+      step += 1;
+      if (step === 1) return json({ approval: { approvalId: "mail:e1", state: "awaiting_approval" } }, 202);
+      return json({ approval: { approvalId: "mail:e1", state: "expired" } }, 200);
+    });
+    try {
+      await client.mail.send({ to: "a@b.com", subject: "Old", text: "Hi", approvalIntervalMs: 10 });
+      throw new Error("expected throw");
+    } catch (err) {
+      expect(err).toBeInstanceOf(PrismError);
+      expect((err as PrismError).code).toBe("approval_expired");
+    }
+  });
 });

@@ -1,12 +1,13 @@
 package at.quickme.prism.assistant.core
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class PrismScriptToolTest {
@@ -38,22 +39,78 @@ class PrismScriptToolTest {
     }
 
     @Test
-    fun capturesStepErrorsWithoutAbortingBatch() = runBlocking {
+    fun stopsBatchAtFirstFailedStepToPreventSideEffects() = runBlocking {
         val calls = PrismScriptRunner.parse(
             """
             [
               {"call": "mail.search", "args": {}},
-              {"call": "unknown.op", "args": {}}
+              {"call": "unknown.op", "args": {}},
+              {"call": "messages.send", "args": {"room": "!r:x", "text": "should not send"}}
             ]
             """.trimIndent(),
         )
+        val executed = mutableListOf<String>()
         val results = PrismScriptRunner.run(calls) { toolName, _ ->
+            executed.add(toolName)
             if (toolName == "unknown.op") throw ToolArgumentException("unknown call")
             "ok"
         }
+        assertEquals(listOf(Tools.MAIL_LIST, "unknown.op"), executed)
+        assertEquals(2, results.size)
         assertTrue(results[0].ok)
         assertFalse(results[1].ok)
         assertEquals("unknown call", results[1].text)
+    }
+
+    @Test
+    fun rethrowsCancellationExceptionWithoutSwallowing() {
+        val calls = PrismScriptRunner.parse("""[{"call": "mail.search", "args": {}}]""")
+        assertFailsWith<CancellationException> {
+            runBlocking {
+                PrismScriptRunner.run(calls) { _, _ ->
+                    throw CancellationException("turn stopped")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun preservesCardFromDelegatedT3StartThroughPrismRun() = runBlocking {
+        var capturedCard: Card? = null
+        val calls = PrismScriptRunner.parse(
+            """[{"call": "t3.start", "args": {"request": "Fix CI"}}]""",
+        )
+        val results = PrismScriptRunner.run(calls) { toolName, _ ->
+            assertEquals(Tools.START_T3, toolName)
+            capturedCard = HandoffCard(requestId = "req-1", request = "Fix CI", agentId = "ag-1")
+            "Started T3 agent ag-1."
+        }
+        assertTrue(results.single().ok)
+        assertNotNull(capturedCard)
+        assertEquals("ag-1", (capturedCard as HandoffCard).agentId)
+    }
+
+    @Test
+    fun surfacesConfirmationRefusalAndHaltsSubsequentSteps() = runBlocking {
+        val calls = PrismScriptRunner.parse(
+            """
+            [
+              {"call": "phone.call", "args": {"to": "Papa"}},
+              {"call": "home.control", "args": {"target": "kitchen", "action": "off"}}
+            ]
+            """.trimIndent(),
+        )
+        val executed = mutableListOf<String>()
+        val results = PrismScriptRunner.run(calls) { toolName, _ ->
+            executed.add(toolName)
+            if (toolName == Tools.CALL) {
+                throw ToolArgumentException("The owner is on a call; ask for confirmation with show_ui first.")
+            }
+            "ok"
+        }
+        assertEquals(listOf(Tools.CALL), executed)
+        assertFalse(results.single().ok)
+        assertTrue(results.single().text.contains("confirmation"))
     }
 
     @Test

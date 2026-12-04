@@ -725,6 +725,21 @@ pub async fn process_approval_answer(
         )
         .await;
     }
+    // An agent's outbound email (crate::mail_api): no T3 to answer.
+    if stored_row
+        .approval_id
+        .starts_with(crate::mail_api::MAIL_APPROVAL_PREFIX)
+    {
+        return crate::mail_api::answer_mail_approval(
+            client,
+            pusher,
+            &stored_row,
+            &decision,
+            &req.requested_by,
+            now,
+        )
+        .await;
+    }
     let Some(session) = sessions
         .iter()
         .find(|s| s.machine == stored_row.machine && s.expires_at > now)

@@ -259,15 +259,17 @@ class AssistantSession(
                 val steps = PrismScriptRunner.parse(args.string("calls"))
                 var lastCard: at.quickme.prism.assistant.core.Card? = null
                 var lastImage: AssistAttachment? = null
+                var lastUi: at.quickme.prism.assistant.core.UiChange? = null
                 val results = PrismScriptRunner.run(steps) { toolName, stepArgs ->
                     val target = byName[toolName]
                         ?: throw at.quickme.prism.assistant.core.ToolArgumentException("Unknown or unavailable call: $toolName")
                     val out = target.run(Args(stepArgs))
                     if (out.card != null) lastCard = out.card
                     if (out.image != null) lastImage = out.image
+                    if (out.ui != null) lastUi = out.ui
                     out.text
                 }
-                return ToolOutput(PrismScriptRunner.format(results), card = lastCard, image = lastImage)
+                return ToolOutput(PrismScriptRunner.format(results), card = lastCard, image = lastImage, ui = lastUi)
             }
         }
     }

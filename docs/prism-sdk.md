@@ -84,7 +84,8 @@ single `authorize()` gate (platform primitive 3).
 | `messages.get(id)`, `messages.wait(id)` | `GET /v1/outbound-messages/{id}` | | `{"message": OutboundMessage}` |
 | `mail.search(query?)` | `GET /v1/mail/search` | `?from=&to=&subject=&text=&since=&unseen=&account=&limit=` | `{"messages": MailItem[]}` |
 | `mail.get(id, {account})` | `GET /v1/mail/messages/{id}[?account=]` | | `{"message": MailMessage}` |
-| `mail.send(input)`, `mail.reply(input)` | `POST /v1/mail/send` | `{to, cc?, bcc?, subject, text?, html?, account?, inReplyTo?, references?, attachments?}` | `{"sent": SentMail}` |
+| `mail.send(input)`, `mail.reply(input)` | `POST /v1/mail/send` | `{to, cc?, bcc?, subject, text?, html?, account?, inReplyTo?, references?, attachments?, approvalId?}` | `202 {"approval": ...}` then `200 {"sent": SentMail}` after owner approval |
+| *(internal)* | `GET /v1/mail/approvals/{id}` | | `{"approval": {approvalId, payloadHash, state, expiresAt, decidedBy?}}` |
 
 The SDK's own docs topics (`prism.docs.get("types.MemoryEntry")`) define the
 shapes, generated from `sdk/src/types.ts`.

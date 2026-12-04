@@ -1069,6 +1069,14 @@ pub fn build_mime_message(
     Ok((msg.into_bytes(), rcpt_to))
 }
 
+/// Resolves the sending account's email address for `wanted` (or the sole account).
+pub fn resolve_send_account_email(
+    accounts: &[MailAccount],
+    wanted: Option<&str>,
+) -> Result<String, String> {
+    pick_send_account(accounts, wanted).map(|a| a.email.clone())
+}
+
 fn pick_send_account<'a>(
     accounts: &'a [MailAccount],
     wanted: Option<&str>,

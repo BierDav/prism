@@ -353,6 +353,11 @@ pub fn api_routes(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(crate::mail_api::MAX_SEND_BODY_BYTES)),
         )
         .route(
+            "/v1/mail/approvals/{id}",
+            Permission::MailWrite,
+            get(crate::mail_api::get_mail_approval),
+        )
+        .route(
             "/v1/automations",
             Permission::DevHost,
             get(crate::automations::list_automations).put(crate::automations::upsert_automation),

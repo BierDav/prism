@@ -251,6 +251,12 @@ export interface SendMailInput {
   /** Thread References header chain. */
   references?: string[];
   attachments?: MailAttachmentInput[];
+  /** Existing approved `mail:<id>` approval ID; omit to request owner approval automatically. */
+  approvalId?: string;
+  /** How long to wait for the owner's approval in milliseconds (default 15 minutes). */
+  approvalTimeoutMs?: number;
+  /** How often to poll for approval in milliseconds (default 2 seconds). */
+  approvalIntervalMs?: number;
 }
 
 /** Input of `prism.mail.reply`. */
@@ -270,6 +276,12 @@ export interface ReplyMailInput {
   text?: string;
   html?: string;
   attachments?: MailAttachmentInput[];
+  /** Existing approved `mail:<id>` approval ID; omit to request owner approval automatically. */
+  approvalId?: string;
+  /** How long to wait for the owner's approval in milliseconds (default 15 minutes). */
+  approvalTimeoutMs?: number;
+  /** How often to poll for approval in milliseconds (default 2 seconds). */
+  approvalIntervalMs?: number;
 }
 
 /** Result of `prism.mail.send` and `prism.mail.reply`. */

@@ -6,6 +6,7 @@
 
 package at.quickme.prism.assistant.core
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -124,6 +125,15 @@ object PrismScriptRunner {
         }
     }
 
+    /**
+     * Executes [calls] sequentially.
+     *
+     * Failure rule (ADR 0003): stops the batch immediately at the first failed
+     * step so no subsequent side-effecting call (message send, phone call,
+     * smart-home control, etc.) ever runs after an earlier error.
+     * [CancellationException] is always rethrown so stopping a turn halts the
+     * batch at once.
+     */
     suspend fun run(
         calls: List<PrismCall>,
         dispatch: suspend (toolName: String, args: JsonObject) -> String,
@@ -133,10 +143,13 @@ object PrismScriptRunner {
             val resolved = PrismSdkAliases.resolveToolName(step.call)
             val result = try {
                 PrismStepResult(idx, step.call, ok = true, text = dispatch(resolved, step.args))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 PrismStepResult(idx, step.call, ok = false, text = e.message ?: e.javaClass.simpleName)
             }
             results.add(result)
+            if (!result.ok) break
         }
         return results
     }
