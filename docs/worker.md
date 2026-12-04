@@ -988,8 +988,28 @@ The apps open through the same `rocky-prism` call as the worker:
 `PrismClient::open_invited_with_peers(directory, invitation, network,
 peers)` on every start. With the invitation the replica joined with, it
 opens the replica (or finishes an unfinished join). A different invitation
-clears the directory and joins again. It turns on Rocky's live sync when a
-network is attached.
+joins in a sibling directory first. The old replica is replaced only once
+that join has reopened, and never cleared in place. It turns on Rocky's live
+sync when a network is attached.
+
+A worker with a configured invitation (`PRISM_WORKER_INVITATION(_FILE)`)
+opens in place the replica that invitation joined, or joins into an empty
+data directory. Otherwise (another replica, or a recovery in progress in
+`/data/prism-rejoin`), `install_configured_invitation` joins in
+`/data/prism-invite/replica` and verifies the join while every existing
+replica stays where it is. Only then do the recovery (journal and
+replacement included) and the replica in `/data/prism` move to
+`/data/prism-old-<unix seconds>`, never deleted and within the limit of
+three, and the new replica into place. A failed join keeps its staging for
+the next start, and a stop at any point resumes from the verified staged
+replica without asking the issuer again.
+
+Before calling Rocky, a first join records Prism's intent in the directory
+(`prism-joining`). Rocky writes its bootstrap SQLite files before its own
+join intent, so a join cut short in between leaves a directory Rocky reports
+as `NoDatabase`. With that record, Prism treats such a directory as an
+unfinished join and retries it in place. The record goes once the join
+finished.
 
 Without an invitation the worker opens or creates a database of its own
 (pod 0, local runs and tests). A `prism host` never does: without an
@@ -1043,7 +1063,10 @@ Other pods recover as follows:
    Startup can resume the swap without an event key and restores the
    original if the replacement fails to reopen at its final path. An
    invalid journal or a missing journal with ambiguous staging leaves all
-   replica directories in place. After the swap, startup persists its
+   replica directories in place. Staging that holds only the preparation
+   marker's temporary file (a stop while writing it) is discarded. A
+   rollback syncs the volume directory before it retires its journal, even
+   when an earlier start already moved the original back. After the swap, startup persists its
    timestamp before retiring the journal and restores Android releases.
 
 Keep the set-aside replicas for diagnostics until an operator removes them.

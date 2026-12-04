@@ -565,17 +565,26 @@ async fn open_with_pod_0(
     };
     let data = Path::new(&data_dir);
     let stage = rejoin_stage(&data_dir);
-    if let Some(configured) = invitation.as_deref()
-        && (stage.try_exists()?
-            || (!is_empty_dir(data)?
-                && !rocky_prism::enroll::matches_invitation(data, configured)?))
-    {
-        let client =
-            install_configured_invitation(&data_dir, configured, &secret, network).await?;
-        finish_swap(data)?;
-        report_asides(data);
-        restore_android(data)?;
-        return Ok(client);
+    if let Some(configured) = invitation.as_deref() {
+        let staged = invite_stage(&data_dir);
+        if rocky_prism::enroll::matches_invitation(data, configured)?
+            && !staged.join("replica").try_exists()?
+        {
+            // The configured invitation's replica is in place: what a stop
+            // right after installing it left behind is finished here, and a
+            // recovery it supersedes moves aside intact.
+            if staged.try_exists()? {
+                remove_stage(&staged)?;
+            }
+            retire_rejoin(data)?;
+        } else if staged.try_exists()? || stage.try_exists()? || !is_empty_dir(data)? {
+            let client =
+                install_configured_invitation(&data_dir, configured, &secret, network).await?;
+            finish_swap(data)?;
+            report_asides(data);
+            restore_android(data)?;
+            return Ok(client);
+        }
     }
     let can_resume = matches!(enrollment, Enrollment::Follower(_)) && invitation.is_none();
     let resumed = finish_rejoin(&data_dir, network.clone(), can_resume).await?;
@@ -805,8 +814,45 @@ fn invite_stage(data_dir: &str) -> PathBuf {
     PathBuf::from(format!("{}-invite", data_dir.trim_end_matches('/')))
 }
 
-/// Stages and verifies a configured invitation in a separate directory before
-/// touching the active replica or any interrupted rejoin state.
+/// The first `<data_dir>-old-<unix seconds>` from now on that nothing uses.
+fn free_aside_path(data: &Path) -> Result<PathBuf, Failure> {
+    let mut since = unix_now()?;
+    loop {
+        let aside = aside_path(data, since);
+        match aside.symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(aside),
+            Err(err) => return Err(err.into()),
+            Ok(_) => since = since.saturating_add(1),
+        }
+    }
+}
+
+/// A recovery a configured invitation supersedes moves aside intact: its
+/// staging directory, journal and any replacement replica in it. Never
+/// deleted, like every replica set aside.
+fn retire_rejoin(data: &Path) -> Result<(), Failure> {
+    let journal = rejoin_stage(&data.display().to_string());
+    if !journal.try_exists()? {
+        return Ok(());
+    }
+    let archive = free_aside_path(data)?;
+    rename_synced(&journal, &archive)?;
+    eprintln!(
+        "prism-worker: replica: the configured invitation supersedes the recovery staged in {}; \
+         moved it aside intact to {}",
+        journal.display(),
+        archive.display()
+    );
+    Ok(())
+}
+
+/// Stages and verifies a configured invitation in a separate directory
+/// ([`invite_stage`]) while the active replica and any recovery in progress
+/// stay where they are. Only once the staged join has reopened do the
+/// recovery (journal and replacement included) and the active replica move
+/// aside, never deleted and within [`MAX_ASIDE`], and the staged replica
+/// into place. A failed join keeps its staging so the next start resumes
+/// it, and a stop at any point resumes from the staged replica.
 async fn install_configured_invitation(
     data_dir: &str,
     invitation: &str,
@@ -815,18 +861,43 @@ async fn install_configured_invitation(
 ) -> Result<PrismClient, Failure> {
     let data = Path::new(data_dir);
     let stage = invite_stage(data_dir);
-    if stage.try_exists()? {
-        remove_stage(&stage)?;
-    }
-    std::fs::create_dir(&stage)?;
     let replacement = stage.join("replica");
     let replacement_dir = replacement.display().to_string();
+    let recovering = rejoin_stage(data_dir).try_exists()?;
+    let moving = usize::from(!is_empty_dir(data)?) + usize::from(recovering);
+    let earlier = asides(data)?;
+    if earlier.len() + moving > MAX_ASIDE {
+        let names: Vec<String> = earlier.iter().map(|a| a.display().to_string()).collect();
+        let why = format!(
+            "{} replicas are set aside already and installing the configured invitation's \
+             replica would set {moving} more aside (at most {MAX_ASIDE}); keeping every replica \
+             in place: delete the ones nobody needs by hand ({})",
+            earlier.len(),
+            names.join(", ")
+        );
+        eprintln!("prism-worker: replica: {why}");
+        return Err(why.into());
+    }
+    std::fs::create_dir_all(&stage)?;
+    eprintln!(
+        "prism-worker: replica: joining with the configured invitation in {}; {} stays in \
+         place until that join is verified",
+        replacement.display(),
+        data.display()
+    );
     let prepared = async {
         PrismClient::join_invited(&replacement_dir, invitation, Some(network.clone()))
             .await?
             .close()
             .await?;
-        PrismClient::open_or_create(replacement_dir, None)
+        if !rocky_prism::enroll::matches_invitation(&replacement, invitation)? {
+            return Err(format!(
+                "{} holds a join with another invitation; keeping every replica directory",
+                replacement.display()
+            )
+            .into());
+        }
+        PrismClient::open_or_create(replacement_dir.clone(), None)
             .await?
             .close()
             .await?;
@@ -835,22 +906,33 @@ async fn install_configured_invitation(
     }
     .await;
     if let Err(err) = prepared {
-        let _ = remove_stage(&stage);
+        eprintln!(
+            "prism-worker: replica: keeping every replica in place, the configured invitation's \
+             join in {} isn't verified; the next start resumes it: {err}",
+            replacement.display()
+        );
         return Err(err);
     }
+    retire_rejoin(data)?;
     if data.try_exists()? {
-        let mut since = unix_now()?;
-        while aside_path(data, since).symlink_metadata().is_ok() {
-            since = since.saturating_add(1);
+        if is_empty_dir(data)? {
+            std::fs::remove_dir(data)?;
+        } else {
+            let aside = free_aside_path(data)?;
+            move_aside(data, &aside)?;
+            eprintln!(
+                "prism-worker: replica: set the replica the configured invitation replaces \
+                 aside in {}",
+                aside.display()
+            );
         }
-        move_aside(data, &aside_path(data, since))?;
     }
     rename_synced(&replacement, data)?;
     remove_stage(&stage)?;
-    let rejoin = rejoin_stage(data_dir);
-    if rejoin.try_exists()? {
-        remove_stage(&rejoin)?;
-    }
+    eprintln!(
+        "prism-worker: replica: installed the configured invitation's replica in {}",
+        data.display()
+    );
     let peers: Vec<String> = secret("PRISM_WORKER_PEERS")
         .map(|list| list.split_whitespace().map(str::to_owned).collect())
         .unwrap_or_default();
@@ -2766,5 +2848,202 @@ mod tests {
         assert_eq!(opened.node().await.expect("node"), original_node);
         assert!(!stage.exists());
         opened.close().await.expect("close");
+    }
+
+    /// Every replica's node next to (and in) `data`: the data directory,
+    /// each directory set aside, a replacement inside one, and a recovery's
+    /// staged replacement.
+    async fn replicas_kept(data: &Path) -> Vec<String> {
+        let mut candidates = vec![data.to_path_buf()];
+        for aside in asides(data).expect("asides") {
+            candidates.push(aside.join("replica"));
+            candidates.push(aside);
+        }
+        candidates.push(rejoin_stage(&data.display().to_string()).join("replica"));
+        let mut nodes = Vec::new();
+        for candidate in candidates {
+            if !candidate.join("rocky.sqlite").is_file() {
+                continue;
+            }
+            let client = PrismClient::open_or_create(candidate.display().to_string(), None)
+                .await
+                .expect("a replica kept");
+            nodes.push(client.node().await.expect("node"));
+            client.close().await.expect("close");
+        }
+        nodes.sort();
+        nodes
+    }
+
+    /// Review 3, finding 1, in each state a recovery swap can stop in
+    /// (before either rename, after the first, after both): a configured
+    /// invitation that can't join yet moves nothing, and one that can
+    /// installs its replica only once its own join is verified. Neither
+    /// ever removes the original or the replacement.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_configured_invitation_keeps_both_replicas_in_every_swap_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pod0 = serve_pod_0(&dir.path().join("pod0")).await;
+        let owner_dir = dir.path().join("owner").display().to_string();
+        let configured = |invitation: String| {
+            move |key: &str| (key == "PRISM_WORKER_INVITATION").then(|| invitation.clone())
+        };
+        let follower = || {
+            enrollment_from(env(BTreeMap::from([(
+                "PRISM_WORKER_NODE",
+                "prism-worker-1".into(),
+            )])))
+        };
+        for renamed in 0..=2 {
+            let data = dir.path().join(format!("prism-{renamed}"));
+            let data_dir = data.display().to_string();
+            let original = auto_join(data_dir.clone(), loopback().await, &pod0)
+                .await
+                .expect("original");
+            let original_node = original.node().await.expect("node");
+            original.close().await.expect("close");
+            let stage = rejoin_stage(&data_dir);
+            let replacement = auto_join(
+                stage.join("replica").display().to_string(),
+                loopback().await,
+                &pod0,
+            )
+            .await
+            .expect("replacement");
+            let replacement_node = replacement.node().await.expect("node");
+            replacement.close().await.expect("close");
+            let at = 1_800_000_000u64;
+            write_synced(&stage.join(REJOIN_READY), at.to_string().as_bytes()).expect("ready");
+            if renamed >= 1 {
+                move_aside(&data, &aside_path(&data, at)).expect("first rename");
+            }
+            if renamed >= 2 {
+                rename_synced(&stage.join("replica"), &data).expect("second rename");
+            }
+            let mut both = vec![original_node, replacement_node];
+            both.sort();
+            assert_eq!(replicas_kept(&data).await, both);
+
+            let owner = PrismClient::open_or_create(owner_dir.clone(), Some(loopback().await))
+                .await
+                .expect("owner");
+            let unreachable = owner.invite(Some("prism-worker-1")).await.expect("invite");
+            owner.close().await.expect("close");
+            open_with_pod_0(
+                data_dir.clone(),
+                loopback().await,
+                follower(),
+                configured(unreachable),
+            )
+            .await
+            .err()
+            .expect("the issuer is unreachable");
+            assert_eq!(
+                replicas_kept(&data).await,
+                both,
+                "after {renamed} rename(s)"
+            );
+            assert!(stage.join(REJOIN_READY).is_file(), "the journal stays");
+
+            // A fresh invitation, the issuer reachable again: the failed
+            // join's staging is resumed with it.
+            let owner = PrismClient::open_or_create(owner_dir.clone(), Some(loopback().await))
+                .await
+                .expect("owner back");
+            let invitation = owner.invite(Some("prism-worker-1")).await.expect("invite");
+            let joined = open_with_pod_0(
+                data_dir.clone(),
+                loopback().await,
+                follower(),
+                configured(invitation.clone()),
+            )
+            .await
+            .expect("the configured invitation's replica");
+            let invited_node = joined.node().await.expect("node");
+            joined.close().await.expect("close");
+            assert!(rocky_prism::enroll::matches_invitation(&data, &invitation).expect("hash"));
+            assert!(!invite_stage(&data_dir).exists());
+            assert!(!stage.exists(), "the recovery moved aside");
+            let mut all = both.clone();
+            all.push(invited_node.clone());
+            all.sort();
+            assert_eq!(replicas_kept(&data).await, all, "after {renamed} rename(s)");
+            let kept = asides(&data).expect("asides");
+
+            // The next start opens it in place and moves nothing.
+            let again = open_with_pod_0(
+                data_dir.clone(),
+                loopback().await,
+                follower(),
+                configured(invitation),
+            )
+            .await
+            .expect("reopened");
+            assert_eq!(again.node().await.expect("node"), invited_node);
+            again.close().await.expect("close");
+            assert_eq!(asides(&data).expect("asides"), kept);
+            owner.close().await.expect("close");
+        }
+    }
+
+    /// A stop at each point of installing the configured invitation's
+    /// verified replica resumes on the next start, without asking the
+    /// issuer again (the invitation is spent).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn installing_the_configured_invitation_resumes_after_a_stop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner_dir = dir.path().join("owner").display().to_string();
+        let configured = |invitation: String| {
+            move |key: &str| (key == "PRISM_WORKER_INVITATION").then(|| invitation.clone())
+        };
+        for stopped in 0..=2 {
+            let data = dir.path().join(format!("prism-{stopped}"));
+            let data_dir = data.display().to_string();
+            replica(&data);
+            let owner = PrismClient::open_or_create(owner_dir.clone(), Some(loopback().await))
+                .await
+                .expect("owner");
+            let invitation = owner.invite(Some("prism-worker-1")).await.expect("invite");
+            let staged = invite_stage(&data_dir).join("replica");
+            let joined = PrismClient::join_invited(
+                &staged.display().to_string(),
+                &invitation,
+                Some(loopback().await),
+            )
+            .await
+            .expect("staged join");
+            let node = joined.node().await.expect("node");
+            joined.close().await.expect("close");
+            owner.close().await.expect("close");
+            // 0: verified, nothing moved yet; 1: the old replica set aside;
+            // 2: the staged replica installed, its staging left.
+            if stopped >= 1 {
+                move_aside(&data, &aside_path(&data, 1_800_000_000)).expect("set aside");
+            }
+            if stopped >= 2 {
+                rename_synced(&staged, &data).expect("installed");
+            }
+            let opened = open_with_pod_0(
+                data_dir.clone(),
+                loopback().await,
+                Enrollment::Follower(None),
+                configured(invitation),
+            )
+            .await
+            .expect("resumed with the owner gone");
+            assert_eq!(
+                opened.node().await.expect("node"),
+                node,
+                "stopped at {stopped}"
+            );
+            opened.close().await.expect("close");
+            assert!(!invite_stage(&data_dir).exists());
+            let kept = asides(&data).expect("asides");
+            assert_eq!(kept.len(), 1, "{kept:?}");
+            assert_eq!(
+                std::fs::read(kept[0].join("rocky.sqlite")).expect("old replica"),
+                b"broken"
+            );
+        }
     }
 }
