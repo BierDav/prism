@@ -63,7 +63,11 @@ pub enum PrismError {
 /// Rocky's next release adds `ErrorKind::ReplicaDiverged` (code
 /// `replica_diverged`, never retryable): raised only when a replica's
 /// open-time verification finds the copy contradicting its own history,
-/// meaning "move the directory aside and join again as a new device".
+/// meaning "move the directory aside and join again as a new device". It
+/// also covers replicas broken by Rocky's own upgrade bugs, which a later
+/// Rocky release may open again, so the directory is set aside and never
+/// deleted. This keys on that kind alone, never on `Storage` or on message
+/// text.
 pub fn is_broken_replica(kind: &rocky_sdk::ErrorKind) -> bool {
     // TODO(rocky): when Prism moves to the Rocky release with
     // `ErrorKind::ReplicaDiverged`, replace the two lines below with this one:

@@ -77,3 +77,56 @@ async fn a_first_join_cut_short_before_rockys_join_intent_is_retried_in_place() 
         .expect("close");
     issuer.close().await.expect("close");
 }
+
+/// Review 5, finding 1: a first join Rocky finished but whose digest Prism
+/// never wrote (a stop in between) is recognised from its join intent and
+/// keeps opening with its spent invitation, never re-enrolled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_join_whose_digest_was_never_written_keeps_opening() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    async fn network() -> rocky_sdk::Network {
+        let attachment = rocky_tcp::Options::new(([127, 0, 0, 1], 0).into())
+            .start()
+            .await
+            .expect("rocky-tcp on loopback");
+        rocky_sdk::Network::Borrowed(attachment.transport())
+    }
+    let issuer = PrismClient::open_or_create(
+        dir.path().join("issuer").display().to_string(),
+        Some(network().await),
+    )
+    .await
+    .expect("issuer");
+    let invitation = issuer.invite(Some("david-pixel")).await.expect("invite");
+    let device = dir.path().join("phone");
+    let device_dir = device.display().to_string();
+    let joined = PrismClient::open_invited(
+        device_dir.clone(),
+        invitation.clone(),
+        Some(network().await),
+    )
+    .await
+    .expect("joined");
+    let node = joined.node().await.expect("node");
+    joined.close().await.expect("close");
+    std::fs::remove_file(device.join("prism-invitation.sha256")).expect("no digest");
+    std::fs::write(
+        device.join("prism-joining"),
+        rocky_prism::sha256_hex(&invitation),
+    )
+    .expect("intent");
+    for open in 0..2 {
+        let reopened = PrismClient::open_invited(
+            device_dir.clone(),
+            invitation.clone(),
+            Some(network().await),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("open {open}: {err}"));
+        assert_eq!(reopened.node().await.expect("node"), node);
+        reopened.close().await.expect("close");
+    }
+    assert!(rocky_prism::enroll::matches_invitation(&device, &invitation).expect("digest"));
+    assert!(!device.join("prism-joining").exists());
+    issuer.close().await.expect("close");
+}

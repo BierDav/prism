@@ -111,10 +111,46 @@ pub fn matches_invitation(directory: &Path, invitation: &str) -> Result<bool, Pr
     Ok(load_invitation_hash(directory)?.as_deref() == Some(hash.as_str()))
 }
 
-/// Records that Prism is about to start an initial join in `directory`,
-/// before Rocky creates any bootstrap files.
-pub(crate) fn save_join_intent(directory: &Path) -> Result<(), PrismError> {
-    write_secret_file(&directory.join(JOIN_INTENT_FILE), "1")
+/// Records that Prism is about to start an initial join in `directory`
+/// with the invitation whose digest is `digest`, before Rocky creates any
+/// bootstrap files. A join Rocky finished but Prism never recorded
+/// ([`promote_join_intent`]) is recognised from it.
+pub(crate) fn save_join_intent(directory: &Path, digest: &str) -> Result<(), PrismError> {
+    write_secret_file(&directory.join(JOIN_INTENT_FILE), digest)?;
+    sync_directory(directory)
+}
+
+/// The invitation digest the join intent in `directory` records, if any.
+fn join_intent_digest(directory: &Path) -> Option<String> {
+    read_marker(&directory.join(JOIN_INTENT_FILE))
+}
+
+/// A join intent in `directory` once Rocky opened the replica: the join
+/// finished, so the digest it records becomes the invitation digest (when
+/// that was never written, as after a stop right after Rocky's join), then
+/// the intent goes. Without this, a later open would take the replica for
+/// another invitation's and try to join again with a spent one.
+pub(crate) fn promote_join_intent(directory: &Path) -> Result<(), PrismError> {
+    if !has_join_intent(directory) {
+        return Ok(());
+    }
+    if !joined_by_invitation(directory)
+        && let Some(digest) = join_intent_digest(directory)
+    {
+        save_invitation_hash(directory, &digest)?;
+    }
+    clear_join_intent(directory)?;
+    sync_directory(directory)
+}
+
+/// Whether `directory` holds a join with `invitation` that Prism started in
+/// place and that never finished: its join intent records this invitation,
+/// or (from before Rocky was called) only the person key is there.
+pub fn unfinished_join_with(directory: &Path, invitation: &str) -> bool {
+    !joined_by_invitation(directory)
+        && (join_intent_digest(directory).as_deref()
+            == Some(crate::sha256_hex(invitation.trim()).as_str())
+            || has_only_join_identity(directory))
 }
 
 /// Clears the initial-join intent marker once a join or open succeeds.
@@ -132,6 +168,13 @@ pub(crate) fn has_join_intent(directory: &Path) -> bool {
     directory.join(JOIN_INTENT_FILE).is_file()
 }
 
+/// Whether Rocky's own join intent (`identity.join.json`) is still in
+/// `directory`: Rocky removes it once a join completes, and a join with any
+/// invitation, another one included, resumes or replaces it in place.
+pub fn rocky_join_unfinished(directory: &Path) -> bool {
+    !joined_by_invitation(directory) && directory.join("identity.join.json").is_file()
+}
+
 /// A join stopped after persisting its person key but before Rocky wrote its
 /// enrollment intent. Any additional entry requires Rocky's own diagnosis.
 pub(crate) fn has_only_join_identity(directory: &Path) -> bool {
@@ -143,10 +186,30 @@ pub(crate) fn has_only_join_identity(directory: &Path) -> bool {
         && entries.next().is_none()
 }
 
-/// Writes and syncs the marker that a staged re-enrollment joined and
-/// reopened (`client::finish_staged_join`), holding the invitation's digest.
-pub(crate) fn write_ready_marker(path: &Path, digest: &str) -> Result<(), PrismError> {
-    write_secret_file(path, digest)
+/// Writes and syncs a marker holding an invitation's digest, as a staged
+/// re-enrollment records which invitation it joins with and that it is
+/// ready (`client::StagedJoin`).
+pub(crate) fn write_marker(path: &Path, digest: &str) -> Result<(), PrismError> {
+    write_secret_file(path, digest)?;
+    match path.parent() {
+        Some(parent) => sync_directory(parent),
+        None => Ok(()),
+    }
+}
+
+/// The digest a marker [`write_marker`] wrote holds, if it is there.
+pub(crate) fn read_marker(path: &Path) -> Option<String> {
+    read_secret_file(path)
+        .ok()
+        .flatten()
+        .map(|digest| digest.trim().to_owned())
+        .filter(|digest| !digest.is_empty())
+}
+
+pub(crate) fn sync_directory(directory: &Path) -> Result<(), PrismError> {
+    std::fs::File::open(directory)
+        .and_then(|dir| dir.sync_all())
+        .map_err(storage_err)
 }
 
 /// Loads the persisted invitation digest from `directory`, if present.
