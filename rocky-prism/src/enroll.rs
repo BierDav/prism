@@ -19,6 +19,7 @@ const CONTACT_PREFIX: &str = "rocky://peer/";
 const IDENTITY_KEY_FILE: &str = "prism-identity.key";
 const ROOT_KEY_FILE: &str = "prism-root.key";
 const INVITATION_HASH_FILE: &str = "prism-invitation.sha256";
+const JOIN_INTENT_FILE: &str = "prism-joining";
 
 /// A device name: a DNS label, as the workers' pod names and fleet's hosts are.
 pub fn is_valid_device_name(name: &str) -> bool {
@@ -104,6 +105,33 @@ pub fn joined_by_invitation(directory: &Path) -> bool {
     directory.join(INVITATION_HASH_FILE).is_file()
 }
 
+/// Whether `directory` already holds a replica joined with `invitation`.
+pub fn matches_invitation(directory: &Path, invitation: &str) -> Result<bool, PrismError> {
+    let hash = crate::sha256_hex(invitation.trim());
+    Ok(load_invitation_hash(directory)?.as_deref() == Some(hash.as_str()))
+}
+
+/// Records that Prism is about to start an initial join in `directory`,
+/// before Rocky creates any bootstrap files.
+pub(crate) fn save_join_intent(directory: &Path) -> Result<(), PrismError> {
+    write_secret_file(&directory.join(JOIN_INTENT_FILE), "1")
+}
+
+/// Clears the initial-join intent marker once a join or open succeeds.
+pub(crate) fn clear_join_intent(directory: &Path) -> Result<(), PrismError> {
+    match std::fs::remove_file(directory.join(JOIN_INTENT_FILE)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(storage_err(err)),
+    }
+}
+
+/// Whether Prism recorded an initial-join intent in `directory` that has not
+/// yet completed.
+pub(crate) fn has_join_intent(directory: &Path) -> bool {
+    directory.join(JOIN_INTENT_FILE).is_file()
+}
+
 /// A join stopped after persisting its person key but before Rocky wrote its
 /// enrollment intent. Any additional entry requires Rocky's own diagnosis.
 pub(crate) fn has_only_join_identity(directory: &Path) -> bool {
@@ -118,25 +146,6 @@ pub(crate) fn has_only_join_identity(directory: &Path) -> bool {
 /// Loads the persisted invitation digest from `directory`, if present.
 pub(crate) fn load_invitation_hash(directory: &Path) -> Result<Option<String>, PrismError> {
     Ok(read_secret_file(&directory.join(INVITATION_HASH_FILE))?.map(|s| s.trim().to_string()))
-}
-
-/// Removes all entries inside `directory` without deleting `directory` itself.
-pub(crate) fn clear_dir(directory: &Path) -> Result<(), PrismError> {
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(storage_err(err)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(storage_err)?;
-        let path = entry.path();
-        if path.is_dir() {
-            std::fs::remove_dir_all(&path).map_err(storage_err)?;
-        } else {
-            std::fs::remove_file(&path).map_err(storage_err)?;
-        }
-    }
-    Ok(())
 }
 
 fn write_secret_file(path: &Path, content: &str) -> Result<(), PrismError> {

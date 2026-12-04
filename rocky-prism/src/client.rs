@@ -1,6 +1,6 @@
 use crate::enroll::{
-    clear_dir, contact_node, load_identity, load_invitation_hash, save_identity,
-    save_invitation_hash, save_root,
+    clear_join_intent, contact_node, has_join_intent, has_only_join_identity, load_identity,
+    load_invitation_hash, save_identity, save_invitation_hash, save_join_intent, save_root,
 };
 use crate::rank::{
     PLACEMENT_BURN_WINDOW_SECS, PROFILE_ENTRY_INSTANCE, compute_burn_rate,
@@ -51,7 +51,7 @@ enum First<'a> {
 
 fn missing_before_join(err: &rocky_sdk::Error, directory: &Path) -> bool {
     matches!(err.kind(), rocky_sdk::ErrorKind::NoDatabase)
-        && crate::enroll::has_only_join_identity(directory)
+        && (has_join_intent(directory) || has_only_join_identity(directory))
 }
 
 /// How long a report with running threads counts: its host refreshes it
@@ -226,10 +226,10 @@ impl PrismClient {
     ) -> Result<Self, PrismError> {
         let dir_path = Path::new(directory);
         let schema = prism_schema()?;
-        let mut is_empty = dir_is_empty(directory);
-        // If re-enrolling with a new invitation (or upgrading from an older
-        // Rocky storage format that has no invitation hash marker), validate
-        // the new invitation first and then clear the stale replica directory.
+        let is_empty = dir_is_empty(directory);
+        // Never clear a directory that already holds a replica in order to
+        // join in place. When re-enrolling with a different invitation, stage
+        // and verify the new join in a sibling directory first, then swap.
         let invitation_hash = match first {
             First::Join {
                 invitation,
@@ -238,13 +238,14 @@ impl PrismClient {
                 let hash = crate::sha256_hex(invitation);
                 if replace
                     && !is_empty
+                    && !has_join_intent(dir_path)
+                    && !has_only_join_identity(dir_path)
                     && load_invitation_hash(dir_path)?.as_deref() != Some(hash.as_str())
                 {
                     let _: InvitationCode = invitation.parse().map_err(|e| {
                         PrismError::InvalidInput(format!("invalid invitation code: {e}"))
                     })?;
-                    clear_dir(dir_path)?;
-                    is_empty = true;
+                    return Self::replace_by_staged_join(directory, invitation, network).await;
                 }
                 Some(hash)
             }
@@ -259,6 +260,7 @@ impl PrismClient {
             // Rocky's join signs with the joiner's own person key: mint it and
             // keep its phrase first, so a join that has to resume uses it again.
             (None, First::Join { .. }) => {
+                save_join_intent(dir_path)?;
                 let identity = IdentityKey::generate();
                 save_identity(dir_path, &identity)?;
                 Some(Arc::new(identity))
@@ -270,7 +272,10 @@ impl PrismClient {
         }
         let db = match (is_empty, first) {
             (false, First::Join { invitation, .. }) => match config.open().await {
-                Ok(db) => db,
+                Ok(db) => {
+                    clear_join_intent(dir_path)?;
+                    db
+                }
                 Err(err)
                     if matches!(err.kind(), rocky_sdk::ErrorKind::JoinUnfinished)
                         || missing_before_join(&err, dir_path) =>
@@ -278,21 +283,29 @@ impl PrismClient {
                     let code: InvitationCode = invitation.parse().map_err(|e| {
                         PrismError::InvalidInput(format!("invalid invitation code: {e}"))
                     })?;
+                    save_join_intent(dir_path)?;
                     let database = config.join(&code).await.map_err(storage_err)?;
                     if let Some(hash) = &invitation_hash {
                         save_invitation_hash(dir_path, hash)?;
                     }
+                    clear_join_intent(dir_path)?;
                     database
                 }
                 Err(err) => return Err(storage_err(err)),
             },
-            (false, First::Create) => config.open().await.map_err(|err| {
-                if missing_before_join(&err, dir_path) {
-                    PrismError::JoinUnfinished(err.to_string())
-                } else {
-                    storage_err(err)
+            (false, First::Create) => match config.open().await {
+                Ok(db) => {
+                    clear_join_intent(dir_path)?;
+                    db
                 }
-            })?,
+                Err(err) => {
+                    return Err(if missing_before_join(&err, dir_path) {
+                        PrismError::JoinUnfinished(err.to_string())
+                    } else {
+                        storage_err(err)
+                    });
+                }
+            },
             (true, First::Create) => {
                 let created = config.create().await.map_err(storage_err)?;
                 save_identity(dir_path, &created.owner)?;
@@ -303,14 +316,73 @@ impl PrismClient {
                 let code: InvitationCode = invitation.parse().map_err(|e| {
                     PrismError::InvalidInput(format!("invalid invitation code: {e}"))
                 })?;
+                save_join_intent(dir_path)?;
                 let database = config.join(&code).await.map_err(storage_err)?;
                 if let Some(hash) = &invitation_hash {
                     save_invitation_hash(dir_path, hash)?;
                 }
+                clear_join_intent(dir_path)?;
                 database
             }
         };
         Ok(Self::from_database(db))
+    }
+
+    async fn replace_by_staged_join(
+        directory: &str,
+        invitation: &str,
+        network: Option<Network>,
+    ) -> Result<Self, PrismError> {
+        let dir_path = Path::new(directory);
+        let parent = dir_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = dir_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("prism");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let stage = parent.join(format!("{name}-invite-stage-{pid}-{stamp}"));
+        let stage_str = stage.display().to_string();
+        let staged = async {
+            let client = Box::pin(Self::open_with(
+                &stage_str,
+                network.clone(),
+                First::Join {
+                    invitation,
+                    replace: false,
+                },
+            ))
+            .await?;
+            client.close().await?;
+            Box::pin(Self::open_with(&stage_str, None, First::Create))
+                .await?
+                .close()
+                .await?;
+            Ok::<(), PrismError>(())
+        }
+        .await;
+        if let Err(err) = staged {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(err);
+        }
+        let backup = parent.join(format!("{name}-invite-backup-{pid}-{stamp}"));
+        if let Err(err) = std::fs::rename(dir_path, &backup) {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(storage_err(err));
+        }
+        if let Err(err) = std::fs::rename(&stage, dir_path) {
+            let _ = std::fs::rename(&backup, dir_path);
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(storage_err(err));
+        }
+        let _ = std::fs::remove_dir_all(&backup);
+        Box::pin(Self::open_with(directory, network, First::Create)).await
     }
 
     fn from_database(db: Database) -> Self {

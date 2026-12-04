@@ -564,6 +564,19 @@ async fn open_with_pod_0(
         _ => secret(name),
     };
     let data = Path::new(&data_dir);
+    let stage = rejoin_stage(&data_dir);
+    if let Some(configured) = invitation.as_deref()
+        && (stage.try_exists()?
+            || (!is_empty_dir(data)?
+                && !rocky_prism::enroll::matches_invitation(data, configured)?))
+    {
+        let client =
+            install_configured_invitation(&data_dir, configured, &secret, network).await?;
+        finish_swap(data)?;
+        report_asides(data);
+        restore_android(data)?;
+        return Ok(client);
+    }
     let can_resume = matches!(enrollment, Enrollment::Follower(_)) && invitation.is_none();
     let resumed = finish_rejoin(&data_dir, network.clone(), can_resume).await?;
     finish_swap(data)?;
@@ -788,6 +801,80 @@ fn rejoin_stage(data_dir: &str) -> PathBuf {
     PathBuf::from(format!("{}-rejoin", data_dir.trim_end_matches('/')))
 }
 
+fn invite_stage(data_dir: &str) -> PathBuf {
+    PathBuf::from(format!("{}-invite", data_dir.trim_end_matches('/')))
+}
+
+/// Stages and verifies a configured invitation in a separate directory before
+/// touching the active replica or any interrupted rejoin state.
+async fn install_configured_invitation(
+    data_dir: &str,
+    invitation: &str,
+    secret: &impl Fn(&str) -> Option<String>,
+    network: Network,
+) -> Result<PrismClient, Failure> {
+    let data = Path::new(data_dir);
+    let stage = invite_stage(data_dir);
+    if stage.try_exists()? {
+        remove_stage(&stage)?;
+    }
+    std::fs::create_dir(&stage)?;
+    let replacement = stage.join("replica");
+    let replacement_dir = replacement.display().to_string();
+    let prepared = async {
+        PrismClient::join_invited(&replacement_dir, invitation, Some(network.clone()))
+            .await?
+            .close()
+            .await?;
+        PrismClient::open_or_create(replacement_dir, None)
+            .await?
+            .close()
+            .await?;
+        sync_directory(&replacement)?;
+        Ok::<(), Failure>(())
+    }
+    .await;
+    if let Err(err) = prepared {
+        let _ = remove_stage(&stage);
+        return Err(err);
+    }
+    if data.try_exists()? {
+        let mut since = unix_now()?;
+        while aside_path(data, since).symlink_metadata().is_ok() {
+            since = since.saturating_add(1);
+        }
+        move_aside(data, &aside_path(data, since))?;
+    }
+    rename_synced(&replacement, data)?;
+    remove_stage(&stage)?;
+    let rejoin = rejoin_stage(data_dir);
+    if rejoin.try_exists()? {
+        remove_stage(&rejoin)?;
+    }
+    let peers: Vec<String> = secret("PRISM_WORKER_PEERS")
+        .map(|list| list.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+    let client = PrismClient::open_or_create(data_dir.to_owned(), Some(network)).await?;
+    let added = add_configured_peers(&client, peers).await;
+    eprintln!(
+        "prism-worker: joined as node {}, {added} peer(s)",
+        client.node().await?
+    );
+    Ok(client)
+}
+
+fn has_only_preparing_tmp(stage: &Path) -> std::io::Result<bool> {
+    let tmp_name = format!("{REJOIN_PREPARING}.tmp");
+    let mut entries = std::fs::read_dir(stage)?;
+    let Some(first) = entries.next().transpose()? else {
+        return Ok(false);
+    };
+    if entries.next().transpose()?.is_some() {
+        return Ok(false);
+    }
+    Ok(first.file_name() == tmp_name.as_str() && first.file_type()?.is_file())
+}
+
 fn parent_dir(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -917,7 +1004,9 @@ async fn finish_rejoin(
         }
     };
     let Some(at) = ready_at else {
-        if !data.is_dir() || (!preparing_exists && !is_empty_dir(&stage)?) {
+        if !data.is_dir()
+            || (!preparing_exists && !is_empty_dir(&stage)? && !has_only_preparing_tmp(&stage)?)
+        {
             return Err(format!(
                 "Missing replica recovery journal at {}; keeping all replica directories",
                 stage.display()
@@ -1032,6 +1121,10 @@ fn rollback_rejoin(
         )
         .into());
     }
+    // Always fsync the volume directory before deleting the replacement or
+    // retiring the rollback record, even when a previous run already moved
+    // the original back into place.
+    sync_directory(parent_dir(data))?;
     let stage = marker.parent().expect("marker is in staging directory");
     if replacement.try_exists()? {
         std::fs::remove_dir_all(replacement)?;
@@ -2553,5 +2646,125 @@ mod tests {
         assert_eq!(asides(&data).expect("archives").len(), MAX_ASIDE);
         assert!(!rejoin_stage(&data_dir).exists());
         assert!(!rocky_prism::enroll::joined_by_invitation(&data));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_configured_invitation_after_swap_renames_keeps_both_replicas() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        let data_dir = data.display().to_string();
+        let aside = aside_path(&data, 1800000000);
+
+        // Two real Rocky replicas: original at `aside`, verified replacement at `data`.
+        let original = PrismClient::open_or_create(aside.display().to_string(), None)
+            .await
+            .expect("original");
+        let original_node = original.node().await.expect("original node");
+        original.close().await.expect("close original");
+
+        let replacement = PrismClient::open_or_create(data_dir.clone(), None)
+            .await
+            .expect("replacement");
+        let replacement_node = replacement.node().await.expect("replacement node");
+        replacement.close().await.expect("close replacement");
+
+        // Swap journal after both swap renames: `ready` points to `aside`.
+        let stage = rejoin_stage(&data_dir);
+        std::fs::create_dir_all(&stage).expect("stage");
+        std::fs::write(stage.join(REJOIN_READY), "1800000000").expect("ready");
+
+        // Valid invitation whose issuer is unreachable.
+        let issuer_attach = rocky_tcp::Options::new(([127, 0, 0, 1], 0).into())
+            .start()
+            .await
+            .expect("issuer tcp");
+        let issuer = PrismClient::open_or_create(
+            dir.path().join("issuer").display().to_string(),
+            Some(Network::Borrowed(issuer_attach.transport())),
+        )
+        .await
+        .expect("issuer");
+        let dead_invitation = issuer.invite(Some("prism-worker-1")).await.expect("invite");
+        issuer.close().await.expect("close issuer");
+        issuer_attach.close().await;
+
+        let config = env(BTreeMap::from([(
+            "PRISM_WORKER_INVITATION",
+            dead_invitation,
+        )]));
+        let err = open_with_pod_0(
+            data_dir.clone(),
+            loopback().await,
+            Enrollment::Follower(Some(unreachable_pod_0().await)),
+            config,
+        )
+        .await
+        .err()
+        .expect("unreachable configured invitation must fail");
+        let _ = err;
+
+        // Both replicas and the swap journal must still be intact.
+        assert!(stage.join(REJOIN_READY).is_file());
+        let check_orig = PrismClient::open_or_create(aside.display().to_string(), None)
+            .await
+            .expect("original replica kept");
+        assert_eq!(check_orig.node().await.expect("orig node"), original_node);
+        check_orig.close().await.expect("close orig");
+
+        let check_repl = PrismClient::open_or_create(data_dir.clone(), None)
+            .await
+            .expect("replacement replica kept");
+        assert_eq!(
+            check_repl.node().await.expect("repl node"),
+            replacement_node
+        );
+        check_repl.close().await.expect("close repl");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resumed_rollback_with_original_already_in_place_retires_stage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        let data_dir = data.display().to_string();
+        replica(&data);
+        let stage = rejoin_stage(&data_dir);
+        let replacement = stage.join("replica");
+        std::fs::create_dir_all(&replacement).expect("replacement");
+        std::fs::write(stage.join(REJOIN_ROLLBACK), "1800000000").expect("rollback");
+
+        let resumed = finish_rejoin(&data_dir, loopback().await, true)
+            .await
+            .expect("resumed rollback succeeds");
+        assert!(resumed.is_none());
+        assert!(!stage.exists());
+        untouched(&data);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_crash_while_writing_preparing_tmp_discards_staging_and_opens_original() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        let data_dir = data.display().to_string();
+        let original = PrismClient::open_or_create(data_dir.clone(), None)
+            .await
+            .expect("original");
+        let original_node = original.node().await.expect("node");
+        original.close().await.expect("close");
+
+        let stage = rejoin_stage(&data_dir);
+        std::fs::create_dir_all(&stage).expect("stage");
+        std::fs::write(stage.join(format!("{REJOIN_PREPARING}.tmp")), b"1").expect("tmp");
+
+        let opened = open_with_pod_0(
+            data_dir.clone(),
+            loopback().await,
+            Enrollment::Follower(None),
+            |_| None,
+        )
+        .await
+        .expect("discards preparing.tmp and opens original");
+        assert_eq!(opened.node().await.expect("node"), original_node);
+        assert!(!stage.exists());
+        opened.close().await.expect("close");
     }
 }
