@@ -120,6 +120,7 @@ import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -127,7 +128,9 @@ import androidx.compose.ui.unit.dp
 import at.quickme.prism.assistant.MarkdownText
 import at.quickme.prism.assistant.core.A2ui
 import at.quickme.prism.assistant.core.Card
+import at.quickme.prism.assistant.core.Markdown
 import at.quickme.prism.assistant.core.PrismCatalog
+import at.quickme.prism.assistant.core.ThreadStatus
 import at.quickme.prism.assistant.core.Transcript
 import androidx.compose.runtime.collectAsState
 import at.quickme.prism.assistant.core.UiAction
@@ -150,10 +153,25 @@ import androidx.a2ui.compose.ui.catalog.A2uiBasicCatalogV1.Text as TextSpec
 import androidx.a2ui.compose.ui.catalog.A2uiBasicCatalogV1.TextField as TextFieldSpec
 import androidx.a2ui.model.catalog.A2uiFunctionCollection
 
+/**
+ * The catalog's components for [displayOnly] (status surfaces) or the full
+ * assistant catalog. Display-only filters against [ThreadStatus.DISPLAY_ONLY]
+ * so status validation and rendering share one list, and configures [TextUi]
+ * in display-only mode so Body text goes through [TextUi.body] as plain text.
+ */
+internal fun catalogComponents(displayOnly: Boolean): List<A2uiComponent> {
+    val all = listOf<A2uiComponent>(
+        TextUi(displayOnly = displayOnly), ImageUi, IconUi, VideoUi, AudioUi,
+        RowUi, ColumnUi, ListUi, CardUi, TabsUi, ModalUi,
+        DividerUi, ButtonUi, TextFieldUi, CheckBoxUi, ChoicePickerUi, SliderUi, DateTimeUi,
+    ) + statusComponents + PrismCatalog.cards.map(::CardComponent) + ToolResultComponent
+    return if (displayOnly) all.filter { it.name in ThreadStatus.DISPLAY_ONLY } else all
+}
+
 /** Prism's catalog for the renderer: the basic components and the cards ([context] formats dates and numbers). */
-fun prismCatalog(context: Context): A2uiCatalog {
+fun prismCatalog(context: Context, displayOnly: Boolean): A2uiCatalog {
     val basic = A2uiBasicCatalogV1(
-        text = TextUi, image = ImageUi, icon = IconUi, video = VideoUi, audioPlayer = AudioUi,
+        text = TextUi(displayOnly = displayOnly), image = ImageUi, icon = IconUi, video = VideoUi, audioPlayer = AudioUi,
         row = RowUi, column = ColumnUi, list = ListUi, card = CardUi, tabs = TabsUi, modal = ModalUi,
         divider = DividerUi, button = ButtonUi, textField = TextFieldUi, checkBox = CheckBoxUi,
         choicePicker = ChoicePickerUi, slider = SliderUi, dateTimeInput = DateTimeUi,
@@ -161,7 +179,7 @@ fun prismCatalog(context: Context): A2uiCatalog {
     )
     return A2uiCatalog(
         catalogId = PrismCatalog.ID,
-        components = basic.components + PrismCatalog.cards.map(::CardComponent) + ToolResultComponent,
+        components = catalogComponents(displayOnly),
         // Only functions that compute: openUrl would make the phone act from a surface the model wrote.
         functions = A2uiFunctionCollection(basic.toA2uiCatalog().functions.filter { it.definition.name in PrismCatalog.FUNCTIONS }),
     )
@@ -232,12 +250,20 @@ private object ToolResultComponent : A2uiComponent {
 
 // --- Layout ---
 
-/** A child by its reference, drawn when it resolved; [weighted] gives a Row's or Column's child its weight. */
+/**
+ * A child by its reference, drawn when it resolved; [weighted] gives a Row's
+ * or Column's child its weight. In a Row ([tiles]) a tile (a Metric) without
+ * a weight of its own takes an equal share.
+ */
 @Composable
-private fun A2uiComponentScope.Child(ref: A2uiComponentReference, modifier: Modifier = Modifier, weighted: (Modifier, Float) -> Modifier = { m, _ -> m }) {
+private fun A2uiComponentScope.Child(
+    ref: A2uiComponentReference, modifier: Modifier = Modifier, tiles: Boolean = false,
+    weighted: (Modifier, Float) -> Modifier = { m, _ -> m },
+) {
     val state = observeA2uiComponentState(ref)
     if (state is A2uiComponentState.Success) {
         val weight = state.component.properties[A2uiBasicCatalogV1.WeightProperty]?.toFloat()?.takeIf { it > 0f }
+            ?: 1f.takeIf { tiles && state.component.type in TILES }
         A2uiComponent(state.component, if (weight != null) weighted(modifier, weight) else modifier)
     }
 }
@@ -282,7 +308,7 @@ private object RowUi : RowSpec {
         ) {
             val row: RowScope = this
             children.forEach { ref ->
-                Child(ref, if (justify == RowSpec.Justify.Stretch) with(row) { Modifier.weight(1f) } else Modifier) { m, w -> with(row) { m.weight(w) } }
+                Child(ref, if (justify == RowSpec.Justify.Stretch) with(row) { Modifier.weight(1f) } else Modifier, tiles = true) { m, w -> with(row) { m.weight(w) } }
             }
         }
     }
@@ -386,7 +412,17 @@ private object DividerUi : DividerSpec {
 
 // --- Content ---
 
-private object TextUi : TextSpec {
+/** How [TextUi] renders Body text: plain text in display-only surfaces, Markdown in chats. */
+internal sealed interface BodyText {
+    data class Plain(val text: AnnotatedString) : BodyText
+    data class Markdown(val source: String) : BodyText
+}
+
+internal class TextUi(internal val displayOnly: Boolean) : TextSpec {
+    /** Resolves Body [text] for [TypedContent]; display-only strips Markdown and carries no link annotations. */
+    internal fun body(text: String): BodyText =
+        if (displayOnly) BodyText.Plain(AnnotatedString(Markdown.plain(text))) else BodyText.Markdown(text)
+
     @Composable
     override fun A2uiComponentScope.TypedContent(text: String, variant: TextSpec.Variant, accessibility: AccessibilityAttributes?, modifier: Modifier) {
         val t = MaterialTheme.typography
@@ -397,7 +433,10 @@ private object TextUi : TextSpec {
             return
         }
         when (variant) {
-            TextSpec.Variant.Body -> MarkdownText(text, modifier.a11y(accessibility))
+            TextSpec.Variant.Body -> when (val rendered = remember(text, displayOnly) { body(text) }) {
+                is BodyText.Plain -> Text(rendered.text, modifier.a11y(accessibility), style = t.bodyLarge, color = colors.onSurface)
+                is BodyText.Markdown -> MarkdownText(rendered.source, modifier.a11y(accessibility))
+            }
             TextSpec.Variant.Caption -> Text(text, modifier.a11y(accessibility), style = t.bodySmall, color = colors.onSurfaceVariant)
             else -> Text(
                 text, modifier.a11y(accessibility), color = colors.onSurface,

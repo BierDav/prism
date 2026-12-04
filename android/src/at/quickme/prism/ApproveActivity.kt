@@ -61,6 +61,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -96,6 +98,7 @@ class ApproveActivity : ComponentActivity() {
 
     private var id by mutableStateOf<String?>(null)
     private var notice by mutableStateOf<String?>(null)
+    private var leaveFront: (() -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -111,15 +114,7 @@ class ApproveActivity : ComponentActivity() {
                 if (approval == null) {
                     LaunchedEffect(Unit) { finish() }
                 } else {
-                    val localRoom by produceState<Outbound.LocalApprovalRoom?>(
-                        initialValue = null,
-                        key1 = approval.id,
-                        key2 = approval.details,
-                    ) {
-                        value = withContext(Dispatchers.IO) {
-                            OutboundMessages.localApprovalRoom(this@ApproveActivity, approval)
-                        }
-                    }
+                    val localRoom = rememberLocalApprovalRoom(approval)
                     ApproveScreen(
                         approval,
                         position = pending.indexOf(approval) + 1,
@@ -143,11 +138,13 @@ class ApproveActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        Approver.setInFront(this, true)
+        leaveFront?.invoke()
+        leaveFront = Approver.inFront(this)
     }
 
     override fun onPause() {
-        Approver.setInFront(this, false)
+        leaveFront?.invoke()
+        leaveFront = null
         super.onPause()
     }
 
@@ -193,15 +190,7 @@ fun ApproveScreen(
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
                 Header(a, position, count)
-                if (localRoom != null && localRoom.warning.isNotBlank()) {
-                    val tone = MaterialTheme.prism.critical
-                    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = tone.container) {
-                        Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(PrismIcons.Octagon, null, tint = tone.onContainer)
-                            Text(visible(localRoom.warning), color = tone.onContainer, style = MaterialTheme.typography.bodyMedium)
-                        }
-                    }
-                }
+                LocalRoomWarning(localRoom)
                 if (a.summary.isNotBlank()) {
                     Text(visible(a.summary), style = MaterialTheme.typography.bodyLarge)
                 }
@@ -260,9 +249,37 @@ private fun Label(text: String) {
         color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
+/**
+ * For a Matrix message approval, this phone's own record of the room it
+ * resolved (OutboundMessages.localApprovalRoom): its local name and any
+ * mismatch warning. Null until loaded, and for every other approval.
+ */
+@Composable
+internal fun rememberLocalApprovalRoom(a: Approval): Outbound.LocalApprovalRoom? {
+    val context = LocalContext.current
+    if (LocalInspectionMode.current) return null
+    val room by produceState<Outbound.LocalApprovalRoom?>(initialValue = null, key1 = a.id, key2 = a.details) {
+        value = withContext(Dispatchers.IO) { OutboundMessages.localApprovalRoom(context, a) }
+    }
+    return room
+}
+
+/** The warning when this phone didn't resolve the room a message approval names. */
+@Composable
+internal fun LocalRoomWarning(localRoom: Outbound.LocalApprovalRoom?) {
+    if (localRoom == null || localRoom.warning.isBlank()) return
+    val tone = MaterialTheme.prism.critical
+    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = tone.container) {
+        Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(PrismIcons.Octagon, null, tint = tone.onContainer)
+            Text(visible(localRoom.warning), color = tone.onContainer, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
 /** The facts to see before deciding, in order; code big enough to read at arm's length. */
 @Composable
-private fun Details(details: List<ApprovalDetail>, localRoom: Outbound.LocalApprovalRoom? = null) {
+internal fun Details(details: List<ApprovalDetail>, localRoom: Outbound.LocalApprovalRoom? = null) {
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         for (d in details) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

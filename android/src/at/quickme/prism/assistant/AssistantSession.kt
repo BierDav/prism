@@ -612,6 +612,7 @@ class AssistantSession(
         history = Harness.decodeEach(s.history)
         notes.clear()
         hold(old)
+        ThreadChats.sync(app, conversationId, agentId)
     }
 
     /**
@@ -646,6 +647,7 @@ class AssistantSession(
         storing?.cancel()
         turns.stop()
         ChatLabeler.forget(app, old)
+        ThreadChats.forget(app, old)
         transcript = Transcript()
         history = emptyList()
         notes.clear()
@@ -686,6 +688,8 @@ class AssistantSession(
         storing?.cancel()
         if (transcript.isEmpty) return
         val id = conversationId
+        // Its thread's notifications open this chat from now on.
+        agentId?.let { ThreadChats.note(app, id, it) }
         if (now) {
             ConversationStore.save(app, snapshot())
             return
