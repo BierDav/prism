@@ -234,8 +234,10 @@ fn message_row(r: &Row) -> OutboundMessageRow {
 fn may_follow(from: &str, to: &str) -> bool {
     matches!(
         (from, to),
-        (MESSAGE_RESOLVING, MESSAGE_AWAITING | MESSAGE_FAILED)
-            | (MESSAGE_AWAITING, MESSAGE_APPROVED | MESSAGE_DECLINED)
+        (
+            MESSAGE_RESOLVING,
+            MESSAGE_AWAITING | MESSAGE_APPROVED | MESSAGE_FAILED
+        ) | (MESSAGE_AWAITING, MESSAGE_APPROVED | MESSAGE_DECLINED)
             | (MESSAGE_APPROVED, MESSAGE_SENDING)
             | (MESSAGE_SENDING, MESSAGE_SENT | MESSAGE_FAILED)
     )
@@ -370,8 +372,12 @@ impl PrismClient {
             .await
             .map_err(storage_err)?;
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         while let Some(r) = rows.next().await.map_err(storage_err)? {
-            out.push(message_row(&r));
+            let row = message_row(&r);
+            if seen.insert(row.message_id.clone()) {
+                out.push(row);
+            }
         }
         Ok(out)
     }
@@ -437,14 +443,14 @@ impl PrismClient {
                     params![stale],
                 )
                 .await?;
-                let id = tx.next_id("outbound_messages").await?;
+                let row_id = tx.next_id("outbound_messages").await?;
                 tx.execute(
                     &format!(
                         "INSERT INTO outbound_messages (id, {MESSAGE_COLUMNS})
                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                     ),
                     params![
-                        id,
+                        row_id,
                         r.message_id,
                         r.machine,
                         r.thread_id,
@@ -501,7 +507,7 @@ impl PrismClient {
                 "message {message_id} is {live}, so it can't become {to}"
             )));
         }
-        let before = (row.state.clone(), row.updated_at);
+        let before_state = row.state.clone();
         change(&mut row)?;
         row.state = to.to_owned();
         row.updated_at = now;
@@ -513,7 +519,7 @@ impl PrismClient {
                     "UPDATE outbound_messages SET state = ?, room_id = ?, room_name = ?, account = ?,
                      resolved_by = ?, decided_by = ?, delivered_by = ?, claimed_at = ?, txn_id = ?,
                      event_id = ?, error = ?, updated_at = ?
-                     WHERE message_id = ? AND state = ? AND updated_at = ?",
+                     WHERE message_id = ? AND state = ?",
                     params![
                         r.state,
                         r.room_id,
@@ -528,30 +534,34 @@ impl PrismClient {
                         r.error,
                         r.updated_at,
                         r.message_id,
-                        before.0,
-                        before.1
+                        before_state,
                     ],
                 )
                 .await
             })
             .await
             .map_err(storage_err)?;
-        if changed != 1 {
+        if changed == 0 {
             return Err(PrismError::Conflict(format!(
-                "message {message_id} changed meanwhile ({changed} rows matched)"
+                "message {message_id} changed meanwhile (0 rows matched)"
             )));
         }
         Ok(row)
     }
 
-    /// Messages waiting for a phone to resolve their recipient, oldest
-    /// first, without expired ones.
+    /// Messages waiting for `device` to resolve their recipient, oldest
+    /// first, without expired ones. Only messages explicitly assigned to
+    /// `device` are returned (empty `resolved_by` is rejected fail-closed).
     pub async fn resolvable_outbound_messages(
         &self,
+        device: &str,
         now: i64,
     ) -> Result<Vec<OutboundMessageRow>, PrismError> {
-        self.outbound_messages_where("state = 'resolving' AND expires_at > ?", params![now])
-            .await
+        self.outbound_messages_where(
+            "state = 'resolving' AND resolved_by = ? AND expires_at > ?",
+            params![device.to_owned(), now],
+        )
+        .await
     }
 
     /// The phone `device` resolved the recipient to one room: `Ok((room_id,
@@ -571,17 +581,30 @@ impl PrismClient {
                         "a resolved message needs its room ID and the sending account".into(),
                     ));
                 }
-                self.move_outbound_message(message_id, MESSAGE_AWAITING, now, |r| {
+                self.move_outbound_message(message_id, MESSAGE_APPROVED, now, |r| {
+                    if !r.resolved_by.is_empty() && r.resolved_by != device {
+                        return Err(PrismError::Conflict(format!(
+                            "message {message_id} is assigned to {}, not {device}",
+                            r.resolved_by
+                        )));
+                    }
                     r.room_id = room_id;
                     r.room_name = room_name;
                     r.account = account;
                     r.resolved_by = device.to_owned();
+                    r.decided_by = device.to_owned();
                     Ok(())
                 })
                 .await
             }
             Err(why) => {
                 self.move_outbound_message(message_id, MESSAGE_FAILED, now, |r| {
+                    if !r.resolved_by.is_empty() && r.resolved_by != device {
+                        return Err(PrismError::Conflict(format!(
+                            "message {message_id} is assigned to {}, not {device}",
+                            r.resolved_by
+                        )));
+                    }
                     r.resolved_by = device.to_owned();
                     r.error = why;
                     Ok(())
@@ -589,40 +612,6 @@ impl PrismClient {
                 .await
             }
         }
-    }
-
-    /// Messages `device` resolved that wait for the owner's answer, without
-    /// expired ones: their approvals must be open.
-    pub async fn awaiting_outbound_messages(
-        &self,
-        device: &str,
-        now: i64,
-    ) -> Result<Vec<OutboundMessageRow>, PrismError> {
-        self.outbound_messages_where(
-            "state = 'awaiting_approval' AND resolved_by = ? AND expires_at > ?",
-            params![device.to_owned(), now],
-        )
-        .await
-    }
-
-    /// The owner's decision, from the device that signed it.
-    pub async fn decide_outbound_message(
-        &self,
-        message_id: &str,
-        approved: bool,
-        device: &str,
-        now: i64,
-    ) -> Result<OutboundMessageRow, PrismError> {
-        let to = if approved {
-            MESSAGE_APPROVED
-        } else {
-            MESSAGE_DECLINED
-        };
-        self.move_outbound_message(message_id, to, now, |r| {
-            r.decided_by = device.to_owned();
-            Ok(())
-        })
-        .await
     }
 
     /// Approved messages whose approval `device` signed, oldest first,

@@ -207,14 +207,14 @@ class WatchApproveActivity : ComponentActivity() {
                 }
                 // A message's room as the phone itself knows it (Outbound.localApprovalRoom).
                 val room = inbox.approvalRooms[approval.id]
-                item { Line(approval.title) }
-                room?.warning?.takeIf { it.isNotBlank() }?.let { item { Line("⚠ $it") } }
-                if (approval.source.isNotBlank()) item { Line(approval.source, small = true) }
-                if (approval.summary.isNotBlank()) item { Line(approval.summary, small = true) }
+                item { Line(at.quickme.prism.core.Text.visible(approval.title)) }
+                room?.warning?.takeIf { it.isNotBlank() }?.let { item { Line("⚠ " + at.quickme.prism.core.Text.visible(it)) } }
+                if (approval.source.isNotBlank()) item { Line(at.quickme.prism.core.Text.visible(approval.source), small = true) }
+                if (approval.summary.isNotBlank()) item { Line(at.quickme.prism.core.Text.visible(approval.summary), small = true) }
                 for (d in approval.details) {
-                    item { Line(d.label + ": " + d.value, small = true) }
+                    item { Line(d.label + ": " + at.quickme.prism.core.Text.visible(d.value, lines = d.lines), small = true) }
                     if (d.label == Outbound.ROOM_ID_LABEL && room != null) item {
-                        Line("On the phone: " + room.localName.ifBlank { "no room by that ID" }, small = true)
+                        Line("On the phone: " + at.quickme.prism.core.Text.visible(room.localName.ifBlank { "no room by that ID" }), small = true)
                     }
                 }
                 notice?.let { item { Line(it, small = true) } }

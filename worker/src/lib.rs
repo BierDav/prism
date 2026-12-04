@@ -30,6 +30,7 @@ pub mod leader;
 pub mod lease;
 pub mod machines;
 pub mod magic;
+pub mod mail_api;
 pub mod memories;
 pub mod mesh;
 pub mod metrics;

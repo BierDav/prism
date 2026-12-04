@@ -150,10 +150,10 @@ export const GENERATED_DOCS: DocEntry[] = [
   {
     "topic": "messages.send",
     "title": "prism.messages.send()",
-    "summary": "Asks to send a message as the owner over Matrix.",
+    "summary": "Sends a message as the owner over Matrix.",
     "signature": "prism.messages.send(input: SendMessageInput): Promise<OutboundMessage>",
     "source": "sdk",
-    "body": "Asks to send a message as the owner over Matrix. The phone resolves a room name, contact or room ID the same way as its assistant. The owner sees the resolved room, Matrix account and exact text before approving. The phone verifies that signed approval and sends with its Matrix session. A new request returns as `resolving`. Use `prism.messages.wait(id)` or `prism.messages.get(id)` to follow it. Requests expire after 24 hours.",
+    "body": "Sends a message as the owner over Matrix. The phone resolves a room name, contact or room ID the same way as its assistant and sends it with its Matrix session. A new request returns as `resolving`. Use `prism.messages.wait(id)` or `prism.messages.get(id)` to follow it.\n\nBefore sending a message on the owner's behalf, show the owner the exact recipient and text and get explicit consent through a T3 question (unless the owner already asked for that exact send in the conversation). Never send in bulk or to new recipients without asking.",
     "examples": [
       "const msg = await prism.messages.send({ to: \"Papa\", text: \"Landing at 18:40\" });\nconst done = await prism.messages.wait(msg.id);\nif (done.state !== \"sent\") console.log(`Not sent: ${done.state} ${done.error ?? \"\"}`);"
     ],
@@ -187,6 +187,66 @@ export const GENERATED_DOCS: DocEntry[] = [
     "related": [
       "types.OutboundMessage",
       "types.WaitOptions"
+    ]
+  },
+  {
+    "topic": "mail.search",
+    "title": "prism.mail.search()",
+    "summary": "Searches the owner's mail accounts read-only (nothing is marked read), newest first.",
+    "signature": "prism.mail.search(query: MailSearchQuery = {}): Promise<MailItem[]>",
+    "source": "sdk",
+    "body": "Searches the owner's mail accounts read-only (nothing is marked read), newest first. Uses the same arguments and result shape as the script runtime's `mail.search`.",
+    "examples": [
+      "const hits = await prism.mail.search({ from: \"github.com\", unseen: true, limit: 10 });"
+    ],
+    "related": [
+      "types.MailSearchQuery",
+      "types.MailItem"
+    ]
+  },
+  {
+    "topic": "mail.get",
+    "title": "prism.mail.get()",
+    "summary": "Inspects one email read-only by its `id` (Message-ID from `mail.search`), returning metadata headers (`From`, `To`, `Cc`, `Reply-To`, `In-Reply-To`, `References`, `List-Id`, …), plain/HTML body, and attachment metadata.",
+    "signature": "prism.mail.get(id: string, options: MailGetOptions = {}): Promise<MailMessage>",
+    "source": "sdk",
+    "body": "Inspects one email read-only by its `id` (Message-ID from `mail.search`), returning metadata headers (`From`, `To`, `Cc`, `Reply-To`, `In-Reply-To`, `References`, `List-Id`, …), plain/HTML body, and attachment metadata.",
+    "examples": [
+      "const msg = await prism.mail.get(hits[0].id, { account: hits[0].account });\nconsole.log(msg.headers, msg.attachments);"
+    ],
+    "related": [
+      "types.MailMessage",
+      "types.MailGetOptions"
+    ]
+  },
+  {
+    "topic": "mail.send",
+    "title": "prism.mail.send()",
+    "summary": "Sends an email from one of the owner's configured mail accounts, with optional `cc`, `bcc`, `html`, `inReplyTo`, `references` and base64 `attachments`.",
+    "signature": "prism.mail.send(input: SendMailInput): Promise<SentMail>",
+    "source": "sdk",
+    "body": "Sends an email from one of the owner's configured mail accounts, with optional `cc`, `bcc`, `html`, `inReplyTo`, `references` and base64 `attachments`.\n\nBefore sending an email on the owner's behalf, show the owner the exact recipients, subject, and text and get explicit consent through a T3 question (unless the owner already asked for that exact send in the conversation). Never send in bulk or to new recipients without asking.",
+    "examples": [
+      "await prism.mail.send({\n  to: \"alice@example.com\",\n  cc: [\"bob@example.com\"],\n  subject: \"Build report\",\n  text: \"Attached is the summary.\",\n  attachments: [{ filename: \"report.txt\", contentType: \"text/plain\", contentBase64: btoa(\"ok\") }],\n});"
+    ],
+    "related": [
+      "types.SendMailInput",
+      "types.SentMail"
+    ]
+  },
+  {
+    "topic": "mail.reply",
+    "title": "prism.mail.reply()",
+    "summary": "Replies to an existing email by its `messageId`, automatically populating `In-Reply-To`, `References`, `Re:` subject, and recipients (or all participants when `replyAll: true`).",
+    "signature": "prism.mail.reply(input: ReplyMailInput): Promise<SentMail>",
+    "source": "sdk",
+    "body": "Replies to an existing email by its `messageId`, automatically populating `In-Reply-To`, `References`, `Re:` subject, and recipients (or all participants when `replyAll: true`).\n\nBefore sending a reply on the owner's behalf, show the owner the exact recipients, subject, and text and get explicit consent through a T3 question (unless the owner already asked for that exact reply in the conversation). Never send in bulk or to new recipients without asking.",
+    "examples": [
+      "await prism.mail.reply({\n  messageId: hits[0].id,\n  text: \"Sounds good, thanks!\",\n  cc: [\"team@example.com\"],\n});"
+    ],
+    "related": [
+      "types.ReplyMailInput",
+      "types.SentMail"
     ]
   },
   {
@@ -332,6 +392,103 @@ export const GENERATED_DOCS: DocEntry[] = [
     "signature": "interface WaitOptions {\n  /** Give up after this long and return the message as it is (default 10 minutes). */\n  timeoutMs?: number;\n  /** How often to look (default 5 seconds). */\n  intervalMs?: number;\n}",
     "source": "sdk",
     "body": "Options of `prism.messages.wait`.",
+    "examples": [],
+    "related": []
+  },
+  {
+    "topic": "types.MailSearchQuery",
+    "title": "MailSearchQuery",
+    "summary": "Query parameters of `prism.mail.search`.",
+    "signature": "interface MailSearchQuery {\n  from?: string;\n  to?: string;\n  subject?: string;\n  /** ASCII text search over IMAP; full text over JMAP. */\n  text?: string;\n  /** Unix seconds, a `Date`, or an ISO-8601 date string (default: last 3 days). */\n  since?: number | string | Date;\n  unseen?: boolean;\n  /** Account label, email address, or ID (default: all enabled accounts). */\n  account?: string;\n  /** Maximum results, at most 50 (default 20). */\n  limit?: number;\n}",
+    "source": "sdk",
+    "body": "Query parameters of `prism.mail.search`.",
+    "examples": [],
+    "related": []
+  },
+  {
+    "topic": "types.MailItem",
+    "title": "MailItem",
+    "summary": "One email hit returned by `prism.mail.search`.",
+    "signature": "interface MailItem {\n  /** Stable Message-ID (or `<account>:<uid>` when a message has none). */\n  id: string;\n  account: string;\n  from: string;\n  to: string;\n  subject: string;\n  /** ISO-8601 UTC timestamp. */\n  date: string;\n  unseen: boolean;\n}",
+    "source": "sdk",
+    "body": "One email hit returned by `prism.mail.search`.",
+    "examples": [],
+    "related": []
+  },
+  {
+    "topic": "types.MailAttachmentMeta",
+    "title": "MailAttachmentMeta",
+    "summary": "Metadata of one attachment on an inspected email.",
+    "signature": "interface MailAttachmentMeta {\n  filename: string;\n  contentType: string;\n  size: number;\n}",
+    "source": "sdk",
+    "body": "Metadata of one attachment on an inspected email.",
+    "examples": [],
+    "related": []
+  },
+  {
+    "topic": "types.MailMessage",
+    "title": "MailMessage",
+    "summary": "Full email metadata, body, and attachment list returned by `prism.mail.get`.",
+    "signature": "interface MailMessage extends MailItem {\n  cc: string[];\n  replyTo?: string;\n  inReplyTo?: string;\n  references: string[];\n  /** Safe RFC 5322 metadata headers (From, To, Cc, Subject, Date, Message-ID, In-Reply-To, References, List-Id, …). */\n  headers: Record<string, string>;\n  text: string;\n  html?: string;\n  attachments: MailAttachmentMeta[];\n}",
+    "source": "sdk",
+    "body": "Full email metadata, body, and attachment list returned by `prism.mail.get`.",
+    "examples": [],
+    "related": [
+      "types.MailItem",
+      "types.MailAttachmentMeta"
+    ]
+  },
+  {
+    "topic": "types.MailGetOptions",
+    "title": "MailGetOptions",
+    "summary": "Options of `prism.mail.get`.",
+    "signature": "interface MailGetOptions {\n  /** Account label, email address, or ID to look in (default: search all enabled accounts). */\n  account?: string;\n}",
+    "source": "sdk",
+    "body": "Options of `prism.mail.get`.",
+    "examples": [],
+    "related": []
+  },
+  {
+    "topic": "types.MailAttachmentInput",
+    "title": "MailAttachmentInput",
+    "summary": "One attachment to send with `prism.mail.send` or `prism.mail.reply`.",
+    "signature": "interface MailAttachmentInput {\n  filename: string;\n  contentType?: string;\n  /** Base64-encoded file bytes. */\n  contentBase64: string;\n}",
+    "source": "sdk",
+    "body": "One attachment to send with `prism.mail.send` or `prism.mail.reply`.",
+    "examples": [],
+    "related": []
+  },
+  {
+    "topic": "types.SendMailInput",
+    "title": "SendMailInput",
+    "summary": "Input of `prism.mail.send`.",
+    "signature": "interface SendMailInput {\n  to: string | string[];\n  cc?: string | string[];\n  bcc?: string | string[];\n  subject: string;\n  /** Plain-text body (at least one of `text` or `html` is required). */\n  text?: string;\n  /** HTML body. */\n  html?: string;\n  /** Account label, email address, or ID (optional if only one is configured). */\n  account?: string;\n  /** Message-ID being replied to. */\n  inReplyTo?: string;\n  /** Thread References header chain. */\n  references?: string[];\n  attachments?: MailAttachmentInput[];\n  /** Makes a retry idempotent across pods; the SDK generates one automatically. */\n  requestId?: string;\n}",
+    "source": "sdk",
+    "body": "Input of `prism.mail.send`.",
+    "examples": [],
+    "related": [
+      "types.MailAttachmentInput"
+    ]
+  },
+  {
+    "topic": "types.ReplyMailInput",
+    "title": "ReplyMailInput",
+    "summary": "Input of `prism.mail.reply`.",
+    "signature": "interface ReplyMailInput {\n  /** The `id` (Message-ID) of the email to reply to. */\n  messageId: string;\n  /** Account label, email address, or ID (optional; inferred from the original message). */\n  account?: string;\n  /** Override recipients (defaults to the original message's `replyTo` or `from`). */\n  to?: string | string[];\n  /** Include original `to` and `cc` recipients (excluding the sending account) in `cc`. */\n  replyAll?: boolean;\n  cc?: string | string[];\n  bcc?: string | string[];\n  /** Override subject (defaults to `Re: <original subject>`). */\n  subject?: string;\n  text?: string;\n  html?: string;\n  attachments?: MailAttachmentInput[];\n  /** Makes a retry idempotent across pods; the SDK generates one automatically. */\n  requestId?: string;\n}",
+    "source": "sdk",
+    "body": "Input of `prism.mail.reply`.",
+    "examples": [],
+    "related": [
+      "types.MailAttachmentInput"
+    ]
+  },
+  {
+    "topic": "types.SentMail",
+    "title": "SentMail",
+    "summary": "Result of `prism.mail.send` and `prism.mail.reply`.",
+    "signature": "interface SentMail {\n  messageId: string;\n  account: string;\n  to: string[];\n  cc: string[];\n  subject: string;\n  inReplyTo?: string;\n}",
+    "source": "sdk",
+    "body": "Result of `prism.mail.send` and `prism.mail.reply`.",
     "examples": [],
     "related": []
   }

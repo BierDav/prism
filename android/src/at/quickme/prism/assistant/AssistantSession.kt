@@ -36,6 +36,8 @@ import at.quickme.prism.Settings
 import at.quickme.prism.T3Activity
 import at.quickme.prism.assistant.a2ui.SurfaceHost
 import at.quickme.prism.assistant.core.OwnerTap
+import at.quickme.prism.assistant.core.PrismScriptRunner
+import at.quickme.prism.assistant.core.PrismSdkAliases
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.UiAction
 import at.quickme.prism.assistant.core.UiActions
@@ -208,12 +210,18 @@ class AssistantSession(
         val mail = mailTools(app)
         val chat = matrixTools(m)
         val tools = if (turn.background) {
-            phone.filterNot { it.name == Tools.SCREENSHOT } + homeTools(app) { context } + chat + mail + t3Tools(app) + webTools(app) +
-                waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app) + browserTools(app) { context } +
+            val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + homeTools(app) { context } + chat + mail + t3Tools(app) + webTools(app) +
+                waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app)
+            listOf(prismRunTool(delegates)) +
+                browserTools(app) { context } +
                 uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         } else {
-            (phone + mail + chat).filter { it.name in readOnlyTools || it.name == Tools.SCREENSHOT && turnCapture != ScreenCapture.None } +
-                webTools(app) + escalationTool(turn)
+            val delegates = (phone + mail + chat).filter { it.name in readOnlyTools } + webTools(app)
+            listOfNotNull(
+                prismRunTool(delegates),
+                phone.firstOrNull { it.name == Tools.SCREENSHOT && turnCapture != ScreenCapture.None },
+                escalationTool(turn),
+            )
         }
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
@@ -234,6 +242,9 @@ class AssistantSession(
             prepareImage = ::scaleImage,
         )
     }
+
+    private fun prismRunTool(delegates: List<AssistantTool>): AssistantTool =
+        buildPrismRunTool(delegates)
 
     private fun escalationTool(turn: Turns.Turn) = object : AssistantTool(
         Tools.ESCALATE_T3,
@@ -910,5 +921,75 @@ internal class AssistantMemory(context: Context) {
         const val LAST_TITLE = "harness_last_title"
         /** As the overlay's own (AssistMemory): a minute. */
         const val RESUME_MS = 60 * 1000L
+    }
+}
+
+/**
+ * Allowlist of `prism_run` delegates that only return text (never a transcript
+ * card, image, or UI change). Every other delegate is conservatively treated as
+ * a card/image/UI producer so batches with >1 producer are refused up front
+ * before any side effect runs.
+ */
+internal val PRISM_RUN_TEXT_ONLY_TOOLS = setOf(
+    Tools.MAIL_ACCOUNTS,
+    Tools.MAIL_LIST,
+    Tools.MAIL_READ,
+    Tools.CALL_HISTORY,
+    Tools.LIST_SUBSCRIPTIONS,
+    Tools.TEST_SUBSCRIPTION,
+    Tools.T3_PROJECTS,
+    Tools.T3_PROFILES,
+    Tools.WEB_SEARCH,
+    Tools.WEB_FETCH,
+    Tools.WAIT_FOR,
+    Tools.LIST_WAITS,
+    Tools.CANCEL_WAIT,
+    Tools.MOODLE_UPCOMING,
+    Tools.MOODLE_COURSES,
+    Tools.MOODLE_COURSE_CONTENTS,
+    Tools.MOODLE_GRADES,
+    Tools.MOODLE_CALL,
+)
+
+internal fun isPrismRunProducer(callName: String): Boolean =
+    PrismSdkAliases.resolveToolName(callName) !in PRISM_RUN_TEXT_ONLY_TOOLS
+
+internal fun buildPrismRunTool(delegates: List<AssistantTool>): AssistantTool {
+    val byName = delegates.associateBy { it.name }
+    val catalog = delegates.joinToString("\n") { tool ->
+        val sdkName = PrismSdkAliases.toolToSdk[tool.name] ?: tool.name
+        val params = (tool.required.map { "${it.name}*" } + tool.optional.map { it.name }).joinToString(", ")
+        "- $sdkName($params): ${tool.description}"
+    }
+    return object : AssistantTool(
+        Tools.PRISM_RUN,
+        "Run one or more Prism SDK calls in a single turn. Pass a JSON array of {\"call\": \"namespace.method\", \"args\": {...}} objects (at most ${PrismScriptRunner.MAX_STEPS} steps). Batch independent or sequential lookups together to minimize tool calls.\nAvailable calls:\n$catalog",
+        required = listOf(stringParam("calls", "JSON array of {\"call\": \"...\", \"args\": {...}} steps")),
+    ) {
+        override suspend fun run(args: Args): ToolOutput {
+            val steps = PrismScriptRunner.parse(args.string("calls"))
+            val producerSteps = steps.count { step -> isPrismRunProducer(step.call) }
+            if (producerSteps > 1) {
+                throw at.quickme.prism.assistant.core.ToolArgumentException(
+                    "prism_run: at most one step per batch may produce a card, image, or UI change (found $producerSteps); split them into separate calls"
+                )
+            }
+            var card: at.quickme.prism.assistant.core.Card? = null
+            var image: AssistAttachment? = null
+            var ui: at.quickme.prism.assistant.core.UiChange? = null
+            val results = PrismScriptRunner.run(steps) { toolName, stepArgs ->
+                val target = byName[toolName]
+                    ?: throw at.quickme.prism.assistant.core.ToolArgumentException("Unknown or unavailable call: $toolName")
+                val out = target.run(Args(stepArgs))
+                if (out.card != null && card == null) card = out.card
+                if (out.image != null && image == null) image = out.image
+                if (out.ui != null && ui == null) ui = out.ui
+                out.text
+            }
+            val formatted = PrismScriptRunner.format(results)
+            val anyFailed = results.any { !it.ok }
+            val text = if (anyFailed) "ERROR: batch stopped after step failure\n$formatted" else formatted
+            return ToolOutput(text, card = card, image = image, ui = ui)
+        }
     }
 }

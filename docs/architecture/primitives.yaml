@@ -31,6 +31,7 @@ primitives:
       - docs/pixel-buds.md
     adrs:
       - docs/decisions/0002-inbox-and-garden.md
+      - docs/decisions/0003-koog-prism-sdk.md
 
   - id: macos-app
     group: clients
@@ -80,18 +81,21 @@ primitives:
   - id: prism-sdk
     group: runtime
     name: Prism SDK (@prism/sdk)
-    summary: Scripting-first TypeScript SDK on Bun with credential proxy fetch, on-demand docs discovery, shared memory, a thread's status surface, and owner-approved messages.
+    summary: Scripting-first TypeScript SDK on Bun with credential proxy fetch, on-demand docs discovery, shared memory, email search/inspect/send/reply, a thread's status surface, and outbound Matrix messages.
     code:
       - sdk/
       - worker/src/agent_status.rs
+      - worker/src/mail_api.rs
       - rocky-prism/src/agent_status.rs
       - rocky-prism-ffi/src/api.rs
       - android/src/at/quickme/prism/assistant/OutboundMessages.kt
+      - android/src/at/quickme/prism/assistant/core/PrismScriptTool.kt
     docs:
       - docs/prism-sdk.md
       - docs/proposals/agent-platform.md
     adrs:
       - docs/decisions/0001-vendor-agnostic-platform.md
+      - docs/decisions/0003-koog-prism-sdk.md
 
   - id: run-records
     group: runtime

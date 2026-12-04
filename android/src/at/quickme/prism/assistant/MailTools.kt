@@ -110,6 +110,9 @@ internal fun mailTools(app: Context): List<AssistantTool> {
             optional = listOf(
                 stringParam("account", "Account label or email address (optional if only one is configured)"),
                 stringParam("query", "Optional search text (matches subject, sender, or body)"),
+                stringParam("from", "Optional sender filter (SDK-compatible alias for query)"),
+                stringParam("subject", "Optional subject filter (SDK-compatible alias for query)"),
+                stringParam("text", "Optional body text filter (SDK-compatible alias for query)"),
                 intParam("limit", "How many emails to list (default 10, max 25)"),
             ),
         ) {
@@ -119,9 +122,14 @@ internal fun mailTools(app: Context): List<AssistantTool> {
                     throw ToolArgumentException("${account.displayName} doesn't have an IMAP server configured for reading.")
                 }
                 val limit = (args.optInt("limit") ?: 10).coerceIn(1, 25)
-                val query = args.optString("query")?.trim()?.takeIf { it.isNotEmpty() }
+                val query = args.optString("query")?.trim()?.ifEmpty { null }
+                val from = args.optString("from")?.trim()?.ifEmpty { null }
+                val subject = args.optString("subject")?.trim()?.ifEmpty { null }
+                val text = args.optString("text")?.trim()?.ifEmpty { null }
                 val login = mailLogin(app, account)
-                val items = withContext(Dispatchers.IO) { ImapReader.list(account, login, query, limit) }
+                val items = withContext(Dispatchers.IO) {
+                    ImapReader.list(account, login, query, from, subject, text, limit)
+                }
                 if (items.isEmpty()) return ToolOutput("No matching emails in ${account.displayName}.")
                 return ToolOutput(
                     "${account.displayName} (${account.email}), newest first:\n" + items.joinToString("\n") {
@@ -153,9 +161,10 @@ internal fun mailTools(app: Context): List<AssistantTool> {
             required = listOf(
                 stringParam("to", "Recipient email address"),
                 stringParam("subject", "Email subject"),
-                stringParam("body", "Plain-text email body"),
             ),
             optional = listOf(
+                stringParam("body", "Plain-text email body (alias: text)"),
+                stringParam("text", "Plain-text email body (SDK-compatible alias for body)"),
                 stringParam("account", "Account label or email address to send from (optional if only one is configured)"),
             ),
         ) {
@@ -163,7 +172,9 @@ internal fun mailTools(app: Context): List<AssistantTool> {
                 val account = pickAccount(args.optString("account"))
                 val to = args.string("to")
                 val subject = args.string("subject")
-                val body = args.string("body")
+                val body = args.optString("body")?.takeIf { it.isNotBlank() }
+                    ?: args.optString("text")?.takeIf { it.isNotBlank() }
+                    ?: throw ToolArgumentException("mail.send requires `body` or `text`.")
                 sendMail(app, account, to, subject, body)
                 return ToolOutput("Sent email from ${account.email} to $to (Subject: $subject).")
             }
@@ -224,14 +235,34 @@ internal data class ImapSummary(val uid: Int, val from: String, val subject: Str
 internal object ImapReader {
     private const val TIMEOUT_MS = 15_000
 
-    fun list(account: MailAccount, login: MailLogin, query: String?, limit: Int): List<ImapSummary> = connect(account, login) { conn ->
-        conn.cmd("SELECT INBOX")
-        val searchCmd = if (query != null) {
-            val q = quote(query)
-            "UID SEARCH OR OR SUBJECT $q FROM $q TEXT $q"
-        } else {
-            "UID SEARCH ALL"
+    internal fun buildSearchCommand(
+        query: String? = null,
+        from: String? = null,
+        subject: String? = null,
+        text: String? = null,
+    ): String {
+        val clauses = mutableListOf<String>()
+        from?.trim()?.takeIf { it.isNotEmpty() }?.let { clauses += "FROM ${quote(it)}" }
+        subject?.trim()?.takeIf { it.isNotEmpty() }?.let { clauses += "SUBJECT ${quote(it)}" }
+        text?.trim()?.takeIf { it.isNotEmpty() }?.let { clauses += "TEXT ${quote(it)}" }
+        query?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            val q = quote(it)
+            clauses += "OR OR SUBJECT $q FROM $q TEXT $q"
         }
+        return if (clauses.isEmpty()) "UID SEARCH ALL" else "UID SEARCH ${clauses.joinToString(" ")}"
+    }
+
+    fun list(
+        account: MailAccount,
+        login: MailLogin,
+        query: String?,
+        from: String? = null,
+        subject: String? = null,
+        text: String? = null,
+        limit: Int,
+    ): List<ImapSummary> = connect(account, login) { conn ->
+        conn.cmd("SELECT INBOX")
+        val searchCmd = buildSearchCommand(query = query, from = from, subject = subject, text = text)
         val searchLines = conn.cmd(searchCmd)
         val uids = searchLines
             .filter { it.startsWith("* SEARCH") }

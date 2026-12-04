@@ -337,6 +337,22 @@ pub fn api_routes(state: AppState) -> Router {
             get(crate::agent_status::get_message),
         )
         .route(
+            "/v1/mail/search",
+            Permission::MailRead,
+            get(crate::mail_api::search_mail),
+        )
+        .route(
+            "/v1/mail/messages/{id}",
+            Permission::MailRead,
+            get(crate::mail_api::get_mail_message),
+        )
+        .route(
+            "/v1/mail/send",
+            Permission::MailWrite,
+            post(crate::mail_api::send_mail)
+                .layer(DefaultBodyLimit::max(crate::mail_api::MAX_SEND_BODY_BYTES)),
+        )
+        .route(
             "/v1/automations",
             Permission::DevHost,
             get(crate::automations::list_automations).put(crate::automations::upsert_automation),

@@ -29,6 +29,8 @@ pub(crate) enum SurfacePermission {
     ProxyFetch,
     MemoryRead,
     MemoryWrite,
+    MailRead,
+    MailWrite,
     ClusterAlerts,
     TelemetryWrite,
     /// Staging an image for an agent's thread (`agent_attachments.rs`): a
@@ -80,9 +82,10 @@ pub(crate) fn authorize(
         .map(str::trim);
     match permission {
         Permission::None => Ok(Grant::Allowed),
-        Permission::Machine | Permission::DevHost => {
+        Permission::Machine | Permission::DevHost | Permission::MailWrite => {
             let name = machine_bearer(state, key, bearer)?;
-            if permission == Permission::DevHost && !state.cfg.publish.machines.contains_key(&name)
+            if matches!(permission, Permission::DevHost | Permission::MailWrite)
+                && !state.cfg.publish.machines.contains_key(&name)
             {
                 return Err(error(
                     StatusCode::FORBIDDEN,
@@ -124,7 +127,7 @@ pub(crate) fn authorize(
                 "unauthorized",
             ))
         }
-        Permission::MemoryRead | Permission::MemoryWrite => {
+        Permission::MemoryRead | Permission::MemoryWrite | Permission::MailRead => {
             if let Some(id) = key
                 .zip(bearer)
                 .and_then(|(key, token)| verify_automation_token(key, token))
