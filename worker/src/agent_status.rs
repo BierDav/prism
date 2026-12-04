@@ -18,10 +18,8 @@
 //!   it got.
 
 use crate::admin::error;
-use crate::approvals::{ApprovalDetail, ApprovalOption, ApprovalThread, ApprovalView};
 use crate::authorize::MachineIdentity;
 use crate::http::AppState;
-use crate::push::Pusher;
 use axum::{
     Extension, Json,
     body::Bytes,
@@ -31,9 +29,9 @@ use axum::{
 };
 use rocky_prism::{
     AGENT_STATUS_MAX_BYTES, AGENT_STATUS_MIN_INTERVAL_SECS, AGENT_STATUS_THREAD_MAX,
-    AgentStatusRow, ApprovalRow, MESSAGE_APPROVAL_SECS, MESSAGE_NETWORKS, MESSAGE_TEXT_MAX_CHARS,
-    MESSAGE_TO_MAX_CHARS, MessageCreated, Notification, OutboundMessageRow, PrismClient,
-    PrismError, StatusWrite, sha256_hex, truncate,
+    AgentStatusRow, MESSAGE_APPROVAL_SECS, MESSAGE_NETWORKS, MESSAGE_TEXT_MAX_CHARS,
+    MESSAGE_TO_MAX_CHARS, MessageCreated, Notification, OutboundMessageRow, PrismError, StatusWrite,
+    sha256_hex, truncate,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -45,8 +43,9 @@ pub const SDK_PROMPT_NOTE: &str = "The owner follows you on their phone. If `@pr
 (`import { prism } from \"@prism/sdk\"` in a Bun script), check what this Prism version supports first: \
 if `prism.docs.get(\"status.set\")` succeeds, call `prism.status.set(surface)` with an A2UI surface \
 (progress, metrics, a checklist, text) when you start, and again whenever your task or progress changes; \
-if `prism.docs.get(\"messages.send\")` succeeds, `prism.messages.send({ to, text })` asks to send a Matrix message as the owner once they approve it. \
-Use `prism.docs.search(\"status\")` and `prism.docs.search(\"messages\")` for examples.";
+if `prism.docs.get(\"messages.send\")` or `prism.docs.get(\"mail.send\")` succeeds, you can send Matrix messages (`prism.messages.send`) and emails (`prism.mail.send`) as the owner — \
+before sending an email or Matrix message on the owner's behalf, ask the owner with a T3 question showing recipients and text, unless the owner asked for that exact send. \
+Use `prism.docs.search(\"status\")`, `prism.docs.search(\"messages\")`, and `prism.docs.search(\"mail\")` for examples.";
 
 /// Prism's A2UI catalog (android/…/assistant/core/PrismCatalog.kt).
 pub const PRISM_CATALOG_ID: &str = "https://prism.quickme.at/a2ui/catalog/v1";
@@ -972,11 +971,6 @@ pub(crate) async fn delete_status(
 
 // --- Outbound messages -------------------------------------------------------
 
-/// The approval that asks the owner about message `id`.
-pub const MESSAGE_APPROVAL_PREFIX: &str = "message:";
-/// Whose approvals these are (`approvals.machine`): never a T3 machine, so
-/// T3's approval scans leave them alone.
-const MESSAGE_APPROVAL_MACHINE_PREFIX: &str = "sdk:";
 /// The push that wakes the phone to resolve a new message's recipient.
 pub(crate) const MESSAGE_PENDING_PUSH: &str = "outbound.pending";
 
@@ -1020,87 +1014,6 @@ pub fn message_json(m: &OutboundMessageRow, now: i64) -> Value {
         }
     }
     v
-}
-
-/// What the owner sees and signs for the resolved message `m`: the one
-/// room ID it goes to (never an untrusted display name from the replica),
-/// the account that sends it, the exact text and the deadline. The phone
-/// sends only what an answer it signed over exactly this view allows
-/// (rocky-prism-ffi, `claim`) and only to a joined room it locally resolved.
-pub fn message_approval(m: &OutboundMessageRow) -> ApprovalView {
-    let network = if m.network == "matrix" {
-        "Matrix"
-    } else {
-        m.network.as_str()
-    };
-    let asked_by = if m.thread_title.is_empty() {
-        format!("An agent on {}", m.machine)
-    } else {
-        format!("{} on {}", m.thread_title, m.machine)
-    };
-    let detail = |label: &str, value: &str, code: bool| ApprovalDetail {
-        label: label.into(),
-        value: value.into(),
-        code,
-    };
-    ApprovalView {
-        id: m.approval_id.clone(),
-        title: truncate(&format!("Send a {network} message to {}", m.room_id), 200),
-        source: format!("An agent on {}", m.machine),
-        requested_at: m.created_at,
-        expires_at: m.expires_at,
-        summary: truncate(&m.text, 300),
-        details: vec![
-            detail("Room ID", &m.room_id, true),
-            detail("From", &m.account, true),
-            detail("Message", &m.text, false),
-            detail("Asked for", &m.recipient, false),
-            detail("Asked by", &asked_by, false),
-            detail("Phone", &m.resolved_by, false),
-        ],
-        thread: (!m.thread_id.is_empty() && !m.environment_id.is_empty()).then(|| ApprovalThread {
-            environment_id: m.environment_id.clone(),
-            thread_id: m.thread_id.clone(),
-            title: (!m.thread_title.is_empty()).then(|| m.thread_title.clone()),
-        }),
-        options: vec![
-            ApprovalOption {
-                decision: "accept".into(),
-                label: "Send".into(),
-                warning: String::new(),
-            },
-            ApprovalOption {
-                decision: "decline".into(),
-                label: "Don't send".into(),
-                warning: String::new(),
-            },
-        ],
-        decision: "accept".into(),
-    }
-}
-
-/// Opens (or keeps open) the owner's approval of the resolved message `m`;
-/// idempotent, so a phone that stopped between resolving and opening it
-/// opens it on its next pass.
-pub async fn open_message_approval(
-    client: &PrismClient,
-    m: &OutboundMessageRow,
-    now: i64,
-) -> Result<bool, PrismError> {
-    let view = message_approval(m);
-    let payload = serde_json::to_string(&view).map_err(|e| PrismError::Storage(e.to_string()))?;
-    client
-        .upsert_open_approval(&ApprovalRow {
-            approval_id: m.approval_id.clone(),
-            machine: format!("{MESSAGE_APPROVAL_MACHINE_PREFIX}{}", m.machine),
-            thread_id: m.thread_id.clone(),
-            request_id: m.message_id.clone(),
-            payload,
-            state: "open".into(),
-            created_at: now,
-            updated_at: now,
-        })
-        .await
 }
 
 pub(crate) async fn post_message(
@@ -1181,6 +1094,26 @@ pub(crate) async fn post_message(
         format!("{machine}\0{request_id}")
     };
     let message_id = format!("msg-{}", &sha256_hex(&seed)[..24]);
+    // Pick one designated sender phone deterministically so two phones never
+    // race to resolve and send the same message. Fail closed if no delivery
+    // device is configured instead of leaving `resolved_by` empty.
+    let sender_device = match state.client.get_setting("outbound.sender_device").await {
+        Ok(Some(v)) if !v.trim().is_empty() => v.trim().to_owned(),
+        _ => {
+            let mut devices: Vec<&String> = state.cfg.devices.keys().collect();
+            devices.sort();
+            match devices.first() {
+                Some(d) => (*d).clone(),
+                None => {
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "No phone is configured to deliver Matrix messages.",
+                        "unavailable",
+                    );
+                }
+            }
+        }
+    };
     let row = OutboundMessageRow {
         message_id: message_id.clone(),
         machine: machine.clone(),
@@ -1190,7 +1123,8 @@ pub(crate) async fn post_message(
         network,
         recipient: to.to_owned(),
         text: text.to_owned(),
-        approval_id: format!("{MESSAGE_APPROVAL_PREFIX}{message_id}"),
+        approval_id: String::new(),
+        resolved_by: sender_device,
         created_at: now,
         updated_at: now,
         expires_at: now + MESSAGE_APPROVAL_SECS,
@@ -1235,75 +1169,6 @@ pub(crate) async fn get_message(
         }
         Ok(_) => error(StatusCode::NOT_FOUND, "No such message.", "not_found"),
         Err(e) => storage(e),
-    }
-}
-
-async fn close_message_approval(
-    client: &PrismClient,
-    pusher: &Pusher,
-    id: &str,
-    how: &str,
-    now: i64,
-) -> Result<(), String> {
-    client
-        .close_approval(id, how, now)
-        .await
-        .map_err(|e| e.to_string())?;
-    let n = Notification {
-        kind: "approval.closed".into(),
-        key: format!("approval.closed:{id}"),
-        time: now,
-        title: "Approval closed".into(),
-        ..Notification::default()
-    };
-    let _ = pusher.deliver(client, &[n], now).await;
-    Ok(())
-}
-
-/// The owner answered the approval of an outbound message (`stored`, an
-/// open `message:` approval), with `decision` signed by `device` when it
-/// accepts (crate::approvals checked it against the stored view): the
-/// message is approved for that device to send, or declined. The approval
-/// closes only once the message moved; a storage failure leaves it open to
-/// answer again, and an approval that no longer matches its message (or a
-/// message that moved on) closes unanswered.
-pub(crate) async fn answer_message_approval(
-    client: &PrismClient,
-    pusher: &Pusher,
-    stored: &ApprovalRow,
-    decision: &str,
-    device: &str,
-    now: i64,
-) -> Result<(), String> {
-    let message = match client.get_outbound_message(&stored.request_id).await {
-        Ok(m) => m,
-        Err(e) => return Err(e.to_string()),
-    };
-    let matches = message.as_ref().is_some_and(|m| {
-        serde_json::to_string(&message_approval(m)).ok().as_deref() == Some(stored.payload.as_str())
-    });
-    if !matches {
-        close_message_approval(client, pusher, &stored.approval_id, "closed", now).await?;
-        return Err("This approval doesn't match its message any more.".into());
-    }
-    let approved = decision == "accept";
-    if approved && message.is_some_and(|m| m.resolved_by != device) {
-        return Err("Approve this message on the phone that resolved its recipient.".into());
-    }
-    match client
-        .decide_outbound_message(&stored.request_id, approved, device, now)
-        .await
-    {
-        Ok(_) => close_message_approval(client, pusher, &stored.approval_id, "answered", now).await,
-        Err(PrismError::Conflict(m)) => {
-            close_message_approval(client, pusher, &stored.approval_id, "closed", now).await?;
-            Err(m)
-        }
-        Err(PrismError::NotFound) => {
-            close_message_approval(client, pusher, &stored.approval_id, "closed", now).await?;
-            Err("The message is gone.".into())
-        }
-        Err(e) => Err(format!("Recording the answer failed ({e}); answer again.")),
     }
 }
 

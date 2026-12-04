@@ -44,7 +44,7 @@ data class Approval(
 data class ApprovalOption(val decision: String, val label: String, val warning: String = "")
 
 @Serializable
-data class ApprovalDetail(val label: String, val value: String, val code: Boolean = false)
+data class ApprovalDetail(val label: String, val value: String, val code: Boolean = false, val lines: Boolean = false)
 
 @Serializable
 data class ThreadLink(val environmentId: String, val threadId: String, val title: String? = null) {

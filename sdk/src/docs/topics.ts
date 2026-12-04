@@ -11,11 +11,11 @@ export const CONCEPT_DOCS: DocEntry[] = [
     source: "sdk",
     body: [
       'Import the ready client with `import { prism } from "@prism/sdk"` and run scripts with Bun.',
-      "Use `prism.fetch` for credentialed requests, `prism.docs` for API documentation, `prism.memory` for shared cross-agent memory, `prism.status` to show the owner what your thread is doing, and `prism.messages` to send a message as the owner once they approve it.",
+      "Use `prism.fetch` for credentialed requests, `prism.docs` for API documentation, `prism.memory` for shared cross-agent memory, `prism.mail` for searching, inspecting, sending and replying to email, `prism.status` to show the owner what your thread is doing, and `prism.messages` to send a message as the owner over Matrix.",
       "Load docs progressively: `prism.docs.search(query)` returns short hits; `prism.docs.get(topic)` loads one topic with its signature, examples and related topics.",
     ].join("\n\n"),
     examples: ['import { prism } from "@prism/sdk";\nconst hits = await prism.docs.search("shared memory", { scope: "sdk" });'],
-    related: ["config", "errors", "fetch", "docs.search", "memory.search", "status", "messages"],
+    related: ["config", "errors", "fetch", "docs.search", "memory.search", "mail", "status", "messages"],
   },
   {
     topic: "config",
@@ -64,17 +64,33 @@ export const CONCEPT_DOCS: DocEntry[] = [
   {
     topic: "messages",
     title: "Sending messages as the owner",
-    summary: "Ask to send a Matrix message as the owner; it goes out only after the owner approves it on their phone.",
+    summary: "Send a Matrix message as the owner through the owner's phone.",
     source: "sdk",
     body: [
-      "`prism.messages.send({ to, text })` asks to send a message as the owner over Matrix, the owner's chat network (it bridges WhatsApp, Signal, SMS and more). The owner's Matrix session and its end-to-end keys live only on their phone, so the phone sends it.",
+      "`prism.messages.send({ to, text })` sends a message as the owner over Matrix, the owner's chat network (it bridges WhatsApp, Signal, SMS and more). The owner's Matrix session and its end-to-end keys live only on their phone, so the phone resolves `to` and sends it.",
+      "Before sending a message on the owner's behalf, show the owner the exact recipient and text and get explicit consent through a T3 question (unless the owner already asked for that exact send in the conversation). Never send in bulk or to new recipients without asking.",
       "The phone resolves `to` like its assistant does, using a Matrix room ID, room name or a contact's chat. Several matches or none fail the message with the reason in `error`. You can try again with a room ID or a more exact name.",
-      "The phone shows the resolved room, sending account and exact text. Approving signs those details with the phone's device key. Prism verifies that signature before the same phone can send. Requests expire after 24 hours.",
-      "A new message starts in `resolving`, then moves to `awaiting_approval`, `approved`, and `sending` on the way to `sent`. Other outcomes are `failed`, `declined`, and `expired`. `prism.messages.wait(id)` waits for the outcome. `prism.messages.get(id)` reads it. Only the dev host that asked can read a message.",
+      "A new message starts in `resolving`, then moves to `approved` and `sending` on the way to `sent`. Other outcomes are `failed` and `expired`. `prism.messages.wait(id)` waits for the outcome. `prism.messages.get(id)` reads it. Only the dev host that asked can read a message.",
     ].join("\n\n"),
     examples: [
       'import { prism } from "@prism/sdk";\nconst msg = await prism.messages.send({ to: "Anna", text: "The build is green, merging now." });\nconst done = await prism.messages.wait(msg.id);\nconsole.log(done.state, done.error ?? "");',
     ],
     related: ["messages.send", "messages.wait", "messages.get", "types.OutboundMessage", "types.SendMessageInput"],
+  },
+  {
+    topic: "mail",
+    title: "Searching, inspecting and sending email",
+    summary: "Read-only mail search and metadata inspection, plus sending and replying with CC and attachments.",
+    source: "sdk",
+    body: [
+      "`prism.mail.search(query)` searches the owner's configured mail accounts (IMAP EXAMINE/BODY.PEEK or JMAP) read-only, newest first, returning the same `[{id, account, from, to, subject, date, unseen}]` shape as the subscription script runtime.",
+      "`prism.mail.get(id, { account })` inspects one email read-only, returning safe metadata headers (`From`, `To`, `Cc`, `Reply-To`, `In-Reply-To`, `References`, `List-Id`, …), plain/HTML body, and attachment metadata.",
+      "`prism.mail.send(input)` sends an email with `to`, optional `cc`/`bcc`, `subject`, `text`/`html`, `inReplyTo`/`references`, and base64 `attachments`. `prism.mail.reply(input)` loads the original message, sets `In-Reply-To`, `References`, `Re:` subject, and recipients (supporting `replyAll: true`), and sends the reply.",
+      "Before sending an email or reply on the owner's behalf, show the owner the exact recipients, subject, and text and get explicit consent through a T3 question (unless the owner already asked for that exact send in the conversation). Never send in bulk or to new recipients without asking.",
+    ].join("\n\n"),
+    examples: [
+      'import { prism } from "@prism/sdk";\nconst hits = await prism.mail.search({ unseen: true, limit: 5 });\nconst msg = await prism.mail.get(hits[0].id, { account: hits[0].account });\nawait prism.mail.reply({ messageId: msg.id, text: "Received, thanks!" });',
+    ],
+    related: ["mail.search", "mail.get", "mail.send", "mail.reply", "types.MailSearchQuery", "types.MailItem", "types.MailMessage", "types.SendMailInput", "types.ReplyMailInput"],
   },
 ];

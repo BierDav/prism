@@ -39,9 +39,14 @@ object OutboundMessages {
                     if (work.resolve.isEmpty() && work.deliver.isEmpty()) return@withLock
                     val matrix = PhoneIndex.matrixClient(app)
                     for (m in work.resolve) resolve(app, matrix, m)
-                    if (work.deliver.isNotEmpty()) {
+                    val deliverable = if (work.resolve.isNotEmpty()) {
+                        PrismApi.call(app) { outboundMessageWork() }.deliver
+                    } else {
+                        work.deliver
+                    }
+                    if (deliverable.isNotEmpty()) {
                         val key = DeviceKey.loadOrCreate(app).publicKeyLine()
-                        for (m in work.deliver) send(app, matrix, m, key)
+                        for (m in deliverable) send(app, matrix, m, key)
                     }
                 } catch (e: CancellationException) {
                     throw e

@@ -14,7 +14,7 @@ const hits = await prism.docs.search("credential proxy"); // compact hits
 const doc = await prism.docs.get(hits[0].topic);           // one full topic
 const res = await prism.fetch("issues", "https://git.example.com/api/v1/repos/me/app/issues");
 await prism.status.set({ title: "Triaging open issues", progress: 0.3 }); // on the owner's phone
-await prism.messages.send({ to: "Anna", text: "Triage done." });          // after the owner approves
+await prism.messages.send({ to: "Anna", text: "Triage done." });          // delivered via the owner's phone
 ```
 
 This document defines the HTTP contract between the SDK and the Prism host.
@@ -59,9 +59,10 @@ first call.
 
 Every failure is a `PrismError` with `status` (`0` when no answer arrived) and
 `code`. Codes follow docs/prism-api.md, "Conventions": `invalid`,
-`unauthorized`, `forbidden`, `not_found`, `conflict` and `unavailable`. The SDK
-adds `network` and `config`. Host refusals use `{"error", "code"}`. The SDK
-keeps the `error` text, which is safe to show the owner.
+`unauthorized`, `forbidden`, `not_found`, `conflict`, `rate_limited`,
+`send_failed`, `outcome_uncertain` (HTTP `504`), and `unavailable`.
+The SDK adds `network` and `config`. Host refusals use `{"error", "code"}`. The
+SDK keeps the `error` text, which is safe to show the owner.
 
 ## Routes
 
@@ -82,6 +83,9 @@ single `authorize()` gate (platform primitive 3).
 | `status.clear({threadId})` | `DELETE /v1/threads/{thread}/status` | | `204 No Content` |
 | `messages.send(input)` | `POST /v1/outbound-messages` | `{to, text, network?, threadId?, requestId?}` | `202 {"message": OutboundMessage}` |
 | `messages.get(id)`, `messages.wait(id)` | `GET /v1/outbound-messages/{id}` | | `{"message": OutboundMessage}` |
+| `mail.search(query?)` | `GET /v1/mail/search` | `?from=&to=&subject=&text=&since=&unseen=&account=&limit=` | `{"messages": MailItem[]}` |
+| `mail.get(id, {account})` | `GET /v1/mail/messages/{id}[?account=]` | | `{"message": MailMessage}` |
+| `mail.send(input)`, `mail.reply(input)` | `POST /v1/mail/send` | `{to, cc?, bcc?, subject, text?, html?, account?, inReplyTo?, references?, attachments?}` | `200 {"sent": SentMail}` |
 
 The SDK's own docs topics (`prism.docs.get("types.MemoryEntry")`) define the
 shapes, generated from `sdk/src/types.ts`.
@@ -205,8 +209,14 @@ Statuses expire after seven days without an update.
 
 ### Messages
 
-`prism.messages.send({to, text})` asks to send a message as the owner over
-Matrix. Prism uses the same signed approval flow as for T3 command approvals.
+`prism.messages.send({to, text})` sends a message as the owner over Matrix.
+Because the owner's Matrix session and end-to-end keys live on their phone,
+the phone resolves the recipient and sends the message directly.
+
+**Agent consent guidance:** Before sending a message on the owner's behalf,
+show the owner the exact recipient and text and get explicit consent through
+a T3 question (unless the owner already asked for that exact send in the
+conversation). Never send in bulk or to new recipients without asking.
 
 1. The host queues the message in `resolving` and wakes the owner's phone.
    The phone resolves `to` the same way as `matrix_send`, using a room ID,
@@ -214,29 +224,13 @@ Matrix. Prism uses the same signed approval flow as for T3 command approvals.
    ambiguous, or not joined), the message moves to `failed` and the SDK
    returns the reason in `error` when reading it; transient or setup errors
    are skipped so a later sweep or another phone can resolve it.
-2. The phone opens an approval showing the resolved room ID, Matrix account,
-   exact text, the recipient the agent asked for (`Asked for`) and asking
-   thread. Next to the room ID the phone (and the watch, which shows the
-   approval but can't approve a message) shows the phone's own name for
-   that room, from its record of what it resolved or its Matrix room list,
-   never the replica's. It warns when it has no record of resolving this
-   message to that room, account and recipient: such an approval is never
-   sent. **Send** uses the phone's device key to sign those details after
-   biometric confirmation. The leader checks the signature and records the
-   owner's decision. Requests expire after 24 hours.
-3. Before claiming, the same phone checks the approved message's room ID,
-   account and recipient (`to`) against its own record of what it resolved,
-   then asks Matrix which account it is signed in as and which rooms it is
-   in. A network or homeserver error leaves the message `approved` for the
-   next sweep; a mismatch fails it. The phone then claims the message, which
-   verifies the signature against its own key and answers with the signed
-   room ID, account, recipient and text, and compares them with what it
-   just checked, without further network calls. It writes a phone-local sent
-   record, then sends to the signed room with the signed account's Matrix
-   session. Unencrypted sends use the claim's `txnId`; encrypted sends go
-   through the Matrix SDK, which picks its own transaction ID, so the local
-   sent record is what keeps the phone from sending twice. The phone keeps
-   the outcome locally and records `sent` with the room and event, or
+2. Once resolved, the message moves directly to `approved` for that phone,
+   which verifies the room and account, atomically claims the message
+   (`sending`), writes a phone-local sent record, and sends to the room with
+   its Matrix session. Unencrypted sends use the claim's `txnId`; encrypted
+   sends go through the Matrix SDK, which picks its own transaction ID, so
+   the local sent record is what keeps the phone from sending twice. The phone
+   keeps the outcome locally and records `sent` with the room and event, or
    `failed` with the reason, replaying unconfirmed outcomes on later sweeps.
    Repeating the stored outcome is accepted; `409` means the message has
    left `sending`, and a write that lost a race answers `503` and is retried.
@@ -265,6 +259,51 @@ Deploy in this order (docs/worker.md, "Schema changes"):
    the worker image, then fleet (the hosts and the SDK), then the apps.
    A phone on the old app never resolves or claims messages, so requests
    expire after 24 hours and nothing is sent.
+
+### Mail
+
+`prism.mail` gives agents read-only search (`mail.search`), read-only message
+inspection (`mail.get`), and direct sending/replying (`mail.send`,
+`mail.reply`) across the owner's configured mail accounts (`mail.accounts`).
+
+- **Agent consent guidance:** Before sending an email or reply on the owner's
+  behalf, show the owner the exact recipients, subject, and text and get
+  explicit consent through a T3 question (unless the owner already asked for
+  that exact send in the conversation). Never send in bulk or to new
+  recipients without asking.
+- **Authorization:** `MailRead` (`GET /v1/mail/search`, `GET /v1/mail/messages/{id}`)
+  admits host/machine tokens and `automation:*` tokens. `MailWrite`
+  (`POST /v1/mail/send`) admits only host/machine tokens.
+- **Error handling & timeouts:** `POST /v1/mail/send` validates the account,
+  addresses, and MIME payload up front (`400 invalid`) before opening an
+  SMTP/JMAP connection. Once sending starts, transport or server errors return
+  `502 send_failed` and timeouts return `504 outcome_uncertain` (do not
+  automatically retry without checking Sent).
+- **Rate limits & size limits:** reads and sends are rate-limited to 10/min per
+  caller (`429 rate_limited`). `POST /v1/mail/send` caps JSON bodies at 16 MiB
+  and total decoded attachments at 10 MiB. `mail.get` caps IMAP fetches at
+  4 MiB and MIME nesting at 16 levels.
+- **Bcc handling:** `bcc` recipients are delivered via the
+  SMTP/JMAP submission envelope, but are never written into MIME headers or
+  stored JMAP Email objects.
+- **Idempotency & retries:** `POST /v1/mail/send` accepts an optional
+  `requestId` (the SDK generates one per `mail.send` call and reuses it on
+  retry), derives a deterministic `Message-ID` from it, and dedupes successful
+  sends by `(caller, requestId)` in Rocky so cross-pod retries return the first
+  outcome without sending twice.
+- **Send outcome:** transport or server errors before SMTP `DATA` return
+  `502 send_failed`. Any failure or timeout after SMTP `DATA` was transmitted
+  returns `504 outcome_uncertain` — do not blindly re-send without checking the
+  Sent folder or asking the owner.
+- **Trust boundary:** `POST /v1/mail/send` requires `Permission::MailWrite`
+  (host/machine bearer token from `publish.machines`). `POST /v1/outbound-messages`
+  requires `Permission::DevHost`, assigns one designated sender phone
+  deterministically (`outbound.sender_device` setting, else the lexicographically
+  first device in `cfg.devices`), and keys the row deterministically by
+  `(machine, requestId)` so cross-pod retries merge into one row. On the phone,
+  `rocky-prism-ffi` only resolves and claims rows whose `machine` is a registered
+  Prism host in `hosts` (fail-closed) and whose assigned sender matches that
+  phone.
 
 ## Development
 

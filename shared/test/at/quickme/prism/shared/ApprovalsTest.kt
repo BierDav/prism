@@ -32,6 +32,13 @@ suspend fun approvalTests() {
     val message = Approvals.message(a).decodeToString()
     check(message.startsWith("{\"id\":\"a\",\"title\":\"Deploy main\"") && "\"thread\":null" in message) { "message: $message" }
 
+    val withLines = a.copy(details = listOf(
+        ApprovalDetail("To", "alice@example.com", code = false, lines = false),
+        ApprovalDetail("Body", "Hello\nworld", code = false, lines = true),
+    ))
+    val withLinesJson = Approvals.message(withLines).decodeToString()
+    check("\"lines\":false" in withLinesJson && "\"lines\":true" in withLinesJson) { "lines field missing: $withLinesJson" }
+
     val remote = a.copy(options = listOf(
         ApprovalOption("accept", "Allow once"),
         ApprovalOption("acceptForSession", "Allow for this session"),

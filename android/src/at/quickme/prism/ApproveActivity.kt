@@ -315,7 +315,7 @@ internal fun Details(details: List<ApprovalDetail>, localRoom: Outbound.LocalApp
                         }
                     }
                 } else {
-                    Text(visible(d.value), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = 4.dp))
+                    Text(visible(d.value, lines = d.lines), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = 4.dp))
                 }
             }
         }

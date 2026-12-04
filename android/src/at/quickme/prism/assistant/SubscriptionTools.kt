@@ -82,7 +82,10 @@ internal fun subscriptionTools(c: Context): List<AssistantTool> = listOf(
                 val parsed = runCatching { Json.parseToJsonElement(text) }.getOrNull()
                 parsed as? JsonObject ?: throw ToolArgumentException("\"state\" must be a JSON object, e.g. {\"sha\": \"abc\"}")
             }
-            return ToolOutput(describe(testUntilDone(c, script, state)))
+            val result = testUntilDone(c, script, state)
+            val summary = describe(result)
+            if (!result.done || !result.ok) throw IllegalStateException(summary)
+            return ToolOutput(summary)
         }
     },
     object : AssistantTool(
