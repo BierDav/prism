@@ -59,13 +59,13 @@ import kotlinx.coroutines.withContext
  * the action) and says why it couldn't, or null; without one the surfaces
  * only show.
  */
-class SurfaceHost(context: Context) {
+class SurfaceHost(context: Context, private val displayOnly: Boolean = false) {
     /** The screens' handlers, the latest shown last; each screen removes its own when it goes. */
     private val handlers = java.util.concurrent.CopyOnWriteArrayList<suspend (String, UiAction) -> String?>()
     internal fun register(h: suspend (String, UiAction) -> String?) = handlers.add(h)
     internal fun unregister(h: suspend (String, UiAction) -> String?) = handlers.remove(h)
 
-    private val catalog = prismCatalog(context.applicationContext)
+    private val catalog = prismCatalog(context.applicationContext, displayOnly)
     private val processor = A2uiMessageProcessor(listOf(catalog))
     private val parser = A2uiMessageParser()
     internal val readiness = catalog.asReadinessEvaluator()
@@ -85,7 +85,7 @@ class SurfaceHost(context: Context) {
         scope.launch {
             processor.outboundEvents.collect { m ->
                 when (m) {
-                    is A2uiClientEventMessage -> handle(m)
+                    is A2uiClientEventMessage -> if (!displayOnly) handle(m)
                     is A2uiClientErrorMessage -> Log.w(TAG, "a surface failed: ${m.code} ${m.message.take(200)}")
                 }
             }
@@ -146,15 +146,24 @@ class SurfaceHost(context: Context) {
 /**
  * The renderer for this screen, in step with [entries]: [shared] (the
  * conversation's, which outlives the screen), or one kept while it shows.
+ * A [displayOnly] surface uses its own restricted catalog and host.
  */
 @Composable
-fun rememberSurfaceHost(entries: List<Entry>, onAction: (suspend (String, UiAction) -> String?)?, shared: SurfaceHost? = null): SurfaceHost {
+fun rememberSurfaceHost(
+    entries: List<Entry>,
+    onAction: (suspend (String, UiAction) -> String?)?,
+    shared: SurfaceHost? = null,
+    displayOnly: Boolean = false,
+): SurfaceHost {
     val context = LocalContext.current
     val handler = rememberUpdatedState(onAction)
-    val host = shared ?: remember { SurfaceHost(context) }.also { own -> DisposableEffect(own) { onDispose { own.close() } } }
+    val host = if (shared != null && !displayOnly) shared else {
+        remember(displayOnly) { SurfaceHost(context, displayOnly) }
+            .also { own -> DisposableEffect(own) { onDispose { own.close() } } }
+    }
     remember(host) { host.sync(entries) }
     // Only while this screen shows: the handler holds its Activity, and a shared host outlives it.
-    DisposableEffect(host) {
+    if (!displayOnly) DisposableEffect(host) {
         val mine: suspend (String, UiAction) -> String? = { id, a ->
             // null from the handler is success; only a missing handler is "can't act".
             val h = handler.value
