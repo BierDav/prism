@@ -202,9 +202,12 @@ pub struct MessageAttachment {
     pub size_bytes: u64,
 }
 
+/// Prefix of the `settings` key holding a follow-up's staged attachment references.
+pub const MESSAGE_ATTACHMENTS_PREFIX: &str = "agent.message.attachments.";
+
 /// The `settings` key of follow-up `request_id`'s attachments.
 pub fn message_attachments_key(request_id: &str) -> String {
-    format!("agent.message.attachments.{request_id}")
+    format!("{MESSAGE_ATTACHMENTS_PREFIX}{request_id}")
 }
 
 /// An `agent_messages` row that sends its text to the agent.
@@ -1508,6 +1511,55 @@ impl PrismClient {
         self.delete_setting(&message_attachments_key(request_id))
             .await
             .map(drop)
+    }
+
+    /// Expires forgotten `agent.message.attachments.*` rows in `settings`:
+    /// any row written before `before` (even when its `agent_messages` row
+    /// was never finished or was already pruned), plus any row whose
+    /// `agent_messages` row already finished (`done_at IS NOT NULL`).
+    ///
+    /// Opens no write transaction when nothing is stale.
+    pub async fn prune_message_attachments(&self, before: i64) -> Result<usize, PrismError> {
+        let rows = self.list_settings().await?;
+        let mut stale = Vec::new();
+        for row in rows {
+            let Some(request_id) = row.key.strip_prefix(MESSAGE_ATTACHMENTS_PREFIX) else {
+                continue;
+            };
+            if row.updated_at < before {
+                stale.push(row.key);
+                continue;
+            }
+            let mut msg_rows = self
+                .db
+                .query(
+                    "SELECT done_at FROM agent_messages WHERE request_id = ? LIMIT 1",
+                    params![request_id],
+                )
+                .await
+                .map_err(storage_err)?;
+            if let Some(msg) = msg_rows.next().await.map_err(storage_err)?
+                && col_opt_i64(&msg, "done_at").is_some()
+            {
+                stale.push(row.key);
+            }
+        }
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let count = stale.len();
+        let _guard = self.alerts_lock.lock().await;
+        self.db
+            .write(async move |tx| {
+                for key in stale {
+                    tx.execute("DELETE FROM settings WHERE key = ?", params![key])
+                        .await?;
+                }
+                Ok::<_, rocky_sdk::Error>(())
+            })
+            .await
+            .map_err(storage_err)?;
+        Ok(count)
     }
 
     /// Asks the leader to stop the agent's run (Go's `StopAgent`).

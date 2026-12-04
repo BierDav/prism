@@ -341,7 +341,7 @@ fn message_attachments(body: &Value) -> Result<Vec<rocky_prism::MessageAttachmen
         .map(|item| {
             let id = str_field(item, "id");
             if id.trim().is_empty()
-                || id.len() > 200
+                || id.len() > 256
                 || !id
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "-_:.".contains(c))
@@ -358,11 +358,15 @@ fn message_attachments(body: &Value) -> Result<Vec<rocky_prism::MessageAttachmen
             if !(1..=MAX_ATTACHMENT_BYTES).contains(&size) {
                 return Err(ApiError::invalid("A picture is empty or larger than 1 MB."));
             }
-            let name: String = str_field(item, "name")
+            let raw_name = str_field(item, "name");
+            let name: String = raw_name
                 .chars()
                 .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
                 .take(100)
                 .collect();
+            if matches!(raw_name.trim(), "." | "..") || matches!(name.trim(), "." | "..") {
+                return Err(ApiError::invalid("A picture has an invalid file name."));
+            }
             Ok(rocky_prism::MessageAttachment {
                 id,
                 name: if name.trim().is_empty() {
@@ -2322,6 +2326,10 @@ mod tests {
             json!({"attachments": [one("p", "x.pdf", "application/pdf", 1)]}),
             json!({"attachments": [one("p", "x.jpg", "image/jpeg", 0)]}),
             json!({"attachments": [one("p", "x.jpg", "image/jpeg", MAX_ATTACHMENT_BYTES + 1)]}),
+            json!({"attachments": [one("p", ".", "image/jpeg", 1)]}),
+            json!({"attachments": [one("p", "..", "image/jpeg", 1)]}),
+            json!({"attachments": [one("p", "../", "image/jpeg", 1)]}),
+            json!({"attachments": [one("p", " . ", "image/jpeg", 1)]}),
             json!({"attachments": vec![one("p", "x.jpg", "image/jpeg", 1); MAX_MESSAGE_ATTACHMENTS + 1]}),
         ] {
             assert_eq!(message_attachments(&bad).unwrap_err().status, 400, "{bad}");

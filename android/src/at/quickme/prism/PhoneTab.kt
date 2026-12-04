@@ -80,6 +80,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import at.quickme.prism.assistant.ScreenPrivacy
+import at.quickme.prism.assistant.core.ScreenExclusions
 import at.quickme.prism.netbird.Netbird
 import at.quickme.prism.shell.Shell
 import at.quickme.prism.shared.Placement
@@ -183,10 +185,14 @@ fun PhoneTab(padding: PaddingValues) {
             DeviceKeyStatus.failed("Unusable: ${e.message}")
         }
     }
+    var excludedApps by remember { mutableStateOf(ScreenPrivacy.excludedPackages(context)) }
+    var editingExcludedApps by remember { mutableStateOf(false) }
     QuickMeChain()
     PhoneContent(
         padding, s, version,
         deviceKey = key,
+        excludedAppsCount = excludedApps.size,
+        onEditExcludedApps = { editingExcludedApps = true },
         onRaiseSample = if (Sample.on(context)) ({ Approver.raiseSample(context) }) else null,
         onNetbird = { context.startActivity(NetbirdActivity.intent(context)) },
         onHotspot = { context.startActivity(HotspotActivity.intent(context)) },
@@ -216,6 +222,20 @@ fun PhoneTab(padding: PaddingValues) {
             released++
         },
     )
+    if (editingExcludedApps) {
+        ScreenExclusionsDialog(
+            initial = excludedApps,
+            onSave = { raw ->
+                excludedApps = ScreenPrivacy.setExcludedPackages(context, raw)
+                editingExcludedApps = false
+            },
+            onReset = {
+                excludedApps = ScreenPrivacy.resetExcludedPackages(context)
+                editingExcludedApps = false
+            },
+            onDismiss = { editingExcludedApps = false },
+        )
+    }
 }
 
 /** The Phone tab as it shows [s]; the live tab (PhoneTab) and the previews pass it in. */
@@ -232,6 +252,8 @@ internal fun PhoneContent(
     mailSettings: @Composable () -> Unit = {},
     onShell: () -> Unit = {},
     onHotspot: () -> Unit = {},
+    excludedAppsCount: Int = ScreenExclusions.DEFAULT_PACKAGES.size,
+    onEditExcludedApps: (() -> Unit)? = null,
     /** Null while it loads. */
     deviceKey: DeviceKeyStatus? = null,
     /** The debug build with sample data: it can raise a sample approval. */
@@ -284,6 +306,21 @@ internal fun PhoneContent(
                     if (s.owner) "Prism is the Device Owner" else "Not the Device Owner: updates need a tap",
                     if (s.owner) Health.Good else Health.Off,
                 )
+                if (onEditExcludedApps != null) {
+                    StatusRow(
+                        PrismIcons.ShieldLock, "Screen privacy",
+                        when (excludedAppsCount) {
+                            0 -> "No excluded apps"
+                            1 -> "1 app excluded from assistant screenshots"
+                            else -> "$excludedAppsCount apps excluded from assistant screenshots"
+                        },
+                        if (excludedAppsCount > 0) Health.Good else Health.Off,
+                    ) {
+                        FilledTonalIconButton(onClick = onEditExcludedApps) {
+                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Edit excluded apps")
+                        }
+                    }
+                }
                 StatusRow(PrismIcons.Bolt, "Updates", s.updates, Health.Off)
                 Row(Modifier.padding(start = 60.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilledTonalButton(onClick = onCheckUpdates, shapes = ButtonDefaults.shapes()) {
@@ -309,6 +346,47 @@ internal fun PhoneContent(
             onDismiss = { confirmRelease = false },
         )
     }
+}
+
+@Composable
+private fun ScreenExclusionsDialog(
+    initial: Set<String>,
+    onSave: (String) -> Unit,
+    onReset: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var text by remember(initial) { mutableStateOf(ScreenExclusions.format(initial)) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Screen privacy") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Apps excluded from assistant screen context and screenshots (one package name per line). Matches are treated like FLAG_SECURE.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 6,
+                    maxLines = 12,
+                    textStyle = CodeStyle,
+                    placeholder = { Text("com.example.bank") },
+                )
+                TextButton(onClick = onReset) {
+                    Text("Reset defaults")
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(text) }) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
 }
 
 /**

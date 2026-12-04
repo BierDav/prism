@@ -14,6 +14,7 @@ import android.speech.SpeechRecognizer
 import android.util.Log
 import android.app.KeyguardManager
 import android.app.assist.AssistStructure
+import at.quickme.prism.assistant.ScreenPrivacy
 import at.quickme.prism.assistant.core.ScreenContext
 import at.quickme.prism.watch.Watch
 import at.quickme.prism.watch.WatchAssistActivity
@@ -144,7 +145,8 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         val structure = state.assistStructure ?: return
         val pkg = structure.activityComponent?.packageName ?: return
         if (pkg == context.packageName) return
-        if (structure.windowNodeCount == 0 || (0 until structure.windowNodeCount).any { w ->
+        if (ScreenPrivacy.isPackageExcluded(context, pkg) ||
+            structure.windowNodeCount == 0 || (0 until structure.windowNodeCount).any { w ->
                 structure.getWindowNodeAt(w).rootViewNode?.isAssistBlocked != false
             }) {
             secure = true

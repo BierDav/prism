@@ -1,11 +1,11 @@
 // The pictures a T3 thread gets with a message: the screen as the owner sent
 // it and the images they attached. Each goes straight to the workers over
-// HTTP (`POST /v1/agents/{id}/attachments`, the phone's worker login), which
-// stage it on the thread's T3 and answer T3's attachment ID; the follow-up
-// (PrismClient.sendToAgent, through the replica) carries only those IDs, so
-// no image goes into Rocky. A picture that doesn't get there (no login, the
-// thread behind another T3's link, T3 refusing it) leaves the thread a note
-// that it is missing.
+// HTTP (`POST /v1/agents/{id}/attachments`, with this device's upload token),
+// which stage it on the thread's T3 and answer a worker-signed attachment
+// reference; the follow-up (PrismClient.sendToAgent, through the replica)
+// carries only those signed references, so no image goes into Rocky. A picture
+// that doesn't get there (no token, the thread behind another T3's link, T3
+// refusing it) leaves the thread a note that it is missing.
 
 package at.quickme.prism.assistant
 
@@ -39,11 +39,10 @@ internal object AgentPictures {
     suspend fun stage(app: Context, agentId: String, files: List<AssistAttachment>, key: String): Staged {
         val imageCount = files.count { it.isImage }
         if (imageCount == 0) return Staged(emptyList(), missing = false)
-        val password = Settings.telemetryPassword(app)
-        if (password.isBlank()) return Staged(emptyList(), missing = true)
+        val token = Settings.uploadToken(app)
+        if (token.isBlank()) return Staged(emptyList(), missing = true)
         val images = threadImages(files)
-        val login = "Basic " + java.util.Base64.getEncoder()
-            .encodeToString("${Settings.telemetryUser(app)}:$password".toByteArray())
+        val auth = "Bearer $token"
         val base = Settings.prismUrl(app).trimEnd('/') + "/v1/agents/" + URLEncoder.encode(agentId, "UTF-8") + "/attachments"
         val staged = images.mapIndexedNotNull { i, image ->
             try {
@@ -52,7 +51,7 @@ internal object AgentPictures {
                     base + "?name=" + URLEncoder.encode(image.name, "UTF-8"),
                     image.bytes,
                     mapOf(
-                        "Authorization" to login,
+                        "Authorization" to auth,
                         "Content-Type" to image.mimeType,
                         "Idempotency-Key" to "$key:picture:$i",
                     ),

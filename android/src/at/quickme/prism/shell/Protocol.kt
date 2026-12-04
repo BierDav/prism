@@ -97,7 +97,7 @@ internal object Protocol {
     /** in: nothing. out: typed list of ApplicationInfo (apps that declare API_PERMISSION), String[] attached packages. */
     const val PRISM_LIST_APPS = 20002
 
-    /** in: String excludeClass (activity class to skip, e.g. AssistActivity). out: int present (0/1), Bitmap (if 1). */
+    /** in: String excludeClass (activity class to skip, e.g. AssistActivity), String[] excludePackages (denylist). out: int present (0/1), Bitmap (if 1). */
     const val PRISM_CAPTURE_TASK = 20003
 
     const val DECISION_NONE = 0

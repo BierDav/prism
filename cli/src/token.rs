@@ -57,6 +57,21 @@ pub fn admin_token(key: &[u8]) -> Result<String, String> {
     ))
 }
 
+/// A device's upload token (`worker/src/auth.rs`, `verify_device_upload_token`):
+/// `device:<device>.<hex HMAC-SHA256>`.
+pub fn device_upload_token(key: &[u8], device: &str) -> Result<String, String> {
+    let mut mac = mac(key)?;
+    if !valid_machine_name(device) {
+        return Err(format!("invalid device name {}", go_quote(device)));
+    }
+    mac.update(b"prism-device-upload-v1:");
+    mac.update(device.as_bytes());
+    Ok(format!(
+        "device:{device}.{}",
+        hex::encode(mac.finalize().into_bytes())
+    ))
+}
+
 /// Go's `%q` for the names `prism` quotes.
 pub fn go_quote(s: &str) -> String {
     serde_json::Value::String(s.to_string()).to_string()

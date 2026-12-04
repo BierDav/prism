@@ -30,6 +30,8 @@
     <string name="telemetry_user_about">Basic auth user for the telemetry endpoint (default prism_phone)</string>
     <string name="telemetry_password">Telemetry password</string>
     <string name="telemetry_password_about">Basic auth password for the telemetry endpoint</string>
+    <string name="upload_token">Upload token</string>
+    <string name="upload_token_about">Per-device bearer token for staging assistant pictures on T3</string>
     <string name="netbird_setup_key">NetBird setup key</string>
     <string name="netbird_setup_key_about">Enrolls this phone in NetBird once; afterwards it stays connected without the key</string>
     <string name="netbird_management_url">NetBird management URL</string>

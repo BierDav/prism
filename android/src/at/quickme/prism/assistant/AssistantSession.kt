@@ -53,11 +53,7 @@ import at.quickme.prism.assistant.core.Problems
 import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.SettingCard
 import at.quickme.prism.assistant.core.SystemPrompt
-import at.quickme.prism.assistant.core.AssistantRoute
-import at.quickme.prism.assistant.core.AttachmentSummary
 import at.quickme.prism.assistant.core.T3AssistantPrompt
-import at.quickme.prism.assistant.core.assistantRoute
-import at.quickme.prism.assistant.core.LocalRouteResult
 import at.quickme.prism.assistant.core.ScreenContext
 import at.quickme.prism.assistant.core.Toggles
 import at.quickme.prism.assistant.core.Args
@@ -115,11 +111,6 @@ class AssistantSession(
         private set
     private var turnRunning = false
     private var deciding = false
-    /**
-     * A turn is handing this conversation to a new T3 thread (its transfer
-     * not recorded yet): Level 1 no longer looks at what follows.
-     */
-    private var handingOff: String? = null
 
     internal val handoff get() = transcript.t3Handoff()
     internal val agentId: String? get() = handoff?.second?.agentId?.takeIf { it.isNotBlank() }
@@ -142,19 +133,53 @@ class AssistantSession(
     private var storing: Job? = null
     /**
      * Route each message in order, against the conversation left by the
-     * preceding turn: Level 1 looks at each as it is prepared ([levelOne]),
-     * until the conversation is handed off to a T3 thread.
+     * preceding turn: Level 1 looks at each as it is prepared, until the
+     * conversation is handed off to a T3 thread.
      */
-    private val turns = Turns(
-        turnScope,
-        Dispatchers.Main.immediate,
-        { conversationId },
-        { turnRunning = it; running = turnRunning || deciding },
-        ::runTurn,
-        onPreparing = { deciding = it; running = turnRunning || deciding },
-        decide = ::levelOne,
-        onLocal = ::answeredLocally,
+    private val coordinator = AssistantLevelCoordinator(
+        scope = turnScope,
+        main = Dispatchers.Main.immediate,
+        conversationId = { conversationId },
+        transcript = { transcript },
+        setTranscript = { transcript = it },
+        configured = { configured },
+        applyEvent = ::apply,
+        onTurnRunning = { turnRunning = it; running = turnRunning || deciding },
+        onDeciding = { deciding = it; running = turnRunning || deciding },
+        onActivity = {
+            activeAt = nowSeconds()
+            PrismPush.changed()
+        },
+        save = ::save,
+        storeNow = { store(now = true) },
+        localRoute = { text, source, hasAssistant -> LocalRouter(app, from = { context }).tryHandle(text, source, hasAssistant) },
+        newHandoff = ::newHandoff,
+        startThread = ::startThread,
+        sendToThread = ::sendToThread,
+        sendPictures = ::sendPictures,
+        runKoog = { turn, screen ->
+            // take_screenshot: the screen as the owner sent the latest message, then a
+            // separate post-overlay Koog-only capture (never sent to T3).
+            val lazyCapture = if (turn.background) ScreenCapture.None else ScreenCapture {
+                if (turn.latestMessage.screen == null) null
+                else turn.takeScreenshot() ?: withContext(Dispatchers.IO) {
+                    ScreenPrivacy.guardForKoogAfterOverlay(app, capture).capture()
+                }
+            }
+            runKoog(turn, screen, lazyCapture)
+        },
+        onTurnError = { mine, e ->
+            when (e) {
+                is PrismError -> if (conversationId == mine) apply(Event.Failed(e.message ?: "The assistant request failed."))
+                else -> {
+                    Log.w(TAG, "assistant route failed (${e.javaClass.simpleName})")
+                    if (conversationId == mine) apply(Event.Failed("The assistant request failed."))
+                }
+            }
+        },
+        onLocalError = { e -> Log.w(TAG, "Level 1 failed (${e.javaClass.simpleName}); the next level takes it") },
     )
+    private val turns get() = coordinator.turns
 
     init {
         hold(null)
@@ -217,9 +242,12 @@ class AssistantSession(
     ) {
         override suspend fun run(args: Args): ToolOutput {
             val message = turn.latestMessage
-            val request = formatForThread(args.string("request"), message.screen?.description.orEmpty(), handoffFiles(turn))
+            val files = AssistantLevelCoordinator.handoffFiles(turn)
+            val request = AssistantLevelCoordinator.formatForThread(args.string("request"), message.screen?.description.orEmpty(), files)
+            val hasPictures = files.any { it.isImage }
+            if (hasPictures) coordinator.rememberEscalationPictures(message.requestId, files)
             // Recording the tool result commits the transfer before any remote launch.
-            return ToolOutput(Transcript.TRANSFER_NOTE, newHandoff(request, message.requestId))
+            return ToolOutput(Transcript.TRANSFER_NOTE, newHandoff(request, message.requestId, pendingPictures = hasPictures))
         }
     }
 
@@ -259,134 +287,28 @@ class AssistantSession(
             tap,
         )
 
-    private suspend fun runTurn(t: Turns.Turn) {
-        val mine = t.conversation
-        val (text, attachments, shown) = t.message
-        // What Koog and a T3 thread get of the phone's screen: the same.
-        val sent = t.message.screen?.takeIf { !t.background }
-        val screen = sent?.description.orEmpty()
-        // Level 1 looked at the message as it was prepared (levelOne).
-        val route = assistantRoute(transcript, configured, t.message.level1)
-        // Decided before anything suspends: Level 1 doesn't look at what follows a hand-off.
-        if (route == AssistantRoute.StartThread) handingOff = mine
-        try {
-            when (route) {
-                is AssistantRoute.Thread -> {
-                    val id = startThread(mine, route.entryId, route.handoff) ?: return
-                    val files = withScreenshot(t.message)
-                    val pictures = AgentPictures.stage(app, id, files, t.message.requestId)
-                    val note = if (pictures.missing) AgentPictures.MISSING else ""
-                    val prompt = formatForThread(text + note, screen, files)
-                    PrismApi.call(app) { sendToAgent(id, T3AssistantPrompt.fit(prompt), t.message.requestId, pictures.attachments) }
-                    activeAt = nowSeconds()
-                    PrismPush.changed()
-                }
-                is AssistantRoute.Local -> {
-                    apply(Event.Said(shown ?: text))
-                    apply(Event.Answer(route.answer))
-                }
-                AssistantRoute.Koog -> {
-                    // take_screenshot: the screen as the owner sent the latest message, then as it is.
-                    val lazyCapture = if (t.background) ScreenCapture.None else ScreenCapture {
-                        if (t.latestMessage.screen == null) null
-                        else t.takeScreenshot() ?: withContext(Dispatchers.IO) { ScreenPrivacy.guard(app, capture).capture() }
-                    }
-                    runKoog(t, screen, lazyCapture)
-                    if (conversationId != mine) return
-                    handoff?.takeIf { (_, card) -> card.agentId.isBlank() }?.let { (id, card) ->
-                        startThread(mine, id, card)?.let { agent -> sendPictures(agent, handoffFiles(t), t.latestMessage.requestId) }
-                    }
-                }
-                AssistantRoute.StartThread -> {
-                    val previous = transcript.entries.takeLast(8).mapNotNull { entry ->
-                        when (entry) {
-                            is Entry.User -> "Owner: " + entry.text.take(1200)
-                            is Entry.Answer -> "Prism: " + entry.text.take(1200)
-                            else -> null
-                        }
-                    }
-                    val files = withScreenshot(t.message)
-                    val prompt = formatForThread(text, screen, files) +
-                        previous.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "\n\n[Earlier conversation]\n").orEmpty()
-                    apply(Event.Said(shown ?: text, attachments.map { it.name }))
-                    val card = newHandoff(prompt, t.message.requestId, text)
-                    transcript = transcript.beginTransfer(card)
-                    save()
-                    val (id, transfer) = checkNotNull(handoff)
-                    startThread(mine, id, transfer)?.let { agent -> sendPictures(agent, files, t.message.requestId) }
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: PrismError) {
-            if (conversationId == mine) apply(Event.Failed(e.message ?: "The assistant request failed."))
-        } catch (e: Exception) {
-            Log.w(TAG, "assistant route failed (${e.javaClass.simpleName})")
-            if (conversationId == mine) apply(Event.Failed("The assistant request failed."))
-        } finally {
-            if (handingOff == mine) handingOff = null
-            if (conversationId == mine) {
-                transcript = transcript.settled()
-                save()
-                store(now = true)
-            }
-        }
-    }
-
-    /**
-     * Level 1 (System One) looks at a message of [conversation] as it is
-     * prepared (Turns.decide), steer or not, until the conversation is handed
-     * off to a T3 thread: it may answer it itself ([answeredLocally]), hand
-     * it to Koog (which it then steers, when a turn runs) or to a new thread.
-     * It reads only what the owner wrote or said, without attachments.
-     */
-    private suspend fun levelOne(conversation: String, m: Steering): LocalRouteResult? {
-        if (conversation != conversationId || handoff != null || handingOff == conversation) return null
-        val source = m.source ?: return null
-        if (m.attachments.isNotEmpty() || m.text.isBlank()) return null
-        return try {
-            LocalRouter(app, from = { context }).tryHandle(m.text, source, configured)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Level 1 failed (${e.javaClass.simpleName}); the next level takes it")
-            LocalRouteResult.Fallback("error:${e.javaClass.simpleName}")
-        }
-    }
-
-    /** Level 1 answered [m] itself: a local turn in the transcript, beside any Koog turn running. */
-    private fun answeredLocally(conversation: String, m: Steering) {
-        val answer = (m.level1 as? LocalRouteResult.Handled)?.text ?: return
-        if (conversation != conversationId) return
-        apply(Event.Said(m.shown ?: m.text))
-        apply(Event.Answer(answer))
-        if (!turnRunning) transcript = transcript.settled()
-        save()
-        store(now = true)
-    }
-
-    private fun newHandoff(request: String, requestId: String, title: String = "") =
-        HandoffCard(T3AssistantPrompt.fit(request), requestId, title = title, profile = AssistantProfile.get(app).orEmpty())
-
-    private fun formatForThread(
+    private suspend fun sendToThread(
+        agentId: String,
         text: String,
         screen: String,
-        attachments: List<AssistAttachment>,
-    ): String = T3AssistantPrompt.format(
-        text, screen, attachments.map { AttachmentSummary(it.name, it.mimeType, it.bytes, it.screenshot) },
-    )
-
-    /** The send-time screenshot first, then what the owner attached. */
-    private suspend fun withScreenshot(m: Steering): List<AssistAttachment> {
-        val screenshot = m.screenshot ?: m.screen?.screenshot()
-        return listOfNotNull(screenshot) + m.attachments
+        files: List<AssistAttachment>,
+        requestId: String,
+        missingInitialPictures: Boolean,
+    ) {
+        val pictures = AgentPictures.stage(app, agentId, files, requestId)
+        val note = if (pictures.missing || missingInitialPictures) AgentPictures.MISSING else ""
+        val prompt = AssistantLevelCoordinator.formatForThread(text + note, screen, files)
+        PrismApi.call(app) { sendToAgent(agentId, T3AssistantPrompt.fit(prompt), requestId, pictures.attachments) }
     }
 
-    private suspend fun handoffFiles(turn: Turns.Turn): List<AssistAttachment> {
-        val latest = turn.latestMessage
-        val files = withScreenshot(latest)
-        return if (latest === turn.message) files else files + turn.message.attachments
-    }
+    private fun newHandoff(request: String, requestId: String, title: String = "", pendingPictures: Boolean = false) =
+        HandoffCard(
+            T3AssistantPrompt.fit(request),
+            requestId,
+            title = title,
+            profile = AssistantProfile.get(app).orEmpty(),
+            pendingPictures = pendingPictures,
+        )
 
     /**
      * A new thread's request went as text (a launch takes no pictures): its
@@ -689,6 +611,7 @@ class AssistantSession(
         val old = conversationId
         // What was sent in it and hasn't run yet goes with it.
         turns.drop(old)
+        coordinator.clearPendingPictures()
         transcript = Transcript()
         history = emptyList()
         notes.clear()
@@ -710,6 +633,7 @@ class AssistantSession(
         store(now = true)
         val old = conversationId
         turns.drop(old)
+        coordinator.clearPendingPictures()
         conversationId = s.id
         createdAt = s.createdAt
         activeAt = s.updatedAt.takeIf { it > 0 } ?: activeAt
@@ -749,6 +673,7 @@ class AssistantSession(
     private fun dropDeleted() {
         val old = conversationId
         turns.drop(old)
+        coordinator.clearPendingPictures()
         storing?.cancel()
         turns.stop()
         ChatLabeler.forget(app, old)
@@ -847,7 +772,7 @@ class AssistantSession(
         }
 
         /** Resumes the saved conversation, reusing its live session if one exists, or starts a new one. */
-        fun resume(c: Context, capture: ScreenCapture = PhoneScreenCapture.shellOnly()): AssistantSession =
+        fun resume(c: Context, capture: ScreenCapture = PhoneScreenCapture.shellOnly(c)): AssistantSession =
             live.resolve(AssistantMemory(c).conversation()) { AssistantSession(c, capture, resume = true) }
 
         /** The overlay's session: the one holding its conversation already (the history screen's), or one resuming it. */

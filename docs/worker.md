@@ -808,12 +808,18 @@ The worker keeps the paths that outside callers use:
 - `POST /v1/telemetry/assistant-routes` records Android Assistant decisions
   in ClickHouse using the phone's telemetry credential. See
   [Assistant routing decisions](#assistant-routing-decisions).
-- `POST /v1/agents/{id}/attachments` stages an image the phone sends with a
-  follow-up on the agent's T3 and answers its attachment ID; the follow-up
+- `POST /v1/agents/{id}/attachments` stages an image the phone (with its
+  per-device bearer `upload_token`, `device:<name>.<sig>` from `prism token
+  --device <name>`) or the agent's own machine (scoped machine token, `403`
+  otherwise; telemetry login is rejected) sends with a follow-up on the
+  agent's T3 using `thread_route` (including `prism host`), checks image magic
+  bytes and file names, enforces a per-caller rate limit (`429`), and answers
+  a worker-signed attachment reference (`<rawId>.<hmac>`). The follow-up
   (`agent_messages`) refers to it through a `settings` row
-  (`agent.message.attachments.<request_id>`), never the image, and the
-  worker sending it hands it to `t3_thread_send_attachments`. A machine token
-  or the phone's telemetry login. See `docs/prism-api.md`.
+  (`agent.message.attachments.<request_id>`, pruned periodically when stale or
+  finished), never the image, and the worker verifies the signature against
+  the agent ID before handing the raw ID to `t3_thread_send_attachments`. See
+  `docs/prism-api.md`.
 - `POST /v1/publications`, `PUT|DELETE /v1/publications/{id}`: `prism
   publish` creates, renews and ends a publication (machine token, "Publications")
 - `GET|POST /v1/contacts`, `GET|PATCH|DELETE /v1/contacts/{id}`: `prism

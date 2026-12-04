@@ -227,6 +227,7 @@ import at.quickme.prism.assistant.Grants
 import at.quickme.prism.assistant.Browser
 import at.quickme.prism.assistant.PhoneScreenCapture
 import at.quickme.prism.assistant.Read
+import at.quickme.prism.assistant.ScreenPrivacy
 import at.quickme.prism.core.AttachmentRules
 import at.quickme.prism.ui.GeminiIcons
 import at.quickme.prism.ui.HostColor
@@ -262,6 +263,7 @@ class AssistActivity : ComponentActivity() {
         AssistActivity::class.java.name,
         { if (visible) session?.screenshot else null },
         { if (visible) session?.screenshotAt ?: 0L else 0L },
+        excludedPackages = { ScreenPrivacy.excludedPackages(this) },
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
