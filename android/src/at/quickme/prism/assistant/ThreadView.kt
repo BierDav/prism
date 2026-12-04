@@ -123,7 +123,7 @@ internal fun LazyListScope.threadItems(
             error != null -> item(key = "t3-error") {
                 Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.animateItem())
             }
-            agent.question == null && agent.approval == null && ThreadLines.working(agent.activity, agent.pending.size) ->
+            ThreadLines.working(agent.activity, agent.pending.size, asking = agent.question != null || agent.approval != null) ->
                 item(key = "t3-working") {
                     Box(Modifier.animateItem()) {
                         ThreadEntry(Entry.Step("t3-working", "t3", "Working…", running = true), now)
@@ -170,7 +170,7 @@ internal fun ThreadStatusView(agent: FollowedAgent, modifier: Modifier = Modifie
             val host = rememberSurfaceHost(entries, onAction = null, displayOnly = true)
             A2uiSurface(host, surface.surfaceId)
         } else {
-            ThreadFallback(ThreadStatus.fallback(agent.activity, agent.title))
+            ThreadFallback(ThreadStatus.fallback(agent.activity, agent.title, asking = agent.question != null || agent.approval != null))
         }
         agent.error?.let {
             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 6.dp))

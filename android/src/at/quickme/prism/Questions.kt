@@ -208,7 +208,7 @@ object QuestionNotifications {
         // on its own screen.
         val chat = at.quickme.prism.assistant.ThreadChats.chatForAsk(c, agentId, threadId)
         val open = PendingIntent.getActivity(
-            c, if (chat != null) tag.hashCode() xor 1 else tag.hashCode(),
+            c, 0,
             if (chat != null) at.quickme.prism.assistant.AssistHistory.questionIntent(c, chat, id, agentId, threadId)
             else QuestionActivity.intent(c, id),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -254,6 +254,7 @@ class QuestionActivity : ComponentActivity() {
         const val EXTRA_THREAD = "thread"
 
         fun intent(c: Context, questionId: String): Intent = Intent(c, QuestionActivity::class.java)
+            .setData(at.quickme.prism.assistant.AssistHistory.askUri("question", questionId))
             .putExtra(EXTRA_QUESTION, questionId)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
 

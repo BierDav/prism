@@ -45,6 +45,7 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.foundation.layout.statusBars
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -168,6 +169,14 @@ object AssistHistory {
             .putExtra(EXTRA_CONVERSATION, id)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
 
+    /** Unique data URI (`prism://ask/<kind>/<id>`) so ask PendingIntents cannot collide on request code. */
+    internal fun askUri(kind: String, id: String): Uri = Uri.Builder()
+        .scheme("prism")
+        .authority("ask")
+        .appendPath(kind)
+        .appendPath(id)
+        .build()
+
     /**
      * Opens conversation [id] for approval [approvalId] from [threadId],
      * falling back to ApproveActivity if the chat no longer follows that
@@ -175,6 +184,7 @@ object AssistHistory {
      */
     fun approvalIntent(c: Context, id: String, approvalId: String, vararg threadIds: String?): Intent =
         intent(c, id)
+            .setData(askUri(KIND_APPROVAL, approvalId))
             .putExtra(EXTRA_ASK_KIND, KIND_APPROVAL)
             .putExtra(EXTRA_ASK_ID, approvalId)
             .putExtra(EXTRA_ASK_THREADS, threadIds.filterNotNull().filter { it.isNotBlank() }.distinct().toTypedArray())
@@ -186,6 +196,7 @@ object AssistHistory {
      */
     fun questionIntent(c: Context, id: String, questionId: String, vararg threadIds: String?): Intent =
         intent(c, id)
+            .setData(askUri(KIND_QUESTION, questionId))
             .putExtra(EXTRA_ASK_KIND, KIND_QUESTION)
             .putExtra(EXTRA_ASK_ID, questionId)
             .putExtra(EXTRA_ASK_THREADS, threadIds.filterNotNull().filter { it.isNotBlank() }.distinct().toTypedArray())

@@ -117,10 +117,12 @@ object ThreadLines {
 
     /**
      * Whether the chat shows the thread at work after its last line: it
-     * works, and nothing it shows runs already (a running step, the owner's
-     * words just sent).
+     * works, nothing it asks waits for the owner ([asking]: an open question
+     * or approval, even when the worker leaves questionPending false), and
+     * nothing it shows runs already (a running step, the owner's words just sent).
      */
-    fun working(activity: AgentActivity?, pending: Int = 0): Boolean {
+    fun working(activity: AgentActivity?, pending: Int = 0, asking: Boolean = false): Boolean {
+        if (asking) return false
         val agent = activity?.agent ?: return true
         if (agent.status != "running") return false
         val last = activity.items.lastOrNull()
@@ -150,16 +152,26 @@ object ThreadStatus {
     /** What the overlay shows without the thread's own surface: its state, title and latest step or answer. */
     data class Fallback(val state: State, val title: String, val line: String)
 
-    /** [agent]'s state in the overlay's words; none yet: it is starting, so working. */
-    fun state(agent: Agent?): State = when (agent?.status) {
-        null, "running" -> State.WORKING
-        "waiting" -> State.WAITING
-        "failed" -> State.FAILED
+    /**
+     * Whether [agent] is waiting for the owner. Workers keep `questionPending`
+     * false and publish open questions separately, so [hasQuestions] marks an
+     * active thread as waiting too.
+     */
+    fun waiting(agent: Agent?, hasQuestions: Boolean = false): Boolean =
+        agent?.status == "waiting" || hasQuestions
+
+    /** [agent]'s state in the overlay's words; none yet: starting (or waiting if an ask is already open). */
+    fun state(agent: Agent?, asking: Boolean = false): State = when {
+        agent == null -> if (asking) State.WAITING else State.WORKING
+        agent.status == "waiting" -> State.WAITING
+        asking && agent.active -> State.WAITING
+        agent.status == "running" -> State.WORKING
+        agent.status == "failed" -> State.FAILED
         else -> State.DONE
     }
 
     /** The fallback for [activity] ([title] the hand-off's, used until the thread names itself). */
-    fun fallback(activity: AgentActivity?, title: String): Fallback {
+    fun fallback(activity: AgentActivity?, title: String, asking: Boolean = false): Fallback {
         val agent = activity?.agent
         val name = agent?.title?.trim()?.takeIf { it.isNotEmpty() && it != "Agent" }
             ?: title.trim().ifEmpty { "T3 thread" }
@@ -170,7 +182,7 @@ object ThreadStatus {
             latest.type == "assistant_message" -> ThreadLines.plainLine(latest.text)
             else -> ThreadLines.label(latest)
         }
-        return Fallback(state(agent), name, line)
+        return Fallback(state(agent, asking), name, line)
     }
 
     /**
@@ -210,5 +222,46 @@ object ThreadStatus {
         is JsonObject -> e.any { (k, v) -> k == "action" || k == "event" || k == "functionCall" || hasAction(v) }
         is JsonArray -> e.any(::hasAction)
         is JsonPrimitive -> false
+    }
+}
+
+/**
+ * Decides when a followed thread should re-read open questions and approvals.
+ * Workers leave `questionPending` false, so open questions are fetched on the
+ * first read, on entering waiting, when an active thread ends while holding a
+ * question, and every [askIntervalMs] while the thread is active or waiting.
+ * Callers keep existing questions across polls that skip fetching and clear a
+ * question only when a fresh read no longer returns it (or once answered).
+ */
+class ThreadAskPoll(private val askIntervalMs: Long = ASK_MS) {
+    private var first = true
+    private var lastFetchMs = 0L
+    private var wasWaiting = false
+    private var wasActive = false
+
+    /** Whether the activity read at [nowMs] should also fetch open questions and approvals. */
+    fun shouldFetch(agent: Agent, hasQuestions: Boolean, nowMs: Long): Boolean {
+        val active = agent.active
+        val waiting = ThreadStatus.waiting(agent, hasQuestions)
+        val fetch = first ||
+            (waiting && !wasWaiting) ||
+            (wasActive && !active && hasQuestions) ||
+            ((active || waiting) && nowMs - lastFetchMs >= askIntervalMs)
+        first = false
+        wasWaiting = waiting
+        wasActive = active
+        if (fetch) lastFetchMs = nowMs
+        return fetch
+    }
+
+    /** Updates tracked waiting state after a fresh fetch returns [hasQuestions]. */
+    fun saw(agent: Agent, hasQuestions: Boolean) {
+        wasWaiting = ThreadStatus.waiting(agent, hasQuestions)
+        wasActive = agent.active
+    }
+
+    companion object {
+        /** How often an active or waiting thread's questions and approvals are re-read. */
+        const val ASK_MS = 10_000L
     }
 }

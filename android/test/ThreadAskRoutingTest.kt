@@ -98,36 +98,56 @@ class ThreadAskRoutingTest {
     }
 
     @Test
-    fun frontHoldersCountsOverlappingScreensAndReleasesOnPause() {
+    fun frontHoldersScopesInlineApprovalsAndCountsOverlappingScreens() {
         val holders = FrontHolders()
         assertFalse(holders.active)
+        assertFalse(holders.holds("ap-A"))
+        assertFalse(holders.holds("ap-B"))
+        assertFalse(holders.holds("ap-alert"))
 
-        val (firstActivated, leaveOverlay) = holders.enter()
-        assertTrue(firstActivated)
-        assertTrue(holders.active)
+        // Chat showing thread A's inline approval silences only ap-A, not thread B or Alerts.
+        val (overlayHeld, leaveOverlay) = holders.enter(setOf("ap-A"))
+        assertEquals(setOf("ap-A"), overlayHeld)
+        assertTrue(holders.holds("ap-A"))
+        assertFalse(holders.holds("ap-B"))
+        assertFalse(holders.holds("ap-alert"))
 
-        // Second screen (fullscreen chat or ApproveActivity) overlaps: stays active, does not re-trigger 0 -> 1.
-        val (secondActivated, leaveFullscreen) = holders.enter()
-        assertFalse(secondActivated)
-        assertTrue(holders.active)
+        // Fullscreen chat showing the same ap-A overlaps: ap-A is already held, other approvals still alert.
+        val (fullscreenHeld, leaveFullscreen) = holders.enter(setOf("ap-A"))
+        assertEquals(emptySet(), fullscreenHeld)
+        assertTrue(holders.holds("ap-A"))
+        assertFalse(holders.holds("ap-B"))
 
-        // Leaving the first screen (or ApproveActivity.onPause) keeps front active for the second.
+        // Leaving overlay keeps ap-A held for fullscreen; double-release does not steal fullscreen's hold.
         leaveOverlay()
-        assertTrue(holders.active)
-        // Double-release is ignored and never steals the remaining screen's hold.
+        assertTrue(holders.holds("ap-A"))
         leaveOverlay()
-        assertTrue(holders.active)
+        assertTrue(holders.holds("ap-A"))
 
-        // Pressing Home pauses the last resumed screen: front clears so later approvals pop up again.
+        // ApproveActivity holds everything (null = whole queue); releasing it leaves ap-A held for fullscreen
+        // while un-silencing ap-B and ap-alert again.
+        val (activityHeld, leaveActivity) = holders.enter()
+        assertNull(activityHeld)
+        assertTrue(holders.holds("ap-A"))
+        assertTrue(holders.holds("ap-B"))
+        assertTrue(holders.holds("ap-alert"))
+
+        leaveActivity()
+        assertTrue(holders.holds("ap-A"))
+        assertFalse(holders.holds("ap-B"))
+        assertFalse(holders.holds("ap-alert"))
+
+        // Pressing Home pauses fullscreen: ap-A clears so later approvals pop up again.
         leaveFullscreen()
         assertFalse(holders.active)
+        assertFalse(holders.holds("ap-A"))
         leaveFullscreen()
-        assertFalse(holders.active)
+        assertFalse(holders.holds("ap-A"))
 
-        // Resuming again transitions 0 -> 1 cleanly.
-        val (resumedAgain, leaveAgain) = holders.enter()
-        assertTrue(resumedAgain)
-        assertTrue(holders.active)
+        // Resuming again transitions ap-A back to newly held.
+        val (resumedHeld, leaveAgain) = holders.enter(setOf("ap-A"))
+        assertEquals(setOf("ap-A"), resumedHeld)
+        assertTrue(holders.holds("ap-A"))
         leaveAgain()
         assertFalse(holders.active)
     }

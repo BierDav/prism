@@ -27,6 +27,7 @@ import at.quickme.prism.Approver
 import at.quickme.prism.PrismApi
 import at.quickme.prism.PrismPush
 import at.quickme.prism.QuestionNotifications
+import at.quickme.prism.assistant.core.ThreadAskPoll
 import at.quickme.prism.assistant.core.ThreadLines
 import at.quickme.prism.shared.ActivityItem
 import at.quickme.prism.shared.Agent
@@ -37,9 +38,6 @@ import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.Question
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-
-/** How often a waiting thread's question and approvals are read again (a push reads them at once). */
-private const val ASK_MS = 10_000L
 
 /** Follow-ups sent into a thread that it doesn't show yet, by agent; shared by every screen of the chat. */
 object ThreadSends {
@@ -164,8 +162,7 @@ fun rememberFollowedAgent(
         val agentId = bound ?: return@LaunchedEffect
         val currentChat = chatId ?: return@LaunchedEffect
         var first = true
-        var asked = 0L
-        var waited = false
+        val askPoll = ThreadAskPoll()
         while (true) {
             try {
                 val now = PrismApi.call(context) { agentActivity(agentId) }
@@ -175,22 +172,20 @@ fun rememberFollowedAgent(
                 if (first && session.conversationId == currentChat && session.agentId == agentId) {
                     ThreadChats.note(context, currentChat, agentId, now.agent.t3?.threadId)
                 }
-                // What it asks: on the first read (and each push), as it
-                // starts waiting for the owner, and every ASK_MS while it waits.
-                val waiting = now.agent.status == "waiting"
+                // Workers leave questionPending false, so re-read asks on the
+                // first read (and each push), on entering waiting, and every
+                // ASK_MS while active/waiting; never clear an open question
+                // unless a fresh read no longer returns it (or it is answered).
                 val clock = android.os.SystemClock.elapsedRealtime()
-                if (first || waiting && (!waited || clock - asked >= ASK_MS)) {
-                    asked = clock
+                if (askPoll.shouldFetch(now.agent, questions.isNotEmpty(), clock)) {
                     questions = try {
                         PrismApi.call(context) { questions() }.filter { asks(it, agentId, now.agent) }
                     } catch (e: PrismError) {
                         questions
                     }
+                    askPoll.saw(now.agent, questions.isNotEmpty())
                     Approver.load(context)
-                } else if (!waiting && questions.isNotEmpty()) {
-                    questions = emptyList()
                 }
-                waited = waiting
             } catch (e: PrismError) {
                 error = e.message
             }
