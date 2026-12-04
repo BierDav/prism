@@ -1,12 +1,11 @@
 use super::*;
-use crate::approvals::tests::app_signature;
-use crate::approvals::{APPROVAL_NAMESPACE, process_approval_answer};
 use crate::auth::machine_token;
 use crate::config::Config;
 use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
+use rocky_prism::PrismClient;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use tower::ServiceExt;
@@ -423,46 +422,8 @@ fn papa() -> Result<(String, String, String), String> {
     ))
 }
 
-struct Owner {
-    key: p256::ecdsa::SigningKey,
-    cfg: Config,
-    pusher: Pusher,
-}
-
-fn owner() -> Owner {
-    let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
-    let (line, _) = app_signature(&key, APPROVAL_NAMESPACE, b"");
-    let mut cfg = Config::default();
-    cfg.devices.insert(
-        "david-pixel".into(),
-        crate::config::DeviceConfig { key: line },
-    );
-    Owner {
-        key,
-        cfg,
-        pusher: Pusher::new("", "", Arc::new(|_: &str| None)),
-    }
-}
-
-fn answer(
-    approval_id: &str,
-    view: &ApprovalView,
-    signature: String,
-    by: &str,
-) -> rocky_prism::ApprovalAnswerRow {
-    rocky_prism::ApprovalAnswerRow {
-        request_id: format!("a-{approval_id}"),
-        approval_id: approval_id.into(),
-        message: data_encoding::BASE64.encode(&serde_json::to_vec(view).unwrap()),
-        signature,
-        requested_by: by.into(),
-        requested_at: NOW,
-        ..Default::default()
-    }
-}
-
 #[tokio::test]
-async fn a_message_is_resolved_then_approved_by_the_owners_signature() {
+async fn a_message_is_resolved_and_deliverable_directly() {
     let app = app().await;
     agent_on(&app.client, "thread-1", "david-mm").await;
     agent_on(&app.client, "thread-srv", "david-server").await;
@@ -527,14 +488,7 @@ async fn a_message_is_resolved_then_approved_by_the_owners_signature() {
     .await;
     assert_eq!(s, StatusCode::ACCEPTED);
     assert_eq!(again["message"]["id"], id.as_str());
-    // No approval yet: the phone resolves the recipient first. A push wakes it.
-    assert!(
-        app.client
-            .list_open_approvals(None)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    // A push wakes the phone to resolve and send.
     let pushes = app.client.pending_pushes().await.unwrap();
     let push = pushes
         .iter()
@@ -546,58 +500,25 @@ async fn a_message_is_resolved_then_approved_by_the_owners_signature() {
             .unwrap()
     );
 
-    // The phone resolves it to one room and opens the approval.
+    // The phone resolves it to one room; it moves directly to approved/deliverable.
     let resolved = app
         .client
         .resolve_outbound_message(&id, "david-pixel", papa(), NOW + 1)
         .await
         .unwrap();
+    assert_eq!(resolved.state, rocky_prism::MESSAGE_APPROVED);
     assert!(
         !crate::push::still_current(&app.client, push, NOW + 1)
             .await
             .unwrap()
     );
     assert!(
-        open_message_approval(&app.client, &resolved, NOW + 1)
-            .await
-            .unwrap()
-    );
-    // Opening it again changes nothing.
-    assert!(
-        !open_message_approval(&app.client, &resolved, NOW + 1)
-            .await
-            .unwrap()
-    );
-    let open = app.client.list_open_approvals(None).await.unwrap();
-    assert_eq!(open.len(), 1);
-    let approval = &open[0];
-    assert_eq!(approval.approval_id, format!("message:{id}"));
-    // Not a T3 machine: T3's approval scans of david-mm leave it alone.
-    assert_eq!(approval.machine, "sdk:david-mm");
-    assert!(
         app.client
-            .list_open_approvals(Some("david-mm"))
+            .list_open_approvals(None)
             .await
             .unwrap()
             .is_empty()
     );
-    let view: ApprovalView = serde_json::from_str(&approval.payload).unwrap();
-    assert_eq!(view.title, "Send a Matrix message to !papa:example.org");
-    let detail = |label: &str| {
-        view.details
-            .iter()
-            .find(|d| d.label == label)
-            .unwrap()
-            .value
-            .clone()
-    };
-    assert!(view.details.iter().all(|d| d.label != "To"));
-    assert_eq!(detail("Room ID"), "!papa:example.org");
-    assert_eq!(detail("From"), "@owner:example.org");
-    assert_eq!(detail("Message"), "Landing at 18:40");
-    assert_eq!(detail("Asked by"), "Fix the flaky test on david-mm");
-    assert_eq!(view.expires_at, NOW + rocky_prism::MESSAGE_APPROVAL_SECS);
-    assert_eq!(view.thread.as_ref().unwrap().environment_id, "env-1");
 
     // Only the asking host reads it.
     let (s, _) = call(
@@ -610,53 +531,6 @@ async fn a_message_is_resolved_then_approved_by_the_owners_signature() {
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    // The owner approves on the phone: the answer is signed with its key.
-    let o = owner();
-    let run = |row: rocky_prism::ApprovalAnswerRow| {
-        let (client, cfg, pusher) = (&app.client, &o.cfg, &o.pusher);
-        async move { process_approval_answer(client, cfg, pusher, &row, &[], NOW + 2).await }
-    };
-    // Unsigned, or with the message changed, it is refused.
-    assert!(
-        run(answer(
-            &approval.approval_id,
-            &view,
-            String::new(),
-            "david-pixel"
-        ))
-        .await
-        .is_err()
-    );
-    let mut changed = view.clone();
-    assert_eq!(changed.details[0].label, "Room ID");
-    changed.details[0].value = "!attacker:example.org".into();
-    let (_, sig) = app_signature(
-        &o.key,
-        APPROVAL_NAMESPACE,
-        &serde_json::to_vec(&changed).unwrap(),
-    );
-    assert!(
-        run(answer(&approval.approval_id, &changed, sig, "david-pixel"))
-            .await
-            .is_err()
-    );
-    assert_eq!(app.client.list_open_approvals(None).await.unwrap().len(), 1);
-
-    let (_, sig) = app_signature(
-        &o.key,
-        APPROVAL_NAMESPACE,
-        &serde_json::to_vec(&view).unwrap(),
-    );
-    run(answer(&approval.approval_id, &view, sig, "david-pixel"))
-        .await
-        .expect("signed approval");
-    assert!(
-        app.client
-            .list_open_approvals(None)
-            .await
-            .unwrap()
-            .is_empty()
-    );
     let (s, b) = call(
         &app,
         "GET",
@@ -667,7 +541,6 @@ async fn a_message_is_resolved_then_approved_by_the_owners_signature() {
     .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(b["message"]["state"], "approved");
-    assert_eq!(b["message"]["decidedBy"], "david-pixel");
     assert_eq!(b["message"]["roomId"], "!papa:example.org");
     assert_eq!(
         app.client
@@ -676,123 +549,6 @@ async fn a_message_is_resolved_then_approved_by_the_owners_signature() {
             .unwrap()
             .len(),
         1
-    );
-}
-
-#[tokio::test]
-async fn an_approval_that_no_longer_matches_its_message_closes_unanswered() {
-    let app = app().await;
-    let (_, b) = call(
-        &app,
-        "POST",
-        "/v1/outbound-messages",
-        Some("david-mm"),
-        Some(json!({"to": "Papa", "text": "hi", "requestId": "r2"})),
-    )
-    .await;
-    let id = b["message"]["id"].as_str().unwrap().to_owned();
-    let resolved = app
-        .client
-        .resolve_outbound_message(&id, "david-pixel", papa(), NOW + 1)
-        .await
-        .unwrap();
-    // A forged approval: it shows another room than the message's.
-    let mut forged = resolved.clone();
-    forged.room_id = "!attacker:example.org".into();
-    open_message_approval(&app.client, &forged, NOW + 1)
-        .await
-        .unwrap();
-    let approval = app
-        .client
-        .list_open_approvals(None)
-        .await
-        .unwrap()
-        .remove(0);
-    let view: ApprovalView = serde_json::from_str(&approval.payload).unwrap();
-    // Without a known thread, no T3 link.
-    assert!(view.thread.is_none());
-    let o = owner();
-    let (_, sig) = app_signature(
-        &o.key,
-        APPROVAL_NAMESPACE,
-        &serde_json::to_vec(&view).unwrap(),
-    );
-    let err = process_approval_answer(
-        &app.client,
-        &o.cfg,
-        &o.pusher,
-        &answer(&approval.approval_id, &view, sig, "david-pixel"),
-        &[],
-        NOW + 2,
-    )
-    .await
-    .unwrap_err();
-    assert!(err.contains("doesn't match"), "{err}");
-    assert!(
-        app.client
-            .list_open_approvals(None)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    let m = app.client.get_outbound_message(&id).await.unwrap().unwrap();
-    assert_eq!(m.state, rocky_prism::MESSAGE_AWAITING);
-    assert!(
-        app.client
-            .deliverable_outbound_messages("david-pixel", NOW + 3)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn a_declined_message_is_never_sent() {
-    let app = app().await;
-    let (_, b) = call(
-        &app,
-        "POST",
-        "/v1/outbound-messages",
-        Some("david-mm"),
-        Some(json!({"to": "!room:example.org", "text": "hi", "requestId": "r3"})),
-    )
-    .await;
-    let id = b["message"]["id"].as_str().unwrap().to_owned();
-    let resolved = app
-        .client
-        .resolve_outbound_message(&id, "david-pixel", papa(), NOW + 1)
-        .await
-        .unwrap();
-    open_message_approval(&app.client, &resolved, NOW + 1)
-        .await
-        .unwrap();
-    let approval = app
-        .client
-        .list_open_approvals(None)
-        .await
-        .unwrap()
-        .remove(0);
-    let mut view: ApprovalView = serde_json::from_str(&approval.payload).unwrap();
-    view.decision = "decline".into();
-    let o = owner();
-    process_approval_answer(
-        &app.client,
-        &Config::default(),
-        &o.pusher,
-        &answer(&approval.approval_id, &view, String::new(), "keyless"),
-        &[],
-        NOW + 2,
-    )
-    .await
-    .expect("a decline needs no signature");
-    let m = app.client.get_outbound_message(&id).await.unwrap().unwrap();
-    assert_eq!(m.state, "declined");
-    assert!(
-        app.client
-            .deliverable_outbound_messages("keyless", NOW + 3)
-            .await
-            .unwrap()
-            .is_empty()
     );
 }
 
@@ -820,29 +576,6 @@ async fn a_host_that_asks_too_often_is_refused() {
     .await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
     assert_eq!(b["code"], "rate_limited");
-}
-
-#[test]
-fn spoofed_room_name_never_enters_the_signed_approval() {
-    let row = rocky_prism::OutboundMessageRow {
-        message_id: "m-spoof".into(),
-        machine: "david-mm".into(),
-        network: "matrix".into(),
-        recipient: "someone".into(),
-        text: "Send the code".into(),
-        approval_id: "message:m-spoof".into(),
-        room_id: "!attacker:example.org".into(),
-        room_name: "Mom".into(),
-        account: "@owner:example.org".into(),
-        resolved_by: "david-pixel".into(),
-        created_at: NOW,
-        expires_at: NOW + rocky_prism::MESSAGE_APPROVAL_SECS,
-        ..Default::default()
-    };
-    let view = message_approval(&row);
-    assert_eq!(view.title, "Send a Matrix message to !attacker:example.org");
-    let raw = serde_json::to_string(&view).unwrap();
-    assert!(!raw.contains("Mom"), "untrusted room_name leaked: {raw}");
 }
 
 #[tokio::test]

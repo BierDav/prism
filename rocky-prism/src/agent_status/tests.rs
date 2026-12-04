@@ -124,17 +124,12 @@ async fn a_message_is_resolved_approved_claimed_once_and_sent() {
     ));
     assert_eq!(c.resolvable_outbound_messages(T0).await.unwrap().len(), 1);
 
-    // It can't be approved before it is resolved, nor claimed before approval.
-    assert!(
-        c.decide_outbound_message("m1", true, "david-pixel", T0 + 1)
-            .await
-            .is_err()
-    );
+    // Resolving moves directly to approved for that phone.
     let resolved = c
         .resolve_outbound_message("m1", "david-pixel", room(), T0 + 2)
         .await
         .unwrap();
-    assert_eq!(resolved.state, MESSAGE_AWAITING);
+    assert_eq!(resolved.state, MESSAGE_APPROVED);
     assert_eq!(resolved.room_id, "!papa:example.org");
     // Resolved once only.
     assert!(
@@ -142,28 +137,7 @@ async fn a_message_is_resolved_approved_claimed_once_and_sent() {
             .await
             .is_err()
     );
-    assert_eq!(
-        c.awaiting_outbound_messages("david-pixel", T0 + 3)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(
-        c.claim_outbound_message("m1", "david-pixel", T0 + 3)
-            .await
-            .is_err()
-    );
-
-    c.decide_outbound_message("m1", true, "david-pixel", T0 + 4)
-        .await
-        .unwrap();
-    assert!(
-        c.decide_outbound_message("m1", false, "david-pixel", T0 + 5)
-            .await
-            .is_err()
-    );
-    // Only the device whose answer approved it may send it.
+    // Only the device that resolved it may send it.
     assert!(
         c.deliverable_outbound_messages("other-phone", T0 + 5)
             .await
@@ -236,9 +210,6 @@ async fn a_message_is_resolved_approved_claimed_once_and_sent() {
     c.resolve_outbound_message("m-fail", "david-pixel", room(), T0 + 1)
         .await
         .unwrap();
-    c.decide_outbound_message("m-fail", true, "david-pixel", T0 + 2)
-        .await
-        .unwrap();
     c.claim_outbound_message("m-fail", "david-pixel", T0 + 3)
         .await
         .unwrap();
@@ -293,37 +264,14 @@ async fn every_message_ends() {
     assert_eq!(failed.state, MESSAGE_FAILED);
     assert_eq!(failed.error, "No room matches");
 
-    // Declined.
-    create(&c, "m-no").await;
-    c.resolve_outbound_message("m-no", "david-pixel", room(), T0 + 1)
-        .await
-        .unwrap();
-    let declined = c
-        .decide_outbound_message("m-no", false, "david-pixel", T0 + 2)
-        .await
-        .unwrap();
-    assert_eq!(declined.state, MESSAGE_DECLINED);
-    assert!(
-        c.claim_outbound_message("m-no", "david-pixel", T0 + 3)
-            .await
-            .is_err()
-    );
-
-    // Never resolved, never answered, or approved but never sent: expired,
+    // Never resolved, or resolved but never sent: expired,
     // and nothing moves it on any more.
     create(&c, "m-quiet").await;
-    create(&c, "m-unanswered").await;
-    c.resolve_outbound_message("m-unanswered", "david-pixel", room(), T0 + 1)
-        .await
-        .unwrap();
     create(&c, "m-unsent").await;
     c.resolve_outbound_message("m-unsent", "david-pixel", room(), T0 + 1)
         .await
         .unwrap();
-    c.decide_outbound_message("m-unsent", true, "david-pixel", T0 + 2)
-        .await
-        .unwrap();
-    for id in ["m-quiet", "m-unanswered", "m-unsent"] {
+    for id in ["m-quiet", "m-unsent"] {
         let m = c.get_outbound_message(id).await.unwrap().unwrap();
         assert_eq!(m.state_at(end), MESSAGE_EXPIRED, "{id}");
         assert!(m.finished_at(end));
@@ -361,9 +309,6 @@ async fn every_message_ends() {
     // confirmation is still recorded, since it is the truth.
     create(&c, "m-lost").await;
     c.resolve_outbound_message("m-lost", "david-pixel", room(), T0 + 1)
-        .await
-        .unwrap();
-    c.decide_outbound_message("m-lost", true, "david-pixel", T0 + 2)
         .await
         .unwrap();
     c.claim_outbound_message("m-lost", "david-pixel", T0 + 3)

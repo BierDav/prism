@@ -150,10 +150,10 @@ export const GENERATED_DOCS: DocEntry[] = [
   {
     "topic": "messages.send",
     "title": "prism.messages.send()",
-    "summary": "Asks to send a message as the owner over Matrix.",
+    "summary": "Sends a message as the owner over Matrix.",
     "signature": "prism.messages.send(input: SendMessageInput): Promise<OutboundMessage>",
     "source": "sdk",
-    "body": "Asks to send a message as the owner over Matrix. The phone resolves a room name, contact or room ID the same way as its assistant. The owner sees the resolved room, Matrix account and exact text before approving. The phone verifies that signed approval and sends with its Matrix session. A new request returns as `resolving`. Use `prism.messages.wait(id)` or `prism.messages.get(id)` to follow it. Requests expire after 24 hours.",
+    "body": "Sends a message as the owner over Matrix. The phone resolves a room name, contact or room ID the same way as its assistant and sends it with its Matrix session. A new request returns as `resolving`. Use `prism.messages.wait(id)` or `prism.messages.get(id)` to follow it.\n\nBefore sending a message on the owner's behalf, show the owner the exact recipient and text and get explicit consent through a T3 question (unless the owner already asked for that exact send in the conversation). Never send in bulk or to new recipients without asking.",
     "examples": [
       "const msg = await prism.messages.send({ to: \"Papa\", text: \"Landing at 18:40\" });\nconst done = await prism.messages.wait(msg.id);\nif (done.state !== \"sent\") console.log(`Not sent: ${done.state} ${done.error ?? \"\"}`);"
     ],
@@ -225,7 +225,7 @@ export const GENERATED_DOCS: DocEntry[] = [
     "summary": "Sends an email from one of the owner's configured mail accounts, with optional `cc`, `bcc`, `html`, `inReplyTo`, `references` and base64 `attachments`.",
     "signature": "prism.mail.send(input: SendMailInput): Promise<SentMail>",
     "source": "sdk",
-    "body": "Sends an email from one of the owner's configured mail accounts, with optional `cc`, `bcc`, `html`, `inReplyTo`, `references` and base64 `attachments`.",
+    "body": "Sends an email from one of the owner's configured mail accounts, with optional `cc`, `bcc`, `html`, `inReplyTo`, `references` and base64 `attachments`.\n\nBefore sending an email on the owner's behalf, show the owner the exact recipients, subject, and text and get explicit consent through a T3 question (unless the owner already asked for that exact send in the conversation). Never send in bulk or to new recipients without asking.",
     "examples": [
       "await prism.mail.send({\n  to: \"alice@example.com\",\n  cc: [\"bob@example.com\"],\n  subject: \"Build report\",\n  text: \"Attached is the summary.\",\n  attachments: [{ filename: \"report.txt\", contentType: \"text/plain\", contentBase64: btoa(\"ok\") }],\n});"
     ],
@@ -240,7 +240,7 @@ export const GENERATED_DOCS: DocEntry[] = [
     "summary": "Replies to an existing email by its `messageId`, automatically populating `In-Reply-To`, `References`, `Re:` subject, and recipients (or all participants when `replyAll: true`).",
     "signature": "prism.mail.reply(input: ReplyMailInput): Promise<SentMail>",
     "source": "sdk",
-    "body": "Replies to an existing email by its `messageId`, automatically populating `In-Reply-To`, `References`, `Re:` subject, and recipients (or all participants when `replyAll: true`).",
+    "body": "Replies to an existing email by its `messageId`, automatically populating `In-Reply-To`, `References`, `Re:` subject, and recipients (or all participants when `replyAll: true`).\n\nBefore sending a reply on the owner's behalf, show the owner the exact recipients, subject, and text and get explicit consent through a T3 question (unless the owner already asked for that exact reply in the conversation). Never send in bulk or to new recipients without asking.",
     "examples": [
       "await prism.mail.reply({\n  messageId: hits[0].id,\n  text: \"Sounds good, thanks!\",\n  cc: [\"team@example.com\"],\n});"
     ],
@@ -462,7 +462,7 @@ export const GENERATED_DOCS: DocEntry[] = [
     "topic": "types.SendMailInput",
     "title": "SendMailInput",
     "summary": "Input of `prism.mail.send`.",
-    "signature": "interface SendMailInput {\n  to: string | string[];\n  cc?: string | string[];\n  bcc?: string | string[];\n  subject: string;\n  /** Plain-text body (at least one of `text` or `html` is required). */\n  text?: string;\n  /** HTML body. */\n  html?: string;\n  /** Account label, email address, or ID (optional if only one is configured). */\n  account?: string;\n  /** Message-ID being replied to. */\n  inReplyTo?: string;\n  /** Thread References header chain. */\n  references?: string[];\n  attachments?: MailAttachmentInput[];\n  /** Existing approved `mail:<id>` approval ID; omit to request owner approval automatically. */\n  approvalId?: string;\n  /** How long to wait for the owner's approval in milliseconds (default 15 minutes). */\n  approvalTimeoutMs?: number;\n  /** How often to poll for approval in milliseconds (default 2 seconds). */\n  approvalIntervalMs?: number;\n}",
+    "signature": "interface SendMailInput {\n  to: string | string[];\n  cc?: string | string[];\n  bcc?: string | string[];\n  subject: string;\n  /** Plain-text body (at least one of `text` or `html` is required). */\n  text?: string;\n  /** HTML body. */\n  html?: string;\n  /** Account label, email address, or ID (optional if only one is configured). */\n  account?: string;\n  /** Message-ID being replied to. */\n  inReplyTo?: string;\n  /** Thread References header chain. */\n  references?: string[];\n  attachments?: MailAttachmentInput[];\n}",
     "source": "sdk",
     "body": "Input of `prism.mail.send`.",
     "examples": [],
@@ -474,7 +474,7 @@ export const GENERATED_DOCS: DocEntry[] = [
     "topic": "types.ReplyMailInput",
     "title": "ReplyMailInput",
     "summary": "Input of `prism.mail.reply`.",
-    "signature": "interface ReplyMailInput {\n  /** The `id` (Message-ID) of the email to reply to. */\n  messageId: string;\n  /** Account label, email address, or ID (optional; inferred from the original message). */\n  account?: string;\n  /** Override recipients (defaults to the original message's `replyTo` or `from`). */\n  to?: string | string[];\n  /** Include original `to` and `cc` recipients (excluding the sending account) in `cc`. */\n  replyAll?: boolean;\n  cc?: string | string[];\n  bcc?: string | string[];\n  /** Override subject (defaults to `Re: <original subject>`). */\n  subject?: string;\n  text?: string;\n  html?: string;\n  attachments?: MailAttachmentInput[];\n  /** Existing approved `mail:<id>` approval ID; omit to request owner approval automatically. */\n  approvalId?: string;\n  /** How long to wait for the owner's approval in milliseconds (default 15 minutes). */\n  approvalTimeoutMs?: number;\n  /** How often to poll for approval in milliseconds (default 2 seconds). */\n  approvalIntervalMs?: number;\n}",
+    "signature": "interface ReplyMailInput {\n  /** The `id` (Message-ID) of the email to reply to. */\n  messageId: string;\n  /** Account label, email address, or ID (optional; inferred from the original message). */\n  account?: string;\n  /** Override recipients (defaults to the original message's `replyTo` or `from`). */\n  to?: string | string[];\n  /** Include original `to` and `cc` recipients (excluding the sending account) in `cc`. */\n  replyAll?: boolean;\n  cc?: string | string[];\n  bcc?: string | string[];\n  /** Override subject (defaults to `Re: <original subject>`). */\n  subject?: string;\n  text?: string;\n  html?: string;\n  attachments?: MailAttachmentInput[];\n}",
     "source": "sdk",
     "body": "Input of `prism.mail.reply`.",
     "examples": [],

@@ -234,8 +234,10 @@ fn message_row(r: &Row) -> OutboundMessageRow {
 fn may_follow(from: &str, to: &str) -> bool {
     matches!(
         (from, to),
-        (MESSAGE_RESOLVING, MESSAGE_AWAITING | MESSAGE_FAILED)
-            | (MESSAGE_AWAITING, MESSAGE_APPROVED | MESSAGE_DECLINED)
+        (
+            MESSAGE_RESOLVING,
+            MESSAGE_AWAITING | MESSAGE_APPROVED | MESSAGE_FAILED
+        ) | (MESSAGE_AWAITING, MESSAGE_APPROVED | MESSAGE_DECLINED)
             | (MESSAGE_APPROVED, MESSAGE_SENDING)
             | (MESSAGE_SENDING, MESSAGE_SENT | MESSAGE_FAILED)
     )
@@ -571,11 +573,12 @@ impl PrismClient {
                         "a resolved message needs its room ID and the sending account".into(),
                     ));
                 }
-                self.move_outbound_message(message_id, MESSAGE_AWAITING, now, |r| {
+                self.move_outbound_message(message_id, MESSAGE_APPROVED, now, |r| {
                     r.room_id = room_id;
                     r.room_name = room_name;
                     r.account = account;
                     r.resolved_by = device.to_owned();
+                    r.decided_by = device.to_owned();
                     Ok(())
                 })
                 .await

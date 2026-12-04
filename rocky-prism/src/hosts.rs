@@ -89,8 +89,6 @@ pub const HOST_SETTING_PREFIX: &str = "prism.host.";
 /// The `settings` key prefix of the leader's marks for hosts that have been
 /// down a while ([`PrismClient::mark_host_down`]).
 pub const HOST_DOWN_PREFIX: &str = "prism.down.";
-/// Prefix for mail approval IDs and machine keys in Rocky's `approvals` table.
-pub const MAIL_APPROVAL_PREFIX: &str = "mail:";
 /// The `settings` key prefix of hosts the leader forgot whose Rocky identity
 /// still waits to be demoted by the root holder
 /// ([`PrismClient::retire_host`]): the value is the node key, hex.
@@ -886,12 +884,8 @@ impl PrismClient {
         let Some(row) = self.get_open_approval(id).await? else {
             return Ok(None);
         };
-        let target = row
-            .machine
-            .strip_prefix(MAIL_APPROVAL_PREFIX)
-            .unwrap_or(&row.machine);
         Ok(self
-            .host_for_target(target)
+            .host_for_target(&row.machine)
             .await?
             .filter(|h| self.host_serves(h, SCAN_APPROVALS, now)))
     }

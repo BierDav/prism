@@ -86,7 +86,7 @@ export class PrismClient {
   readonly memory: MemoryApi;
   /** This thread's status, which the owner sees on their phone. */
   readonly status: StatusApi;
-  /** Messages sent as the owner, once they approve. */
+  /** Messages sent as the owner over Matrix. */
   readonly messages: MessagesApi;
   /** The owner's email accounts: read-only search, metadata inspection, sending and replies. */
   readonly mail: MailApi;
@@ -467,12 +467,15 @@ export class MessagesApi {
   }
 
   /**
-   * Asks to send a message as the owner over Matrix. The phone resolves a
-   * room name, contact or room ID the same way as its assistant. The owner
-   * sees the resolved room, Matrix account and exact text before approving.
-   * The phone verifies that signed approval and sends with its Matrix session.
-   * A new request returns as `resolving`. Use `prism.messages.wait(id)` or
-   * `prism.messages.get(id)` to follow it. Requests expire after 24 hours.
+   * Sends a message as the owner over Matrix. The phone resolves a room name,
+   * contact or room ID the same way as its assistant and sends it with its
+   * Matrix session. A new request returns as `resolving`. Use
+   * `prism.messages.wait(id)` or `prism.messages.get(id)` to follow it.
+   *
+   * Before sending a message on the owner's behalf, show the owner the exact
+   * recipient and text and get explicit consent through a T3 question (unless
+   * the owner already asked for that exact send in the conversation). Never
+   * send in bulk or to new recipients without asking.
    *
    * @topic messages.send
    * @example
@@ -639,6 +642,11 @@ export class MailApi {
    * optional `cc`, `bcc`, `html`, `inReplyTo`, `references` and base64
    * `attachments`.
    *
+   * Before sending an email on the owner's behalf, show the owner the exact
+   * recipients, subject, and text and get explicit consent through a T3
+   * question (unless the owner already asked for that exact send in the
+   * conversation). Never send in bulk or to new recipients without asking.
+   *
    * @topic mail.send
    * @example
    * await prism.mail.send({
@@ -668,88 +676,20 @@ export class MailApi {
       ...(input.inReplyTo ? { inReplyTo: input.inReplyTo } : {}),
       ...(input.references?.length ? { references: input.references } : {}),
       ...(input.attachments?.length ? { attachments: input.attachments } : {}),
-      ...(input.approvalId ? { approvalId: input.approvalId } : {}),
     };
-    const first = await this.#client.call<{
-      sent?: SentMail;
-      approval?: { approvalId: string; state: string };
-    }>("POST", "/v1/mail/send", payload);
-    if (first.sent) return first.sent;
-    const approvalId = first.approval?.approvalId;
-    if (!approvalId) {
-      throw new PrismError("POST /v1/mail/send: missing approvalId", "invalid", 202);
-    }
-    const deadline = Date.now() + (input.approvalTimeoutMs ?? 900_000);
-    const interval = Math.max(50, input.approvalIntervalMs ?? 2_000);
-    for (;;) {
-      let status: { approval: { approvalId: string; state: string } };
-      try {
-        status = await this.#client.call<{
-          approval: { approvalId: string; state: string };
-        }>("GET", `/v1/mail/approvals/${seg(approvalId)}`);
-      } catch (err) {
-        if (err instanceof PrismError && err.status === 429) {
-          if (Date.now() + interval > deadline) {
-            throw new PrismError("Timed out waiting for the owner to approve sending this email.", "approval_timeout", 408);
-          }
-          await new Promise((resolve) => setTimeout(resolve, interval));
-          continue;
-        }
-        throw err;
-      }
-      const state = status.approval?.state;
-      if (state === "approved") {
-        // The owner's answer may land on the dev host's replica slightly before
-        // it replicates to the leader pod. Retry transient replication-lag and
-        // non-leader responses until the deadline instead of failing and
-        // forcing a duplicate approval.
-        for (;;) {
-          try {
-            const final = await this.#client.call<{ sent: SentMail }>("POST", "/v1/mail/send", {
-              ...payload,
-              approvalId,
-            });
-            return final.sent;
-          } catch (err) {
-            const retryable =
-              err instanceof PrismError &&
-              ((err.status === 403 && err.code === "approval_required") ||
-                err.status === 404 ||
-                err.status === 503);
-            if (retryable && Date.now() + interval <= deadline) {
-              await new Promise((resolve) => setTimeout(resolve, interval));
-              continue;
-            }
-            throw err;
-          }
-        }
-      }
-      if (state === "declined") {
-        throw new PrismError("The owner declined sending this email.", "approval_denied", 403);
-      }
-      if (state === "expired") {
-        throw new PrismError("The email send approval expired.", "approval_expired", 410);
-      }
-      if (state === "sending") {
-        throw new PrismError("This email approval is already being sent.", "approval_in_progress", 409);
-      }
-      if (state === "sent") {
-        throw new PrismError("This email approval was already used and sent.", "approval_replayed", 409);
-      }
-      if (state === "failed") {
-        throw new PrismError("Sending this email failed after approval.", "send_failed", 502);
-      }
-      if (Date.now() + interval > deadline) {
-        throw new PrismError("Timed out waiting for the owner to approve sending this email.", "approval_timeout", 408);
-      }
-      await new Promise((resolve) => setTimeout(resolve, interval));
-    }
+    const answer = await this.#client.call<{ sent: SentMail }>("POST", "/v1/mail/send", payload);
+    return answer.sent;
   }
 
   /**
    * Replies to an existing email by its `messageId`, automatically populating
    * `In-Reply-To`, `References`, `Re:` subject, and recipients (or all
    * participants when `replyAll: true`).
+   *
+   * Before sending a reply on the owner's behalf, show the owner the exact
+   * recipients, subject, and text and get explicit consent through a T3
+   * question (unless the owner already asked for that exact reply in the
+   * conversation). Never send in bulk or to new recipients without asking.
    *
    * @topic mail.reply
    * @example
@@ -797,9 +737,6 @@ export class MailApi {
       inReplyTo: isRfcMessageId(original.id) ? original.id : undefined,
       references,
       attachments: input.attachments,
-      approvalId: input.approvalId,
-      approvalTimeoutMs: input.approvalTimeoutMs,
-      approvalIntervalMs: input.approvalIntervalMs,
     });
   }
 }

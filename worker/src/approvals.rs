@@ -715,40 +715,6 @@ pub async fn process_approval_answer(
             return Err("The approval signature is invalid.".into());
         }
     }
-    // An agent's outbound message (crate::agent_status): no T3 to answer.
-    if stored_row
-        .approval_id
-        .starts_with(crate::agent_status::MESSAGE_APPROVAL_PREFIX)
-    {
-        return crate::agent_status::answer_message_approval(
-            client,
-            pusher,
-            &stored_row,
-            &decision,
-            &req.requested_by,
-            now,
-        )
-        .await;
-    }
-    // An agent's outbound email (crate::mail_api): no T3 to answer.
-    if stored_row
-        .approval_id
-        .starts_with(crate::mail_api::MAIL_APPROVAL_PREFIX)
-    {
-        let decoded_message =
-            std::str::from_utf8(&message).map_err(|_| "Invalid approval answer.".to_string())?;
-        return crate::mail_api::answer_mail_approval(
-            client,
-            pusher,
-            &stored_row,
-            &decision,
-            &req.requested_by,
-            decoded_message,
-            &req.signature,
-            now,
-        )
-        .await;
-    }
     let Some(session) = sessions
         .iter()
         .find(|s| s.machine == stored_row.machine && s.expires_at > now)
