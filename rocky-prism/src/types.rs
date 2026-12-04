@@ -48,32 +48,16 @@ pub enum PrismError {
 /// transient kind never is, and a replica Rocky repairs while opening (Rocky
 /// #132) opens normally.
 ///
-/// False for every kind Rocky v0.1.0-beta.27 has: none says only that. The
-/// two failures that keep pods 1 and 2 from opening on 2026-12-04 arrive as
-/// kinds real failures share:
-///
-/// - `identity ledger or summary differs from its history`:
-///   `rocky_secure::Error::Corrupt`, which `rocky-sdk`'s `storage_error`
-///   folds into `ErrorKind::Storage` with I/O, SQLite and durability
-///   failures;
-/// - `checkpoint is behind this replica's pruned_prefix`:
-///   `rocky_secure`'s `denied()` (`Error::Rejected`), which becomes
-///   `ErrorKind::Rejected`, the kind of a peer's rejected message too.
-///
-/// Rocky's next release adds `ErrorKind::ReplicaDiverged` (code
-/// `replica_diverged`, never retryable): raised only when a replica's
-/// open-time verification finds the copy contradicting its own history,
-/// meaning "move the directory aside and join again as a new device". It
-/// also covers replicas broken by Rocky's own upgrade bugs, which a later
-/// Rocky release may open again, so the directory is set aside and never
-/// deleted. This keys on that kind alone, never on `Storage` or on message
-/// text.
+/// Only `ErrorKind::ReplicaDiverged` (Rocky v0.1.0-beta.28, code
+/// `replica_diverged`, never retryable): a replica's open-time verification
+/// found the copy contradicting its own history, meaning "move the directory
+/// aside and join again as a new device". It also covers replicas broken by
+/// Rocky's own upgrade bugs, which a later Rocky release may open again, so
+/// the directory is set aside and never deleted. This keys on that kind
+/// alone, never on `Storage` (which I/O, SQLite and durability failures
+/// share), `Rejected` (a peer's rejected message too) or on message text.
 pub fn is_broken_replica(kind: &rocky_sdk::ErrorKind) -> bool {
-    // TODO(rocky): when Prism moves to the Rocky release with
-    // `ErrorKind::ReplicaDiverged`, replace the two lines below with this one:
-    // `matches!(kind, rocky_sdk::ErrorKind::ReplicaDiverged)`.
-    let _ = kind;
-    false
+    matches!(kind, rocky_sdk::ErrorKind::ReplicaDiverged)
 }
 
 /// What [`PrismError::BrokenReplica`] says.
@@ -712,7 +696,8 @@ mod broken_replica_tests {
     /// (real I/O failures too), not `Rejected`, not any other. The rejoin path
     /// waits for Rocky's dedicated kind.
     #[test]
-    fn no_kind_rocky_has_today_sets_a_replica_aside() {
+    fn only_a_diverged_replica_is_set_aside() {
+        assert!(super::is_broken_replica(&ErrorKind::ReplicaDiverged));
         for kind in [
             ErrorKind::Storage,
             ErrorKind::Rejected,
