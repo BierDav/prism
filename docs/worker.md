@@ -998,13 +998,10 @@ database of its own would sync with nobody.
 
 ### A replica Rocky won't open
 
-A replica Rocky won't open and can't repair in place is set aside next to
-the data directory (`/data/prism-old-<unix seconds>`), never deleted
-(`provision::open`). Which failures count is Rocky's typed `ErrorKind`, never
-its message: `UnsupportedGeneration` (an older replica format,
-`PrismError::OldReplica`) and `rocky_prism::is_broken_replica`
-(`PrismError::BrokenReplica`). Whatever Rocky repairs while opening opens
-normally and is never set aside.
+Prism classifies open failures by Rocky's typed `ErrorKind`.
+`UnsupportedGeneration` identifies an older replica format (`OldReplica`).
+`is_broken_replica` identifies divergence (`BrokenReplica`). A replica that
+Rocky repairs during open continues normally.
 
 `is_broken_replica` is false for every kind Rocky v0.1.0-beta.27 has. The
 two failures that kept pods 1 and 2 from opening on 2026-12-04, `identity
@@ -1017,31 +1014,34 @@ only when open-time verification finds a replica contradicting its own
 history. The TODO in `is_broken_replica` marks where to enable recovery for
 that kind once Prism upgrades Rocky.
 
-Pod 0 never sets its replica aside by itself: it swaps in the owner device
-`prism-worker link-owner` prepared, or stops with the error. Another pod:
+Pod 0 can install the owner device prepared by `prism-worker link-owner`.
+Otherwise it stops with the open error. When `PRISM_WORKER_INVITATION` or
+`PRISM_WORKER_INVITATION_FILE` is set and opening with that invitation
+fails with `OldReplica` or `BrokenReplica`, startup asks for a fresh
+invitation and keeps the existing replica in place.
 
-1. Stops with the error if `/data/prism-rejoined` records a recovery attempt
-   within the last 24 hours. Investigate the repeat failure before clearing
-   the marker. If joining was interrupted, the next start requests a fresh
-   invitation without another set-aside.
-2. stops with the error, replica in place, if 3 replicas are set aside next
-   to the data directory already; the error names them. Nothing ever
-   deletes a replica set aside: operators and the Rocky team keep some for
-   diagnostics, so delete the ones nobody needs by hand. Every start logs
-   how many are set aside, their size together and their names.
-3. asks pod 0 for an invitation (`POST /v1/rocky/invite`, five tries). While
-   pod 0 doesn't answer, it stops with the error and leaves the replica in
-   place, so an outage of pod 0 never makes the followers drop their
-   replicas; the next start asks again.
-4. Records the recovery time in `/data/prism-rejoined` and sets the replica
-   aside.
-5. joins pod 0 with the invitation, as a new person under its pod name, and
-   asks pod 0 for the admin standing it had (`POST /v1/rocky/rejoined` on
-   pod 0's internal port, "Admin promotion"). The app releases move back.
-   `/data/prism-restore-admin` stays in place until the promotion request is
-   settled, so a restart retries it using the same new person.
+Other pods recover as follows:
 
-Each step logs one `prism-worker: replica:` or `prism-worker: rocky:` line.
+1. Check `/data/prism-rejoined` for a successful automatic swap in the
+   past 24 hours. Investigate a repeat failure before clearing the marker.
+   Startup also refuses recovery if three replicas are already set aside.
+   It logs their names, count, and total size for manual cleanup.
+2. Check the volume's available space. It must cover the current data
+   directory's logical size, plus the greater of 128 MiB or 25% of that
+   size. The replacement and the current replica share the volume while
+   recovery runs.
+3. Obtain an invitation from pod 0 (`POST /v1/rocky/invite`, up to five
+   tries). Join and verify that the new replica reopens in
+   `/data/prism-rejoin/replica`. A failed join removes only that staging
+   directory and leaves the active replica in place.
+4. Move the old replica to `/data/prism-old-<unix seconds>` and install the
+   verified replacement. Startup resumes an interrupted swap or restores
+   the original if the replacement fails to open at its final path. After
+   the swap, startup records its timestamp and restores Android releases.
+
+Keep the set-aside replicas for diagnostics until an operator removes them.
+After a follower rejoins, use `prism-worker make-admins` to restore its admin
+role if needed (see [Admin promotion](#admin-promotion)).
 
 ### Peers: contacts, apart from the invitation
 
@@ -1166,7 +1166,7 @@ device's own person are never demoted.
 
 Making or ending an admin takes the database's root key (the 24-word phrase
 in the `prism-root.key` of the replica that created the database), and only
-an admin replica can ask Rocky to do it. The worker serves three routes for this on its internal edge port (8081,
+an admin replica can ask Rocky to do it. The worker serves two routes for this on its internal edge port (8081,
 `PRISM_WORKER_EDGE_BIND`), which no ingress exposes, so the root key never
 passes through prism.quickme.at. They take the admin token, derived from
 `PRISM_EVENT_KEY`; the root key is the real gate.
@@ -1175,7 +1175,6 @@ passes through prism.quickme.at. They take the admin token, derived from
 | --- | --- |
 | `GET /v1/rocky/admins` | `{self: {person, node, admin, owner}, pending, stale, superseded}`: this worker's own standing, and (on an admin) the persons of the live pods and hosts that aren't admins yet, of the gone ones that still are, and of the replaced ones (a later member carries the same label: a pod or host that joined again); all three are `null` on a worker that can't list the members. A superseded person is never pending; it is stale only once its devices are gone. |
 | `POST /v1/rocky/admins` `{root, people?, demote?}` | Without `demote`: promotes `people` (hex person keys), or without them every pending pod and host, and then demotes every stale and retired one and finishes the retired hosts. With `demote`: demotes exactly those persons first (which ends their Rocky identities, their devices with them), then promotes `people`, or every pending pod and host not in `demote`, and demotes no one else; a person in both is `400`. Answers `{promotions, demotions, unlinked}` (`unlinked`: the retired machines now gone from the mesh), each `[{person, outcome, error?}]`, `outcome` being `promoted`, `alreadyAdmin`, `demoted`, `notAdmin`, `unknownPerson` or `refused` (with Rocky's `error`). One refusal doesn't stop the others. A text that isn't a root key phrase is `400`; a worker that isn't an admin answers `403` `not_admin`. |
-| `POST /v1/rocky/rejoined` `{name, person}` | Pod 0 promotes the newest live member labelled `name` (`prism-worker-<n>`, `n > 0`) if an older member with that label is an admin. It uses `PRISM_ROOT(_FILE)` or reads `prism-root.key` from its active or newest set-aside replica that holds it. Rocky verifies the key belongs to the database. The former person keeps its admin role. Answers `{person, outcome, error?, former?}` with `promoted`, `alreadyAdmin`, `notFormerAdmin` or `refused`. Errors include `404 unknown_person` while the join reaches pod 0, `409 no_root_key` when it holds no root key, and `400` for a mismatched label or older person. |
 
 `prism-worker make-admins <worker url> [person...] [--demote <person>...]`
 calls the `POST` route (`http://<pod>:8081`). It reads the root key phrase
@@ -1205,9 +1204,9 @@ succeeded or not. Running it again changes nothing for those already
 promoted; a finished Job of the same name starts nothing when applied
 again, so delete it first.
 
-The worker lends the root key to Rocky for one call. The promotion routes
-keep the key out of their responses and logs, and `/v1/rocky/rejoined`
-reads it from its existing location on pod 0 for each request.
+The root key is never stored, logged or returned. The worker lends it to
+Rocky for the one call. Its log and its answer list only each person and
+the outcome, and a rejected root key's error doesn't repeat the text.
 
 ## prism host
 

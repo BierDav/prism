@@ -1047,13 +1047,6 @@ prism.quickme.at"). The root key in the body is the real gate:
   Rocky's `error`). `400 invalid` when `root` is not a root key phrase; `403
   not_admin` on a worker that isn't an admin. The root key is used for this
   one call and never stored, logged or returned.
-- `POST /v1/rocky/rejoined` on pod 0's internal port accepts `{name, person}`.
-  Pod 0 uses its root key to promote the newest live member under a worker
-  pod's name (`prism-worker-<n>`, `n > 0`) if an older member with that name
-  is an admin. The former person keeps its admin role. The response includes
-  `{person, outcome, error?, former?}` with `promoted`, `alreadyAdmin`,
-  `notFormerAdmin` or `refused`. `404 unknown_person` means the join has yet
-  to reach pod 0. `409 no_root_key` means pod 0 holds no root key.
 
 `prism-worker make-admins` and `deploy/jobs/rocky-make-admins.yaml` call the
 `POST` route (docs/worker.md, "Admin promotion").
