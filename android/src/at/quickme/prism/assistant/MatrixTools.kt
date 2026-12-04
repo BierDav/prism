@@ -133,6 +133,13 @@ class MatrixClient(
         }
     }
 
+    /**
+     * The one joined room an SDK message goes to ([Matrix.recipient]), read
+     * fresh from the homeserver: ambiguity is an error, never a guess.
+     */
+    suspend fun recipient(query: String): Matrix.Room =
+        Matrix.recipient(rooms(fresh = true, limit = ALL), query, chatsOf(query.trim()))
+
     /** A room may turn on encryption after its entry in the local room list was read. */
     private suspend fun encrypted(roomId: String): Boolean = try {
         get(Matrix.encryptionPath(roomId))

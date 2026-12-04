@@ -47,7 +47,7 @@ object OutboundMessages {
     private suspend fun resolve(c: Context, matrix: MatrixClient, m: OutboundMessage) {
         val destination = runCatching {
             check(m.network == "matrix") { "This phone sends Matrix messages only." }
-            val room = matrix.room(m.to)
+            val room = matrix.recipient(m.to)
             val account = matrix.me()
             room to account
         }
@@ -81,6 +81,9 @@ object OutboundMessages {
         // never change the destination, and a new login must not send as someone else.
         val outcome = runCatching {
             check(matrix.me() == approved.account) { "The phone's Matrix account changed after approval." }
+            // At most once per message from this phone, even if a replica
+            // later shows the message as approved again: written before sending.
+            check(Sent.mark(c, m.id)) { "This phone already sent or tried to send message ${m.id}." }
             matrix.send(approved.roomId, approved.text, approved.txnId)
         }
         try {
@@ -95,6 +98,27 @@ object OutboundMessages {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Recording the outcome of ${m.id} failed", e)
+        }
+    }
+
+    /**
+     * The messages this phone claimed for sending, kept on the phone itself
+     * (not in the replica, which a dev host can write). An approval is valid
+     * for a day, so entries are kept for three.
+     */
+    internal object Sent {
+        private const val PREFS = "prism-outbound-sent"
+        private const val KEEP_MS = 3 * 24 * 3600 * 1000L
+
+        /** Records [id]; false when it was recorded before. */
+        @Synchronized
+        fun mark(c: Context, id: String, now: Long = System.currentTimeMillis()): Boolean {
+            val prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            if (prefs.contains(id)) return false
+            val edit = prefs.edit()
+            for ((key, at) in prefs.all) if ((at as? Long ?: 0L) < now - KEEP_MS) edit.remove(key)
+            // Synchronously: the record must exist before the message leaves.
+            return edit.putLong(id, now).commit()
         }
     }
 

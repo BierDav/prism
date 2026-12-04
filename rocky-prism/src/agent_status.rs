@@ -547,9 +547,8 @@ impl PrismClient {
         &self,
         now: i64,
     ) -> Result<Vec<OutboundMessageRow>, PrismError> {
-        Ok(self
-            .outbound_messages_where("state = 'resolving' AND expires_at > ?", params![now])
-            .await?)
+        self.outbound_messages_where("state = 'resolving' AND expires_at > ?", params![now])
+            .await
     }
 
     /// The phone `device` resolved the recipient to one room: `Ok((room_id,

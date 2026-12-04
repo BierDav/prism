@@ -68,6 +68,32 @@ describe("prism.status", () => {
     expect(err.message).toContain("Button");
   });
 
+  test("a rate-limited set waits out retryAfter once, then gives up", async () => {
+    let refusals = 1;
+    const { client, calls } = mockClient(
+      () =>
+        refusals-- > 0
+          ? json({ error: "One status every 5 seconds", code: "rate_limited", retryAfter: 0 }, 429)
+          : json({ status: { threadId: "t1" } }),
+      { threadId: "t1" },
+    );
+    expect(await client.status.set({ title: "Busy" })).toEqual({ threadId: "t1" } as never);
+    expect(calls).toHaveLength(2);
+
+    refusals = 5;
+    const err = await client.status.set({ title: "Busier" }).catch((e) => e);
+    expect(err).toMatchObject({ code: "rate_limited", status: 429, retryAfter: 0 });
+    expect(calls).toHaveLength(4);
+
+    refusals = 1;
+    const { client: slow, calls: slowCalls } = mockClient(
+      () => json({ error: "later", code: "rate_limited", retryAfter: 60 }, 429),
+      { threadId: "t1" },
+    );
+    await expect(slow.status.set({ title: "Busy" })).rejects.toMatchObject({ code: "rate_limited", retryAfter: 60 });
+    expect(slowCalls).toHaveLength(1);
+  });
+
   test("get returns null without a status; clear sends DELETE", async () => {
     const { client, calls } = mockClient(
       (req) => (req.method === "GET" ? json({ error: "none", code: "not_found" }, 404) : new Response(null, { status: 204 })),

@@ -47,7 +47,9 @@ On the dev hosts fleet installs the SDK at `~/node_modules/@prism/sdk`, so a
 script anywhere under the owner's home imports `@prism/sdk`. Scripts elsewhere
 can import `/etc/prism/sdk/src/index.ts`. The token is the host's own
 machine token, `token_file` in `/etc/prism/client.json`, which the owner's
-agents can read; the URL is the loopback `prism host`.
+agents can read; the URL is the loopback `prism host`. `prism host` gets
+the same file as `PRISM_HOST_MACHINE_TOKEN_FILE` and accepts that one token
+as itself without the cluster's event key (docs/worker.md, "prism host").
 
 The `prism` export creates its client on first use. Importing the SDK never
 throws. A missing configuration throws `PrismError` with code `config` on the
@@ -173,6 +175,13 @@ The worker validates every surface (`validate_surface`) and refuses it with
   `sendDataModel`, and `@call` only for the catalog's computing functions
   (`formatString`, `formatNumber`, …; never `openUrl`). A status never
   makes the phone act.
+- The worker checks the count, size and nesting depth (8) before walking
+  the JSON, and cuts quoted values on character boundaries in its errors.
+
+A status is untrusted text from an agent, so an app must draw it with an
+inert renderer: no network fetch for `Image` or `Icon` (show a placeholder,
+or only an image already on the device), no clickable links or Markdown
+links, and no action on tap beyond expanding the thread.
 
 The status components, which the apps draw (the JSON contract with the
 Android and macOS renderers):
@@ -185,10 +194,12 @@ Android and macOS renderers):
 
 String properties take a literal or a binding (`{"@path": "/key"}`); all
 components take `weight`. Only the dev host recorded for the thread may
-publish or clear its status. If the first write returns `not_found`, retry
-after Prism's next scan of running T3 threads. Status updates are limited to
-one every five seconds per thread. Statuses expire after seven days without
-an update.
+publish or clear its status. Ownership is checked on every write and fails
+closed: a thread no scan has recorded yet is `not_found`, so retry after
+Prism's next scan of running T3 threads. Status updates are limited to one
+every five seconds per thread (`429 rate_limited` with `retryAfter`, which
+`status.set` waits out once); writing an unchanged status costs nothing.
+Statuses expire after seven days without an update.
 
 ### Messages
 
@@ -215,6 +226,25 @@ resolution or approval and can submit up to 20 in an hour. Reuse an explicit
 phone fails to confirm a send within 15 minutes, the SDK reports `failed`
 with an uncertain delivery outcome. A late confirmation can still record
 the actual outcome.
+
+### Rollout
+
+Schema 14 adds `agent_status` and `outbound_messages`
+(rocky-prism/src/schema.rs). PR #129 also claims schema 14 and is unmerged.
+If both land before either ships in a pinned worker image, they share one
+v14, and the second PR to merge adds its tables to that v14. If one has
+already shipped, the other moves to v15. Neither is rebased onto the other
+in advance.
+
+Deploy in this order (docs/worker.md, "Schema changes"):
+
+1. Hold the worker image pin and fleet's Prism bump.
+2. Upgrade the verified issuer first.
+3. Confirm the new tables have replicated to the workers' replicas
+   (`prism host check` on a host shows the schema version). Then release
+   the worker image, then fleet (the hosts and the SDK), then the apps.
+   A phone on the old app never resolves or claims messages, so requests
+   expire after 24 hours and nothing is sent.
 
 ## Development
 

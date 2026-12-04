@@ -78,8 +78,9 @@ pub fn host_config(env: impl Fn(&str) -> Option<String>) -> Result<(Config, Conf
 }
 
 /// The host API's state: this host's replica and node (`machine`), the event
-/// key (`PRISM_EVENT_KEY(_FILE)`, without which every machine-token route
-/// answers 503), its server config, and its data directory for APKs.
+/// key (`PRISM_EVENT_KEY(_FILE)`) or the host's own machine token
+/// ([`host_token`]; without either every machine-token route answers 503),
+/// its server config, and its data directory for APKs.
 pub fn host_state(
     client: Arc<PrismClient>,
     machine: &str,
@@ -88,13 +89,35 @@ pub fn host_state(
     cluster_url: &str,
     env: impl Fn(&str) -> Option<String>,
 ) -> AppState {
-    let event_key = crate::auth::secret_from("PRISM_EVENT_KEY", env).map(String::into_bytes);
-    AppState::new(client, event_key)
+    let event_key = crate::auth::secret_from("PRISM_EVENT_KEY", &env).map(String::into_bytes);
+    let mut state = AppState::new(client, event_key);
+    state.host_token = host_token(machine, &env);
+    state
         .with_node(machine)
         .with_host_api(cluster_url)
         .with_apk_store(crate::android::ApkStore::Relay)
         .with_data_dir(data_dir.to_path_buf())
         .with_config(Arc::new(cfg))
+}
+
+/// This host's own machine token (`PRISM_HOST_MACHINE_TOKEN(_FILE)`, the
+/// `token_file` of /etc/prism/client.json that fleet gives every dev host),
+/// which the host's agents send to its loopback API (the Prism SDK). The
+/// host can't verify machine tokens without the workers' event key, which a
+/// dev host must not hold (it mints every machine's token), so it accepts
+/// exactly its own: a bearer equal to it is this machine. A token issued for
+/// another machine name is ignored, so the host never takes on another
+/// machine's identity.
+pub(crate) fn host_token(machine: &str, env: impl Fn(&str) -> Option<String>) -> Option<Arc<str>> {
+    let token = crate::auth::secret_from("PRISM_HOST_MACHINE_TOKEN", env)?;
+    let named = token.split_once('.').map(|(name, _)| name);
+    if named != Some(machine) {
+        eprintln!(
+            "prism-worker: host: PRISM_HOST_MACHINE_TOKEN is not {machine}'s machine token; ignoring it"
+        );
+        return None;
+    }
+    Some(Arc::from(token))
 }
 
 /// Who may read `GET /traefik` on a host: only a request with
