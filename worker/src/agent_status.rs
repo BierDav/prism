@@ -8,12 +8,14 @@
 //!   (`GET /v1/agents/{id}/activity`, `statusSurface`). `GET` reads it back,
 //!   `DELETE` clears it. Only the host that runs the thread may change it.
 //! - `POST /v1/outbound-messages` `{to, text, network?, threadId?,
-//!   requestId?}`: a message to send as the owner. It waits for the owner's
-//!   signed approval (an `approvals` row `message:<id>`, answered like T3's:
-//!   [`answer_message_approval`]); then the phone sends it with its Matrix
-//!   session and records the outcome (rocky-prism-ffi's
-//!   `/v1/outbound-messages/deliverable`). `GET /v1/outbound-messages/{id}`
-//!   says how far it got.
+//!   requestId?}`: a message to send as the owner (rocky-prism's
+//!   agent_status.rs has its states). The owner's phone resolves `to` to
+//!   one Matrix room and opens the approval [`message_approval`], which
+//!   names that room's ID, the sending account, the exact text and the
+//!   deadline; the owner's signed answer approves it
+//!   ([`answer_message_approval`], checked like T3's); the phone sends only
+//!   what its own key signed. `GET /v1/outbound-messages/{id}` says how far
+//!   it got.
 
 use crate::admin::error;
 use crate::approvals::{ApprovalDetail, ApprovalOption, ApprovalThread, ApprovalView};
@@ -28,9 +30,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use rocky_prism::{
-    AGENT_STATUS_MAX_BYTES, AGENT_STATUS_THREAD_MAX, AgentStatusRow, ApprovalRow,
-    MESSAGE_APPROVAL_SECS, MESSAGE_NETWORKS, MESSAGE_TEXT_MAX_CHARS, MESSAGE_TO_MAX_CHARS,
-    Notification, OutboundMessageRow, PrismClient, PrismError, sha256_hex, truncate,
+    AGENT_STATUS_MAX_BYTES, AGENT_STATUS_MIN_INTERVAL_SECS, AGENT_STATUS_THREAD_MAX,
+    AgentStatusRow, ApprovalRow, MESSAGE_APPROVAL_SECS, MESSAGE_NETWORKS, MESSAGE_TEXT_MAX_CHARS,
+    MESSAGE_TO_MAX_CHARS, MessageCreated, Notification, OutboundMessageRow, PrismClient,
+    PrismError, StatusWrite, sha256_hex, truncate,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -42,7 +45,7 @@ pub const SDK_PROMPT_NOTE: &str = "The owner follows you on their phone. Publish
 (`import { prism } from \"@prism/sdk\"` in a Bun script): call `prism.status.set(surface)` with an A2UI surface \
 (progress, metrics, a checklist, text) when you start, and again whenever your task or progress changes. \
 `prism.messages.send({ to, text })` sends a message as the owner once they approve it. \
-`prism.docs.search(\"status\")` explains both.";
+Use `prism.docs.search(\"status\")` and `prism.docs.search(\"messages\")` for examples.";
 
 /// Prism's A2UI catalog (android/…/assistant/core/PrismCatalog.kt).
 pub const PRISM_CATALOG_ID: &str = "https://prism.quickme.at/a2ui/catalog/v1";
@@ -299,12 +302,25 @@ struct Checker<'a> {
     ids: &'a HashSet<String>,
     errors: Vec<String>,
     refs: Vec<String>,
+    /// How deep [`Checker::any`] is in a value now.
+    depth: usize,
+}
+
+/// How deep a property's value may nest (objects and lists).
+const MAX_VALUE_DEPTH: usize = 8;
+
+/// At most `max` characters of `text`, cut on a character boundary.
+fn clip(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().take(max).collect();
+    if out.len() < text.len() {
+        out.push('…');
+    }
+    out
 }
 
 impl Checker<'_> {
     fn bad(&mut self, at: &str, what: &str, v: &Value) {
-        let mut got = v.to_string();
-        got.truncate(80);
+        let got = clip(&v.to_string(), 80);
         self.errors.push(format!("{at} must be {what} (got {got})"));
     }
 
@@ -327,8 +343,9 @@ impl Checker<'_> {
         if let Some(call) = o.get("@call") {
             if !call.as_str().is_some_and(|c| FUNCTIONS.contains(&c)) {
                 self.errors.push(format!(
-                    "{at}: \"@call\" must be one of {} (got {call})",
-                    FUNCTIONS.join(", ")
+                    "{at}: \"@call\" must be one of {} (got {})",
+                    FUNCTIONS.join(", "),
+                    clip(&call.to_string(), 80)
                 ));
             }
             if let Some(args) = o.get("args") {
@@ -346,6 +363,17 @@ impl Checker<'_> {
     }
 
     fn any(&mut self, v: &Value, at: &str) {
+        if self.depth >= MAX_VALUE_DEPTH {
+            self.errors
+                .push(format!("{at} nests deeper than {MAX_VALUE_DEPTH} levels"));
+            return;
+        }
+        self.depth += 1;
+        self.any_inner(v, at);
+        self.depth -= 1;
+    }
+
+    fn any_inner(&mut self, v: &Value, at: &str) {
         match v {
             Value::Object(o) => {
                 if !self.binding(v, at) {
@@ -540,6 +568,21 @@ pub fn validate_surface(surface: &Value) -> Result<Value, Vec<String>> {
             "the surface must be an object {surfaceId, catalogId, components, dataModel}".into(),
         ]);
     };
+    // The limits first, before walking anything the agent sent.
+    let size = surface.to_string().len();
+    if size > AGENT_STATUS_MAX_BYTES {
+        return Err(vec![format!(
+            "the surface is {size} bytes; it may have at most {AGENT_STATUS_MAX_BYTES}"
+        )]);
+    }
+    if let Some(list) = o.get("components").and_then(Value::as_array)
+        && list.len() > MAX_STATUS_COMPONENTS
+    {
+        return Err(vec![format!(
+            "too many components ({}, at most {MAX_STATUS_COMPONENTS})",
+            list.len()
+        )]);
+    }
     let mut errors = Vec::new();
     for key in o.keys() {
         if !matches!(
@@ -621,7 +664,8 @@ pub fn validate_surface(surface: &Value) -> Result<Value, Vec<String>> {
             errors.push(match kind {
                 None => format!("\"{id}\" has no \"component\" type"),
                 Some(other) => format!(
-                    "\"{id}\": \"{other}\" can't be in a status surface; use {}",
+                    "\"{id}\": \"{}\" can't be in a status surface; use {}",
+                    clip(other, 40),
                     COMPONENTS.join(", ")
                 ),
             });
@@ -632,6 +676,7 @@ pub fn validate_surface(surface: &Value) -> Result<Value, Vec<String>> {
             ids: &ids,
             errors: Vec::new(),
             refs: Vec::new(),
+            depth: 0,
         };
         for (key, v) in c {
             if matches!(
@@ -706,6 +751,21 @@ fn invalid(message: impl Into<String>) -> Response {
     error(StatusCode::BAD_REQUEST, message, "invalid")
 }
 
+/// `429`: try again in `retry_after` seconds.
+fn too_many(message: impl Into<String>, retry_after: i64) -> Response {
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({"error": message.into(), "code": "rate_limited", "retryAfter": retry_after})),
+    )
+        .into_response();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&retry_after.to_string()) {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, v);
+    }
+    response
+}
+
 fn storage(err: PrismError) -> Response {
     match err {
         PrismError::InvalidInput(m) => invalid(m),
@@ -730,7 +790,8 @@ fn valid_thread_id(id: &str) -> bool {
 
 /// What Prism knows of a T3 thread: the machine that runs it, its T3
 /// environment and its title, from T3's scans (`running_threads`), else
-/// from Prism's agents. None: Prism hasn't seen it.
+/// from Prism's agents, which are registered with their host when Prism
+/// launches them. None: Prism hasn't seen it.
 pub(crate) struct KnownThread {
     pub host: String,
     pub environment_id: String,
@@ -776,19 +837,35 @@ pub(crate) async fn known_thread(
     }))
 }
 
-/// Refuses a thread that runs on another host than `machine`.
+/// The thread, when it affirmatively runs on `machine`; a refusal
+/// otherwise, also for a thread Prism hasn't seen. Every agent on a host
+/// shares that host's token, so the host is the boundary: a thread-scoped
+/// credential would need T3 to hand each thread its own.
 #[allow(clippy::result_large_err)]
-async fn check_owner(state: &AppState, id: &str, machine: &str) -> Result<(), Response> {
+async fn owned_thread(state: &AppState, id: &str, machine: &str) -> Result<KnownThread, Response> {
     match known_thread(state, id).await {
-        Ok(Some(t)) if !t.host.is_empty() && t.host != machine => Err(error(
+        Ok(Some(t)) if !t.host.is_empty() && t.host == machine => Ok(t),
+        Ok(Some(t)) => Err(error(
             StatusCode::FORBIDDEN,
             format!(
-                "Thread {id} runs on {}, not {machine}: only its own host may publish its status.",
-                t.host
+                "Thread {} runs on {}, not {machine}: only its own host may publish for it.",
+                clip(id, 80),
+                if t.host.is_empty() {
+                    "an unknown host"
+                } else {
+                    t.host.as_str()
+                }
             ),
             "forbidden",
         )),
-        Ok(_) => Ok(()),
+        Ok(None) => Err(error(
+            StatusCode::NOT_FOUND,
+            format!(
+                "Prism hasn't seen thread {} yet: it knows the threads it launched and, within a minute, every top-level T3 thread. Try again shortly.",
+                clip(id, 80)
+            ),
+            "not_found",
+        )),
         Err(e) => Err(storage(e)),
     }
 }
@@ -802,6 +879,9 @@ fn status_json(row: &AgentStatusRow) -> Value {
     })
 }
 
+/// A status request's body at most: the surface's limit and its envelope.
+const MAX_STATUS_BODY_BYTES: usize = AGENT_STATUS_MAX_BYTES + 1024;
+
 pub(crate) async fn put_status(
     State(state): State<AppState>,
     Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
@@ -810,6 +890,12 @@ pub(crate) async fn put_status(
 ) -> Response {
     if !valid_thread_id(&id) {
         return invalid("Invalid thread ID.");
+    }
+    if body.len() > MAX_STATUS_BODY_BYTES {
+        return invalid(format!(
+            "The request is {} bytes; a status surface holds at most {AGENT_STATUS_MAX_BYTES}.",
+            body.len()
+        ));
     }
     let body: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -832,7 +918,7 @@ pub(crate) async fn put_status(
                 .into_response();
         }
     };
-    if let Err(refused) = check_owner(&state, &id, &machine).await {
+    if let Err(refused) = owned_thread(&state, &id, &machine).await {
         return refused;
     }
     let row = AgentStatusRow {
@@ -842,7 +928,15 @@ pub(crate) async fn put_status(
         updated_at: (state.now_fn)(),
     };
     match state.client.set_agent_status(&row).await {
-        Ok(()) => Json(json!({"status": status_json(&row)})).into_response(),
+        Ok(StatusWrite::Written | StatusWrite::Unchanged) => {
+            Json(json!({"status": status_json(&row)})).into_response()
+        }
+        Ok(StatusWrite::TooSoon(wait)) => too_many(
+            format!(
+                "A thread changes its status at most once every {AGENT_STATUS_MIN_INTERVAL_SECS} seconds; send the latest one in {wait} s."
+            ),
+            wait,
+        ),
         Err(e) => storage(e),
     }
 }
@@ -867,7 +961,7 @@ pub(crate) async fn delete_status(
     if !valid_thread_id(&id) {
         return invalid("Invalid thread ID.");
     }
-    if let Err(refused) = check_owner(&state, &id, &machine).await {
+    if let Err(refused) = owned_thread(&state, &id, &machine).await {
         return refused;
     }
     match state.client.clear_agent_status(&id).await {
@@ -879,10 +973,12 @@ pub(crate) async fn delete_status(
 // --- Outbound messages -------------------------------------------------------
 
 /// The approval that asks the owner about message `id`.
-pub(crate) const MESSAGE_APPROVAL_PREFIX: &str = "message:";
+pub const MESSAGE_APPROVAL_PREFIX: &str = "message:";
 /// Whose approvals these are (`approvals.machine`): never a T3 machine, so
 /// T3's approval scans leave them alone.
 const MESSAGE_APPROVAL_MACHINE_PREFIX: &str = "sdk:";
+/// The push that wakes the phone to resolve a new message's recipient.
+pub(crate) const MESSAGE_PENDING_PUSH: &str = "outbound.pending";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -911,11 +1007,13 @@ pub fn message_json(m: &OutboundMessageRow, now: i64) -> Value {
         "expiresAt": m.expires_at,
     });
     for (key, value) in [
-        ("decidedBy", &m.decided_by),
-        ("deliveredBy", &m.delivered_by),
-        ("room", &m.room),
-        ("eventId", &m.event_id),
-        ("error", &m.error),
+        ("roomId", m.room_id.clone()),
+        ("room", m.room_name.clone()),
+        ("account", m.account.clone()),
+        ("decidedBy", m.decided_by.clone()),
+        ("deliveredBy", m.delivered_by.clone()),
+        ("eventId", m.event_id.clone()),
+        ("error", m.error_at(now)),
     ] {
         if !value.is_empty() {
             v[key] = json!(value);
@@ -924,53 +1022,49 @@ pub fn message_json(m: &OutboundMessageRow, now: i64) -> Value {
     v
 }
 
-/// What the owner sees and signs for message `m`.
-fn message_approval(m: &OutboundMessageRow, thread: Option<&KnownThread>) -> ApprovalView {
+/// What the owner sees and signs for the resolved message `m`: the one
+/// room it goes to (its name and ID), the account that sends it, the exact
+/// text and the deadline. The phone sends only what an answer it signed
+/// over exactly this view allows (rocky-prism-ffi, `claim`), so every field
+/// here comes from the message as the worker and the resolving phone wrote
+/// it, never from the agent's thread alone.
+pub fn message_approval(m: &OutboundMessageRow) -> ApprovalView {
     let network = if m.network == "matrix" {
         "Matrix"
     } else {
         m.network.as_str()
     };
-    let mut asked_by = m.machine.clone();
-    if let Some(t) = thread.filter(|t| !t.title.is_empty()) {
-        asked_by = format!("{} on {}", t.title, m.machine);
-    }
+    let asked_by = if m.thread_title.is_empty() {
+        format!("An agent on {}", m.machine)
+    } else {
+        format!("{} on {}", m.thread_title, m.machine)
+    };
+    let detail = |label: &str, value: &str, code: bool| ApprovalDetail {
+        label: label.into(),
+        value: value.into(),
+        code,
+    };
     ApprovalView {
         id: m.approval_id.clone(),
-        title: truncate(&format!("Send a {network} message to {}", m.recipient), 200),
+        title: truncate(&format!("Send a {network} message to {}", m.room_name), 200),
         source: format!("An agent on {}", m.machine),
         requested_at: m.created_at,
         expires_at: m.expires_at,
         summary: truncate(&m.text, 300),
         details: vec![
-            ApprovalDetail {
-                label: "To".into(),
-                value: m.recipient.clone(),
-                code: false,
-            },
-            ApprovalDetail {
-                label: "Message".into(),
-                value: m.text.clone(),
-                code: false,
-            },
-            ApprovalDetail {
-                label: "Asked by".into(),
-                value: asked_by,
-                code: false,
-            },
-            ApprovalDetail {
-                label: "Sent as".into(),
-                value: format!("You, from your phone's {network} account, once you approve"),
-                code: false,
-            },
+            detail("To", &m.room_name, false),
+            detail("Room ID", &m.room_id, true),
+            detail("From", &m.account, true),
+            detail("Message", &m.text, false),
+            detail("Asked for", &m.recipient, false),
+            detail("Asked by", &asked_by, false),
+            detail("Phone", &m.resolved_by, false),
         ],
-        thread: thread
-            .filter(|t| !t.environment_id.is_empty() && !m.thread_id.is_empty())
-            .map(|t| ApprovalThread {
-                environment_id: t.environment_id.clone(),
-                thread_id: m.thread_id.clone(),
-                title: (!t.title.is_empty()).then(|| t.title.clone()),
-            }),
+        thread: (!m.thread_id.is_empty() && !m.environment_id.is_empty()).then(|| ApprovalThread {
+            environment_id: m.environment_id.clone(),
+            thread_id: m.thread_id.clone(),
+            title: (!m.thread_title.is_empty()).then(|| m.thread_title.clone()),
+        }),
         options: vec![
             ApprovalOption {
                 decision: "accept".into(),
@@ -987,11 +1081,38 @@ fn message_approval(m: &OutboundMessageRow, thread: Option<&KnownThread>) -> App
     }
 }
 
+/// Opens (or keeps open) the owner's approval of the resolved message `m`;
+/// idempotent, so a phone that stopped between resolving and opening it
+/// opens it on its next pass.
+pub async fn open_message_approval(
+    client: &PrismClient,
+    m: &OutboundMessageRow,
+    now: i64,
+) -> Result<bool, PrismError> {
+    let view = message_approval(m);
+    let payload = serde_json::to_string(&view).map_err(|e| PrismError::Storage(e.to_string()))?;
+    client
+        .upsert_open_approval(&ApprovalRow {
+            approval_id: m.approval_id.clone(),
+            machine: format!("{MESSAGE_APPROVAL_MACHINE_PREFIX}{}", m.machine),
+            thread_id: m.thread_id.clone(),
+            request_id: m.message_id.clone(),
+            payload,
+            state: "open".into(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+}
+
 pub(crate) async fn post_message(
     State(state): State<AppState>,
     Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
     body: Bytes,
 ) -> Response {
+    if body.len() > 16 << 10 {
+        return invalid("The request is too large.");
+    }
     let req: SendMessage = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return invalid(format!("invalid request: {e}")),
@@ -1021,38 +1142,50 @@ pub(crate) async fn post_message(
             MESSAGE_NETWORKS.join(", ")
         ));
     }
-    let thread_id = req
-        .thread_id
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("")
-        .to_owned();
-    if !thread_id.is_empty() && !valid_thread_id(&thread_id) {
+    let asked_thread = req.thread_id.as_deref().map(str::trim).unwrap_or("");
+    if !asked_thread.is_empty() && !valid_thread_id(asked_thread) {
         return invalid("Invalid thread ID.");
     }
     let request_id = req.request_id.as_deref().map(str::trim).unwrap_or("");
     if request_id.len() > 200 {
         return invalid("requestId is too long.");
     }
+    // The owner sees the asking thread only when it runs on this host; a
+    // thread of another host is refused, one Prism hasn't seen is left out.
+    let (thread_id, thread_title, environment_id) = if asked_thread.is_empty() {
+        Default::default()
+    } else {
+        match known_thread(&state, asked_thread).await {
+            Ok(Some(t)) if t.host == machine => {
+                (asked_thread.to_owned(), t.title, t.environment_id)
+            }
+            Ok(Some(_)) => {
+                return error(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "Thread {} doesn't run on {machine}.",
+                        clip(asked_thread, 80)
+                    ),
+                    "forbidden",
+                );
+            }
+            Ok(None) => Default::default(),
+            Err(e) => return storage(e),
+        }
+    };
     let now = (state.now_fn)();
     let seed = if request_id.is_empty() {
-        format!("{machine}\0{thread_id}\0{to}\0{text}\0{now}")
+        format!("{machine}\0{asked_thread}\0{to}\0{text}\0{now}")
     } else {
         format!("{machine}\0{request_id}")
     };
     let message_id = format!("msg-{}", &sha256_hex(&seed)[..24]);
-    let thread = if thread_id.is_empty() {
-        None
-    } else {
-        match known_thread(&state, &thread_id).await {
-            Ok(t) => t,
-            Err(e) => return storage(e),
-        }
-    };
     let row = OutboundMessageRow {
         message_id: message_id.clone(),
         machine: machine.clone(),
-        thread_id: thread_id.clone(),
+        thread_id,
+        thread_title: truncate(&thread_title, 200),
+        environment_id,
         network,
         recipient: to.to_owned(),
         text: text.to_owned(),
@@ -1062,65 +1195,32 @@ pub(crate) async fn post_message(
         expires_at: now + MESSAGE_APPROVAL_SECS,
         ..OutboundMessageRow::default()
     };
-    let (stored, created) = match state.client.create_outbound_message(&row).await {
-        Ok(r) => r,
+    let stored = match state.client.create_outbound_message(&row).await {
+        Ok(MessageCreated::New(m)) => {
+            // Wakes the phone to resolve the recipient; the leader posts it
+            // while the message still waits for that (crate::push).
+            let push = Notification {
+                kind: MESSAGE_PENDING_PUSH.into(),
+                key: format!("{MESSAGE_PENDING_PUSH}:{message_id}"),
+                time: now,
+                title: "An agent asks to send a message".into(),
+                host: machine.clone(),
+                ..Notification::default()
+            };
+            if let Err(e) = state.client.queue_push(&push, now).await {
+                eprintln!("prism-worker: queueing the push for {message_id} failed: {e}");
+            }
+            m
+        }
+        Ok(MessageCreated::Existing(m)) => m,
+        Ok(MessageCreated::Limited(why)) => return too_many(why, 60),
         Err(e) => return storage(e),
     };
-    if created && let Err(e) = ask_owner(&state.client, &stored, thread.as_ref(), now).await {
-        return storage(e);
-    }
     (
         StatusCode::ACCEPTED,
         Json(json!({"message": message_json(&stored, now)})),
     )
         .into_response()
-}
-
-/// Opens the approval for `m` and wakes the owner's phone for it.
-async fn ask_owner(
-    client: &PrismClient,
-    m: &OutboundMessageRow,
-    thread: Option<&KnownThread>,
-    now: i64,
-) -> Result<(), PrismError> {
-    let view = message_approval(m, thread);
-    let payload = serde_json::to_string(&view).map_err(|e| PrismError::Storage(e.to_string()))?;
-    let opened = client
-        .upsert_open_approval(&ApprovalRow {
-            approval_id: m.approval_id.clone(),
-            machine: format!("{MESSAGE_APPROVAL_MACHINE_PREFIX}{}", m.machine),
-            thread_id: m.thread_id.clone(),
-            request_id: m.message_id.clone(),
-            payload,
-            state: "open".into(),
-            created_at: now,
-            updated_at: now,
-        })
-        .await?;
-    if opened {
-        // The leader posts it (crate::push), after checking it is still open.
-        client
-            .queue_push(
-                &Notification {
-                    kind: "approval.pending".into(),
-                    key: format!("approval.pending:{}", m.approval_id),
-                    time: now,
-                    title: view.title.clone(),
-                    body: view.summary.clone(),
-                    host: m.machine.clone(),
-                    thread_id: m.thread_id.clone(),
-                    environment_id: view
-                        .thread
-                        .as_ref()
-                        .map(|t| t.environment_id.clone())
-                        .unwrap_or_default(),
-                    ..Notification::default()
-                },
-                now,
-            )
-            .await?;
-    }
-    Ok(())
 }
 
 pub(crate) async fn get_message(
@@ -1137,10 +1237,35 @@ pub(crate) async fn get_message(
     }
 }
 
+async fn close_message_approval(
+    client: &PrismClient,
+    pusher: &Pusher,
+    id: &str,
+    how: &str,
+    now: i64,
+) -> Result<(), String> {
+    client
+        .close_approval(id, how, now)
+        .await
+        .map_err(|e| e.to_string())?;
+    let n = Notification {
+        kind: "approval.closed".into(),
+        key: format!("approval.closed:{id}"),
+        time: now,
+        title: "Approval closed".into(),
+        ..Notification::default()
+    };
+    let _ = pusher.deliver(client, &[n], now).await;
+    Ok(())
+}
+
 /// The owner answered the approval of an outbound message (`stored`, an
 /// open `message:` approval), with `decision` signed by `device` when it
-/// accepts (crate::approvals checked it): the message is approved for the
-/// phone to send, or declined.
+/// accepts (crate::approvals checked it against the stored view): the
+/// message is approved for that device to send, or declined. The approval
+/// closes only once the message moved; a storage failure leaves it open to
+/// answer again, and an approval that no longer matches its message (or a
+/// message that moved on) closes unanswered.
 pub(crate) async fn answer_message_approval(
     client: &PrismClient,
     pusher: &Pusher,
@@ -1149,27 +1274,35 @@ pub(crate) async fn answer_message_approval(
     device: &str,
     now: i64,
 ) -> Result<(), String> {
-    let approved = decision.starts_with("accept");
-    let outcome = client
-        .decide_outbound_message(&stored.request_id, approved, device, now)
-        .await;
-    client
-        .close_approval(&stored.approval_id, "answered", now)
-        .await
-        .map_err(|e| e.to_string())?;
-    let n = Notification {
-        kind: "approval.closed".into(),
-        key: format!("approval.closed:{}", stored.approval_id),
-        time: now,
-        title: "Approval closed".into(),
-        ..Notification::default()
+    let message = match client.get_outbound_message(&stored.request_id).await {
+        Ok(m) => m,
+        Err(e) => return Err(e.to_string()),
     };
-    let _ = pusher.deliver(client, &[n], now).await;
-    match outcome {
-        Ok(_) => Ok(()),
-        Err(PrismError::NotFound) => Err("The message is gone.".into()),
-        Err(PrismError::Conflict(m)) => Err(m),
-        Err(e) => Err(e.to_string()),
+    let matches = message.as_ref().is_some_and(|m| {
+        serde_json::to_string(&message_approval(m)).ok().as_deref() == Some(stored.payload.as_str())
+    });
+    if !matches {
+        close_message_approval(client, pusher, &stored.approval_id, "closed", now).await?;
+        return Err("This approval doesn't match its message any more.".into());
+    }
+    let approved = decision == "accept";
+    if approved && message.is_some_and(|m| m.resolved_by != device) {
+        return Err("Approve this message on the phone that resolved its recipient.".into());
+    }
+    match client
+        .decide_outbound_message(&stored.request_id, approved, device, now)
+        .await
+    {
+        Ok(_) => close_message_approval(client, pusher, &stored.approval_id, "answered", now).await,
+        Err(PrismError::Conflict(m)) => {
+            close_message_approval(client, pusher, &stored.approval_id, "closed", now).await?;
+            Err(m)
+        }
+        Err(PrismError::NotFound) => {
+            close_message_approval(client, pusher, &stored.approval_id, "closed", now).await?;
+            Err("The message is gone.".into())
+        }
+        Err(e) => Err(format!("Recording the answer failed ({e}); answer again.")),
     }
 }
 

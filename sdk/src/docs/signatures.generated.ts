@@ -150,10 +150,10 @@ export const GENERATED_DOCS: DocEntry[] = [
   {
     "topic": "messages.send",
     "title": "prism.messages.send()",
-    "summary": "Asks to send a message as the owner, over Matrix.",
+    "summary": "Asks to send a message as the owner over Matrix.",
     "signature": "prism.messages.send(input: SendMessageInput): Promise<OutboundMessage>",
     "source": "sdk",
-    "body": "Asks to send a message as the owner, over Matrix. It is an outward action, so it never goes out unasked: the owner's phone shows an approval with the recipient and the exact text, and only their signed approval releases it. Then the phone sends it with the owner's own Matrix session, finding the recipient as the phone's assistant does (a room's or contact's name, or a room ID). Returns at once with state `awaiting_approval`; follow it with `prism.messages.wait(id)` or `prism.messages.get(id)`. The owner has 24 hours to answer.",
+    "body": "Asks to send a message as the owner over Matrix. The phone resolves a room name, contact or room ID the same way as its assistant. The owner sees the resolved room, Matrix account and exact text before approving. The phone verifies that signed approval and sends with its Matrix session. A new request returns as `resolving`. Use `prism.messages.wait(id)` or `prism.messages.get(id)` to follow it. Requests expire after 24 hours.",
     "examples": [
       "const msg = await prism.messages.send({ to: \"Papa\", text: \"Landing at 18:40\" });\nconst done = await prism.messages.wait(msg.id);\nif (done.state !== \"sent\") console.log(`Not sent: ${done.state} ${done.error ?? \"\"}`);"
     ],
@@ -165,10 +165,10 @@ export const GENERATED_DOCS: DocEntry[] = [
   {
     "topic": "messages.get",
     "title": "prism.messages.get()",
-    "summary": "Reads how far a message got: waiting for the owner, declined, expired, approved, sending, sent (with its room and event) or failed (with why).",
+    "summary": "Reads the message's current state, from resolving the recipient to the outcome.",
     "signature": "prism.messages.get(id: string): Promise<OutboundMessage>",
     "source": "sdk",
-    "body": "Reads how far a message got: waiting for the owner, declined, expired, approved, sending, sent (with its room and event) or failed (with why).",
+    "body": "Reads the message's current state, from resolving the recipient to the outcome. A sent message includes the room and event. A failure includes its reason.",
     "examples": [],
     "related": [
       "types.OutboundMessage"
@@ -319,9 +319,9 @@ export const GENERATED_DOCS: DocEntry[] = [
     "topic": "types.OutboundMessage",
     "title": "OutboundMessage",
     "summary": "A message an agent asked to send as the owner.",
-    "signature": "interface OutboundMessage {\n  id: string;\n  network: string;\n  to: string;\n  text: string;\n  state: \"awaiting_approval\" | \"approved\" | \"declined\" | \"expired\" | \"sending\" | \"sent\" | \"failed\";\n  threadId: string;\n  machine: string;\n  /** Unix seconds. */\n  createdAt: number;\n  updatedAt: number;\n  /** The owner's approval is no longer taken after this. */\n  expiresAt: number;\n  /** The device whose answer decided it. */\n  decidedBy?: string;\n  /** The room it went to, once sent. */\n  room?: string;\n  /** The sent Matrix event. */\n  eventId?: string;\n  /** Why it failed. */\n  error?: string;\n}",
+    "signature": "interface OutboundMessage {\n  id: string;\n  network: string;\n  to: string;\n  text: string;\n  state: \"resolving\" | \"awaiting_approval\" | \"approved\" | \"declined\" | \"expired\" | \"sending\" | \"sent\" | \"failed\";\n  threadId: string;\n  machine: string;\n  /** Unix seconds. */\n  createdAt: number;\n  updatedAt: number;\n  /** The owner's approval is no longer taken after this. */\n  expiresAt: number;\n  /** The device whose answer decided it. */\n  decidedBy?: string;\n  /** The resolved Matrix room ID. */\n  roomId?: string;\n  /** The name of the resolved room. */\n  room?: string;\n  /** The Matrix account that will send it. */\n  account?: string;\n  /** The sent Matrix event. */\n  eventId?: string;\n  /** Why it failed. */\n  error?: string;\n}",
     "source": "sdk",
-    "body": "A message an agent asked to send as the owner. `state` is `awaiting_approval`, then `declined` or `expired`, or `approved`, then `sending` and `sent` or `failed`.",
+    "body": "A message an agent asked to send as the owner.",
     "examples": [],
     "related": []
   },

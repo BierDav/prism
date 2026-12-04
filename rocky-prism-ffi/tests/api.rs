@@ -2,6 +2,11 @@
 //! reads of what the leader wrote, and actions the leader runs and answers
 //! through sync. A task on the worker's replica stands in for the leader.
 
+use prism_worker::{
+    approvals::{APPROVAL_NAMESPACE, process_approval_answer, sshsig_testing::app_signature},
+    config::{Config, DeviceConfig},
+    push::Pusher,
+};
 use rocky_prism::{
     AGENT_STOP, AgentRow, AlertActionOutcome, ApprovalRow, MachineRow, NewPublication,
     PUBLICATION_AUTHENTICATED, PrismClient, ProjectIconRow, QuestionRow, RunningThreadRow,
@@ -55,9 +60,18 @@ async fn call_waiting(
 
 /// Calls `GET path` until `done` accepts its body.
 async fn eventually(replica: &Replica, path: &str, done: impl Fn(&Value) -> bool) -> Value {
+    eventually_call(replica, "GET", path, done).await
+}
+
+async fn eventually_call(
+    replica: &Replica,
+    method: &str,
+    path: &str,
+    done: impl Fn(&Value) -> bool,
+) -> Value {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let (status, body) = call(replica, "GET", path, None).await;
+        let (status, body) = call(replica, method, path, None).await;
         if status == 200 && done(&body) {
             return body;
         }
@@ -1048,7 +1062,7 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
         })
         .await
         .expect("status");
-    for (id, approve) in [("m-yes", true), ("m-no", false)] {
+    for id in ["m-yes", "m-no"] {
         worker
             .create_outbound_message(&rocky_prism::OutboundMessageRow {
                 message_id: id.into(),
@@ -1065,10 +1079,6 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
             })
             .await
             .expect("message");
-        worker
-            .decide_outbound_message(id, approve, "david-pixel", t)
-            .await
-            .expect("decide");
     }
 
     let on_phone = open_provisioned_replica(
@@ -1093,36 +1103,126 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
     let plain = eventually(phone, "/v1/agents/t-plain/activity", |_| true).await;
     assert!(plain.get("statusSurface").is_none(), "{plain}");
 
-    // Only the approved message is the phone's to send.
-    let ready = eventually(phone, "/v1/outbound-messages/deliverable", |b| {
-        b["messages"].as_array().is_some_and(|m| !m.is_empty())
+    let sweep = "/v1/outbound-messages/sweep";
+    let work = eventually_call(phone, "POST", sweep, |b| {
+        b["resolve"].as_array().is_some_and(|m| m.len() == 2)
     })
     .await;
-    let ids: Vec<&str> = ready["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(ids, ["m-yes"]);
-    assert_eq!(ready["messages"][0]["to"], "Papa");
+    assert_eq!(work["deliver"], json!([]));
 
-    let (s, b) = call(phone, "POST", "/v1/outbound-messages/m-yes/claim", None).await;
+    let key = p256::ecdsa::SigningKey::from_slice(&[1; 32]).unwrap();
+    let (public_key, _) = app_signature(&key, APPROVAL_NAMESPACE, b"");
+    let key_body = json!({"publicKey": public_key});
+    let mut config = Config::default();
+    config
+        .devices
+        .insert("david-pixel".into(), DeviceConfig { key: public_key });
+    let pusher = Pusher::new("", "", Arc::new(|_: &str| None));
+
+    for (id, approve) in [("m-yes", true), ("m-no", false)] {
+        let (s, resolved) = call(
+            phone,
+            "POST",
+            &format!("/v1/outbound-messages/{id}/resolved"),
+            Some(json!({"roomId": "!papa:example.org", "roomName": "Papa", "account": "@owner:example.org"})),
+        )
+        .await;
+        assert_eq!(s, 200, "{resolved}");
+        assert_eq!(resolved["message"]["state"], "awaiting_approval");
+        let approval_id = format!("message:{id}");
+        let (_, approvals) = call(phone, "GET", "/v1/approvals", None).await;
+        let mut view = approvals["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == approval_id)
+            .expect("message approval")
+            .clone();
+        if !approve {
+            view["decision"] = json!("decline");
+        }
+        let signed_body = serde_json::to_vec(&view).unwrap();
+        let message = data_encoding::BASE64.encode(&signed_body);
+        let signature = if approve {
+            app_signature(&key, APPROVAL_NAMESPACE, &signed_body).1
+        } else {
+            String::new()
+        };
+        let (s, b) = call_waiting(
+            phone,
+            "POST",
+            &format!("/v1/approvals/{approval_id}/answer"),
+            Some(json!({"message": message, "signature": signature})),
+            1,
+        )
+        .await;
+        assert!(s == 202 || s == 200, "{s}: {b}");
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let answer = loop {
+            let answers = worker
+                .approval_answers_by(&approval_id, "david-pixel")
+                .await
+                .unwrap();
+            if let Some(answer) = answers.into_iter().next() {
+                break answer;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{approval_id} never reached the worker"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        process_approval_answer(&worker, &config, &pusher, &answer, &[], now())
+            .await
+            .expect("worker accepts the owner's decision");
+    }
+
+    let work = eventually_call(phone, "POST", sweep, |b| {
+        b["deliver"].as_array().is_some_and(|m| m.len() == 1)
+    })
+    .await;
+    assert_eq!(work["resolve"], json!([]));
+    assert_eq!(work["deliver"][0]["id"], "m-yes");
+
+    let claim = "/v1/outbound-messages/m-yes/claim";
+    let other_key = p256::ecdsa::SigningKey::from_slice(&[2; 32]).unwrap();
+    let (other_public_key, _) = app_signature(&other_key, APPROVAL_NAMESPACE, b"");
+    let (s, b) = call(
+        phone,
+        "POST",
+        claim,
+        Some(json!({"publicKey": other_public_key})),
+    )
+    .await;
+    assert_eq!(s, 409, "{b}");
+
+    let (s, b) = call(phone, "POST", claim, Some(key_body.clone())).await;
     assert_eq!(s, 200, "{b}");
     assert_eq!(b["message"]["state"], "sending");
+    assert_eq!(b["send"]["roomId"], "!papa:example.org");
+    assert_eq!(b["send"]["account"], "@owner:example.org");
+    assert_eq!(b["send"]["text"], "Landing at 18:40");
+    assert_eq!(b["send"]["txnId"], rocky_prism::message_txn_id("m-yes"));
     // Claimed once only; a declined message can't be claimed at all.
-    let (s, _) = call(phone, "POST", "/v1/outbound-messages/m-yes/claim", None).await;
+    let (s, _) = call(phone, "POST", claim, Some(key_body.clone())).await;
     assert_eq!(s, 409);
-    let (s, _) = call(phone, "POST", "/v1/outbound-messages/m-no/claim", None).await;
+    let (s, _) = call(
+        phone,
+        "POST",
+        "/v1/outbound-messages/m-no/claim",
+        Some(key_body),
+    )
+    .await;
     assert_eq!(s, 409);
-    let (_, none) = call(phone, "GET", "/v1/outbound-messages/deliverable", None).await;
-    assert_eq!(none["messages"], json!([]));
+    let (_, none) = call(phone, "POST", sweep, None).await;
+    assert_eq!(none["deliver"], json!([]));
 
     let (s, b) = call(
         phone,
         "POST",
         "/v1/outbound-messages/m-yes/done",
-        Some(json!({"room": "Papa (!r:example.org)", "eventId": "$e1"})),
+        Some(json!({"eventId": "$e1"})),
     )
     .await;
     assert_eq!(s, 200, "{b}");

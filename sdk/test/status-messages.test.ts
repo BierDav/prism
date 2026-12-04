@@ -83,9 +83,9 @@ describe("prism.messages", () => {
   const message = (state: string) => ({ id: "msg-1", network: "matrix", to: "Papa", text: "hi", state, threadId: "t1", machine: "m", createdAt: 1, updatedAt: 1, expiresAt: 2 });
 
   test("send posts the message with this thread and a request ID", async () => {
-    const { client, calls } = mockClient(() => json({ message: message("awaiting_approval") }, 202), { threadId: "t1" });
+    const { client, calls } = mockClient(() => json({ message: message("resolving") }, 202), { threadId: "t1" });
     const sent = await client.messages.send({ to: "Papa", text: "Landing at 18:40" });
-    expect(sent.state).toBe("awaiting_approval");
+    expect(sent.state).toBe("resolving");
     expect(calls[0]!.method).toBe("POST");
     expect(calls[0]!.url.pathname).toBe("/v1/outbound-messages");
     const body = calls[0]!.body as Record<string, string>;

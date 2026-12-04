@@ -85,6 +85,7 @@ primitives:
       - sdk/
       - worker/src/agent_status.rs
       - rocky-prism/src/agent_status.rs
+      - rocky-prism-ffi/src/api.rs
       - android/src/at/quickme/prism/assistant/OutboundMessages.kt
     docs:
       - docs/prism-sdk.md

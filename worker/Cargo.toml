@@ -48,6 +48,8 @@ webpki-roots = { version = "1", optional = true }
 [features]
 default = ["scripts"]
 scripts = ["dep:rquickjs", "dep:tokio-rustls", "dep:webpki-roots"]
+# Test helpers for other crates (approvals::sshsig_testing).
+testing = []
 
 [dev-dependencies]
 rocky-prism = { path = "../rocky-prism", features = ["test-support"] }

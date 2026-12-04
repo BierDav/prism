@@ -8,6 +8,7 @@ use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use tower::ServiceExt;
 
 const NOW: i64 = 1_800_000_000;
@@ -139,7 +140,52 @@ fn a_broken_status_surface_says_what_to_fix() {
     );
 }
 
-async fn app() -> (Router, Arc<PrismClient>, tempfile::TempDir) {
+#[test]
+fn validation_bounds_its_work_and_never_splits_a_character() {
+    // Multibyte text past the 80 characters an error quotes.
+    let long = "ü".repeat(200);
+    let p = problems(json!({"surfaceId": "s", "components": [
+        {"id": "root", "component": "Text", "text": "x", "variant": long}
+    ]}));
+    assert!(p.contains("variant must be one of"), "{p}");
+    let p = problems(json!({"surfaceId": "s", "components": [
+        {"id": "root", "component": "Text", "text": {"@call": "ö".repeat(100)}}
+    ]}));
+    assert!(p.contains("\"@call\" must be one of"), "{p}");
+
+    // Deep nesting in a free-form property is refused, not walked.
+    let mut deep = json!("leaf");
+    for _ in 0..20 {
+        deep = json!({"x": [deep]});
+    }
+    let p = problems(json!({"surfaceId": "s", "components": [
+        {"id": "root", "component": "Text", "text": "x", "@accessibility": deep}
+    ]}));
+    assert!(p.contains("nests deeper than"), "{p}");
+
+    // Too many components or bytes: refused before anything is walked.
+    let many: Vec<Value> = (0..=MAX_STATUS_COMPONENTS)
+        .map(|i| json!({"id": i.to_string(), "component": "Nope"}))
+        .collect();
+    let p = validate_surface(&json!({"surfaceId": "s", "components": many})).unwrap_err();
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(p[0].contains("too many components"));
+    let huge: Vec<Value> = (0..5000)
+        .map(|i| json!({"id": i.to_string(), "component": "Nope"}))
+        .collect();
+    let p = validate_surface(&json!({"surfaceId": "s", "components": huge})).unwrap_err();
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(p[0].contains("bytes"));
+}
+
+struct App {
+    router: Router,
+    client: Arc<PrismClient>,
+    now: Arc<AtomicI64>,
+    _dir: tempfile::TempDir,
+}
+
+async fn app() -> App {
     let dir = tempfile::tempdir().expect("tempdir");
     let client = Arc::new(
         PrismClient::open_or_create(dir.path().display().to_string(), None)
@@ -150,14 +196,21 @@ async fn app() -> (Router, Arc<PrismClient>, tempfile::TempDir) {
         r#"{"publish": {"machines": {"david-mm": "100.123.145.13", "david-server": "100.123.145.14"}}}"#,
     )
     .expect("config");
+    let now = Arc::new(AtomicI64::new(NOW));
     let mut state = AppState::new(Arc::clone(&client), Some(KEY.to_vec()));
     state.cfg = Arc::new(cfg);
-    state.now_fn = Arc::new(|| NOW);
-    (crate::http::router(state), client, dir)
+    let clock = Arc::clone(&now);
+    state.now_fn = Arc::new(move || clock.load(Ordering::SeqCst));
+    App {
+        router: crate::http::router(state),
+        client,
+        now,
+        _dir: dir,
+    }
 }
 
 async fn call(
-    app: &Router,
+    app: &App,
     method: &str,
     uri: &str,
     machine: Option<&str>,
@@ -175,7 +228,12 @@ async fn call(
         }
         None => Body::empty(),
     };
-    let res = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let res = app
+        .router
+        .clone()
+        .oneshot(req.body(body).unwrap())
+        .await
+        .unwrap();
     let status = res.status();
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
     (
@@ -203,9 +261,9 @@ async fn agent_on(client: &PrismClient, thread: &str, host: &str) {
 }
 
 #[tokio::test]
-async fn a_thread_publishes_replaces_and_clears_its_status() {
-    let (app, client, _dir) = app().await;
-    agent_on(&client, "thread-1", "david-mm").await;
+async fn only_the_host_that_runs_a_thread_writes_its_status() {
+    let app = app().await;
+    agent_on(&app.client, "thread-1", "david-mm").await;
     let path = "/v1/threads/thread-1/status";
     let body = json!({"surface": status_surface()});
 
@@ -216,6 +274,55 @@ async fn a_thread_publishes_replaces_and_clears_its_status() {
     // Another dev host can't write the status of a thread it doesn't run.
     let (s, b) = call(&app, "PUT", path, Some("david-server"), Some(body.clone())).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    // Nor of a thread Prism hasn't seen: ownership is never assumed.
+    let (s, b) = call(
+        &app,
+        "PUT",
+        "/v1/threads/thread%3Anew/status",
+        Some("david-mm"),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert!(
+        app.client
+            .get_agent_status("thread:new")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // A thread T3's scan saw on david-server is david-server's.
+    app.client
+        .apply_running_threads(
+            &[rocky_prism::RunningThreadRow {
+                thread_id: "thread:new".into(),
+                host: "david-server".into(),
+                title: "Scanned".into(),
+                seen_at: NOW,
+                ..Default::default()
+            }],
+            &[],
+        )
+        .await
+        .expect("scan");
+    let (s, _) = call(
+        &app,
+        "PUT",
+        "/v1/threads/thread%3Anew/status",
+        Some("david-mm"),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, b) = call(
+        &app,
+        "PUT",
+        "/v1/threads/thread%3Anew/status",
+        Some("david-server"),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
 
     let (s, b) = call(
         &app,
@@ -232,15 +339,56 @@ async fn a_thread_publishes_replaces_and_clears_its_status() {
         "{b}"
     );
 
-    let (s, b) = call(&app, "PUT", path, Some("david-mm"), Some(body)).await;
+    // An oversized body is refused before it is parsed.
+    let big = format!(
+        "{{\"surface\": \"{}\"}}",
+        "x".repeat(AGENT_STATUS_MAX_BYTES + 2048)
+    );
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(path)
+                .header(
+                    "authorization",
+                    format!("Bearer {}", machine_token(KEY, "david-mm").unwrap()),
+                )
+                .body(Body::from(big))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    let (s, b) = call(&app, "PUT", path, Some("david-mm"), Some(body.clone())).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["status"]["surface"]["catalogId"], PRISM_CATALOG_ID);
-    let stored = client.get_agent_status("thread-1").await.unwrap().unwrap();
-    assert_eq!(stored.machine, "david-mm");
+    assert_eq!(
+        app.client
+            .get_agent_status("thread-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .machine,
+        "david-mm"
+    );
 
+    // The same status again is fine; a change right away is rate-limited.
+    let (s, _) = call(&app, "PUT", path, Some("david-mm"), Some(body)).await;
+    assert_eq!(s, StatusCode::OK);
     let replaced = json!({"surface": {"surfaceId": "status", "components": [
         {"id": "root", "component": "Text", "text": "Steered: now updating the docs"}
     ]}});
+    let (s, b) = call(&app, "PUT", path, Some("david-mm"), Some(replaced.clone())).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
+    assert_eq!(b["code"], "rate_limited");
+    assert!(b["retryAfter"].as_i64().is_some_and(|w| w > 0));
+    app.now.fetch_add(
+        rocky_prism::AGENT_STATUS_MIN_INTERVAL_SECS,
+        Ordering::SeqCst,
+    );
     let (s, _) = call(&app, "PUT", path, Some("david-mm"), Some(replaced)).await;
     assert_eq!(s, StatusCode::OK);
     let (s, b) = call(&app, "GET", path, Some("david-server"), None).await;
@@ -250,36 +398,74 @@ async fn a_thread_publishes_replaces_and_clears_its_status() {
         "Steered: now updating the docs"
     );
 
-    // A thread Prism hasn't seen may publish too (a status before the first scan).
-    let (s, _) = call(
-        &app,
-        "PUT",
-        "/v1/threads/thread%3Anew/status",
-        Some("david-server"),
-        Some(json!({"surface": status_surface()})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK);
-    assert!(
-        client
-            .get_agent_status("thread:new")
-            .await
-            .unwrap()
-            .is_some()
-    );
-
     let (s, _) = call(&app, "DELETE", path, Some("david-server"), None).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(
+        &app,
+        "DELETE",
+        "/v1/threads/unseen/status",
+        Some("david-mm"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
     let (s, _) = call(&app, "DELETE", path, Some("david-mm"), None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _) = call(&app, "GET", path, Some("david-mm"), None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
+fn papa() -> Result<(String, String, String), String> {
+    Ok((
+        "!papa:example.org".into(),
+        "Papa".into(),
+        "@owner:example.org".into(),
+    ))
+}
+
+struct Owner {
+    key: p256::ecdsa::SigningKey,
+    cfg: Config,
+    pusher: Pusher,
+}
+
+fn owner() -> Owner {
+    let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+    let (line, _) = app_signature(&key, APPROVAL_NAMESPACE, b"");
+    let mut cfg = Config::default();
+    cfg.devices.insert(
+        "david-pixel".into(),
+        crate::config::DeviceConfig { key: line },
+    );
+    Owner {
+        key,
+        cfg,
+        pusher: Pusher::new("", "", Arc::new(|_: &str| None)),
+    }
+}
+
+fn answer(
+    approval_id: &str,
+    view: &ApprovalView,
+    signature: String,
+    by: &str,
+) -> rocky_prism::ApprovalAnswerRow {
+    rocky_prism::ApprovalAnswerRow {
+        request_id: format!("a-{approval_id}"),
+        approval_id: approval_id.into(),
+        message: data_encoding::BASE64.encode(&serde_json::to_vec(view).unwrap()),
+        signature,
+        requested_by: by.into(),
+        requested_at: NOW,
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
-async fn a_message_waits_for_the_owners_signed_approval() {
-    let (app, client, _dir) = app().await;
-    agent_on(&client, "thread-1", "david-mm").await;
+async fn a_message_is_resolved_then_approved_by_the_owners_signature() {
+    let app = app().await;
+    agent_on(&app.client, "thread-1", "david-mm").await;
+    agent_on(&app.client, "thread-srv", "david-server").await;
     let send = json!({"to": "Papa", "text": "Landing at 18:40", "threadId": "thread-1", "requestId": "r1"});
 
     let (s, _) = call(
@@ -291,24 +477,31 @@ async fn a_message_waits_for_the_owners_signed_approval() {
     )
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    let (s, b) = call(
-        &app,
-        "POST",
-        "/v1/outbound-messages",
-        Some("david-mm"),
-        Some(json!({"to": "Papa", "text": "  "})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    for bad in [
+        json!({"to": "Papa", "text": "  "}),
+        json!({"to": "Papa", "text": "x", "network": "sms"}),
+        json!({"to": "Papa", "text": "x", "extra": 1}),
+    ] {
+        let (s, b) = call(
+            &app,
+            "POST",
+            "/v1/outbound-messages",
+            Some("david-mm"),
+            Some(bad),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    }
+    // A thread of another host is not this host's to name.
     let (s, _) = call(
         &app,
         "POST",
         "/v1/outbound-messages",
         Some("david-mm"),
-        Some(json!({"to": "Papa", "text": "x", "network": "sms"})),
+        Some(json!({"to": "Papa", "text": "x", "threadId": "thread-srv"})),
     )
     .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(s, StatusCode::FORBIDDEN);
 
     let (s, b) = call(
         &app,
@@ -320,11 +513,10 @@ async fn a_message_waits_for_the_owners_signed_approval() {
     .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{b}");
     let message = &b["message"];
-    assert_eq!(message["state"], "awaiting_approval");
-    assert_eq!(message["to"], "Papa");
+    assert_eq!(message["state"], "resolving");
+    assert_eq!(message["threadId"], "thread-1");
     let id = message["id"].as_str().unwrap().to_owned();
-
-    // A retry is the same message, with one approval.
+    // A retry is the same message.
     let (s, again) = call(
         &app,
         "POST",
@@ -335,14 +527,55 @@ async fn a_message_waits_for_the_owners_signed_approval() {
     .await;
     assert_eq!(s, StatusCode::ACCEPTED);
     assert_eq!(again["message"]["id"], id.as_str());
-    let open = client.list_open_approvals(None).await.unwrap();
+    // No approval yet: the phone resolves the recipient first. A push wakes it.
+    assert!(
+        app.client
+            .list_open_approvals(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let pushes = app.client.pending_pushes().await.unwrap();
+    let push = pushes
+        .iter()
+        .find(|n| n.key == format!("outbound.pending:{id}"))
+        .expect("push");
+    assert!(
+        crate::push::still_current(&app.client, push, NOW)
+            .await
+            .unwrap()
+    );
+
+    // The phone resolves it to one room and opens the approval.
+    let resolved = app
+        .client
+        .resolve_outbound_message(&id, "david-pixel", papa(), NOW + 1)
+        .await
+        .unwrap();
+    assert!(
+        !crate::push::still_current(&app.client, push, NOW + 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        open_message_approval(&app.client, &resolved, NOW + 1)
+            .await
+            .unwrap()
+    );
+    // Opening it again changes nothing.
+    assert!(
+        !open_message_approval(&app.client, &resolved, NOW + 1)
+            .await
+            .unwrap()
+    );
+    let open = app.client.list_open_approvals(None).await.unwrap();
     assert_eq!(open.len(), 1);
     let approval = &open[0];
     assert_eq!(approval.approval_id, format!("message:{id}"));
     // Not a T3 machine: T3's approval scans of david-mm leave it alone.
     assert_eq!(approval.machine, "sdk:david-mm");
     assert!(
-        client
+        app.client
             .list_open_approvals(Some("david-mm"))
             .await
             .unwrap()
@@ -350,15 +583,20 @@ async fn a_message_waits_for_the_owners_signed_approval() {
     );
     let view: ApprovalView = serde_json::from_str(&approval.payload).unwrap();
     assert_eq!(view.title, "Send a Matrix message to Papa");
-    assert_eq!(view.thread.as_ref().unwrap().environment_id, "env-1");
-    assert!(
-        client
-            .pending_pushes()
-            .await
-            .unwrap()
+    let detail = |label: &str| {
+        view.details
             .iter()
-            .any(|n| n.key == format!("approval.pending:{}", approval.approval_id))
-    );
+            .find(|d| d.label == label)
+            .unwrap()
+            .value
+            .clone()
+    };
+    assert_eq!(detail("Room ID"), "!papa:example.org");
+    assert_eq!(detail("From"), "@owner:example.org");
+    assert_eq!(detail("Message"), "Landing at 18:40");
+    assert_eq!(detail("Asked by"), "Fix the flaky test on david-mm");
+    assert_eq!(view.expires_at, NOW + rocky_prism::MESSAGE_APPROVAL_SECS);
+    assert_eq!(view.thread.as_ref().unwrap().environment_id, "env-1");
 
     // Only the asking host reads it.
     let (s, _) = call(
@@ -371,65 +609,52 @@ async fn a_message_waits_for_the_owners_signed_approval() {
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    // The phone can't send it before the owner approves.
-    assert!(
-        client
-            .deliverable_outbound_messages(NOW)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-
     // The owner approves on the phone: the answer is signed with its key.
-    let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
-    let (line, _) = app_signature(&key, APPROVAL_NAMESPACE, b"");
-    let mut cfg = Config::default();
-    cfg.devices.insert(
-        "david-pixel".into(),
-        crate::config::DeviceConfig { key: line },
-    );
-    let pusher = Pusher::new("", "", Arc::new(|_: &str| None));
-    let signed = serde_json::to_vec(&view).unwrap();
-    let answer = |message: &[u8], signature: String| rocky_prism::ApprovalAnswerRow {
-        request_id: "a1".into(),
-        approval_id: approval.approval_id.clone(),
-        message: data_encoding::BASE64.encode(message),
-        signature,
-        requested_by: "david-pixel".into(),
-        requested_at: NOW,
-        claimed_by: None,
-        claimed_at: None,
-        done_at: None,
-        error: String::new(),
+    let o = owner();
+    let run = |row: rocky_prism::ApprovalAnswerRow| {
+        let (client, cfg, pusher) = (&app.client, &o.cfg, &o.pusher);
+        async move { process_approval_answer(client, cfg, pusher, &row, &[], NOW + 2).await }
     };
     // Unsigned, or with the message changed, it is refused.
     assert!(
-        process_approval_answer(
-            &client,
-            &cfg,
-            &pusher,
-            &answer(&signed, String::new()),
-            &[],
-            NOW
-        )
+        run(answer(
+            &approval.approval_id,
+            &view,
+            String::new(),
+            "david-pixel"
+        ))
         .await
         .is_err()
     );
     let mut changed = view.clone();
-    changed.details[1].value = "Send me money".into();
-    let changed = serde_json::to_vec(&changed).unwrap();
-    let (_, sig) = app_signature(&key, APPROVAL_NAMESPACE, &changed);
+    changed.details[1].value = "!attacker:example.org".into();
+    let (_, sig) = app_signature(
+        &o.key,
+        APPROVAL_NAMESPACE,
+        &serde_json::to_vec(&changed).unwrap(),
+    );
     assert!(
-        process_approval_answer(&client, &cfg, &pusher, &answer(&changed, sig), &[], NOW)
+        run(answer(&approval.approval_id, &changed, sig, "david-pixel"))
             .await
             .is_err()
     );
-    let (_, sig) = app_signature(&key, APPROVAL_NAMESPACE, &signed);
-    process_approval_answer(&client, &cfg, &pusher, &answer(&signed, sig), &[], NOW)
+    assert_eq!(app.client.list_open_approvals(None).await.unwrap().len(), 1);
+
+    let (_, sig) = app_signature(
+        &o.key,
+        APPROVAL_NAMESPACE,
+        &serde_json::to_vec(&view).unwrap(),
+    );
+    run(answer(&approval.approval_id, &view, sig, "david-pixel"))
         .await
         .expect("signed approval");
-    assert!(client.list_open_approvals(None).await.unwrap().is_empty());
-
+    assert!(
+        app.client
+            .list_open_approvals(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let (s, b) = call(
         &app,
         "GET",
@@ -441,48 +666,158 @@ async fn a_message_waits_for_the_owners_signed_approval() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(b["message"]["state"], "approved");
     assert_eq!(b["message"]["decidedBy"], "david-pixel");
-    let ready = client.deliverable_outbound_messages(NOW).await.unwrap();
-    assert_eq!(ready.len(), 1);
+    assert_eq!(b["message"]["roomId"], "!papa:example.org");
+    assert_eq!(
+        app.client
+            .deliverable_outbound_messages("david-pixel", NOW + 3)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
-async fn a_declined_message_is_never_sent() {
-    let (app, client, _dir) = app().await;
+async fn an_approval_that_no_longer_matches_its_message_closes_unanswered() {
+    let app = app().await;
     let (_, b) = call(
         &app,
         "POST",
         "/v1/outbound-messages",
         Some("david-mm"),
-        Some(json!({"to": "!room:example.org", "text": "hi", "requestId": "r2"})),
+        Some(json!({"to": "Papa", "text": "hi", "requestId": "r2"})),
     )
     .await;
     let id = b["message"]["id"].as_str().unwrap().to_owned();
-    let approval = client.list_open_approvals(None).await.unwrap().remove(0);
-    let mut view: ApprovalView = serde_json::from_str(&approval.payload).unwrap();
+    let resolved = app
+        .client
+        .resolve_outbound_message(&id, "david-pixel", papa(), NOW + 1)
+        .await
+        .unwrap();
+    // A forged approval: it shows another room than the message's.
+    let mut forged = resolved.clone();
+    forged.room_id = "!attacker:example.org".into();
+    open_message_approval(&app.client, &forged, NOW + 1)
+        .await
+        .unwrap();
+    let approval = app
+        .client
+        .list_open_approvals(None)
+        .await
+        .unwrap()
+        .remove(0);
+    let view: ApprovalView = serde_json::from_str(&approval.payload).unwrap();
     // Without a known thread, no T3 link.
     assert!(view.thread.is_none());
-    view.decision = "decline".into();
-    let row = rocky_prism::ApprovalAnswerRow {
-        request_id: "a2".into(),
-        approval_id: approval.approval_id.clone(),
-        message: data_encoding::BASE64.encode(&serde_json::to_vec(&view).unwrap()),
-        requested_by: "keyless".into(),
-        requested_at: NOW,
-        ..Default::default()
-    };
-    let pusher = Pusher::new("", "", Arc::new(|_: &str| None));
-    process_approval_answer(&client, &Config::default(), &pusher, &row, &[], NOW)
-        .await
-        .expect("a decline needs no signature");
-    let m = client.get_outbound_message(&id).await.unwrap().unwrap();
-    assert_eq!(m.state, "declined");
+    let o = owner();
+    let (_, sig) = app_signature(
+        &o.key,
+        APPROVAL_NAMESPACE,
+        &serde_json::to_vec(&view).unwrap(),
+    );
+    let err = process_approval_answer(
+        &app.client,
+        &o.cfg,
+        &o.pusher,
+        &answer(&approval.approval_id, &view, sig, "david-pixel"),
+        &[],
+        NOW + 2,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("doesn't match"), "{err}");
     assert!(
-        client
-            .deliverable_outbound_messages(NOW)
+        app.client
+            .list_open_approvals(None)
             .await
             .unwrap()
             .is_empty()
     );
+    let m = app.client.get_outbound_message(&id).await.unwrap().unwrap();
+    assert_eq!(m.state, rocky_prism::MESSAGE_AWAITING);
+    assert!(
+        app.client
+            .deliverable_outbound_messages("david-pixel", NOW + 3)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_declined_message_is_never_sent() {
+    let app = app().await;
+    let (_, b) = call(
+        &app,
+        "POST",
+        "/v1/outbound-messages",
+        Some("david-mm"),
+        Some(json!({"to": "!room:example.org", "text": "hi", "requestId": "r3"})),
+    )
+    .await;
+    let id = b["message"]["id"].as_str().unwrap().to_owned();
+    let resolved = app
+        .client
+        .resolve_outbound_message(&id, "david-pixel", papa(), NOW + 1)
+        .await
+        .unwrap();
+    open_message_approval(&app.client, &resolved, NOW + 1)
+        .await
+        .unwrap();
+    let approval = app
+        .client
+        .list_open_approvals(None)
+        .await
+        .unwrap()
+        .remove(0);
+    let mut view: ApprovalView = serde_json::from_str(&approval.payload).unwrap();
+    view.decision = "decline".into();
+    let o = owner();
+    process_approval_answer(
+        &app.client,
+        &Config::default(),
+        &o.pusher,
+        &answer(&approval.approval_id, &view, String::new(), "keyless"),
+        &[],
+        NOW + 2,
+    )
+    .await
+    .expect("a decline needs no signature");
+    let m = app.client.get_outbound_message(&id).await.unwrap().unwrap();
+    assert_eq!(m.state, "declined");
+    assert!(
+        app.client
+            .deliverable_outbound_messages("keyless", NOW + 3)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_host_that_asks_too_often_is_refused() {
+    let app = app().await;
+    for i in 0..rocky_prism::MESSAGE_PENDING_MAX {
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/v1/outbound-messages",
+            Some("david-mm"),
+            Some(json!({"to": "Papa", "text": "hi", "requestId": format!("q{i}")})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::ACCEPTED);
+    }
+    let (s, b) = call(
+        &app,
+        "POST",
+        "/v1/outbound-messages",
+        Some("david-mm"),
+        Some(json!({"to": "Papa", "text": "hi", "requestId": "q-more"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
+    assert_eq!(b["code"], "rate_limited");
 }
 
 #[test]

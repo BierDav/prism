@@ -22,6 +22,7 @@
 //! request, `call` answers `202` at once with the reason: it waits for them.
 
 use crate::{ReplicaError, now_unix, retrying};
+use prism_worker::agent_status::{MESSAGE_APPROVAL_PREFIX, message_json};
 use prism_worker::quickme;
 use rocky_prism::{
     ACTION_FIX, ASSISTANT_DELETED, AgentRow, AlertActionRequest, AlertFilter, AlertView,
@@ -585,25 +586,19 @@ impl Api {
                 retrying(|| c.finish_call_request(&id, now_unix(), err.as_deref())).await?;
                 ok(json!({"ok": true}))
             }
-            // Messages agents asked to send as the owner, which the owner
-            // approved: the phone sends them with its Matrix session
+            // Messages agents asked to send as the owner
             // (worker/src/agent_status.rs, android's OutboundMessages.kt).
-            ("GET", ["v1", "outbound-messages", "deliverable"]) => {
-                let now = now_unix();
-                let rows = self.client.deliverable_outbound_messages(now).await?;
-                ok(
-                    json!({"messages": rows.iter().map(|m| prism_worker::agent_status::message_json(m, now)).collect::<Vec<_>>()}),
-                )
+            ("POST", ["v1", "outbound-messages", "sweep"]) => self.sweep_messages().await,
+            ("POST", ["v1", "outbound-messages", id, "resolved"]) => {
+                self.resolved_message(id, &body).await
             }
             ("POST", ["v1", "outbound-messages", id, "claim"]) => {
-                let (c, id, device) = (&self.client, id.to_string(), self.sender()?);
-                let row = retrying(|| c.claim_outbound_message(&id, &device, now_unix())).await?;
-                ok(json!({"message": prism_worker::agent_status::message_json(&row, now_unix())}))
+                self.claim_message(id, &body).await
             }
             ("POST", ["v1", "outbound-messages", id, "done"]) => {
                 let error = str_field(&body, "error").trim().to_string();
                 let outcome = if error.is_empty() {
-                    Ok((str_field(&body, "room"), str_field(&body, "eventId")))
+                    Ok(str_field(&body, "eventId"))
                 } else {
                     Err(error)
                 };
@@ -612,7 +607,7 @@ impl Api {
                     c.finish_outbound_message(&id, &device, outcome.clone(), now_unix())
                 })
                 .await?;
-                ok(json!({"message": prism_worker::agent_status::message_json(&row, now_unix())}))
+                ok(json!({"message": message_json(&row, now_unix())}))
             }
             ("GET", ["v1", "publications"]) => self.publications().await,
             ("POST", ["v1", "publications", id, "stop"]) => {
@@ -1397,6 +1392,18 @@ impl Api {
             if !v.is_object() || (expires != 0 && expires <= now) {
                 continue;
             }
+            if a.approval_id.starts_with(MESSAGE_APPROVAL_PREFIX)
+                && !self
+                    .client
+                    .get_outbound_message(&a.request_id)
+                    .await?
+                    .is_some_and(|m| {
+                        m.state_at(now) == rocky_prism::MESSAGE_AWAITING
+                            && m.resolved_by == self.device
+                    })
+            {
+                continue;
+            }
             out.push((a.created_at, v));
         }
         out.sort_by_key(|(at, _)| *at);
@@ -1446,6 +1453,124 @@ impl Api {
             done_or_pending(done.is_some()),
             &unreachable,
         ))
+    }
+
+    // --- Outbound messages --------------------------------------------------
+
+    /// This device's work on the agents' outbound messages: it reopens the
+    /// approvals of messages it resolved (a pass cut short between
+    /// resolving and opening one), then lists the messages to resolve and
+    /// those whose approval it signed, to send.
+    async fn sweep_messages(&self) -> Result<Reply, ApiError> {
+        let (c, device, now) = (&self.client, self.sender()?, now_unix());
+        for m in c.awaiting_outbound_messages(&device, now).await? {
+            retrying(|| prism_worker::agent_status::open_message_approval(c, &m, now)).await?;
+        }
+        let resolve = c.resolvable_outbound_messages(now).await?;
+        let deliver = c.deliverable_outbound_messages(&device, now).await?;
+        let list = |rows: &[rocky_prism::OutboundMessageRow]| {
+            rows.iter()
+                .map(|m| message_json(m, now))
+                .collect::<Vec<_>>()
+        };
+        ok(json!({"resolve": list(&resolve), "deliver": list(&deliver)}))
+    }
+
+    /// The phone resolved a message's recipient to one room (`roomId`,
+    /// `roomName`, `account`: its Matrix user) or couldn't (`error`); a
+    /// resolved message's approval opens at once.
+    async fn resolved_message(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
+        let (c, id, device) = (&self.client, id.to_string(), self.sender()?);
+        let error = str_field(body, "error").trim().to_string();
+        let outcome = if error.is_empty() {
+            Ok((
+                str_field(body, "roomId").trim().to_string(),
+                str_field(body, "roomName").trim().to_string(),
+                str_field(body, "account").trim().to_string(),
+            ))
+        } else {
+            Err(error)
+        };
+        let row =
+            retrying(|| c.resolve_outbound_message(&id, &device, outcome.clone(), now_unix()))
+                .await?;
+        if row.state == rocky_prism::MESSAGE_AWAITING {
+            let now = now_unix();
+            retrying(|| prism_worker::agent_status::open_message_approval(c, &row, now)).await?;
+        }
+        ok(json!({"message": message_json(&row, now_unix())}))
+    }
+
+    /// Takes an approved message to send it, only on this device's own
+    /// signature: an answer this device gave, signed with the key whose
+    /// public half the app passes (`publicKey`, from its keystore, never
+    /// from the replica), over exactly the approval the message makes now,
+    /// accepting it, before it expires. The replicated `approved` state
+    /// alone never sends anything: any replica may write it. Answers with
+    /// what the signature covers, which is all the app sends: the room ID,
+    /// the account, the text and the Matrix transaction ID.
+    async fn claim_message(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
+        use prism_worker::agent_status::message_approval;
+        use prism_worker::approvals::{APPROVAL_NAMESPACE, ApprovalView, verify_sshsig};
+        let (c, device, now) = (&self.client, self.sender()?, now_unix());
+        let key = str_field(body, "publicKey");
+        if key.trim().is_empty() {
+            return Err(ApiError::invalid(
+                "publicKey is required: this device's own key.",
+            ));
+        }
+        let Some(row) = c.get_outbound_message(id).await? else {
+            return Err(ApiError::not_found());
+        };
+        let state = row.state_at(now);
+        if state != rocky_prism::MESSAGE_APPROVED
+            || row.decided_by != device
+            || row.resolved_by != device
+            || row.approval_id != format!("{MESSAGE_APPROVAL_PREFIX}{id}")
+            || row.network != "matrix"
+        {
+            return Err(ApiError::conflict(format!(
+                "Message {id} is {state}{}: this device doesn't send it.",
+                if row.decided_by.is_empty() || row.decided_by == device {
+                    String::new()
+                } else {
+                    format!(", approved on {}", row.decided_by)
+                }
+            )));
+        }
+        let expected = message_approval(&row);
+        let signed = c
+            .approval_answers_by(&row.approval_id, &device)
+            .await?
+            .into_iter()
+            .any(|a| {
+                let Ok(message) = data_encoding::BASE64.decode(a.message.as_bytes()) else {
+                    return false;
+                };
+                serde_json::from_slice::<ApprovalView>(&message).is_ok_and(|view| view == expected)
+                    && verify_sshsig(&key, APPROVAL_NAMESPACE, &message, &a.signature).is_ok()
+            });
+        if !signed {
+            return Err(ApiError::conflict(format!(
+                "Message {id} needs an approval of its current contents signed with this device's key."
+            )));
+        }
+        if row.room_id.is_empty() || row.account.is_empty() || row.text.is_empty() {
+            return Err(ApiError::conflict(
+                "The signed approval names no room, account or text.",
+            ));
+        }
+        let id = id.to_string();
+        let claimed = retrying(|| c.claim_outbound_message(&id, &device, now_unix())).await?;
+        ok(json!({
+            "message": message_json(&claimed, now),
+            "send": {
+                "roomId": row.room_id,
+                "account": row.account,
+                "text": row.text,
+                "txnId": claimed.txn_id,
+            },
+        }))
     }
 
     // --- Machines -----------------------------------------------------------

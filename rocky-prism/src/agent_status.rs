@@ -2,17 +2,28 @@
 //!
 //! - `agent_status`: a thread's own current status, an A2UI v1.0 surface the
 //!   apps draw on the agent's activity (`statusSurface`). One row per
-//!   thread, replaced on every change. The worker validates the surface
-//!   before it is stored (worker/src/agent_status.rs); this module stores it
-//!   as it is.
-//! - `outbound_messages`: a message an agent asks to send as the owner. It
-//!   waits for the owner's signed approval (an `approvals` row,
-//!   `message:<id>`), then the phone, which holds the owner's Matrix session,
-//!   claims it, sends it and records how it went:
-//!   `awaiting_approval` → `approved` | `declined` (| `expired`), then
-//!   `approved` → `sending` → `sent` | `failed`.
+//!   thread, replaced on every change, at most one change per
+//!   [`AGENT_STATUS_MIN_INTERVAL_SECS`]. The worker validates the surface and
+//!   the thread's owner before it is stored (worker/src/agent_status.rs).
+//! - `outbound_messages`: a message an agent asks to send as the owner.
+//!
+//! A message moves through these states, each move a checked conditional
+//! update (exactly one row changed, or it is refused):
+//!
+//! ```text
+//! resolving ──(phone resolves `to` to one room)──▶ awaiting_approval ──▶ approved ──▶ sending ──▶ sent
+//!     └──▶ failed (no room, or several)                    └──▶ declined      └──▶ failed     └──▶ failed
+//! ```
+//!
+//! `resolving`, `awaiting_approval` and `approved` become `expired` at
+//! `expires_at`, and `sending` becomes `failed` when its phone has not
+//! confirmed it within [`MESSAGE_SENDING_LEASE_SECS`]
+//! ([`OutboundMessageRow::state_at`]), so every message ends. The replicated
+//! state is never what lets a message go out: the phone sends only what its
+//! own device key signed (rocky-prism-ffi's `/v1/outbound-messages/{id}/claim`).
 
 use crate::client::{PrismClient, storage_err};
+use crate::phase3::ApprovalAnswerRow;
 use crate::types::PrismError;
 use rocky_sdk::{Row, params};
 use serde::{Deserialize, Serialize};
@@ -31,6 +42,9 @@ pub const AGENT_STATUS_MAX_BYTES: usize = 16 << 10;
 pub const AGENT_STATUS_THREAD_MAX: usize = 256;
 /// Statuses not changed for this long are dropped on the next write.
 pub const AGENT_STATUS_KEEP_SECS: i64 = 7 * 24 * 60 * 60;
+/// A thread changes its status at most once in this many seconds: every
+/// change replicates to every replica, the phones' too.
+pub const AGENT_STATUS_MIN_INTERVAL_SECS: i64 = 5;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +58,16 @@ pub struct AgentStatusRow {
     pub updated_at: i64,
 }
 
+/// How [`PrismClient::set_agent_status`] went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StatusWrite {
+    Written,
+    /// The same status as stored: nothing written.
+    Unchanged,
+    /// Changed too soon after the last change: try again in this many seconds.
+    TooSoon(i64),
+}
+
 fn status_row(r: &Row) -> AgentStatusRow {
     AgentStatusRow {
         thread_id: col_str(r, "thread_id"),
@@ -53,27 +77,36 @@ fn status_row(r: &Row) -> AgentStatusRow {
     }
 }
 
-/// Waits for the owner's approval.
+/// Created; the phone resolves its recipient to one room next.
+pub const MESSAGE_RESOLVING: &str = "resolving";
+/// Waits for the owner's approval of the resolved room and text.
 pub const MESSAGE_AWAITING: &str = "awaiting_approval";
-/// The owner approved it; the phone sends it next.
+/// The owner approved it; the phone that signed the approval sends it next.
 pub const MESSAGE_APPROVED: &str = "approved";
 /// The owner declined it.
 pub const MESSAGE_DECLINED: &str = "declined";
-/// The owner did not answer before it expired.
+/// Nobody resolved, answered or sent it before `expires_at`.
 pub const MESSAGE_EXPIRED: &str = "expired";
-/// A phone claimed it and is sending it.
+/// The phone claimed it and is sending it.
 pub const MESSAGE_SENDING: &str = "sending";
 pub const MESSAGE_SENT: &str = "sent";
 pub const MESSAGE_FAILED: &str = "failed";
 
-/// How long the owner has to approve a message.
+/// How long a message may take from the agent's request to being sent:
+/// resolving, the owner's answer and the phone's send.
 pub const MESSAGE_APPROVAL_SECS: i64 = 24 * 60 * 60;
+/// A phone that claimed a message confirms it within this long, or it is
+/// `failed` (never sent again: it may have gone out).
+pub const MESSAGE_SENDING_LEASE_SECS: i64 = 15 * 60;
 /// A message's text at most, in characters.
 pub const MESSAGE_TEXT_MAX_CHARS: usize = 4_000;
 /// A recipient at most, in characters.
 pub const MESSAGE_TO_MAX_CHARS: usize = 200;
-/// An approved message no phone sent within this long is no longer sent.
-pub const MESSAGE_DELIVERY_SECS: i64 = 24 * 60 * 60;
+/// Unfinished messages (`resolving`, `awaiting_approval`) one host may have
+/// at once.
+pub const MESSAGE_PENDING_MAX: usize = 5;
+/// Messages one host may ask for in an hour.
+pub const MESSAGE_HOURLY_MAX: usize = 20;
 /// Finished messages are dropped this long after their last change.
 pub const MESSAGE_KEEP_SECS: i64 = 30 * 24 * 60 * 60;
 /// The networks a message can go over.
@@ -85,43 +118,65 @@ pub struct OutboundMessageRow {
     pub message_id: String,
     /// The dev host whose agent asked.
     pub machine: String,
-    /// The asking T3 thread, when known.
+    /// The asking T3 thread, only when it runs on `machine`; empty otherwise.
     pub thread_id: String,
+    /// That thread's title and T3 environment, as Prism knew them.
+    pub thread_title: String,
+    pub environment_id: String,
     /// `matrix`.
     pub network: String,
-    /// Whom to send it to, as the owner would say it: a contact's or room's
-    /// name, or a room ID. The phone resolves it as its own tools do.
+    /// Whom to send it to, as the agent said it.
     pub recipient: String,
     pub text: String,
-    /// See the module docs; [`OutboundMessageRow::state_at`] adds `expired`.
+    /// See the module docs; [`OutboundMessageRow::state_at`] adds the
+    /// states time brings.
     pub state: String,
     /// The `approvals` row that asks the owner (`message:<id>`).
     pub approval_id: String,
+    /// The one room `recipient` resolved to, its name, and the owner's
+    /// Matrix account that would send it.
+    pub room_id: String,
+    pub room_name: String,
+    pub account: String,
+    /// The device that resolved it.
+    pub resolved_by: String,
     /// The device whose signed answer decided it.
     pub decided_by: String,
-    /// The device that claimed it to send it.
+    /// The device that claimed it to send it, when, and the Matrix
+    /// transaction ID it sends with (the same on every retry).
     pub delivered_by: String,
-    /// The room it went to (name and ID), once sent.
-    pub room: String,
+    pub claimed_at: i64,
+    pub txn_id: String,
     /// The sent event's ID.
     pub event_id: String,
-    /// Why it failed or was refused, for the owner and the agent.
+    /// Why it failed, for the owner and the agent.
     pub error: String,
     pub created_at: i64,
     pub updated_at: i64,
-    /// The owner's approval is no longer taken after this.
+    /// It is resolved, answered and sent before this, or never.
     pub expires_at: i64,
 }
 
 impl OutboundMessageRow {
-    /// Its state at `now`: an unanswered message past `expires_at` is
-    /// `expired`.
+    /// Its state at `now`: past `expires_at` a message not claimed yet is
+    /// `expired`, and a claim not confirmed within the lease is `failed`.
     pub fn state_at(&self, now: i64) -> &str {
-        if self.state == MESSAGE_AWAITING && self.expires_at > 0 && self.expires_at <= now {
-            MESSAGE_EXPIRED
-        } else {
-            &self.state
+        let expired = self.expires_at > 0 && self.expires_at <= now;
+        match self.state.as_str() {
+            MESSAGE_RESOLVING | MESSAGE_AWAITING | MESSAGE_APPROVED if expired => MESSAGE_EXPIRED,
+            MESSAGE_SENDING if self.claimed_at + MESSAGE_SENDING_LEASE_SECS <= now => {
+                MESSAGE_FAILED
+            }
+            other => other,
         }
+    }
+
+    /// Why it failed at `now`, when it did.
+    pub fn error_at(&self, now: i64) -> String {
+        if self.state == MESSAGE_SENDING && self.state_at(now) == MESSAGE_FAILED {
+            return "The phone did not confirm sending it; it may or may not have gone out, and it won't be sent again.".into();
+        }
+        self.error.clone()
     }
 
     /// Whether it changes no more at `now`.
@@ -133,21 +188,38 @@ impl OutboundMessageRow {
     }
 }
 
-const MESSAGE_COLUMNS: &str = "message_id, machine, thread_id, network, recipient, text, state, approval_id, decided_by, delivered_by, room, event_id, error, created_at, updated_at, expires_at";
+/// How [`PrismClient::create_outbound_message`] went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessageCreated {
+    New(OutboundMessageRow),
+    /// A retry of a request already stored.
+    Existing(OutboundMessageRow),
+    /// The host asked for too many: why.
+    Limited(String),
+}
+
+const MESSAGE_COLUMNS: &str = "message_id, machine, thread_id, thread_title, environment_id, network, recipient, text, state, approval_id, room_id, room_name, account, resolved_by, decided_by, delivered_by, claimed_at, txn_id, event_id, error, created_at, updated_at, expires_at";
 
 fn message_row(r: &Row) -> OutboundMessageRow {
     OutboundMessageRow {
         message_id: col_str(r, "message_id"),
         machine: col_str(r, "machine"),
         thread_id: col_str(r, "thread_id"),
+        thread_title: col_str(r, "thread_title"),
+        environment_id: col_str(r, "environment_id"),
         network: col_str(r, "network"),
         recipient: col_str(r, "recipient"),
         text: col_str(r, "text"),
         state: col_str(r, "state"),
         approval_id: col_str(r, "approval_id"),
+        room_id: col_str(r, "room_id"),
+        room_name: col_str(r, "room_name"),
+        account: col_str(r, "account"),
+        resolved_by: col_str(r, "resolved_by"),
         decided_by: col_str(r, "decided_by"),
         delivered_by: col_str(r, "delivered_by"),
-        room: col_str(r, "room"),
+        claimed_at: col_i64(r, "claimed_at"),
+        txn_id: col_str(r, "txn_id"),
         event_id: col_str(r, "event_id"),
         error: col_str(r, "error"),
         created_at: col_i64(r, "created_at"),
@@ -160,10 +232,16 @@ fn message_row(r: &Row) -> OutboundMessageRow {
 fn may_follow(from: &str, to: &str) -> bool {
     matches!(
         (from, to),
-        (MESSAGE_AWAITING, MESSAGE_APPROVED | MESSAGE_DECLINED)
-            | (MESSAGE_APPROVED, MESSAGE_SENDING | MESSAGE_FAILED)
+        (MESSAGE_RESOLVING, MESSAGE_AWAITING | MESSAGE_FAILED)
+            | (MESSAGE_AWAITING, MESSAGE_APPROVED | MESSAGE_DECLINED)
+            | (MESSAGE_APPROVED, MESSAGE_SENDING)
             | (MESSAGE_SENDING, MESSAGE_SENT | MESSAGE_FAILED)
     )
+}
+
+/// The Matrix transaction ID message `id` is sent with, every time.
+pub fn message_txn_id(message_id: &str) -> String {
+    format!("prism-{message_id}")
 }
 
 impl PrismClient {
@@ -190,9 +268,10 @@ impl PrismClient {
             .map(|r| status_row(&r)))
     }
 
-    /// Replaces the thread's status with `row`, and drops statuses no
-    /// thread changed for [`AGENT_STATUS_KEEP_SECS`].
-    pub async fn set_agent_status(&self, row: &AgentStatusRow) -> Result<(), PrismError> {
+    /// Replaces the thread's status with `row`, unless it is the same or
+    /// the last change was less than [`AGENT_STATUS_MIN_INTERVAL_SECS`] ago,
+    /// and drops statuses no thread changed for [`AGENT_STATUS_KEEP_SECS`].
+    pub async fn set_agent_status(&self, row: &AgentStatusRow) -> Result<StatusWrite, PrismError> {
         if row.thread_id.is_empty() || row.thread_id.len() > AGENT_STATUS_THREAD_MAX {
             return Err(PrismError::InvalidInput("invalid thread ID".into()));
         }
@@ -202,11 +281,14 @@ impl PrismClient {
             )));
         }
         let _guard = self.alerts_lock.lock().await;
-        if let Some(have) = self.get_agent_status(&row.thread_id).await?
-            && have.surface_json == row.surface_json
-            && have.machine == row.machine
-        {
-            return Ok(());
+        if let Some(have) = self.get_agent_status(&row.thread_id).await? {
+            if have.surface_json == row.surface_json && have.machine == row.machine {
+                return Ok(StatusWrite::Unchanged);
+            }
+            let wait = have.updated_at + AGENT_STATUS_MIN_INTERVAL_SECS - row.updated_at;
+            if wait > 0 {
+                return Ok(StatusWrite::TooSoon(wait));
+            }
         }
         let r = row.clone();
         let stale = r.updated_at - AGENT_STATUS_KEEP_SECS;
@@ -226,8 +308,8 @@ impl PrismClient {
                 .await
             })
             .await
-            .map(|_| ())
-            .map_err(storage_err)
+            .map_err(storage_err)?;
+        Ok(StatusWrite::Written)
     }
 
     /// Removes the thread's status; whether it had one.
@@ -268,13 +350,38 @@ impl PrismClient {
             .map(|r| message_row(&r)))
     }
 
-    /// Stores a new message as `row` says, `awaiting_approval`. A message
-    /// with the same ID is not stored again: returns it with `false`
-    /// (a retried request), or refuses one with other content.
+    async fn outbound_messages_where(
+        &self,
+        filter: &str,
+        args: Vec<rocky_sdk::SqlValue>,
+    ) -> Result<Vec<OutboundMessageRow>, PrismError> {
+        let mut rows = self
+            .db
+            .query(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM outbound_messages WHERE {filter}
+                     ORDER BY created_at ASC, id ASC"
+                ),
+                args,
+            )
+            .await
+            .map_err(storage_err)?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().await.map_err(storage_err)? {
+            out.push(message_row(&r));
+        }
+        Ok(out)
+    }
+
+    /// Stores a new message as `row` says, `resolving`, unless `row.machine`
+    /// already has [`MESSAGE_PENDING_MAX`] unfinished messages or asked for
+    /// [`MESSAGE_HOURLY_MAX`] in the last hour. A message with the same ID is
+    /// not stored again: [`MessageCreated::Existing`] (a retried request),
+    /// or `Conflict` when its content differs.
     pub async fn create_outbound_message(
         &self,
         row: &OutboundMessageRow,
-    ) -> Result<(OutboundMessageRow, bool), PrismError> {
+    ) -> Result<MessageCreated, PrismError> {
         let _guard = self.alerts_lock.lock().await;
         if let Some(have) = self.get_outbound_message(&row.message_id).await? {
             if have.recipient == row.recipient
@@ -282,23 +389,48 @@ impl PrismClient {
                 && have.network == row.network
                 && have.machine == row.machine
             {
-                return Ok((have, false));
+                return Ok(MessageCreated::Existing(have));
             }
             return Err(PrismError::Conflict(format!(
                 "message {} exists with other content: use a new requestId",
                 row.message_id
             )));
         }
-        let mut r = row.clone();
-        r.state = MESSAGE_AWAITING.into();
+        let now = row.created_at;
+        let hour_ago = now - 60 * 60;
+        let mine = self
+            .outbound_messages_where(
+                "machine = ? AND (created_at > ? OR (state IN ('resolving', 'awaiting_approval') AND expires_at > ?))",
+                params![row.machine.clone(), hour_ago, now],
+            )
+            .await?;
+        let pending = mine
+            .iter()
+            .filter(|m| matches!(m.state_at(now), MESSAGE_RESOLVING | MESSAGE_AWAITING))
+            .count();
+        if pending >= MESSAGE_PENDING_MAX {
+            return Ok(MessageCreated::Limited(format!(
+                "{} already has {pending} messages waiting for the owner; wait for their answers first",
+                row.machine
+            )));
+        }
+        if mine.iter().filter(|m| m.created_at > hour_ago).count() >= MESSAGE_HOURLY_MAX {
+            return Ok(MessageCreated::Limited(format!(
+                "{} asked for {MESSAGE_HOURLY_MAX} messages in the last hour; try again later",
+                row.machine
+            )));
+        }
+        let r = OutboundMessageRow {
+            state: MESSAGE_RESOLVING.into(),
+            ..row.clone()
+        };
         let stored = r.clone();
-        let stale = r.created_at - MESSAGE_KEEP_SECS;
+        let stale = now - MESSAGE_KEEP_SECS;
         self.db
             .write(async move |tx| {
                 // Finished messages nobody looks at any more.
                 tx.execute(
-                    "DELETE FROM outbound_messages WHERE updated_at < ?
-                     AND state IN ('sent', 'failed', 'declined', 'awaiting_approval')",
+                    "DELETE FROM outbound_messages WHERE updated_at < ?",
                     params![stale],
                 )
                 .await?;
@@ -306,21 +438,28 @@ impl PrismClient {
                 tx.execute(
                     &format!(
                         "INSERT INTO outbound_messages (id, {MESSAGE_COLUMNS})
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                     ),
                     params![
                         id,
                         r.message_id,
                         r.machine,
                         r.thread_id,
+                        r.thread_title,
+                        r.environment_id,
                         r.network,
                         r.recipient,
                         r.text,
                         r.state,
                         r.approval_id,
+                        r.room_id,
+                        r.room_name,
+                        r.account,
+                        r.resolved_by,
                         r.decided_by,
                         r.delivered_by,
-                        r.room,
+                        r.claimed_at,
+                        r.txn_id,
                         r.event_id,
                         r.error,
                         r.created_at,
@@ -332,11 +471,13 @@ impl PrismClient {
             })
             .await
             .map_err(storage_err)?;
-        Ok((stored, true))
+        Ok(MessageCreated::New(stored))
     }
 
-    /// Moves the message from its current state to `to` when the state
-    /// machine allows it (`Conflict` otherwise), with `change` applied.
+    /// Moves the message from its state at `now` to `to` when the state
+    /// machine allows it, with `change` applied, as one conditional update
+    /// that must change exactly that row (`Conflict` otherwise: another
+    /// writer moved it first).
     async fn move_outbound_message(
         &self,
         message_id: &str,
@@ -348,33 +489,118 @@ impl PrismClient {
         let Some(mut row) = self.get_outbound_message(message_id).await? else {
             return Err(PrismError::NotFound);
         };
-        let from = row.state_at(now).to_owned();
-        if !may_follow(&from, to) {
+        // Time ends every state but `sending`, whose late confirmation is
+        // still the truth about what was sent.
+        let from = row.state.clone();
+        let live = row.state_at(now).to_owned();
+        if !may_follow(&from, to) || (from != MESSAGE_SENDING && live != from) {
             return Err(PrismError::Conflict(format!(
-                "message {message_id} is {from}, so it can't become {to}"
+                "message {message_id} is {live}, so it can't become {to}"
             )));
         }
+        let before = (row.state.clone(), row.updated_at);
         change(&mut row)?;
         row.state = to.to_owned();
         row.updated_at = now;
         let r = row.clone();
-        self.exec_one(
-            "UPDATE outbound_messages SET state = ?, decided_by = ?, delivered_by = ?, room = ?,
-             event_id = ?, error = ?, updated_at = ? WHERE message_id = ? AND state = ?",
-            params![
-                r.state,
-                r.decided_by,
-                r.delivered_by,
-                r.room,
-                r.event_id,
-                r.error,
-                r.updated_at,
-                r.message_id,
-                from
-            ],
-        )
-        .await?;
+        let changed = self
+            .db
+            .write(async move |tx| {
+                tx.execute(
+                    "UPDATE outbound_messages SET state = ?, room_id = ?, room_name = ?, account = ?,
+                     resolved_by = ?, decided_by = ?, delivered_by = ?, claimed_at = ?, txn_id = ?,
+                     event_id = ?, error = ?, updated_at = ?
+                     WHERE message_id = ? AND state = ? AND updated_at = ?",
+                    params![
+                        r.state,
+                        r.room_id,
+                        r.room_name,
+                        r.account,
+                        r.resolved_by,
+                        r.decided_by,
+                        r.delivered_by,
+                        r.claimed_at,
+                        r.txn_id,
+                        r.event_id,
+                        r.error,
+                        r.updated_at,
+                        r.message_id,
+                        before.0,
+                        before.1
+                    ],
+                )
+                .await
+            })
+            .await
+            .map_err(storage_err)?;
+        if changed != 1 {
+            return Err(PrismError::Conflict(format!(
+                "message {message_id} changed meanwhile ({changed} rows matched)"
+            )));
+        }
         Ok(row)
+    }
+
+    /// Messages waiting for a phone to resolve their recipient, oldest
+    /// first, without expired ones.
+    pub async fn resolvable_outbound_messages(
+        &self,
+        now: i64,
+    ) -> Result<Vec<OutboundMessageRow>, PrismError> {
+        Ok(self
+            .outbound_messages_where("state = 'resolving' AND expires_at > ?", params![now])
+            .await?)
+    }
+
+    /// The phone `device` resolved the recipient to one room: `Ok((room_id,
+    /// room_name, account))`, the owner's Matrix account that would send
+    /// it, or `Err(why)` when it couldn't (no room, or several).
+    pub async fn resolve_outbound_message(
+        &self,
+        message_id: &str,
+        device: &str,
+        outcome: Result<(String, String, String), String>,
+        now: i64,
+    ) -> Result<OutboundMessageRow, PrismError> {
+        match outcome {
+            Ok((room_id, room_name, account)) => {
+                if room_id.trim().is_empty() || account.trim().is_empty() {
+                    return Err(PrismError::InvalidInput(
+                        "a resolved message needs its room ID and the sending account".into(),
+                    ));
+                }
+                self.move_outbound_message(message_id, MESSAGE_AWAITING, now, |r| {
+                    r.room_id = room_id;
+                    r.room_name = room_name;
+                    r.account = account;
+                    r.resolved_by = device.to_owned();
+                    Ok(())
+                })
+                .await
+            }
+            Err(why) => {
+                self.move_outbound_message(message_id, MESSAGE_FAILED, now, |r| {
+                    r.resolved_by = device.to_owned();
+                    r.error = why;
+                    Ok(())
+                })
+                .await
+            }
+        }
+    }
+
+    /// Messages `device` resolved that wait for the owner's answer, without
+    /// expired ones: their approvals must be open.
+    pub async fn awaiting_outbound_messages(
+        &self,
+        device: &str,
+        now: i64,
+    ) -> Result<Vec<OutboundMessageRow>, PrismError> {
+        self.outbound_messages_where(
+            "state = 'awaiting_approval' AND resolved_by = ? AND expires_at > ?",
+            params![device.to_owned(), now],
+        )
+        .await
     }
 
     /// The owner's decision, from the device that signed it.
@@ -397,33 +623,55 @@ impl PrismClient {
         .await
     }
 
-    /// Approved messages no device has claimed, oldest first, without those
-    /// approved too long ago to still send ([`MESSAGE_DELIVERY_SECS`]).
+    /// Approved messages whose approval `device` signed, oldest first,
+    /// without expired ones: the ones it may send (after checking its own
+    /// signature, rocky-prism-ffi).
     pub async fn deliverable_outbound_messages(
         &self,
+        device: &str,
         now: i64,
     ) -> Result<Vec<OutboundMessageRow>, PrismError> {
+        self.outbound_messages_where(
+            "state = 'approved' AND decided_by = ? AND expires_at > ?",
+            params![device.to_owned(), now],
+        )
+        .await
+    }
+
+    /// The answers `device` gave to approval `approval_id`, as it signed them.
+    pub async fn approval_answers_by(
+        &self,
+        approval_id: &str,
+        device: &str,
+    ) -> Result<Vec<ApprovalAnswerRow>, PrismError> {
         let mut rows = self
             .db
             .query(
-                &format!(
-                    "SELECT {MESSAGE_COLUMNS} FROM outbound_messages
-                     WHERE state = 'approved' AND updated_at >= ?
-                     ORDER BY created_at ASC, id ASC"
-                ),
-                params![now - MESSAGE_DELIVERY_SECS],
+                "SELECT request_id, approval_id, message, signature, requested_by, requested_at
+                 FROM approval_answers WHERE approval_id = ? AND requested_by = ?
+                 ORDER BY requested_at ASC",
+                params![approval_id.to_owned(), device.to_owned()],
             )
             .await
             .map_err(storage_err)?;
         let mut out = Vec::new();
         while let Some(r) = rows.next().await.map_err(storage_err)? {
-            out.push(message_row(&r));
+            out.push(ApprovalAnswerRow {
+                request_id: col_str(&r, "request_id"),
+                approval_id: col_str(&r, "approval_id"),
+                message: col_str(&r, "message"),
+                signature: col_str(&r, "signature"),
+                requested_by: col_str(&r, "requested_by"),
+                requested_at: col_i64(&r, "requested_at"),
+                ..ApprovalAnswerRow::default()
+            });
         }
         Ok(out)
     }
 
-    /// `device` takes the approved message to send it; `Conflict` when it
-    /// is not approved (any more).
+    /// `device`, which signed the approval, takes the approved message to
+    /// send it, before it expires; `Conflict` when it is not approved by
+    /// `device` (any more) or another writer moved it first.
     pub async fn claim_outbound_message(
         &self,
         message_id: &str,
@@ -431,19 +679,31 @@ impl PrismClient {
         now: i64,
     ) -> Result<OutboundMessageRow, PrismError> {
         self.move_outbound_message(message_id, MESSAGE_SENDING, now, |r| {
+            if r.decided_by != device {
+                return Err(PrismError::Conflict(format!(
+                    "{} approved this message, not {device}: only that device sends it",
+                    if r.decided_by.is_empty() {
+                        "nobody"
+                    } else {
+                        r.decided_by.as_str()
+                    }
+                )));
+            }
             r.delivered_by = device.to_owned();
+            r.claimed_at = now;
+            r.txn_id = message_txn_id(&r.message_id);
             Ok(())
         })
         .await
     }
 
-    /// How sending went, from the device that claimed it: `Ok((room,
-    /// event_id))` or `Err(why)`.
+    /// How sending went, from the device that claimed it: `Ok(event_id)` or
+    /// `Err(why)`.
     pub async fn finish_outbound_message(
         &self,
         message_id: &str,
         device: &str,
-        outcome: Result<(String, String), String>,
+        outcome: Result<String, String>,
         now: i64,
     ) -> Result<OutboundMessageRow, PrismError> {
         let to = if outcome.is_ok() {
@@ -452,16 +712,13 @@ impl PrismClient {
             MESSAGE_FAILED
         };
         self.move_outbound_message(message_id, to, now, |r| {
-            if r.state == MESSAGE_SENDING && r.delivered_by != device {
+            if r.delivered_by != device {
                 return Err(PrismError::Conflict(format!(
-                    "{} is sending this message, not {device}",
-                    r.delivered_by
+                    "{device} is not sending message {message_id}"
                 )));
             }
-            r.delivered_by = device.to_owned();
             match outcome {
-                Ok((room, event)) => {
-                    r.room = room;
+                Ok(event) => {
                     r.event_id = event;
                     r.error.clear();
                 }
@@ -474,182 +731,4 @@ impl PrismClient {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn open() -> (tempfile::TempDir, PrismClient) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
-            .await
-            .expect("open_or_create");
-        (dir, client)
-    }
-
-    fn status(thread: &str, surface: &str, at: i64) -> AgentStatusRow {
-        AgentStatusRow {
-            thread_id: thread.into(),
-            machine: "david-mm".into(),
-            surface_json: surface.into(),
-            updated_at: at,
-        }
-    }
-
-    #[tokio::test]
-    async fn a_status_is_replaced_cleared_and_old_ones_dropped() {
-        let (_dir, c) = open().await;
-        c.set_agent_status(&status("t-old", "{\"a\":0}", 10))
-            .await
-            .unwrap();
-        c.set_agent_status(&status("t1", "{\"a\":1}", 100))
-            .await
-            .unwrap();
-        c.set_agent_status(&status("t1", "{\"a\":2}", 200))
-            .await
-            .unwrap();
-        let got = c.get_agent_status("t1").await.unwrap().unwrap();
-        assert_eq!(got.surface_json, "{\"a\":2}");
-        assert_eq!(got.updated_at, 200);
-
-        // A write a week later drops the statuses nobody changed since.
-        c.set_agent_status(&status("t2", "{}", 10 + AGENT_STATUS_KEEP_SECS + 1))
-            .await
-            .unwrap();
-        assert!(c.get_agent_status("t-old").await.unwrap().is_none());
-
-        assert!(c.clear_agent_status("t1").await.unwrap());
-        assert!(!c.clear_agent_status("t1").await.unwrap());
-        assert!(c.get_agent_status("t1").await.unwrap().is_none());
-
-        let big = "x".repeat(AGENT_STATUS_MAX_BYTES + 1);
-        assert!(matches!(
-            c.set_agent_status(&status("t3", &big, 300)).await,
-            Err(PrismError::InvalidInput(_))
-        ));
-    }
-
-    fn message(id: &str, text: &str) -> OutboundMessageRow {
-        OutboundMessageRow {
-            message_id: id.into(),
-            machine: "david-mm".into(),
-            thread_id: "t1".into(),
-            network: "matrix".into(),
-            recipient: "Papa".into(),
-            text: text.into(),
-            approval_id: format!("message:{id}"),
-            created_at: 100,
-            updated_at: 100,
-            expires_at: 100 + MESSAGE_APPROVAL_SECS,
-            ..OutboundMessageRow::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn a_message_goes_from_approval_to_sent_once() {
-        let (_dir, c) = open().await;
-        let (m, created) = c
-            .create_outbound_message(&message("m1", "hi"))
-            .await
-            .unwrap();
-        assert!(created);
-        assert_eq!(m.state, MESSAGE_AWAITING);
-        // A retry is the same message; other content under its ID is refused.
-        let (_, again) = c
-            .create_outbound_message(&message("m1", "hi"))
-            .await
-            .unwrap();
-        assert!(!again);
-        assert!(matches!(
-            c.create_outbound_message(&message("m1", "other")).await,
-            Err(PrismError::Conflict(_))
-        ));
-
-        // Not sendable before the owner approves it.
-        assert!(
-            c.deliverable_outbound_messages(150)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(matches!(
-            c.claim_outbound_message("m1", "david-pixel", 150).await,
-            Err(PrismError::Conflict(_))
-        ));
-
-        c.decide_outbound_message("m1", true, "david-pixel", 200)
-            .await
-            .unwrap();
-        // Decided once only.
-        assert!(
-            c.decide_outbound_message("m1", false, "david-pixel", 201)
-                .await
-                .is_err()
-        );
-        let ready = c.deliverable_outbound_messages(300).await.unwrap();
-        assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0].decided_by, "david-pixel");
-
-        c.claim_outbound_message("m1", "david-pixel", 300)
-            .await
-            .unwrap();
-        assert!(
-            c.deliverable_outbound_messages(300)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            c.claim_outbound_message("m1", "other-phone", 301)
-                .await
-                .is_err()
-        );
-        assert!(
-            c.finish_outbound_message("m1", "other-phone", Ok(("Papa".into(), "$e".into())), 302)
-                .await
-                .is_err()
-        );
-        let sent = c
-            .finish_outbound_message(
-                "m1",
-                "david-pixel",
-                Ok(("Papa (!r:example.org)".into(), "$e1".into())),
-                303,
-            )
-            .await
-            .unwrap();
-        assert_eq!(sent.state, MESSAGE_SENT);
-        assert_eq!(sent.event_id, "$e1");
-        assert!(sent.finished_at(400));
-        let stored = c.get_outbound_message("m1").await.unwrap().unwrap();
-        assert_eq!(stored, sent);
-    }
-
-    #[tokio::test]
-    async fn a_declined_or_expired_message_is_never_sent() {
-        let (_dir, c) = open().await;
-        c.create_outbound_message(&message("m2", "hi"))
-            .await
-            .unwrap();
-        let declined = c
-            .decide_outbound_message("m2", false, "david-pixel", 200)
-            .await
-            .unwrap();
-        assert_eq!(declined.state, MESSAGE_DECLINED);
-        assert!(
-            c.claim_outbound_message("m2", "david-pixel", 201)
-                .await
-                .is_err()
-        );
-
-        c.create_outbound_message(&message("m3", "hi"))
-            .await
-            .unwrap();
-        let late = 100 + MESSAGE_APPROVAL_SECS;
-        let row = c.get_outbound_message("m3").await.unwrap().unwrap();
-        assert_eq!(row.state_at(late), MESSAGE_EXPIRED);
-        assert!(
-            c.decide_outbound_message("m3", true, "david-pixel", late)
-                .await
-                .is_err()
-        );
-    }
-}
+mod tests;

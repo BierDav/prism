@@ -155,16 +155,18 @@ class MatrixClient(
     }
 
     /** Sends [text] to [roomId]; the new event's ID. */
-    suspend fun send(roomId: String, text: String): String = sendContent(roomId, Matrix.text(text))
+    suspend fun send(roomId: String, text: String, transactionId: String? = null): String =
+        sendContent(roomId, Matrix.text(text), transactionId)
 
     /** Replaces the text of [eventId] (one of the owner's) in [roomId] with [text]. */
     suspend fun edit(roomId: String, eventId: String, text: String): String = sendContent(roomId, Matrix.edit(eventId, text))
 
-    private suspend fun sendContent(roomId: String, content: JsonObject): String {
+    private suspend fun sendContent(roomId: String, content: JsonObject, transactionId: String? = null): String {
         requireSetUp()
         if (encrypted(roomId)) return crypto().send(roomId, content)
+        val txn = transactionId ?: "prism-" + UUID.randomUUID()
         return Matrix.eventId(
-            request("PUT", Matrix.base(homeserver) + Matrix.sendPath(roomId, "prism-" + UUID.randomUUID()), content.toString()),
+            request("PUT", Matrix.base(homeserver) + Matrix.sendPath(roomId, txn), content.toString()),
         )
     }
 

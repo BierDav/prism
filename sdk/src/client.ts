@@ -444,14 +444,12 @@ export class MessagesApi {
   }
 
   /**
-   * Asks to send a message as the owner, over Matrix. It is an outward
-   * action, so it never goes out unasked: the owner's phone shows an
-   * approval with the recipient and the exact text, and only their signed
-   * approval releases it. Then the phone sends it with the owner's own
-   * Matrix session, finding the recipient as the phone's assistant does (a
-   * room's or contact's name, or a room ID). Returns at once with state
-   * `awaiting_approval`; follow it with `prism.messages.wait(id)` or
-   * `prism.messages.get(id)`. The owner has 24 hours to answer.
+   * Asks to send a message as the owner over Matrix. The phone resolves a
+   * room name, contact or room ID the same way as its assistant. The owner
+   * sees the resolved room, Matrix account and exact text before approving.
+   * The phone verifies that signed approval and sends with its Matrix session.
+   * A new request returns as `resolving`. Use `prism.messages.wait(id)` or
+   * `prism.messages.get(id)` to follow it. Requests expire after 24 hours.
    *
    * @topic messages.send
    * @example
@@ -472,8 +470,9 @@ export class MessagesApi {
   }
 
   /**
-   * Reads how far a message got: waiting for the owner, declined, expired,
-   * approved, sending, sent (with its room and event) or failed (with why).
+   * Reads the message's current state, from resolving the recipient to the
+   * outcome. A sent message includes the room and event. A failure includes
+   * its reason.
    *
    * @topic messages.get
    */

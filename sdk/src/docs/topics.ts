@@ -68,9 +68,9 @@ export const CONCEPT_DOCS: DocEntry[] = [
     source: "sdk",
     body: [
       "`prism.messages.send({ to, text })` asks to send a message as the owner over Matrix, the owner's chat network (it bridges WhatsApp, Signal, SMS and more). The owner's Matrix session and its end-to-end keys live only on their phone, so the phone sends it.",
-      "Sending as the owner is an outward action: it always waits for the owner's approval. Their phone shows the recipient and the exact text; approving signs the answer with the phone's device key, and Prism checks the signature as it does for T3 approvals. A declined or unanswered message (24 hours) is never sent.",
-      "Once approved, the phone resolves `to` like its own assistant does: a Matrix room ID as it is, otherwise a room's name or a contact's chat. Several matches or none fail the message with the reason in `error`; send again with a room ID or a more exact name.",
-      "States: awaiting_approval → declined | expired, or approved → sending → sent | failed. `prism.messages.wait(id)` waits for the outcome; `prism.messages.get(id)` reads it. Only the dev host that asked can read a message.",
+      "The phone resolves `to` like its assistant does, using a Matrix room ID, room name or a contact's chat. Several matches or none fail the message with the reason in `error`. You can try again with a room ID or a more exact name.",
+      "The phone shows the resolved room, sending account and exact text. Approving signs those details with the phone's device key. Prism verifies that signature before the same phone can send. Requests expire after 24 hours.",
+      "A new message starts in `resolving`, then moves to `awaiting_approval`, `approved`, and `sending` on the way to `sent`. Other outcomes are `failed`, `declined`, and `expired`. `prism.messages.wait(id)` waits for the outcome. `prism.messages.get(id)` reads it. Only the dev host that asked can read a message.",
     ].join("\n\n"),
     examples: [
       'import { prism } from "@prism/sdk";\nconst msg = await prism.messages.send({ to: "Anna", text: "The build is green, merging now." });\nconst done = await prism.messages.wait(msg.id);\nconsole.log(done.state, done.error ?? "");',
