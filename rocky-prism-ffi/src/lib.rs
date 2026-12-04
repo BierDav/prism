@@ -79,7 +79,9 @@ impl From<PrismError> for ReplicaError {
             PrismError::Storage(m)
             | PrismError::SchemaMismatch(m)
             | PrismError::Unavailable(m)
-            | PrismError::OldReplica(m) => Self::Storage(m),
+            | PrismError::OldReplica(m)
+            | PrismError::JoinUnfinished(m)
+            | PrismError::BrokenReplica(m) => Self::Storage(m),
         }
     }
 }
