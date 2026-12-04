@@ -46,7 +46,8 @@ internal class AssistantLevelCoordinator(
         requestId: String,
         missingInitialPictures: Boolean,
     ) -> Unit,
-    private val sendPictures: suspend (agentId: String, files: List<AssistAttachment>, requestId: String) -> Unit,
+    /** Sends a new thread's pictures; false when they didn't get there (nothing was sent). */
+    private val sendPictures: suspend (agentId: String, files: List<AssistAttachment>, requestId: String) -> Boolean,
     private val runKoog: suspend (turn: Turns.Turn, screen: String) -> Unit,
     private val onTurnError: (conversation: String, error: Throwable) -> Unit,
     private val onLocalError: (Throwable) -> Unit = {},
@@ -77,6 +78,7 @@ internal class AssistantLevelCoordinator(
         onPreparing = onDeciding,
         decide = ::levelOne,
         onLocal = ::answeredLocally,
+        koogConfigured = configured,
     )
 
     /** Remembers pictures attached to an in-turn escalation (`escalate_to_t3`). */
@@ -138,6 +140,8 @@ internal class AssistantLevelCoordinator(
                     val missingInitial = deliverPendingPictures(mine, route.entryId, id, route.handoff)
                     val files = withScreenshot(t.message)
                     sendToThread(id, text, screen, files, t.message.requestId, missingInitial)
+                    // The thread was told they are missing: they aren't tried again.
+                    if (missingInitial) forgetPendingPictures(mine, route.entryId, route.handoff.requestId)
                     onActivity()
                 }
                 is AssistantRoute.Local -> {
@@ -198,8 +202,9 @@ internal class AssistantLevelCoordinator(
 
     /**
      * Delivers any pictures held for a new thread whose launch just bound [agentId].
-     * Returns true when [card] expected pictures whose bytes are no longer in memory
-     * (e.g. after a process restart), so the first follow-up can mark them `MISSING`.
+     * Returns true when the thread still lacks them: their bytes are no longer in
+     * memory (a process restart), or sending them failed. A failed send keeps them
+     * pending, so the next follow-up tries again or, failing that, says `MISSING`.
      */
     private suspend fun deliverPendingPictures(
         mine: String,
@@ -208,12 +213,22 @@ internal class AssistantLevelCoordinator(
         card: HandoffCard,
     ): Boolean {
         val pending = pendingHandoffPictures.remove(card.requestId)
-        if (card.pendingPictures) markPendingPictures(mine, entryId, false)
         if (pending != null && pending.any { it.isImage }) {
-            sendPictures(agentId, pending, card.requestId)
-            return false
+            if (sendPictures(agentId, pending, card.requestId)) {
+                markPendingPictures(mine, entryId, false)
+                return false
+            }
+            pendingHandoffPictures[card.requestId] = pending
+            markPendingPictures(mine, entryId, true)
+            return true
         }
+        if (card.pendingPictures) markPendingPictures(mine, entryId, false)
         return card.pendingPictures
+    }
+
+    private fun forgetPendingPictures(mine: String, entryId: String, requestId: String) {
+        pendingHandoffPictures.remove(requestId)
+        markPendingPictures(mine, entryId, false)
     }
 
     private fun markPendingPictures(mine: String, entryId: String, pending: Boolean) {

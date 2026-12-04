@@ -226,7 +226,9 @@ pub(crate) fn authorize(
                 )
             })?;
             if let Some(device) = bearer.and_then(|token| verify_device_upload_token(key, token)) {
-                if !state.cfg.devices.is_empty() && !state.cfg.devices.contains_key(&device) {
+                // Only a configured device uploads: removing it from
+                // `devices` revokes its token (none passes while none is).
+                if !state.cfg.devices.contains_key(&device) {
                     return Err(error(
                         StatusCode::FORBIDDEN,
                         format!("{device} is not a configured Prism device."),
@@ -520,7 +522,9 @@ mod tests {
                 (name == PASSWORD_SECRET).then(|| "telemetry-secret".to_string())
             }))
             .with_config(Arc::new(cfg));
-        let unconfigured = AppState::new(client, None);
+        let unconfigured = AppState::new(client.clone(), None);
+        // No `devices` configured: no device token passes.
+        let no_devices = AppState::new(client, Some(key.to_vec()));
 
         let check_header = |s: &AppState, permission, auth_header: Option<&str>| {
             let mut headers = HeaderMap::new();
@@ -552,6 +556,12 @@ mod tests {
         let bearer_unknown = format!("Bearer {unknown}");
         assert!(matches!(
             check_header(&state, P::DeviceUpload, Some(&bearer_unknown)),
+            Err(StatusCode::FORBIDDEN)
+        ));
+
+        // A worker without configured devices refuses every device token.
+        assert!(matches!(
+            check_header(&no_devices, P::DeviceUpload, Some(&bearer_phone)),
             Err(StatusCode::FORBIDDEN)
         ));
 

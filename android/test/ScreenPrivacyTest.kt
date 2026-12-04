@@ -222,4 +222,27 @@ class ScreenPrivacyTest {
             ),
         )
     }
+
+    @Test
+    fun splitScreenWithABankAppDropsTheFullScreenshot() {
+        val excluded = ScreenExclusions.DEFAULT_PACKAGES
+        val guard = FullScreenGuard()
+        // Prism's own overlay and an ordinary app beside the focused one keep it.
+        assertFalse(guard.onWindow("at.quickme.prism", assistBlocked = false, excluded, "at.quickme.prism"))
+        assertFalse(guard.onWindow("org.mozilla.firefox", assistBlocked = false, excluded, "at.quickme.prism"))
+        // A denylisted bank app in the other half drops it, for the rest of the invocation.
+        assertTrue(guard.onWindow("com.erstegroup.george", assistBlocked = false, excluded, "at.quickme.prism"))
+        assertTrue(guard.onWindow("org.mozilla.firefox", assistBlocked = false, excluded, "at.quickme.prism"))
+        assertTrue(guard.blocked)
+        // A new invocation starts clean.
+        guard.reset()
+        assertFalse(guard.blocked)
+    }
+
+    @Test
+    fun splitScreenWithASecureOrSilentWindowDropsTheFullScreenshot() {
+        val excluded = emptySet<String>()
+        assertTrue(FullScreenGuard().onWindow("com.example.notes", assistBlocked = true, excluded, "at.quickme.prism"))
+        assertTrue(FullScreenGuard().onWindow(null, assistBlocked = true, excluded, "at.quickme.prism"))
+    }
 }

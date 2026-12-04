@@ -38,6 +38,11 @@ fun screenContextChecks() {
     check(ScreenContext.stripUrlQueryAndFragment("https://example.com/a?b=1&token=secret#frag") == "https://example.com/a", "strip query and fragment")
     check(ScreenContext.stripUrlQueryAndFragment("https://example.com/page#section") == "https://example.com/page", "strip fragment only")
     check(ScreenContext.stripUrlQueryAndFragment("https://example.com/clean") == "https://example.com/clean", "keep clean URL")
+    check(ScreenContext.stripUrlQueryAndFragment("https://alice:hunter2@intranet.example/x?a=1") == "https://intranet.example/x", "drop user:password")
+    check(ScreenContext.stripUrlQueryAndFragment("http://bob@host.example:8080/p#f") == "http://host.example:8080/p", "drop user, keep port")
+    check(ScreenContext.stripUrlQueryAndFragment("not a url") == "", "unparseable URL dropped")
+    val creds = ScreenContext.describe(ScreenContext.read("Firefox", "org.mozilla.firefox", "https://alice:hunter2@intranet.example/x", emptyList()))
+    check("hunter2" !in creds && "alice" !in creds && "https://intranet.example/x" in creds, "a page drops its credentials: $creds")
 
     // Descriptions.
     check(

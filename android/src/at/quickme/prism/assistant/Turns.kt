@@ -108,6 +108,8 @@ class Turns(
     private val decide: (suspend (conversation: String, Steering) -> LocalRouteResult?)? = null,
     /** Main thread: a message Level 1 answered ([LocalRouteResult.Handled]), in its turn in the order, instead of steering or starting one. */
     private val onLocal: (conversation: String, Steering) -> Unit = { _, _ -> },
+    /** Whether Koog is configured: without it, any Level 1 fallback goes to a thread (assistantRoute). */
+    private val koogConfigured: () -> Boolean = { true },
 ) {
     /** A turn: of [conversation], begun by [message]. */
     inner class Turn internal constructor(
@@ -372,7 +374,8 @@ class Turns(
     }
 
     /** Level 1 hands it to a T3 thread: it starts a turn of its own rather than steer Koog's. */
-    private fun Sent.forThread() = (message.level1 as? LocalRouteResult.Fallback)?.needsAgent == true
+    private fun Sent.forThread() =
+        (message.level1 as? LocalRouteResult.Fallback)?.let { !it.useKoog(koogConfigured()) } == true
 
     /**
      * Main thread: the messages at the head of the queue Level 1 answered

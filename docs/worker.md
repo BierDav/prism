@@ -810,7 +810,9 @@ The worker keeps the paths that outside callers use:
   [Assistant routing decisions](#assistant-routing-decisions).
 - `POST /v1/agents/{id}/attachments` stages an image the phone (with its
   per-device bearer `upload_token`, `device:<name>.<sig>` from `prism token
-  --device <name>`) or the agent's own machine (scoped machine token, `403`
+  --device <name>`, kept in the replicated `android.settings.<device>` row
+  and valid only while the device is in `devices`: removing it revokes the
+  token) or the agent's own machine (scoped machine token, `403`
   otherwise; telemetry login is rejected) sends with a follow-up on the
   agent's T3 using `thread_route` (including `prism host`), checks image magic
   bytes and file names, enforces a per-caller rate limit (`429`), and answers

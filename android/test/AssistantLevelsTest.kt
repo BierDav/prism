@@ -30,6 +30,7 @@ class AssistantLevelsTest {
         private val level1: suspend (String, AssistantRouteSource) -> LocalRouteResult,
         private val koog: suspend (Turns.Turn, String) -> Unit = { _, _ -> },
         private val start: suspend (HandoffCard) -> String? = { "agent-${it.requestId}" },
+        private val pictures: suspend () -> Boolean = { true },
     ) {
         private val main = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
         private val scope = CoroutineScope(SupervisorJob() + main)
@@ -87,7 +88,9 @@ class AssistantLevelsTest {
             },
             sendPictures = { agentId, files, requestId ->
                 log.add("pictures:$agentId:$requestId:${files.size}")
-                picturesSent.add(agentId to files.filter { it.isImage }.map { it.name })
+                pictures().also { ok ->
+                    if (ok) picturesSent.add(agentId to files.filter { it.isImage }.map { it.name })
+                }
             },
             runKoog = { turn, screen ->
                 log.add("koog:${turn.message.text}")
@@ -130,9 +133,10 @@ class AssistantLevelsTest {
         level1: suspend (String, AssistantRouteSource) -> LocalRouteResult,
         koog: suspend (Turns.Turn, String) -> Unit = { _, _ -> },
         start: suspend (HandoffCard) -> String? = { "agent-${it.requestId}" },
+        pictures: suspend () -> Boolean = { true },
         block: suspend (Harness) -> Unit,
     ) = runBlocking {
-        val h = Harness(level1, koog, start)
+        val h = Harness(level1, koog, start, pictures)
         try {
             block(h)
         } finally {
@@ -414,6 +418,84 @@ class AssistantLevelsTest {
             assertFalse(card.pendingPictures)
             assertTrue(h.onMain { h.picturesSent.isEmpty() })
             assertEquals(listOf(Triple("agent-r1", "retry now", true)), h.onMain { h.threadMessages.toList() })
+        }
+    }
+
+    @Test
+    fun failedPictureDeliveryKeepsThemPendingThenSaysMissing() {
+        var tries = 0
+        withHarness(
+            level1 = { _, _ -> LocalRouteResult.Fallback("agent", needsAgent = true) },
+            pictures = { tries++; false },
+        ) { h ->
+            val shot = sampleImage("screen.jpg", screenshot = true)
+            val screen = SentScreen("Under the overlay the owner has Firefox open.", CompletableDeferred(shot))
+            h.post("debug this bug", requestId = "r1", screen = screen)
+            h.awaitIdle()
+
+            // The thread launched, but its pictures didn't get there: they stay pending.
+            val (_, card) = checkNotNull(h.onMain { h.transcript.t3Handoff() })
+            assertEquals("agent-r1", card.agentId)
+            assertTrue(card.pendingPictures)
+            assertEquals(1, tries)
+
+            // The next follow-up tries again; failing again, it tells the thread they are missing.
+            h.post("also check the logs", requestId = "r2")
+            h.awaitIdle()
+            assertEquals(2, tries)
+            assertEquals(listOf(Triple("agent-r1", "also check the logs", true)), h.onMain { h.threadMessages.toList() })
+            val (_, after) = checkNotNull(h.onMain { h.transcript.t3Handoff() })
+            assertFalse(after.pendingPictures)
+
+            // ...and doesn't try or say it again.
+            h.post("thanks", requestId = "r3")
+            h.awaitIdle()
+            assertEquals(2, tries)
+            assertEquals(Triple("agent-r1", "thanks", false), h.onMain { h.threadMessages.last() })
+            assertTrue(h.onMain { h.picturesSent.isEmpty() })
+        }
+    }
+
+    @Test
+    fun withoutKoogAnyFallbackQueuesForAThreadAndLaterMessagesFollowIt() {
+        val koogGate = CompletableDeferred<Unit>()
+        var lightSwitched = false
+        withHarness(
+            level1 = { text, _ ->
+                when (text) {
+                    "turn off the lights" -> {
+                        lightSwitched = true
+                        LocalRouteResult.Handled("Lights off.")
+                    }
+                    else -> LocalRouteResult.Fallback("no_match")
+                }
+            },
+            koog = { _, _ -> koogGate.await() },
+        ) { h ->
+            h.post("read this error", requestId = "r0")
+            h.awaitUntil { h.log.contains("koog:read this error") }
+
+            // Koog is no longer configured: a plain fallback goes to a thread, not into Koog's turn.
+            h.onMain { h.configured = false }
+            h.post("summarize the repo", requestId = "r1")
+            h.awaitUntil { h.log.contains("L1:summarize the repo") && !h.deciding }
+            h.post("turn off the lights", requestId = "r2")
+            delay(30)
+            h.onMain { assertFalse(lightSwitched, "Level 1 must not act ahead of a message queued for a thread") }
+
+            koogGate.complete(Unit)
+            h.awaitIdle()
+            assertFalse(lightSwitched)
+            assertEquals(
+                listOf(
+                    "L1:read this error",
+                    "koog:read this error",
+                    "L1:summarize the repo",
+                    "startThread:r1",
+                    "thread:agent-r1:turn off the lights",
+                ),
+                h.onMain { h.log.toList() },
+            )
         }
     }
 }
