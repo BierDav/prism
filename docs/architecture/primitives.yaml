@@ -162,7 +162,6 @@ primitives:
       - worker/src/spaces.rs
     docs:
       - docs/spaces.md
-      - docs/proposals/lobby-and-scheduler.md
     adrs:
       - docs/decisions/0002-inbox-and-garden.md
 
