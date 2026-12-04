@@ -579,11 +579,23 @@ pub struct PlacementRestartGaveUp {
     pub reason: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacementSyncCapabilities {
+    #[serde(
+        rename = "delegateRestart",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub delegate_restart: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlacementSyncResponse {
     pub v: i32,
     #[serde(rename = "checkedAt")]
     pub checked_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<PlacementSyncCapabilities>,
     pub policy: PlacementPolicy,
     pub profiles: Vec<PlacementSyncProfileResp>,
     pub actions: PlacementSyncActions,
@@ -649,6 +661,14 @@ pub struct PlacementSyncMoveResp {
     /// Prompt to dispatch when `kind == Some("restart")`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Expected `latestRunId` when `kind == Some("restart")`; T3 refuses the
+    /// restart if the live thread moved to a different run.
+    #[serde(
+        rename = "expectedRunId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_run_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

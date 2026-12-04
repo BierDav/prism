@@ -73,11 +73,11 @@ impl PlacementLog {
 
     /// Writes what a sync answered that this worker has not written yet.
     pub fn record_sync(self: &Arc<Self>, machine: &str, now: i64, resp: &PlacementSyncResponse) {
-        let rows = {
+        let (rows, move_ids) = {
             let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
             sync_rows(&mut seen, &self.worker, machine, now, resp)
         };
-        self.send(rows);
+        self.send(rows, move_ids);
     }
 
     pub fn record_failure(self: &Arc<Self>, machine: &str, now: i64, error: &str) {
@@ -93,11 +93,11 @@ impl PlacementLog {
         if due {
             let mut row = base_row(&self.worker, machine, now, "sync_failed");
             row["reason"] = json!(error);
-            self.send(vec![row]);
+            self.send(vec![row], Vec::new());
         }
     }
 
-    fn send(self: &Arc<Self>, rows: Vec<Value>) {
+    fn send(self: &Arc<Self>, rows: Vec<Value>, move_ids: Vec<String>) {
         if rows.is_empty() {
             return;
         }
@@ -112,8 +112,8 @@ impl PlacementLog {
                 .body(body)
                 .send()
                 .await;
-            match result {
-                Ok(resp) if resp.status().is_success() => {}
+            let failed = match result {
+                Ok(resp) if resp.status().is_success() => false,
                 Ok(resp) => {
                     let status = resp.status();
                     let text = resp.text().await.unwrap_or_default();
@@ -121,8 +121,18 @@ impl PlacementLog {
                         "prism-worker: writing placement decisions failed: {status}: {}",
                         text.chars().take(200).collect::<String>()
                     );
+                    true
                 }
-                Err(err) => eprintln!("prism-worker: writing placement decisions failed: {err}"),
+                Err(err) => {
+                    eprintln!("prism-worker: writing placement decisions failed: {err}");
+                    true
+                }
+            };
+            if failed && !move_ids.is_empty() {
+                let mut seen = this.seen.lock().unwrap_or_else(|e| e.into_inner());
+                for id in move_ids {
+                    seen.moves.remove(&id);
+                }
             }
         });
     }
@@ -151,15 +161,17 @@ fn base_row(worker: &str, machine: &str, now: i64, kind: &str) -> Value {
     })
 }
 
-/// The rows a sync adds, remembering them in `seen`.
+/// The rows a sync adds (and newly recorded move/gave-up IDs for rollback on
+/// HTTP failure), remembering them in `seen`.
 fn sync_rows(
     seen: &mut Seen,
     worker: &str,
     machine: &str,
     now: i64,
     resp: &PlacementSyncResponse,
-) -> Vec<Value> {
+) -> (Vec<Value>, Vec<String>) {
     let mut rows = Vec::new();
+    let mut move_ids = Vec::new();
     for p in &resp.profiles {
         let next = model(p.next.as_ref());
         let signature = std::iter::once(next.clone())
@@ -191,6 +203,7 @@ fn sync_rows(
         if !seen.moves.insert(m.id.clone()) {
             continue;
         }
+        move_ids.push(m.id.clone());
         let kind = if m.kind.as_deref() == Some(rocky_prism::INSTRUCTION_KIND_RESTART) {
             "restart"
         } else if m.from.model == m.to.model {
@@ -209,6 +222,7 @@ fn sync_rows(
         if !seen.moves.insert(g.id.clone()) {
             continue;
         }
+        move_ids.push(g.id.clone());
         let mut row = base_row(worker, machine, now, "restart_gave_up");
         row["profile"] = json!(g.profile);
         row["thread_id"] = json!(g.thread_id);
@@ -216,7 +230,7 @@ fn sync_rows(
         row["reason"] = json!(g.reason);
         rows.push(row);
     }
-    rows
+    (rows, move_ids)
 }
 
 #[cfg(test)]
@@ -265,6 +279,7 @@ mod tests {
         PlacementSyncResponse {
             v: 1,
             checked_at: String::new(),
+            capabilities: None,
             policy: PlacementPolicy::default(),
             profiles: vec![PlacementSyncProfileResp {
                 id: "default".into(),
@@ -282,7 +297,7 @@ mod tests {
     #[test]
     fn rankings_are_written_when_they_change_and_moves_once() {
         let mut seen = Seen::default();
-        let first = sync_rows(&mut seen, "w0", "david-mb", 100, &resp("ok", Vec::new()));
+        let (first, _) = sync_rows(&mut seen, "w0", "david-mb", 100, &resp("ok", Vec::new()));
         assert_eq!(first.len(), 1);
         assert_eq!(first[0]["kind"], "ranking");
         assert_eq!(first[0]["next"], "claude-alex/claude-opus-5-5");
@@ -292,10 +307,16 @@ mod tests {
         assert_eq!(ranked[0]["reason"], "claude-alex/claude-opus-5-5 is ok");
 
         // Unchanged: nothing.
-        assert!(sync_rows(&mut seen, "w0", "david-mb", 130, &resp("ok", Vec::new())).is_empty());
+        assert!(
+            sync_rows(&mut seen, "w0", "david-mb", 130, &resp("ok", Vec::new()))
+                .0
+                .is_empty()
+        );
         // Another host's ranking is its own.
         assert_eq!(
-            sync_rows(&mut seen, "w0", "david-tp", 130, &resp("ok", Vec::new())).len(),
+            sync_rows(&mut seen, "w0", "david-tp", 130, &resp("ok", Vec::new()))
+                .0
+                .len(),
             1
         );
 
@@ -308,8 +329,9 @@ mod tests {
             to: sel("claude-1/claude-opus-5-5"),
             reason: "full".into(),
             prompt: None,
+            expected_run_id: None,
         };
-        let rows = sync_rows(
+        let (rows, _) = sync_rows(
             &mut seen,
             "w0",
             "david-mb",
@@ -321,31 +343,37 @@ mod tests {
         assert_eq!(rows[1]["kind"], "move");
         assert_eq!(rows[1]["to_model"], "claude-1/claude-opus-5-5");
         // The same move asked again is not written again.
-        assert!(sync_rows(&mut seen, "w0", "david-mb", 190, &resp("full", vec![mv])).is_empty());
+        assert!(
+            sync_rows(&mut seen, "w0", "david-mb", 190, &resp("full", vec![mv]))
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
     fn restarts_and_gave_up_events_are_written_once() {
         let mut seen = Seen::default();
         let restart = PlacementSyncMoveResp {
-            id: "david-mb|restart|thr-del|run-1|200".into(),
+            id: "david-mb|restart|thr-del|run-1|1".into(),
             thread_id: "thr-del".into(),
             kind: Some("restart".into()),
             from: sel("claude-alex/claude-opus-5-5"),
             to: sel("claude-alex/claude-opus-5-5"),
             reason: "Restarting delegate after provider error (attempt 1 of 3).".into(),
             prompt: Some("Continue".into()),
+            expected_run_id: Some("run-1".into()),
         };
         let mut r = resp("ok", vec![restart.clone()]);
         r.restart_gave_up.push(PlacementRestartGaveUp {
-            id: "david-mb|restart-gave-up|thr-stuck|run-3|200".into(),
+            id: "david-mb|restart-gave-up|thr-stuck|run-3".into(),
             profile: "default".into(),
             thread_id: "thr-stuck".into(),
             from_model: "claude-alex/claude-opus-5-5".into(),
             reason: "Stopped restarting delegate after 3 attempts in the last hour.".into(),
         });
-        let rows = sync_rows(&mut seen, "w0", "david-mb", 200, &r);
+        let (rows, move_ids) = sync_rows(&mut seen, "w0", "david-mb", 200, &r);
         assert_eq!(rows.len(), 3);
+        assert_eq!(move_ids.len(), 2);
         assert_eq!(rows[1]["kind"], "restart");
         assert_eq!(rows[1]["thread_id"], "thr-del");
         assert_eq!(rows[1]["from_model"], "claude-alex/claude-opus-5-5");
@@ -354,7 +382,73 @@ mod tests {
         assert_eq!(rows[2]["profile"], "default");
         assert_eq!(rows[2]["thread_id"], "thr-stuck");
         // Re-sending the same restart and gave_up writes nothing again.
-        assert!(sync_rows(&mut seen, "w0", "david-mb", 230, &r).is_empty());
+        assert!(sync_rows(&mut seen, "w0", "david-mb", 230, &r).0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_clickhouse_insert_retries_gave_up_event_on_next_sync() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let attempts_handler = Arc::clone(&attempts);
+        let app = Router::new().route(
+            "/",
+            post(move |body: String| {
+                let attempts = Arc::clone(&attempts_handler);
+                let tx = tx.clone();
+                async move {
+                    let n = attempts.fetch_add(1, Ordering::SeqCst);
+                    let _ = tx.send(body);
+                    if n == 0 {
+                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "busy")
+                    } else {
+                        (axum::http::StatusCode::OK, "")
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut cfg = Config::parse("{}").expect("cfg");
+        cfg.placement_log_url = format!("http://{addr}/");
+        let secrets: Secrets = Arc::new(|_| Some("pw".into()));
+        let log = PlacementLog::from_config(&cfg, &secrets, "w0").expect("configured");
+
+        let mut r = resp("ok", Vec::new());
+        r.restart_gave_up.push(PlacementRestartGaveUp {
+            id: "david-mb|restart-gave-up|thr-stuck|run-3".into(),
+            profile: "default".into(),
+            thread_id: "thr-stuck".into(),
+            from_model: "claude-alex/claude-opus-5-5".into(),
+            reason: "Stopped restarting delegate after 3 attempts.".into(),
+        });
+
+        // First sync fails with HTTP 500 -> seen.moves is rolled back.
+        log.record_sync("david-mb", 100, &r);
+        let first = rx.recv().await.expect("first attempt");
+        assert!(first.contains("restart_gave_up"), "{first}");
+        // Wait briefly for the spawned task to roll back `seen.moves`.
+        for _ in 0..50 {
+            if !log
+                .seen
+                .lock()
+                .unwrap()
+                .moves
+                .contains("david-mb|restart-gave-up|thr-stuck|run-3")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Next sync retries and succeeds.
+        log.record_sync("david-mb", 130, &r);
+        let second = rx.recv().await.expect("retry attempt");
+        assert!(second.contains("restart_gave_up"), "{second}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

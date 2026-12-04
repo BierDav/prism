@@ -61,7 +61,7 @@ pub enum DelegateRestartOutcome {
     /// This exact failed run was already acknowledged as restarted; waiting for the new run to appear.
     AlreadyContinued,
     /// Prism already gave up on this failed run; do not restart again until the owner acts.
-    AlreadyGaveUp,
+    AlreadyGaveUp { id: String, at: i64, reason: String },
     /// Waiting for the current entry's usage window to reset (within 30 min) to keep prompt cache.
     WaitingForReset,
     /// Waiting for backoff before the next restart attempt.
@@ -78,13 +78,16 @@ pub enum DelegateRestartOutcome {
     Restart {
         to: PlacementSelection,
         cause: RestartCause,
+        attempt_number: usize,
+        instruction_seq: usize,
         reason: String,
         prompt: String,
     },
 }
 
 /// Returns `true` when `error` looks like a permanent authentication, permission,
-/// configuration, or bad-request error that retrying will not resolve.
+/// billing, user cancellation, configuration, or bad-request error that retrying
+/// will not resolve.
 pub fn is_non_retryable_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     if lower.is_empty() {
@@ -104,6 +107,25 @@ pub fn is_non_retryable_error(error: &str) -> bool {
         "401 ",
         "status 401",
         "http 401",
+        "402 ",
+        "status 402",
+        "status: 402",
+        "status=402",
+        "http 402",
+        "error 402",
+        "code 402",
+        "payment required",
+        "payment_required",
+        "billing",
+        "insufficient credit",
+        "insufficient_credits",
+        "insufficient balance",
+        "insufficient_balance",
+        "credit balance",
+        "out of credits",
+        "purchase credits",
+        "spend limit",
+        "account suspended",
         "403 ",
         "status 403",
         "http 403",
@@ -117,8 +139,21 @@ pub fn is_non_retryable_error(error: &str) -> bool {
         "invalid model",
         "context length exceeded",
         "prompt is too long",
+        "stopped by user",
+        "canceled by user",
+        "cancelled by user",
+        "user cancelled",
+        "user canceled",
     ];
     PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+fn is_host_restart_error(lower: &str) -> bool {
+    lower.contains("server restart")
+        || lower.contains("restarted")
+        || lower.contains("shut down")
+        || lower.contains("shutdown")
+        || lower.contains("recovered")
 }
 
 /// Classifies why a stopped delegate is eligible for automatic restart, or
@@ -155,18 +190,25 @@ pub fn classify_restart_cause(thread: &PlacementSyncThread) -> Option<RestartCau
             }
             _ => None,
         },
-        "cancelled" | "interrupted" => {
+        "cancelled" => {
             if is_non_retryable_error(&thread.last_error) {
                 return None;
             }
             let lower = thread.last_error.to_ascii_lowercase();
-            if lower.is_empty()
-                || lower.contains("server restart")
-                || lower.contains("restarted")
-                || lower.contains("shut down")
-                || lower.contains("shutdown")
-                || lower.contains("recovered")
-            {
+            // Bare `cancelled` with no host-restart reason is treated as a user or
+            // parent cancellation rather than an unexpected crash.
+            if is_host_restart_error(&lower) {
+                Some(RestartCause::HostRestart)
+            } else {
+                None
+            }
+        }
+        "interrupted" => {
+            if is_non_retryable_error(&thread.last_error) {
+                return None;
+            }
+            let lower = thread.last_error.to_ascii_lowercase();
+            if is_host_restart_error(&lower) {
                 Some(RestartCause::HostRestart)
             } else {
                 Some(RestartCause::Interrupted)
@@ -184,26 +226,24 @@ fn run_tag(latest_run_id: &str) -> &str {
     }
 }
 
+/// Deterministic restart instruction ID keyed by `(machine, thread_id, latest_run_id, attempt_seq)`
+/// so concurrent workers emit the exact same ID for a given failed run and attempt.
 pub fn restart_instruction_id(
     machine: &str,
     thread_id: &str,
     latest_run_id: &str,
-    now_unix: i64,
+    attempt_seq: usize,
 ) -> String {
     format!(
-        "{machine}|restart|{thread_id}|{}|{now_unix}",
+        "{machine}|restart|{thread_id}|{}|{attempt_seq}",
         run_tag(latest_run_id)
     )
 }
 
-pub fn restart_gave_up_id(
-    machine: &str,
-    thread_id: &str,
-    latest_run_id: &str,
-    now_unix: i64,
-) -> String {
+/// Deterministic terminal `gave_up` ID keyed by `(machine, thread_id, latest_run_id)`.
+pub fn restart_gave_up_id(machine: &str, thread_id: &str, latest_run_id: &str) -> String {
     format!(
-        "{machine}|restart-gave-up|{thread_id}|{}|{now_unix}",
+        "{machine}|restart-gave-up|{thread_id}|{}",
         run_tag(latest_run_id)
     )
 }
@@ -215,16 +255,19 @@ pub fn extract_restart_run_id<'a>(
     machine: &str,
     thread_id: &str,
 ) -> Option<&'a str> {
-    let rest = instruction_id
-        .strip_prefix(machine)?
-        .strip_prefix('|')
-        .and_then(|s| {
-            s.strip_prefix("restart|")
-                .or_else(|| s.strip_prefix("restart-gave-up|"))
-        })?
-        .strip_prefix(thread_id)?
-        .strip_prefix('|')?;
-    let (tag, _ts) = rest.rsplit_once('|')?;
+    let after_machine = instruction_id.strip_prefix(machine)?.strip_prefix('|')?;
+    let (is_gave_up, after_kind) = if let Some(s) = after_machine.strip_prefix("restart|") {
+        (false, s)
+    } else {
+        let s = after_machine.strip_prefix("restart-gave-up|")?;
+        (true, s)
+    };
+    let rest = after_kind.strip_prefix(thread_id)?.strip_prefix('|')?;
+    let tag = if is_gave_up {
+        rest.split_once('|').map(|(t, _)| t).unwrap_or(rest)
+    } else {
+        rest.rsplit_once('|')?.0
+    };
     Some(if tag == "none" { "" } else { tag })
 }
 
@@ -358,7 +401,7 @@ pub fn evaluate_delegate_restart(
 
     // Never re-restart a failed run that Prism already gave up on, even after
     // the 1-hour rolling budget window expires.
-    if thread_restarts.iter().any(|m| {
+    if let Some(gave_up) = thread_restarts.iter().rev().find(|m| {
         m.state == "gave_up"
             && if !thread.latest_run_id.is_empty() {
                 extract_restart_run_id(&m.id, machine, &thread.thread_id)
@@ -367,7 +410,11 @@ pub fn evaluate_delegate_restart(
                 m.at >= failed_at_ts
             }
     }) {
-        return DelegateRestartOutcome::AlreadyGaveUp;
+        return DelegateRestartOutcome::AlreadyGaveUp {
+            id: gave_up.id.clone(),
+            at: gave_up.at,
+            reason: gave_up.reason.clone(),
+        };
     }
 
     // If T3 already acknowledged restarting this exact failed run, wait for the
@@ -380,6 +427,28 @@ pub fn evaluate_delegate_restart(
         })
     {
         return DelegateRestartOutcome::AlreadyContinued;
+    }
+
+    let window_start = now_unix - RESTART_WINDOW_SECS;
+    let recent_attempts: Vec<&PlacementMoveRow> = thread_restarts
+        .iter()
+        .copied()
+        .filter(|m| m.state != "dropped" && m.state != "gave_up" && m.at >= window_start)
+        .collect();
+
+    // Enforce the hourly attempt cap before waiting on a near usage-limit reset so a
+    // looping delegate cannot stall in `WaitingForReset` until an older attempt ages out.
+    if recent_attempts.len() >= RESTART_MAX_ATTEMPTS_PER_HOUR {
+        let reason = format!(
+            "Stopped restarting delegate after {} attempts in the last hour (last stop: {}).",
+            recent_attempts.len(),
+            cause.label()
+        );
+        return DelegateRestartOutcome::GaveUp {
+            cause,
+            attempts: recent_attempts.len(),
+            reason,
+        };
     }
 
     if cause == RestartCause::UsageLimit
@@ -396,26 +465,6 @@ pub fn evaluate_delegate_restart(
         return DelegateRestartOutcome::WaitingForReset;
     }
 
-    let window_start = now_unix - RESTART_WINDOW_SECS;
-    let recent_attempts: Vec<&PlacementMoveRow> = thread_restarts
-        .iter()
-        .copied()
-        .filter(|m| m.state != "dropped" && m.state != "gave_up" && m.at >= window_start)
-        .collect();
-
-    if recent_attempts.len() >= RESTART_MAX_ATTEMPTS_PER_HOUR {
-        let reason = format!(
-            "Stopped restarting delegate after {} attempts in the last hour (last stop: {}).",
-            recent_attempts.len(),
-            cause.label()
-        );
-        return DelegateRestartOutcome::GaveUp {
-            cause,
-            attempts: recent_attempts.len(),
-            reason,
-        };
-    }
-
     let delay = RESTART_BACKOFF_SECS[recent_attempts.len()];
     let anchor = recent_attempts
         .last()
@@ -430,12 +479,28 @@ pub fn evaluate_delegate_restart(
         return DelegateRestartOutcome::WaitingForCapacity;
     };
 
+    let run_attempts = thread_restarts
+        .iter()
+        .filter(|m| {
+            m.state != "dropped"
+                && m.state != "gave_up"
+                && if !thread.latest_run_id.is_empty() {
+                    extract_restart_run_id(&m.id, machine, &thread.thread_id)
+                        == Some(thread.latest_run_id.as_str())
+                } else {
+                    m.at >= failed_at_ts
+                }
+        })
+        .count();
     let attempt_number = recent_attempts.len() + 1;
+    let instruction_seq = run_attempts + 1;
     let reason = restart_reason(cause, &thread.selection, &to, attempt_number);
     let prompt = restart_prompt(&thread.selection, &to, &reason);
     DelegateRestartOutcome::Restart {
         to,
         cause,
+        attempt_number,
+        instruction_seq,
         reason,
         prompt,
     }
@@ -585,6 +650,37 @@ mod tests {
                 last_error: "HTTP 401 Unauthorized: invalid API key".into(),
                 ..delegate("claude-a/opus", "failed", base)
             },
+            // Bare cancelled with empty error (could be user/parent cancellation)
+            PlacementSyncThread {
+                last_error_class: String::new(),
+                last_error: String::new(),
+                ..delegate("claude-a/opus", "cancelled", base)
+            },
+            // Cancelled without explicit host-restart reason
+            PlacementSyncThread {
+                last_error_class: String::new(),
+                last_error: "task cancelled".into(),
+                ..delegate("claude-a/opus", "cancelled", base)
+            },
+            // Interrupted explicitly by user
+            PlacementSyncThread {
+                last_error_class: String::new(),
+                last_error: "Stopped by user".into(),
+                ..delegate("claude-a/opus", "interrupted", base)
+            },
+            // Billing / payment errors under provider_error
+            PlacementSyncThread {
+                last_error: "HTTP 402 Payment Required".into(),
+                ..delegate("claude-a/opus", "failed", base)
+            },
+            PlacementSyncThread {
+                last_error: "Your credit balance is too low to access the API.".into(),
+                ..delegate("claude-a/opus", "failed", base)
+            },
+            PlacementSyncThread {
+                last_error: "Billing hard limit reached: insufficient_credits".into(),
+                ..delegate("claude-a/opus", "failed", base)
+            },
             // Model config error text
             PlacementSyncThread {
                 last_error: "model not found: bogus-model".into(),
@@ -679,7 +775,7 @@ mod tests {
 
         // Attempt 1 continued, run-2 failed at base+90 -> attempt 2 waits 300s (until base+390)
         let r1 = restart_row(
-            &restart_instruction_id("david-mb", "thr:delegate-1", "run:1", base + 60),
+            &restart_instruction_id("david-mb", "thr:delegate-1", "run:1", 1),
             "thr:delegate-1",
             base + 60,
             "continued",
@@ -727,12 +823,16 @@ mod tests {
                 base + 390,
                 Utc.timestamp_opt(base + 390, 0).unwrap()
             ),
-            DelegateRestartOutcome::Restart { .. }
+            DelegateRestartOutcome::Restart {
+                attempt_number: 2,
+                instruction_seq: 1,
+                ..
+            }
         ));
 
         // Attempt 2 at base+390, run:3 failed at base+420 -> attempt 3 waits 900s (until base+1320)
         let r2 = restart_row(
-            &restart_instruction_id("david-mb", "thr:delegate-1", "run:2", base + 390),
+            &restart_instruction_id("david-mb", "thr:delegate-1", "run:2", 1),
             "thr:delegate-1",
             base + 390,
             "continued",
@@ -766,12 +866,16 @@ mod tests {
                 base + 1320,
                 Utc.timestamp_opt(base + 1320, 0).unwrap()
             ),
-            DelegateRestartOutcome::Restart { .. }
+            DelegateRestartOutcome::Restart {
+                attempt_number: 3,
+                instruction_seq: 1,
+                ..
+            }
         ));
 
         // Attempt 3 at base+1320, run:4 failed at base+1350 -> cap exhausted -> GaveUp
         let r3 = restart_row(
-            &restart_instruction_id("david-mb", "thr:delegate-1", "run:3", base + 1320),
+            &restart_instruction_id("david-mb", "thr:delegate-1", "run:3", 1),
             "thr:delegate-1",
             base + 1320,
             "continued",
@@ -795,12 +899,8 @@ mod tests {
         ));
 
         // After gave_up is recorded, even >1h later (window expired) the same run:4 stays gave_up.
-        let gave_up = restart_row(
-            &restart_gave_up_id("david-mb", "thr:delegate-1", "run:4", base + 1360),
-            "thr:delegate-1",
-            base + 1360,
-            "gave_up",
-        );
+        let gave_up_id = restart_gave_up_id("david-mb", "thr:delegate-1", "run:4");
+        let gave_up = restart_row(&gave_up_id, "thr:delegate-1", base + 1360, "gave_up");
         let two_hours_later = base + 1350 + 2 * 3600;
         assert_eq!(
             evaluate_delegate_restart(
@@ -812,7 +912,11 @@ mod tests {
                 two_hours_later,
                 Utc.timestamp_opt(two_hours_later, 0).unwrap()
             ),
-            DelegateRestartOutcome::AlreadyGaveUp
+            DelegateRestartOutcome::AlreadyGaveUp {
+                id: gave_up_id,
+                at: base + 1360,
+                reason: "retry".into(),
+            }
         );
     }
 
@@ -909,16 +1013,91 @@ mod tests {
     }
 
     #[test]
+    fn attempt_cap_triggers_before_waiting_for_reset() {
+        let base = 1_760_000_000;
+        let policy = PlacementPolicy::default();
+        let dec = decision_with(vec![
+            PlacementEntryDecision {
+                session: Some(PlacementWindow {
+                    used_percent: 100.0,
+                    resets_at: iso(base + 10 * 60),
+                }),
+                ..entry("claude-a/opus", "exhausted")
+            },
+            entry("claude-b/opus", "ok"),
+        ]);
+        let prior = [
+            restart_row(
+                &restart_instruction_id("david-mb", "thr:delegate-1", "run:1", 1),
+                "thr:delegate-1",
+                base - 1800,
+                "continued",
+            ),
+            restart_row(
+                &restart_instruction_id("david-mb", "thr:delegate-1", "run:2", 1),
+                "thr:delegate-1",
+                base - 1200,
+                "continued",
+            ),
+            restart_row(
+                &restart_instruction_id("david-mb", "thr:delegate-1", "run:3", 1),
+                "thr:delegate-1",
+                base - 600,
+                "continued",
+            ),
+        ];
+        let limited = PlacementSyncThread {
+            latest_run_id: "run:4".into(),
+            last_error_class: "usage_limit".into(),
+            last_error: "5-hour usage limit reached".into(),
+            usage_limit_reset_at: iso(base + 10 * 60),
+            ..delegate("claude-a/opus", "failed", base)
+        };
+        assert!(matches!(
+            evaluate_delegate_restart(
+                "david-mb",
+                &limited,
+                &dec,
+                &policy,
+                &prior,
+                base + 60,
+                Utc.timestamp_opt(base + 60, 0).unwrap(),
+            ),
+            DelegateRestartOutcome::GaveUp {
+                cause: RestartCause::UsageLimit,
+                attempts: 3,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn instruction_id_round_trips_ids_with_colons() {
-        let id = restart_instruction_id("david-mb", "thr:abc:1", "run:xyz:9", 1_760_000_000);
+        let id = restart_instruction_id("david-mb", "thr:abc:1", "run:xyz:9", 1);
+        assert_eq!(id, "david-mb|restart|thr:abc:1|run:xyz:9|1");
         assert_eq!(
             extract_restart_run_id(&id, "david-mb", "thr:abc:1"),
             Some("run:xyz:9")
         );
-        let gave_up = restart_gave_up_id("david-mb", "thr:abc:1", "", 1_760_000_000);
+        let gave_up = restart_gave_up_id("david-mb", "thr:abc:1", "run:xyz:9");
+        assert_eq!(gave_up, "david-mb|restart-gave-up|thr:abc:1|run:xyz:9");
         assert_eq!(
             extract_restart_run_id(&gave_up, "david-mb", "thr:abc:1"),
+            Some("run:xyz:9")
+        );
+        let gave_up_empty = restart_gave_up_id("david-mb", "thr:abc:1", "");
+        assert_eq!(
+            extract_restart_run_id(&gave_up_empty, "david-mb", "thr:abc:1"),
             Some("")
+        );
+        // Legacy timestamped gave_up IDs remain parseable.
+        assert_eq!(
+            extract_restart_run_id(
+                "david-mb|restart-gave-up|thr:abc:1|run:xyz:9|1760000000",
+                "david-mb",
+                "thr:abc:1"
+            ),
+            Some("run:xyz:9")
         );
     }
 }

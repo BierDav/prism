@@ -1063,11 +1063,16 @@ impl PrismClient {
     /// Keeps one warning episode open for a delegated thread whose automatic
     /// restarts exhausted the hourly cap (`failure`: `(title, profile, run_id, description)`),
     /// until the thread recovers, completes, is stopped/settled, or disappears (`None`).
+    /// Raises or resolves the `DelegateRestartGaveUp` alert for one delegated
+    /// thread on `machine`. `failure` is `(title, profile, run_id, description, episode_at)`
+    /// when giving up, or `None` when the delegate has recovered. Using the
+    /// persisted `gave_up` row's timestamp as `episode_at` makes retries
+    /// idempotent without resurrecting an owner-dismissed or resolved episode.
     pub async fn record_delegate_restart_gave_up(
         &self,
         machine: &str,
         thread_id: &str,
-        failure: Option<(&str, &str, &str, &str)>,
+        failure: Option<(&str, &str, &str, &str, i64)>,
         now: i64,
     ) -> Result<(), PrismError> {
         let labels = BTreeMap::from([
@@ -1077,7 +1082,8 @@ impl PrismClient {
             ("thread_id".into(), thread_id.into()),
             ("severity".into(), "warning".into()),
         ]);
-        let annotations = failure.map(|(title, profile, run_id, description)| {
+        let starts_at_unix = failure.map(|(_, _, _, _, episode_at)| episode_at);
+        let annotations = failure.map(|(title, profile, run_id, description, _)| {
             let label = if title.trim().is_empty() {
                 thread_id
             } else {
@@ -1096,7 +1102,8 @@ impl PrismClient {
             }
             map
         });
-        self.record_worker_episode(labels, annotations, now).await
+        self.record_worker_episode_with_start(labels, annotations, starts_at_unix, now)
+            .await
     }
 
     /// Open `DelegateRestartGaveUp` episodes on `machine`, as `(thread_id, run_id)`.
@@ -1135,6 +1142,17 @@ impl PrismClient {
         annotations: Option<BTreeMap<String, String>>,
         now: i64,
     ) -> Result<(), PrismError> {
+        self.record_worker_episode_with_start(labels, annotations, None, now)
+            .await
+    }
+
+    async fn record_worker_episode_with_start(
+        &self,
+        labels: BTreeMap<String, String>,
+        annotations: Option<BTreeMap<String, String>>,
+        starts_at_unix: Option<i64>,
+        now: i64,
+    ) -> Result<(), PrismError> {
         let fingerprint = label_fingerprint(&labels);
         let _guard = self.alerts_lock.lock().await;
         let row = self.current_alert(&fingerprint).await?;
@@ -1145,11 +1163,16 @@ impl PrismClient {
                 None => Ok(()),
             };
         };
-        let starts_at = open.map(|row| row.episode.clone()).unwrap_or_else(|| {
-            DateTime::from_timestamp(now, 0)
+        let starts_at = match starts_at_unix {
+            Some(ts) => DateTime::from_timestamp(ts, 0)
                 .unwrap_or_default()
-                .to_rfc3339()
-        });
+                .to_rfc3339(),
+            None => open.map(|row| row.episode.clone()).unwrap_or_else(|| {
+                DateTime::from_timestamp(now, 0)
+                    .unwrap_or_default()
+                    .to_rfc3339()
+            }),
+        };
         let alert = AmAlert {
             status: "firing".into(),
             labels: Some(labels),

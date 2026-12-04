@@ -5,7 +5,7 @@ use crate::enroll::{
     save_root, sync_directory, unfinished_join_with, write_marker,
 };
 use crate::rank::{
-    PLACEMENT_BURN_WINDOW_SECS, PROFILE_ENTRY_INSTANCE, compute_burn_rate,
+    PLACEMENT_BURN_WINDOW_SECS, PROFILE_ENTRY_INSTANCE, accepts_new_work, compute_burn_rate,
     expand_profile_references, guess_driver, is_profile_entry, live_used, model_key,
     parse_placement_time, placement_compact_target, placement_compact_window_start,
     placement_drain_target, placement_move_target, placement_waits_for_reset,
@@ -14,8 +14,8 @@ use crate::rank::{
 };
 use crate::restart::{
     DelegateRestartOutcome, INSTRUCTION_KIND_MOVE, INSTRUCTION_KIND_RESTART, RESTART_BACKOFF_SECS,
-    evaluate_delegate_restart, extract_restart_run_id, restart_gave_up_id, restart_instruction_id,
-    restart_prompt,
+    RESTART_MAX_AGE_SECS, classify_restart_cause, evaluate_delegate_restart,
+    extract_restart_run_id, restart_gave_up_id, restart_instruction_id, restart_prompt,
 };
 use crate::schema::prism_schema;
 use crate::types::{
@@ -24,10 +24,11 @@ use crate::types::{
     PlacementHostModel, PlacementLoad, PlacementModelReasoningView, PlacementModelView,
     PlacementMoveRow, PlacementMoveView, PlacementPolicy, PlacementProfileRow,
     PlacementProfileView, PlacementRestartGaveUp, PlacementSample, PlacementSelection,
-    PlacementSyncActions, PlacementSyncEntryResp, PlacementSyncModel, PlacementSyncMoveResp,
-    PlacementSyncProfileResp, PlacementSyncRequest, PlacementSyncResponse, PlacementSyncThread,
-    PlacementUsageReading, PlacementUsageSnapshot, PlacementView, PlacementWindow, PrismError,
-    PutPlacementEntryInput, PutPlacementProfileRequest, SetPlacementActionsRequest, UsageByAccount,
+    PlacementSyncActions, PlacementSyncCapabilities, PlacementSyncEntryResp, PlacementSyncModel,
+    PlacementSyncMoveResp, PlacementSyncProfileResp, PlacementSyncRequest, PlacementSyncResponse,
+    PlacementSyncThread, PlacementUsageReading, PlacementUsageSnapshot, PlacementView,
+    PlacementWindow, PrismError, PutPlacementEntryInput, PutPlacementProfileRequest,
+    SetPlacementActionsRequest, UsageByAccount,
 };
 use crate::weekly::{
     ANTIGRAVITY, WeeklyActivation, WeeklyActivationState, WeeklyActivationStep, account_of,
@@ -1774,9 +1775,26 @@ impl PrismClient {
         let mut moves_to_insert: Vec<PlacementMoveRow> = Vec::new();
         let mut resp_moves: Vec<PlacementSyncMoveResp> = Vec::new();
         let mut restart_gave_up: Vec<PlacementRestartGaveUp> = Vec::new();
-        let mut gave_up_alerts: Vec<(String, String, String, String, String)> = Vec::new();
+        let mut gave_up_alerts: Vec<(String, String, String, String, String, i64)> = Vec::new();
         let mut newly_gave_up_threads: BTreeSet<String> = BTreeSet::new();
         let mut drained_this_sync = std::collections::BTreeSet::new();
+
+        let gave_up_description = |t: &PlacementSyncThread, reason: &str| {
+            if t.last_error.trim().is_empty() {
+                format!(
+                    "{reason} Thread: {} on profile {} ({}).",
+                    t.thread_id, t.profile, t.selection.model
+                )
+            } else {
+                format!(
+                    "{reason} Last error: {} Thread: {} on profile {} ({}).",
+                    t.last_error.trim(),
+                    t.thread_id,
+                    t.profile,
+                    t.selection.model
+                )
+            }
+        };
 
         for t in &req.threads {
             if let Some(asked) = asked_by_thread.get(&t.thread_id) {
@@ -1790,14 +1808,23 @@ impl PrismClient {
                         }
                         continue;
                     }
-                    let no_longer_restartable = !t.delegate
-                        || t.settled
-                        || t.stop_requested
-                        || t.waiting_for_owner
-                        || t.pending_background_work
-                        || t.snoozed
-                        || matches!(t.status.as_str(), "completed" | "idle" | "rolled_back");
-                    if no_longer_restartable {
+                    let failed_at_ts = parse_placement_time(&t.latest_run_completed_at)
+                        .unwrap_or(now_time)
+                        .timestamp()
+                        .min(now_unix);
+                    let target_accepts = decisions_by_id
+                        .get(&t.profile)
+                        .and_then(|dec| {
+                            dec.ranked
+                                .iter()
+                                .find(|e| same_placement_entry(&e.selection, &asked.to))
+                        })
+                        .is_some_and(accepts_new_work);
+                    let stale_or_ineligible = classify_restart_cause(t).is_none()
+                        || now_unix - failed_at_ts > RESTART_MAX_AGE_SECS
+                        || !same_placement_entry(&t.selection, &asked.from)
+                        || !target_accepts;
+                    if stale_or_ineligible {
                         if let Some(open) = open_by_thread.get(&t.thread_id) {
                             moves_to_drop.extend(open.iter().cloned());
                         }
@@ -1812,6 +1839,7 @@ impl PrismClient {
                         to: asked.to.clone(),
                         reason: asked.reason.clone(),
                         prompt: Some(prompt),
+                        expected_run_id: asked_run_id.filter(|r| !r.is_empty()).map(str::to_string),
                     });
                     continue;
                 }
@@ -1831,6 +1859,7 @@ impl PrismClient {
                     to: asked.to.clone(),
                     reason: asked.reason.clone(),
                     prompt: None,
+                    expected_run_id: None,
                 });
                 continue;
             }
@@ -1847,16 +1876,42 @@ impl PrismClient {
                     now_unix,
                     now_time,
                 ) {
-                    DelegateRestartOutcome::NotEligible => {}
-                    DelegateRestartOutcome::AlreadyContinued
-                    | DelegateRestartOutcome::AlreadyGaveUp
+                    // Never fall through to ordinary idle moves/continuations for stopped delegates.
+                    DelegateRestartOutcome::NotEligible
+                    | DelegateRestartOutcome::AlreadyContinued
                     | DelegateRestartOutcome::WaitingForReset
                     | DelegateRestartOutcome::Backoff { .. }
                     | DelegateRestartOutcome::WaitingForCapacity => {
                         continue;
                     }
+                    DelegateRestartOutcome::AlreadyGaveUp { id, at, reason } => {
+                        // Re-emit the deterministic gave_up event and alert episode so a
+                        // previous failed ClickHouse or alert write retries idempotently.
+                        let description = gave_up_description(t, &reason);
+                        restart_gave_up.push(PlacementRestartGaveUp {
+                            id,
+                            profile: t.profile.clone(),
+                            thread_id: t.thread_id.clone(),
+                            from_model: t.selection.model.clone(),
+                            reason,
+                        });
+                        newly_gave_up_threads.insert(t.thread_id.clone());
+                        gave_up_alerts.push((
+                            t.thread_id.clone(),
+                            t.title.clone(),
+                            t.profile.clone(),
+                            t.latest_run_id.clone(),
+                            description,
+                            at,
+                        ));
+                        continue;
+                    }
                     DelegateRestartOutcome::Restart {
-                        to, reason, prompt, ..
+                        to,
+                        instruction_seq,
+                        reason,
+                        prompt,
+                        ..
                     } => {
                         loads.entry(to.model.clone()).or_default().running += 1;
                         decisions_by_id = rerank(&loads);
@@ -1864,7 +1919,7 @@ impl PrismClient {
                             &machine,
                             &t.thread_id,
                             &t.latest_run_id,
-                            now_unix,
+                            instruction_seq,
                         );
                         let move_row = PlacementMoveRow {
                             id: move_id.clone(),
@@ -1886,27 +1941,16 @@ impl PrismClient {
                             to,
                             reason,
                             prompt: Some(prompt),
+                            expected_run_id: (!t.latest_run_id.is_empty())
+                                .then(|| t.latest_run_id.clone()),
                         });
                         moves_to_insert.push(move_row);
                         continue;
                     }
                     DelegateRestartOutcome::GaveUp { reason, .. } => {
                         let gave_up_id =
-                            restart_gave_up_id(&machine, &t.thread_id, &t.latest_run_id, now_unix);
-                        let description = if t.last_error.trim().is_empty() {
-                            format!(
-                                "{reason} Thread: {} on profile {} ({}).",
-                                t.thread_id, t.profile, t.selection.model
-                            )
-                        } else {
-                            format!(
-                                "{reason} Last error: {} Thread: {} on profile {} ({}).",
-                                t.last_error.trim(),
-                                t.thread_id,
-                                t.profile,
-                                t.selection.model
-                            )
-                        };
+                            restart_gave_up_id(&machine, &t.thread_id, &t.latest_run_id);
+                        let description = gave_up_description(t, &reason);
                         moves_to_insert.push(PlacementMoveRow {
                             id: gave_up_id.clone(),
                             machine: machine.clone(),
@@ -1933,6 +1977,7 @@ impl PrismClient {
                             t.profile.clone(),
                             t.latest_run_id.clone(),
                             description,
+                            now_unix,
                         ));
                         continue;
                     }
@@ -2003,6 +2048,7 @@ impl PrismClient {
                 to: target.to,
                 reason: target.reason,
                 prompt: None,
+                expected_run_id: None,
             });
             moves_to_insert.push(move_row);
         }
@@ -2060,12 +2106,12 @@ impl PrismClient {
 
         // Best-effort alert lifecycle for exhausted delegate restarts so a busy
         // alerts write never blocks a placement sync.
-        for (thread_id, title, profile, run_id, description) in &gave_up_alerts {
+        for (thread_id, title, profile, run_id, description, episode_at) in &gave_up_alerts {
             let _ = self
                 .record_delegate_restart_gave_up(
                     &machine,
                     thread_id,
-                    Some((title, profile, run_id, description)),
+                    Some((title, profile, run_id, description, *episode_at)),
                     now_unix,
                 )
                 .await;
@@ -2099,6 +2145,9 @@ impl PrismClient {
         Ok(PlacementSyncResponse {
             v: 1,
             checked_at: now_time.to_rfc3339_opts(SecondsFormat::Secs, true),
+            capabilities: Some(PlacementSyncCapabilities {
+                delegate_restart: true,
+            }),
             policy,
             profiles: resp_profiles,
             actions: PlacementSyncActions {

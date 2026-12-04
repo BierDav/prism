@@ -4,12 +4,12 @@ use rocky_prism::{
     ALERT_OPEN, ALERT_RESOLVED, AlertFilter, DELEGATE_RESTART_ALERT_NAME, INSTRUCTION_KIND_RESTART,
     PlacementAccountLimit, PlacementActiveHours, PlacementEntryInput, PlacementEntryRow,
     PlacementHostModel, PlacementLoad, PlacementMoveAck, PlacementPolicy, PlacementProfileRow,
-    PlacementSample, PlacementSelection, PlacementSyncModel, PlacementSyncReasoning,
-    PlacementSyncRequest, PlacementSyncThread, PlacementWindow, PrismClient, PrismError,
-    PutPlacementEntryInput, PutPlacementProfileRequest, SetPlacementActionsRequest,
-    compute_burn_rate, decide_entry, expand_profile_references, model_key, placement_drain_target,
-    placement_move_target, placement_waits_for_reset, rank_placement_profile, same_placement_entry,
-    usable_hours,
+    PlacementSample, PlacementSelection, PlacementSyncCapabilities, PlacementSyncModel,
+    PlacementSyncReasoning, PlacementSyncRequest, PlacementSyncThread, PlacementWindow,
+    PrismClient, PrismError, PutPlacementEntryInput, PutPlacementProfileRequest,
+    SetPlacementActionsRequest, compute_burn_rate, decide_entry, expand_profile_references,
+    model_key, placement_drain_target, placement_move_target, placement_waits_for_reset,
+    rank_placement_profile, restart_instruction_id, same_placement_entry, usable_hours,
 };
 use std::collections::BTreeMap;
 
@@ -2208,7 +2208,7 @@ async fn test_delegate_restart_backoff_cap_alert_and_auto_resolve() {
         .expect("backoff sync");
     assert!(resp.moves.is_empty());
 
-    // 2. At +60s: 1st restart issued on healthy same entry with prompt.
+    // 2. At +60s: 1st restart issued on healthy same entry with prompt and expectedRunId.
     let resp = client
         .sync_placement(
             "david-mb".into(),
@@ -2217,9 +2217,20 @@ async fn test_delegate_restart_backoff_cap_alert_and_auto_resolve() {
         )
         .await
         .expect("attempt 1");
+    assert_eq!(
+        resp.capabilities,
+        Some(PlacementSyncCapabilities {
+            delegate_restart: true
+        })
+    );
     assert_eq!(resp.moves.len(), 1);
     let r1 = &resp.moves[0];
+    assert_eq!(
+        r1.id,
+        restart_instruction_id("david-mb", "thr:child-1", "run-1", 1)
+    );
     assert_eq!(r1.kind.as_deref(), Some(INSTRUCTION_KIND_RESTART));
+    assert_eq!(r1.expected_run_id.as_deref(), Some("run-1"));
     assert_eq!(r1.to.model, "claude-david/claude-opus-5-5");
     assert!(
         r1.prompt
@@ -2239,6 +2250,7 @@ async fn test_delegate_restart_backoff_cap_alert_and_auto_resolve() {
         .expect("re-emit");
     assert_eq!(dup.moves.len(), 1);
     assert_eq!(dup.moves[0].id, r1.id);
+    assert_eq!(dup.moves[0].expected_run_id.as_deref(), Some("run-1"));
 
     // Ack attempt 1 as continued; while still reporting run-1, never double-restart.
     let acked = client
@@ -2359,7 +2371,8 @@ async fn test_delegate_restart_backoff_cap_alert_and_auto_resolve() {
     assert_eq!(open_alerts[0].state, ALERT_OPEN);
     assert_eq!(open_alerts[0].host, "david-mb");
 
-    // Syncing again later (even >1h later) neither restarts run-4 nor duplicates gave_up.
+    // Syncing again later (even >1h later) never restarts run-4, keeps the deterministic
+    // gave_up ID for idempotent ClickHouse retry, and does not duplicate open alerts.
     let still_dead = client
         .sync_placement(
             "david-mb".into(),
@@ -2369,7 +2382,19 @@ async fn test_delegate_restart_backoff_cap_alert_and_auto_resolve() {
         .await
         .expect("still dead");
     assert!(still_dead.moves.is_empty());
-    assert!(still_dead.restart_gave_up.is_empty());
+    assert_eq!(still_dead.restart_gave_up.len(), 1);
+    assert_eq!(
+        still_dead.restart_gave_up[0].id,
+        gave_up.restart_gave_up[0].id
+    );
+    assert_eq!(
+        client
+            .list_alerts(AlertFilter::Open)
+            .await
+            .expect("open")
+            .len(),
+        1
+    );
 
     // When the owner manually restarts or completes the delegate, the alert auto-resolves.
     let recovered = PlacementSyncThread {
@@ -2394,6 +2419,212 @@ async fn test_delegate_restart_backoff_cap_alert_and_auto_resolve() {
     let all_alerts = client.list_alerts(AlertFilter::All).await.expect("all");
     assert_eq!(all_alerts.len(), 1);
     assert_eq!(all_alerts[0].state, ALERT_RESOLVED);
+
+    // A stale sync re-reporting the old gave_up run-4 must NOT resurrect the resolved episode.
+    let stale_after_resolve = client
+        .sync_placement(
+            "david-mb".into(),
+            make_req(failed_delegate("run-4", now + 1350), vec![]),
+            now + 6100,
+        )
+        .await
+        .expect("stale after resolve");
+    assert!(stale_after_resolve.moves.is_empty());
+    assert!(
+        client
+            .list_alerts(AlertFilter::Open)
+            .await
+            .expect("still resolved")
+            .is_empty()
+    );
+
+    client.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn test_delegate_restart_drops_stale_open_restart_and_never_falls_back_to_idle_move() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+        .await
+        .expect("open_or_create");
+    let now = utc_dt(2026, 12, 1, 12, 0, 0).timestamp();
+    let iso = |ts: i64| {
+        DateTime::from_timestamp(ts, 0)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+
+    client
+        .put_placement_profile(
+            "coding".into(),
+            PutPlacementProfileRequest {
+                label: "Coding".into(),
+                entries: vec![
+                    PutPlacementEntryInput {
+                        instance_id: "claudeAgent".into(),
+                        model: "claude-david/claude-opus-5-5".into(),
+                        reasoning: String::new(),
+                        enabled: true,
+                        session_share_of_weekly: None,
+                    },
+                    PutPlacementEntryInput {
+                        instance_id: "claudeAgent".into(),
+                        model: "claude-1/claude-opus-5-5".into(),
+                        reasoning: String::new(),
+                        enabled: true,
+                        session_share_of_weekly: None,
+                    },
+                ],
+            },
+            now,
+        )
+        .await
+        .expect("profile");
+
+    let exhausted_models = vec![
+        PlacementSyncModel {
+            instance_id: "claudeAgent".into(),
+            model: "claude-david/claude-opus-5-5".into(),
+            label: "Opus · david".into(),
+            driver: "claudeAgent".into(),
+            provider: "Claude".into(),
+            hidden: false,
+            reasoning: None,
+            blocked: None,
+            session: Some(PlacementWindow {
+                used_percent: 100.0,
+                resets_at: iso(now + 3 * 3600),
+            }),
+            weekly: None,
+        },
+        PlacementSyncModel {
+            instance_id: "claudeAgent".into(),
+            model: "claude-1/claude-opus-5-5".into(),
+            label: "Opus · 1".into(),
+            driver: "claudeAgent".into(),
+            provider: "Claude".into(),
+            hidden: false,
+            reasoning: None,
+            blocked: None,
+            session: Some(PlacementWindow {
+                used_percent: 10.0,
+                resets_at: iso(now + 3 * 3600),
+            }),
+            weekly: None,
+        },
+    ];
+
+    // 1. A NotEligible stopped delegate (e.g. user-stopped or bare cancelled) on an exhausted
+    //    account must NEVER fall through to an ordinary idle move/continuation.
+    let stopped_delegate = PlacementSyncThread {
+        thread_id: "thr:stopped-del".into(),
+        title: "Stopped delegate".into(),
+        profile: "coding".into(),
+        selection: sel("claudeAgent", "claude-david/claude-opus-5-5"),
+        running: false,
+        delegate: true,
+        status: "failed".into(),
+        latest_run_id: "run-stop".into(),
+        latest_run_completed_at: iso(now),
+        stop_requested: true,
+        last_error_class: "usage_limit".into(),
+        last_error: "5-hour usage limit reached".into(),
+        ..PlacementSyncThread::default()
+    };
+    let bare_cancelled = PlacementSyncThread {
+        thread_id: "thr:bare-cancel".into(),
+        title: "Cancelled delegate".into(),
+        profile: "coding".into(),
+        selection: sel("claudeAgent", "claude-david/claude-opus-5-5"),
+        running: false,
+        delegate: true,
+        status: "cancelled".into(),
+        latest_run_id: "run-cancel".into(),
+        latest_run_completed_at: iso(now),
+        ..PlacementSyncThread::default()
+    };
+    let resp = client
+        .sync_placement(
+            "david-mb".into(),
+            PlacementSyncRequest {
+                v: 1,
+                environment_id: "env-mb".into(),
+                models: exhausted_models.clone(),
+                threads: vec![stopped_delegate, bare_cancelled],
+                moves: Vec::new(),
+            },
+            now + 120,
+        )
+        .await
+        .expect("not eligible sync");
+    assert!(
+        resp.moves.is_empty(),
+        "NotEligible stopped delegates must never receive idle moves: {:?}",
+        resp.moves
+    );
+
+    // 2. An open `asked` restart is dropped on replay when the thread becomes ineligible
+    //    (e.g. non-retryable billing error or source model changed) instead of re-emitted.
+    let retryable = PlacementSyncThread {
+        thread_id: "thr:replay".into(),
+        title: "Replay check".into(),
+        profile: "coding".into(),
+        selection: sel("claudeAgent", "claude-david/claude-opus-5-5"),
+        running: false,
+        delegate: true,
+        status: "failed".into(),
+        latest_run_id: "run-r1".into(),
+        latest_run_completed_at: iso(now),
+        last_error_class: "provider_error".into(),
+        last_error: "HTTP 503".into(),
+        ..PlacementSyncThread::default()
+    };
+    let asked = client
+        .sync_placement(
+            "david-mb".into(),
+            PlacementSyncRequest {
+                v: 1,
+                environment_id: "env-mb".into(),
+                models: exhausted_models.clone(),
+                threads: vec![retryable.clone()],
+                moves: Vec::new(),
+            },
+            now + 60,
+        )
+        .await
+        .expect("ask restart");
+    assert_eq!(asked.moves.len(), 1);
+    let asked_id = asked.moves[0].id.clone();
+
+    let now_billing_error = PlacementSyncThread {
+        last_error: "HTTP 402 Payment Required".into(),
+        ..retryable
+    };
+    let dropped_resp = client
+        .sync_placement(
+            "david-mb".into(),
+            PlacementSyncRequest {
+                v: 1,
+                environment_id: "env-mb".into(),
+                models: exhausted_models,
+                threads: vec![now_billing_error],
+                moves: Vec::new(),
+            },
+            now + 75,
+        )
+        .await
+        .expect("drop ineligible replay");
+    assert!(dropped_resp.moves.is_empty());
+    let rows = client
+        .machine_placement_moves("david-mb".into(), 0)
+        .await
+        .expect("rows");
+    assert_eq!(
+        rows.iter()
+            .find(|m| m.id == asked_id)
+            .map(|m| m.state.as_str()),
+        Some("dropped")
+    );
 
     client.close().await.expect("close");
 }
