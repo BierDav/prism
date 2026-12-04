@@ -142,8 +142,10 @@ pub struct OutboundMessageRow {
     pub resolved_by: String,
     /// The device whose signed answer decided it.
     pub decided_by: String,
-    /// The device that claimed it to send it, when, and the Matrix
-    /// transaction ID it sends with (the same on every retry).
+    /// The device that claimed it to send it, when, and the deterministic
+    /// Matrix transaction ID passed on unencrypted HTTP sends (encrypted
+    /// sends go through the Matrix SDK, which generates its own transaction
+    /// ID; at-most-once delivery relies on the phone's local sent record).
     pub delivered_by: String,
     pub claimed_at: i64,
     pub txn_id: String,
@@ -239,7 +241,8 @@ fn may_follow(from: &str, to: &str) -> bool {
     )
 }
 
-/// The Matrix transaction ID message `id` is sent with, every time.
+/// The deterministic Matrix transaction ID passed on unencrypted sends of
+/// message `id` (encrypted sends use the Matrix SDK's own transaction ID).
 pub fn message_txn_id(message_id: &str) -> String {
     format!("prism-{message_id}")
 }

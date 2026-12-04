@@ -208,16 +208,20 @@ Matrix. Prism uses the same signed approval flow as for T3 command approvals.
 
 1. The host queues the message in `resolving` and wakes the owner's phone.
    The phone resolves `to` the same way as `matrix_send`, using a room ID,
-   room name or a contact's chat. If resolution fails, the message moves to
-   `failed` and the SDK returns the reason in `error` when reading it.
-2. The phone opens an approval showing the resolved room, Matrix account,
+   room name or a contact's chat. If recipient lookup fails (no match,
+   ambiguous, or not joined), the message moves to `failed` and the SDK
+   returns the reason in `error` when reading it; transient or setup errors
+   are skipped so a later sweep or another phone can resolve it.
+2. The phone opens an approval showing the resolved room ID, Matrix account,
    exact text and asking thread. **Send** uses the phone's device key to
    sign those details after biometric confirmation. The leader checks the
    signature and records the owner's decision. Requests expire after 24 hours.
-3. The same phone verifies the signature against its own key and claims the
-   approved message. It sends to the signed room using the signed account's
-   Matrix session and end-to-end keys. It then records `sent` with the room
-   and event, or `failed` with the reason.
+3. The same phone verifies the signature against its own key, confirms the
+   signed room ID matches the joined room it resolved locally, and claims
+   the approved message. It sends to the signed room using the signed
+   account's Matrix session and end-to-end keys. It persists the outcome
+   locally and records `sent` with the room and event, or `failed` with the
+   reason, replaying unconfirmed outcomes on subsequent sweeps.
 
 The asking host can follow a request with `messages.get(id)` or
 `messages.wait(id)`. Each host can have up to five requests awaiting
@@ -230,11 +234,9 @@ the actual outcome.
 ### Rollout
 
 Schema 14 adds `agent_status` and `outbound_messages`
-(rocky-prism/src/schema.rs). PR #129 also claims schema 14 and is unmerged.
-If both land before either ships in a pinned worker image, they share one
-v14, and the second PR to merge adds its tables to that v14. If one has
-already shipped, the other moves to v15. Neither is rebased onto the other
-in advance.
+(rocky-prism/src/schema.rs). PR #140 keeps schema 14; PR #129 moves to
+schema 15 (the pin bot pins every merge to `main`, so two PRs cannot share
+a schema version).
 
 Deploy in this order (docs/worker.md, "Schema changes"):
 
