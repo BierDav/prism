@@ -135,6 +135,7 @@ internal object GoogleHome {
             if (from !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             from.startActivity(intent)
             val result = withTimeoutOrNull(CONSENT_MS) { asked.await() }
+            Log.i(TAG, "consent: ${result?.status ?: if (asked.isCompleted) "closed" else "timed out"}" + (result?.errorMessage?.let { " ($it)" } ?: ""))
             return when (result?.status) {
                 PermissionsResultStatus.SUCCESS -> home
                 PermissionsResultStatus.ERROR -> throw IllegalStateException(setupHelp(c, result.errorMessage))
@@ -180,10 +181,23 @@ internal object GoogleHome {
         val online: Boolean get() = device.sourceConnectivity.connectivityState != ConnectivityState.OFFLINE
     }
 
-    /** Every device of the home Prism may reach. */
+    /** How long [things] waits for the home's devices when none are loaded yet. */
+    private const val DEVICES_WAIT_MS = 10_000L
+
+    /**
+     * Every device of the home Prism may reach. Right after the owner lets
+     * Prism in, the SDK has loaded nothing yet and `list()` is empty: on
+     * 2026-12-04 the first "turn on the lights" after Google's screen found
+     * no devices that way. So an empty home waits for the first devices,
+     * briefly; a home that is really empty answers after [DEVICES_WAIT_MS].
+     */
     suspend fun things(home: HomeClient): List<Thing> = coroutineScope {
+        val devices = home.devices().list().ifEmpty {
+            withTimeoutOrNull(DEVICES_WAIT_MS) { home.devices().first { it.isNotEmpty() } } ?: emptySet()
+        }
         val rooms = home.rooms().list().associate { it.id.id to it.name }
-        home.devices().list().map { d -> async { thing(d, rooms) } }.awaitAll()
+        Log.i(TAG, "home: ${devices.size} device(s), ${rooms.size} room(s)")
+        devices.map { d -> async { thing(d, rooms) } }.awaitAll()
     }
 
     /** [t] as it is now, after a change. */

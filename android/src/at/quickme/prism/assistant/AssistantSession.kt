@@ -216,7 +216,11 @@ class AssistantSession(
                 browserTools(app) { context } +
                 uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         } else {
-            val delegates = (phone + mail + chat).filter { it.name in readOnlyTools } + webTools(app)
+            val delegates = (phone + mail + chat).filter { it.name in readOnlyTools } +
+                // The smart home is the quick tier's too: a request the local
+                // router hands over ("no_smarthome_devices", a target it can't
+                // place) would otherwise get "I can't control devices".
+                homeTools(app) { context } + webTools(app)
             listOfNotNull(
                 prismRunTool(delegates),
                 phone.firstOrNull { it.name == Tools.SCREENSHOT && turnCapture != ScreenCapture.None },
