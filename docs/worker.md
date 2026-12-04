@@ -1022,22 +1022,29 @@ invitation and keeps the existing replica in place.
 
 Other pods recover as follows:
 
-1. Check `/data/prism-rejoined` for a successful automatic swap in the
+1. Take the provisioning lock and open any existing non-empty replica. A
+   missing invitation hash is insufficient to identify an unfinished join.
+   Automatic initial joins use an empty directory or a positively identified
+   interrupted enrollment.
+2. Check `/data/prism-rejoined` for a successful automatic swap in the
    past 24 hours. Investigate a repeat failure before clearing the marker.
    Startup also refuses recovery if three replicas are already set aside.
    It logs their names, count, and total size for manual cleanup.
-2. Check the volume's available space. It must cover the current data
+3. Check the volume's available space. It must cover the current data
    directory's logical size, plus the greater of 128 MiB or 25% of that
    size. The replacement and the current replica share the volume while
    recovery runs.
-3. Obtain an invitation from pod 0 (`POST /v1/rocky/invite`, up to five
-   tries). Join and verify that the new replica reopens in
-   `/data/prism-rejoin/replica`. A failed join removes only that staging
+4. Obtain an invitation from pod 0 (`POST /v1/rocky/invite`, up to five
+   tries), then recheck available space. Join and verify that the new replica
+   reopens in `/data/prism-rejoin/replica`. A failed join removes only that staging
    directory and leaves the active replica in place.
-4. Move the old replica to `/data/prism-old-<unix seconds>` and install the
-   verified replacement. Startup resumes an interrupted swap or restores
-   the original if the replacement fails to open at its final path. After
-   the swap, startup records its timestamp and restores Android releases.
+5. Persist the swap journal, move the old replica to
+   `/data/prism-old-<unix seconds>`, and install the verified replacement.
+   Startup can resume the swap without an event key and restores the
+   original if the replacement fails to reopen at its final path. An
+   invalid journal or a missing journal with ambiguous staging leaves all
+   replica directories in place. After the swap, startup persists its
+   timestamp before retiring the journal and restores Android releases.
 
 Keep the set-aside replicas for diagnostics until an operator removes them.
 After a follower rejoins, use `prism-worker make-admins` to restore its admin

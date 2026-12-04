@@ -104,6 +104,17 @@ pub fn joined_by_invitation(directory: &Path) -> bool {
     directory.join(INVITATION_HASH_FILE).is_file()
 }
 
+/// A join stopped after persisting its person key but before Rocky wrote its
+/// enrollment intent. Any additional entry requires Rocky's own diagnosis.
+pub(crate) fn has_only_join_identity(directory: &Path) -> bool {
+    let Ok(mut entries) = std::fs::read_dir(directory) else {
+        return false;
+    };
+    matches!(entries.next(), Some(Ok(entry))
+        if entry.file_name() == IDENTITY_KEY_FILE && entry.file_type().is_ok_and(|t| t.is_file()))
+        && entries.next().is_none()
+}
+
 /// Loads the persisted invitation digest from `directory`, if present.
 pub(crate) fn load_invitation_hash(directory: &Path) -> Result<Option<String>, PrismError> {
     Ok(read_secret_file(&directory.join(INVITATION_HASH_FILE))?.map(|s| s.trim().to_string()))
