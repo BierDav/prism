@@ -237,7 +237,7 @@ private fun Label(text: String) {
 
 /** The facts to see before deciding, in order; code big enough to read at arm's length. */
 @Composable
-private fun Details(details: List<ApprovalDetail>) {
+internal fun Details(details: List<ApprovalDetail>) {
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         for (d in details) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

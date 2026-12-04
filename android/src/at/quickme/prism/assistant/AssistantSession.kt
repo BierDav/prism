@@ -686,6 +686,8 @@ class AssistantSession(
         storing?.cancel()
         if (transcript.isEmpty) return
         val id = conversationId
+        // Its thread's notifications open this chat from now on.
+        agentId?.let { ThreadChats.note(app, id, it) }
         if (now) {
             ConversationStore.save(app, snapshot())
             return

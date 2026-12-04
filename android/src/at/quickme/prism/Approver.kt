@@ -1,7 +1,8 @@
 // Approvals on the phone: the shared queue (shared/…/Approvals.kt) with its
 // history in the app's preferences, a notification for each pending approval
 // that brings up the approval screen (ApproveActivity), also over the lock
-// screen, and the answers: Approve signs with the device key after a
+// screen (one from a thread an assistant chat was handed to opens that chat
+// when tapped, where it shows inline: ThreadAsks.kt), and the answers: Approve signs with the device key after a
 // fingerprint, Deny just says no. Nothing feeds the queue yet: an integration
 // offers its approvals with its own ApprovalChannel (queue(c).offer).
 
@@ -153,13 +154,22 @@ object Approver {
             c, notificationId(a.id), open,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        // A thread an assistant chat was handed to: a tap opens that chat,
+        // which shows the approval inline (ThreadAsks.kt) and signs it the
+        // same way. Over the lock screen (the full-screen intent) it is still
+        // ApproveActivity: the chat doesn't show there.
+        val chat = a.thread?.threadId?.let { at.quickme.prism.assistant.ThreadChats.chat(c, it) }
+        val tap = if (chat == null) pi else PendingIntent.getActivity(
+            c, notificationId(a.id) xor 1, at.quickme.prism.assistant.AssistHistory.intent(c, chat),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
         val builder = Notification.Builder(c, CHANNEL)
             .setSmallIcon(R.drawable.ic_prism)
             .setColor(0xFF4553C4.toInt())
             .setContentTitle(shorten(a.title, 80))
             .setContentText(shorten(listOf(a.source, a.summary).filter { it.isNotBlank() }.joinToString(" · "), 120))
             .setCategory(Notification.CATEGORY_CALL)
-            .setContentIntent(pi)
+            .setContentIntent(tap)
             .setOngoing(true)
             // The watch shows its own (watch/WatchSide.kt), answered as the watch.
             .setLocalOnly(true)

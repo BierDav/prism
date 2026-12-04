@@ -1,9 +1,11 @@
 // The questions of every T3 thread on every machine Prism reaches
 // (GET /v1/questions). Each open one is a sticky notification (ongoing, so it
 // can't be swiped away; it goes once the question is answered or closed,
-// here, in T3 or elsewhere) that opens it full screen (QuestionActivity), to
-// answer with an option or in your own words (POST /v1/questions/{id}/answer).
-// Approvals are sticky notifications too (Approver), opening ApproveActivity.
+// here, in T3 or elsewhere). A thread an assistant chat was handed to opens
+// that chat (ThreadChats), which shows the question inline (ThreadAsks.kt);
+// any other opens it full screen (QuestionActivity). Either way it is
+// answered with an option or in your own words (POST /v1/questions/{id}/answer).
+// Approvals are sticky notifications too (Approver), likewise.
 
 package at.quickme.prism
 
@@ -91,7 +93,6 @@ import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.PushMessage
 import at.quickme.prism.shared.Question
-import at.quickme.prism.shared.QuestionItem
 import at.quickme.prism.ui.HostBadge
 import at.quickme.prism.ui.PrismIcons
 import at.quickme.prism.ui.PrismTheme
@@ -170,7 +171,7 @@ object QuestionNotifications {
     fun posted(c: Context, m: PushMessage) {
         at.quickme.prism.watch.PhoneHub.questionPosted(c)
         val id = m.questionId.ifEmpty { m.key.removePrefix("agent.question:") }
-        show(c, id, m.threadId, m.host, m.environmentId, m.notificationTag, m.title.ifEmpty { "Prism" }, m.body, quiet = false)
+        show(c, id, m.agentId, m.threadId, m.host, m.environmentId, m.notificationTag, m.title.ifEmpty { "Prism" }, m.body, quiet = false)
     }
 
     fun cancel(c: Context, q: Question) {
@@ -193,16 +194,20 @@ object QuestionNotifications {
         for (q in open) {
             if (q.id in shown) continue
             val old = q.createdAt > 0 && now / 1000 - q.createdAt > FRESH_SECONDS
-            show(c, q.id, q.threadId, q.host, q.environmentId, tag(q), "Agent asks: " + q.title, body(q), quiet = old)
+            show(c, q.id, q.agentId, q.threadId, q.host, q.environmentId, tag(q), "Agent asks: " + q.title, body(q), quiet = old)
         }
     }
 
     private fun show(
-        c: Context, id: String, threadId: String, host: String, environmentId: String,
+        c: Context, id: String, agentId: String, threadId: String, host: String, environmentId: String,
         tag: String, title: String, text: String, quiet: Boolean,
     ) {
+        // A thread an assistant chat was handed to: that chat, which shows
+        // the question inline; any other thread's on its own screen.
+        val chat = at.quickme.prism.assistant.ThreadChats.chat(c, agentId, threadId)
         val open = PendingIntent.getActivity(
-            c, tag.hashCode(), QuestionActivity.intent(c, id),
+            c, tag.hashCode(),
+            if (chat != null) at.quickme.prism.assistant.AssistHistory.intent(c, chat) else QuestionActivity.intent(c, id),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val builder = Notification.Builder(c, PrismPush.CHANNEL_AGENTS)
@@ -315,8 +320,8 @@ fun QuestionScreen(q: Question, state: QuestionsState, onAnswered: () -> Unit) {
     val texts = remember(id) { mutableStateMapOf<String, String>() }
     var sending by remember(id) { mutableStateOf(false) }
     var notice by remember(id) { mutableStateOf<String?>(null) }
-    val key = { a: QuestionItem -> a.id.ifEmpty { a.question } }
-    val complete = asks.isNotEmpty() && asks.all { a -> picks[key(a)].orEmpty().isNotEmpty() || texts[key(a)].orEmpty().isNotBlank() }
+    val key = at.quickme.prism.assistant.core.QuestionAnswers::key
+    val complete = at.quickme.prism.assistant.core.QuestionAnswers.complete(asks, picks, texts)
     val tint = MaterialTheme.colorScheme.tertiary
     val chat = T3Activity.intent(context, q.host, q.environmentId, q.threadId)
 
@@ -409,16 +414,7 @@ fun QuestionScreen(q: Question, state: QuestionsState, onAnswered: () -> Unit) {
                         onClick = {
                             sending = true
                             notice = null
-                            // Several choices go with your own words; one choice or your own words alone.
-                            val answers = asks.associate { a ->
-                                val text = texts[key(a)].orEmpty().trim()
-                                val chosen = picks[key(a)].orEmpty().toList()
-                                a.id to when {
-                                    a.multiSelect -> if (text.isEmpty()) chosen else chosen + text
-                                    text.isNotEmpty() -> listOf(text)
-                                    else -> chosen.take(1)
-                                }
-                            }
+                            val answers = at.quickme.prism.assistant.core.QuestionAnswers.of(asks, picks, texts)
                             scope.launch {
                                 val err = state.answer(context, q, answers)
                                 sending = false
@@ -460,7 +456,7 @@ private fun QuestionIcon() {
  * Material specifies for a selected list item, and its shape rounds fully.
  */
 @Composable
-private fun Option(
+internal fun Option(
     label: String,
     description: String,
     chosen: Boolean,
@@ -499,7 +495,7 @@ private fun Option(
  * gets shorter, and this keeps the focused field in view as it does.
  */
 @Composable
-private fun OwnWords(value: String, onValueChange: (String) -> Unit, label: String) {
+internal fun OwnWords(value: String, onValueChange: (String) -> Unit, label: String) {
     val requester = remember { BringIntoViewRequester() }
     var focused by remember { mutableStateOf(false) }
     val ime = WindowInsets.ime

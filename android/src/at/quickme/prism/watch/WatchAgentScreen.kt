@@ -1,6 +1,6 @@
 // One agent on the watch (WatchAgentActivity), opened from the agents on
-// WatchActivity: its state and latest steps, as the phone's agent screen
-// shows them (AssistConversation.kt), and what the owner can do there: reply
+// WatchActivity: its state and latest steps, as the phone's chat
+// shows them (assistant/ThreadView.kt), and what the owner can do there: reply
 // into its thread (spoken, written down by the phone's dictation, or typed),
 // answer its question, or stop it.
 //

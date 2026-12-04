@@ -83,8 +83,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import at.quickme.prism.AgentConversation
-import at.quickme.prism.assistant.FollowedAgent
 import at.quickme.prism.assistant.core.A2ui
 import at.quickme.prism.assistant.core.AgentsCard
 import at.quickme.prism.assistant.core.AlarmCard
@@ -126,9 +124,6 @@ data class SurfaceStatus(val busy: String? = null, val error: String? = null, va
 /** The status of the surface being drawn (SurfaceHost provides it). */
 val LocalSurfaceStatus = compositionLocalOf { SurfaceStatus() }
 
-/** The agent the overlay follows, shown live in its hand-off's card. */
-val LocalFollowedAgent = compositionLocalOf<FollowedAgent?> { null }
-
 /** The time timers count from; the clock in the app, fixed in previews. */
 val LocalNow = compositionLocalOf<(() -> Long)?> { null }
 
@@ -138,21 +133,6 @@ val LocalCardsAct = compositionLocalOf { true }
 /** [card] as Gemini's action card for it; its buttons send through [act]. */
 @Composable
 fun CardView(card: Card, act: CardAct) {
-    val agent = LocalFollowedAgent.current
-    // The live agent only in its own card: a failed or other hand-off keeps its own text.
-    if (card is HandoffCard && agent != null && card.failed.isEmpty() && agent.agentId == card.agentId) {
-        AgentConversation(
-            title = card.title.ifEmpty { agent.title.ifEmpty { card.request } },
-            activity = agent.activity,
-            pending = agent.pending,
-            error = agent.error,
-            shape = RoundedCornerShape(20.dp),
-            onOpen = agent.onOpen,
-            onStop = agent.onStop,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        return
-    }
     val colors = MaterialTheme.colorScheme
     when (card) {
         is WeatherCard -> WeatherView(card)
