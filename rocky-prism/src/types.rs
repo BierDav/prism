@@ -32,6 +32,56 @@ pub enum PrismError {
     /// device sets it aside and joins again (a new invitation, or a link).
     #[error("{0}")]
     OldReplica(String),
+    /// The replica can't be opened and Rocky says it can't repair it in
+    /// place ([`is_broken_replica`]); Rocky left it untouched. A worker pod
+    /// other than pod 0 sets it aside and joins again (`provision::open`).
+    #[error("{0}")]
+    BrokenReplica(String),
+    /// Rocky found an interrupted enrollment and no installed database.
+    #[error("storage error: {0}")]
+    JoinUnfinished(String),
+}
+
+/// Whether Rocky says this replica is inconsistent for good, so it has to be
+/// moved aside and the device has to join again. The one place that decides
+/// it, by Rocky's typed `ErrorKind`, never by its message. A retryable or
+/// transient kind never is, and a replica Rocky repairs while opening (Rocky
+/// #132) opens normally.
+///
+/// False for every kind Rocky v0.1.0-beta.27 has: none says only that. The
+/// two failures that keep pods 1 and 2 from opening on 2026-12-04 arrive as
+/// kinds real failures share:
+///
+/// - `identity ledger or summary differs from its history`:
+///   `rocky_secure::Error::Corrupt`, which `rocky-sdk`'s `storage_error`
+///   folds into `ErrorKind::Storage` with I/O, SQLite and durability
+///   failures;
+/// - `checkpoint is behind this replica's pruned_prefix`:
+///   `rocky_secure`'s `denied()` (`Error::Rejected`), which becomes
+///   `ErrorKind::Rejected`, the kind of a peer's rejected message too.
+///
+/// Rocky's next release adds `ErrorKind::ReplicaDiverged` (code
+/// `replica_diverged`, never retryable): raised only when a replica's
+/// open-time verification finds the copy contradicting its own history,
+/// meaning "move the directory aside and join again as a new device". It
+/// also covers replicas broken by Rocky's own upgrade bugs, which a later
+/// Rocky release may open again, so the directory is set aside and never
+/// deleted. This keys on that kind alone, never on `Storage` or on message
+/// text.
+pub fn is_broken_replica(kind: &rocky_sdk::ErrorKind) -> bool {
+    // TODO(rocky): when Prism moves to the Rocky release with
+    // `ErrorKind::ReplicaDiverged`, replace the two lines below with this one:
+    // `matches!(kind, rocky_sdk::ErrorKind::ReplicaDiverged)`.
+    let _ = kind;
+    false
+}
+
+/// What [`PrismError::BrokenReplica`] says.
+pub(crate) fn broken_replica(err: &rocky_sdk::Error) -> PrismError {
+    PrismError::BrokenReplica(format!(
+        "This device's replica can't be opened and Rocky can't repair it ({err}); it has to \
+         join again with a fresh replica and a new invitation."
+    ))
 }
 
 /// What [`PrismError::OldReplica`] says.
@@ -46,8 +96,12 @@ impl From<rocky_sdk::Error> for PrismError {
     fn from(err: rocky_sdk::Error) -> Self {
         if matches!(err.kind(), rocky_sdk::ErrorKind::UnsupportedGeneration) {
             old_replica(&err)
+        } else if is_broken_replica(err.kind()) {
+            broken_replica(&err)
         } else if matches!(err.kind(), rocky_sdk::ErrorKind::SchemaMismatch { .. }) {
             PrismError::SchemaMismatch(err.to_string())
+        } else if matches!(err.kind(), rocky_sdk::ErrorKind::JoinUnfinished) {
+            PrismError::JoinUnfinished(err.to_string())
         } else if err.retryable() {
             PrismError::Unavailable(err.to_string())
         } else {
@@ -648,4 +702,34 @@ pub struct SetPlacementActionsRequest {
     pub text_generation: Option<String>,
     #[serde(rename = "roleProfiles", default)]
     pub role_profiles: Option<BTreeMap<String, Option<String>>>,
+}
+
+#[cfg(test)]
+mod broken_replica_tests {
+    use rocky_sdk::ErrorKind;
+
+    /// No kind Rocky has today means "move the replica aside": not `Storage`
+    /// (real I/O failures too), not `Rejected`, not any other. The rejoin path
+    /// waits for Rocky's dedicated kind.
+    #[test]
+    fn no_kind_rocky_has_today_sets_a_replica_aside() {
+        for kind in [
+            ErrorKind::Storage,
+            ErrorKind::Rejected,
+            ErrorKind::StoreSuperseded,
+            ErrorKind::UnsupportedGeneration,
+            ErrorKind::Internal,
+            ErrorKind::Busy,
+            ErrorKind::Conflict,
+            ErrorKind::Closed,
+            ErrorKind::NoDatabase,
+            ErrorKind::JoinUnfinished,
+            ErrorKind::HistoryFull,
+            ErrorKind::Quota,
+            ErrorKind::Removed,
+            ErrorKind::Remote { retryable: false },
+        ] {
+            assert!(!super::is_broken_replica(&kind), "{kind:?}");
+        }
+    }
 }

@@ -987,14 +987,185 @@ directory and give it a new invitation.
 The apps open through the same `rocky-prism` call as the worker:
 `PrismClient::open_invited_with_peers(directory, invitation, network,
 peers)` on every start. With the invitation the replica joined with, it
-opens the replica (or finishes an unfinished join). A different invitation
-clears the directory and joins again. It turns on Rocky's live sync when a
-network is attached.
+opens the replica (or finishes an unfinished join). It turns on Rocky's live
+sync when a network is attached. A different invitation re-enrolls the
+device without clearing its directory in place:
+
+1. It records the invitation's digest in `<dir>-invite-stage/joining`
+   (synced) before Rocky is called.
+2. It joins in `<dir>-invite-stage/replica`, reopens it there, and writes a
+   synced `ready` marker holding the same digest.
+3. The old replica moves to `<dir>-invite-backup`, and the staged replica
+   moves into place. Each rename is synced.
+4. The backup goes, then the staging.
+
+The next open with the same invitation checks the installed replica first.
+If `<dir>` already holds that invitation's replica, a stop cut the cleanup
+after the swap short, and the backup and staging go without another join.
+Otherwise it picks up a stop at any step, since Rocky may have spent the
+invitation by then. Before `ready`, it resumes the staged join. After
+`ready`, it finishes the swap. A failed attempt keeps its staging for the
+same reason.
+
+The next open with another invitation clears staging that is still joining.
+It deletes nothing that is `ready`: if a swap to that invitation stopped
+halfway and the backup belongs to the invitation presented now, as when an
+operator goes back to the old one, the backup moves back into place.
+
+The names are fixed, so nothing leaks. The volume needs room for two
+replicas while this runs.
+
+Every digest file (`prism-invitation.sha256`, `prism-joining`, `joining`,
+`ready`) is written whole: to `<name>.tmp`, synced, renamed into place, and
+the directory synced. One that is empty or cut short anyway (written in
+place by an older Prism, or damaged) is unknown: never a match and never a
+valid marker. A replica whose digest is unknown opens in place and is not
+re-enrolled on a guess. A whole `prism-joining` restores its digest.
+
+A replica with no digest and no `prism-joining` at all is what an older
+Prism left when it stopped between Rocky's join and writing the digest.
+Before re-enrolling such a directory, Prism asks Rocky to open it in place,
+and Rocky's error kind decides:
+
+- It opens: an installed replica whose invitation is unknown. It opens in
+  place with any invitation, and no digest is guessed.
+- `JoinUnfinished` (Rocky's own join intent is there): the join resumes in
+  place with the invitation presented.
+- `NoDatabase` or `UnsupportedGeneration`: no current replica, so it
+  re-enrolls through the staged join above.
+- Any other failure is returned, and nothing is staged.
+
+An
+unknown `ready` counts as ready only next to this invitation's `joining`.
+With an unknown `joining`, the staged replica's own digest decides. A
+staged replica whose invitation stays unknown is kept, and re-enrolling
+then needs a person to remove the staging.
+
+A worker with a configured invitation (`PRISM_WORKER_INVITATION(_FILE)`)
+opens in place the replica that invitation joined, or one whose digest is
+empty or cut short (logged), resumes in place a join
+with it that a stop cut short (its `prism-joining` record names that
+invitation, or only the person key is there), or joins into an empty data
+directory. A join staged in `/data/prism-invite/replica` for another
+invitation then goes so it can't block that replica. A replica moves to
+`/data/prism-old-<unix seconds>` intact. A join Rocky never finished is no
+replica: its `identity.join.json` is still there, and Rocky, asked to open
+it, reports `JoinUnfinished` by its error kind. It is removed with the
+staging and takes no aside slot. One whose join Rocky did finish, with its
+intent left behind by a stop, opens, so it moves aside as a replica.
+
+Otherwise (another replica, a staged join, or a recovery in progress in
+`/data/prism-rejoin`), `install_configured_invitation` joins in
+`/data/prism-invite/replica` and verifies the join while every existing
+replica stays where it is. A staged join Rocky never finished (its
+`identity.join.json` is still there) is resumed over in place with the
+configured invitation, as Rocky replaces another invitation's unfinished
+join itself. A staged join whose digest is empty or cut short is resumed
+the same way, and its whole `prism-joining` restores the digest. A staged
+replica of another invitation moves to `/data/prism-old-<unix seconds>`
+intact before the join. If Rocky had finished the staged join and a stop
+left its intent behind, opening it records the other invitation. That
+replica then moves aside and the configured join runs again in the same
+start.
+
+Only once the join is verified do the recovery (journal and replacement
+included) and the replica in `/data/prism` move to
+`/data/prism-old-<unix seconds>`, never deleted, and the new replica into
+place. Before anything moves, the replicas this sets aside (the one in
+`/data/prism`, a recovery, and a staged replica of another invitation)
+are counted. When they would take the total past three, the start stops
+and keeps every replica where it is. An empty `/data/prism` is removed
+rather than set aside, so it never counts against that limit. A failed
+join keeps its staging for the next start, and a stop at any point resumes
+from the verified staged replica without asking the issuer again.
+
+One exception to the limit: when `/data/prism` already holds the
+configured invitation's replica, a recovery it supersedes, or a replica
+staged for another invitation, still moves aside. That is a rename of what
+is already on the volume and adds no disk. The start logs when more than
+three replicas are set aside, and an operator deletes the ones nobody
+needs by hand.
+
+Before calling Rocky, a first join records Prism's intent in the directory
+(`prism-joining`, holding the invitation's digest). Rocky writes its
+bootstrap SQLite files before its own join intent, so a join cut short in
+between leaves a directory Rocky reports as `NoDatabase`. With that record,
+Prism treats such a directory as an unfinished join and retries it in
+place. Once Rocky opens the replica, the record's digest becomes the
+invitation digest (`prism-invitation.sha256`, synced) if a stop came
+between Rocky's join and Prism writing it. Then the record goes, so the
+spent invitation keeps opening the replica.
 
 Without an invitation the worker opens or creates a database of its own
 (pod 0, local runs and tests). A `prism host` never does: without an
 invitation and without a joined replica it stops with an error, since a
 database of its own would sync with nobody.
+
+### A replica Rocky won't open
+
+Prism classifies open failures by Rocky's typed `ErrorKind`.
+`UnsupportedGeneration` identifies an older replica format (`OldReplica`).
+`is_broken_replica` identifies divergence (`BrokenReplica`). A replica that
+Rocky repairs during open continues normally.
+
+`is_broken_replica` is false for every kind Rocky v0.1.0-beta.27 has. The
+two failures that kept pods 1 and 2 from opening on 2026-12-04, `identity
+ledger or summary differs from its history` (`ErrorKind::Storage`, which
+real I/O and SQLite failures share) and `checkpoint is behind this
+replica's pruned_prefix` (`ErrorKind::Rejected`, which a peer's rejected
+message shares), still stop the pod. Rocky's next release adds
+`ErrorKind::ReplicaDiverged` (`replica_diverged`, never retryable), raised
+only when open-time verification finds a replica contradicting its own
+history. That includes replicas broken by Rocky's own upgrade bugs, like
+pod 1's, which a later Rocky release may open again. The TODO in
+`is_broken_replica` marks where to enable recovery for that kind once Prism
+upgrades Rocky. The classifier keys on that kind alone, never on the
+generic `Storage` kind or on error message text.
+
+Rejoining makes the pod a new Rocky device. Writes the old replica had not
+synced to another peer are not carried over: they stay only in the
+set-aside directory.
+
+Pod 0 can install the owner device prepared by `prism-worker link-owner`.
+Otherwise it stops with the open error. When `PRISM_WORKER_INVITATION` or
+`PRISM_WORKER_INVITATION_FILE` is set and opening with that invitation
+fails with `OldReplica` or `BrokenReplica`, startup asks for a fresh
+invitation and keeps the existing replica in place.
+
+Other pods recover as follows:
+
+1. Take the provisioning lock and open any existing non-empty replica. A
+   missing invitation hash is insufficient to identify an unfinished join.
+   Automatic initial joins use an empty directory or a positively identified
+   interrupted enrollment.
+2. Check `/data/prism-rejoined` for a successful automatic swap in the
+   past 24 hours. Investigate a repeat failure before clearing the marker.
+   Startup also refuses recovery if three replicas are already set aside.
+   It logs their names, count, and total size for manual cleanup.
+3. Check the volume's available space. It must cover the current data
+   directory's logical size, plus the greater of 128 MiB or 25% of that
+   size. The replacement and the current replica share the volume while
+   recovery runs.
+4. Obtain an invitation from pod 0 (`POST /v1/rocky/invite`, up to five
+   tries), then recheck available space. Join and verify that the new replica
+   reopens in `/data/prism-rejoin/replica`. A failed join removes only that staging
+   directory and leaves the active replica in place.
+5. Persist the swap journal, move the old replica to
+   `/data/prism-old-<unix seconds>`, and install the verified replacement.
+   Startup can resume the swap without an event key and restores the
+   original if the replacement fails to reopen at its final path. An
+   invalid journal or a missing journal with ambiguous staging leaves all
+   replica directories in place. Staging that holds only the preparation
+   marker's temporary file (a stop while writing it) is discarded. A
+   rollback syncs the volume directory before it retires its journal, even
+   when an earlier start already moved the original back. After the swap, startup persists its
+   timestamp before retiring the journal and restores Android releases.
+
+Nothing deletes a set-aside replica. Keep them for diagnostics, and because
+a later Rocky release may open a replica broken by a Rocky upgrade bug
+again, with its unsynced writes. Only an operator removes them.
+After a follower rejoins, use `prism-worker make-admins` to restore its admin
+role if needed (see [Admin promotion](#admin-promotion)).
 
 ### Peers: contacts, apart from the invitation
 
