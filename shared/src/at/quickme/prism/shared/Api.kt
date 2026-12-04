@@ -646,25 +646,25 @@ data class OutboundMessage(
     val network: String = "matrix",
     /** A room's or contact's name, or a room ID, as the owner would say it. */
     val to: String = "",
-    val text: String = "",
-    /** `awaiting_approval`, `approved`, `declined`, `expired`, `sending`, `sent` or `failed`. */
-    val state: String = "",
-    val threadId: String = "",
-    /** The dev host whose agent asked. */
-    val machine: String = "",
-    val createdAt: Long = 0,
-    val updatedAt: Long = 0,
-    val decidedBy: String = "",
-    val room: String = "",
-    val eventId: String = "",
-    val error: String = "",
 )
 
 @Serializable
-internal data class OutboundMessageList(val messages: List<OutboundMessage> = emptyList())
+data class OutboundMessageWork(
+    val resolve: List<OutboundMessage> = emptyList(),
+    val deliver: List<OutboundMessage> = emptyList(),
+)
+
+/** The exact payload verified against an approval signed on this phone. */
+@Serializable
+data class ApprovedMessage(
+    val roomId: String,
+    val account: String,
+    val text: String,
+    val txnId: String,
+)
 
 @Serializable
-internal data class OutboundMessageAnswer(val message: OutboundMessage)
+internal data class OutboundMessageClaim(val send: ApprovedMessage)
 
 @Serializable
 internal data class CallRequestList(

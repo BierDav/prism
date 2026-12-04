@@ -1,22 +1,13 @@
-// Messages agents asked to send as the owner (`prism.messages.send` in the
-// Prism SDK, docs/prism-sdk.md). The owner approved each one in Prism's
-// approval screen (Approver), signed with this phone's key, and the worker
-// checked the signature (worker/src/agent_status.rs). This sends them with
-// the owner's Matrix session, which only this phone holds (end-to-end keys
-// included), finding the recipient as the assistant's matrix_send does
-// (MatrixClient.room: a room ID, a room's name, or a contact's chat), and
-// records how it went for the agent.
-//
-// Each message is claimed first (approved → sending), so it goes out once
-// even when two pushes or two phones see it. A message whose send was cut
-// short (the app died mid-send) stays `sending`: it is never sent twice.
-
 package at.quickme.prism.assistant
 
 import android.content.Context
 import android.util.Log
+import at.quickme.prism.DeviceKey
 import at.quickme.prism.PrismApi
 import at.quickme.prism.Sample
+import at.quickme.prism.shared.OutboundMessage
+import at.quickme.prism.watch.Watch
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -24,58 +15,89 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+/** Resolves recipients for approval and sends approved messages with the phone's Matrix session. */
 object OutboundMessages {
     private const val TAG = "PrismMessages"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sending = Mutex()
 
-    /** Sends every approved message not sent yet; called when `outbound_messages` changes. */
-    @JvmStatic
     fun deliver(c: Context) {
         val app = c.applicationContext
-        if (!PrismApi.enrolled(app) || Sample.on(app)) return
+        if (!PrismApi.enrolled(app) || Sample.on(app) || Watch.on(app) || DeviceKey.tv(app)) return
         scope.launch {
-            // One pass at a time: a second change waits and finds the rest.
             sending.withLock {
                 try {
-                    val ready = PrismApi.call(app) { deliverableMessages() }
-                    if (ready.isEmpty()) return@withLock
+                    val work = PrismApi.call(app) { outboundMessageWork() }
+                    if (work.resolve.isEmpty() && work.deliver.isEmpty()) return@withLock
                     val matrix = PhoneIndex.matrixClient(app)
-                    for (m in ready) {
-                        val claimed = try {
-                            PrismApi.call(app) { claimMessage(m.id) }
-                        } catch (e: Exception) {
-                            // Another device took it, or it is no longer approved.
-                            Log.i(TAG, "message ${m.id} not claimed: ${e.message}")
-                            continue
-                        }
-                        var room = ""
-                        var event = ""
-                        val error: String? = try {
-                            if (claimed.network != "matrix") {
-                                "This phone sends Matrix messages only."
-                            } else if (!matrix.configured) {
-                                "Matrix isn't set up on the owner's phone: sign in to QuickMe on Prism's Phone tab."
-                            } else {
-                                val r = matrix.room(claimed.to)
-                                event = matrix.send(r.id, claimed.text)
-                                room = "${r.name} (${r.id})"
-                                null
-                            }
-                        } catch (e: Exception) {
-                            e.message ?: e.javaClass.simpleName
-                        }
-                        Log.i(TAG, "message ${m.id} from ${m.machine}: ${if (error == null) "sent" else "failed: $error"}")
-                        try {
-                            PrismApi.call(app) { finishMessage(m.id, room, event, error) }
-                        } catch (e: Exception) {
-                            Log.w(TAG, "message ${m.id}: recording the outcome failed: ${e.message}")
-                        }
+                    for (m in work.resolve) resolve(app, matrix, m)
+                    if (work.deliver.isNotEmpty()) {
+                        val key = DeviceKey.loadOrCreate(app).publicKeyLine()
+                        for (m in work.deliver) send(app, matrix, m, key)
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    Log.w(TAG, "deliver: ${e.message}")
+                    Log.w(TAG, "Reading outbound messages failed", e)
                 }
             }
         }
     }
+
+    private suspend fun resolve(c: Context, matrix: MatrixClient, m: OutboundMessage) {
+        val destination = runCatching {
+            check(m.network == "matrix") { "This phone sends Matrix messages only." }
+            val room = matrix.room(m.to)
+            val account = matrix.me()
+            room to account
+        }
+        try {
+            destination.fold(
+                onSuccess = { (room, account) ->
+                    PrismApi.call(c) { resolveMessage(m.id, room.id, room.name.ifBlank { room.id }, account) }
+                },
+                onFailure = { e ->
+                    if (e is CancellationException) throw e
+                    PrismApi.call(c) { resolveMessage(m.id, error = errorText(e)) }
+                },
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Recording the recipient of ${m.id} failed", e)
+        }
+    }
+
+    private suspend fun send(c: Context, matrix: MatrixClient, m: OutboundMessage, key: String) {
+        val approved = try {
+            PrismApi.call(c) { claimMessage(m.id, key) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.i(TAG, "Message ${m.id} could not be claimed: ${e.message}")
+            return
+        }
+        // Use the signed room ID and account. A renamed room or contact must
+        // never change the destination, and a new login must not send as someone else.
+        val outcome = runCatching {
+            check(matrix.me() == approved.account) { "The phone's Matrix account changed after approval." }
+            matrix.send(approved.roomId, approved.text, approved.txnId)
+        }
+        try {
+            outcome.fold(
+                onSuccess = { event -> PrismApi.call(c) { finishMessage(m.id, eventId = event) } },
+                onFailure = { e ->
+                    if (e is CancellationException) throw e
+                    PrismApi.call(c) { finishMessage(m.id, error = errorText(e)) }
+                },
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Recording the outcome of ${m.id} failed", e)
+        }
+    }
+
+    private fun errorText(e: Throwable): String =
+        e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
 }

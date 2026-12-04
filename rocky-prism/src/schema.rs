@@ -1105,12 +1105,42 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                         .required()
                         .default(""),
                 )
+                .column(
+                    Column::new("thread_title", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("environment_id", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
                 .column(Column::new("network", Affinity::Text).required())
                 .column(Column::new("recipient", Affinity::Text).required())
                 .column(Column::new("text", Affinity::Text).required())
                 .column(Column::new("state", Affinity::Text).required())
                 .column(
                     Column::new("approval_id", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("room_id", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("room_name", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("account", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("resolved_by", Affinity::Text)
                         .required()
                         .default(""),
                 )
@@ -1124,7 +1154,12 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                         .required()
                         .default(""),
                 )
-                .column(Column::new("room", Affinity::Text).required().default(""))
+                .column(
+                    Column::new("claimed_at", Affinity::Integer)
+                        .required()
+                        .default(0),
+                )
+                .column(Column::new("txn_id", Affinity::Text).required().default(""))
                 .column(
                     Column::new("event_id", Affinity::Text)
                         .required()

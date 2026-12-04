@@ -162,7 +162,7 @@ drawn. `status.set` also takes a `StatusSummary` (`title`, `detail`,
 (`statusSurface()` in sdk/src/client.ts).
 
 The worker validates every surface (`validate_surface`) and refuses it with
-`400 invalid`, every problem listed in `problems`:
+`400 invalid`. Invalid surfaces include details in `problems`.
 
 - At most 100 components and 16 KiB of JSON; unique component IDs, a
   `root`, references that resolve, no cycles.
@@ -184,35 +184,37 @@ Android and macOS renderers):
 | `Checklist` | `items`*: `[{label, state}]` or a binding, `state` one of `pending`, `active`, `done`, `failed`, `skipped`; `title`: string. |
 
 String properties take a literal or a binding (`{"@path": "/key"}`); all
-components take `weight`. Only the dev host that runs the thread may change
-its status (as `running_threads` or the agent says; a thread Prism hasn't
-seen yet may publish). Statuses nobody changed for 7 days are dropped.
+components take `weight`. Only the dev host recorded for the thread may
+publish or clear its status. If the first write returns `not_found`, retry
+after Prism's next scan of running T3 threads. Status updates are limited to
+one every five seconds per thread. Statuses expire after seven days without
+an update.
 
 ### Messages
 
 `prism.messages.send({to, text})` asks to send a message as the owner over
-Matrix. Sending as the owner is an outward action, so it is gated the way
-Prism gates T3's command approvals:
+Matrix. Prism uses the same signed approval flow as for T3 command approvals.
 
-1. The host stores the message (`outbound_messages`, `awaiting_approval`)
-   and opens an approval, `message:<id>`, that shows the recipient, the
-   exact text and the asking thread, with **Send** and **Don't send**. Its
-   push wakes the owner's phone.
-2. The owner answers in Prism's approval screen. **Send** signs the
-   approval with the phone's device key after a fingerprint; the leader
-   checks the signature against the device's key in the worker config
-   (`process_approval_answer`, worker/src/approvals.rs) and marks the message
-   `approved`, or `declined`. Unanswered, it expires after 24 hours.
-3. The phone holds the owner's Matrix session and its end-to-end keys
-   (MatrixTools.kt, MatrixCrypto.kt), so it sends: it claims the message
-   (`sending`, once), resolves `to` like the assistant's `matrix_send` (a
-   room ID, a room's name, a contact's chat), sends and records `sent` with
-   the room and event, or `failed` with why
-   (android/…/assistant/OutboundMessages.kt).
+1. The host queues the message in `resolving` and wakes the owner's phone.
+   The phone resolves `to` the same way as `matrix_send`, using a room ID,
+   room name or a contact's chat. If resolution fails, the message moves to
+   `failed` and the SDK returns the reason in `error` when reading it.
+2. The phone opens an approval showing the resolved room, Matrix account,
+   exact text and asking thread. **Send** uses the phone's device key to
+   sign those details after biometric confirmation. The leader checks the
+   signature and records the owner's decision. Requests expire after 24 hours.
+3. The same phone verifies the signature against its own key and claims the
+   approved message. It sends to the signed room using the signed account's
+   Matrix session and end-to-end keys. It then records `sent` with the room
+   and event, or `failed` with the reason.
 
-The agent follows it with `messages.get(id)` or `messages.wait(id)`. Only
-the dev host that asked may read it. A message cut short while sending (the
-app died) stays `sending` and is never sent twice.
+The asking host can follow a request with `messages.get(id)` or
+`messages.wait(id)`. Each host can have up to five requests awaiting
+resolution or approval and can submit up to 20 in an hour. Reuse an explicit
+`requestId` when retrying the submission to get back the same message. If the
+phone fails to confirm a send within 15 minutes, the SDK reports `failed`
+with an uncertain delivery outcome. A late confirmation can still record
+the actual outcome.
 
 ## Development
 

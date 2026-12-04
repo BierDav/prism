@@ -484,34 +484,52 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
         )
     }
 
-    /** Messages agents asked to send as the owner that the owner approved, for this phone to send (oldest first). */
+    /** Messages for this phone to resolve or deliver, oldest first. */
     @Throws(Exception::class)
-    suspend fun deliverableMessages(): List<OutboundMessage> =
-        decode(send("GET", "/v1/outbound-messages/deliverable"), OutboundMessageList.serializer()).messages
+    suspend fun outboundMessageWork(): OutboundMessageWork =
+        decode(send("POST", "/v1/outbound-messages/sweep"), OutboundMessageWork.serializer())
 
-    /** Takes an approved message to send it; refused (409) when it isn't approved any more or another device took it. */
+    /** Resolves the recipient before the owner can approve it, or reports why resolution failed. */
     @Throws(Exception::class)
-    suspend fun claimMessage(id: String): OutboundMessage =
-        decode(send("POST", "/v1/outbound-messages/${T3Links.encode(id)}/claim", buildJsonObject {}), OutboundMessageAnswer.serializer()).message
+    suspend fun resolveMessage(id: String, roomId: String = "", roomName: String = "", account: String = "", error: String? = null) {
+        send(
+            "POST",
+            "/v1/outbound-messages/${T3Links.encode(id)}/resolved",
+            buildJsonObject {
+                if (error != null) {
+                    put("error", error)
+                } else {
+                    put("roomId", roomId)
+                    put("roomName", roomName)
+                    put("account", account)
+                }
+            },
+        )
+    }
 
-    /** How sending a claimed message went: the [room] and [eventId] it went to, or why it failed ([error]). */
+    /** Takes an approved message and verifies its signature with this phone's keystore key. */
     @Throws(Exception::class)
-    suspend fun finishMessage(id: String, room: String = "", eventId: String = "", error: String? = null): OutboundMessage =
+    suspend fun claimMessage(id: String, publicKey: String): ApprovedMessage =
         decode(
             send(
                 "POST",
-                "/v1/outbound-messages/${T3Links.encode(id)}/done",
-                buildJsonObject {
-                    if (error != null) {
-                        put("error", error)
-                    } else {
-                        put("room", room)
-                        put("eventId", eventId)
-                    }
-                },
+                "/v1/outbound-messages/${T3Links.encode(id)}/claim",
+                buildJsonObject { put("publicKey", publicKey) },
             ),
-            OutboundMessageAnswer.serializer(),
-        ).message
+            OutboundMessageClaim.serializer(),
+        ).send
+
+    /** Records the Matrix [eventId] for a claimed message or why sending failed ([error]). */
+    @Throws(Exception::class)
+    suspend fun finishMessage(id: String, eventId: String = "", error: String? = null) {
+        send(
+            "POST",
+            "/v1/outbound-messages/${T3Links.encode(id)}/done",
+            buildJsonObject {
+                if (error != null) put("error", error) else put("eventId", eventId)
+            },
+        )
+    }
 
     /** Pending outgoing call requests from a Mac. */
     @Throws(Exception::class)

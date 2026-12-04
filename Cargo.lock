@@ -2236,6 +2236,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "data-encoding",
+ "p256",
  "prism-worker",
  "qrcode",
  "reqwest",

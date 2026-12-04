@@ -135,17 +135,13 @@ export interface SendMessageInput {
   requestId?: string;
 }
 
-/**
- * A message an agent asked to send as the owner. `state` is
- * `awaiting_approval`, then `declined` or `expired`, or `approved`, then
- * `sending` and `sent` or `failed`.
- */
+/** A message an agent asked to send as the owner. */
 export interface OutboundMessage {
   id: string;
   network: string;
   to: string;
   text: string;
-  state: "awaiting_approval" | "approved" | "declined" | "expired" | "sending" | "sent" | "failed";
+  state: "resolving" | "awaiting_approval" | "approved" | "declined" | "expired" | "sending" | "sent" | "failed";
   threadId: string;
   machine: string;
   /** Unix seconds. */
@@ -155,8 +151,12 @@ export interface OutboundMessage {
   expiresAt: number;
   /** The device whose answer decided it. */
   decidedBy?: string;
-  /** The room it went to, once sent. */
+  /** The resolved Matrix room ID. */
+  roomId?: string;
+  /** The name of the resolved room. */
   room?: string;
+  /** The Matrix account that will send it. */
+  account?: string;
   /** The sent Matrix event. */
   eventId?: string;
   /** Why it failed. */
