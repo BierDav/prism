@@ -11,6 +11,7 @@ import at.quickme.prism.assistant.a2ui.TextUi
 import at.quickme.prism.assistant.a2ui.catalogComponents
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.PrismCatalog
+import at.quickme.prism.assistant.core.ThreadAskPoll
 import at.quickme.prism.assistant.core.ThreadLines
 import at.quickme.prism.assistant.core.ThreadStatus
 import at.quickme.prism.shared.ActivityItem
@@ -103,6 +104,67 @@ class ThreadLinesTest {
         assertTrue(ThreadLines.working(AgentActivity(running, items = listOf(item("1", "command_execution", status = "running"))), pending = 1))
         assertTrue(!ThreadLines.working(AgentActivity(Agent("a", state = "finished"))))
         assertTrue(!ThreadLines.working(AgentActivity(Agent("a", questionPending = true))))
+        // Workers keep questionPending false: an open question still stops "Working…" and puts fallback into Waiting.
+        assertFalse(ThreadLines.working(AgentActivity(running, items = listOf(item("1", "assistant_message", "x"))), asking = true))
+        assertFalse(ThreadLines.working(null, asking = true))
+    }
+
+    @Test
+    fun openQuestionWithQuestionPendingFalseStaysWaitingAndPersistsAcrossPolls() {
+        val running = Agent("a", title = "Deploy", state = "running", questionPending = false)
+        val activity = AgentActivity(running, items = listOf(item("1", "assistant_message", "Which cluster?")))
+
+        // Waiting signal feeds both ThreadStatus.fallback and ThreadLines.working.
+        assertTrue(ThreadStatus.waiting(running, hasQuestions = true))
+        assertFalse(ThreadStatus.waiting(running, hasQuestions = false))
+        assertEquals(ThreadStatus.State.WAITING, ThreadStatus.state(running, asking = true))
+        assertEquals(ThreadStatus.State.WAITING, ThreadStatus.fallback(activity, "Deploy", asking = true).state)
+        assertEquals(ThreadStatus.State.WORKING, ThreadStatus.fallback(activity, "Deploy", asking = false).state)
+        assertFalse(ThreadLines.working(activity, asking = true))
+        assertTrue(ThreadLines.working(activity, asking = false))
+        // An ended agent stays Done/Failed even if an ask flag lags.
+        assertEquals(ThreadStatus.State.FAILED, ThreadStatus.state(Agent("a", state = "failed"), asking = true))
+        assertEquals(ThreadStatus.State.DONE, ThreadStatus.state(Agent("a", state = "finished"), asking = true))
+
+        // Polling with questionPending = false: fetch on read 1, keep the open question across 1.5 s polls,
+        // re-read after ASK_MS while active, and clear only when a fresh read no longer returns it.
+        val poll = ThreadAskPoll(askIntervalMs = 10_000L)
+        var openQuestions = emptyList<String>()
+
+        // t = 0: first read fetches questions and finds q1.
+        assertTrue(poll.shouldFetch(running, openQuestions.isNotEmpty(), nowMs = 0L))
+        openQuestions = listOf("q1")
+        poll.saw(running, openQuestions.isNotEmpty())
+
+        // t = 1500 ms .. 9000 ms: no re-fetch yet, and q1 is NOT cleared.
+        for (t in listOf(1_500L, 3_000L, 6_000L, 9_000L)) {
+            assertFalse(poll.shouldFetch(running, openQuestions.isNotEmpty(), nowMs = t))
+            assertEquals(listOf("q1"), openQuestions)
+        }
+
+        // t = 10_500 ms: ASK_MS elapsed while active -> fresh read runs; if still open, q1 stays.
+        assertTrue(poll.shouldFetch(running, openQuestions.isNotEmpty(), nowMs = 10_500L))
+        poll.saw(running, openQuestions.isNotEmpty())
+        assertEquals(listOf("q1"), openQuestions)
+
+        // t = 20_500 ms: fresh read returns empty -> q1 clears.
+        assertTrue(poll.shouldFetch(running, openQuestions.isNotEmpty(), nowMs = 20_500L))
+        openQuestions = emptyList()
+        poll.saw(running, openQuestions.isNotEmpty())
+        assertEquals(emptyList(), openQuestions)
+
+        // While active with no open questions, still re-reads every ASK_MS to pick up newly opened questions.
+        assertFalse(poll.shouldFetch(running, hasQuestions = false, nowMs = 25_000L))
+        assertTrue(poll.shouldFetch(running, hasQuestions = false, nowMs = 30_500L))
+        openQuestions = listOf("q2")
+        poll.saw(running, openQuestions.isNotEmpty())
+
+        // When the thread finishes while a question is still shown, trigger a fresh read immediately.
+        val finished = Agent("a", state = "finished", questionPending = false)
+        assertTrue(poll.shouldFetch(finished, openQuestions.isNotEmpty(), nowMs = 32_000L))
+        openQuestions = emptyList()
+        poll.saw(finished, openQuestions.isNotEmpty())
+        assertFalse(poll.shouldFetch(finished, hasQuestions = false, nowMs = 50_000L))
     }
 
     @Test

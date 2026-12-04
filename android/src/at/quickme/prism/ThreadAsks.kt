@@ -178,9 +178,9 @@ fun InlineQuestion(q: Question, asks: ThreadAsks?, modifier: Modifier = Modifier
 fun InlineApproval(a: Approval, asks: ThreadAsks?, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val preview = LocalInspectionMode.current
-    // While resumed on screen, approval notifications stay quiet in the shade.
+    // While resumed on screen, this approval's notification stays quiet in the shade (other approvals still alert).
     if (!preview) LifecycleResumeEffect(a.id) {
-        val leave = Approver.inFront(context)
+        val leave = Approver.inFront(context, setOf(a.id))
         onPauseOrDispose { leave() }
     }
     var decision by remember(a.id) { mutableStateOf(a.decision) }
