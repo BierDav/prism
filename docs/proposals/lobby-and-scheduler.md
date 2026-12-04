@@ -64,17 +64,28 @@ never has to commit its work first, and unfinished work never touches GitHub
    files and the scratch folder are captured; git-ignored build outputs
    (`target/`, `node_modules/`, `.gradle/`) are left out and rebuild on the
    target. The working tree on the source stays untouched.
-3. **Fetch over NetBird.** The target fetches `refs/t3/move/<threadId>`
-   directly from the source host over NetBird. Git object negotiation
-   transfers only objects missing on the target — usually tiny when both hosts
-   are near `origin`'s default branch.
+3. **Fetch over T3's environment link.** The target fetches
+   `refs/t3/move/<threadId>` directly from the source host. The source's T3
+   serves `git-upload-pack` over the authenticated link T3 already keeps
+   between linked environments (over NetBird), so no host-to-host SSH keys are
+   needed (owner decision). Git object negotiation transfers only objects
+   missing on the target — usually tiny when both hosts are near `origin`'s
+   default branch.
+   If the target has no checkout of the repository yet, T3 clones it on
+   demand first (from its remote, or from the source host over the same link
+   for a repository the target can't reach) and creates the T3 project, so any
+   host can take any thread (owner decision).
 4. **Reconstruct worktree and session.** The target creates a T3 worktree on
    the thread's branch at the real `HEAD` (the snapshot commit's parent, so
    unpushed commits stay real commits), overlays the snapshot
    (`git checkout <snap> -- . && git reset`, also removing any tracked files
    deleted in the snapshot), and imports the exported thread metadata and
-   provider session (rewriting the session's `cwd`/worktree path when the
-   target path differs, such as `/Users/…` ↔ `/home/…`).
+   provider session, rewriting the session's `cwd`/worktree path when the
+   target path differs, such as `/Users/…` ↔ `/home/…`. Sessions move
+   **natively for Claude Code, Codex and Antigravity** (owner decision), so
+   those agents resume with their exact context. Other harnesses (opencode)
+   resume from T3's transcript-handoff summary, as cross-model placement moves
+   already do.
 5. **Resume and clean up.** If the thread was interrupted or had queued work,
    T3 resumes it on the target with a continuation prompt stating that it was
    moved to the new host (and interrupted mid-turn, if so) and that any
@@ -124,14 +135,19 @@ Four paths trigger thread placement or moves:
    the Prism apps (Android and macOS, alongside the live top-level thread list
    in `worker/src/threads.rs`). Choosing a host moves there explicitly;
    choosing `auto` asks the scheduler for the best other eligible host.
-2. **Drain a host ("turn off david-mb").** Marks a host as draining from the
-   Prism apps, T3, or `prism host drain` (extending the existing drain
-   mechanism in `worker/src/host.rs`, `DRAIN_FILE`). A draining host stops
+2. **Drain a host ("turn off david-mb").** A per-host **toggle in the Prism
+   apps** (Android and macOS) is the only control (owner decision): no CLI
+   command. The `prism host drain` command and its `prism-host-drain.json`
+   file (`worker/src/host.rs`, `DRAIN_FILE`) are removed; the host reads its
+   drain state from the replica instead, and the binary-downgrade procedure in
+   docs/worker.md uses the toggle (draining also gives back recorded launches,
+   as the old command did). The drain lasts until the owner turns the toggle
+   off; a reboot does not clear it. A draining host stops
    accepting new threads immediately (advertised in `/health`), moves idle
    threads off right away, and moves running threads as soon as their current
    turn ends (or after the 1-minute interrupt cap when forced). Pinned threads
    with no other compatible host are reported explicitly rather than dropped.
-   New threads avoid the host until it is back (or undrained).
+   New threads avoid the host until the toggle is turned off.
 3. **Auto placement at start.** Machine `"auto"` is the default in T3's
    new-thread selector (matching `AUTO_CHOICE` in `worker/src/magic.rs` and
    `worker/src/agents.rs`). T3 asks Prism's scheduler for the target host
@@ -267,7 +283,9 @@ policy; the T3 fork adds only what must live inside T3:
    clean rollback on failure, and OS/host pin recording.
 2. **Move UI and control API.** "Move to… (host / auto)" in the thread menu
    (showing pin reasons on disabled hosts), plus an MCP/RPC endpoint so Prism
-   (leader, CLI, Android, macOS) can trigger moves and inspect progress.
+   (leader, Android, macOS) can trigger moves and inspect progress.
+   `git-upload-pack` over the environment link, and clone-on-demand of a
+   missing repository with automatic T3 project creation.
 3. **Machine `"auto"` and project `"auto"` defaults.** New-thread dialog
    defaults to both, calling Prism (local `prism host` or the existing
    T3 ⇄ Prism channel in `docs/placement.md`, `worker/src/placement_stream.rs`)
@@ -326,12 +344,14 @@ Each slice ships and is verified on its own.
      intact on the source if the target fails mid-fetch, and disables Linux
      targets with a reason after running `xcodebuild`.
 4. **Host drain ("turn off david-mb").**
-   - *Prism:* extend `prism host drain` (`worker/src/host.rs`) and `/health`
-     drain state so the leader stops placing new threads on a draining host,
-     evacuates idle and finishing threads onto eligible hosts (with optional
-     force mode that drops an oversized scratch folder after telling the
-     thread), reports pinned threads that cannot move, and exposes drain
-     control/status in the Prism apps and CLI.
+   - *Prism:* a replicated per-host drain flag set by a toggle in the Android
+     and macOS apps (no CLI; `prism host drain` and `prism-host-drain.json` are
+     removed and docs/worker.md's downgrade procedure switches to the toggle).
+     `/health` reports it; the leader stops placing new threads on a draining
+     host, evacuates idle and finishing threads onto eligible hosts (with
+     optional force mode that drops an oversized scratch folder after telling
+     the thread), and reports pinned threads that cannot move. The drain lasts
+     until the toggle is turned off, across reboots.
    - *T3 fork:* none beyond slice 3's move RPC.
    - *Verification:* draining `david-mb` with two movable threads (one idle,
      one mid-turn) and one Xcode-pinned thread moves both movable threads off
@@ -374,36 +394,25 @@ Each slice ships and is verified on its own.
      thread moves between turns to an idle host, a light thread stays put, no
      running turn is interrupted, and no thread moves twice within an hour.
 
+## Decided (2026-12-04)
+
+- **Git transport:** `git-upload-pack` over T3's authenticated environment
+  link, not SSH.
+- **Sessions:** native moves for Claude Code, Codex and Antigravity; others
+  resume from T3's transcript-handoff summary.
+- **Missing checkout:** clone on demand and create the T3 project.
+- **Drain:** only a toggle in the Prism apps; `prism host drain` is removed;
+  the drain lasts until turned off.
+
 ## Open questions
 
-1. **Git fetch transport between hosts over NetBird.** T3 already authenticates
-   linked environments over NetBird (`t3_environment_links`). Serving
-   `git-upload-pack` over that authenticated HTTP link avoids managing
-   host-to-host SSH keys; alternatively SSH over NetBird needs no HTTP git
-   plumbing in T3 if fleet already distributes SSH keys across dev hosts.
-   Which transport should the T3 fork use?
-2. **Native session import across all harnesses.** Claude Code
-   (`~/.claude/projects/<encoded-cwd>/`), Codex, Antigravity and opencode store
-   sessions differently, and macOS (`/Users/…`) vs Linux (`/home/…`) paths
-   always differ. Should slice 3 rewrite native sessions for Claude Code and
-   Codex first and fall back to T3's transcript-handoff summary (as
-   cross-model placement moves already do) for other harnesses?
-3. **Target host missing a repository checkout.** When a move, drain or `auto`
-   placement chooses a host that does not yet have a T3 project for that
-   normalized remote URL, should T3 clone it on demand (from the remote or the
-   source host over NetBird) and create the project automatically, or treat
-   "repository already present on host" as a hard constraint in early slices?
-4. **Reconciling `prism host drain` with rollback drain.** `prism host drain`
-   (`worker/src/host.rs`, `prism-host-drain.json`) already drains recorded
-   launches before a binary downgrade. Should the same command and file grow
-   thread evacuation (and should drain clear automatically on host reboot or
-   require an explicit `undrain`)?
-5. **Candidate count for `decide.quickme.at` auto project.** `JevClient.kt`
+1. **Candidate count for `decide.quickme.at` auto project.** `JevClient.kt`
    uses System One `choice` questions with option descriptions. Once the fleet
    has dozens of repositories plus routing examples and corrections, will every
-   repo fit in one `/v1/systemone` call within target latency, or should Prism
-   pre-filter candidates locally before calling `decide.quickme.at`?
-6. **Overriding a false-positive OS pin.** Heuristic detection of OS-specific
+   repo fit in one `/v1/systemone` call within target latency? Proposed: Prism
+   pre-filters locally to the top few repositories by similarity to their
+   routing examples, and asks `decide.quickme.at` to choose among those.
+2. **Overriding a false-positive OS pin.** Heuristic detection of OS-specific
    commands (`xcodebuild`, `simctl`, `osascript`) can pin a thread that only
-   ran a quick check. Should "Move to…" allow an explicit *"Unpin and move
-   anyway"* confirmation rather than a hard block?
+   ran a quick check. Proposed: "Move to…" offers an explicit *"Unpin and move
+   anyway"* confirmation rather than a hard block.
