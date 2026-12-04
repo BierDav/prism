@@ -634,6 +634,38 @@ data class CallRequest(
     @SerialName("requested_at") val requestedAt: Long = 0,
 )
 
+/**
+ * A message an agent asked to send as the owner with the Prism SDK
+ * (`prism.messages.send`, docs/prism-sdk.md): once the owner approved it, the
+ * phone sends it over Matrix and reports how it went.
+ */
+@Serializable
+data class OutboundMessage(
+    val id: String,
+    /** `matrix`. */
+    val network: String = "matrix",
+    /** A room's or contact's name, or a room ID, as the owner would say it. */
+    val to: String = "",
+    val text: String = "",
+    /** `awaiting_approval`, `approved`, `declined`, `expired`, `sending`, `sent` or `failed`. */
+    val state: String = "",
+    val threadId: String = "",
+    /** The dev host whose agent asked. */
+    val machine: String = "",
+    val createdAt: Long = 0,
+    val updatedAt: Long = 0,
+    val decidedBy: String = "",
+    val room: String = "",
+    val eventId: String = "",
+    val error: String = "",
+)
+
+@Serializable
+internal data class OutboundMessageList(val messages: List<OutboundMessage> = emptyList())
+
+@Serializable
+internal data class OutboundMessageAnswer(val message: OutboundMessage)
+
 @Serializable
 internal data class CallRequestList(
     val requests: List<CallRequest> = emptyList(),

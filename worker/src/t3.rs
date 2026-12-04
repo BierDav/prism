@@ -1075,7 +1075,8 @@ impl T3Hub {
             "/prism\n\nPrism, the owner's alert and operations app, started you. \
              Follow the `prism` skill; its \"{task}\" section covers this task. \
              Without the skill: end every turn with a short, self-contained summary, which Prism shows the owner, \
-             and ask the owner with your ask-user-question tool when a decision is theirs.\n\n"
+             and ask the owner with your ask-user-question tool when a decision is theirs.\n{}\n\n",
+            crate::agent_status::SDK_PROMPT_NOTE
         );
         s += &format!("Task: {task}\nTarget: {}\n", self.target_line(t));
         if !t.machine.description.is_empty() {

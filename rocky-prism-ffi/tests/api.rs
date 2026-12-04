@@ -1004,3 +1004,144 @@ async fn subscriptions_are_saved_changed_tested_and_deleted() {
     .await;
     assert_eq!(status, 404);
 }
+
+/// What a thread publishes with the Prism SDK reaches the phone: its status
+/// surface on the agent's activity, and the messages the owner approved,
+/// which the phone claims, sends and reports back.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let attach_w = rocky_tcp::Options::new(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .websocket()
+        .start()
+        .await
+        .expect("worker attachment");
+    let worker = Arc::new(
+        PrismClient::open_or_create(
+            dir.path().join("w").display().to_string(),
+            Some(Network::Borrowed(attach_w.transport())),
+        )
+        .await
+        .expect("worker"),
+    );
+    let phone_inv = worker
+        .invite(Some("david-pixel"))
+        .await
+        .expect("invite phone");
+    let t = now();
+    worker
+        .save_agent(&agent("t-status", 0, "running"))
+        .await
+        .expect("agent");
+    let surface = json!({
+        "surfaceId": "status",
+        "catalogId": "https://prism.quickme.at/a2ui/catalog/v1",
+        "components": [{"id": "root", "component": "Progress", "value": 0.5, "label": "Halfway"}],
+        "dataModel": {}
+    });
+    worker
+        .set_agent_status(&rocky_prism::AgentStatusRow {
+            thread_id: "t-status".into(),
+            machine: "david-mm".into(),
+            surface_json: surface.to_string(),
+            updated_at: t,
+        })
+        .await
+        .expect("status");
+    for (id, approve) in [("m-yes", true), ("m-no", false)] {
+        worker
+            .create_outbound_message(&rocky_prism::OutboundMessageRow {
+                message_id: id.into(),
+                machine: "david-mm".into(),
+                thread_id: "t-status".into(),
+                network: "matrix".into(),
+                recipient: "Papa".into(),
+                text: "Landing at 18:40".into(),
+                approval_id: format!("message:{id}"),
+                created_at: t,
+                updated_at: t,
+                expires_at: t + 3600,
+                ..Default::default()
+            })
+            .await
+            .expect("message");
+        worker
+            .decide_outbound_message(id, approve, "david-pixel", t)
+            .await
+            .expect("decide");
+    }
+
+    let on_phone = open_provisioned_replica(
+        dir.path().join("phone").display().to_string(),
+        phone_inv,
+        Vec::new(),
+    )
+    .await
+    .expect("open provisioned");
+    let phone = &on_phone;
+
+    let activity = eventually(phone, "/v1/agents/t-status/activity", |b| {
+        b["statusSurface"].is_object()
+    })
+    .await;
+    assert_eq!(activity["statusSurface"], surface);
+    // Without a status, the field is left out.
+    worker
+        .save_agent(&agent("t-plain", 0, "running"))
+        .await
+        .expect("agent");
+    let plain = eventually(phone, "/v1/agents/t-plain/activity", |_| true).await;
+    assert!(plain.get("statusSurface").is_none(), "{plain}");
+
+    // Only the approved message is the phone's to send.
+    let ready = eventually(phone, "/v1/outbound-messages/deliverable", |b| {
+        b["messages"].as_array().is_some_and(|m| !m.is_empty())
+    })
+    .await;
+    let ids: Vec<&str> = ready["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["m-yes"]);
+    assert_eq!(ready["messages"][0]["to"], "Papa");
+
+    let (s, b) = call(phone, "POST", "/v1/outbound-messages/m-yes/claim", None).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["message"]["state"], "sending");
+    // Claimed once only; a declined message can't be claimed at all.
+    let (s, _) = call(phone, "POST", "/v1/outbound-messages/m-yes/claim", None).await;
+    assert_eq!(s, 409);
+    let (s, _) = call(phone, "POST", "/v1/outbound-messages/m-no/claim", None).await;
+    assert_eq!(s, 409);
+    let (_, none) = call(phone, "GET", "/v1/outbound-messages/deliverable", None).await;
+    assert_eq!(none["messages"], json!([]));
+
+    let (s, b) = call(
+        phone,
+        "POST",
+        "/v1/outbound-messages/m-yes/done",
+        Some(json!({"room": "Papa (!r:example.org)", "eventId": "$e1"})),
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["message"]["state"], "sent");
+    assert_eq!(b["message"]["eventId"], "$e1");
+
+    // The worker sees how it went once the phone's write syncs back.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let m = worker
+            .get_outbound_message("m-yes")
+            .await
+            .expect("read")
+            .expect("message");
+        if m.state == "sent" {
+            assert_eq!(m.delivered_by, "david-pixel");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the outcome never synced: {m:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}

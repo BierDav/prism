@@ -40,6 +40,8 @@ object PrismPush {
         "subscriptions", "subscription_state", "subscription_events", "publications", "running_threads",
         // Garden's Spaces, their threads and micro-apps, and the automations.
         "spaces", "space_threads", "micro_apps", "micro_app_spaces", "automations",
+        // What T3 threads publish with the Prism SDK: their status, and messages to send as the owner.
+        "agent_status", "outbound_messages",
     )
 
     const val CHANNEL_CRITICAL = "alerts-critical"
@@ -152,6 +154,7 @@ object PrismPush {
                     if (PrismApi.wanted(c)) {
                         Approver.load(c)
                         syncQuestions(c)
+                        at.quickme.prism.assistant.OutboundMessages.deliver(c)
                     }
                 }
             }
@@ -168,6 +171,7 @@ object PrismPush {
                 if ("questions" in tables) syncQuestions(c)
                 if ("settings" in tables) Updater.checkSoon(c) // published settings, maybe this phone's
                 if ("call_requests" in tables) Calls.handleDialRequests(c)
+                if ("outbound_messages" in tables) at.quickme.prism.assistant.OutboundMessages.deliver(c)
                 if ("agents" in tables) {
                     Waiter.onAgents(c)
                     at.quickme.prism.watch.PhoneHub.agentsChanged(c)

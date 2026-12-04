@@ -694,7 +694,7 @@ pub async fn process_approval_answer(
         return Err("This approval changed or expired. Refresh it before answering.".into());
     }
     if !stored.options.iter().any(|o| o.decision == decision) {
-        return Err("T3 did not offer this decision.".into());
+        return Err("This decision was not offered.".into());
     }
     // As in Go: an accept needs the answering device's signature over the
     // exact approval. A device without a configured key cannot accept.
@@ -709,6 +709,21 @@ pub async fn process_approval_answer(
         {
             return Err("The approval signature is invalid.".into());
         }
+    }
+    // An agent's outbound message (crate::agent_status): no T3 to answer.
+    if stored_row
+        .approval_id
+        .starts_with(crate::agent_status::MESSAGE_APPROVAL_PREFIX)
+    {
+        return crate::agent_status::answer_message_approval(
+            client,
+            pusher,
+            &stored_row,
+            &decision,
+            &req.requested_by,
+            now,
+        )
+        .await;
     }
     let Some(session) = sessions
         .iter()

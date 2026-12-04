@@ -484,6 +484,35 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
         )
     }
 
+    /** Messages agents asked to send as the owner that the owner approved, for this phone to send (oldest first). */
+    @Throws(Exception::class)
+    suspend fun deliverableMessages(): List<OutboundMessage> =
+        decode(send("GET", "/v1/outbound-messages/deliverable"), OutboundMessageList.serializer()).messages
+
+    /** Takes an approved message to send it; refused (409) when it isn't approved any more or another device took it. */
+    @Throws(Exception::class)
+    suspend fun claimMessage(id: String): OutboundMessage =
+        decode(send("POST", "/v1/outbound-messages/${T3Links.encode(id)}/claim", buildJsonObject {}), OutboundMessageAnswer.serializer()).message
+
+    /** How sending a claimed message went: the [room] and [eventId] it went to, or why it failed ([error]). */
+    @Throws(Exception::class)
+    suspend fun finishMessage(id: String, room: String = "", eventId: String = "", error: String? = null): OutboundMessage =
+        decode(
+            send(
+                "POST",
+                "/v1/outbound-messages/${T3Links.encode(id)}/done",
+                buildJsonObject {
+                    if (error != null) {
+                        put("error", error)
+                    } else {
+                        put("room", room)
+                        put("eventId", eventId)
+                    }
+                },
+            ),
+            OutboundMessageAnswer.serializer(),
+        ).message
+
     /** Pending outgoing call requests from a Mac. */
     @Throws(Exception::class)
     suspend fun pendingCallRequests(): List<CallRequest> =

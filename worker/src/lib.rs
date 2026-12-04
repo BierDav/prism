@@ -4,6 +4,7 @@
 
 pub mod activate;
 pub mod admin;
+pub mod agent_status;
 pub mod agents;
 pub mod android;
 pub mod android_settings;

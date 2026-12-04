@@ -16,11 +16,13 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// added `running_threads`, the top-level T3 threads running on every host,
 /// and `project_icons`, their projects' favicons
 /// (rocky-prism/src/running_threads.rs). Version 13 adds `space_threads`,
-/// which T3 thread belongs to which Space. All are
+/// which T3 thread belongs to which Space. Version 14 adds `agent_status`
+/// and `outbound_messages`, what T3 threads publish through the Prism SDK
+/// (rocky-prism/src/agent_status.rs). All are
 /// additive changes, which the first issuer opening with them publishes as a
 /// `continue` seal and every other replica follows (docs/worker.md,
 /// "Schema changes").
-pub const SCHEMA_VERSION: u32 = 13;
+pub const SCHEMA_VERSION: u32 = 14;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -1072,6 +1074,70 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                         .default(false),
                 )
                 .column(Column::new("updated_at", Affinity::Integer).required()),
+        )
+        .table(
+            // A T3 thread's own status, an A2UI surface it publishes with the
+            // Prism SDK (rocky-prism/src/agent_status.rs): one row per thread,
+            // replaced on every change.
+            Table::replayed("agent_status")
+                .column(Column::new("thread_id", Affinity::Text).required())
+                .column(
+                    Column::new("machine", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("surface_json", Affinity::Text).required())
+                .column(Column::new("updated_at", Affinity::Integer).required()),
+        )
+        .table(
+            // A message an agent asks to send as the owner, which waits for
+            // the owner's approval and is sent by the phone
+            // (rocky-prism/src/agent_status.rs).
+            Table::replayed("outbound_messages")
+                .column(Column::new("message_id", Affinity::Text).required())
+                .column(
+                    Column::new("machine", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("thread_id", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("network", Affinity::Text).required())
+                .column(Column::new("recipient", Affinity::Text).required())
+                .column(Column::new("text", Affinity::Text).required())
+                .column(Column::new("state", Affinity::Text).required())
+                .column(
+                    Column::new("approval_id", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("decided_by", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(
+                    Column::new("delivered_by", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("room", Affinity::Text).required().default(""))
+                .column(
+                    Column::new("event_id", Affinity::Text)
+                        .required()
+                        .default(""),
+                )
+                .column(Column::new("error", Affinity::Text).required().default(""))
+                .column(Column::new("created_at", Affinity::Integer).required())
+                .column(Column::new("updated_at", Affinity::Integer).required())
+                .column(
+                    Column::new("expires_at", Affinity::Integer)
+                        .required()
+                        .default(0),
+                ),
         )
         .build()
         .map_err(|err| PrismError::Storage(err.to_string()))

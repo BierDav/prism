@@ -80,9 +80,12 @@ primitives:
   - id: prism-sdk
     group: runtime
     name: Prism SDK (@prism/sdk)
-    summary: Scripting-first TypeScript SDK on Bun with credential proxy fetch, on-demand docs discovery, and shared memory.
+    summary: Scripting-first TypeScript SDK on Bun with credential proxy fetch, on-demand docs discovery, shared memory, a thread's status surface, and owner-approved messages.
     code:
       - sdk/
+      - worker/src/agent_status.rs
+      - rocky-prism/src/agent_status.rs
+      - android/src/at/quickme/prism/assistant/OutboundMessages.kt
     docs:
       - docs/prism-sdk.md
       - docs/proposals/agent-platform.md
