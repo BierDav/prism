@@ -182,8 +182,8 @@ object ThreadStatus {
      */
     val DISPLAY_ONLY = setOf("Text", "Icon", "Row", "Column", "List", "Card", "Divider") + PrismCatalog.status.map { it.name }
 
-    /** At most this many components: a status, not a page. */
-    const val MAX_COMPONENTS = 60
+    /** At most this many components: a status, not a page (matches the worker's MAX_STATUS_COMPONENTS). */
+    const val MAX_COMPONENTS = 100
 
     /**
      * The thread's status surface ([raw], AgentActivity.statusSurface) as the

@@ -6,7 +6,9 @@
 
 package at.quickme.prism
 
-import at.quickme.prism.assistant.a2ui.statusText
+import at.quickme.prism.assistant.a2ui.BodyText
+import at.quickme.prism.assistant.a2ui.TextUi
+import at.quickme.prism.assistant.a2ui.catalogComponents
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.PrismCatalog
 import at.quickme.prism.assistant.core.ThreadLines
@@ -18,6 +20,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -160,10 +164,36 @@ class ThreadLinesTest {
     }
 
     @Test
-    fun statusTextHasNoClickableLinks() {
-        val text = statusText("See [the failing run](https://ci.example/run/9) and https://ci.example/logs.")
+    fun statusSurfaceAllowsUpToMaxComponents() {
+        assertEquals(100, ThreadStatus.MAX_COMPONENTS)
+        fun sized(count: Int): JsonObject {
+            val children = (1 until count).map { "\"t$it\"" }.joinToString(",")
+            val leaves = (1 until count).joinToString(",") { """{"id":"t$it","component":"Text","text":"line $it"}""" }
+            return surface("""[{"id":"root","component":"Column","children":[$children]},$leaves]""")
+        }
+        assertNotNull(ThreadStatus.surface(sized(ThreadStatus.MAX_COMPONENTS), "s"))
+        assertNull(ThreadStatus.surface(sized(ThreadStatus.MAX_COMPONENTS + 1), "s"))
+    }
 
-        assertEquals("See the failing run and https://ci.example/logs.", text.text)
-        assertTrue(text.getLinkAnnotations(0, text.length).isEmpty())
+    @Test
+    fun displayOnlyCatalogMatchesConstantAndRendersPlainBody() {
+        val displayComponents = catalogComponents(displayOnly = true)
+        assertEquals(ThreadStatus.DISPLAY_ONLY, displayComponents.map { it.name }.toSet())
+        assertFalse("Image" in displayComponents.map { it.name })
+        assertFalse("Button" in displayComponents.map { it.name })
+        assertFalse("Tabs" in displayComponents.map { it.name })
+        assertFalse("TextField" in displayComponents.map { it.name })
+
+        val sample = "See [the failing run](https://ci.example/run/9) and https://ci.example/logs."
+        val statusText = displayComponents.filterIsInstance<TextUi>().single()
+        assertTrue(statusText.displayOnly)
+        val rendered = assertIs<BodyText.Plain>(statusText.body(sample))
+        assertEquals("See the failing run and https://ci.example/logs.", rendered.text.text)
+        assertTrue(rendered.text.getLinkAnnotations(0, rendered.text.length).isEmpty())
+        assertTrue(rendered.text.getStringAnnotations(0, rendered.text.length).isEmpty())
+
+        val chatText = catalogComponents(displayOnly = false).filterIsInstance<TextUi>().single()
+        assertFalse(chatText.displayOnly)
+        assertEquals(BodyText.Markdown(sample), chatText.body(sample))
     }
 }
