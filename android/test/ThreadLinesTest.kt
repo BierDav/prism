@@ -6,6 +6,7 @@
 
 package at.quickme.prism
 
+import at.quickme.prism.assistant.a2ui.statusText
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.PrismCatalog
 import at.quickme.prism.assistant.core.ThreadLines
@@ -144,7 +145,9 @@ class ThreadLinesTest {
                 "s",
             ),
         )
-        // Anything that acts, loads or asks: the fallback instead.
+        // Components that act, fetch or accept input fall back.
+        assertNull(ThreadStatus.surface(surface("""[{"id":"root","component":"Icon","name":"https://example.com/icon.svg"}]"""), "s"))
+        assertNull(ThreadStatus.surface(surface("""[{"id":"root","component":"Icon","name":"check","url":"https://example.com/icon.svg"}]"""), "s"))
         assertNull(ThreadStatus.surface(surface("""[{"id":"root","component":"Button","child":"l","action":{"event":{"name":"run"}}},{"id":"l","component":"Text","text":"Run"}]"""), "s"))
         assertNull(ThreadStatus.surface(surface("""[{"id":"root","component":"Setting","name":"Wi-Fi","on":true}]"""), "s"))
         assertNull(ThreadStatus.surface(surface("""[{"id":"root","component":"Image","url":"https://example.com/x.png"}]"""), "s"))
@@ -154,5 +157,13 @@ class ThreadLinesTest {
         assertNull(ThreadStatus.surface(surface("""[{"id":"root","component":"Text","text":"x"}]""", catalog = "https://example.com/c"), "s"))
         assertNull(ThreadStatus.surface(Json.parseToJsonElement("""{"components":"nope"}""") as JsonObject, "s"))
         assertNull(ThreadStatus.surface(surface("[]"), "s"))
+    }
+
+    @Test
+    fun statusTextHasNoClickableLinks() {
+        val text = statusText("See [the failing run](https://ci.example/run/9) and https://ci.example/logs.")
+
+        assertEquals("See the failing run and https://ci.example/logs.", text.text)
+        assertTrue(text.getLinkAnnotations(0, text.length).isEmpty())
     }
 }

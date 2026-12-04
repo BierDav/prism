@@ -120,6 +120,7 @@ import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -127,6 +128,7 @@ import androidx.compose.ui.unit.dp
 import at.quickme.prism.assistant.MarkdownText
 import at.quickme.prism.assistant.core.A2ui
 import at.quickme.prism.assistant.core.Card
+import at.quickme.prism.assistant.core.Markdown
 import at.quickme.prism.assistant.core.PrismCatalog
 import at.quickme.prism.assistant.core.Transcript
 import androidx.compose.runtime.collectAsState
@@ -151,17 +153,22 @@ import androidx.a2ui.compose.ui.catalog.A2uiBasicCatalogV1.TextField as TextFiel
 import androidx.a2ui.model.catalog.A2uiFunctionCollection
 
 /** Prism's catalog for the renderer: the basic components and the cards ([context] formats dates and numbers). */
-fun prismCatalog(context: Context): A2uiCatalog {
+fun prismCatalog(context: Context, displayOnly: Boolean): A2uiCatalog {
     val basic = A2uiBasicCatalogV1(
-        text = TextUi, image = ImageUi, icon = IconUi, video = VideoUi, audioPlayer = AudioUi,
+        text = TextUi(displayOnly = false), image = ImageUi, icon = IconUi, video = VideoUi, audioPlayer = AudioUi,
         row = RowUi, column = ColumnUi, list = ListUi, card = CardUi, tabs = TabsUi, modal = ModalUi,
         divider = DividerUi, button = ButtonUi, textField = TextFieldUi, checkBox = CheckBoxUi,
         choicePicker = ChoicePickerUi, slider = SliderUi, dateTimeInput = DateTimeUi,
         functions = A2uiBasicCatalogV1.Functions(context),
     )
+    val components = if (displayOnly) {
+        listOf(TextUi(displayOnly = true), IconUi, RowUi, ColumnUi, ListUi, CardUi, DividerUi) + statusComponents
+    } else {
+        basic.components + statusComponents + PrismCatalog.cards.map(::CardComponent) + ToolResultComponent
+    }
     return A2uiCatalog(
         catalogId = PrismCatalog.ID,
-        components = basic.components + statusComponents + PrismCatalog.cards.map(::CardComponent) + ToolResultComponent,
+        components = components,
         // Only functions that compute: openUrl would make the phone act from a surface the model wrote.
         functions = A2uiFunctionCollection(basic.toA2uiCatalog().functions.filter { it.definition.name in PrismCatalog.FUNCTIONS }),
     )
@@ -394,7 +401,10 @@ private object DividerUi : DividerSpec {
 
 // --- Content ---
 
-private object TextUi : TextSpec {
+/** Status text carries no link annotations or inline content. */
+internal fun statusText(text: String): AnnotatedString = AnnotatedString(Markdown.plain(text))
+
+private class TextUi(private val displayOnly: Boolean) : TextSpec {
     @Composable
     override fun A2uiComponentScope.TypedContent(text: String, variant: TextSpec.Variant, accessibility: AccessibilityAttributes?, modifier: Modifier) {
         val t = MaterialTheme.typography
@@ -405,7 +415,10 @@ private object TextUi : TextSpec {
             return
         }
         when (variant) {
-            TextSpec.Variant.Body -> MarkdownText(text, modifier.a11y(accessibility))
+            TextSpec.Variant.Body -> if (displayOnly) {
+                val plain = remember(text) { statusText(text) }
+                Text(plain, modifier.a11y(accessibility), style = t.bodyLarge, color = colors.onSurface)
+            } else MarkdownText(text, modifier.a11y(accessibility))
             TextSpec.Variant.Caption -> Text(text, modifier.a11y(accessibility), style = t.bodySmall, color = colors.onSurfaceVariant)
             else -> Text(
                 text, modifier.a11y(accessibility), color = colors.onSurface,

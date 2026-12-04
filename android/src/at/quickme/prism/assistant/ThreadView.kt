@@ -31,7 +31,6 @@ import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,7 +45,6 @@ import androidx.compose.ui.unit.dp
 import at.quickme.prism.InlineApproval
 import at.quickme.prism.InlineQuestion
 import at.quickme.prism.assistant.a2ui.A2uiSurface
-import at.quickme.prism.assistant.a2ui.LocalCardsAct
 import at.quickme.prism.assistant.a2ui.rememberSurfaceHost
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.ThreadLines
@@ -169,11 +167,8 @@ internal fun ThreadStatusView(agent: FollowedAgent, modifier: Modifier = Modifie
     ) {
         if (surface != null) {
             val entries = remember(surface) { listOf(Entry.Ui("t3-status", STATUS_TOOL, surface)) }
-            // A renderer of its own, without a handler: nothing on it acts.
-            val host = rememberSurfaceHost(entries, onAction = null)
-            CompositionLocalProvider(LocalCardsAct provides false) {
-                A2uiSurface(host, surface.surfaceId)
-            }
+            val host = rememberSurfaceHost(entries, onAction = null, displayOnly = true)
+            A2uiSurface(host, surface.surfaceId)
         } else {
             ThreadFallback(ThreadStatus.fallback(agent.activity, agent.title))
         }
