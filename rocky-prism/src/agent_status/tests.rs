@@ -414,7 +414,7 @@ async fn duplicate_message_id_rows_transition_cleanly() {
     // Simulate two pods inserting the same (machine, requestId) -> message_id
     // concurrently before replication converges.
     c.db.write(async move |tx| {
-        for _ in 0..2 {
+        for ts in [T0, T0 + 5] {
             let row_id = tx.next_id("outbound_messages").await?;
             tx.execute(
                 &format!(
@@ -443,8 +443,8 @@ async fn duplicate_message_id_rows_transition_cleanly() {
                     "",
                     "",
                     "",
-                    T0,
-                    T0,
+                    ts,
+                    ts,
                     T0 + MESSAGE_APPROVAL_SECS,
                 ],
             )

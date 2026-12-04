@@ -283,7 +283,17 @@ pub(crate) async fn send_mail(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|rid| format!("mail.sent:{caller}:{}", rocky_prism::sha256_hex(rid)));
-    if let Some(ref key) = dedupe_key {
+    let _in_flight_guard = if let Some(ref key) = dedupe_key {
+        let guard = match InFlightMailGuard::acquire(key) {
+            Some(g) => g,
+            None => {
+                return error(
+                    StatusCode::CONFLICT,
+                    "A mail send with this requestId is already in progress.",
+                    "in_progress",
+                );
+            }
+        };
         if let Ok(Some(cached)) = state.client.get_setting(key).await
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(&cached)
         {
@@ -318,8 +328,18 @@ pub(crate) async fn send_mail(
             }
         }
         let pending = json!({ "status": "pending", "startedAt": now }).to_string();
-        let _ = state.client.set_setting(key, &pending, now).await;
-    }
+        if let Err(err) = state.client.set_setting(key, &pending, now).await {
+            eprintln!("prism-worker: failed to record pending mail send {key}: {err}");
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Prism's storage is unavailable; try again.",
+                "unavailable",
+            );
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     match crate::subscriptions::mail::send_mail(&accounts, &req, deadline, &tokens).await {
         Ok(sent) => {
@@ -371,6 +391,39 @@ fn map_mail_error(err: String) -> Response {
         error(StatusCode::BAD_REQUEST, err, "invalid")
     } else {
         error(StatusCode::BAD_GATEWAY, err, "unavailable")
+    }
+}
+
+#[cfg(feature = "scripts")]
+struct InFlightMailGuard {
+    key: String,
+}
+
+#[cfg(feature = "scripts")]
+impl InFlightMailGuard {
+    fn set() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+        static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    }
+
+    fn acquire(key: &str) -> Option<Self> {
+        let mut guard = Self::set().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.insert(key.to_owned()) {
+            Some(Self {
+                key: key.to_owned(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(feature = "scripts")]
+impl Drop for InFlightMailGuard {
+    fn drop(&mut self) {
+        let mut guard = Self::set().lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
     }
 }
 

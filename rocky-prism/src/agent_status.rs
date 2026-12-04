@@ -507,7 +507,7 @@ impl PrismClient {
                 "message {message_id} is {live}, so it can't become {to}"
             )));
         }
-        let before = (row.state.clone(), row.updated_at);
+        let before_state = row.state.clone();
         change(&mut row)?;
         row.state = to.to_owned();
         row.updated_at = now;
@@ -519,7 +519,7 @@ impl PrismClient {
                     "UPDATE outbound_messages SET state = ?, room_id = ?, room_name = ?, account = ?,
                      resolved_by = ?, decided_by = ?, delivered_by = ?, claimed_at = ?, txn_id = ?,
                      event_id = ?, error = ?, updated_at = ?
-                     WHERE message_id = ? AND state = ? AND updated_at = ?",
+                     WHERE message_id = ? AND state = ?",
                     params![
                         r.state,
                         r.room_id,
@@ -534,8 +534,7 @@ impl PrismClient {
                         r.error,
                         r.updated_at,
                         r.message_id,
-                        before.0,
-                        before.1
+                        before_state,
                     ],
                 )
                 .await

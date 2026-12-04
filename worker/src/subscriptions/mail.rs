@@ -1367,7 +1367,7 @@ pub async fn send_mail(
 
 async fn smtp_read_reply<S: Stream>(io: &mut BufReader<S>) -> Result<(u16, String), String> {
     let mut last_line;
-    let mut code = 0u16;
+    let mut code;
     loop {
         let mut buf = Vec::new();
         let n = tokio::time::timeout(IO_TIMEOUT, io.read_until(b'\n', &mut buf))
@@ -1384,6 +1384,8 @@ async fn smtp_read_reply<S: Stream>(io: &mut BufReader<S>) -> Result<(u16, Strin
             && let Ok(c) = line[..3].parse::<u16>()
         {
             code = c;
+        } else {
+            return Err(format!("malformed SMTP reply: {line}"));
         }
         last_line = line.clone();
         if line.len() < 4 || line.as_bytes()[3] != b'-' {
