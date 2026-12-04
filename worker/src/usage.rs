@@ -55,7 +55,8 @@ FROM ai_usage.account_limits
 WHERE observed_at > now() - INTERVAL 8 DAY
     AND status = 'ok'
     AND used_percent IS NOT NULL
-    AND window IN ('five_hour', 'seven_day', 'primary_window', 'secondary_window')
+    AND (window IN ('five_hour', 'seven_day', 'primary_window', 'secondary_window')
+        OR startsWith(window, 'model:'))
 GROUP BY account, window
 UNION ALL
 SELECT
@@ -286,7 +287,13 @@ pub fn parse_rows(body: &str) -> UsageByAccount {
         match row.window.as_str() {
             "five_hour" | "primary_window" => account.session = Some(window),
             "seven_day" | "secondary_window" => account.weekly = Some(window),
-            _ => {}
+            other => {
+                if let Some(family) = other.strip_prefix("model:").map(str::trim)
+                    && !family.is_empty()
+                {
+                    account.model_weekly.insert(family.to_lowercase(), window);
+                }
+            }
         }
     }
     out
@@ -360,6 +367,44 @@ mod tests {
         // A started window at 0% resets at a fixed time.
         assert_ne!(usage["agy-david"].weekly.as_ref().unwrap().resets_at, "");
         assert_ne!(usage["agy-natalie"].weekly.as_ref().unwrap().resets_at, "");
+    }
+
+    #[test]
+    fn a_model_familys_own_allowance_limits_that_family() {
+        // agy-david on 2026-12-04: Gemini's own allowance spent, the weekly
+        // window (Claude and GPT) and the session window nearly unused.
+        let body = r#"{"account":"agy-david","window":"five_hour","used":1.7,"reset":1796389800,"observed":1796374621,"provider":"antigravity"}
+{"account":"agy-david","window":"seven_day","used":11.2,"reset":1796914080,"observed":1796374621,"provider":"antigravity"}
+{"account":"agy-david","window":"model:Gemini","used":99.768,"reset":1796713860,"observed":1796374621,"provider":"antigravity"}
+{"account":"claude-alex","window":"seven_day","used":40,"reset":1796914080,"observed":1796374621,"provider":"claude"}
+"#;
+        let usage = parse_rows(body);
+        let david = &usage["agy-david"];
+        assert_eq!(david.model_weekly["gemini"].used_percent, 99.768);
+        let gemini = david.weekly_for("agy-david/gemini-4-neon").unwrap();
+        assert_eq!(gemini.used_percent, 99.768);
+        assert!(rocky_prism::rank::is_spent(gemini));
+        // Claude and GPT keep the account's weekly window.
+        assert_eq!(
+            david
+                .weekly_for("agy-david/claude-opus-5-5")
+                .unwrap()
+                .used_percent,
+            11.2
+        );
+        // Another provider's weekly window limits every model.
+        assert_eq!(
+            usage["claude-alex"]
+                .weekly_for("claude-alex/claude-opus-5-5")
+                .unwrap()
+                .used_percent,
+            40.0
+        );
+        // Without a family window, Antigravity's weekly window says nothing
+        // about Gemini.
+        let mut no_family = david.clone();
+        no_family.model_weekly.clear();
+        assert!(no_family.weekly_for("agy-david/gemini-4-neon").is_none());
     }
 
     #[tokio::test]

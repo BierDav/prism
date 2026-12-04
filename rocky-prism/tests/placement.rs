@@ -207,9 +207,16 @@ fn test_placement_ranking() {
     }
 
     // 2b. the weekly window has no switch point: past 95% it is still
-    // spent, whenever it resets, and only 100% stops.
-    for (weekly, reset, want_david) in [(97.0, 1.0, true), (97.0, 72.0, true), (100.0, 1.0, false)]
-    {
+    // spent, whenever it resets, and only a spent window stops: 100%, or
+    // the sliver Antigravity leaves when it stops serving (99.768% on
+    // 2026-12-04).
+    for (weekly, reset, want_david) in [
+        (97.0, 1.0, true),
+        (97.0, 72.0, true),
+        (99.4, 72.0, true),
+        (99.768, 72.0, false),
+        (100.0, 1.0, false),
+    ] {
         let mut hm = BTreeMap::new();
         hm.insert(
             model_key(&one.instance_id, &one.model),
@@ -682,12 +689,16 @@ fn test_pace_interrupts_before_a_limit_runs_out() {
     // The same pace near a session reset runs into the limit and waits.
     let dec = paced_state((92.0, 20), (20.0, 72 * 60), 10.0, load.clone());
     assert_ne!(dec.state, "over_threshold", "{}", dec.reason);
-    // Weekly: 6% per hour leaves 0.8% for 8 minutes, 0.3% for 3.
-    let dec = paced_state((20.0, 180), (99.2, 72 * 60), 10.0, load.clone());
+    // Weekly: 12% per hour (a 20% share) leaves 1.6% for 8 minutes, 0.8%
+    // for 4.
+    let dec = paced_state((20.0, 180), (98.4, 72 * 60), 20.0, load.clone());
     assert_ne!(dec.state, "over_threshold", "{}", dec.reason);
-    let dec = paced_state((20.0, 180), (99.7, 72 * 60), 10.0, load.clone());
+    let dec = paced_state((20.0, 180), (99.2, 72 * 60), 20.0, load.clone());
     assert_eq!(dec.state, "over_threshold");
     assert!(dec.reason.contains("weekly limit is at"), "{}", dec.reason);
+    // Past the spent threshold the window is out, whatever the pace.
+    let dec = paced_state((20.0, 180), (99.7, 72 * 60), 10.0, load.clone());
+    assert_eq!(dec.state, "exhausted", "{}", dec.reason);
     // Without a known pace only the session switch point applies.
     let dec = paced_state((92.0, 180), (99.2, 72 * 60), 10.0, PlacementLoad::default());
     assert_ne!(dec.state, "over_threshold", "{}", dec.reason);

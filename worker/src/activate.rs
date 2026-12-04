@@ -140,6 +140,7 @@ mod tests {
         let reading = |weekly| AccountUsage {
             session: None,
             weekly: Some(weekly),
+            model_weekly: Default::default(),
             observed_at: at,
             provider: "codex".into(),
             disabled: false,
@@ -284,6 +285,7 @@ mod tests {
                 used_percent: used,
                 resets_at: resets_at.into(),
             }),
+            model_weekly: Default::default(),
             observed_at: at,
             provider: ANTIGRAVITY.into(),
             disabled: false,

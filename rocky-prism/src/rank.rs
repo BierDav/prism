@@ -14,6 +14,16 @@ pub const PLACEMENT_MIN_BURN_SPAN_SECS: i64 = 10 * 60;
 const RECENT_BURN_WINDOW_SECS: i64 = 15 * 60;
 /// A weekly reset further ahead than this is implausible and treated as unknown.
 pub const PLACEMENT_MAX_WEEKLY_RESET_SECS: i64 = 8 * 24 * 60 * 60;
+/// A window at or past this percent is spent. Providers stop serving with a
+/// sliver left: on 2026-12-04 Antigravity refused every Gemini request
+/// ("Individual quota reached") while its weekly bucket read 99.768% for
+/// hours, and placement, waiting for 100%, kept choosing it.
+pub const PLACEMENT_SPENT_PERCENT: f64 = 99.5;
+
+/// Whether a window is spent ([`PLACEMENT_SPENT_PERCENT`]).
+pub fn is_spent(window: &PlacementWindow) -> bool {
+    window.used_percent >= PLACEMENT_SPENT_PERCENT
+}
 
 pub fn vienna_tz() -> Tz {
     chrono_tz::Europe::Vienna
@@ -387,7 +397,7 @@ pub fn decide_entry(
     );
     let really_out = [&decision.session, &decision.weekly]
         .iter()
-        .any(|w| w.as_ref().is_some_and(|w| w.used_percent >= 100.0));
+        .any(|w| w.as_ref().is_some_and(is_spent));
     decision.reason = if decision.reason.is_empty() || decision.state == "exhausted" && !really_out
     {
         note
@@ -442,7 +452,7 @@ fn decide_unlimited(
     base.weekly = weekly.clone();
 
     if let Some(all_win) = &all
-        && all_win.used_percent >= 100.0
+        && is_spent(all_win)
     {
         base.state = "exhausted".into();
         if !all_win.resets_at.is_empty() {
@@ -650,7 +660,7 @@ pub fn placement_waits_for_reset(
         .into_iter()
         .flatten()
     {
-        if w.used_percent < 100.0 {
+        if !is_spent(w) {
             continue;
         }
         match parse_placement_time(&w.resets_at) {

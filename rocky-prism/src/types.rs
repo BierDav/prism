@@ -191,6 +191,15 @@ pub struct AccountUsage {
     pub session: Option<PlacementWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weekly: Option<PlacementWindow>,
+    /// A model family's own allowance, by lowercase family (`gemini` from
+    /// the gateway's `model:Gemini` window): Antigravity meters Gemini apart
+    /// from its weekly window, which counts Claude and GPT only.
+    #[serde(
+        rename = "modelWeekly",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub model_weekly: BTreeMap<String, PlacementWindow>,
     /// When the gateway last read the account's windows (unix seconds).
     #[serde(rename = "observedAt", default)]
     pub observed_at: i64,
@@ -202,6 +211,31 @@ pub struct AccountUsage {
     /// it routes nothing to it, whatever its windows read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
+}
+
+impl AccountUsage {
+    /// The weekly window that limits `model` (`<account>/<model>`): its
+    /// family's own allowance when the account reports one, else the
+    /// account's weekly window, which on Antigravity limits Claude and GPT
+    /// only ([`crate::is_third_party_model`]).
+    pub fn weekly_for(&self, model: &str) -> Option<&PlacementWindow> {
+        let name = model.split_once('/').map_or(model, |(_, name)| name);
+        if let Some(window) = self
+            .model_weekly
+            .iter()
+            .find(|(family, _)| {
+                name.strip_prefix(family.as_str())
+                    .is_some_and(|rest| rest.starts_with('-'))
+            })
+            .map(|(_, window)| window)
+        {
+            return Some(window);
+        }
+        if self.provider == crate::ANTIGRAVITY && !crate::is_third_party_model(model) {
+            return None;
+        }
+        self.weekly.as_ref()
+    }
 }
 
 /// [`AccountUsage`] per gateway account (`claude-alex`, `codex-2`).
