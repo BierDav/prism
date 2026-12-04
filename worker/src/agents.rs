@@ -590,6 +590,7 @@ pub async fn run_agent_messages(
     worker: &str,
     now: i64,
     claim_timeout: i64,
+    event_key: Option<&[u8]>,
 ) -> Result<(), String> {
     let items = client
         .claimable_agent_messages(now - claim_timeout)
@@ -603,7 +604,7 @@ pub async fn run_agent_messages(
         {
             continue;
         }
-        process_agent_message(client, t3, worker, now, &req).await?;
+        process_agent_message(client, t3, worker, now, &req, event_key).await?;
     }
     Ok(())
 }
@@ -615,8 +616,9 @@ pub async fn process_agent_message(
     worker: &str,
     now: i64,
     req: &rocky_prism::AgentMessageRow,
+    event_key: Option<&[u8]>,
 ) -> Result<(), String> {
-    let err_msg = match send_one_message(client, t3, req, now).await {
+    let err_msg = match send_one_message(client, t3, req, now, event_key).await {
         Ok(()) => String::new(),
         Err(e) => e,
     };
@@ -642,6 +644,7 @@ async fn send_one_message(
     t3: &T3Hub,
     req: &rocky_prism::AgentMessageRow,
     now: i64,
+    event_key: Option<&[u8]>,
 ) -> Result<(), String> {
     if req.kind == AGENT_STOP {
         return stop_agent(client, t3, req).await;
@@ -663,9 +666,11 @@ async fn send_one_message(
     );
     let (source, via) = t3.thread_route(&agent.host, &agent.client, &agent.environment_id);
     // Pictures were staged on the thread's T3 ahead of the message
-    // (`agent_attachments.rs`); only their references are in `settings`. A
-    // thread behind another T3's link, or T3 refusing the references (gone
-    // stale, say), gets the text alone with a note that they are missing.
+    // (`agent_attachments.rs`); only their worker-signed references are in
+    // `settings`. Each reference is verified against `agent.thread_id` before
+    // unwrapping its raw T3 attachment ID. Unverified references, a thread
+    // behind another T3's link, or T3 refusing the references (gone stale,
+    // say), sends the text alone with a note that they are missing.
     let attachments = client
         .agent_message_attachments(&req.request_id)
         .await
@@ -673,41 +678,53 @@ async fn send_one_message(
     let mut note = "";
     if !attachments.is_empty() {
         if via.is_empty() {
-            let refs: Vec<Value> = attachments
-                .iter()
-                .map(|a| {
-                    json!({
-                        "type": "image",
-                        "id": a.id,
-                        "name": a.name,
-                        "mimeType": a.mime_type,
-                        "sizeBytes": a.size_bytes,
+            let verified: Option<Vec<Value>> = event_key.and_then(|key| {
+                attachments
+                    .iter()
+                    .map(|a| {
+                        let raw_id =
+                            crate::auth::verify_attachment_ref(key, &agent.thread_id, &a.id)?;
+                        Some(json!({
+                            "type": "image",
+                            "id": raw_id,
+                            "name": a.name,
+                            "mimeType": a.mime_type,
+                            "sizeBytes": a.size_bytes,
+                        }))
                     })
-                })
-                .collect();
-            match t3
-                .call(
-                    source,
-                    "",
-                    "t3_thread_send_attachments",
-                    json!({"threadId": agent.thread_id, "message": text, "attachments": refs}),
-                )
-                .await
-            {
-                Ok(_) => return finish_message(client, agent, now).await,
-                // T3 answered and refused: nothing was sent.
-                Err(err @ crate::t3::T3Error::Tool { .. }) => {
-                    eprintln!(
-                        "prism-worker: T3 refused the pictures for agent {}: {err}",
-                        agent.thread_id
-                    );
-                    note = ATTACHMENTS_MISSING;
+                    .collect()
+            });
+            if let Some(refs) = verified {
+                match t3
+                    .call(
+                        source,
+                        "",
+                        "t3_thread_send_attachments",
+                        json!({"threadId": agent.thread_id, "message": text, "attachments": refs}),
+                    )
+                    .await
+                {
+                    Ok(_) => return finish_message(client, agent, now).await,
+                    // T3 answered and refused: nothing was sent.
+                    Err(err @ crate::t3::T3Error::Tool { .. }) => {
+                        eprintln!(
+                            "prism-worker: T3 refused the pictures for agent {}: {err}",
+                            agent.thread_id
+                        );
+                        note = ATTACHMENTS_MISSING;
+                    }
+                    // Whether it arrived is unknown, and T3 takes no retry key
+                    // for it: the follow-up fails rather than its text go twice.
+                    Err(_) => {
+                        return Err("T3 could not send this to the agent. Try again later.".into());
+                    }
                 }
-                // Whether it arrived is unknown, and T3 takes no retry key
-                // for it: the follow-up fails rather than its text go twice.
-                Err(_) => {
-                    return Err("T3 could not send this to the agent. Try again later.".into());
-                }
+            } else {
+                eprintln!(
+                    "prism-worker: ignoring unverified picture references for agent {}",
+                    agent.thread_id
+                );
+                note = ATTACHMENTS_MISSING;
             }
         } else {
             note = ATTACHMENTS_MISSING;
@@ -2174,7 +2191,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        run_agent_messages(&client, &hub, "w0", now, 300)
+        run_agent_messages(&client, &hub, "w0", now, 300, None)
             .await
             .unwrap();
         let interrupts = t3.interrupts.lock().unwrap().clone();
@@ -2254,21 +2271,24 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let event_key: &[u8] = b"test-event-key-at-least-32-bytes!";
+        let signed_id =
+            crate::auth::sign_attachment_ref(event_key, "t-direct", "pending-7").unwrap();
         let shot = MessageAttachment {
-            id: "pending-7".into(),
+            id: signed_id,
             name: "screen.jpg".into(),
             mime_type: "image/jpeg".into(),
             size_bytes: 10,
         };
-        let send = |request: &'static str, thread: &'static str| {
-            let (client, shot) = (&client, shot.clone());
+        let send = |request: &'static str, thread: &'static str, item: MessageAttachment| {
+            let client = &client;
             async move {
                 client
                     .request_agent_message_with(
                         request,
                         thread,
                         "what is this?",
-                        &[shot],
+                        &[item],
                         "david-pixel",
                         now,
                     )
@@ -2276,7 +2296,7 @@ mod tests {
                     .unwrap();
             }
         };
-        send("m1", "t-direct").await;
+        send("m1", "t-direct", shot.clone()).await;
         assert_eq!(
             client.agent_message_attachments("m1").await.unwrap(),
             vec![shot.clone()]
@@ -2299,7 +2319,7 @@ mod tests {
             client.agent_message_attachments("m1").await.unwrap(),
             vec![shot.clone()]
         );
-        run_agent_messages(&client, &hub, "w0", now, 300)
+        run_agent_messages(&client, &hub, "w0", now, 300, Some(event_key))
             .await
             .unwrap();
         let sends = std::mem::take(&mut *t3.sends.lock().unwrap());
@@ -2319,7 +2339,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        send("m1", "t-direct").await;
+        send("m1", "t-direct", shot.clone()).await;
         assert!(
             client
                 .agent_message_attachments("m1")
@@ -2336,13 +2356,21 @@ mod tests {
                 "Attachment not found.".into(),
             ),
         );
-        send("m2", "t-direct").await;
+        send("m2", "t-direct", shot.clone()).await;
         // Linked through another T3: the references aren't offered to it.
-        send("m3", "t-linked").await;
-        run_agent_messages(&client, &hub, "w0", now, 300)
+        send(
+            "m3",
+            "t-linked",
+            MessageAttachment {
+                id: crate::auth::sign_attachment_ref(event_key, "t-linked", "pending-7").unwrap(),
+                ..shot.clone()
+            },
+        )
+        .await;
+        run_agent_messages(&client, &hub, "w0", now, 300, Some(event_key))
             .await
             .unwrap();
-        let sends = t3.sends.lock().unwrap().clone();
+        let sends = std::mem::take(&mut *t3.sends.lock().unwrap());
         assert_eq!(sends.len(), 2, "{sends:?}");
         for (tool, args) in &sends {
             assert_eq!(tool, "t3_thread_send");
@@ -2356,7 +2384,63 @@ mod tests {
             .collect();
         assert_eq!(linked.len(), 1);
         assert_eq!(linked[0].1["environmentId"], "env-other");
-        for id in ["m1", "m2", "m3"] {
+
+        // Unsigned/forged refs and refs signed for a different agent are
+        // rejected before reaching T3 and fall back to text with the missing note.
+        t3.failing_tools
+            .lock()
+            .unwrap()
+            .remove("t3_thread_send_attachments");
+        send(
+            "m4",
+            "t-direct",
+            MessageAttachment {
+                id: "pending-7".into(),
+                ..shot.clone()
+            },
+        )
+        .await;
+        send(
+            "m5",
+            "t-direct",
+            MessageAttachment {
+                id: crate::auth::sign_attachment_ref(event_key, "t-other", "pending-7").unwrap(),
+                ..shot.clone()
+            },
+        )
+        .await;
+        run_agent_messages(&client, &hub, "w0", now, 300, Some(event_key))
+            .await
+            .unwrap();
+        let sends = std::mem::take(&mut *t3.sends.lock().unwrap());
+        assert_eq!(sends.len(), 2, "{sends:?}");
+        for (tool, args) in &sends {
+            assert_eq!(tool, "t3_thread_send");
+            assert!(
+                args["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("could not be attached"),
+                "{args}"
+            );
+        }
+
+        // Without an event key, refs cannot be verified and fall back too.
+        send("m6", "t-direct", shot.clone()).await;
+        run_agent_messages(&client, &hub, "w0", now, 300, None)
+            .await
+            .unwrap();
+        let sends = std::mem::take(&mut *t3.sends.lock().unwrap());
+        assert_eq!(sends.len(), 1, "{sends:?}");
+        assert_eq!(sends[0].0, "t3_thread_send");
+        assert!(
+            sends[0].1["message"]
+                .as_str()
+                .unwrap()
+                .contains("could not be attached")
+        );
+
+        for id in ["m1", "m2", "m3", "m4", "m5", "m6"] {
             let outcome = client
                 .request_outcome(rocky_prism::RequestTable::AgentMessages, id)
                 .await

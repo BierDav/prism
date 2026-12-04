@@ -306,18 +306,22 @@ class Turns(
                 var ready = message.copy(found = found, screenshot = shot)
                 if (decides != null) {
                     // One at a time, in send order: Level 1 acts (it may call
-                    // or switch a light), and what it decided for the one
-                    // before (a hand-off) counts for this one.
+                    // or switch a light). Once an earlier message in the same
+                    // conversation is already queued to hand off to a T3 thread
+                    // (forThread()), skip decide so a later message neither
+                    // acts locally ahead of the hand-off nor lands after it.
                     previous?.join()
-                    // Level 1 failing hands the message on, as its fallback does.
-                    val verdict = try {
-                        decides(s.conversation, ready)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        null
+                    if (!hasQueuedHandoffBefore(s)) {
+                        // Level 1 failing hands the message on, as its fallback does.
+                        val verdict = try {
+                            decides(s.conversation, ready)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            null
+                        }
+                        ready = ready.copy(level1 = verdict)
                     }
-                    ready = ready.copy(level1 = verdict)
                 }
                 withContext(main) { prepared(s, ready) }
             } finally {
@@ -357,6 +361,15 @@ class Turns(
 
     /** Level 1 answered it: no turn takes it. */
     private fun Sent.local() = message.level1 is LocalRouteResult.Handled
+
+    /** True when an earlier message in [s]'s conversation is already queued to hand off to a T3 thread. */
+    private fun hasQueuedHandoffBefore(s: Sent): Boolean = synchronized(queue) {
+        for (item in queue) {
+            if (item === s) break
+            if (item.conversation == s.conversation && !item.preparing && item.forThread()) return true
+        }
+        false
+    }
 
     /** Level 1 hands it to a T3 thread: it starts a turn of its own rather than steer Koog's. */
     private fun Sent.forThread() = (message.level1 as? LocalRouteResult.Fallback)?.needsAgent == true

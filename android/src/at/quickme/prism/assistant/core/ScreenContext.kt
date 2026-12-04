@@ -66,10 +66,15 @@ object ScreenContext {
         return DEICTIC_WORD.containsMatchIn(request) || DEICTIC_DIES.containsMatchIn(request)
     }
 
+    /** Strips `?query` and `#fragment` from [url] so tokens or search params never leave the phone. */
+    fun stripUrlQueryAndFragment(url: String): String =
+        url.substringBefore('#').substringBefore('?').trim()
+
     /** [u] for the model's context, one line: "Under the overlay the owner has Firefox open, showing https://…" */
     fun describe(u: Under): String = buildString {
         append("Under the overlay the owner has ").append(u.app.ifBlank { u.pkg }).append(" open")
-        if (u.url.isNotEmpty()) append(", showing ").append(u.url)
+        val safeUrl = stripUrlQueryAndFragment(u.url)
+        if (safeUrl.isNotEmpty()) append(", showing ").append(safeUrl)
         if (u.chat.isNotEmpty()) {
             append(", in the chat \"").append(u.chat).append("\"")
             if (u.roomId.isNotEmpty()) append(" (Matrix room ").append(u.roomId).append(")")

@@ -184,6 +184,81 @@ pub fn verify_admin_token(key: &[u8], token: &str) -> bool {
     mac.verify_slice(&sig).is_ok()
 }
 
+/// What a per-device upload token's HMAC covers before the device name.
+const DEVICE_UPLOAD_HMAC_PREFIX: &[u8] = b"prism-device-upload-v1:";
+/// Wire prefix of a per-device upload token (`device:<name>.<hex_sig>`).
+const DEVICE_UPLOAD_TOKEN_PREFIX: &str = "device:";
+
+/// Derives a per-device bearer token (`device:<device>.<sig>`) for staging
+/// agent attachments (`POST /v1/agents/{id}/attachments`) from Prism's event key.
+pub fn device_upload_token(key: &[u8], device: &str) -> Result<String, String> {
+    if key.len() < 32 {
+        return Err("the event key must be at least 32 bytes".into());
+    }
+    if !rocky_prism::is_valid_device_name(device) {
+        return Err(format!("invalid device name {device:?}"));
+    }
+    let mut mac =
+        HmacSha256::new_from_slice(key).map_err(|err| format!("invalid HMAC key: {err}"))?;
+    mac.update(DEVICE_UPLOAD_HMAC_PREFIX);
+    mac.update(device.as_bytes());
+    let sig = hex::encode(mac.finalize().into_bytes());
+    Ok(format!("{DEVICE_UPLOAD_TOKEN_PREFIX}{device}.{sig}"))
+}
+
+/// Verifies a per-device upload bearer token (`device:<device>.<sig>`) and
+/// returns the device name it belongs to.
+pub fn verify_device_upload_token(key: &[u8], token: &str) -> Option<String> {
+    let rest = token.strip_prefix(DEVICE_UPLOAD_TOKEN_PREFIX)?;
+    let (device, sig_hex) = rest.split_once('.')?;
+    if !rocky_prism::is_valid_device_name(device) || key.len() < 32 {
+        return None;
+    }
+    let sig_bytes = hex::decode(sig_hex).ok()?;
+    let mut mac = HmacSha256::new_from_slice(key).ok()?;
+    mac.update(DEVICE_UPLOAD_HMAC_PREFIX);
+    mac.update(device.as_bytes());
+    mac.verify_slice(&sig_bytes).ok()?;
+    Some(device.to_string())
+}
+
+/// Domain separation prefix for worker-signed attachment references.
+const ATTACHMENT_REF_HMAC_PREFIX: &[u8] = b"prism-attachment-v1:";
+
+fn attachment_ref_mac(key: &[u8], agent_id: &str, attachment_id: &str) -> Option<HmacSha256> {
+    if key.len() < 32 || agent_id.is_empty() || attachment_id.is_empty() {
+        return None;
+    }
+    let mut mac = HmacSha256::new_from_slice(key).ok()?;
+    mac.update(ATTACHMENT_REF_HMAC_PREFIX);
+    mac.update(&(agent_id.len() as u64).to_be_bytes());
+    mac.update(agent_id.as_bytes());
+    mac.update(&(attachment_id.len() as u64).to_be_bytes());
+    mac.update(attachment_id.as_bytes());
+    Some(mac)
+}
+
+/// Signs a staged T3 `attachment_id` for a specific `agent_id` (`<id>.<sig>`)
+/// so `send_one_message` only forwards references staged by Prism for that agent.
+pub fn sign_attachment_ref(key: &[u8], agent_id: &str, attachment_id: &str) -> Option<String> {
+    let mac = attachment_ref_mac(key, agent_id, attachment_id)?;
+    let sig = hex::encode(mac.finalize().into_bytes());
+    Some(format!("{attachment_id}.{sig}"))
+}
+
+/// Verifies a worker-signed attachment reference against `agent_id` and returns
+/// the underlying T3 attachment ID.
+pub fn verify_attachment_ref(key: &[u8], agent_id: &str, signed_ref: &str) -> Option<String> {
+    let (attachment_id, sig_hex) = signed_ref.rsplit_once('.')?;
+    if attachment_id.is_empty() || sig_hex.len() != 64 {
+        return None;
+    }
+    let sig_bytes = hex::decode(sig_hex).ok()?;
+    let mac = attachment_ref_mac(key, agent_id, attachment_id)?;
+    mac.verify_slice(&sig_bytes).ok()?;
+    Some(attachment_id.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +358,62 @@ mod tests {
         assert!(automation_token(KEY.as_bytes(), "bad:id").is_err());
         assert!(automation_token(KEY.as_bytes(), "bad.id").is_err());
         assert!(automation_token(b"short", "auto-1").is_err());
+    }
+
+    #[test]
+    fn device_upload_tokens_verify_and_are_isolated_from_other_tokens() {
+        let token = device_upload_token(KEY.as_bytes(), "david-pixel").expect("device token");
+        assert!(token.starts_with("device:david-pixel."));
+        assert_eq!(
+            verify_device_upload_token(KEY.as_bytes(), &token).as_deref(),
+            Some("david-pixel")
+        );
+        assert_eq!(
+            verify_device_upload_token(b"another-key-that-must-not-be-used-xx", &token),
+            None
+        );
+        let forged = token.replace("david-pixel.", "other-phone.");
+        assert_eq!(verify_device_upload_token(KEY.as_bytes(), &forged), None);
+        // Isolated from machine, admin, and automation tokens.
+        assert_eq!(verify_machine_token(KEY.as_bytes(), &token), None);
+        assert!(!verify_admin_token(KEY.as_bytes(), &token));
+        assert_eq!(verify_automation_token(KEY.as_bytes(), &token), None);
+        assert_eq!(
+            verify_device_upload_token(KEY.as_bytes(), MACHINE_TOKEN),
+            None
+        );
+        assert_eq!(
+            verify_device_upload_token(KEY.as_bytes(), ADMIN_TOKEN),
+            None
+        );
+        assert!(device_upload_token(KEY.as_bytes(), "David").is_err());
+        assert!(device_upload_token(b"short", "david-pixel").is_err());
+    }
+
+    #[test]
+    fn signed_attachment_refs_bind_agent_and_attachment_id() {
+        let signed = sign_attachment_ref(KEY.as_bytes(), "t-1", "pending.42").expect("signed");
+        assert_eq!(
+            verify_attachment_ref(KEY.as_bytes(), "t-1", &signed).as_deref(),
+            Some("pending.42")
+        );
+        // Wrong agent, wrong key, unsigned id, or tampered id must fail.
+        assert_eq!(verify_attachment_ref(KEY.as_bytes(), "t-2", &signed), None);
+        assert_eq!(
+            verify_attachment_ref(b"another-key-that-must-not-be-used-xx", "t-1", &signed),
+            None
+        );
+        assert_eq!(
+            verify_attachment_ref(KEY.as_bytes(), "t-1", "pending.42"),
+            None
+        );
+        let tampered = signed.replacen("pending.42", "pending.99", 1);
+        assert_eq!(
+            verify_attachment_ref(KEY.as_bytes(), "t-1", &tampered),
+            None
+        );
+        // Length-delimited inputs prevent concatenation ambiguity ("a" + "bc" != "ab" + "c").
+        let s1 = sign_attachment_ref(KEY.as_bytes(), "a", "bc").unwrap();
+        assert_eq!(verify_attachment_ref(KEY.as_bytes(), "ab", &s1), None);
     }
 }

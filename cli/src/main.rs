@@ -160,11 +160,16 @@ fn dispatch(argv: &[String], env: Env) -> i32 {
             Err(err) => fail(err),
         },
         "token" => {
-            if args.len() != 1 {
-                return fail("usage: prism token <machine>");
-            }
             let key = token::secret("PRISM_EVENT_KEY", env);
-            match token::machine_token(key.as_bytes(), &args[0]) {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let result = match refs.as_slice() {
+                ["--device", device] => token::device_upload_token(key.as_bytes(), device),
+                [machine] if !machine.starts_with('-') => {
+                    token::machine_token(key.as_bytes(), machine)
+                }
+                _ => return fail("usage: prism token [--device <device> | <machine>]"),
+            };
+            match result {
                 Ok(t) => {
                     println!("{t}");
                     0

@@ -1,277 +1,419 @@
-// Which level takes each message of a conversation, through the session's
-// real turn queue (Turns, with Level 1 as its decide step) and routing
-// (assistantRoute), with a stand-in for AssistantSession's levelOne,
-// answeredLocally and runTurn. Until the conversation is handed off to a T3
-// thread, Level 1 (System One) looks at every message first: the opening
-// one, one sent while it still decides, a steer into a running Koog turn
-// (which it then still steers, or answers itself, or holds for a thread),
-// from the overlay, the buds or the watch. A background turn's message
-// isn't its to look at; after a hand-off, none is.
+// The three assistant levels and steering between them (AssistantLevelCoordinator + Turns):
+// tests run directly against the production AssistantLevelCoordinator (not a test stand-in)
+// so any divergence in Level 1 gating, handoff ordering, or pending picture recovery is caught.
 
-import at.quickme.prism.assistant.AssistantRouteSource
-import at.quickme.prism.assistant.Steering
-import at.quickme.prism.assistant.Turns
-import at.quickme.prism.assistant.core.AssistantRoute
+package at.quickme.prism.assistant
+
+import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Event
 import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.core.LocalRouteResult
 import at.quickme.prism.assistant.core.Transcript
-import at.quickme.prism.assistant.core.assistantRoute
 import java.util.concurrent.Executors
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 class AssistantLevelsTest {
-    private val main = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
-    private val scope = CoroutineScope(SupervisorJob() + main)
-
-    private fun <T> onMain(block: () -> T): T = runBlocking { withContext(main) { block() } }
-
-    /** Level 1's verdicts by what was said; anything else goes to Koog. */
-    private fun verdicts(vararg pairs: Pair<String, LocalRouteResult>): (String) -> LocalRouteResult {
-        val map = pairs.toMap()
-        return { text -> map[text] ?: LocalRouteResult.Fallback("other") }
-    }
-
-    private val local = LocalRouteResult.Handled("Done.")
-    private val agent = LocalRouteResult.Fallback("agent", needsAgent = true)
-
-    /**
-     * A conversation as AssistantSession runs it. [levels] records each
-     * level's part, in order: `L1:` (Level 1 looked), `local:` (it answered),
-     * `koog:` (a Koog turn began), `steer:` (drained into the running Koog
-     * turn), `start:` (a new thread) or `thread:` (sent to the thread).
-     */
-    private inner class Session(
-        var transcript: Transcript = Transcript(),
-        private val koog: Boolean = true,
-        private val verdict: (String) -> LocalRouteResult = { LocalRouteResult.Fallback("other") },
-        /** Held while Level 1 decides on this message, until completed. */
-        private val deciding: Map<String, CompletableDeferred<Unit>> = emptyMap(),
-        /** Koog's turn, before it takes what was sent meanwhile. */
-        private val koogTurn: suspend () -> Unit = {},
+    /** Thin test harness wrapping the real [AssistantLevelCoordinator] with fake backends. */
+    private class Harness(
+        private val level1: suspend (String, AssistantRouteSource) -> LocalRouteResult,
+        private val koog: suspend (Turns.Turn, String) -> Unit = { _, _ -> },
+        private val start: suspend (HandoffCard) -> String? = { "agent-${it.requestId}" },
     ) {
-        val levels = ArrayList<String>()
-        var conversation = "c1"
-        private var handingOff: String? = null
-        val turns = Turns(
-            scope, main, { conversation }, {}, ::run,
-            decide = ::levelOne,
-            onLocal = ::answered,
+        private val main = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        private val scope = CoroutineScope(SupervisorJob() + main)
+
+        val log = mutableListOf<String>()
+        val picturesSent = mutableListOf<Pair<String, List<String>>>()
+        val threadMessages = mutableListOf<Triple<String, String, Boolean>>()
+        var conversationId = "c1"
+        var transcript = Transcript()
+        var configured = true
+        var deciding = false
+
+        val coordinator: AssistantLevelCoordinator = AssistantLevelCoordinator(
+            scope = scope,
+            main = main,
+            conversationId = { conversationId },
+            transcript = { transcript },
+            setTranscript = { transcript = it },
+            configured = { configured },
+            applyEvent = { e ->
+                transcript = transcript.after(e)
+                when (e) {
+                    is Event.Answer -> log.add("answer:${e.text}")
+                    is Event.Failed -> log.add("failed:${e.message}")
+                    else -> Unit
+                }
+            },
+            onTurnRunning = {},
+            onDeciding = { deciding = it },
+            onActivity = {},
+            save = {},
+            storeNow = {},
+            localRoute = { text, source, _ ->
+                log.add("L1:$text")
+                level1(text, source)
+            },
+            newHandoff = { request, requestId, title, pendingPictures ->
+                HandoffCard(request, requestId, title = title, pendingPictures = pendingPictures)
+            },
+            startThread = { _, entryId, card ->
+                if (card.agentId.isNotBlank()) return@AssistantLevelCoordinator card.agentId
+                log.add("startThread:${card.requestId}")
+                val id = start(card)
+                if (id != null) {
+                    transcript = transcript.bindThread(entryId, id, card.title)
+                }
+                id
+            },
+            sendToThread = { agentId, text, _, files, _, missingInitialPictures ->
+                log.add("thread:$agentId:$text")
+                threadMessages.add(Triple(agentId, text, missingInitialPictures))
+                if (files.any { it.isImage }) {
+                    picturesSent.add(agentId to files.filter { it.isImage }.map { it.name })
+                }
+            },
+            sendPictures = { agentId, files, requestId ->
+                log.add("pictures:$agentId:$requestId:${files.size}")
+                picturesSent.add(agentId to files.filter { it.isImage }.map { it.name })
+            },
+            runKoog = { turn, screen ->
+                log.add("koog:${turn.message.text}")
+                koog(turn, screen)
+            },
+            onTurnError = { mine, e ->
+                if (conversationId == mine) {
+                    transcript = transcript.after(Event.Failed(e.message ?: "failed"))
+                    log.add("failed:${e.message}")
+                }
+            },
         )
 
-        private fun log(s: String) = synchronized(levels) { levels += s }
+        suspend fun <T> onMain(block: () -> T): T = withContext(main) { block() }
 
-        fun has(s: String) = synchronized(levels) { s in levels }
-
-        private suspend fun levelOne(conversation: String, m: Steering): LocalRouteResult? {
-            if (conversation != this.conversation || transcript.t3Handoff() != null || handingOff == conversation) return null
-            if (m.source == null || m.attachments.isNotEmpty() || m.text.isBlank()) return null
-            log("L1:${m.text}")
-            deciding[m.text]?.await()
-            return verdict(m.text)
+        suspend fun post(
+            text: String,
+            requestId: String = text,
+            attachments: List<AssistAttachment> = emptyList(),
+            screen: SentScreen? = null,
+        ) = onMain {
+            coordinator.turns.post(
+                Steering(text, attachments = attachments, source = AssistantRouteSource.OVERLAY, requestId = requestId, screen = screen),
+            )
         }
 
-        private fun answered(conversation: String, m: Steering) {
-            log("local:${m.text}")
-            transcript = transcript.after(Event.Said(m.text)).after(Event.Answer((m.level1 as LocalRouteResult.Handled).text))
+        suspend fun awaitUntil(predicate: () -> Boolean) = withTimeout(5_000) {
+            while (!onMain { predicate() }) delay(5)
         }
 
-        private suspend fun run(t: Turns.Turn) {
-            val text = t.message.text
-            val route = assistantRoute(transcript, koog, t.message.level1)
-            if (route == AssistantRoute.StartThread) handingOff = t.conversation
-            when (route) {
-                is AssistantRoute.Local -> log("local-turn:$text")
-                AssistantRoute.Koog -> {
-                    log("koog:$text")
-                    transcript = transcript.after(Event.Said(text))
-                    koogTurn()
-                    // Harness.run takes what was sent meanwhile at its rounds.
-                    for (s in t.awaitDrain()) {
-                        log("steer:${s.text}")
-                        transcript = transcript.after(Event.Said(s.text))
+        suspend fun awaitIdle() = awaitUntil { coordinator.turns.idle && !deciding }
+
+        fun close() {
+            scope.cancel()
+            main.close()
+        }
+    }
+
+    private fun withHarness(
+        level1: suspend (String, AssistantRouteSource) -> LocalRouteResult,
+        koog: suspend (Turns.Turn, String) -> Unit = { _, _ -> },
+        start: suspend (HandoffCard) -> String? = { "agent-${it.requestId}" },
+        block: suspend (Harness) -> Unit,
+    ) = runBlocking {
+        val h = Harness(level1, koog, start)
+        try {
+            block(h)
+        } finally {
+            h.close()
+        }
+    }
+
+    private fun sampleImage(name: String, screenshot: Boolean = false) =
+        AssistAttachment(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte()), "image/jpeg", name, screenshot)
+
+    @Test
+    fun aSteerLevel1HandlesRunsImmediatelyWithoutWakingKoog() {
+        val koogGate = CompletableDeferred<Unit>()
+        var koogSawSteer = false
+        withHarness(
+            level1 = { text, _ ->
+                if (text == "turn off the lights") LocalRouteResult.Handled("Lights off.")
+                else LocalRouteResult.Fallback("no_match")
+            },
+            koog = { t, _ ->
+                koogGate.await()
+                koogSawSteer = t.drain().isNotEmpty()
+            },
+        ) { h ->
+            h.post("explain this")
+            h.awaitUntil { h.log == listOf("L1:explain this", "koog:explain this") }
+
+            h.post("turn off the lights")
+            h.awaitUntil { h.log.contains("answer:Lights off.") && !h.deciding }
+            assertEquals(
+                listOf("L1:explain this", "koog:explain this", "L1:turn off the lights", "answer:Lights off."),
+                h.onMain { h.log.toList() },
+            )
+
+            koogGate.complete(Unit)
+            h.awaitIdle()
+            assertFalse(koogSawSteer, "a local-handled steer must not also be drained into Koog")
+        }
+    }
+
+    @Test
+    fun aSteerLevel1PassesToKoogSteersTheRunningTurn() {
+        val koogGate = CompletableDeferred<Unit>()
+        val drained = mutableListOf<String>()
+        withHarness(
+            level1 = { _, _ -> LocalRouteResult.Fallback("no_match") },
+            koog = { t, _ ->
+                koogGate.await()
+                drained.addAll(t.drain().map { it.text })
+            },
+        ) { h ->
+            h.post("check my calendar")
+            h.awaitUntil { h.log.contains("koog:check my calendar") }
+
+            h.post("only for tomorrow")
+            h.awaitUntil { h.log.contains("L1:only for tomorrow") && !h.deciding }
+
+            koogGate.complete(Unit)
+            h.awaitIdle()
+
+            assertEquals(listOf("only for tomorrow"), drained)
+            assertEquals(
+                listOf("L1:check my calendar", "koog:check my calendar", "L1:only for tomorrow"),
+                h.onMain { h.log.toList() },
+            )
+        }
+    }
+
+    @Test
+    fun aSteerLevel1HandsToAThreadWaitsForKoogThenHandsOffAndSkipsLevel1ForLaterMessages() {
+        val koogGate = CompletableDeferred<Unit>()
+        var koogDrained = emptyList<String>()
+        withHarness(
+            level1 = { text, _ ->
+                if (text == "refactor the worker") LocalRouteResult.Fallback("agent", needsAgent = true)
+                else LocalRouteResult.Fallback("no_match")
+            },
+            koog = { t, _ ->
+                koogGate.await()
+                koogDrained = t.drain().map { it.text }
+            },
+        ) { h ->
+            h.post("read this error")
+            h.awaitUntil { h.log.contains("koog:read this error") }
+
+            // Queued to hand off to a T3 thread while Koog runs.
+            h.post("refactor the worker", requestId = "r1")
+            // Sent right after the queued handoff; must not run Level 1 or overtake the handoff.
+            h.post("and keep the API", requestId = "r2")
+            h.awaitUntil { h.log.contains("L1:refactor the worker") && !h.deciding }
+
+            koogGate.complete(Unit)
+            h.awaitIdle()
+
+            assertEquals(emptyList(), koogDrained, "a thread hand-off must not be drained into the running Koog turn")
+            assertEquals(
+                listOf(
+                    "L1:read this error",
+                    "koog:read this error",
+                    "L1:refactor the worker",
+                    "startThread:r1",
+                    "thread:agent-r1:and keep the API",
+                ),
+                h.onMain { h.log.toList() },
+            )
+        }
+    }
+
+    @Test
+    fun aLocalCapableMessageBehindQueuedHandoffDoesNotActLocally() {
+        val koogGate = CompletableDeferred<Unit>()
+        var lightSwitched = false
+        withHarness(
+            level1 = { text, _ ->
+                when (text) {
+                    "refactor the worker" -> LocalRouteResult.Fallback("agent", needsAgent = true)
+                    "turn off the lights" -> {
+                        lightSwitched = true
+                        LocalRouteResult.Handled("Lights off.")
                     }
+                    else -> LocalRouteResult.Fallback("no_match")
                 }
-                AssistantRoute.StartThread -> {
-                    log("start:$text")
-                    transcript = transcript.after(Event.Said(text)).beginTransfer(HandoffCard(text, "req-$text"))
-                    handingOff = null
-                }
-                is AssistantRoute.Thread -> log("thread:$text")
+            },
+            koog = { _, _ -> koogGate.await() },
+        ) { h ->
+            // Koog turn is active.
+            h.post("read this error", requestId = "r0")
+            h.awaitUntil { h.log.contains("koog:read this error") }
+
+            // m1 is queued for a T3 handoff while Koog runs.
+            h.post("refactor the worker", requestId = "r1")
+            h.awaitUntil { h.log.contains("L1:refactor the worker") && !h.deciding }
+
+            // m2 would normally be handled by Level 1, but m1 is already queued for a thread.
+            // Level 1 must skip m2 so it neither acts locally ahead of m1 nor lands after the handoff card.
+            h.post("turn off the lights", requestId = "r2")
+            delay(30)
+            h.onMain {
+                assertFalse(lightSwitched, "Level 1 must not act before an earlier message queued for a thread")
             }
+
+            koogGate.complete(Unit)
+            h.awaitIdle()
+
+            assertFalse(lightSwitched, "m2 must follow m1 into the T3 thread rather than firing Level 1")
+            assertEquals(
+                listOf(
+                    "L1:read this error",
+                    "koog:read this error",
+                    "L1:refactor the worker",
+                    "startThread:r1",
+                    "thread:agent-r1:turn off the lights",
+                ),
+                h.onMain { h.log.toList() },
+            )
+            assertTrue(h.onMain { h.transcript.entries.none { it is Entry.Answer && it.text == "Lights off." } })
         }
-
-        fun post(text: String, source: AssistantRouteSource? = AssistantRouteSource.OVERLAY) =
-            onMain { turns.post(Steering(text, source = source)) }
-
-        suspend fun send(text: String, source: AssistantRouteSource? = AssistantRouteSource.OVERLAY, background: Boolean = false) =
-            turns.send(Steering(text, source = source), background = background)
-
-        suspend fun settle() = withTimeout(5_000) { while (!onMain { turns.idle }) Thread.yield() }
-
-        suspend fun until(s: String) = withTimeout(5_000) { while (!has(s)) Thread.yield() }
     }
 
     @Test
-    fun level1LooksAtEveryMessageUntilTheHandOff() = runBlocking<Unit> {
-        val s = Session(verdict = verdicts("lights off" to local, "and the TV" to local, "fix the CI" to agent))
-        s.send("lights off")
-        s.send("and the TV")
-        s.send("what's a quark")
-        s.send("fix the CI")
-        s.send("the lint job")
-        s.send("lights on")
-        assertEquals(
-            listOf(
-                "L1:lights off", "local:lights off",
-                "L1:and the TV", "local:and the TV",
-                "L1:what's a quark", "koog:what's a quark",
-                "L1:fix the CI", "start:fix the CI",
-                // Handed off: Level 1 no longer looks, whatever it would say.
-                "thread:the lint job", "thread:lights on",
-            ),
-            s.levels,
-        )
+    fun onceInAThreadLevel1NeverSeesFurtherMessages() {
+        withHarness(
+            level1 = { text, _ ->
+                if (text == "fix the build") LocalRouteResult.Fallback("agent", needsAgent = true)
+                else LocalRouteResult.Handled("Lights off.")
+            },
+        ) { h ->
+            h.post("fix the build", requestId = "r1")
+            h.awaitIdle()
+            h.post("turn off the lights", requestId = "r2")
+            h.awaitIdle()
+
+            assertEquals(
+                listOf("L1:fix the build", "startThread:r1", "thread:agent-r1:turn off the lights"),
+                h.onMain { h.log.toList() },
+            )
+        }
     }
 
     @Test
-    fun aFollowUpSentWhileLevel1DecidesWaitsItsTurnThenGoesThroughLevel1() = runBlocking<Unit> {
-        val hold = CompletableDeferred<Unit>()
-        val s = Session(verdict = verdicts("turn on the light" to local), deciding = mapOf("turn on the light" to hold))
-        val first = launch(Dispatchers.Default) { s.send("turn on the light") }
-        s.until("L1:turn on the light")
-        s.post("and dim it to half")
-        // One at a time, in send order: the second waits for the first's verdict.
-        Thread.sleep(50)
-        assertEquals(listOf("L1:turn on the light"), synchronized(s.levels) { s.levels.toList() })
-        hold.complete(Unit)
-        first.join()
-        s.settle()
-        assertEquals(listOf("L1:turn on the light", "local:turn on the light", "L1:and dim it to half", "koog:and dim it to half"), s.levels)
+    fun aSecondMessageSentWhileLevel1StartsAThreadDoesNotRunLevel1() {
+        val level1Gate = CompletableDeferred<Unit>()
+        val launchGate = CompletableDeferred<Unit>()
+        withHarness(
+            level1 = { text, _ ->
+                if (text == "fix the build") {
+                    level1Gate.await()
+                    LocalRouteResult.Fallback("agent", needsAgent = true)
+                } else {
+                    LocalRouteResult.Handled("Lights off.")
+                }
+            },
+            start = { card ->
+                launchGate.await()
+                "agent-${card.requestId}"
+            },
+        ) { h ->
+            h.post("fix the build", requestId = "r1")
+            h.post("turn off the lights", requestId = "r2")
+            h.awaitUntil { h.log == listOf("L1:fix the build") }
+
+            level1Gate.complete(Unit)
+            h.awaitUntil { h.log == listOf("L1:fix the build", "startThread:r1") }
+
+            launchGate.complete(Unit)
+            h.awaitIdle()
+            assertEquals(
+                listOf("L1:fix the build", "startThread:r1", "thread:agent-r1:turn off the lights"),
+                h.onMain { h.log.toList() },
+            )
+        }
     }
 
     @Test
-    fun aSteerLevel1HandsToKoogSteersTheRunningTurn() = runBlocking<Unit> {
-        val answering = CompletableDeferred<Unit>()
-        val s = Session(koogTurn = { answering.await() })
-        val first = launch(Dispatchers.Default) { s.send("plan my evening") }
-        s.until("koog:plan my evening")
-        s.post("no cinema")
-        s.until("L1:no cinema")
-        Thread.sleep(50)
-        answering.complete(Unit)
-        first.join()
-        s.settle()
-        // One Koog turn: the steer went through Level 1 and into it.
-        assertEquals(listOf("L1:plan my evening", "koog:plan my evening", "L1:no cinema", "steer:no cinema"), s.levels)
+    fun aMessageWithAnAttachmentSkipsLevel1() {
+        withHarness(
+            level1 = { _, _ -> LocalRouteResult.Handled("would have matched") },
+        ) { h ->
+            h.post("turn off the lights", attachments = listOf(sampleImage("lamp.jpg")))
+            h.awaitIdle()
+
+            assertEquals(listOf("koog:turn off the lights"), h.onMain { h.log.toList() })
+        }
     }
 
     @Test
-    fun aSteerFromTheBudsLevel1AnswersIsALocalTurnBesideKoog() = runBlocking<Unit> {
-        val answering = CompletableDeferred<Unit>()
-        val s = Session(verdict = verdicts("pause the music" to local), koogTurn = { answering.await() })
-        val first = launch(Dispatchers.Default) { s.send("what is a quark", AssistantRouteSource.BUDS) }
-        s.until("koog:what is a quark")
-        s.post("pause the music", AssistantRouteSource.BUDS)
-        // Answered while Koog still runs, without steering or ending it.
-        s.until("local:pause the music")
-        assertTrue(onMain { s.turns.running })
-        s.post("in two sentences", AssistantRouteSource.BUDS)
-        s.until("L1:in two sentences")
-        Thread.sleep(50)
-        answering.complete(Unit)
-        first.join()
-        s.settle()
-        assertEquals(
-            listOf(
-                "L1:what is a quark", "koog:what is a quark",
-                "L1:pause the music", "local:pause the music",
-                "L1:in two sentences", "steer:in two sentences",
-            ),
-            s.levels,
-        )
+    fun failedFirstThreadLaunchPreservesPendingPicturesUntilRetrySucceeds() {
+        var attempts = 0
+        withHarness(
+            level1 = { _, _ -> LocalRouteResult.Fallback("agent", needsAgent = true) },
+            start = { card ->
+                attempts++
+                if (attempts == 1) throw IllegalStateException("offline")
+                "agent-${card.requestId}"
+            },
+        ) { h ->
+            val shot = sampleImage("screen.jpg", screenshot = true)
+            val screen = SentScreen("Under the overlay the owner has Firefox open.", CompletableDeferred(shot))
+            h.post("debug this bug", requestId = "r1", screen = screen)
+            h.awaitIdle()
+
+            // First launch failed: card exists unbound with pendingPictures = true and no pictures sent yet.
+            val (_, cardAfterFail) = checkNotNull(h.onMain { h.transcript.t3Handoff() })
+            assertEquals("", cardAfterFail.agentId)
+            assertTrue(cardAfterFail.pendingPictures)
+            assertTrue(h.onMain { h.picturesSent.isEmpty() })
+
+            // Follow-up retries startThread: once bound, the original request's pictures are sent first.
+            h.post("also check the logs", requestId = "r2")
+            h.awaitIdle()
+
+            val (_, cardAfterRetry) = checkNotNull(h.onMain { h.transcript.t3Handoff() })
+            assertEquals("agent-r1", cardAfterRetry.agentId)
+            assertFalse(cardAfterRetry.pendingPictures)
+            assertEquals(listOf("agent-r1" to listOf("screen.jpg")), h.onMain { h.picturesSent.toList() })
+            assertEquals(listOf(Triple("agent-r1", "also check the logs", false)), h.onMain { h.threadMessages.toList() })
+        }
     }
 
     @Test
-    fun aSteerLevel1HandsToAThreadWaitsForKoogThenHandsOff() = runBlocking<Unit> {
-        val answering = CompletableDeferred<Unit>()
-        val s = Session(verdict = verdicts("refactor the worker" to agent), koogTurn = { answering.await() })
-        val first = launch(Dispatchers.Default) { s.send("how big is the worker") }
-        s.until("koog:how big is the worker")
-        s.post("refactor the worker")
-        s.until("L1:refactor the worker")
-        // Not drained into Koog: it starts the next turn.
-        s.post("and keep the API")
-        Thread.sleep(100)
-        answering.complete(Unit)
-        first.join()
-        s.settle()
-        assertEquals(
-            listOf(
-                "L1:how big is the worker", "koog:how big is the worker",
-                // Sent before the hand-off, so Level 1 looked; the thread took it all the same.
-                "L1:refactor the worker", "L1:and keep the API",
-                "start:refactor the worker", "thread:and keep the API",
-            ),
-            s.levels,
-        )
-    }
+    fun failedFirstThreadLaunchMarksMissingWhenProcessRestartLostPictureBytes() {
+        withHarness(
+            level1 = { _, _ -> LocalRouteResult.Fallback("agent", needsAgent = true) },
+            start = { card -> "agent-${card.requestId}" },
+        ) { h ->
+            // Simulate a transcript restored after process restart: unbound card with pendingPictures = true,
+            // but nothing in coordinator's in-memory pendingHandoffPictures map.
+            h.onMain {
+                h.transcript = h.transcript.beginTransfer(
+                    HandoffCard("debug this bug", "r1", agentId = "", pendingPictures = true),
+                )
+            }
 
-    @Test
-    fun theWatchGoesThroughLevel1InANewOrAContinuedConversation() = runBlocking<Unit> {
-        val continued = Session(
-            transcript = Transcript().after(Event.Said("timer for 10 minutes")).after(Event.Answer("Set.")),
-            verdict = verdicts("make it 12" to local),
-        )
-        continued.send("make it 12", AssistantRouteSource.WATCH)
-        assertEquals(listOf("L1:make it 12", "local:make it 12"), continued.levels)
-        val fresh = Session(verdict = verdicts("timer for 10 minutes" to local))
-        fresh.send("timer for 10 minutes", AssistantRouteSource.WATCH)
-        fresh.send("what's the weather", AssistantRouteSource.WATCH)
-        assertEquals(listOf("L1:timer for 10 minutes", "local:timer for 10 minutes", "L1:what's the weather", "koog:what's the weather"), fresh.levels)
-    }
+            h.post("retry now", requestId = "r2")
+            h.awaitIdle()
 
-    @Test
-    fun aBackgroundTurnIsNotLevel1sButTheOwnersNextMessageIs() = runBlocking<Unit> {
-        // A met wait (Waiter) sends without a source, in the background.
-        val s = Session(verdict = verdicts("open the tracking page" to local))
-        s.send("The parcel arrived.", source = null, background = true)
-        s.send("open the tracking page")
-        assertEquals(listOf("koog:The parcel arrived.", "L1:open the tracking page", "local:open the tracking page"), s.levels)
-    }
-
-    @Test
-    fun aMessageSentWhileTheHandOffStartsGoesToTheThread() = runBlocking<Unit> {
-        val hold = CompletableDeferred<Unit>()
-        val s = Session(verdict = verdicts("fix the CI" to agent), deciding = mapOf("fix the CI" to hold))
-        val first = launch(Dispatchers.Default) { s.send("fix the CI") }
-        s.until("L1:fix the CI")
-        s.post("the lint job")
-        hold.complete(Unit)
-        first.join()
-        s.settle()
-        assertEquals(listOf("L1:fix the CI", "start:fix the CI", "thread:the lint job"), s.levels)
-    }
-
-    @Test
-    fun aMessageStoppedWhileLevel1DecidesGoesNowhere() = runBlocking<Unit> {
-        val s = Session(deciding = mapOf("call Anna" to CompletableDeferred()))
-        val first = launch(Dispatchers.Default) { s.send("call Anna") }
-        s.until("L1:call Anna")
-        onMain { s.turns.stop() }
-        withTimeout(5_000) { first.join() }
-        s.send("call Anna on Matrix")
-        assertEquals(listOf("L1:call Anna", "L1:call Anna on Matrix", "koog:call Anna on Matrix"), s.levels)
+            val (_, card) = checkNotNull(h.onMain { h.transcript.t3Handoff() })
+            assertEquals("agent-r1", card.agentId)
+            assertFalse(card.pendingPictures)
+            assertTrue(h.onMain { h.picturesSent.isEmpty() })
+            assertEquals(listOf(Triple("agent-r1", "retry now", true)), h.onMain { h.threadMessages.toList() })
+        }
     }
 }

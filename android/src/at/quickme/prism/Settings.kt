@@ -28,7 +28,7 @@ object Settings {
     @JvmField
     val KEYS: List<String> = listOf(
         "relay_url", "relay_token", "t3_url", "prism_url", "rocky_provisioning", "rocky_peers", "device_name",
-        "telemetry_url", "telemetry_user", "telemetry_password", "netbird_setup_key", "netbird_management_url",
+        "telemetry_url", "telemetry_user", "telemetry_password", "upload_token", "netbird_setup_key", "netbird_management_url",
         "background_restricted", "background_charging_only", "activity_recognition_denied", "background_exempt", "hotspot_key",
         "assistant_url", "assistant_api_key", "assistant_model", "dictation_model", "dictation_language",
         "call_mac", "watch_name",
@@ -181,6 +181,10 @@ object Settings {
 
     @JvmStatic
     fun telemetryPassword(c: Context): String = get(c, "telemetry_password")
+
+    /** This phone's per-device bearer token for staging agent pictures (`POST /v1/agents/{id}/attachments`). */
+    @JvmStatic
+    fun uploadToken(c: Context): String = get(c, "upload_token")
 
     /** A NetBird setup key, used once to enroll this phone (netbird/Netbird.kt). */
     @JvmStatic

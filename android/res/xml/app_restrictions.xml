@@ -24,6 +24,8 @@
         android:title="@string/telemetry_user" android:description="@string/telemetry_user_about" />
     <restriction android:key="telemetry_password" android:restrictionType="string"
         android:title="@string/telemetry_password" android:description="@string/telemetry_password_about" />
+    <restriction android:key="upload_token" android:restrictionType="string"
+        android:title="@string/upload_token" android:description="@string/upload_token_about" />
     <restriction android:key="netbird_setup_key" android:restrictionType="string"
         android:title="@string/netbird_setup_key" android:description="@string/netbird_setup_key_about" />
     <restriction android:key="netbird_management_url" android:restrictionType="string"

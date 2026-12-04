@@ -29,8 +29,10 @@
 
 package at.quickme.prism.assistant
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
+import at.quickme.prism.assistant.core.ScreenExclusions
 import at.quickme.prism.shell.Shell
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -47,11 +49,13 @@ internal class PhoneScreenCapture(
     private val atInvocation: () -> Bitmap? = { null },
     /** When [atInvocation]'s screenshot came (SystemClock.elapsedRealtime), 0 if none. */
     private val invokedAt: () -> Long = { 0L },
+    /** Packages whose tasks are never captured (checked against the topmost underlying task). */
+    private val excludedPackages: () -> Set<String> = { ScreenExclusions.DEFAULT_PACKAGES },
 ) : ScreenCapture {
     override suspend fun capture(): AssistAttachment? = captureAttached(preferInvocation = false)?.attachment
 
     /** The shell snapshot alone: it needs no overlay. */
-    override fun withoutScreen(): ScreenCapture = PhoneScreenCapture(excludeClass)
+    override fun withoutScreen(): ScreenCapture = PhoneScreenCapture(excludeClass, excludedPackages = excludedPackages)
 
     /**
      * The screen with its thumbnail: the invocation screenshot first when
@@ -82,7 +86,8 @@ internal class PhoneScreenCapture(
     @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun now(): Bitmap? {
         if (!Shell.available()) return null
-        val call = calls.async { Shell.captureUnderlyingTask(excludeClass) }
+        val excluded = excludedPackages()
+        val call = calls.async { Shell.captureUnderlyingTask(excludeClass, excluded) }
         var taken = false
         val bitmap = try {
             withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { call.await() }.also { taken = true }
@@ -114,6 +119,9 @@ internal class PhoneScreenCapture(
         private const val OVERLAY = "at.quickme.prism.AssistActivity"
 
         /** The shell snapshot alone, for sessions without an overlay (history, watch). */
-        fun shellOnly(): ScreenCapture = PhoneScreenCapture(OVERLAY)
+        fun shellOnly(c: Context? = null): ScreenCapture = PhoneScreenCapture(
+            OVERLAY,
+            excludedPackages = if (c != null) ({ ScreenPrivacy.excludedPackages(c) }) else ({ ScreenExclusions.DEFAULT_PACKAGES }),
+        )
     }
 }

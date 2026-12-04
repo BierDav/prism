@@ -328,27 +328,36 @@ agent is idle, or steers the running one. `text` is required, at most 10,000
 characters. `attachments`, optional, are up to 4 images sent with it, as
 `[{"id", "name", "mimeType", "sizeBytes"}]`: each is staged on the thread's
 T3 first through the workers' `POST /v1/agents/{id}/attachments` (below).
-Rocky stores the references in `settings` until the message is processed.
-The worker sends them with the text as one message
-(`t3_thread_send_attachments`). If the thread is linked through another T3
-or T3 refuses the attachments, it gets the text with a note that the
-pictures are missing. It answers `200 {"agent": Agent}` with the agent `running`; the
+Rocky stores the worker-signed references in `settings` until the message is
+processed (and periodic pruning expires stale or finished references after
+24 hours so abandoned rows never pile up). The worker verifies each
+reference's signature against the agent ID, unwraps its raw T3 attachment ID,
+and sends them with the text as one message (`t3_thread_send_attachments`).
+If the reference does not verify, the thread is linked through another T3, or
+T3 refuses the attachments, it gets the text with a note that the pictures
+are missing. It answers `200 {"agent": Agent}` with the agent `running`; the
 server follows the turn and pushes `agent.finished` when it ends, as for the
 first. A T3 that does not answer gives `503` and nothing is sent.
 
 ### Stage a picture for a follow-up (workers)
 
-`POST /v1/agents/{id}/attachments?name=<file name>` on the workers (not the
-replica), with the image itself as the body (`Content-Type` `image/jpeg`,
-`image/png`, `image/webp` or `image/gif`, at most 1 MB), uploads it to the
-T3 the agent's thread runs on (`t3_attachment_prepare_upload`) and answers
-`201 {"attachment": {"id", "name", "mimeType", "sizeBytes"}}`, the
-reference a follow-up's `attachments` carries. It attaches nothing by
-itself. It takes a machine token, or the phone's worker login (Basic
-`telemetry_user` and the telemetry password, the only worker credential the
-phone holds). `Idempotency-Key` replays the original response on the same
-worker for up to ten minutes. The worker returns `409 linked` if the thread
-runs through another T3's link and `503` if T3 can't stage the picture.
+`POST /v1/agents/{id}/attachments?name=<file name>` on the workers (or `prism
+host`, not the local replica), with the image itself as the body
+(`Content-Type` `image/jpeg`, `image/png`, `image/webp` or `image/gif`,
+verified against the body's magic bytes, at most 1 MB; `.` and `..` file names
+are refused), stages it on the T3 the agent's thread runs on via the same
+`thread_route` used by follow-up delivery (`t3_attachment_prepare_upload`)
+and answers `201 {"attachment": {"id", "name", "mimeType", "sizeBytes"}}`,
+where `id` is a worker-signed reference (`<rawId>.<hmac>`) binding the T3
+attachment ID to `{id}`. It attaches nothing by itself. It takes a per-device
+upload bearer token (`device:<name>.<sig>`, minted with `prism token --device
+<name>` and delivered to the phone as `upload_token`), or a machine token
+belonging to the agent's own machine (`403` for another machine's token; the
+shared telemetry login is not accepted). Uploads are rate-limited per caller
+(`429` with `Retry-After`). `Idempotency-Key` replays the original response
+on the same worker for up to ten minutes. The worker returns `409 linked` if
+the thread runs through another T3's link and `503` if `PRISM_EVENT_KEY` is
+missing or T3 can't stage the picture.
 
 ### Stop it
 
@@ -1020,6 +1029,19 @@ the committed one.
 - `DELETE /v1/assistant/conversations/{id}` deletes it with its rows and
   leaves a tombstone, which refuses every later save of that ID; it returns
   `{"ok": true}`, also for an ID the replica never had.
+
+### Screen privacy
+
+Before the phone assistant attaches screen context or a screenshot to a turn
+(`ScreenPrivacy.kt`), it requires an active Prism assistant session, an
+unlocked screen, `FLAG_SECURE` explicitly absent (`secure == false`), and a
+foreground app not on the exclusion list. Both Android's `onHandleAssist`
+callback and the shell-level task capture (`PRISM_CAPTURE_TASK`) check the
+exclusion list and treat a match like `FLAG_SECURE` (returning no screen text,
+URL, or screenshot). The exclusion list is seeded with common password
+managers, authenticators, and banking/payment apps and can be edited or reset
+in the Phone tab under **Screen privacy**. Page URLs included in screen
+context have `?query` and `#fragment` stripped before leaving the phone.
 
 ## Presence
 

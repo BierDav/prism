@@ -25,7 +25,11 @@ contact for it (an old `127.0.0.1:9` entry in `PEERS` is skipped).
 
 Every value comes from fleet (`hosts/prism-phone.nix` and sops). None is ever
 on a command line, in logcat or in a file on the phone.
-`docs/prism-api.md` ("The Android app") has the endpoints.
+`docs/prism-api.md` ("The Android app") has the endpoints. For staging
+assistant follow-up pictures on the workers, give the phone a per-device
+`upload_token` minted with `prism token --device david-pixel` (never the
+telemetry password). Screen capture exclusions for password managers and
+banking apps default on the phone and can be edited in Phone › Screen privacy.
 
 ## Enrolling a phone
 

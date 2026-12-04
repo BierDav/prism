@@ -128,20 +128,28 @@ internal object Hidden {
      * such task or snapshot is available.
      */
     @Suppress("DEPRECATION") // RunningTaskInfo.id
-    fun captureUnderlyingTask(excludeClass: String): Bitmap? = try {
+    fun captureUnderlyingTask(excludeClass: String, excludePackages: Set<String> = emptySet()): Bitmap? = try {
         val tasks = (call(activityManager, "getTasks", 32) as? List<*>)
             ?.filterIsInstance<ActivityManager.RunningTaskInfo>()
             .orEmpty()
-        val target = tasks.firstOrNull { task ->
-            val top = task.topActivity?.className
-            val base = task.baseActivity?.className
-            val notPrism = excludeClass.isEmpty() || (top != excludeClass && base != excludeClass)
-            notPrism &&
-                (intField(task, "displayId") ?: DEFAULT_DISPLAY) == DEFAULT_DISPLAY &&
-                boolField(task, "isVisible") != false &&
-                (intField(task, "topActivityType") ?: ACTIVITY_TYPE_UNDEFINED) in CAPTURABLE_TYPES
+        val candidates = tasks.map { task ->
+            at.quickme.prism.assistant.core.ScreenExclusions.TaskCandidate(
+                taskId = task.taskId,
+                topClass = task.topActivity?.className,
+                baseClass = task.baseActivity?.className,
+                topPackage = task.topActivity?.packageName,
+                basePackage = task.baseActivity?.packageName,
+                onDefaultDisplay = (intField(task, "displayId") ?: DEFAULT_DISPLAY) == DEFAULT_DISPLAY,
+                visible = boolField(task, "isVisible") != false,
+                capturableType = (intField(task, "topActivityType") ?: ACTIVITY_TYPE_UNDEFINED) in CAPTURABLE_TYPES,
+            )
         }
-        target?.let { call(windowManager, "snapshotTaskForRecents", it.taskId) as? Bitmap }
+        val taskId = at.quickme.prism.assistant.core.ScreenExclusions.pickUnderlyingTask(
+            candidates,
+            excludeClass,
+            excludePackages,
+        )
+        taskId?.let { call(windowManager, "snapshotTaskForRecents", it) as? Bitmap }
     } catch (e: Throwable) {
         Log.w(TAG, "captureUnderlyingTask", e)
         null
