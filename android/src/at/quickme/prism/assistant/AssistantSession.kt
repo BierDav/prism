@@ -36,6 +36,8 @@ import at.quickme.prism.Settings
 import at.quickme.prism.T3Activity
 import at.quickme.prism.assistant.a2ui.SurfaceHost
 import at.quickme.prism.assistant.core.OwnerTap
+import at.quickme.prism.assistant.core.PrismScriptRunner
+import at.quickme.prism.assistant.core.PrismSdkAliases
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.UiAction
 import at.quickme.prism.assistant.core.UiActions
@@ -208,12 +210,18 @@ class AssistantSession(
         val mail = mailTools(app)
         val chat = matrixTools(m)
         val tools = if (turn.background) {
-            phone.filterNot { it.name == Tools.SCREENSHOT } + homeTools(app) { context } + chat + mail + t3Tools(app) + webTools(app) +
-                waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app) + browserTools(app) { context } +
+            val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + homeTools(app) { context } + chat + mail + t3Tools(app) + webTools(app) +
+                waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app)
+            listOf(prismRunTool(delegates)) +
+                browserTools(app) { context } +
                 uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         } else {
-            (phone + mail + chat).filter { it.name in readOnlyTools || it.name == Tools.SCREENSHOT && turnCapture != ScreenCapture.None } +
-                webTools(app) + escalationTool(turn)
+            val delegates = (phone + mail + chat).filter { it.name in readOnlyTools } + webTools(app)
+            listOfNotNull(
+                prismRunTool(delegates),
+                phone.firstOrNull { it.name == Tools.SCREENSHOT && turnCapture != ScreenCapture.None },
+                escalationTool(turn),
+            )
         }
         return Harness(
             Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
@@ -233,6 +241,35 @@ class AssistantSession(
             },
             prepareImage = ::scaleImage,
         )
+    }
+
+    private fun prismRunTool(delegates: List<AssistantTool>): AssistantTool {
+        val byName = delegates.associateBy { it.name }
+        val catalog = delegates.joinToString("\n") { tool ->
+            val sdkName = PrismSdkAliases.toolToSdk[tool.name] ?: tool.name
+            val params = (tool.required.map { "${it.name}*" } + tool.optional.map { it.name }).joinToString(", ")
+            "- $sdkName($params): ${tool.description}"
+        }
+        return object : AssistantTool(
+            Tools.PRISM_RUN,
+            "Run one or more Prism SDK calls in a single turn. Pass a JSON array of {\"call\": \"namespace.method\", \"args\": {...}} objects (at most ${PrismScriptRunner.MAX_STEPS} steps). Batch independent or sequential lookups together to minimize tool calls.\nAvailable calls:\n$catalog",
+            required = listOf(stringParam("calls", "JSON array of {\"call\": \"...\", \"args\": {...}} steps")),
+        ) {
+            override suspend fun run(args: Args): ToolOutput {
+                val steps = PrismScriptRunner.parse(args.string("calls"))
+                var lastCard: at.quickme.prism.assistant.core.Card? = null
+                var lastImage: AssistAttachment? = null
+                val results = PrismScriptRunner.run(steps) { toolName, stepArgs ->
+                    val target = byName[toolName]
+                        ?: throw at.quickme.prism.assistant.core.ToolArgumentException("Unknown or unavailable call: $toolName")
+                    val out = target.run(Args(stepArgs))
+                    if (out.card != null) lastCard = out.card
+                    if (out.image != null) lastImage = out.image
+                    out.text
+                }
+                return ToolOutput(PrismScriptRunner.format(results), card = lastCard, image = lastImage)
+            }
+        }
     }
 
     private fun escalationTool(turn: Turns.Turn) = object : AssistantTool(

@@ -9,8 +9,9 @@
 use super::runtime::{MailItem, MailQuery};
 use crate::quickme::{AUTH_QUICKME, MailTokens};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -38,6 +39,9 @@ pub struct MailAccount {
     pub imap_host: String,
     pub imap_port: u16,
     pub imap_tls: String,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_tls: String,
     pub jmap_url: String,
     pub username: String,
     pub password: String,
@@ -58,6 +62,9 @@ impl Default for MailAccount {
             imap_host: String::new(),
             imap_port: 993,
             imap_tls: "implicit".into(),
+            smtp_host: String::new(),
+            smtp_port: 465,
+            smtp_tls: "implicit".into(),
             jmap_url: String::new(),
             username: String::new(),
             password: String::new(),
@@ -236,6 +243,1147 @@ pub async fn search(
         .take(search.limit)
         .map(|(_, item)| item)
         .collect())
+}
+
+// --- Full message inspection & sending --------------------------------------
+
+/// Metadata of one attachment on an inspected message.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailAttachmentMeta {
+    pub filename: String,
+    pub content_type: String,
+    pub size: usize,
+}
+
+/// Full inspected email: headers/metadata, plain/HTML body, and attachments.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailMessage {
+    pub id: String,
+    pub account: String,
+    pub from: String,
+    pub to: String,
+    pub cc: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    pub subject: String,
+    pub date: String,
+    pub unseen: bool,
+    pub headers: BTreeMap<String, String>,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    pub attachments: Vec<MailAttachmentMeta>,
+}
+
+/// One attachment to include in an outgoing email.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailAttachmentInput {
+    pub filename: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    /// Base64-encoded attachment bytes.
+    pub content_base64: String,
+}
+
+/// Request body for `POST /v1/mail/send`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendMailRequest {
+    pub to: Vec<String>,
+    #[serde(default)]
+    pub cc: Vec<String>,
+    #[serde(default)]
+    pub bcc: Vec<String>,
+    pub subject: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub html: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub in_reply_to: Option<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
+    #[serde(default)]
+    pub attachments: Vec<MailAttachmentInput>,
+}
+
+/// Result of `POST /v1/mail/send`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentMail {
+    pub message_id: String,
+    pub account: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+}
+
+const MAX_BODY_CHARS: usize = 64 * 1024;
+const MAX_TOTAL_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Safe metadata header names surfaced by `get_message`.
+const SAFE_HEADERS: &[&str] = &[
+    "from",
+    "to",
+    "cc",
+    "reply-to",
+    "subject",
+    "date",
+    "message-id",
+    "in-reply-to",
+    "references",
+    "content-type",
+    "list-id",
+    "list-unsubscribe",
+    "auto-submitted",
+];
+
+fn split_addresses(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn split_references(raw: &str) -> Vec<String> {
+    raw.split_whitespace()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
+
+/// Parses a raw RFC 5322 message into metadata, plain/HTML body, and attachment metadata.
+pub fn parse_raw_message(
+    raw: &[u8],
+    fallback_id: &str,
+    account_email: &str,
+    unseen: bool,
+) -> MailMessage {
+    let split_pos = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| (p, p + 4))
+        .or_else(|| {
+            raw.windows(2)
+                .position(|w| w == b"\n\n")
+                .map(|p| (p, p + 2))
+        });
+    let (hdr_bytes, body_bytes) = match split_pos {
+        Some((h, b)) => (&raw[..h], &raw[b..]),
+        None => (raw, &[][..]),
+    };
+    let hdrs = headers(hdr_bytes);
+    let header = |name: &str| {
+        hdrs.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    let mut safe_headers = BTreeMap::new();
+    for (k, v) in &hdrs {
+        if SAFE_HEADERS.iter().any(|allowed| k.eq_ignore_ascii_case(allowed)) {
+            safe_headers.insert(k.clone(), v.clone());
+        }
+    }
+    let at = DateTime::parse_from_rfc2822(header("Date").trim())
+        .ok()
+        .map(|d| d.timestamp());
+    let message_id = header("Message-ID").trim().to_string();
+    let content_type = header("Content-Type");
+    let mut text = String::new();
+    let mut html: Option<String> = None;
+    let mut attachments = Vec::new();
+    extract_mime_parts(
+        &content_type,
+        &header("Content-Transfer-Encoding"),
+        body_bytes,
+        &mut text,
+        &mut html,
+        &mut attachments,
+    );
+    MailMessage {
+        id: if message_id.is_empty() {
+            fallback_id.to_string()
+        } else {
+            message_id
+        },
+        account: account_email.to_string(),
+        from: header("From"),
+        to: header("To"),
+        cc: split_addresses(&header("Cc")),
+        reply_to: {
+            let v = header("Reply-To");
+            (!v.is_empty()).then_some(v)
+        },
+        in_reply_to: {
+            let v = header("In-Reply-To");
+            (!v.is_empty()).then_some(v)
+        },
+        references: split_references(&header("References")),
+        subject: header("Subject"),
+        date: at
+            .and_then(|t| DateTime::<Utc>::from_timestamp(t, 0))
+            .map(|d| d.to_rfc3339())
+            .unwrap_or_default(),
+        unseen,
+        headers: safe_headers,
+        text: truncate_chars(&text, MAX_BODY_CHARS),
+        html: html.map(|h| truncate_chars(&h, MAX_BODY_CHARS)),
+        attachments,
+    }
+}
+
+fn param_value(header_val: &str, name: &str) -> Option<String> {
+    let lower = header_val.to_ascii_lowercase();
+    let needle = format!("{}=", name.to_ascii_lowercase());
+    let idx = lower.find(&needle)?;
+    let rest = header_val[idx + needle.len()..].trim_start();
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        Some(quoted[..end].to_string())
+    } else {
+        Some(
+            rest.split([';', ' ', '\t', '\r', '\n'])
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+        )
+    }
+}
+
+fn decode_transfer_encoding(encoding: &str, raw: &[u8]) -> Vec<u8> {
+    if encoding.eq_ignore_ascii_case("base64") {
+        let clean: Vec<u8> = raw
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        data_encoding::BASE64
+            .decode(&clean)
+            .unwrap_or_else(|_| raw.to_vec())
+    } else if encoding.eq_ignore_ascii_case("quoted-printable") {
+        let mut out = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == b'=' && i + 2 < raw.len() {
+                if raw[i + 1] == b'\r' && raw[i + 2] == b'\n' {
+                    i += 3;
+                    continue;
+                }
+                if let Ok(s) = std::str::from_utf8(&raw[i + 1..i + 3])
+                    && let Ok(byte) = u8::from_str_radix(s, 16)
+                {
+                    out.push(byte);
+                    i += 3;
+                    continue;
+                }
+            } else if raw[i] == b'=' && i + 1 < raw.len() && raw[i + 1] == b'\n' {
+                i += 2;
+                continue;
+            }
+            out.push(raw[i]);
+            i += 1;
+        }
+        out
+    } else {
+        raw.to_vec()
+    }
+}
+
+fn extract_mime_parts(
+    content_type: &str,
+    transfer_encoding: &str,
+    body: &[u8],
+    text_out: &mut String,
+    html_out: &mut Option<String>,
+    attachments: &mut Vec<MailAttachmentMeta>,
+) {
+    let ct_lower = content_type.to_ascii_lowercase();
+    if ct_lower.starts_with("multipart/")
+        && let Some(boundary) = param_value(content_type, "boundary")
+    {
+        let delim = format!("--{boundary}");
+        let body_str = String::from_utf8_lossy(body);
+        for part in body_str.split(&delim).skip(1) {
+            let trimmed = part.trim_start_matches(['\r', '\n']);
+            if trimmed.starts_with("--") || trimmed.is_empty() {
+                continue;
+            }
+            let raw_part = trimmed.as_bytes();
+            let split_pos = raw_part
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| (p, p + 4))
+                .or_else(|| {
+                    raw_part
+                        .windows(2)
+                        .position(|w| w == b"\n\n")
+                        .map(|p| (p, p + 2))
+                });
+            let (ph, pb) = match split_pos {
+                Some((h, b)) => (&raw_part[..h], &raw_part[b..]),
+                None => continue,
+            };
+            let phdrs = headers(ph);
+            let pget = |name: &str| {
+                phdrs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default()
+            };
+            let pct = pget("Content-Type");
+            let pdisp = pget("Content-Disposition");
+            let penc = pget("Content-Transfer-Encoding");
+            if pdisp.to_ascii_lowercase().contains("attachment")
+                || param_value(&pdisp, "filename").is_some()
+            {
+                let filename = param_value(&pdisp, "filename")
+                    .or_else(|| param_value(&pct, "name"))
+                    .unwrap_or_else(|| "attachment".into());
+                let decoded = decode_transfer_encoding(&penc, pb);
+                let mime = pct
+                    .split(';')
+                    .next()
+                    .unwrap_or("application/octet-stream")
+                    .trim()
+                    .to_string();
+                attachments.push(MailAttachmentMeta {
+                    filename,
+                    content_type: mime,
+                    size: decoded.len(),
+                });
+            } else {
+                extract_mime_parts(&pct, &penc, pb, text_out, html_out, attachments);
+            }
+        }
+        return;
+    }
+    let decoded = decode_transfer_encoding(transfer_encoding, body);
+    let content = String::from_utf8_lossy(&decoded).to_string();
+    if ct_lower.starts_with("text/html") {
+        if html_out.is_none() {
+            *html_out = Some(content);
+        }
+    } else if text_out.is_empty() {
+        *text_out = content;
+    }
+}
+
+/// Fetches one message's full metadata, body, and attachment list (read-only).
+pub async fn get_message(
+    accounts: &[MailAccount],
+    id: &str,
+    account_filter: Option<&str>,
+    deadline: Instant,
+    tokens: &MailTokens,
+) -> Result<MailMessage, String> {
+    let wanted = account_filter.map(str::trim).filter(|s| !s.is_empty());
+    let chosen: Vec<&MailAccount> = accounts
+        .iter()
+        .filter(|a| {
+            wanted.is_none_or(|w| {
+                a.email.eq_ignore_ascii_case(w) || a.label.eq_ignore_ascii_case(w) || a.id == w
+            })
+        })
+        .collect();
+    if chosen.is_empty() {
+        return Err(match wanted {
+            Some(w) => format!("no mail account {w:?}"),
+            None => "no mail accounts are set up (Prism › Phone › Mail)".into(),
+        });
+    }
+    let mut errors = Vec::new();
+    for account in chosen {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("the request timed out".into());
+        }
+        let res = tokio::time::timeout(left, async {
+            if account.uses_quickme() {
+                if account.protocol == "jmap" {
+                    return Err("QuickMe signs in over IMAP, not JMAP".into());
+                }
+                let token = tokens.provider_token(&account.quickme_target).await?;
+                imap_get_message(account, id, Login::OAuth(token)).await
+            } else if account.protocol == "jmap" {
+                jmap_get_message(account, id).await
+            } else {
+                imap_get_message(account, id, Login::Password).await
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err("timed out".into()));
+        match res {
+            Ok(Some(msg)) => return Ok(msg),
+            Ok(None) => {}
+            Err(e) => errors.push(format!("{}: {e}", account.name())),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    Err(format!("no message found with id {id:?}"))
+}
+
+async fn imap_get_message(
+    account: &MailAccount,
+    id: &str,
+    login: Login,
+) -> Result<Option<MailMessage>, String> {
+    if account.imap_host.trim().is_empty() {
+        return Err("no IMAP host set".into());
+    }
+    let stream = tokio::time::timeout(
+        IO_TIMEOUT,
+        TcpStream::connect((account.imap_host.as_str(), account.imap_port)),
+    )
+    .await
+    .map_err(|_| "IMAP connection timed out".to_string())?
+    .map_err(|e| format!("could not connect to IMAP: {e}"))?;
+    let mut conn: Imap<Box<dyn Stream>> = match account.imap_tls.as_str() {
+        "none" => Imap {
+            io: BufReader::new(Box::new(stream)),
+            tag: 0,
+        },
+        "starttls" => {
+            let mut plain = Imap {
+                io: BufReader::new(Box::new(stream) as Box<dyn Stream>),
+                tag: 0,
+            };
+            let _ = plain.unit().await?;
+            plain.cmd("STARTTLS").await?;
+            let _ = plain;
+            return Err("STARTTLS get_message is not supported; use implicit TLS".into());
+        }
+        _ => {
+            let mut c = Imap {
+                io: BufReader::new(tls(stream, &account.imap_host).await?),
+                tag: 0,
+            };
+            let _ = c.unit().await?;
+            c
+        }
+    };
+    if account.imap_tls == "none" {
+        let _ = conn.unit().await?;
+    }
+    match login {
+        Login::Password => {
+            conn.cmd(&format!(
+                "LOGIN {} {}",
+                quote(account.user()),
+                quote(&account.password)
+            ))
+            .await?;
+        }
+        Login::OAuth(token) => {
+            conn.authenticate_xoauth2(account.user(), &token).await?;
+        }
+    }
+    // EXAMINE opens the mailbox read-only: nothing is ever marked \Seen.
+    conn.cmd("EXAMINE INBOX").await?;
+    let uid: Option<String> = if let Some(rest) = id.strip_prefix(&format!("{}:", account.email))
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        Some(rest.to_string())
+    } else {
+        let units = conn
+            .cmd(&format!("UID SEARCH HEADER Message-ID {}", quote(id)))
+            .await?;
+        units
+            .iter()
+            .filter_map(|u| u.text.strip_prefix("* SEARCH"))
+            .flat_map(|s| s.split_whitespace())
+            .next()
+            .map(ToOwned::to_owned)
+    };
+    let Some(uid) = uid else {
+        let _ = conn.cmd("LOGOUT").await;
+        return Ok(None);
+    };
+    let units = conn
+        .cmd(&format!("UID FETCH {uid} (FLAGS BODY.PEEK[])"))
+        .await?;
+    let _ = conn.cmd("LOGOUT").await;
+    for unit in units {
+        if unit.text.starts_with("* ") && unit.text.contains("FETCH") {
+            let flags = unit
+                .text
+                .find("FLAGS (")
+                .and_then(|i| unit.text[i + 7..].split(')').next())
+                .unwrap_or_default();
+            let raw = unit.literals.first().map(Vec::as_slice).unwrap_or_default();
+            let msg = parse_raw_message(
+                raw,
+                &format!("{}:{uid}", account.email),
+                &account.email,
+                !flags.contains("\\Seen"),
+            );
+            return Ok(Some(msg));
+        }
+    }
+    Ok(None)
+}
+
+async fn jmap_get_message(account: &MailAccount, id: &str) -> Result<Option<MailMessage>, String> {
+    if account.jmap_url.trim().is_empty() {
+        return Err("no JMAP URL set".into());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(IO_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let session: Value = client
+        .get(&account.jmap_url)
+        .bearer_auth(&account.password)
+        .send()
+        .await
+        .map_err(|e| format!("JMAP session failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("JMAP session refused: {}", e.status().unwrap_or_default()))?
+        .json()
+        .await
+        .map_err(|e| format!("JMAP session invalid JSON: {e}"))?;
+    let api_url = session["apiUrl"]
+        .as_str()
+        .ok_or("JMAP session has no apiUrl")?;
+    let account_id = session["primaryAccounts"]["urn:ietf:params:jmap:mail"]
+        .as_str()
+        .ok_or("JMAP session has no mail account")?;
+    let body = json!({
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+        "methodCalls": [
+            ["Email/query", {
+                "accountId": account_id,
+                "filter": { "header": ["Message-ID", id] },
+                "limit": 1
+            }, "q"],
+            ["Email/get", {
+                "accountId": account_id,
+                "#ids": { "resultOf": "q", "name": "Email/query", "path": "/ids" },
+                "properties": [
+                    "id", "messageId", "inReplyTo", "references", "from", "to", "cc",
+                    "replyTo", "subject", "receivedAt", "keywords", "textBody", "htmlBody",
+                    "bodyValues", "attachments"
+                ],
+                "fetchTextBodyValues": true,
+                "fetchHTMLBodyValues": true
+            }, "g"]
+        ]
+    });
+    let resp: Value = client
+        .post(api_url)
+        .bearer_auth(&account.password)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("JMAP request failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("JMAP request refused: {}", e.status().unwrap_or_default()))?
+        .json()
+        .await
+        .map_err(|e| format!("JMAP response invalid JSON: {e}"))?;
+    let list = resp["methodResponses"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|r| r[0] == "Email/get"))
+        .and_then(|r| r[1]["list"].as_array());
+    let Some(email) = list.and_then(|l| l.first()) else {
+        return Ok(None);
+    };
+    let fmt_addrs = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| {
+                        let email = a["email"].as_str()?;
+                        let name = a["name"].as_str().unwrap_or("").trim();
+                        if name.is_empty() {
+                            Some(email.to_string())
+                        } else {
+                            Some(format!("{name} <{email}>"))
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let body_part = |parts: &Value| -> String {
+        parts
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|p| p["partId"].as_str())
+            .and_then(|pid| email["bodyValues"][pid]["value"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let msg_id = email["messageId"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .map(|s| format!("<{}>", s.trim_matches(['<', '>'])))
+        .unwrap_or_else(|| id.to_string());
+    let from = fmt_addrs(&email["from"]).join(", ");
+    let to = fmt_addrs(&email["to"]).join(", ");
+    let cc = fmt_addrs(&email["cc"]);
+    let reply_to = {
+        let r = fmt_addrs(&email["replyTo"]).join(", ");
+        (!r.is_empty()).then_some(r)
+    };
+    let in_reply_to = email["inReplyTo"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .map(|s| format!("<{}>", s.trim_matches(['<', '>'])));
+    let references: Vec<String> = email["references"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| format!("<{}>", s.trim_matches(['<', '>'])))
+                .collect()
+        })
+        .unwrap_or_default();
+    let subject = email["subject"].as_str().unwrap_or_default().to_string();
+    let date = email["receivedAt"].as_str().unwrap_or_default().to_string();
+    let unseen = email["keywords"]["$seen"].as_bool() != Some(true);
+    let text = truncate_chars(&body_part(&email["textBody"]), MAX_BODY_CHARS);
+    let html_raw = body_part(&email["htmlBody"]);
+    let html = (!html_raw.is_empty()).then(|| truncate_chars(&html_raw, MAX_BODY_CHARS));
+    let attachments = email["attachments"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|a| MailAttachmentMeta {
+                    filename: a["name"].as_str().unwrap_or("attachment").to_string(),
+                    content_type: a["type"]
+                        .as_str()
+                        .unwrap_or("application/octet-stream")
+                        .to_string(),
+                    size: a["size"].as_u64().unwrap_or(0) as usize,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut safe_headers = BTreeMap::new();
+    safe_headers.insert("From".into(), from.clone());
+    safe_headers.insert("To".into(), to.clone());
+    if !cc.is_empty() {
+        safe_headers.insert("Cc".into(), cc.join(", "));
+    }
+    safe_headers.insert("Subject".into(), subject.clone());
+    safe_headers.insert("Date".into(), date.clone());
+    safe_headers.insert("Message-ID".into(), msg_id.clone());
+    if let Some(irt) = &in_reply_to {
+        safe_headers.insert("In-Reply-To".into(), irt.clone());
+    }
+    Ok(Some(MailMessage {
+        id: msg_id,
+        account: account.email.clone(),
+        from,
+        to,
+        cc,
+        reply_to,
+        in_reply_to,
+        references,
+        subject,
+        date,
+        unseen,
+        headers: safe_headers,
+        text,
+        html,
+        attachments,
+    }))
+}
+
+/// Validates a header value against CRLF injection.
+fn sanitize_header(val: &str, field: &str) -> Result<String, String> {
+    let trimmed = val.trim();
+    if trimmed.contains(['\r', '\n']) {
+        return Err(format!("{field} must not contain line breaks"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Extracts the bare email address from `"Name <a@b.com>"` or `"a@b.com"`.
+fn bare_email(addr: &str) -> Result<String, String> {
+    let s = sanitize_header(addr, "address")?;
+    let email = if let Some(open) = s.rfind('<')
+        && let Some(close) = s[open + 1..].find('>')
+    {
+        s[open + 1..open + 1 + close].trim()
+    } else {
+        s.as_str()
+    };
+    if !email.contains('@') || email.contains([' ', '\t', '<', '>']) {
+        return Err(format!("invalid email address: {addr:?}"));
+    }
+    Ok(email.to_string())
+}
+
+/// Builds an RFC 5322 / MIME message. `bcc` is intentionally excluded from headers.
+pub fn build_mime_message(
+    from: &str,
+    req: &SendMailRequest,
+    message_id: &str,
+    date_rfc2822: &str,
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    if req.to.is_empty() {
+        return Err("to must contain at least one recipient".into());
+    }
+    let has_text = req.text.as_deref().is_some_and(|s| !s.is_empty());
+    let has_html = req.html.as_deref().is_some_and(|s| !s.is_empty());
+    if !has_text && !has_html {
+        return Err("at least one of text or html is required".into());
+    }
+    let subject = sanitize_header(&req.subject, "subject")?;
+    let mut rcpt_to = Vec::new();
+    let mut to_hdr = Vec::new();
+    for a in &req.to {
+        let clean = sanitize_header(a, "to")?;
+        rcpt_to.push(bare_email(&clean)?);
+        to_hdr.push(clean);
+    }
+    let mut cc_hdr = Vec::new();
+    for a in &req.cc {
+        let clean = sanitize_header(a, "cc")?;
+        rcpt_to.push(bare_email(&clean)?);
+        cc_hdr.push(clean);
+    }
+    for a in &req.bcc {
+        let clean = sanitize_header(a, "bcc")?;
+        rcpt_to.push(bare_email(&clean)?);
+    }
+    let mut decoded_attachments = Vec::with_capacity(req.attachments.len());
+    let mut total_attach_bytes = 0usize;
+    for att in &req.attachments {
+        let filename = sanitize_header(&att.filename, "attachment filename")?
+            .replace('"', "'");
+        if filename.is_empty() {
+            return Err("attachment filename must not be empty".into());
+        }
+        let clean_b64: Vec<u8> = att
+            .content_base64
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        let bytes = data_encoding::BASE64
+            .decode(&clean_b64)
+            .map_err(|_| format!("invalid base64 in attachment {filename:?}"))?;
+        total_attach_bytes = total_attach_bytes.saturating_add(bytes.len());
+        if total_attach_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
+            return Err("attachments are too large (max 10 MiB total)".into());
+        }
+        let ct = sanitize_header(
+            att.content_type
+                .as_deref()
+                .unwrap_or("application/octet-stream"),
+            "attachment contentType",
+        )?;
+        decoded_attachments.push((filename, ct, bytes));
+    }
+
+    let mut msg = String::new();
+    msg.push_str(&format!("From: {}\r\n", sanitize_header(from, "from")?));
+    msg.push_str(&format!("To: {}\r\n", to_hdr.join(", ")));
+    if !cc_hdr.is_empty() {
+        msg.push_str(&format!("Cc: {}\r\n", cc_hdr.join(", ")));
+    }
+    msg.push_str(&format!("Subject: {subject}\r\n"));
+    msg.push_str(&format!("Date: {date_rfc2822}\r\n"));
+    msg.push_str(&format!("Message-ID: {message_id}\r\n"));
+    if let Some(irt) = req.in_reply_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        msg.push_str(&format!("In-Reply-To: {}\r\n", sanitize_header(irt, "inReplyTo")?));
+    }
+    if !req.references.is_empty() {
+        let mut refs = Vec::new();
+        for r in &req.references {
+            let clean = sanitize_header(r, "references")?;
+            if !clean.is_empty() {
+                refs.push(clean);
+            }
+        }
+        if !refs.is_empty() {
+            msg.push_str(&format!("References: {}\r\n", refs.join(" ")));
+        }
+    }
+    msg.push_str("MIME-Version: 1.0\r\n");
+
+    let build_body = |out: &mut String| {
+        if has_text && has_html {
+            let alt = "prism-alt-boundary-9f3a2c";
+            out.push_str(&format!("Content-Type: multipart/alternative; boundary=\"{alt}\"\r\n\r\n"));
+            out.push_str(&format!("--{alt}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"));
+            out.push_str(&data_encoding::BASE64.encode(req.text.as_deref().unwrap_or_default().as_bytes()));
+            out.push_str(&format!("\r\n--{alt}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"));
+            out.push_str(&data_encoding::BASE64.encode(req.html.as_deref().unwrap_or_default().as_bytes()));
+            out.push_str(&format!("\r\n--{alt}--\r\n"));
+        } else if has_html {
+            out.push_str("Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
+            out.push_str(&data_encoding::BASE64.encode(req.html.as_deref().unwrap_or_default().as_bytes()));
+            out.push_str("\r\n");
+        } else {
+            out.push_str("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
+            out.push_str(&data_encoding::BASE64.encode(req.text.as_deref().unwrap_or_default().as_bytes()));
+            out.push_str("\r\n");
+        }
+    };
+
+    if decoded_attachments.is_empty() {
+        build_body(&mut msg);
+    } else {
+        let mixed = "prism-mixed-boundary-7e4b1d";
+        msg.push_str(&format!("Content-Type: multipart/mixed; boundary=\"{mixed}\"\r\n\r\n"));
+        msg.push_str(&format!("--{mixed}\r\n"));
+        build_body(&mut msg);
+        for (filename, ct, bytes) in decoded_attachments {
+            msg.push_str(&format!(
+                "--{mixed}\r\nContent-Type: {ct}; name=\"{filename}\"\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+            ));
+            msg.push_str(&data_encoding::BASE64.encode(&bytes));
+            msg.push_str("\r\n");
+        }
+        msg.push_str(&format!("--{mixed}--\r\n"));
+    }
+
+    Ok((msg.into_bytes(), rcpt_to))
+}
+
+fn pick_send_account<'a>(
+    accounts: &'a [MailAccount],
+    wanted: Option<&str>,
+) -> Result<&'a MailAccount, String> {
+    if accounts.is_empty() {
+        return Err("no mail accounts are set up (Prism › Phone › Mail)".into());
+    }
+    let Some(w) = wanted.map(str::trim).filter(|s| !s.is_empty()) else {
+        if accounts.len() == 1 {
+            return Ok(&accounts[0]);
+        }
+        return Err(format!(
+            "multiple mail accounts are configured ({}); specify account",
+            accounts
+                .iter()
+                .map(|a| format!("{} <{}>", a.name(), a.email))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    };
+    accounts
+        .iter()
+        .find(|a| a.email.eq_ignore_ascii_case(w) || a.label.eq_ignore_ascii_case(w) || a.id == w)
+        .ok_or_else(|| format!("no mail account {w:?}"))
+}
+
+/// Sends an email over SMTP (implicit TLS / STARTTLS / plain, PLAIN or XOAUTH2) or JMAP.
+pub async fn send_mail(
+    accounts: &[MailAccount],
+    req: &SendMailRequest,
+    deadline: Instant,
+    tokens: &MailTokens,
+) -> Result<SentMail, String> {
+    let account = pick_send_account(accounts, req.account.as_deref())?;
+    let domain = account
+        .email
+        .split_once('@')
+        .map(|(_, d)| d)
+        .unwrap_or("prism.local");
+    let mut rand = [0u8; 8];
+    let _ = getrandom::getrandom(&mut rand);
+    let message_id = format!("<prism-{}.{}@{}>", Utc::now().timestamp(), hex::encode(rand), domain);
+    let date_rfc2822 = Utc::now().to_rfc2822();
+    let (raw_mime, rcpt_to) = build_mime_message(&account.email, req, &message_id, &date_rfc2822)?;
+
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err("the request timed out".into());
+    }
+    tokio::time::timeout(left, async {
+        if account.protocol == "jmap" && !account.uses_quickme() {
+            jmap_send(account, req, &message_id).await
+        } else {
+            let login = if account.uses_quickme() {
+                let token = tokens.provider_token(&account.quickme_target).await?;
+                Login::OAuth(token)
+            } else {
+                Login::Password
+            };
+            smtp_send(account, login, &rcpt_to, &raw_mime).await
+        }
+    })
+    .await
+    .map_err(|_| "sending mail timed out".to_string())??;
+
+    Ok(SentMail {
+        message_id,
+        account: account.email.clone(),
+        to: req.to.clone(),
+        cc: req.cc.clone(),
+        subject: req.subject.clone(),
+        in_reply_to: req.in_reply_to.clone(),
+    })
+}
+
+async fn smtp_read_reply<S: Stream>(io: &mut BufReader<S>) -> Result<(u16, String), String> {
+    let mut last_line;
+    let mut code = 0u16;
+    loop {
+        let mut buf = Vec::new();
+        let n = tokio::time::timeout(IO_TIMEOUT, io.read_until(b'\n', &mut buf))
+            .await
+            .map_err(|_| "the SMTP server stopped answering".to_string())?
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("the SMTP server closed the connection".into());
+        }
+        let line = String::from_utf8_lossy(&buf)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
+        if line.len() >= 3
+            && let Ok(c) = line[..3].parse::<u16>()
+        {
+            code = c;
+        }
+        last_line = line.clone();
+        if line.len() < 4 || line.as_bytes()[3] != b'-' {
+            break;
+        }
+    }
+    Ok((code, last_line))
+}
+
+async fn smtp_cmd<S: Stream>(
+    io: &mut BufReader<S>,
+    cmd: &str,
+    expect_prefix: u16,
+    label: &str,
+) -> Result<String, String> {
+    io.get_mut()
+        .write_all(format!("{cmd}\r\n").as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    io.get_mut().flush().await.map_err(|e| e.to_string())?;
+    let (code, line) = smtp_read_reply(io).await?;
+    if code / 100 != expect_prefix {
+        return Err(format!("SMTP {label} refused: {line}"));
+    }
+    Ok(line)
+}
+
+async fn smtp_send(
+    account: &MailAccount,
+    login: Login,
+    rcpt_to: &[String],
+    raw_mime: &[u8],
+) -> Result<(), String> {
+    if account.smtp_host.trim().is_empty() {
+        return Err(format!("{} has no SMTP host configured", account.name()));
+    }
+    let tcp = tokio::time::timeout(
+        IO_TIMEOUT,
+        TcpStream::connect((account.smtp_host.as_str(), account.smtp_port)),
+    )
+    .await
+    .map_err(|_| "SMTP connection timed out".to_string())?
+    .map_err(|e| format!("could not connect to SMTP: {e}"))?;
+
+    let mut io: BufReader<Box<dyn Stream>> = match account.smtp_tls.as_str() {
+        "none" => {
+            let mut io = BufReader::new(Box::new(tcp) as Box<dyn Stream>);
+            let (code, line) = smtp_read_reply(&mut io).await?;
+            if code / 100 != 2 {
+                return Err(format!("SMTP greeting refused: {line}"));
+            }
+            smtp_cmd(&mut io, "EHLO prism.local", 2, "EHLO").await?;
+            io
+        }
+        "starttls" => {
+            let mut plain = BufReader::new(tcp);
+            let (code, line) = smtp_read_reply(&mut plain).await?;
+            if code / 100 != 2 {
+                return Err(format!("SMTP greeting refused: {line}"));
+            }
+            smtp_cmd(&mut plain, "EHLO prism.local", 2, "EHLO").await?;
+            smtp_cmd(&mut plain, "STARTTLS", 2, "STARTTLS").await?;
+            let upgraded = tls(plain.into_inner(), &account.smtp_host).await?;
+            let mut io = BufReader::new(upgraded);
+            smtp_cmd(&mut io, "EHLO prism.local", 2, "EHLO").await?;
+            io
+        }
+        _ => {
+            let mut io = BufReader::new(tls(tcp, &account.smtp_host).await?);
+            let (code, line) = smtp_read_reply(&mut io).await?;
+            if code / 100 != 2 {
+                return Err(format!("SMTP greeting refused: {line}"));
+            }
+            smtp_cmd(&mut io, "EHLO prism.local", 2, "EHLO").await?;
+            io
+        }
+    };
+
+    match login {
+        Login::OAuth(token) => {
+            let creds = xoauth2(account.user(), &token);
+            smtp_cmd(&mut io, &format!("AUTH XOAUTH2 {creds}"), 2, "AUTH XOAUTH2").await?;
+        }
+        Login::Password => {
+            if !account.password.is_empty() {
+                let plain = data_encoding::BASE64
+                    .encode(format!("\0{}\0{}", account.user(), account.password).as_bytes());
+                smtp_cmd(&mut io, &format!("AUTH PLAIN {plain}"), 2, "AUTH PLAIN").await?;
+            }
+        }
+    }
+
+    let from_addr = bare_email(&account.email)?;
+    smtp_cmd(&mut io, &format!("MAIL FROM:<{from_addr}>"), 2, "MAIL FROM").await?;
+    for rcpt in rcpt_to {
+        smtp_cmd(&mut io, &format!("RCPT TO:<{rcpt}>"), 2, "RCPT TO").await?;
+    }
+    smtp_cmd(&mut io, "DATA", 3, "DATA").await?;
+    // Dot-stuff lines beginning with '.' per RFC 5321 §4.5.2.
+    let mut stuffed = Vec::with_capacity(raw_mime.len() + 64);
+    for line in raw_mime.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.starts_with(b".") {
+            stuffed.push(b'.');
+        }
+        stuffed.extend_from_slice(line);
+        stuffed.extend_from_slice(b"\r\n");
+    }
+    stuffed.extend_from_slice(b".\r\n");
+    io.get_mut()
+        .write_all(&stuffed)
+        .await
+        .map_err(|e| e.to_string())?;
+    io.get_mut().flush().await.map_err(|e| e.to_string())?;
+    let (code, line) = smtp_read_reply(&mut io).await?;
+    if code / 100 != 2 {
+        return Err(format!("SMTP DATA refused: {line}"));
+    }
+    let _ = smtp_cmd(&mut io, "QUIT", 2, "QUIT").await;
+    Ok(())
+}
+
+async fn jmap_send(
+    account: &MailAccount,
+    req: &SendMailRequest,
+    message_id: &str,
+) -> Result<(), String> {
+    if account.jmap_url.trim().is_empty() {
+        return Err(format!("{} has no JMAP URL configured", account.name()));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(IO_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let session: Value = client
+        .get(&account.jmap_url)
+        .bearer_auth(&account.password)
+        .send()
+        .await
+        .map_err(|e| format!("JMAP session failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("JMAP session refused: {}", e.status().unwrap_or_default()))?
+        .json()
+        .await
+        .map_err(|e| format!("JMAP session invalid JSON: {e}"))?;
+    let api_url = session["apiUrl"]
+        .as_str()
+        .ok_or("JMAP session has no apiUrl")?;
+    let account_id = session["primaryAccounts"]["urn:ietf:params:jmap:mail"]
+        .as_str()
+        .ok_or("JMAP session has no mail account")?;
+    let to_jmap_addrs = |list: &[String]| -> Result<Vec<Value>, String> {
+        list.iter()
+            .map(|a| Ok(json!({ "email": bare_email(a)? })))
+            .collect()
+    };
+    let mut email_obj = json!({
+        "from": [{ "email": account.email }],
+        "to": to_jmap_addrs(&req.to)?,
+        "subject": sanitize_header(&req.subject, "subject")?,
+        "messageId": [message_id.trim_matches(['<', '>'])],
+        "bodyValues": {}
+    });
+    if !req.cc.is_empty() {
+        email_obj["cc"] = Value::Array(to_jmap_addrs(&req.cc)?);
+    }
+    if !req.bcc.is_empty() {
+        email_obj["bcc"] = Value::Array(to_jmap_addrs(&req.bcc)?);
+    }
+    if let Some(irt) = &req.in_reply_to {
+        email_obj["inReplyTo"] = json!([irt.trim_matches(['<', '>'])]);
+    }
+    if !req.references.is_empty() {
+        email_obj["references"] = json!(
+            req.references
+                .iter()
+                .map(|r| r.trim_matches(['<', '>']))
+                .collect::<Vec<_>>()
+        );
+    }
+    if let Some(text) = &req.text {
+        email_obj["textBody"] = json!([{ "partId": "text", "type": "text/plain" }]);
+        email_obj["bodyValues"]["text"] = json!({ "value": text });
+    }
+    if let Some(html) = &req.html {
+        email_obj["htmlBody"] = json!([{ "partId": "html", "type": "text/html" }]);
+        email_obj["bodyValues"]["html"] = json!({ "value": html });
+    }
+    let body = json!({
+        "using": [
+            "urn:ietf:params:jmap:core",
+            "urn:ietf:params:jmap:mail",
+            "urn:ietf:params:jmap:submission"
+        ],
+        "methodCalls": [
+            ["Identity/get", { "accountId": account_id }, "i"],
+            ["Email/set", {
+                "accountId": account_id,
+                "create": { "draft": email_obj }
+            }, "e"],
+            ["EmailSubmission/set", {
+                "accountId": account_id,
+                "create": {
+                    "sub": {
+                        "emailId": "#draft",
+                        "#identityId": { "resultOf": "i", "name": "Identity/get", "path": "/list/0/id" }
+                    }
+                }
+            }, "s"]
+        ]
+    });
+    client
+        .post(api_url)
+        .bearer_auth(&account.password)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("JMAP send failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("JMAP send refused: {}", e.status().unwrap_or_default()))?;
+    Ok(())
 }
 
 // --- IMAP -------------------------------------------------------------------
@@ -996,5 +2144,72 @@ mod tests {
             "the IMAP server refused the sign-in: NO [AUTHENTICATIONFAILED] Invalid credentials (Failure) (status 400, scope https://mail.google.com/)"
         );
         assert!(!err.contains("old"));
+    }
+
+    #[test]
+    fn build_mime_message_includes_cc_reply_headers_and_attachments_and_hides_bcc() {
+        let req = SendMailRequest {
+            to: vec!["Alice <alice@example.com>".into()],
+            cc: vec!["bob@example.com".into()],
+            bcc: vec!["secret@example.com".into()],
+            subject: "Re: Hello".into(),
+            text: Some("Plain body".into()),
+            html: Some("<p>HTML body</p>".into()),
+            account: None,
+            in_reply_to: Some("<orig@example.com>".into()),
+            references: vec!["<root@example.com>".into(), "<orig@example.com>".into()],
+            attachments: vec![MailAttachmentInput {
+                filename: "note.txt".into(),
+                content_type: Some("text/plain".into()),
+                content_base64: data_encoding::BASE64.encode(b"attached bytes"),
+            }],
+        };
+        let (raw, rcpts) = build_mime_message(
+            "me@example.com",
+            &req,
+            "<new@example.com>",
+            "Fri, 04 Dec 2026 12:00:00 +0000",
+        )
+        .unwrap();
+        assert_eq!(
+            rcpts,
+            vec!["alice@example.com", "bob@example.com", "secret@example.com"]
+        );
+        let text = String::from_utf8(raw).unwrap();
+        assert!(text.contains("Cc: bob@example.com\r\n"));
+        assert!(!text.contains("secret@example.com"));
+        assert!(text.contains("In-Reply-To: <orig@example.com>\r\n"));
+        assert!(text.contains("References: <root@example.com> <orig@example.com>\r\n"));
+        assert!(text.contains("multipart/mixed"));
+        assert!(text.contains("multipart/alternative"));
+        assert!(text.contains("filename=\"note.txt\""));
+
+        let parsed = parse_raw_message(text.as_bytes(), "fallback", "me@example.com", false);
+        assert_eq!(parsed.id, "<new@example.com>");
+        assert_eq!(parsed.cc, vec!["bob@example.com"]);
+        assert_eq!(parsed.in_reply_to.as_deref(), Some("<orig@example.com>"));
+        assert_eq!(parsed.text, "Plain body");
+        assert_eq!(parsed.html.as_deref(), Some("<p>HTML body</p>"));
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "note.txt");
+        assert_eq!(parsed.attachments[0].size, 14);
+    }
+
+    #[test]
+    fn build_mime_message_rejects_header_injection() {
+        let req = SendMailRequest {
+            to: vec!["alice@example.com".into()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Hi\r\nBcc: evil@example.com".into(),
+            text: Some("hi".into()),
+            html: None,
+            account: None,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+        };
+        let err = build_mime_message("me@example.com", &req, "<id@x>", "date").unwrap_err();
+        assert!(err.contains("line breaks"));
     }
 }

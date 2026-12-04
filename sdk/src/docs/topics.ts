@@ -11,11 +11,11 @@ export const CONCEPT_DOCS: DocEntry[] = [
     source: "sdk",
     body: [
       'Import the ready client with `import { prism } from "@prism/sdk"` and run scripts with Bun.',
-      "Use `prism.fetch` for credentialed requests, `prism.docs` for API documentation, `prism.memory` for shared cross-agent memory, `prism.status` to show the owner what your thread is doing, and `prism.messages` to send a message as the owner once they approve it.",
+      "Use `prism.fetch` for credentialed requests, `prism.docs` for API documentation, `prism.memory` for shared cross-agent memory, `prism.mail` for searching, inspecting, sending and replying to email, `prism.status` to show the owner what your thread is doing, and `prism.messages` to send a message as the owner once they approve it.",
       "Load docs progressively: `prism.docs.search(query)` returns short hits; `prism.docs.get(topic)` loads one topic with its signature, examples and related topics.",
     ].join("\n\n"),
     examples: ['import { prism } from "@prism/sdk";\nconst hits = await prism.docs.search("shared memory", { scope: "sdk" });'],
-    related: ["config", "errors", "fetch", "docs.search", "memory.search", "status", "messages"],
+    related: ["config", "errors", "fetch", "docs.search", "memory.search", "mail", "status", "messages"],
   },
   {
     topic: "config",
@@ -76,5 +76,20 @@ export const CONCEPT_DOCS: DocEntry[] = [
       'import { prism } from "@prism/sdk";\nconst msg = await prism.messages.send({ to: "Anna", text: "The build is green, merging now." });\nconst done = await prism.messages.wait(msg.id);\nconsole.log(done.state, done.error ?? "");',
     ],
     related: ["messages.send", "messages.wait", "messages.get", "types.OutboundMessage", "types.SendMessageInput"],
+  },
+  {
+    topic: "mail",
+    title: "Searching, inspecting and sending email",
+    summary: "Read-only mail search and metadata inspection, plus sending and replying with CC and attachments.",
+    source: "sdk",
+    body: [
+      "`prism.mail.search(query)` searches the owner's configured mail accounts (IMAP EXAMINE/BODY.PEEK or JMAP) read-only, newest first, returning the same `[{id, account, from, to, subject, date, unseen}]` shape as the subscription script runtime.",
+      "`prism.mail.get(id, { account })` inspects one email read-only, returning safe metadata headers (`From`, `To`, `Cc`, `Reply-To`, `In-Reply-To`, `References`, `List-Id`, …), plain/HTML body, and attachment metadata.",
+      "`prism.mail.send(input)` sends an email with `to`, optional `cc`/`bcc`, `subject`, `text`/`html`, `inReplyTo`/`references`, and base64 `attachments`. `prism.mail.reply(input)` loads the original message, sets `In-Reply-To`, `References`, `Re:` subject, and recipients (supporting `replyAll: true`), and sends the reply.",
+    ].join("\n\n"),
+    examples: [
+      'import { prism } from "@prism/sdk";\nconst hits = await prism.mail.search({ unseen: true, limit: 5 });\nconst msg = await prism.mail.get(hits[0].id, { account: hits[0].account });\nawait prism.mail.reply({ messageId: msg.id, text: "Received, thanks!" });',
+    ],
+    related: ["mail.search", "mail.get", "mail.send", "mail.reply", "types.MailSearchQuery", "types.MailItem", "types.MailMessage", "types.SendMailInput", "types.ReplyMailInput"],
   },
 ];

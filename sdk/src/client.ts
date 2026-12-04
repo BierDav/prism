@@ -10,11 +10,18 @@ import type {
   DeleteMemoryOptions,
   DocEntry,
   DocHit,
+  MailGetOptions,
+  MailItem,
+  MailMessage,
+  MailSearchQuery,
   MemoryEntry,
   OutboundMessage,
+  ReplyMailInput,
   SaveMemoryInput,
   SearchOptions,
+  SendMailInput,
   SendMessageInput,
+  SentMail,
   StatusOptions,
   StatusSummary,
   StatusSurface,
@@ -81,6 +88,8 @@ export class PrismClient {
   readonly status: StatusApi;
   /** Messages sent as the owner, once they approve. */
   readonly messages: MessagesApi;
+  /** The owner's email accounts: read-only search, metadata inspection, sending and replies. */
+  readonly mail: MailApi;
   /** The T3 thread this client speaks for, if known (`PRISM_THREAD_ID`, then `T3CODE_THREAD_ID`). */
   readonly threadId: string | undefined;
 
@@ -96,6 +105,7 @@ export class PrismClient {
     this.memory = new MemoryApi(this);
     this.status = new StatusApi(this);
     this.messages = new MessagesApi(this);
+    this.mail = new MailApi(this);
   }
 
   /** @internal The thread a call is about: the one it names, else this client's. */
@@ -512,5 +522,155 @@ export class MessagesApi {
       if (FINISHED.has(message.state) || Date.now() + interval > deadline) return message;
       await new Promise((resolve) => setTimeout(resolve, interval));
     }
+  }
+}
+
+function normalizeAddresses(value: string | string[] | undefined, what: string, required: boolean): string[] {
+  if (value === undefined) {
+    if (required) throw new PrismError(`${what} is required`, "invalid");
+    return [];
+  }
+  const list = Array.isArray(value) ? value : [value];
+  const cleaned = list.map((s) => (typeof s === "string" ? s.trim() : "")).filter(Boolean);
+  if (required && cleaned.length === 0) {
+    throw new PrismError(`${what} must contain at least one email address`, "invalid");
+  }
+  return cleaned;
+}
+
+export class MailApi {
+  readonly #client: PrismClient;
+  constructor(client: PrismClient) {
+    this.#client = client;
+  }
+
+  /**
+   * Searches the owner's mail accounts read-only (nothing is marked read),
+   * newest first. Uses the same arguments and result shape as the script
+   * runtime's `mail.search`.
+   *
+   * @topic mail.search
+   * @example
+   * const hits = await prism.mail.search({ from: "github.com", unseen: true, limit: 10 });
+   */
+  async search(query: MailSearchQuery = {}): Promise<MailItem[]> {
+    const params = new URLSearchParams();
+    if (query.from) params.set("from", query.from);
+    if (query.to) params.set("to", query.to);
+    if (query.subject) params.set("subject", query.subject);
+    if (query.text) params.set("text", query.text);
+    if (query.since !== undefined) {
+      const since = query.since instanceof Date ? Math.floor(query.since.getTime() / 1000) : query.since;
+      params.set("since", String(since));
+    }
+    if (query.unseen !== undefined) params.set("unseen", String(query.unseen));
+    if (query.account) params.set("account", query.account);
+    if (query.limit !== undefined) params.set("limit", String(query.limit));
+    const qs = params.toString();
+    const answer = await this.#client.call<{ messages: MailItem[] }>("GET", qs ? `/v1/mail/search?${qs}` : "/v1/mail/search");
+    return answer.messages ?? [];
+  }
+
+  /**
+   * Inspects one email read-only by its `id` (Message-ID from `mail.search`),
+   * returning metadata headers (`From`, `To`, `Cc`, `Reply-To`, `In-Reply-To`,
+   * `References`, `List-Id`, …), plain/HTML body, and attachment metadata.
+   *
+   * @topic mail.get
+   * @example
+   * const msg = await prism.mail.get(hits[0].id, { account: hits[0].account });
+   * console.log(msg.headers, msg.attachments);
+   */
+  async get(id: string, options: MailGetOptions = {}): Promise<MailMessage> {
+    requireText(id, "id");
+    const qs = options.account ? `?${new URLSearchParams({ account: options.account }).toString()}` : "";
+    const answer = await this.#client.call<{ message: MailMessage }>("GET", `/v1/mail/messages/${seg(id)}${qs}`);
+    return answer.message;
+  }
+
+  /**
+   * Sends an email from one of the owner's configured mail accounts, with
+   * optional `cc`, `bcc`, `html`, `inReplyTo`, `references` and base64
+   * `attachments`.
+   *
+   * @topic mail.send
+   * @example
+   * await prism.mail.send({
+   *   to: "alice@example.com",
+   *   cc: ["bob@example.com"],
+   *   subject: "Build report",
+   *   text: "Attached is the summary.",
+   *   attachments: [{ filename: "report.txt", contentType: "text/plain", contentBase64: btoa("ok") }],
+   * });
+   */
+  async send(input: SendMailInput): Promise<SentMail> {
+    const to = normalizeAddresses(input?.to, "to", true);
+    const cc = normalizeAddresses(input?.cc, "cc", false);
+    const bcc = normalizeAddresses(input?.bcc, "bcc", false);
+    const subject = requireText(input?.subject, "subject");
+    if (!input.text && !input.html) {
+      throw new PrismError("mail.send requires text or html", "invalid");
+    }
+    const answer = await this.#client.call<{ sent: SentMail }>("POST", "/v1/mail/send", {
+      to,
+      cc,
+      bcc,
+      subject,
+      ...(input.text !== undefined ? { text: input.text } : {}),
+      ...(input.html !== undefined ? { html: input.html } : {}),
+      ...(input.account ? { account: input.account } : {}),
+      ...(input.inReplyTo ? { inReplyTo: input.inReplyTo } : {}),
+      ...(input.references?.length ? { references: input.references } : {}),
+      ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+    });
+    return answer.sent;
+  }
+
+  /**
+   * Replies to an existing email by its `messageId`, automatically populating
+   * `In-Reply-To`, `References`, `Re:` subject, and recipients (or all
+   * participants when `replyAll: true`).
+   *
+   * @topic mail.reply
+   * @example
+   * await prism.mail.reply({
+   *   messageId: hits[0].id,
+   *   text: "Sounds good, thanks!",
+   *   cc: ["team@example.com"],
+   * });
+   */
+  async reply(input: ReplyMailInput): Promise<SentMail> {
+    const messageId = requireText(input?.messageId, "messageId");
+    const original = await this.get(messageId, { account: input.account });
+    const to = input.to
+      ? normalizeAddresses(input.to, "to", true)
+      : [original.replyTo || original.from].filter(Boolean);
+    if (to.length === 0) {
+      throw new PrismError("mail.reply could not determine a recipient from the original message", "invalid");
+    }
+    let cc = normalizeAddresses(input.cc, "cc", false);
+    if (input.replyAll) {
+      const self = original.account.toLowerCase();
+      const extra = [
+        ...original.to.split(",").map((s) => s.trim()).filter(Boolean),
+        ...original.cc,
+      ].filter((a) => !a.toLowerCase().includes(self) && !to.includes(a));
+      cc = Array.from(new Set([...cc, ...extra]));
+    }
+    const baseSubject = original.subject.trim();
+    const subject = input.subject?.trim() || (/^re:/i.test(baseSubject) ? baseSubject : `Re: ${baseSubject}`);
+    const references = Array.from(new Set([...original.references, original.id]));
+    return this.send({
+      to,
+      cc,
+      bcc: input.bcc,
+      subject,
+      text: input.text,
+      html: input.html,
+      account: input.account ?? original.account,
+      inReplyTo: original.id,
+      references,
+      attachments: input.attachments,
+    });
   }
 }

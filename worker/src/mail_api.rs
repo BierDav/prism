@@ -1,0 +1,309 @@
+//! Mail HTTP surface for the Prism SDK (`docs/prism-sdk.md`):
+//!
+//! - `GET /v1/mail/search`: read-only search across the owner's configured mail
+//!   accounts (`mail.accounts`, IMAP EXAMINE/BODY.PEEK or JMAP, QuickMe XOAUTH2).
+//! - `GET /v1/mail/messages/{id}[?account=…]`: read-only inspection of one
+//!   message's metadata headers, body, and attachment metadata.
+//! - `POST /v1/mail/send`: send an email or reply (with To, CC, BCC,
+//!   In-Reply-To, References, HTML/text, and attachments) over SMTP or JMAP.
+//!
+//! Every route passes through `authorize()` (`MailRead` for search/get,
+//! `MailWrite` for send), is rate-limited per caller identity, and never
+//! includes passwords or tokens in responses, logs, or errors.
+
+use crate::admin::error;
+use crate::authorize::MachineIdentity;
+use crate::http::AppState;
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+/// Maximum JSON body for `POST /v1/mail/send` (16 MiB, allowing base64 attachments).
+pub(crate) const MAX_SEND_BODY_BYTES: usize = 16 << 20;
+
+/// Maximum mail searches/reads per caller per window, matching the script
+/// runtime's `MAX_MAIL_SEARCHES`.
+pub const MAX_MAIL_SEARCHES: usize = 10;
+/// Maximum mail sends per caller per window.
+pub const MAX_MAIL_SENDS: usize = 10;
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct RateLimiter {
+    window: Duration,
+    limit: usize,
+    buckets: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl RateLimiter {
+    fn new(limit: usize, window: Duration) -> Self {
+        Self {
+            window,
+            limit,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn check(&self, caller: &str) -> Result<(), Response> {
+        let now = Instant::now();
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = buckets.entry(caller.to_string()).or_default();
+        while entries
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= self.window)
+        {
+            entries.pop_front();
+        }
+        if entries.len() >= self.limit {
+            return Err(error(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "mail rate limit exceeded (at most {} requests per {} s)",
+                    self.limit,
+                    self.window.as_secs()
+                ),
+                "rate_limited",
+            ));
+        }
+        entries.push_back(now);
+        Ok(())
+    }
+}
+
+static READ_LIMITER: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(MAX_MAIL_SEARCHES, RATE_WINDOW));
+static SEND_LIMITER: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(MAX_MAIL_SENDS, RATE_WINDOW));
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SearchParams {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub subject: Option<String>,
+    pub text: Option<String>,
+    /// Unix seconds or ISO-8601 date string.
+    pub since: Option<String>,
+    pub unseen: Option<bool>,
+    pub account: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GetParams {
+    pub account: Option<String>,
+}
+
+fn parse_since(raw: Option<&str>) -> Result<Option<f64>, Response> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Ok(secs) = s.parse::<f64>()
+        && secs.is_finite()
+    {
+        return Ok(Some(secs));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Ok(Some(dt.timestamp() as f64));
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        && let Some(dt) = date.and_hms_opt(0, 0, 0)
+    {
+        return Ok(Some(dt.and_utc().timestamp() as f64));
+    }
+    Err(error(
+        StatusCode::BAD_REQUEST,
+        format!("since is not a Unix timestamp or ISO date: {s}"),
+        "invalid",
+    ))
+}
+
+#[cfg(feature = "scripts")]
+async fn load_accounts_and_tokens(
+    state: &AppState,
+    now: i64,
+) -> (
+    Vec<crate::subscriptions::mail::MailAccount>,
+    crate::quickme::MailTokens,
+) {
+    use crate::subscriptions::mail;
+    let accounts = match state.client.get_setting(mail::MAIL_SETTING).await {
+        Ok(Some(json)) => mail::parse_accounts(&json),
+        _ => Vec::new(),
+    };
+    let tokens = if accounts
+        .iter()
+        .any(|a| a.auth == crate::quickme::AUTH_QUICKME)
+    {
+        crate::quickme::MailTokens::load(&state.client, &state.cfg, now).await
+    } else {
+        crate::quickme::MailTokens::none()
+    };
+    (accounts, tokens)
+}
+
+#[cfg(feature = "scripts")]
+pub(crate) async fn search_mail(
+    State(state): State<AppState>,
+    Extension(MachineIdentity(caller)): Extension<MachineIdentity>,
+    Query(params): Query<SearchParams>,
+) -> Response {
+    if let Err(resp) = READ_LIMITER.check(&caller) {
+        return resp;
+    }
+    let since = match parse_since(params.since.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let now = (state.now_fn)();
+    let (accounts, tokens) = load_accounts_and_tokens(&state, now).await;
+    let query = crate::subscriptions::runtime::MailQuery {
+        from: params.from,
+        to: params.to,
+        subject: params.subject,
+        text: params.text,
+        since,
+        unseen: params.unseen,
+        account: params.account,
+        limit: params.limit.map(|l| l as f64),
+    };
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    match crate::subscriptions::mail::search(&accounts, &query, now, deadline, &tokens).await {
+        Ok(messages) => (StatusCode::OK, Json(json!({ "messages": messages }))).into_response(),
+        Err(err) => map_mail_error(err),
+    }
+}
+
+#[cfg(not(feature = "scripts"))]
+pub(crate) async fn search_mail() -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Mail API is unavailable in this build.",
+        "unavailable",
+    )
+}
+
+#[cfg(feature = "scripts")]
+pub(crate) async fn get_mail_message(
+    State(state): State<AppState>,
+    Extension(MachineIdentity(caller)): Extension<MachineIdentity>,
+    Path(id): Path<String>,
+    Query(params): Query<GetParams>,
+) -> Response {
+    if let Err(resp) = READ_LIMITER.check(&caller) {
+        return resp;
+    }
+    let id = id.trim();
+    if id.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "id must not be empty", "invalid");
+    }
+    let now = (state.now_fn)();
+    let (accounts, tokens) = load_accounts_and_tokens(&state, now).await;
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    match crate::subscriptions::mail::get_message(
+        &accounts,
+        id,
+        params.account.as_deref(),
+        deadline,
+        &tokens,
+    )
+    .await
+    {
+        Ok(message) => (StatusCode::OK, Json(json!({ "message": message }))).into_response(),
+        Err(err) => map_mail_error(err),
+    }
+}
+
+#[cfg(not(feature = "scripts"))]
+pub(crate) async fn get_mail_message() -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Mail API is unavailable in this build.",
+        "unavailable",
+    )
+}
+
+#[cfg(feature = "scripts")]
+pub(crate) async fn send_mail(
+    State(state): State<AppState>,
+    Extension(MachineIdentity(caller)): Extension<MachineIdentity>,
+    Json(req): Json<crate::subscriptions::mail::SendMailRequest>,
+) -> Response {
+    if let Err(resp) = SEND_LIMITER.check(&caller) {
+        return resp;
+    }
+    let now = (state.now_fn)();
+    let (accounts, tokens) = load_accounts_and_tokens(&state, now).await;
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    match crate::subscriptions::mail::send_mail(&accounts, &req, deadline, &tokens).await {
+        Ok(sent) => (StatusCode::OK, Json(json!({ "sent": sent }))).into_response(),
+        Err(err) => map_mail_error(err),
+    }
+}
+
+#[cfg(not(feature = "scripts"))]
+pub(crate) async fn send_mail() -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Mail API is unavailable in this build.",
+        "unavailable",
+    )
+}
+
+#[cfg(feature = "scripts")]
+fn map_mail_error(err: String) -> Response {
+    let lower = err.to_lowercase();
+    if lower.contains("not found") || lower.contains("no message") {
+        error(StatusCode::NOT_FOUND, err, "not_found")
+    } else if lower.contains("no mail account")
+        || lower.contains("multiple mail accounts")
+        || lower.contains("must ")
+        || lower.contains("invalid")
+        || lower.contains("non-ascii")
+        || lower.contains("required")
+        || lower.contains("too large")
+    {
+        error(StatusCode::BAD_REQUEST, err, "invalid")
+    } else {
+        error(StatusCode::BAD_GATEWAY, err, "unavailable")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limiter_blocks_after_limit() {
+        let limiter = RateLimiter::new(MAX_MAIL_SEARCHES, Duration::from_secs(60));
+        for _ in 0..MAX_MAIL_SEARCHES {
+            assert!(limiter.check("dev-a").is_ok());
+        }
+        let blocked = limiter.check("dev-a").unwrap_err();
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        // Separate caller has its own bucket.
+        assert!(limiter.check("dev-b").is_ok());
+    }
+
+    #[test]
+    fn parse_since_accepts_unix_and_iso_and_rejects_garbage() {
+        assert_eq!(parse_since(None).unwrap(), None);
+        assert_eq!(parse_since(Some("1700000000")).unwrap(), Some(1700000000.0));
+        assert_eq!(
+            parse_since(Some("2026-12-01")).unwrap(),
+            Some(1796083200.0)
+        );
+        assert!(parse_since(Some("2026-12-01T10:00:00Z")).unwrap().is_some());
+        assert_eq!(
+            parse_since(Some("not-a-date")).unwrap_err().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+}
