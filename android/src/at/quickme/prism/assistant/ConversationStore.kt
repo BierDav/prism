@@ -128,7 +128,13 @@ object ConversationStore {
     /** A file for [id] (IDs are letters, digits and `-_.:`). */
     private fun file(c: Context, id: String, suffix: String) = File(dir(c), id.replace(':', '_') + suffix)
 
+    private val deleted = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     private fun tombstoned(c: Context, id: String) = file(c, id, DELETED).exists() || file(c, id, GONE).exists()
+
+    /** Whether [id] was deleted here (pending or sent). */
+    fun isDeleted(c: Context, id: String): Boolean =
+        id.isNotBlank() && (id in deleted || tombstoned(c.applicationContext, id))
 
     /**
      * Keeps [s] on the phone now and sends it to the replica. It replaces
@@ -171,8 +177,10 @@ object ConversationStore {
      */
     fun delete(c: Context, id: String) {
         val app = c.applicationContext
+        deleted.add(id)
         AssistantSession.deleted(id)
         AssistantMemory(app).forget(id)
+        ThreadChats.forget(app, id)
         synchronized(recent) { recent.remove(id) }
         scope.launch {
             files.withLock {
@@ -349,6 +357,8 @@ object ConversationStore {
         } catch (e: PrismError) {
             when {
                 e.status == 410 -> {
+                    deleted.add(s.id)
+                    ThreadChats.forget(app, s.id)
                     files.withLock {
                         writeText(file(app, s.id, GONE), s.id)
                         f.delete()

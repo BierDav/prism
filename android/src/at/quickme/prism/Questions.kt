@@ -202,12 +202,15 @@ object QuestionNotifications {
         c: Context, id: String, agentId: String, threadId: String, host: String, environmentId: String,
         tag: String, title: String, text: String, quiet: Boolean,
     ) {
-        // A thread an assistant chat was handed to: that chat, which shows
-        // the question inline; any other thread's on its own screen.
-        val chat = at.quickme.prism.assistant.ThreadChats.chat(c, agentId, threadId)
+        // A thread an assistant chat currently follows: that chat, which shows
+        // the question inline (falling back to QuestionActivity if the chat
+        // switches threads, is deleted, or fails to load); any other thread's
+        // on its own screen.
+        val chat = at.quickme.prism.assistant.ThreadChats.chatForAsk(c, agentId, threadId)
         val open = PendingIntent.getActivity(
-            c, tag.hashCode(),
-            if (chat != null) at.quickme.prism.assistant.AssistHistory.intent(c, chat) else QuestionActivity.intent(c, id),
+            c, if (chat != null) tag.hashCode() xor 1 else tag.hashCode(),
+            if (chat != null) at.quickme.prism.assistant.AssistHistory.questionIntent(c, chat, id, agentId, threadId)
+            else QuestionActivity.intent(c, id),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val builder = Notification.Builder(c, PrismPush.CHANNEL_AGENTS)

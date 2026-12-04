@@ -141,6 +141,19 @@ import kotlinx.coroutines.launch
 /** The history screen's entry point. */
 object AssistHistory {
     internal const val EXTRA_CONVERSATION = "conversation"
+    private const val EXTRA_ASK_KIND = "ask_kind"
+    private const val EXTRA_ASK_ID = "ask_id"
+    private const val EXTRA_ASK_THREADS = "ask_threads"
+    private const val KIND_APPROVAL = "approval"
+    private const val KIND_QUESTION = "question"
+
+    /** Fallback target carried by an ask notification targeting a chat. */
+    internal data class AskFallback(val kind: String, val askId: String, val threadIds: List<String>) {
+        fun fallbackIntent(c: Context): Intent = when (kind) {
+            KIND_APPROVAL -> at.quickme.prism.Approver.openIntent(c, askId)
+            else -> at.quickme.prism.QuestionActivity.intent(c, askId)
+        }
+    }
 
     fun open(c: Context) {
         c.startActivity(Intent(c, AssistHistoryActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -148,13 +161,41 @@ object AssistHistory {
 
     /**
      * The history screen with conversation [id] open: a follow-up's
-     * notification (Waiter), and the question or approval of the thread the
-     * chat was handed to (ThreadChats), which it shows inline.
+     * notification (Waiter).
      */
     fun intent(c: Context, id: String): Intent =
         Intent(c, AssistHistoryActivity::class.java)
             .putExtra(EXTRA_CONVERSATION, id)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+
+    /**
+     * Opens conversation [id] for approval [approvalId] from [threadId],
+     * falling back to ApproveActivity if the chat no longer follows that
+     * thread, was deleted, or fails to load.
+     */
+    fun approvalIntent(c: Context, id: String, approvalId: String, vararg threadIds: String?): Intent =
+        intent(c, id)
+            .putExtra(EXTRA_ASK_KIND, KIND_APPROVAL)
+            .putExtra(EXTRA_ASK_ID, approvalId)
+            .putExtra(EXTRA_ASK_THREADS, threadIds.filterNotNull().filter { it.isNotBlank() }.distinct().toTypedArray())
+
+    /**
+     * Opens conversation [id] for question [questionId] from [threadIds],
+     * falling back to QuestionActivity if the chat no longer follows that
+     * thread, was deleted, or fails to load.
+     */
+    fun questionIntent(c: Context, id: String, questionId: String, vararg threadIds: String?): Intent =
+        intent(c, id)
+            .putExtra(EXTRA_ASK_KIND, KIND_QUESTION)
+            .putExtra(EXTRA_ASK_ID, questionId)
+            .putExtra(EXTRA_ASK_THREADS, threadIds.filterNotNull().filter { it.isNotBlank() }.distinct().toTypedArray())
+
+    internal fun askOf(i: Intent?): AskFallback? {
+        val kind = i?.getStringExtra(EXTRA_ASK_KIND)?.takeIf { it == KIND_APPROVAL || it == KIND_QUESTION } ?: return null
+        val askId = i.getStringExtra(EXTRA_ASK_ID)?.takeIf { it.isNotBlank() } ?: return null
+        val threads = i.getStringArrayExtra(EXTRA_ASK_THREADS)?.filter { it.isNotBlank() }.orEmpty()
+        return AskFallback(kind, askId, threads)
+    }
 }
 
 class AssistHistoryActivity : ComponentActivity() {
@@ -162,7 +203,13 @@ class AssistHistoryActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         val open = if (savedInstanceState == null) intent.getStringExtra(AssistHistory.EXTRA_CONVERSATION) else null
-        setContent { PrismTheme { HistoryScreen(open = open, onClose = ::finish) } }
+        val ask = if (savedInstanceState == null) AssistHistory.askOf(intent) else null
+        if (ask != null && (open.isNullOrBlank() || !ThreadChats.canOpenForAsk(this, open, ask.threadIds))) {
+            startActivity(ask.fallbackIntent(this))
+            finish()
+            return
+        }
+        setContent { PrismTheme { HistoryScreen(open = open, ask = ask, onClose = ::finish) } }
     }
 }
 
@@ -173,7 +220,7 @@ class AssistHistoryActivity : ComponentActivity() {
 data class HistoryItem(val conversation: AssistantConversation, val waiting: Boolean = false, val problem: String = "")
 
 @Composable
-private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
+private fun HistoryScreen(open: String? = null, ask: AssistHistory.AskFallback? = null, onClose: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val device = remember { Settings.deviceName(context) }
@@ -222,7 +269,7 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
         reload++
     }
 
-    fun openConversation(id: String?) {
+    fun openConversation(id: String?, askFallback: AssistHistory.AskFallback? = null) {
         loading?.cancel()
         session?.detach()
         session = null
@@ -233,24 +280,50 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
             show(AssistantSession(context, PhoneScreenCapture.shellOnly(), resume = false))
             return
         }
-        AssistantSession.live(id)?.let { return show(it) }
+        AssistantSession.live(id)?.let { live ->
+            if (askFallback != null && !ThreadChats.follows(context, id, live.agentId, askFallback.threadIds)) {
+                ThreadChats.sync(context, id, live.agentId)
+                context.startActivity(askFallback.fallbackIntent(context))
+                onClose()
+                return
+            }
+            return show(live)
+        }
         opening = true
         loading = scope.launch {
             try {
                 val loaded = ConversationStore.load(context, id)
                 // Opened meanwhile by the overlay? Then that session.
-                show(AssistantSession.live(id) ?: AssistantSession(context, PhoneScreenCapture.shellOnly(), resume = false).also { it.open(loaded) })
+                val live = AssistantSession.live(id)
+                if (askFallback != null) {
+                    val currentAgent = live?.agentId
+                        ?: at.quickme.prism.assistant.core.Conversations.transcript(loaded.entries.map { it.id to it.body })
+                            .t3Handoff()?.second?.agentId?.takeIf { it.isNotBlank() }
+                    if (!ThreadChats.follows(context, id, currentAgent, askFallback.threadIds)) {
+                        ThreadChats.sync(context, id, currentAgent)
+                        context.startActivity(askFallback.fallbackIntent(context))
+                        onClose()
+                        return@launch
+                    }
+                }
+                show(live ?: AssistantSession(context, PhoneScreenCapture.shellOnly(), resume = false).also { it.open(loaded) })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                openError = e.message ?: "The conversation did not open."
+                if (e is PrismError && e.status == 410) ThreadChats.forget(context, id)
+                if (askFallback != null) {
+                    context.startActivity(askFallback.fallbackIntent(context))
+                    onClose()
+                } else {
+                    openError = e.message ?: "The conversation did not open."
+                }
             } finally {
                 opening = false
             }
         }
     }
 
-    LaunchedEffect(open) { if (open != null) openConversation(open) }
+    LaunchedEffect(open, ask) { if (open != null) openConversation(open, ask) }
 
     fun delete(id: String) {
         ConversationStore.delete(context, id)

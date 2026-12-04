@@ -35,7 +35,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -51,6 +50,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import at.quickme.prism.assistant.ThreadAsks
 import at.quickme.prism.assistant.core.QuestionAnswers
 import at.quickme.prism.core.Text.visible
@@ -178,10 +178,10 @@ fun InlineQuestion(q: Question, asks: ThreadAsks?, modifier: Modifier = Modifier
 fun InlineApproval(a: Approval, asks: ThreadAsks?, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val preview = LocalInspectionMode.current
-    // While it shows here, its notification stays quiet in the shade.
-    if (!preview) DisposableEffect(a.id) {
-        Approver.setInFront(context, true)
-        onDispose { Approver.setInFront(context, false) }
+    // While resumed on screen, approval notifications stay quiet in the shade.
+    if (!preview) LifecycleResumeEffect(a.id) {
+        val leave = Approver.inFront(context)
+        onPauseOrDispose { leave() }
     }
     var decision by remember(a.id) { mutableStateOf(a.decision) }
     var notice by remember(a.id) { mutableStateOf<String?>(null) }

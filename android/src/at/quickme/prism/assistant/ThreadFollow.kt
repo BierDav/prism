@@ -159,8 +159,10 @@ fun rememberFollowedAgent(
         if (bound != null) PrismPush.listen(r)
         onDispose { PrismPush.unlisten(r) }
     }
-    LaunchedEffect(bound, refresh, poke) {
+    val chatId = session?.conversationId
+    LaunchedEffect(chatId, bound, refresh, poke) {
         val agentId = bound ?: return@LaunchedEffect
+        val currentChat = chatId ?: return@LaunchedEffect
         var first = true
         var asked = 0L
         var waited = false
@@ -170,7 +172,9 @@ fun rememberFollowedAgent(
                 activity = now
                 error = null
                 ThreadSends.settle(agentId, now.items)
-                if (first) ThreadChats.note(context, session.conversationId, agentId, now.agent.t3?.threadId)
+                if (first && session.conversationId == currentChat && session.agentId == agentId) {
+                    ThreadChats.note(context, currentChat, agentId, now.agent.t3?.threadId)
+                }
                 // What it asks: on the first read (and each push), as it
                 // starts waiting for the owner, and every ASK_MS while it waits.
                 val waiting = now.agent.status == "waiting"

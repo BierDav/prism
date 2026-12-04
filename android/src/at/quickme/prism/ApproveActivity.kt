@@ -91,6 +91,7 @@ class ApproveActivity : ComponentActivity() {
 
     private var id by mutableStateOf<String?>(null)
     private var notice by mutableStateOf<String?>(null)
+    private var leaveFront: (() -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -128,11 +129,13 @@ class ApproveActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        Approver.setInFront(this, true)
+        leaveFront?.invoke()
+        leaveFront = Approver.inFront(this)
     }
 
     override fun onPause() {
-        Approver.setInFront(this, false)
+        leaveFront?.invoke()
+        leaveFront = null
         super.onPause()
     }
 
