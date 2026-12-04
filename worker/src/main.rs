@@ -25,8 +25,24 @@ async fn shutdown_signal() {
     eprintln!("prism-worker: stopping");
 }
 
+/// Rocky's own `tracing` events, to stderr, only when `RUST_LOG` is set
+/// (e.g. `rocky_sdk=debug,rocky_tcp=debug`), with a line as each span
+/// closes. Unset, nothing is installed and Rocky stays silent, as before.
+fn init_tracing() {
+    let Ok(filter) = tracing_subscriber::EnvFilter::try_from_env("RUST_LOG") else {
+        return;
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .try_init();
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    init_tracing();
     if let Some(done) = provision::command(&std::env::args().collect::<Vec<_>>()).await {
         return done;
     }

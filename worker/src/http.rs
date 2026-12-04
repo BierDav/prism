@@ -519,6 +519,11 @@ pub fn admin_routes(state: AppState) -> Router {
             get(crate::admin::get_rocky_sync),
         )
         .route(
+            "/v1/rocky/status",
+            Permission::Admin,
+            get(crate::admin::get_rocky_status),
+        )
+        .route(
             "/v1/rocky/unlink",
             Permission::Admin,
             post(crate::admin::post_rocky_unlink),

@@ -200,6 +200,11 @@ spec:
             # pod 0 had no time left to sync with its peers.
             - name: PRISM_ROCKY_STATUS_EVERY
               value: "1800"
+            # TEMPORARY (2026-12-04): Rocky's debug events for its maintainers'
+            # diagnosis of the beta.27 seal rebootstrap and connection resets.
+            # Remove once collected; unset, Rocky logs nothing.
+            - name: RUST_LOG
+              value: "warn,rocky_sdk=debug,rocky_secure::network=debug,rocky_secure::replica::compaction=debug,rocky_tcp=debug,tungstenite=debug,tokio_tungstenite=debug"
             # SQLite's temporary files: the root filesystem is read-only.
             - name: TMPDIR
               value: /tmp
