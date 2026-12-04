@@ -66,9 +66,25 @@ object ScreenContext {
         return DEICTIC_WORD.containsMatchIn(request) || DEICTIC_DIES.containsMatchIn(request)
     }
 
-    /** Strips `?query` and `#fragment` from [url] so tokens or search params never leave the phone. */
-    fun stripUrlQueryAndFragment(url: String): String =
-        url.substringBefore('#').substringBefore('?').trim()
+    /**
+     * [url] as `scheme://host[:port]/path`: no `user:password@`, `?query` or
+     * `#fragment`, so credentials, tokens and search params never leave the
+     * phone. Empty when it doesn't parse as a URL with a host.
+     */
+    fun stripUrlQueryAndFragment(url: String): String {
+        val u = try {
+            java.net.URI(url.trim())
+        } catch (e: java.net.URISyntaxException) {
+            return ""
+        }
+        val scheme = u.scheme ?: return ""
+        val host = u.host ?: return ""
+        return buildString {
+            append(scheme.lowercase()).append("://").append(host)
+            if (u.port != -1) append(':').append(u.port)
+            append(u.rawPath.orEmpty())
+        }
+    }
 
     /** [u] for the model's context, one line: "Under the overlay the owner has Firefox open, showing https://…" */
     fun describe(u: Under): String = buildString {

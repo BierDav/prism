@@ -28,7 +28,10 @@ on a command line, in logcat or in a file on the phone.
 `docs/prism-api.md` ("The Android app") has the endpoints. For staging
 assistant follow-up pictures on the workers, give the phone a per-device
 `upload_token` minted with `prism token --device david-pixel` (never the
-telemetry password). Screen capture exclusions for password managers and
+telemetry password). It reaches the phone through the replicated
+`android.settings.david-pixel` row, so anyone who can read Rocky's `settings`
+can read it, and the workers accept it only while `david-pixel` is in their
+config's `devices`: removing the device revokes it. Screen capture exclusions for password managers and
 banking apps default on the phone and can be edited in Phone › Screen privacy.
 
 ## Enrolling a phone

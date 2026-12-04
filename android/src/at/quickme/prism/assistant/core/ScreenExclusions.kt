@@ -46,6 +46,34 @@ internal object ScreenPrivacyRules {
 }
 
 /**
+ * Whether Android's invocation screenshot, which shows the whole display, may
+ * be kept. In split screen or freeform the apps beside the focused one are on
+ * it too: Android reports each through onHandleAssist (unfocused), and one
+ * that is excluded, assist-blocked (FLAG_SECURE) or sends no structure drops
+ * the full-screen picture. Only the focused app's description and the shell's
+ * snapshot of its own task stay usable.
+ */
+internal class FullScreenGuard {
+    @Volatile var blocked: Boolean = false
+        private set
+
+    /** A new invocation: nothing reported yet. */
+    fun reset() {
+        blocked = false
+    }
+
+    /**
+     * Records one window Android reports for this invocation. [pkg] null means
+     * it sent no assist structure. Returns [blocked].
+     */
+    fun onWindow(pkg: String?, assistBlocked: Boolean, excluded: Set<String>, ownPackage: String): Boolean {
+        if (pkg == ownPackage) return blocked
+        if (pkg == null || assistBlocked || ScreenExclusions.isExcluded(pkg, excluded)) blocked = true
+        return blocked
+    }
+}
+
+/**
  * Package denylist for assistant screen capture and screen context.
  *
  * A matching app is treated like a `FLAG_SECURE` window: neither its context

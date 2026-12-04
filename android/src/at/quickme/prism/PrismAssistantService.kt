@@ -15,6 +15,7 @@ import android.util.Log
 import android.app.KeyguardManager
 import android.app.assist.AssistStructure
 import at.quickme.prism.assistant.ScreenPrivacy
+import at.quickme.prism.assistant.core.FullScreenGuard
 import at.quickme.prism.assistant.core.ScreenContext
 import at.quickme.prism.watch.Watch
 import at.quickme.prism.watch.WatchAssistActivity
@@ -136,19 +137,40 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         screenshotAt = 0L
         under = null
         secure = null
+        fullScreen.reset()
     }
 
+    /** Drops the invocation screenshot when an app beside the focused one may not be shown (split screen). */
+    private val fullScreen = FullScreenGuard()
+
+    private fun blocksAssist(structure: AssistStructure): Boolean =
+        structure.windowNodeCount == 0 || (0 until structure.windowNodeCount).any { w ->
+            structure.getWindowNodeAt(w).rootViewNode?.isAssistBlocked != false
+        }
+
     override fun onHandleAssist(state: AssistState) {
-        if (!state.isFocused) return
+        if (!state.isFocused) {
+            // Another app on the display (split screen, freeform): it shows in
+            // the invocation screenshot, so it decides whether that is kept.
+            val other = state.assistStructure
+            val blocked = fullScreen.onWindow(
+                other?.activityComponent?.packageName,
+                other == null || blocksAssist(other),
+                ScreenPrivacy.excludedPackages(context),
+                context.packageName,
+            )
+            if (blocked) {
+                screenshot = null
+                screenshotAt = 0L
+            }
+            return
+        }
         // Opened on the lock screen: what shows there is not the owner's to share.
         if (locked()) return
         val structure = state.assistStructure ?: return
         val pkg = structure.activityComponent?.packageName ?: return
         if (pkg == context.packageName) return
-        if (ScreenPrivacy.isPackageExcluded(context, pkg) ||
-            structure.windowNodeCount == 0 || (0 until structure.windowNodeCount).any { w ->
-                structure.getWindowNodeAt(w).rootViewNode?.isAssistBlocked != false
-            }) {
+        if (ScreenPrivacy.isPackageExcluded(context, pkg) || blocksAssist(structure)) {
             secure = true
             under = null
             screenshot = null
@@ -177,7 +199,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
-        if (screenshot != null && (secure == true || locked())) return
+        if (screenshot != null && (secure == true || fullScreen.blocked || locked())) return
         this.screenshot = screenshot
         screenshotAt = if (screenshot != null) android.os.SystemClock.elapsedRealtime() else 0L
     }

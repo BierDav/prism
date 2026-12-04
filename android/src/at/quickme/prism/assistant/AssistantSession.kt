@@ -314,17 +314,19 @@ class AssistantSession(
      * A new thread's request went as text (a launch takes no pictures): its
      * pictures follow at once, so the thread sees the screen as the owner did.
      */
-    private suspend fun sendPictures(agentId: String, files: List<AssistAttachment>, requestId: String) {
-        if (files.none { it.isImage }) return
+    private suspend fun sendPictures(agentId: String, files: List<AssistAttachment>, requestId: String): Boolean {
+        if (files.none { it.isImage }) return true
         val key = requestId + ":pictures"
-        try {
+        return try {
             val pictures = AgentPictures.stage(app, agentId, files, key)
             val note = PICTURES_NOTE + if (pictures.missing) AgentPictures.MISSING else ""
             PrismApi.call(app) { sendToAgent(agentId, note, key, pictures.attachments) }
+            true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "sending the request's pictures to the thread failed (${e.javaClass.simpleName})")
+            false
         }
     }
 
