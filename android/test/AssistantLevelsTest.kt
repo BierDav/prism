@@ -498,4 +498,43 @@ class AssistantLevelsTest {
             )
         }
     }
+
+    @Test
+    fun withoutKoogAPhotoLevel1SkipsQueuesForAThreadAndLaterMessagesFollowIt() {
+        val koogGate = CompletableDeferred<Unit>()
+        var lightSwitched = false
+        withHarness(
+            level1 = { text, _ ->
+                if (text == "turn off the lights") {
+                    lightSwitched = true
+                    LocalRouteResult.Handled("Lights off.")
+                } else LocalRouteResult.Fallback("no_match")
+            },
+            koog = { _, _ -> koogGate.await() },
+        ) { h ->
+            h.post("read this error", requestId = "r0")
+            h.awaitUntil { h.log.contains("koog:read this error") }
+
+            h.onMain { h.configured = false }
+            // Level 1 doesn't look at a message with a picture; without Koog it goes to a thread.
+            h.post("fix this", requestId = "r1", attachments = listOf(sampleImage("photo.jpg")))
+            h.awaitUntil { !h.deciding }
+            h.post("turn off the lights", requestId = "r2")
+            delay(30)
+            h.onMain { assertFalse(lightSwitched, "Level 1 must not act ahead of a message queued for a thread") }
+
+            koogGate.complete(Unit)
+            h.awaitIdle()
+            assertFalse(lightSwitched)
+            assertEquals(
+                listOf(
+                    "L1:read this error",
+                    "koog:read this error",
+                    "startThread:r1",
+                    "thread:agent-r1:turn off the lights",
+                ),
+                h.onMain { h.log.toList() },
+            )
+        }
+    }
 }

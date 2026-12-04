@@ -842,7 +842,7 @@ pub(crate) async fn prune_scans(client: &PrismClient, now: i64) {
         eprintln!("prism-worker: pruning launch records failed: {err}");
     }
     if let Err(err) = client
-        .prune_message_attachments(now - MESSAGE_ATTACHMENTS_KEEP_SECS)
+        .prune_message_attachments(now - MESSAGE_ATTACHMENTS_KEEP_SECS, now)
         .await
     {
         eprintln!("prism-worker: pruning picture references failed: {err}");

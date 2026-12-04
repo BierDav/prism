@@ -354,7 +354,9 @@ upload bearer token (`device:<name>.<sig>`, minted with `prism token --device
 <name>` and delivered to the phone as `upload_token` through its replicated
 `android.settings.<device>` row, so every replica can read it; it is valid
 only while `<name>` is in the worker config's `devices`, and removing the
-device revokes it), or a machine token
+device revokes it once the workers and `prism host`s restart or roll out
+with the new config, since they read it once at start; a worker or host
+whose `devices` is empty refuses every device upload), or a machine token
 belonging to the agent's own machine (`403` for another machine's token; the
 shared telemetry login is not accepted). Uploads are rate-limited per caller
 (`429` with `Retry-After`). `Idempotency-Key` replays the original response

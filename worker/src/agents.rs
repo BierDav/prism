@@ -676,6 +676,15 @@ async fn send_one_message(
         .await
         .map_err(|e| e.to_string())?;
     let mut note = "";
+    // Its references expired unsent (pruned after a day): the pictures are gone.
+    if attachments.is_empty()
+        && client
+            .agent_message_attachments_expired(&req.request_id)
+            .await
+            .map_err(|e| e.to_string())?
+    {
+        note = ATTACHMENTS_MISSING;
+    }
     if !attachments.is_empty() {
         if via.is_empty() {
             let verified: Option<Vec<Value>> = event_key.and_then(|key| {
@@ -2440,7 +2449,33 @@ mod tests {
                 .contains("could not be attached")
         );
 
-        for id in ["m1", "m2", "m3", "m4", "m5", "m6"] {
+        // Refs that expired unsent (pruned after a day) leave the note too.
+        send("m7", "t-direct", shot.clone()).await;
+        assert_eq!(
+            client.prune_message_attachments(now + 1, now).await.unwrap(),
+            1
+        );
+        run_agent_messages(&client, &hub, "w0", now, 300, Some(event_key))
+            .await
+            .unwrap();
+        let sends = std::mem::take(&mut *t3.sends.lock().unwrap());
+        assert_eq!(sends.len(), 1, "{sends:?}");
+        assert_eq!(sends[0].0, "t3_thread_send");
+        assert!(
+            sends[0].1["message"]
+                .as_str()
+                .unwrap()
+                .contains("could not be attached"),
+            "{sends:?}"
+        );
+        assert!(
+            !client
+                .agent_message_attachments_expired("m7")
+                .await
+                .unwrap()
+        );
+
+        for id in ["m1", "m2", "m3", "m4", "m5", "m6", "m7"] {
             let outcome = client
                 .request_outcome(rocky_prism::RequestTable::AgentMessages, id)
                 .await

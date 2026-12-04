@@ -205,6 +205,10 @@ pub struct MessageAttachment {
 /// Prefix of the `settings` key holding a follow-up's staged attachment references.
 pub const MESSAGE_ATTACHMENTS_PREFIX: &str = "agent.message.attachments.";
 
+/// What a follow-up's attachment row holds once its references expired
+/// unsent ([`PrismClient::prune_message_attachments`]).
+pub const MESSAGE_ATTACHMENTS_EXPIRED: &str = "expired";
+
 /// The `settings` key of follow-up `request_id`'s attachments.
 pub fn message_attachments_key(request_id: &str) -> String {
     format!("{MESSAGE_ATTACHMENTS_PREFIX}{request_id}")
@@ -1513,23 +1517,43 @@ impl PrismClient {
             .map(drop)
     }
 
+    /// Whether follow-up `request_id`'s image references expired before it
+    /// was sent ([`Self::prune_message_attachments`]): it goes with a note
+    /// that its pictures are missing.
+    pub async fn agent_message_attachments_expired(
+        &self,
+        request_id: &str,
+    ) -> Result<bool, PrismError> {
+        Ok(self
+            .get_setting(&message_attachments_key(request_id))
+            .await?
+            .is_some_and(|value| value == MESSAGE_ATTACHMENTS_EXPIRED))
+    }
+
     /// Expires forgotten `agent.message.attachments.*` rows in `settings`:
-    /// any row written before `before` (even when its `agent_messages` row
-    /// was never finished or was already pruned), plus any row whose
-    /// `agent_messages` row already finished (`done_at IS NOT NULL`).
     ///
-    /// Opens no write transaction when nothing is stale.
-    pub async fn prune_message_attachments(&self, before: i64) -> Result<usize, PrismError> {
+    /// - a row whose `agent_messages` row finished, or is gone (pruned) and
+    ///   the row is older than `before` or already expired, is deleted;
+    /// - a row older than `before` whose message is still unsent becomes
+    ///   [`MESSAGE_ATTACHMENTS_EXPIRED`] (at `now`), so the message still
+    ///   goes, with a note that its pictures are missing, and the row goes
+    ///   once it has.
+    ///
+    /// Returns how many rows changed. Opens no write transaction when none.
+    pub async fn prune_message_attachments(
+        &self,
+        before: i64,
+        now: i64,
+    ) -> Result<usize, PrismError> {
         let rows = self.list_settings().await?;
-        let mut stale = Vec::new();
+        let mut delete = Vec::new();
+        let mut expire = Vec::new();
         for row in rows {
             let Some(request_id) = row.key.strip_prefix(MESSAGE_ATTACHMENTS_PREFIX) else {
                 continue;
             };
-            if row.updated_at < before {
-                stale.push(row.key);
-                continue;
-            }
+            let expired = row.value == MESSAGE_ATTACHMENTS_EXPIRED;
+            let old = row.updated_at < before;
             let mut msg_rows = self
                 .db
                 .query(
@@ -1538,21 +1562,27 @@ impl PrismClient {
                 )
                 .await
                 .map_err(storage_err)?;
-            if let Some(msg) = msg_rows.next().await.map_err(storage_err)?
-                && col_opt_i64(&msg, "done_at").is_some()
-            {
-                stale.push(row.key);
+            match msg_rows.next().await.map_err(storage_err)? {
+                Some(msg) if col_opt_i64(&msg, "done_at").is_some() => delete.push(row.key),
+                Some(_) if old && !expired => expire.push(row.key),
+                Some(_) => {}
+                None if old || expired => delete.push(row.key),
+                None => {}
             }
         }
-        if stale.is_empty() {
+        if delete.is_empty() && expire.is_empty() {
             return Ok(0);
         }
-        let count = stale.len();
+        let count = delete.len() + expire.len();
         let _guard = self.alerts_lock.lock().await;
         self.db
             .write(async move |tx| {
-                for key in stale {
+                for key in delete {
                     tx.execute("DELETE FROM settings WHERE key = ?", params![key])
+                        .await?;
+                }
+                for key in expire {
+                    crate::alerts::set_setting_tx(tx, &key, MESSAGE_ATTACHMENTS_EXPIRED, now)
                         .await?;
                 }
                 Ok::<_, rocky_sdk::Error>(())

@@ -47,30 +47,41 @@ internal object ScreenPrivacyRules {
 
 /**
  * Whether Android's invocation screenshot, which shows the whole display, may
- * be kept. In split screen or freeform the apps beside the focused one are on
- * it too: Android reports each through onHandleAssist (unfocused), and one
- * that is excluded, assist-blocked (FLAG_SECURE) or sends no structure drops
- * the full-screen picture. Only the focused app's description and the shell's
- * snapshot of its own task stay usable.
+ * be used. In split screen or freeform the apps beside the focused one are on
+ * it too. Android reports each activity on the display through onHandleAssist
+ * (AssistState index of count). The screenshot is usable only once every one
+ * of them has reported and none is excluded, assist-blocked (FLAG_SECURE) or
+ * silent (no structure). Until then, and for good when a report never comes,
+ * it isn't: fail closed. The shell's snapshot of the focused task is unaffected.
  */
 internal class FullScreenGuard {
-    @Volatile var blocked: Boolean = false
-        private set
+    private var count = 0
+    private val reported = HashSet<Int>()
+    private var blocked = false
 
-    /** A new invocation: nothing reported yet. */
+    /** A new invocation: nothing reported yet, so nothing usable. */
+    @Synchronized
     fun reset() {
+        count = 0
+        reported.clear()
         blocked = false
     }
 
     /**
-     * Records one window Android reports for this invocation. [pkg] null means
-     * it sent no assist structure. Returns [blocked].
+     * Records activity [index] of [count] that Android reported for this
+     * invocation. [pkg] null means it sent no assist structure.
      */
-    fun onWindow(pkg: String?, assistBlocked: Boolean, excluded: Set<String>, ownPackage: String): Boolean {
-        if (pkg == ownPackage) return blocked
+    @Synchronized
+    fun onWindow(index: Int, count: Int, pkg: String?, assistBlocked: Boolean, excluded: Set<String>, ownPackage: String) {
+        this.count = maxOf(this.count, count)
+        reported.add(index)
+        if (pkg == ownPackage) return
         if (pkg == null || assistBlocked || ScreenExclusions.isExcluded(pkg, excluded)) blocked = true
-        return blocked
     }
+
+    /** Every activity on the display reported, and all may be shown. */
+    val allowsFullScreenshot: Boolean
+        @Synchronized get() = !blocked && count > 0 && (0 until count).all { it in reported }
 }
 
 /**

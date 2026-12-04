@@ -41,6 +41,10 @@ fun screenContextChecks() {
     check(ScreenContext.stripUrlQueryAndFragment("https://alice:hunter2@intranet.example/x?a=1") == "https://intranet.example/x", "drop user:password")
     check(ScreenContext.stripUrlQueryAndFragment("http://bob@host.example:8080/p#f") == "http://host.example:8080/p", "drop user, keep port")
     check(ScreenContext.stripUrlQueryAndFragment("not a url") == "", "unparseable URL dropped")
+    check(ScreenContext.stripUrlQueryAndFragment("https://shop.example/cart;jsessionid=ABC123DEF456/view") == "https://shop.example/cart/view", "drop ;matrix params")
+    check(ScreenContext.stripUrlQueryAndFragment("https://drive.example/s/8f14e45fceea167a5a36dedd4bea2543/edit") == "https://drive.example/s/…/edit", "redact an opaque segment")
+    check(ScreenContext.stripUrlQueryAndFragment("https://a.example/reset/550e8400-e29b-41d4-a716-446655440000") == "https://a.example/reset/…", "redact a UUID")
+    check(ScreenContext.stripUrlQueryAndFragment("https://blog.example/2024/05/how-to-install-nix-on-macos") == "https://blog.example/2024/05/how-to-install-nix-on-macos", "keep readable segments")
     val creds = ScreenContext.describe(ScreenContext.read("Firefox", "org.mozilla.firefox", "https://alice:hunter2@intranet.example/x", emptyList()))
     check("hunter2" !in creds && "alice" !in creds && "https://intranet.example/x" in creds, "a page drops its credentials: $creds")
 

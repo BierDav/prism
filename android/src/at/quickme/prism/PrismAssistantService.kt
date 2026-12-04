@@ -107,13 +107,18 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     var fromBuds = false
         private set
 
-    /** The screen as it was when this invocation began, without the overlay, if Android sent it. */
-    @Volatile var screenshot: Bitmap? = null
-        private set
+    /** Android's invocation screenshot as it arrived; [screenshot] says whether it may be used. */
+    @Volatile private var shot: Bitmap? = null
+    @Volatile private var shotAt: Long = 0L
+
+    /**
+     * The screen as it was when this invocation began, without the overlay, if
+     * Android sent it and every app on it may be shown ([FullScreenGuard]).
+     */
+    val screenshot: Bitmap? get() = shot?.takeIf { fullScreen.allowsFullScreenshot }
 
     /** When [screenshot] came (SystemClock.elapsedRealtime), 0 without one. */
-    @Volatile var screenshotAt: Long = 0L
-        private set
+    val screenshotAt: Long get() = if (screenshot != null) shotAt else 0L
 
     /** What was open under the overlay when this invocation began, if Android said (core/ScreenContext.kt). */
     @Volatile var under: ScreenContext.Under? = null
@@ -133,14 +138,14 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     override fun onPrepareShow(args: Bundle?, showFlags: Int) {
         setUiEnabled(false) // The activity draws the overlay in the assistant layer.
         // A new invocation: the last one's screen is stale; this one's comes after onShow.
-        screenshot = null
-        screenshotAt = 0L
+        shot = null
+        shotAt = 0L
         under = null
         secure = null
         fullScreen.reset()
     }
 
-    /** Drops the invocation screenshot when an app beside the focused one may not be shown (split screen). */
+    /** Keeps the invocation screenshot unusable until every app on the display reported and may be shown (split screen). */
     private val fullScreen = FullScreenGuard()
 
     private fun blocksAssist(structure: AssistStructure): Boolean =
@@ -149,22 +154,18 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         }
 
     override fun onHandleAssist(state: AssistState) {
-        if (!state.isFocused) {
-            // Another app on the display (split screen, freeform): it shows in
-            // the invocation screenshot, so it decides whether that is kept.
-            val other = state.assistStructure
-            val blocked = fullScreen.onWindow(
-                other?.activityComponent?.packageName,
-                other == null || blocksAssist(other),
-                ScreenPrivacy.excludedPackages(context),
-                context.packageName,
-            )
-            if (blocked) {
-                screenshot = null
-                screenshotAt = 0L
-            }
-            return
-        }
+        // Every activity on the display shows in the invocation screenshot
+        // (split screen, freeform): each decides whether it may be used.
+        val reported = state.assistStructure
+        fullScreen.onWindow(
+            state.index,
+            state.count,
+            reported?.activityComponent?.packageName,
+            reported == null || blocksAssist(reported),
+            ScreenPrivacy.excludedPackages(context),
+            context.packageName,
+        )
+        if (!state.isFocused) return
         // Opened on the lock screen: what shows there is not the owner's to share.
         if (locked()) return
         val structure = state.assistStructure ?: return
@@ -173,8 +174,8 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         if (ScreenPrivacy.isPackageExcluded(context, pkg) || blocksAssist(structure)) {
             secure = true
             under = null
-            screenshot = null
-            screenshotAt = 0L
+            shot = null
+            shotAt = 0L
             return
         }
         val nodes = ArrayList<ScreenContext.Node>()
@@ -199,9 +200,9 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
-        if (screenshot != null && (secure == true || fullScreen.blocked || locked())) return
-        this.screenshot = screenshot
-        screenshotAt = if (screenshot != null) android.os.SystemClock.elapsedRealtime() else 0L
+        if (screenshot != null && (secure == true || locked())) return
+        shot = screenshot
+        shotAt = if (screenshot != null) android.os.SystemClock.elapsedRealtime() else 0L
     }
 
     override fun onShow(args: Bundle?, showFlags: Int) {
@@ -264,8 +265,8 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     }
 
     private fun dismiss() {
-        screenshot = null
-        screenshotAt = 0L
+        shot = null
+        shotAt = 0L
         under = null
         secure = null
         if (current === this) current = null

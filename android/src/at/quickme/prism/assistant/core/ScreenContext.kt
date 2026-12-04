@@ -67,9 +67,12 @@ object ScreenContext {
     }
 
     /**
-     * [url] as `scheme://host[:port]/path`: no `user:password@`, `?query` or
-     * `#fragment`, so credentials, tokens and search params never leave the
-     * phone. Empty when it doesn't parse as a URL with a host.
+     * [url] as `scheme://host[:port]/path`, safe to give a model: no
+     * `user:password@`, `?query` or `#fragment`, no `;` matrix parameters in
+     * any path segment (`;jsessionid=…`), and each opaque path segment (one
+     * that looks like a token, ID or hash, [opaque]) replaced by `…`. Readable
+     * segments (`/docs/how-to-install`, `/2024/05`) stay, so "this page" still
+     * names the page. Empty when it doesn't parse as a URL with a host.
      */
     fun stripUrlQueryAndFragment(url: String): String {
         val u = try {
@@ -79,11 +82,27 @@ object ScreenContext {
         }
         val scheme = u.scheme ?: return ""
         val host = u.host ?: return ""
+        val path = u.rawPath.orEmpty().split('/').joinToString("/") { segment ->
+            val plain = segment.substringBefore(';')
+            if (opaque(plain)) "…" else plain
+        }
         return buildString {
             append(scheme.lowercase()).append("://").append(host)
             if (u.port != -1) append(':').append(u.port)
-            append(u.rawPath.orEmpty())
+            append(path)
         }
+    }
+
+    /**
+     * A path segment that looks like a secret or an ID rather than a word:
+     * longer than 40 characters, or at least 16 of `[A-Za-z0-9_%=+.-]` mixing
+     * letters and digits (tokens, UUIDs, hashes, base64).
+     */
+    internal fun opaque(segment: String): Boolean {
+        if (segment.length > 40) return true
+        if (segment.length < 16) return false
+        if (!segment.all { it.isLetterOrDigit() || it in "_%=+.-" }) return false
+        return segment.any { it.isDigit() } && segment.any { it.isLetter() }
     }
 
     /** [u] for the model's context, one line: "Under the overlay the owner has Firefox open, showing https://…" */
