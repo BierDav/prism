@@ -987,10 +987,20 @@ directory and give it a new invitation.
 The apps open through the same `rocky-prism` call as the worker:
 `PrismClient::open_invited_with_peers(directory, invitation, network,
 peers)` on every start. With the invitation the replica joined with, it
-opens the replica (or finishes an unfinished join). A different invitation
-joins in a sibling directory first. The old replica is replaced only once
-that join has reopened, and never cleared in place. It turns on Rocky's live
-sync when a network is attached.
+opens the replica (or finishes an unfinished join). It turns on Rocky's live
+sync when a network is attached. A different invitation re-enrolls the
+device without clearing its directory in place:
+
+1. It joins in `<dir>-invite-stage/replica`, reopens it there, and writes a
+   synced `ready` marker.
+2. The old replica moves to `<dir>-invite-backup`, and the staged replica
+   moves into place. Each rename is synced.
+3. The backup goes, then the staging.
+
+The next open finishes a stop at any step from the staged replica, since by
+then the invitation is spent. It clears staging that never got its
+`ready` marker. The names are fixed, so nothing leaks. The volume needs
+room for two replicas while this runs.
 
 A worker with a configured invitation (`PRISM_WORKER_INVITATION(_FILE)`)
 opens in place the replica that invitation joined, or joins into an empty
@@ -1000,9 +1010,10 @@ data directory. Otherwise (another replica, or a recovery in progress in
 replica stays where it is. Only then do the recovery (journal and
 replacement included) and the replica in `/data/prism` move to
 `/data/prism-old-<unix seconds>`, never deleted and within the limit of
-three, and the new replica into place. A failed join keeps its staging for
-the next start, and a stop at any point resumes from the verified staged
-replica without asking the issuer again.
+three, and the new replica into place. An empty `/data/prism` is removed
+rather than set aside, so it never counts against that limit. A failed
+join keeps its staging for the next start, and a stop at any point resumes
+from the verified staged replica without asking the issuer again.
 
 Before calling Rocky, a first join records Prism's intent in the directory
 (`prism-joining`). Rocky writes its bootstrap SQLite files before its own

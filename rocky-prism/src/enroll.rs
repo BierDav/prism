@@ -143,6 +143,12 @@ pub(crate) fn has_only_join_identity(directory: &Path) -> bool {
         && entries.next().is_none()
 }
 
+/// Writes and syncs the marker that a staged re-enrollment joined and
+/// reopened (`client::finish_staged_join`), holding the invitation's digest.
+pub(crate) fn write_ready_marker(path: &Path, digest: &str) -> Result<(), PrismError> {
+    write_secret_file(path, digest)
+}
+
 /// Loads the persisted invitation digest from `directory`, if present.
 pub(crate) fn load_invitation_hash(directory: &Path) -> Result<Option<String>, PrismError> {
     Ok(read_secret_file(&directory.join(INVITATION_HASH_FILE))?.map(|s| s.trim().to_string()))
