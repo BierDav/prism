@@ -113,7 +113,7 @@ pub struct PlacementOption {
     pub value: serde_json::Value,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacementSelection {
     #[serde(rename = "instanceId")]
     pub instance_id: String,
@@ -434,11 +434,13 @@ pub struct PlacementMoveRow {
     pub id: String,
     pub machine: String,
     pub thread_id: String,
+    pub kind: String,
     pub from: PlacementSelection,
     pub to: PlacementSelection,
     pub reason: String,
     pub at: i64,
     pub state: String,
+    pub done_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -488,7 +490,7 @@ pub struct PlacementSyncReasoning {
     pub default: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacementSyncThread {
     #[serde(rename = "threadId")]
     pub thread_id: String,
@@ -498,6 +500,64 @@ pub struct PlacementSyncThread {
     pub selection: PlacementSelection,
     #[serde(default)]
     pub running: bool,
+    /// True for app-owned delegated child threads (never provider-native subagents).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegate: bool,
+    /// T3 thread status (`running`, `completed`, `failed`, `cancelled`, `interrupted`, …).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    #[serde(
+        rename = "latestRunId",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub latest_run_id: String,
+    #[serde(
+        rename = "latestRunCompletedAt",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub latest_run_completed_at: String,
+    #[serde(
+        rename = "stopRequested",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub stop_requested: bool,
+    #[serde(
+        rename = "waitingForOwner",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub waiting_for_owner: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snoozed: bool,
+    #[serde(
+        rename = "pendingBackgroundWork",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub pending_background_work: bool,
+    #[serde(
+        rename = "lastErrorClass",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub last_error_class: String,
+    #[serde(
+        rename = "lastError",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub last_error: String,
+    #[serde(
+        rename = "usageLimitResetAt",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub usage_limit_reset_at: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -506,6 +566,17 @@ pub struct PlacementMoveAck {
     pub state: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+}
+
+/// Logged to ClickHouse when Prism stops retrying a failing delegate after its
+/// restart cap is exhausted; not part of the T3 wire response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacementRestartGaveUp {
+    pub id: String,
+    pub profile: String,
+    pub thread_id: String,
+    pub from_model: String,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -517,6 +588,8 @@ pub struct PlacementSyncResponse {
     pub profiles: Vec<PlacementSyncProfileResp>,
     pub actions: PlacementSyncActions,
     pub moves: Vec<PlacementSyncMoveResp>,
+    #[serde(skip)]
+    pub restart_gave_up: Vec<PlacementRestartGaveUp>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -567,9 +640,15 @@ pub struct PlacementSyncMoveResp {
     pub id: String,
     #[serde(rename = "threadId")]
     pub thread_id: String,
+    /// Omitted for normal moves/compactions; `"restart"` for a delegate auto-restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub from: PlacementSelection,
     pub to: PlacementSelection,
     pub reason: String,
+    /// Prompt to dispatch when `kind == Some("restart")`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -651,6 +730,9 @@ pub struct PlacementMoveView {
     pub machine: String,
     #[serde(rename = "threadId")]
     pub thread_id: String,
+    /// Omitted for normal moves; `"restart"` for delegate restarts and cap-exhausted markers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub from: String,
     pub to: String,
     pub reason: String,

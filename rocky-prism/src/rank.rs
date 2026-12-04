@@ -123,7 +123,7 @@ pub fn is_placement_runnable(state: &str) -> bool {
     matches!(state, "ok" | "promoted" | "full")
 }
 
-fn accepts_new_work(entry: &PlacementEntryDecision) -> bool {
+pub(crate) fn accepts_new_work(entry: &PlacementEntryDecision) -> bool {
     is_placement_runnable(&entry.state) && entry.accepts_new_work != Some(false)
 }
 

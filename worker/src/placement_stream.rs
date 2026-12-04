@@ -617,4 +617,62 @@ mod tests {
         call(&mut socket, sync(3, report)).await;
         assert_eq!(next(&mut socket).await["result"]["moves"], json!([]));
     }
+
+    #[tokio::test]
+    async fn delivers_and_clears_a_delegate_restart_over_the_stream() {
+        let (_dir, client, base) = setup().await;
+        let now = chrono::Utc::now().timestamp();
+        client
+            .put_placement_profile(
+                "coding".into(),
+                PutPlacementProfileRequest {
+                    label: "Coding".into(),
+                    entries: vec![PutPlacementEntryInput {
+                        instance_id: "claudeAgent".into(),
+                        model: "claude-david/claude-opus-5-5".into(),
+                        reasoning: String::new(),
+                        enabled: true,
+                        session_share_of_weekly: None,
+                    }],
+                },
+                now,
+            )
+            .await
+            .unwrap();
+
+        let token = machine_token(KEY, "david-mb").unwrap();
+        let mut socket = connect(&base, Some(&token)).await.unwrap();
+        let completed_at = chrono::DateTime::from_timestamp(now - 120, 0)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut req = report();
+        let selection =
+            json!({"instanceId": "claudeAgent", "model": "claude-david/claude-opus-5-5"});
+        req["threads"] = json!([{
+            "threadId": "thr-del-1",
+            "title": "Delegate",
+            "profile": "coding",
+            "selection": selection,
+            "running": false,
+            "delegate": true,
+            "status": "failed",
+            "latestRunId": "run-1",
+            "latestRunCompletedAt": completed_at,
+            "lastErrorClass": "transport_error",
+            "lastError": "connection reset by peer"
+        }]);
+        let sync = |id, params| json!({"jsonrpc": "2.0", "method": METHOD_SYNC, "id": id, "params": params});
+        call(&mut socket, sync(1, req.clone())).await;
+        let answer = next(&mut socket).await;
+        let mv = &answer["result"]["moves"][0];
+        assert_eq!(mv["kind"], "restart");
+        assert_eq!(mv["threadId"], "thr-del-1");
+        assert_eq!(mv["to"], selection);
+        assert!(mv["prompt"].as_str().is_some_and(|p| !p.is_empty()));
+        let move_id = mv["id"].as_str().unwrap().to_string();
+
+        req["moves"] = json!([{"id": move_id, "state": "continued"}]);
+        call(&mut socket, sync(2, req)).await;
+        assert_eq!(next(&mut socket).await["result"]["moves"], json!([]));
+    }
 }

@@ -7,7 +7,9 @@
 //! - `ranking`: a host's ranking of a profile, whenever its pick or any
 //!   entry's state differs from the last one this worker wrote, with every
 //!   entry's state, reason, readings, running threads and prediction;
-//! - `move`: each move Prism asks for, once;
+//! - `move`, `compact`, `restart`: each move, in-place compaction, or delegate
+//!   auto-restart Prism asks for, once;
+//! - `restart_gave_up`: when Prism stops retrying a failing delegate after its cap;
 //! - `sync_failed`: a sync that failed, at most every 10 minutes per host.
 //!
 //! The rows go to `placement_log_url` (ClickHouse's HTTP interface) with the
@@ -189,7 +191,9 @@ fn sync_rows(
         if !seen.moves.insert(m.id.clone()) {
             continue;
         }
-        let kind = if m.from.model == m.to.model {
+        let kind = if m.kind.as_deref() == Some(rocky_prism::INSTRUCTION_KIND_RESTART) {
+            "restart"
+        } else if m.from.model == m.to.model {
             "compact"
         } else {
             "move"
@@ -201,6 +205,17 @@ fn sync_rows(
         row["reason"] = json!(m.reason);
         rows.push(row);
     }
+    for g in &resp.restart_gave_up {
+        if !seen.moves.insert(g.id.clone()) {
+            continue;
+        }
+        let mut row = base_row(worker, machine, now, "restart_gave_up");
+        row["profile"] = json!(g.profile);
+        row["thread_id"] = json!(g.thread_id);
+        row["from_model"] = json!(g.from_model);
+        row["reason"] = json!(g.reason);
+        rows.push(row);
+    }
     rows
 }
 
@@ -209,8 +224,8 @@ mod tests {
     use super::*;
     use axum::{Router, extract::Query, routing::post};
     use rocky_prism::{
-        PlacementEntryDecision, PlacementPolicy, PlacementSyncActions, PlacementSyncMoveResp,
-        PlacementSyncProfileResp,
+        PlacementEntryDecision, PlacementPolicy, PlacementRestartGaveUp, PlacementSyncActions,
+        PlacementSyncMoveResp, PlacementSyncProfileResp,
     };
     use std::collections::BTreeMap;
     use tokio::net::TcpListener;
@@ -260,6 +275,7 @@ mod tests {
             }],
             actions: PlacementSyncActions::default(),
             moves,
+            restart_gave_up: Vec::new(),
         }
     }
 
@@ -287,9 +303,11 @@ mod tests {
         let mv = PlacementSyncMoveResp {
             id: "david-mb:thr-1:claude-1/claude-opus-5-5:160".into(),
             thread_id: "thr-1".into(),
+            kind: None,
             from: sel("claude-alex/claude-opus-5-5"),
             to: sel("claude-1/claude-opus-5-5"),
             reason: "full".into(),
+            prompt: None,
         };
         let rows = sync_rows(
             &mut seen,
@@ -304,6 +322,39 @@ mod tests {
         assert_eq!(rows[1]["to_model"], "claude-1/claude-opus-5-5");
         // The same move asked again is not written again.
         assert!(sync_rows(&mut seen, "w0", "david-mb", 190, &resp("full", vec![mv])).is_empty());
+    }
+
+    #[test]
+    fn restarts_and_gave_up_events_are_written_once() {
+        let mut seen = Seen::default();
+        let restart = PlacementSyncMoveResp {
+            id: "david-mb|restart|thr-del|run-1|200".into(),
+            thread_id: "thr-del".into(),
+            kind: Some("restart".into()),
+            from: sel("claude-alex/claude-opus-5-5"),
+            to: sel("claude-alex/claude-opus-5-5"),
+            reason: "Restarting delegate after provider error (attempt 1 of 3).".into(),
+            prompt: Some("Continue".into()),
+        };
+        let mut r = resp("ok", vec![restart.clone()]);
+        r.restart_gave_up.push(PlacementRestartGaveUp {
+            id: "david-mb|restart-gave-up|thr-stuck|run-3|200".into(),
+            profile: "default".into(),
+            thread_id: "thr-stuck".into(),
+            from_model: "claude-alex/claude-opus-5-5".into(),
+            reason: "Stopped restarting delegate after 3 attempts in the last hour.".into(),
+        });
+        let rows = sync_rows(&mut seen, "w0", "david-mb", 200, &r);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1]["kind"], "restart");
+        assert_eq!(rows[1]["thread_id"], "thr-del");
+        assert_eq!(rows[1]["from_model"], "claude-alex/claude-opus-5-5");
+        assert_eq!(rows[1]["to_model"], "claude-alex/claude-opus-5-5");
+        assert_eq!(rows[2]["kind"], "restart_gave_up");
+        assert_eq!(rows[2]["profile"], "default");
+        assert_eq!(rows[2]["thread_id"], "thr-stuck");
+        // Re-sending the same restart and gave_up writes nothing again.
+        assert!(sync_rows(&mut seen, "w0", "david-mb", 230, &r).is_empty());
     }
 
     #[tokio::test]
