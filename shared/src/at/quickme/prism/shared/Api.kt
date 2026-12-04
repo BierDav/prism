@@ -128,6 +128,14 @@ data class AgentActivity(
     val status: String = "",
     /** Oldest first, at most 40, without reasoning. */
     val items: List<ActivityItem> = emptyList(),
+    /**
+     * The thread's current status as it composes it: an A2UI v1.0 surface
+     * (`{surfaceId, catalogId, components, dataModel}`), replaced whenever
+     * the thread likes; null when it has none. Untrusted and display-only:
+     * the phone decodes and checks it (ThreadStatus.surface) and runs no
+     * action from it.
+     */
+    val statusSurface: kotlinx.serialization.json.JsonObject? = null,
 )
 
 /** One step of an agent's thread: a message, a command, a file change, a tool call… */
@@ -633,6 +641,43 @@ data class CallRequest(
     @SerialName("requested_by") val requestedBy: String = "",
     @SerialName("requested_at") val requestedAt: Long = 0,
 )
+
+/**
+ * A message an agent asked to send as the owner with the Prism SDK
+ * (`prism.messages.send`, docs/prism-sdk.md): once the owner approved it, the
+ * phone sends it over Matrix and reports how it went.
+ */
+@Serializable
+data class OutboundMessage(
+    val id: String,
+    /** `matrix`. */
+    val network: String = "matrix",
+    /** A room's or contact's name, or a room ID, as the owner would say it. */
+    val to: String = "",
+    /** The resolved Matrix room ID, once resolved. */
+    val roomId: String = "",
+    /** The owner's Matrix account that will send it, once resolved. */
+    val account: String = "",
+)
+
+@Serializable
+data class OutboundMessageWork(
+    val resolve: List<OutboundMessage> = emptyList(),
+    val deliver: List<OutboundMessage> = emptyList(),
+)
+
+/** The exact payload verified against an approval signed on this phone. */
+@Serializable
+data class ApprovedMessage(
+    val roomId: String,
+    val account: String,
+    val to: String,
+    val text: String,
+    val txnId: String,
+)
+
+@Serializable
+internal data class OutboundMessageClaim(val send: ApprovedMessage)
 
 @Serializable
 internal data class CallRequestList(

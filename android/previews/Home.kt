@@ -210,10 +210,10 @@ private fun AssistantConversationPreview() = Themed {
                 text = "", onText = {}, canSend = true, sending = false, onSend = {}, animate = false,
                 placeholder = "Reply to the agent", onMic = {},
                 selectors = {
-                    at.quickme.prism.AgentConversation(
-                        title = "Free up disk space", activity = activity, pending = emptyList(), error = null,
-                        shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
-                        onOpen = {}, onStop = {}, modifier = Modifier.fillMaxWidth(),
+                    // The overlay shows the thread's status only (ThreadView.kt).
+                    at.quickme.prism.assistant.ThreadStatusView(
+                        at.quickme.prism.assistant.FollowedAgent("a3", "Free up disk space", activity, emptyList(), null, onOpen = null, onStop = null),
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                     )
                 },
                 modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp).fillMaxWidth(),

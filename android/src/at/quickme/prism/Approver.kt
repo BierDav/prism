@@ -1,7 +1,8 @@
 // Approvals on the phone: the shared queue (shared/…/Approvals.kt) with its
 // history in the app's preferences, a notification for each pending approval
 // that brings up the approval screen (ApproveActivity), also over the lock
-// screen, and the answers: Approve signs with the device key after a
+// screen (one from a thread an assistant chat was handed to opens that chat
+// when tapped, where it shows inline: ThreadAsks.kt), and the answers: Approve signs with the device key after a
 // fingerprint, Deny just says no. Nothing feeds the queue yet: an integration
 // offers its approvals with its own ApprovalChannel (queue(c).offer).
 
@@ -19,6 +20,7 @@ import android.hardware.biometrics.BiometricPrompt
 import android.net.Uri
 import android.os.CancellationSignal
 import androidx.activity.ComponentActivity
+import at.quickme.prism.core.FrontHolders
 import at.quickme.prism.shared.Approval
 import at.quickme.prism.shared.ApprovalChannel
 import at.quickme.prism.shared.ApprovalQueue
@@ -125,32 +127,54 @@ object Approver {
         c.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
-    /** Whether the approval screen is in front: then notifications don't pop up over it. */
-    @Volatile
-    private var inFront = false
+    /** Resumed screens currently showing approvals in front: while any holds this, notifications don't pop up over them. */
+    private val front = FrontHolders()
 
     /**
-     * A screen that shows approvals itself came to the front or left it. In
-     * front, their notifications go quiet (no heads-up, no full-screen
-     * intent) and stay in the shade.
+     * A resumed screen that shows approvals itself came to the front; invoke
+     * the returned callback when it pauses or leaves. [approvalIds] scopes the
+     * hold to those approval IDs (e.g. an inline approval card in a chat), or
+     * `null` for the whole queue (`ApproveActivity`). Only held approvals stay
+     * quiet (no heads-up, no full-screen intent) in the shade.
      */
     @JvmStatic
-    fun setInFront(c: Context, front: Boolean) {
-        inFront = front
-        if (!front) return
-        val nm = c.getSystemService(NotificationManager::class.java)
-        for (a in queue(c).pending.value) {
-            nm.cancel(notificationId(a.id))
-            notify(c, a)
+    @JvmOverloads
+    fun inFront(c: Context, approvalIds: Set<String>? = null): () -> Unit {
+        val (newlyHeld, leave) = front.enter(approvalIds)
+        if (newlyHeld == null || newlyHeld.isNotEmpty()) {
+            val nm = c.getSystemService(NotificationManager::class.java)
+            for (a in queue(c).pending.value) {
+                if (newlyHeld == null || a.id in newlyHeld) {
+                    nm.cancel(notificationId(a.id))
+                    notify(c, a)
+                }
+            }
         }
+        return leave
     }
 
+    internal fun openIntent(c: Context, id: String): Intent = Intent(c, ApproveActivity::class.java)
+        .setData(at.quickme.prism.assistant.AssistHistory.askUri("approval", id))
+        .putExtra(ApproveActivity.EXTRA_ID, id)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+
     private fun notify(c: Context, a: Approval) {
-        val open = Intent(c, ApproveActivity::class.java)
-            .putExtra(ApproveActivity.EXTRA_ID, a.id)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val open = openIntent(c, a.id)
         val pi = PendingIntent.getActivity(
-            c, notificationId(a.id), open,
+            c, 0, open,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        // A thread an assistant chat currently follows: a tap opens that chat,
+        // which shows the approval inline (ThreadAsks.kt) and signs it the
+        // same way. If the chat later switches threads, is deleted, or fails
+        // to load, AssistHistoryActivity falls back to ApproveActivity. Over
+        // the lock screen (the full-screen intent) it is still ApproveActivity:
+        // the chat doesn't show there.
+        val threadId = a.thread?.threadId
+        val chat = threadId?.let { at.quickme.prism.assistant.ThreadChats.chatForAsk(c, it) }
+        val tap = if (chat == null) pi else PendingIntent.getActivity(
+            c, 0,
+            at.quickme.prism.assistant.AssistHistory.approvalIntent(c, chat, a.id, threadId),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val builder = Notification.Builder(c, CHANNEL)
@@ -159,13 +183,13 @@ object Approver {
             .setContentTitle(shorten(a.title, 80))
             .setContentText(shorten(listOf(a.source, a.summary).filter { it.isNotBlank() }.joinToString(" · "), 120))
             .setCategory(Notification.CATEGORY_CALL)
-            .setContentIntent(pi)
+            .setContentIntent(tap)
             .setOngoing(true)
             // The watch shows its own (watch/WatchSide.kt), answered as the watch.
             .setLocalOnly(true)
             .setAutoCancel(false)
         if (a.expiresAt != 0L) builder.setTimeoutAfter(maxOf(1000, a.expiresAt * 1000 - System.currentTimeMillis()))
-        if (inFront) {
+        if (front.holds(a.id)) {
             // Silent, as NotificationCompat.setSilent does it: in a group that
             // only alerts for its summary (there is none).
             builder.setGroup("approvals-on-screen").setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)

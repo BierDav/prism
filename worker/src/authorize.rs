@@ -81,12 +81,7 @@ pub(crate) fn authorize(
     match permission {
         Permission::None => Ok(Grant::Allowed),
         Permission::Machine | Permission::DevHost => {
-            let key = key.ok_or_else(|| {
-                (StatusCode::SERVICE_UNAVAILABLE, "event API not configured").into_response()
-            })?;
-            let name = bearer
-                .and_then(|token| verify_machine_token(key, token))
-                .ok_or_else(|| (StatusCode::UNAUTHORIZED, "invalid token").into_response())?;
+            let name = machine_bearer(state, key, bearer)?;
             if permission == Permission::DevHost && !state.cfg.publish.machines.contains_key(&name)
             {
                 return Err(error(
@@ -130,15 +125,13 @@ pub(crate) fn authorize(
             ))
         }
         Permission::MemoryRead | Permission::MemoryWrite => {
-            let key = key.ok_or_else(|| {
-                (StatusCode::SERVICE_UNAVAILABLE, "event API not configured").into_response()
-            })?;
-            if let Some(id) = bearer.and_then(|token| verify_automation_token(key, token)) {
+            if let Some(id) = key
+                .zip(bearer)
+                .and_then(|(key, token)| verify_automation_token(key, token))
+            {
                 return Ok(Grant::Machine(MachineIdentity(format!("automation:{id}"))));
             }
-            let name = bearer
-                .and_then(|token| verify_machine_token(key, token))
-                .ok_or_else(|| (StatusCode::UNAUTHORIZED, "invalid token").into_response())?;
+            let name = machine_bearer(state, key, bearer)?;
             if !state.cfg.publish.machines.contains_key(&name) {
                 return Err(error(
                     StatusCode::FORBIDDEN,
@@ -258,6 +251,31 @@ pub(crate) fn authorize(
             require_bearer(bearer, expected, denied)
         }
     }
+}
+
+/// The machine a bearer token names: this host itself for its own token
+/// (`AppState::host_token`, `prism host` only), else the machine whose token
+/// the event key verifies. 503 when neither can be checked.
+#[allow(clippy::result_large_err)]
+fn machine_bearer(
+    state: &AppState,
+    key: Option<&[u8]>,
+    bearer: Option<&str>,
+) -> Result<String, Response> {
+    if let Some(own) = state.host_token.as_deref()
+        && bearer.is_some_and(|given| same_secret(given, own))
+    {
+        return Ok(state.node.clone());
+    }
+    let Some(key) = key else {
+        if state.host_token.is_some() {
+            return Err((StatusCode::UNAUTHORIZED, "invalid token").into_response());
+        }
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "event API not configured").into_response());
+    };
+    bearer
+        .and_then(|token| verify_machine_token(key, token))
+        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "invalid token").into_response())
 }
 
 #[allow(clippy::result_large_err)]

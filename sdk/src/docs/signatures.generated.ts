@@ -103,6 +103,93 @@ export const GENERATED_DOCS: DocEntry[] = [
     ]
   },
   {
+    "topic": "status.set",
+    "title": "prism.status.set()",
+    "summary": "Publishes this thread's current status, which the owner sees on their phone with the thread's activity.",
+    "signature": "prism.status.set(status: StatusSurface | StatusSummary, options: StatusOptions = {}): Promise<AgentStatus>",
+    "source": "sdk",
+    "body": "Publishes this thread's current status, which the owner sees on their phone with the thread's activity. Pass a `StatusSummary` (title, detail, progress, metrics, steps) or a full A2UI v1.0 `StatusSurface` in Prism's catalog. Choose the layout that fits the task; call it again whenever the task or its progress changes (after the owner steers you, too). It replaces the previous status. Prism checks the surface: display-only components (Text, Image, Icon, Row, Column, List, Card, Tabs, Divider, Progress, Metric, Checklist), no actions, at most 100 components and 16 KiB; a refusal throws `invalid` with every problem in its message. Prism takes one status every five seconds per thread: a sooner update waits out Prism's `retryAfter` once, then throws `rate_limited`.",
+    "examples": [
+      "await prism.status.set({\n  title: \"Fixing the flaky upload test\",\n  progress: 0.4,\n  progressLabel: \"2 of 5 steps\",\n  metrics: [{ label: \"Tests\", value: \"412/415\", tone: \"warning\" }],\n  steps: [\n    { label: \"Reproduce\", state: \"done\" },\n    { label: \"Find the race\", state: \"active\" },\n    { label: \"Fix and verify\", state: \"pending\" },\n  ],\n});",
+      "await prism.status.set({\n  surfaceId: \"status\",\n  components: [\n    { id: \"root\", component: \"Column\", children: [\"head\", \"bar\"] },\n    { id: \"head\", component: \"Text\", text: { \"@path\": \"/headline\" }, variant: \"h3\" },\n    { id: \"bar\", component: \"Progress\", value: 0.8, label: \"Deploying\" },\n  ],\n  dataModel: { headline: \"Rolling out v2.3\" },\n});"
+    ],
+    "related": [
+      "types.StatusSurface",
+      "types.StatusSummary",
+      "types.AgentStatus",
+      "types.StatusOptions"
+    ]
+  },
+  {
+    "topic": "status.get",
+    "title": "prism.status.get()",
+    "summary": "Reads the status this thread (or `threadId`) published last, or null when it has none.",
+    "signature": "prism.status.get(options: StatusOptions = {}): Promise<AgentStatus | null>",
+    "source": "sdk",
+    "body": "Reads the status this thread (or `threadId`) published last, or null when it has none.",
+    "examples": [],
+    "related": [
+      "types.AgentStatus",
+      "types.StatusOptions"
+    ]
+  },
+  {
+    "topic": "status.clear",
+    "title": "prism.status.clear()",
+    "summary": "Removes this thread's status, for instance when its work is done and a final summary says it all.",
+    "signature": "prism.status.clear(options: StatusOptions = {}): Promise<void>",
+    "source": "sdk",
+    "body": "Removes this thread's status, for instance when its work is done and a final summary says it all. Clearing a thread without a status is fine.",
+    "examples": [
+      "await prism.status.clear();"
+    ],
+    "related": [
+      "types.StatusOptions"
+    ]
+  },
+  {
+    "topic": "messages.send",
+    "title": "prism.messages.send()",
+    "summary": "Asks to send a message as the owner over Matrix.",
+    "signature": "prism.messages.send(input: SendMessageInput): Promise<OutboundMessage>",
+    "source": "sdk",
+    "body": "Asks to send a message as the owner over Matrix. The phone resolves a room name, contact or room ID the same way as its assistant. The owner sees the resolved room, Matrix account and exact text before approving. The phone verifies that signed approval and sends with its Matrix session. A new request returns as `resolving`. Use `prism.messages.wait(id)` or `prism.messages.get(id)` to follow it. Requests expire after 24 hours.",
+    "examples": [
+      "const msg = await prism.messages.send({ to: \"Papa\", text: \"Landing at 18:40\" });\nconst done = await prism.messages.wait(msg.id);\nif (done.state !== \"sent\") console.log(`Not sent: ${done.state} ${done.error ?? \"\"}`);"
+    ],
+    "related": [
+      "types.SendMessageInput",
+      "types.OutboundMessage"
+    ]
+  },
+  {
+    "topic": "messages.get",
+    "title": "prism.messages.get()",
+    "summary": "Reads the message's current state, from resolving the recipient to the outcome.",
+    "signature": "prism.messages.get(id: string): Promise<OutboundMessage>",
+    "source": "sdk",
+    "body": "Reads the message's current state, from resolving the recipient to the outcome. A sent message includes the room and event. A failure includes its reason.",
+    "examples": [],
+    "related": [
+      "types.OutboundMessage"
+    ]
+  },
+  {
+    "topic": "messages.wait",
+    "title": "prism.messages.wait()",
+    "summary": "Waits until a message is sent, failed, declined or expired, and returns it; after `timeoutMs` (10 minutes by default) it returns the message as it is then.",
+    "signature": "prism.messages.wait(id: string, options: WaitOptions = {}): Promise<OutboundMessage>",
+    "source": "sdk",
+    "body": "Waits until a message is sent, failed, declined or expired, and returns it; after `timeoutMs` (10 minutes by default) it returns the message as it is then. The owner may take longer to answer: check `state`.",
+    "examples": [
+      "const msg = await prism.messages.wait(id, { timeoutMs: 120_000 });"
+    ],
+    "related": [
+      "types.OutboundMessage",
+      "types.WaitOptions"
+    ]
+  },
+  {
     "topic": "types.DocHit",
     "title": "DocHit",
     "summary": "A compact docs search hit; load the full entry with `prism.docs.get(topic)`.",
@@ -161,6 +248,90 @@ export const GENERATED_DOCS: DocEntry[] = [
     "signature": "interface SearchOptions {\n  /** At most this many hits (the host may cap it). */\n  limit?: number;\n}",
     "source": "sdk",
     "body": "Options of the search calls.",
+    "examples": [],
+    "related": []
+  },
+  {
+    "topic": "types.StatusComponent",
+    "title": "StatusComponent",
+    "summary": "One component of a status surface (A2UI v1.0, Prism's catalog).",
+    "signature": "interface StatusComponent {\n  id: string;\n  component: string;\n  [property: string]: unknown;\n}",
+    "source": "sdk",
+    "body": "One component of a status surface (A2UI v1.0, Prism's catalog). `component` is one of the display-only components: `Text`, `Image`, `Icon`, `Row`, `Column`, `List`, `Card`, `Tabs`, `Divider`, and the status components `Progress` (`value` 0 to 1, `label`), `Metric` (`label`, `value`, `unit`, `caption`, `tone`: neutral, good, warning or bad) and `Checklist` (`title`, `items`: `{label, state}` with state pending, active, done, failed or skipped). Values may bind to the data model with `{\"@path\": \"/key\"}`. Nothing in a status acts: no buttons, inputs or actions.",
+    "examples": [],
+    "related": []
+  },
+  {
+    "topic": "types.StatusSurface",
+    "title": "StatusSurface",
+    "summary": "A thread's status as an A2UI v1.0 surface, the shape of `createSurface`.",
+    "signature": "interface StatusSurface {\n  surfaceId: string;\n  /** Prism's catalog, `https://prism.quickme.at/a2ui/catalog/v1`, the default. */\n  catalogId?: string;\n  components: StatusComponent[];\n  dataModel?: Record<string, unknown>;\n}",
+    "source": "sdk",
+    "body": "A thread's status as an A2UI v1.0 surface, the shape of `createSurface`. The component with id `root` is the one drawn. At most 100 components and 16 KiB of JSON.",
+    "examples": [],
+    "related": [
+      "types.StatusComponent"
+    ]
+  },
+  {
+    "topic": "types.StatusSummary",
+    "title": "StatusSummary",
+    "summary": "A status in a few fields, which `prism.status.set` turns into a surface.",
+    "signature": "interface StatusSummary {\n  /** What the thread works on now, in a line. */\n  title: string;\n  /** A sentence or two more. */\n  detail?: string;\n  /** How far along, from 0 to 1. */\n  progress?: number;\n  /** Shown under the progress bar, e.g. \"3 of 5 steps\". */\n  progressLabel?: string;\n  /** Figures shown as tiles. */\n  metrics?: { label: string; value: string | number; unit?: string; caption?: string; tone?: \"neutral\" | \"good\" | \"warning\" | \"bad\" }[];\n  /** The plan, with where each step stands. */\n  steps?: { label: string; state: \"pending\" | \"active\" | \"done\" | \"failed\" | \"skipped\" }[];\n}",
+    "source": "sdk",
+    "body": "A status in a few fields, which `prism.status.set` turns into a surface.",
+    "examples": [],
+    "related": []
+  },
+  {
+    "topic": "types.AgentStatus",
+    "title": "AgentStatus",
+    "summary": "A thread's published status, as Prism stored it.",
+    "signature": "interface AgentStatus {\n  threadId: string;\n  /** The dev host that published it. */\n  machine: string;\n  surface: StatusSurface;\n  /** Unix seconds. */\n  updatedAt: number;\n}",
+    "source": "sdk",
+    "body": "A thread's published status, as Prism stored it.",
+    "examples": [],
+    "related": [
+      "types.StatusSurface"
+    ]
+  },
+  {
+    "topic": "types.StatusOptions",
+    "title": "StatusOptions",
+    "summary": "Which thread a status call is about.",
+    "signature": "interface StatusOptions {\n  /** Defaults to this thread: `PRISM_THREAD_ID`, then `T3CODE_THREAD_ID`. */\n  threadId?: string;\n}",
+    "source": "sdk",
+    "body": "Which thread a status call is about.",
+    "examples": [],
+    "related": []
+  },
+  {
+    "topic": "types.SendMessageInput",
+    "title": "SendMessageInput",
+    "summary": "Input of `prism.messages.send`.",
+    "signature": "interface SendMessageInput {\n  /** Whom to send it to, as the owner would say it: a contact's or room's name, or a Matrix room ID. */\n  to: string;\n  /** The message, up to 4,000 characters. */\n  text: string;\n  /** Only `matrix` for now. */\n  network?: \"matrix\";\n  /** The asking thread, shown to the owner; defaults to this thread. */\n  threadId?: string;\n  /** Makes a retry the same message; the SDK picks a random one by default. */\n  requestId?: string;\n}",
+    "source": "sdk",
+    "body": "Input of `prism.messages.send`.",
+    "examples": [],
+    "related": []
+  },
+  {
+    "topic": "types.OutboundMessage",
+    "title": "OutboundMessage",
+    "summary": "A message an agent asked to send as the owner.",
+    "signature": "interface OutboundMessage {\n  id: string;\n  network: string;\n  to: string;\n  text: string;\n  state: \"resolving\" | \"awaiting_approval\" | \"approved\" | \"declined\" | \"expired\" | \"sending\" | \"sent\" | \"failed\";\n  threadId: string;\n  machine: string;\n  /** Unix seconds. */\n  createdAt: number;\n  updatedAt: number;\n  /** The owner's approval is no longer taken after this. */\n  expiresAt: number;\n  /** The device whose answer decided it. */\n  decidedBy?: string;\n  /** The resolved Matrix room ID. */\n  roomId?: string;\n  /** The name of the resolved room. */\n  room?: string;\n  /** The Matrix account that will send it. */\n  account?: string;\n  /** The sent Matrix event. */\n  eventId?: string;\n  /** Why it failed. */\n  error?: string;\n}",
+    "source": "sdk",
+    "body": "A message an agent asked to send as the owner.",
+    "examples": [],
+    "related": []
+  },
+  {
+    "topic": "types.WaitOptions",
+    "title": "WaitOptions",
+    "summary": "Options of `prism.messages.wait`.",
+    "signature": "interface WaitOptions {\n  /** Give up after this long and return the message as it is (default 10 minutes). */\n  timeoutMs?: number;\n  /** How often to look (default 5 seconds). */\n  intervalMs?: number;\n}",
+    "source": "sdk",
+    "body": "Options of `prism.messages.wait`.",
     "examples": [],
     "related": []
   }

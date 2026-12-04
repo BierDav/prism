@@ -18,6 +18,8 @@ import at.quickme.prism.assistant.core.Markdown
 import at.quickme.prism.assistant.core.Matrix
 import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.ModelPick
+import at.quickme.prism.assistant.core.Outbound
+import at.quickme.prism.assistant.core.OutboundKeyValueStore
 import at.quickme.prism.assistant.core.PhoneNumbers
 import at.quickme.prism.assistant.core.ProfileModel
 import at.quickme.prism.assistant.core.Problems
@@ -154,6 +156,115 @@ internal fun assistantChecks() {
     check(Matrix.find(rooms, "team").single().id == "!team:example.org", "a room by name")
     check(Matrix.find(rooms, "!dm:example.org").single().name == "Anna", "a room by ID")
     check(Matrix.find(rooms, "nobody").isEmpty(), "no room")
+    // The SDK's messages: one joined room or an error, never a guess.
+    val joined = listOf(
+        Matrix.Room("!a1:x", "Anna"), Matrix.Room("!a2:x", "Anna"), Matrix.Room("!t:x", "Team Alpha"),
+        Matrix.Room("!t2:x", "Team Beta"), Matrix.Room("!h:x", "Herbert Bieregger", direct = true),
+    )
+    fun refused(query: String, chats: List<Matrix.Room> = emptyList()) =
+        runCatching { Matrix.recipient(joined, query, chats) }.exceptionOrNull() is IllegalArgumentException
+    check(Matrix.recipient(joined, "!t:x").name == "Team Alpha", "a joined room by ID")
+    check(refused("!other:x"), "a room ID the account is not in is refused")
+    check(refused("Anna"), "two rooms of the same name are ambiguous")
+    check(refused("team"), "two rooms containing the name are ambiguous")
+    check(Matrix.recipient(joined, "team beta").id == "!t2:x", "an exact name, case aside")
+    check(Matrix.recipient(joined, "alpha").id == "!t:x", "part of one room's name")
+    check(Matrix.recipient(joined, "Papa", listOf(joined[4])).id == "!h:x", "a contact's single chat")
+    check(refused("Papa", listOf(joined[4], joined[2])), "a contact with two chats is ambiguous")
+    check(refused("Papa", listOf(Matrix.Room("!gone:x", "Herbert"))), "a contact chat the account left is not a destination")
+    check(refused("nobody") && refused("  "), "no match and an empty recipient are refused")
+
+    // --- Outbound SDK messages: resolution filtering, target verification, late `/done` replay ---
+    check(
+        Outbound.isDefiniteResolutionError(runCatching { Matrix.recipient(joined, "nobody") }.exceptionOrNull()!!),
+        "no matching room is a definite recipient error",
+    )
+    check(
+        Outbound.isDefiniteResolutionError(runCatching { Matrix.recipient(joined, "Anna") }.exceptionOrNull()!!),
+        "ambiguous rooms are a definite recipient error",
+    )
+    check(
+        Outbound.isDefiniteResolutionError(runCatching { Matrix.recipient(joined, "!other:x") }.exceptionOrNull()!!),
+        "an unjoined room ID is a definite recipient error",
+    )
+    check(
+        !Outbound.isDefiniteResolutionError(IllegalStateException("Matrix isn't set up on this phone")),
+        "unconfigured Matrix is not a terminal recipient error",
+    )
+    check(
+        !Outbound.isDefiniteResolutionError(ToolArgumentException("network blip")),
+        "tool/auth errors are not terminal recipient errors",
+    )
+    check(
+        !Outbound.isDefiniteResolutionError(java.io.IOException("timeout")),
+        "network I/O errors are not terminal recipient errors",
+    )
+
+    val mapStore = {
+        val m = linkedMapOf<String, Any?>()
+        object : OutboundKeyValueStore {
+            override fun all(): Map<String, Any?> = LinkedHashMap(m)
+            override fun get(key: String): Any? = m[key]
+            override fun put(key: String, value: String): Boolean { m[key] = value; return true }
+            override fun remove(keys: Collection<String>) { for (k in keys) m.remove(k) }
+        }
+    }
+    val resStore = Outbound.ResolutionStore(mapStore())
+    resStore.record("m1", "!h:x", "Herbert Bieregger", "@owner:x", "Papa", now = 10_000L)
+    val joinedIds = joined.map { it.id }.toSet()
+    fun allowed(id: String, room: String, to: String, me: String = "@owner:x", rooms: Set<String> = joinedIds) =
+        runCatching { Outbound.verifyDeliveryTarget(resStore.get(id), room, "@owner:x", to, me, rooms) }.isSuccess
+    check(allowed("m1", "!h:x", "Papa"), "a room this phone resolved for this recipient, still joined, is allowed")
+    check(!allowed("m-forged", "!h:x", "Papa"), "a forged message this phone never resolved is refused")
+    check(!allowed("m1", "!attacker:x", "Papa", rooms = joinedIds + "!attacker:x"), "a room ID different from what this phone resolved is refused")
+    check(!allowed("m1", "!h:x", "Anna"), "a recipient rewritten after this phone resolved it is refused")
+    check(!allowed("m1", "!h:x", "Papa", me = "@other:x"), "a changed Matrix account after approval is refused")
+    check(!allowed("m1", "!h:x", "Papa", rooms = emptySet()), "a room the phone left after resolution is refused")
+
+    // The approval screen names the room as this phone knows it, and warns
+    // when the approval isn't what this phone resolved.
+    fun shown(to: String, room: String = "!h:x", id: String = "m1", cached: List<Matrix.Room> = joined) =
+        Outbound.localApprovalRoom("message:$id", room, "@owner:x", to, resStore.get(id), cached)!!
+    check(shown("Papa").let { it.localName == "Herbert Bieregger" && it.warning.isEmpty() }, "the resolved room's local name, no warning")
+    // A replica writer let the phone resolve "Mallory" to !y, then rewrote the
+    // recipient to "Anna": the screen names Mallory's room and warns.
+    resStore.record("m-rewritten", "!y:x", "Mallory", "@owner:x", "Mallory", now = 10_000L)
+    val rewritten = shown("Anna", room = "!y:x", id = "m-rewritten")
+    check(rewritten.localName == "Mallory" && "\"Mallory\"" in rewritten.warning, "a rewritten recipient shows the local room and a warning: $rewritten")
+    check(
+        shown("Papa", id = "m-elsewhere", cached = joined).let { it.localName == "Herbert Bieregger" && it.warning.isNotEmpty() },
+        "no local resolution: the room list's name, with a warning",
+    )
+    check(shown("Papa", room = "!nowhere:x", id = "m-elsewhere").let { it.localName.isEmpty() && it.warning.isNotEmpty() }, "an unknown room: no name, a warning")
+    check(Outbound.localApprovalRoom("t3:abc", "!h:x", "@owner:x", "Papa", null, joined) == null, "other approvals get no room line")
+
+    val sentBacking = linkedMapOf<String, Any?>("legacy-msg" to 10_000L)
+    val deliveryStore = Outbound.DeliveryStore(
+        object : OutboundKeyValueStore {
+            override fun all(): Map<String, Any?> = LinkedHashMap(sentBacking)
+            override fun get(key: String): Any? = sentBacking[key]
+            override fun put(key: String, value: String): Boolean { sentBacking[key] = value; return true }
+            override fun remove(keys: Collection<String>) { for (k in keys) sentBacking.remove(k) }
+        },
+    )
+    check(!deliveryStore.markSending("legacy-msg", 11_000L), "legacy Long timestamp still blocks a second send")
+    check(deliveryStore.pendingConfirmations(11_000L).isEmpty(), "legacy entries are already treated as confirmed")
+    check(deliveryStore.markSending("m1", 11_000L), "first send marks sending")
+    check(!deliveryStore.markSending("m1", 12_000L), "second send attempt is refused")
+    check(deliveryStore.pendingConfirmations(12_000L).isEmpty(), "in-flight sending is not replayed as a finished outcome")
+    check(deliveryStore.recordOutcome("m1", eventId = "\$ev1", now = 12_000L), "outcome is persisted for replay")
+    check(!deliveryStore.recordOutcome("m1", error = "later error", now = 13_000L), "existing sent outcome is never overwritten")
+    val pending = deliveryStore.pendingConfirmations(13_000L)
+    check(pending.size == 1 && pending[0].first == "m1" && pending[0].second.eventId == "\$ev1", "unconfirmed sent outcome waits for replay")
+    deliveryStore.markConfirmed("m1", 14_000L)
+    check(deliveryStore.pendingConfirmations(14_000L).isEmpty(), "confirmed outcome stops replaying")
+    check(!deliveryStore.markSending("m1", 15_000L), "confirmed message still cannot be sent again within KEEP_MS")
+    check(Outbound.isTerminalConfirmationStatus(404) && Outbound.isTerminalConfirmationStatus(409), "404 and 409 end confirmation retries")
+    check(
+        !Outbound.isTerminalConfirmationStatus(503) && !Outbound.isTerminalConfirmationStatus(500) && !Outbound.isTerminalConfirmationStatus(0),
+        "a lost write race (503) and transient errors keep retrying confirmation",
+    )
+    outboundDelivery(mapStore)
     val sliding = Matrix.decodeSlidingRooms(SLIDING)
     check(sliding.map { it.name } == listOf("Team", "Anna", "Bob", "!new:example.org"), "sliding sync rooms in the list's order, an unnamed one by its heroes, else by ID: ${sliding.map { it.name }}")
     check(sliding[0].encrypted && !sliding[1].encrypted && sliding[1].direct && !sliding[0].direct, "encryption from required_state, direct from is_dm")
@@ -291,3 +402,72 @@ private fun buildBool(name: String, value: Boolean) = JsonObject(mapOf(name to J
 
 private fun buildArgs(vararg pairs: Pair<String, String>) =
     JsonObject(pairs.associate { (k, v) -> k to JsonPrimitive(v) })
+
+/** The phone's delivery of an approved message (Outbound.deliverOne, confirmOne). */
+private fun outboundDelivery(newStore: () -> OutboundKeyValueStore) = kotlinx.coroutines.runBlocking {
+    class HttpError(val status: Int) : Exception("HTTP $status")
+    val resolutions = Outbound.ResolutionStore(newStore())
+    resolutions.record("m-ok", "!h:x", "Herbert", "@owner:x", "Papa", now = 1_000L)
+    resolutions.record("m-net", "!h:x", "Herbert", "@owner:x", "Papa", now = 1_000L)
+    resolutions.record("m-mallory", "!y:x", "Mallory", "@owner:x", "Mallory", now = 1_000L)
+    resolutions.record("m-moved", "!h:x", "Herbert", "@owner:x", "Papa", now = 1_000L)
+    val sent = Outbound.DeliveryStore(newStore())
+    val claims = mutableListOf<String>()
+    val sends = mutableListOf<String>()
+    val reported = mutableListOf<String>()
+    val signed = { room: String, to: String -> Outbound.ApprovedTarget(room, "@owner:x", to, "hi", "txn") }
+    suspend fun deliver(
+        id: String,
+        room: String,
+        to: String,
+        claimed: Outbound.ApprovedTarget = signed(room, to),
+        joinedRooms: suspend () -> Set<String> = { setOf("!h:x", "!y:x") },
+    ) = Outbound.deliverOne(
+        messageId = id, expectedRoomId = room, expectedAccount = "@owner:x", expectedTo = to,
+        resolved = resolutions.get(id), deliveryStore = sent, now = { 2_000L },
+        fetchAccount = { "@owner:x" }, fetchJoinedRooms = joinedRooms,
+        claim = { claims += id; claimed },
+        sendMatrix = { r, _, _ -> sends += "$id>$r"; "\$e-$id" },
+        confirm = { reported += it }, reportDirect = { i, _ -> reported += i },
+    )
+
+    deliver("m-net", "!h:x", "Papa", joinedRooms = { throw java.io.IOException("homeserver timed out") })
+    check(
+        claims.isEmpty() && sends.isEmpty() && sent.get("m-net") == null,
+        "a network error before claiming leaves the message approved for the next sweep",
+    )
+    deliver("m-net", "!h:x", "Papa")
+    check(claims == listOf("m-net") && sends == listOf("m-net>!h:x"), "the next sweep claims and sends it: $claims $sends")
+
+    deliver("m-ok", "!h:x", "Papa")
+    check("m-ok>!h:x" in sends && sent.get("m-ok")?.eventId == "\$e-m-ok", "verified, claimed, sent to the signed room")
+
+    // Resolved "Mallory" to !y, then a replica writer rewrote the recipient and
+    // the approval to "Anna": the owner signed "Anna", so nothing is sent.
+    deliver("m-mallory", "!y:x", "Anna")
+    check(
+        sends.none { it.startsWith("m-mallory") } && sent.get("m-mallory")?.status == "failed",
+        "a recipient rewritten after resolution fails without sending",
+    )
+
+    // The row changed between the sweep and the claim: the signed values win
+    // and differ from what was checked, so nothing is sent.
+    deliver("m-moved", "!h:x", "Papa", claimed = signed("!y:x", "Papa"))
+    check(
+        sends.none { it.startsWith("m-moved") } && sent.get("m-moved")?.status == "failed",
+        "a signed room other than the checked one fails without sending",
+    )
+
+    // `/done`: a lost write race (503) retries; 409 (left `sending`) is final.
+    sent.markSending("m-race", 3_000L)
+    sent.recordOutcome("m-race", eventId = "\$e", now = 3_000L)
+    suspend fun confirm(status: Int?) = Outbound.confirmOne(
+        "m-race", sent, now = { 4_000L },
+        finish = { if (status != null) throw HttpError(status) },
+        statusOf = { (it as? HttpError)?.status },
+    )
+    confirm(503)
+    check(sent.get("m-race")?.confirmed == false, "a 503 from a lost write race keeps the outcome for replay")
+    confirm(409)
+    check(sent.get("m-race")?.confirmed == true, "a 409 once the message left sending ends the replay")
+}

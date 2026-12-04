@@ -189,6 +189,102 @@ async fn the_host_serves_the_api_to_everyone_and_admin_to_loopback_only() {
         .expect("close");
 }
 
+/// Fleet PR review finding 9: a dev host has no event key, but its agents (the
+/// Prism SDK) call its loopback API with the host's own machine token. The
+/// host takes exactly that token as itself, refuses every other one, and
+/// ignores a configured token issued for another machine.
+#[tokio::test]
+async fn a_host_takes_its_own_machine_token_without_the_event_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = Arc::new(
+        PrismClient::open_or_create(dir.path().join("db").display().to_string(), None)
+            .await
+            .expect("open"),
+    );
+    let own = machine_token(KEY, "david-mb").expect("token");
+    let other = machine_token(KEY, "david-tp").expect("token");
+    let cfg = || {
+        Config::parse(
+            r#"{"publish": {"machines": {"david-mb": "100.64.0.1", "david-tp": "100.64.0.2"}}}"#,
+        )
+        .expect("cfg")
+    };
+    let router = |vars: &[(&str, String)]| {
+        host_router(
+            host_state(
+                Arc::clone(&client),
+                "david-mb",
+                dir.path(),
+                cfg(),
+                "",
+                env(vars),
+            ),
+            HealthAnswer::shared("david-mb"),
+            TraefikAccess::default(),
+        )
+    };
+    let local = Some(true);
+
+    let app = router(&[("PRISM_HOST_MACHINE_TOKEN", own.clone())]);
+    assert_eq!(
+        call(&app, "GET", "/v1/ping", Some(&own), local).await,
+        (StatusCode::OK, json!({"machine": "david-mb"}))
+    );
+    // A dev-host route (the SDK's status) gets past authorization as this host.
+    assert_eq!(
+        call(&app, "GET", "/v1/threads/t1/status", Some(&own), local)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    for token in [Some(other.as_str()), Some("david-mb.00"), Some(""), None] {
+        assert_eq!(
+            call(&app, "GET", "/v1/ping", token, local).await.0,
+            StatusCode::UNAUTHORIZED,
+            "{token:?}"
+        );
+        assert_eq!(
+            call(&app, "GET", "/v1/threads/t1/status", token, local)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED,
+            "{token:?}"
+        );
+    }
+    drop(app);
+
+    // Another machine's token configured as this host's: ignored, so nothing
+    // can verify a machine token (503), and it never becomes david-tp.
+    let app = router(&[("PRISM_HOST_MACHINE_TOKEN", other.clone())]);
+    assert_eq!(
+        call(&app, "GET", "/v1/ping", Some(&other), local).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(app);
+
+    // With the event key as well, other machines' tokens verify as before.
+    let key = String::from_utf8(KEY.to_vec()).expect("utf8");
+    let app = router(&[
+        ("PRISM_HOST_MACHINE_TOKEN", own.clone()),
+        ("PRISM_EVENT_KEY", key),
+    ]);
+    assert_eq!(
+        call(&app, "GET", "/v1/ping", Some(&other), local).await,
+        (StatusCode::OK, json!({"machine": "david-tp"}))
+    );
+    assert_eq!(
+        call(&app, "GET", "/v1/ping", Some(&own), local).await,
+        (StatusCode::OK, json!({"machine": "david-mb"}))
+    );
+    drop(app);
+    Arc::try_unwrap(client)
+        .ok()
+        .expect("one holder")
+        .close()
+        .await
+        .expect("close");
+}
+
 /// Review finding 1: only fleet's local file configures a host. A config
 /// some replica published in `settings` (it could name any publisher or
 /// publication policy) is never read: without the file every configured

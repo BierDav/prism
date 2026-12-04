@@ -10,9 +10,11 @@
 // colour rise from the edges, a rim in the palette's energy colour runs round
 // the display, and after a second it is gone.
 //
-// After a send the overlay stays and follows the agent (AssistConversation.kt);
-// the composer then sends follow-ups into its thread, by text or by voice
-// (Voice.kt).
+// After a hand-off the overlay stays and shows where its T3 thread is now
+// (its status: assistant/ThreadView.kt), what it asks inline (its question,
+// its approval: ThreadAsks.kt); the full-screen chat shows the thread's
+// transcript. The composer then sends follow-ups into its thread, by text or
+// by voice (Voice.kt).
 //
 // Dragged up, the card grows with the finger; past a threshold it grows on
 // into the conversation full screen (assistant/AssistHistory.kt's HistoryChat,
@@ -201,12 +203,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import at.quickme.prism.shared.AgentActivity
 import at.quickme.prism.shared.AgentOptions
 import at.quickme.prism.shared.CatalogProject
 import at.quickme.prism.shared.Machines
 import at.quickme.prism.shared.ModelChoice
-import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.ProjectCatalog
 import at.quickme.prism.shared.ProjectChoice
@@ -219,7 +219,6 @@ import at.quickme.prism.assistant.AssistantSession
 import at.quickme.prism.assistant.AssistantTranscript
 import at.quickme.prism.assistant.ConversationStore
 import at.quickme.prism.assistant.HistoryChat
-import at.quickme.prism.assistant.FollowedAgent
 import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.Attached
 import at.quickme.prism.assistant.AttachmentReader
@@ -500,8 +499,6 @@ private fun Assist(
     // The draft lasts until a send.
     var text by remember { mutableStateOf(memory.draft()) }
     var sending by remember { mutableStateOf(false) }
-    var activity by remember { mutableStateOf<AgentActivity?>(null) }
-    var activityError by remember { mutableStateOf<String?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
     val voice = remember { VoiceInput(context) }
     DisposableEffect(voice) { onDispose { voice.cancel() } }
@@ -534,9 +531,7 @@ private fun Assist(
     }
     DisposableEffect(Unit) { onDispose { session.touch() } }
     val handoff = session.handoff
-    val handoffEntry = handoff?.first
     val agentId = session.agentId
-    val starting = handoff != null && agentId == null && session.running
     val keyboard = LocalSoftwareKeyboardController.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
@@ -689,25 +684,28 @@ private fun Assist(
         if (!reducedMotion) clock.animateTo(GLOW_MS, tween(GLOW_MS.toInt(), easing = LinearEasing))
     }
 
-    // A transfer is owned by the session. The overlay follows its thread as it works.
-    LaunchedEffect(agentId, refresh) {
-        val id = agentId ?: return@LaunchedEffect
-        while (true) {
-            try {
-                activity = PrismApi.call(context) { agentActivity(id) }
-                activityError = null
-            } catch (e: PrismError) {
-                activityError = e.message
+    // A transfer is owned by the session. The overlay follows its thread as
+    // it works: its status here, its transcript full screen, what it asks
+    // inline in both (assistant/ThreadFollow.kt).
+    val followed = at.quickme.prism.assistant.rememberFollowedAgent(
+        session, refresh,
+        onOpen = { agent ->
+            T3Activity.intent(context, agent)?.let { intent ->
+                scope.launch {
+                    if (!unlock()) return@launch
+                    context.startActivity(intent)
+                    onClose()
+                }
             }
-            delay(if (activity?.agent?.active != false) 1500 else 5000)
-        }
-    }
+        },
+        onExpand = { showFull(true) },
+        guard = unlock,
+    )
+    val activity = followed?.activity
 
     /** Shows a different conversation without interrupting the one that was open. */
     fun showSession(s: AssistantSession) {
         s.attach(context, capture)
-        activity = null
-        activityError = null
         sendError = null
         session = s
     }
@@ -864,6 +862,8 @@ private fun Assist(
                     text = ""
                 }
                 attached.removeAll { it.attachment in files }
+                // Into the thread the chat was handed to: a sending bubble until the thread has it.
+                target.agentId?.let { id -> at.quickme.prism.assistant.ThreadSends.sent(id, request, followed?.takeIf { it.agentId == id }?.activity?.items.orEmpty()) }
                 val source = if (fromBuds) AssistantRouteSource.BUDS else AssistantRouteSource.OVERLAY
                 val sent = target.post(request, files, source)
                 sending = false
@@ -943,27 +943,6 @@ private fun Assist(
         }
     }
 
-    fun openThread() {
-        val agent = activity?.agent ?: return
-        val intent = T3Activity.intent(context, agent) ?: return
-        scope.launch {
-            if (!unlock()) return@launch
-            context.startActivity(intent)
-            onClose()
-        }
-    }
-
-    fun stopAgent() {
-        val id = agentId ?: return
-        scope.launch {
-            try {
-                PrismApi.call(context) { stopAgent(id, PrismClient.requestId()) }
-                refresh++
-            } catch (e: PrismError) {
-                activityError = e.message
-            }
-        }
-    }
     // Predictive back: the start of Gemini's way out. The whole window (the
     // card and chips, the halo and the glow, as one) follows the finger down,
     // [BackSlide] at most, nothing scaled or faded; on release Android's
@@ -1212,7 +1191,7 @@ private fun Assist(
             onSend = { send() },
             onStop = when {
                 session.running -> session::stop
-                activity?.agent?.active == true -> ::stopAgent
+                activity?.agent?.active == true -> followed.onStop
                 else -> null
             },
             animate = !reducedMotion,
@@ -1247,17 +1226,6 @@ private fun Assist(
             selectors = selectors,
             modifier = modifier,
         )
-        val followed = (agentId ?: "".takeIf { starting })?.let { id ->
-            FollowedAgent(
-                agentId = id,
-                title = handoff?.second?.title.orEmpty().ifEmpty { activity?.agent?.title.orEmpty() },
-                activity = activity,
-                pending = emptyList(),
-                error = activityError,
-                onOpen = if (activity?.agent?.link != null || activity?.agent?.t3 != null) ::openThread else null,
-                onStop = ::stopAgent,
-            )
-        }
         // The chat in the panel, as it is now; a panel that leaves keeps what
         // it showed (New chat empties the session before it has gone).
         val shownChat = if (chatting) ShownChat(session.conversationId, session.transcript, session.running, session) else null
@@ -1531,7 +1499,6 @@ private fun Assist(
                         onCollapse = { showFull(false) },
                         collapseOnBack = !menuOpen,
                         agent = followed,
-                        handoff = handoffEntry,
                         composer = {
                             InputCard(Modifier, null, {}, Modifier.fillMaxWidth().widthIn(max = 696.dp), flat = true, showError = true, plateModifier = fieldPlate, parts = parts)
                         },

@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-pub(crate) const APPROVAL_NAMESPACE: &str = "approval@prism.quickme.at";
+pub const APPROVAL_NAMESPACE: &str = "approval@prism.quickme.at";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalOption {
@@ -694,7 +694,7 @@ pub async fn process_approval_answer(
         return Err("This approval changed or expired. Refresh it before answering.".into());
     }
     if !stored.options.iter().any(|o| o.decision == decision) {
-        return Err("T3 did not offer this decision.".into());
+        return Err("This decision was not offered.".into());
     }
     // As in Go: an accept needs the answering device's signature over the
     // exact approval. A device without a configured key cannot accept.
@@ -709,6 +709,21 @@ pub async fn process_approval_answer(
         {
             return Err("The approval signature is invalid.".into());
         }
+    }
+    // An agent's outbound message (crate::agent_status): no T3 to answer.
+    if stored_row
+        .approval_id
+        .starts_with(crate::agent_status::MESSAGE_APPROVAL_PREFIX)
+    {
+        return crate::agent_status::answer_message_approval(
+            client,
+            pusher,
+            &stored_row,
+            &decision,
+            &req.requested_by,
+            now,
+        )
+        .await;
     }
     let Some(session) = sessions
         .iter()
@@ -926,58 +941,16 @@ fn write_ssh_string(buf: &mut Vec<u8>, data: &[u8]) {
     buf.extend_from_slice(data);
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    // Made with OpenSSH: `ssh-keygen -Y sign -n approval@prism.quickme.at -f <key> msg`.
-    const MESSAGE: &[u8] = br#"{"id":"abc","decision":"accept"}"#;
-    const EC_KEY: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBL9DsfHS38LkB2CUemv5oYiHlidj66gog+kA6mQWMEkaxVtGCQH6Hom6xGQpwkKuLvnLz9h5YhfX05SulPSeTxk=";
-    const EC_OTHER_KEY: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBOBCQu6ZbYL3Z5HKjlSVaJHCLnFmbwn+u6n9pu5vrg80zYc9OVNh8RGZFp0XpPNhp3AGBPhoNYmIwAoDpARc180=";
-    const EC_SIG: &str = "-----BEGIN SSH SIGNATURE-----
-U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAE
-EEv0Ox8dLfwuQHYJR6a/mhiIeWJ2PrqCiD6QDqZBYwSRrFW0YJAfoeibrEZCnCQq4u+cvP
-2HliF9fTlK6U9J5PGQAAABlhcHByb3ZhbEBwcmlzbS5xdWlja21lLmF0AAAAAAAAAAZzaG
-E1MTIAAABjAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAABIAAAAIGtQu8uQZ8bbxZl31UGr
-Uug1KoU28fSFYgDJgTvz6eZtAAAAIBJ17wkLWL2PqGIST8MUqcW7e2GhjTb0ohKiUT7wQb
-lr
------END SSH SIGNATURE-----
-";
-    const ED_KEY: &str =
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGlUy1LN6+DU20J/UptSKLTwCVbxfA0ySc6LsR9Sxkgb";
-    const ED_SIG: &str = "-----BEGIN SSH SIGNATURE-----
-U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgaVTLUs3r4NTbQn9Sm1IotPAJVv
-F8DTJJzouxH1LGSBsAAAAZYXBwcm92YWxAcHJpc20ucXVpY2ttZS5hdAAAAAAAAAAGc2hh
-NTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEDELsjLRvOpXXC8Cy13X33n25VVzlDsJfc8mG
-pMZ7xb55wXBX9xiwAX8SsvOGQ5CPFK5e709uzUNI0CAG3vTXsM
------END SSH SIGNATURE-----
-";
-
-    #[test]
-    fn openssh_ecdsa_p256_signature_verifies() {
-        verify_sshsig(EC_KEY, APPROVAL_NAMESPACE, MESSAGE, EC_SIG).expect("valid");
-    }
-
-    #[test]
-    fn openssh_ed25519_signature_verifies() {
-        verify_sshsig(ED_KEY, APPROVAL_NAMESPACE, MESSAGE, ED_SIG).expect("valid");
-    }
-
-    #[test]
-    fn a_changed_message_namespace_or_key_is_rejected() {
-        let changed = br#"{"id":"abc","decision":"acceptForSession"}"#;
-        assert!(verify_sshsig(EC_KEY, APPROVAL_NAMESPACE, changed, EC_SIG).is_err());
-        assert!(verify_sshsig(EC_KEY, "enroll@prism.quickme.at", MESSAGE, EC_SIG).is_err());
-        assert!(verify_sshsig(EC_OTHER_KEY, APPROVAL_NAMESPACE, MESSAGE, EC_SIG).is_err());
-        assert!(verify_sshsig(ED_KEY, APPROVAL_NAMESPACE, MESSAGE, EC_SIG).is_err());
-        assert!(verify_sshsig(EC_KEY, APPROVAL_NAMESPACE, MESSAGE, "").is_err());
-        let unarmored: String = EC_SIG.lines().filter(|l| !l.starts_with("-----")).collect();
-        assert!(verify_sshsig(EC_KEY, APPROVAL_NAMESPACE, MESSAGE, &unarmored).is_err());
-    }
+/// Signs an approval the way the apps do, for tests here and in the apps'
+/// replica crate (feature `testing`). Never used to sign anything real.
+#[cfg(any(test, feature = "testing"))]
+pub mod sshsig_testing {
+    use super::write_ssh_string;
+    use sha2::{Digest, Sha512};
 
     /// An SSHSIG built the way the apps build one (`SshSig.kt`): a DER ECDSA
     /// signature over the signed data, re-encoded as two mpints.
-    pub(crate) fn app_signature(
+    pub fn app_signature(
         key: &p256::ecdsa::SigningKey,
         namespace: &str,
         message: &[u8],
@@ -1040,6 +1013,58 @@ pMZ7xb55wXBX9xiwAX8SsvOGQ5CPFK5e709uzUNI0CAG3vTXsM
         );
         (line, armored)
     }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    // Made with OpenSSH: `ssh-keygen -Y sign -n approval@prism.quickme.at -f <key> msg`.
+    const MESSAGE: &[u8] = br#"{"id":"abc","decision":"accept"}"#;
+    const EC_KEY: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBL9DsfHS38LkB2CUemv5oYiHlidj66gog+kA6mQWMEkaxVtGCQH6Hom6xGQpwkKuLvnLz9h5YhfX05SulPSeTxk=";
+    const EC_OTHER_KEY: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBOBCQu6ZbYL3Z5HKjlSVaJHCLnFmbwn+u6n9pu5vrg80zYc9OVNh8RGZFp0XpPNhp3AGBPhoNYmIwAoDpARc180=";
+    const EC_SIG: &str = "-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAE
+EEv0Ox8dLfwuQHYJR6a/mhiIeWJ2PrqCiD6QDqZBYwSRrFW0YJAfoeibrEZCnCQq4u+cvP
+2HliF9fTlK6U9J5PGQAAABlhcHByb3ZhbEBwcmlzbS5xdWlja21lLmF0AAAAAAAAAAZzaG
+E1MTIAAABjAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAABIAAAAIGtQu8uQZ8bbxZl31UGr
+Uug1KoU28fSFYgDJgTvz6eZtAAAAIBJ17wkLWL2PqGIST8MUqcW7e2GhjTb0ohKiUT7wQb
+lr
+-----END SSH SIGNATURE-----
+";
+    const ED_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGlUy1LN6+DU20J/UptSKLTwCVbxfA0ySc6LsR9Sxkgb";
+    const ED_SIG: &str = "-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgaVTLUs3r4NTbQn9Sm1IotPAJVv
+F8DTJJzouxH1LGSBsAAAAZYXBwcm92YWxAcHJpc20ucXVpY2ttZS5hdAAAAAAAAAAGc2hh
+NTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEDELsjLRvOpXXC8Cy13X33n25VVzlDsJfc8mG
+pMZ7xb55wXBX9xiwAX8SsvOGQ5CPFK5e709uzUNI0CAG3vTXsM
+-----END SSH SIGNATURE-----
+";
+
+    #[test]
+    fn openssh_ecdsa_p256_signature_verifies() {
+        verify_sshsig(EC_KEY, APPROVAL_NAMESPACE, MESSAGE, EC_SIG).expect("valid");
+    }
+
+    #[test]
+    fn openssh_ed25519_signature_verifies() {
+        verify_sshsig(ED_KEY, APPROVAL_NAMESPACE, MESSAGE, ED_SIG).expect("valid");
+    }
+
+    #[test]
+    fn a_changed_message_namespace_or_key_is_rejected() {
+        let changed = br#"{"id":"abc","decision":"acceptForSession"}"#;
+        assert!(verify_sshsig(EC_KEY, APPROVAL_NAMESPACE, changed, EC_SIG).is_err());
+        assert!(verify_sshsig(EC_KEY, "enroll@prism.quickme.at", MESSAGE, EC_SIG).is_err());
+        assert!(verify_sshsig(EC_OTHER_KEY, APPROVAL_NAMESPACE, MESSAGE, EC_SIG).is_err());
+        assert!(verify_sshsig(ED_KEY, APPROVAL_NAMESPACE, MESSAGE, EC_SIG).is_err());
+        assert!(verify_sshsig(EC_KEY, APPROVAL_NAMESPACE, MESSAGE, "").is_err());
+        let unarmored: String = EC_SIG.lines().filter(|l| !l.starts_with("-----")).collect();
+        assert!(verify_sshsig(EC_KEY, APPROVAL_NAMESPACE, MESSAGE, &unarmored).is_err());
+    }
+
+    pub(crate) use super::sshsig_testing::app_signature;
 
     #[test]
     fn app_built_signatures_verify_for_many_keys() {

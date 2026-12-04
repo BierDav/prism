@@ -24,7 +24,7 @@ use crate::client::{PrismClient, storage_err};
 use crate::types::PrismError;
 use rocky_sdk::{Row, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A scan confirms an unchanged row this often.
 pub const RUNNING_THREAD_REFRESH_SECS: i64 = 5 * 60;
@@ -128,6 +128,44 @@ impl PrismClient {
             }
         }
         Ok(by_thread.into_values().collect())
+    }
+
+    /// The single host's row for `thread_id` at `now`, if one is known.
+    /// When rows from different hosts in the fresh window claim the same
+    /// thread (or conflicting stale rows when none are fresh), returns
+    /// [`PrismError::Conflict`] instead of picking a winner.
+    pub async fn running_thread_for_owner(
+        &self,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<Option<RunningThreadRow>, PrismError> {
+        let mut rows = self
+            .db
+            .query(
+                &format!("SELECT {COLUMNS} FROM running_threads WHERE thread_id = ?"),
+                params![thread_id.to_owned()],
+            )
+            .await
+            .map_err(storage_err)?;
+        let mut all = Vec::new();
+        while let Some(r) = rows.next().await.map_err(storage_err)? {
+            all.push(running_row(&r));
+        }
+        if all.is_empty() {
+            return Ok(None);
+        }
+        let fresh: Vec<RunningThreadRow> =
+            all.iter().filter(|r| r.fresh_at(now)).cloned().collect();
+        let candidates = if fresh.is_empty() { all } else { fresh };
+        let hosts: BTreeSet<&str> = candidates.iter().map(|r| r.host.as_str()).collect();
+        if hosts.len() > 1 {
+            let names: Vec<&str> = hosts.into_iter().collect();
+            return Err(PrismError::Conflict(format!(
+                "Multiple hosts claim thread {thread_id}: {}.",
+                names.join(", ")
+            )));
+        }
+        Ok(candidates.into_iter().max_by_key(|r| r.seen_at))
     }
 
     /// The threads the apps show: confirmed within
@@ -427,5 +465,105 @@ mod tests {
         assert!(!a.same_view(&later));
         assert!(a.fresh_at(NOW + RUNNING_THREAD_STALE_SECS));
         assert!(!a.fresh_at(NOW + RUNNING_THREAD_STALE_SECS + 1));
+    }
+
+    #[tokio::test]
+    async fn conflicting_hosts_in_fresh_window_are_refused() {
+        let (_dir, c) = open().await;
+        let insert = |r: RunningThreadRow| {
+            let db = c.db.clone();
+            async move {
+                db.write(async move |tx| {
+                    let id = tx.next_id("running_threads").await?;
+                    tx.execute(
+                        &format!(
+                            "INSERT INTO running_threads (id, {COLUMNS}) \
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        ),
+                        params![
+                            id,
+                            r.thread_id,
+                            r.environment_id,
+                            r.host,
+                            r.client,
+                            r.via,
+                            r.project_id,
+                            r.project_name,
+                            r.project_icon,
+                            r.title,
+                            r.status,
+                            r.created_at,
+                            r.updated_at,
+                            r.seen_at
+                        ],
+                    )
+                    .await
+                    .map(drop)
+                })
+                .await
+                .unwrap();
+            }
+        };
+
+        // Two different hosts in the fresh window claiming one thread: refused.
+        let mut a = row("dup", NOW - 30, NOW);
+        a.host = "david-mm".into();
+        let mut b = row("dup", NOW - 30, NOW - 10);
+        b.host = "david-server".into();
+        insert(a).await;
+        insert(b).await;
+        assert!(matches!(
+            c.running_thread_for_owner("dup", NOW).await,
+            Err(PrismError::Conflict(_))
+        ));
+
+        // One fresh row and one stale row from another host: the fresh host wins.
+        let mut fresh_host = row("moved", NOW - 30, NOW);
+        fresh_host.host = "david-mm".into();
+        let mut stale_host = row("moved", NOW - 30, NOW - RUNNING_THREAD_STALE_SECS - 10);
+        stale_host.host = "david-server".into();
+        insert(fresh_host).await;
+        insert(stale_host).await;
+        let owner = c
+            .running_thread_for_owner("moved", NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.host, "david-mm");
+
+        // Two fresh rows from the same host: newest seen_at wins.
+        let mut older = row("same", NOW - 30, NOW - 5);
+        older.host = "david-mm".into();
+        let mut newer = row("same", NOW - 30, NOW);
+        newer.host = "david-mm".into();
+        insert(older).await;
+        insert(newer).await;
+        let owner = c
+            .running_thread_for_owner("same", NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.host, "david-mm");
+        assert_eq!(owner.seen_at, NOW);
+
+        // Two stale rows from different hosts when none are fresh: also refused.
+        let mut sa = row(
+            "stale-dup",
+            NOW - 3000,
+            NOW - RUNNING_THREAD_STALE_SECS - 10,
+        );
+        sa.host = "david-mm".into();
+        let mut sb = row(
+            "stale-dup",
+            NOW - 3000,
+            NOW - RUNNING_THREAD_STALE_SECS - 20,
+        );
+        sb.host = "david-server".into();
+        insert(sa).await;
+        insert(sb).await;
+        assert!(matches!(
+            c.running_thread_for_owner("stale-dup", NOW).await,
+            Err(PrismError::Conflict(_))
+        ));
     }
 }

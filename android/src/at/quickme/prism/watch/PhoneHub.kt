@@ -18,6 +18,7 @@ import at.quickme.prism.Settings
 import at.quickme.prism.assistant.AssistantRouteSource
 import at.quickme.prism.assistant.AssistantSession
 import at.quickme.prism.assistant.ConversationStore
+import at.quickme.prism.assistant.OutboundMessages
 import at.quickme.prism.assistant.Turns
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Tools
@@ -207,7 +208,10 @@ object PhoneHub {
             }
             return
         }
-        val inbox = Inbox(approvals, known.orEmpty())
+        val approvalRooms = withContext(Dispatchers.IO) {
+            approvals.mapNotNull { a -> OutboundMessages.localApprovalRoom(app, a)?.let { a.id to it } }.toMap()
+        }
+        val inbox = Inbox(approvals, known.orEmpty(), approvalRooms)
         put(app, Watch.INBOX, WireJson.encodeToString(Inbox.serializer(), inbox).toByteArray())
         val settings = WatchSettings(
             relayUrl = Settings.relayUrl(app),
