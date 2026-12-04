@@ -532,9 +532,10 @@ HAVING countIf(status != 'running') = 0
 
 ## Workload records and host load
 
-Slice 3 of [the scheduler proposal](proposals/lobby-and-scheduler.md): the
-measurements a later slice fits each host's speed per workload from. Nothing
-here names a host or an OS for the scheduler; it learns from these numbers.
+Measurements feeding [the scheduler proposal](proposals/lobby-and-scheduler.md)
+("Estimating a thread's resource use" and "The scheduler"): a later slice fits
+each host's speed per workload from these rows. Nothing here names a host or an
+OS for the scheduler; it learns from these numbers.
 
 **Live load.** Every `prism host` samples its load every 15 seconds
 (`worker/src/host_load.rs`): logical CPUs, the share of them busy since the
@@ -634,7 +635,8 @@ ORDER BY (host, at)
 TTL toDateTime(at) + INTERVAL 180 DAY;
 ```
 
-The same workload on two hosts, with both hosts' times (slice 3's check):
+The same workload on two hosts, with both hosts' times (verifying workload
+history collection):
 
 ```sql
 SELECT repository, workload_key, host, count() AS runs,
