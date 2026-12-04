@@ -41,6 +41,11 @@ const MAX_ASIDE: usize = 3;
 /// How many times a pod with a broken replica asks pod 0 for an invitation
 /// before it stops and leaves the replica in place for the next start.
 const REJOIN_ATTEMPTS: u32 = 5;
+/// Leave at least 128 MiB free, or a quarter of the current data directory
+/// if larger, beyond the estimated size of the staged replica.
+const REJOIN_MARGIN: u64 = 128 * 1024 * 1024;
+const REJOIN_READY: &str = "ready";
+const REJOIN_ROLLBACK: &str = "rollback";
 
 /// Runs the subcommand in `args` (as from `std::env::args`), if there is one.
 pub async fn command(args: &[String]) -> Option<Result<(), Failure>> {
@@ -180,18 +185,20 @@ fn hold_next(data_dir: &str) -> Result<std::fs::File, Failure> {
     }
 }
 
-/// Pod 0's hold on [`next_lock_path`] while it opens with a prepared
-/// replica beside it: waits while `link-owner` holds it.
-async fn wait_for_next(data_dir: &str) -> Result<Option<std::fs::File>, Failure> {
-    if !next_dir(data_dir).exists() {
+/// Serializes a worker's staged swap with another start or `link-owner`.
+async fn wait_for_next(data_dir: &str, follower: bool) -> Result<Option<std::fs::File>, Failure> {
+    if !next_dir(data_dir).exists()
+        && !rejoin_stage(data_dir).exists()
+        && !(follower && Path::new(data_dir).exists())
+    {
         return Ok(None);
     }
     let file = open_lock(data_dir)?;
     match file.try_lock() {
         Ok(()) => return Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => eprintln!(
-            "prism-worker: link-owner has {} open; waiting for it to finish",
-            next_dir(data_dir).display()
+            "prism-worker: waiting for replica provisioning to release {}",
+            next_lock_path(data_dir).display()
         ),
         Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
     }
@@ -374,9 +381,8 @@ impl CatchUp {
         // must sync. Another worker may refuse a scope it has no rights to
         // (a non-admin and the admins' registry): it never holds that one,
         // and the new owner device does.
-        let clean = |p: &rocky_prism::PeerSync| {
-            p.reconciled && !p.retry_pending && p.unsynced_scopes == 0
-        };
+        let clean =
+            |p: &rocky_prism::PeerSync| p.reconciled && !p.retry_pending && p.unsynced_scopes == 0;
         if let Some(since) = self.owner
             && self.passes > since
         {
@@ -534,38 +540,51 @@ fn print(text: String) -> Result<(), Failure> {
 /// and registers its own contact back; otherwise opens or creates a database
 /// in `data_dir`.
 ///
-/// A replica from an older Rocky (its replica format, [`PrismError::OldReplica`])
-/// or one Rocky says is broken for good ([`PrismError::BrokenReplica`]) is
-/// set aside next to the data directory, never deleted: pod 0 then swaps in
-/// the owner device `link-owner` prepared, any other pod joins again from
-/// pod 0 ([`rejoin`]: only while pod 0 answers, at most once per
-/// [`REJOIN_GUARD`], and while fewer than [`MAX_ASIDE`] are set aside). Pod 0
-/// without a prepared replica stops with the error; it never creates a new
-/// database in place of the old one. A swap cut short is finished first,
-/// and the app releases move back once a replica opens.
+/// For an unopenable replica, pod 0 can install the owner device `link-owner`
+/// prepared. Other pods without a configured invitation stage and verify a
+/// replacement from pod 0 before setting the old replica aside. A swap cut
+/// short is finished first, and app releases move back once a replica opens.
 pub async fn open(data_dir: String, network: Network) -> Result<PrismClient, Failure> {
-    open_with_pod_0(data_dir, network, auto_join_config()).await
+    open_with_pod_0(data_dir, network, auto_join_config(), auth::secret).await
 }
 
 async fn open_with_pod_0(
     data_dir: String,
     network: Network,
     pod0: Option<AutoJoin>,
+    secret: impl Fn(&str) -> Option<String>,
 ) -> Result<PrismClient, Failure> {
-    let _lock = wait_for_next(&data_dir).await?;
-    finish_swap(Path::new(&data_dir))?;
-    report_asides(Path::new(&data_dir));
-    let client = match open_existing(data_dir.clone(), network.clone(), pod0.as_ref()).await {
-        Err(err) if is_unopenable(&err) => {
-            recover(data_dir.clone(), network, err, pod0.as_ref()).await
-        }
-        opened => opened,
-    }?;
-    restore_android(Path::new(&data_dir))?;
-    if let Some(pod0) = pod0.as_ref() {
-        restore_pending_admin(&data_dir, pod0, &client).await?;
-    }
+    let invitation = secret("PRISM_WORKER_INVITATION");
+    let secret = |name: &str| match name {
+        "PRISM_WORKER_INVITATION" => invitation.clone(),
+        _ => secret(name),
+    };
+    let can_rejoin = pod0.is_some() && invitation.is_none();
+    let _lock = wait_for_next(&data_dir, pod0.is_some()).await?;
+    let data = Path::new(&data_dir);
+    let resumed = finish_rejoin(&data_dir, network.clone(), can_rejoin).await?;
+    finish_swap(data)?;
+    report_asides(data);
+    let client = if let Some(client) = resumed {
+        client
+    } else {
+        match open_existing(data_dir.clone(), network.clone(), pod0.as_ref(), &secret).await {
+            Err(err) if is_unopenable(&err) => {
+                recover(data_dir.clone(), network, err, pod0.as_ref(), &secret).await
+            }
+            opened => opened,
+        }?
+    };
+    restore_android(data)?;
     Ok(client)
+}
+
+fn configured_invitation_error(err: impl std::fmt::Display) -> Failure {
+    format!(
+        "{err} Keeping the replica in place because PRISM_WORKER_INVITATION(_FILE) is set. \
+         Supply a fresh invitation to re-enroll this worker."
+    )
+    .into()
 }
 
 /// Finishes a swap a stop cut short: the old replica already set aside but
@@ -596,7 +615,13 @@ async fn recover(
     network: Network,
     err: Failure,
     rejoin_from: Option<&AutoJoin>,
+    secret: impl Fn(&str) -> Option<String>,
 ) -> Result<PrismClient, Failure> {
+    if secret("PRISM_WORKER_INVITATION").is_some() {
+        let err = configured_invitation_error(err);
+        eprintln!("prism-worker: replica: {err}");
+        return Err(err);
+    }
     let next = next_dir(&data_dir);
     if next.join(LINKED).exists() {
         // The marker moves along, so a stop in between resumes (finish_swap).
@@ -607,7 +632,7 @@ async fn recover(
             "prism-worker: {err}; set it aside in {} and opened the linked owner replica",
             aside.display()
         );
-        return open_existing(data_dir, network, rejoin_from).await;
+        return open_existing(data_dir, network, rejoin_from, secret).await;
     }
     let Some(pod0) = rejoin_from else {
         eprintln!(
@@ -637,16 +662,8 @@ fn rejoined_marker(data_dir: &str) -> PathBuf {
     PathBuf::from(format!("{}-rejoined", data_dir.trim_end_matches('/')))
 }
 
-/// A pod other than pod 0 whose replica Rocky won't open: when pod 0 answers
-/// with an invitation, the replica is set aside ([`set_aside`], never
-/// deleted), and the pod joins pod 0 again ([`join_pod_0`]), getting back its admin standing.
-/// While pod 0 doesn't answer, within [`REJOIN_GUARD`] of the last
-/// set-aside, or with [`MAX_ASIDE`] replicas set aside already, the replica
-/// stays in place and the start fails: an outage of pod 0 never makes the
-/// followers drop their replicas, a replica that breaks again right after
-/// joining (as a fresh join can, while Rocky refuses replication data on
-/// its dependency quota) needs a person to look, and replicas set aside
-/// never fill the volume.
+/// Stage a replacement only after pod 0 answers. The active replica stays
+/// in place until the join completes and the staged replica can reopen.
 async fn rejoin(
     data_dir: String,
     network: Network,
@@ -673,7 +690,8 @@ async fn rejoin(
         )
         .into());
     }
-    let earlier = asides(Path::new(&data_dir))?;
+    let data = Path::new(&data_dir);
+    let earlier = asides(data)?;
     if earlier.len() >= MAX_ASIDE {
         let names: Vec<String> = earlier.iter().map(|a| a.display().to_string()).collect();
         eprintln!(
@@ -691,6 +709,10 @@ async fn rejoin(
         )
         .into());
     }
+    if let Err(space) = check_rejoin_space(data) {
+        eprintln!("prism-worker: replica: keeping it in place: {space}; {err}");
+        return Err(format!("{err} {space}").into());
+    }
     let http = pod_0_http()?;
     let invited = match request_invitation(&http, pod0, REJOIN_ATTEMPTS).await {
         Ok(invited) => invited,
@@ -706,33 +728,206 @@ async fn rejoin(
             .into());
         }
     };
-    // Arm the guard before moving the replica so a stop between the two
-    // operations cannot leave an unguarded set-aside.
-    std::fs::write(&marker, now.to_string())?;
-    let aside = set_aside(Path::new(&data_dir))?;
+    let stage = rejoin_stage(&data_dir);
+    std::fs::create_dir(&stage)?;
     eprintln!(
-        "prism-worker: replica: set it aside in {} and joining pod 0 again: {err}",
-        aside.display()
+        "prism-worker: replica: staging a replacement in {}: {err}",
+        stage.display()
     );
-    std::fs::create_dir_all(&data_dir)?;
-    join_pod_0(data_dir, network, pod0, &http, invited).await
+    let prepared = async {
+        let replacement = stage.join("replica").display().to_string();
+        join_pod_0(replacement.clone(), network.clone(), pod0, &http, invited)
+            .await?
+            .close()
+            .await?;
+        PrismClient::open_or_create(replacement, None)
+            .await?
+            .close()
+            .await?;
+        let at = unix_now()?;
+        let temp = stage.join("ready.tmp");
+        std::fs::write(&temp, at.to_string())?;
+        std::fs::rename(temp, stage.join(REJOIN_READY))?;
+        Ok::<(), Failure>(())
+    }
+    .await;
+    if let Err(join) = prepared {
+        eprintln!("prism-worker: replica: keeping it in place, staging failed: {join}");
+        std::fs::remove_dir_all(&stage).map_err(|cleanup| {
+            format!(
+                "{err} Staging failed ({join}); could not remove {}: {cleanup}",
+                stage.display()
+            )
+        })?;
+        return Err(format!("{err} Could not stage a replacement from pod 0: {join}").into());
+    }
+    finish_rejoin(&data_dir, network, true)
+        .await?
+        .ok_or_else(|| "the staged replica disappeared before the swap".into())
+}
+
+fn rejoin_stage(data_dir: &str) -> PathBuf {
+    PathBuf::from(format!("{}-rejoin", data_dir.trim_end_matches('/')))
+}
+
+fn aside_path(data_dir: &Path, since: u64) -> PathBuf {
+    PathBuf::from(format!(
+        "{}-old-{since}",
+        data_dir.display().to_string().trim_end_matches('/')
+    ))
+}
+
+fn move_aside(data: &Path, aside: &Path) -> Result<(), Failure> {
+    match aside.symlink_metadata() {
+        Ok(_) => {
+            return Err(format!(
+                "{} is already in use; keeping the replica in place",
+                aside.display()
+            )
+            .into());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(std::fs::rename(data, aside)?)
 }
 
 /// Moves the data directory to `<data_dir>-old-<unix seconds>` and returns it.
 fn set_aside(data_dir: &Path) -> Result<PathBuf, Failure> {
-    let since = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs();
-    let aside = PathBuf::from(format!(
-        "{}-old-{since}",
-        data_dir.display().to_string().trim_end_matches('/')
-    ));
-    std::fs::rename(data_dir, &aside)?;
+    let aside = aside_path(data_dir, unix_now()?);
+    move_aside(data_dir, &aside)?;
     Ok(aside)
 }
 
+/// With `ready` present the replacement has been joined, reopened, and
+/// closed. The ready timestamp names the archive so either rename can be
+/// resumed. Moving `ready` to `rollback` records the opposite direction
+/// before restoring the original. The caller holds the provisioning lock.
+async fn finish_rejoin(
+    data_dir: &str,
+    network: Network,
+    can_rejoin: bool,
+) -> Result<Option<PrismClient>, Failure> {
+    let stage = rejoin_stage(data_dir);
+    if !stage.try_exists()? {
+        return Ok(None);
+    }
+    let ready = stage.join(REJOIN_READY);
+    let rollback = stage.join(REJOIN_ROLLBACK);
+    let data = Path::new(data_dir);
+    let replacement = stage.join("replica");
+    if rollback.try_exists()? {
+        let aside = aside_path(data, std::fs::read_to_string(&rollback)?.parse()?);
+        rollback_rejoin(data, &aside, &replacement, &rollback)?;
+        return Ok(None);
+    }
+    if !ready.try_exists()? {
+        std::fs::remove_dir_all(&stage)?;
+        eprintln!(
+            "prism-worker: replica: discarded interrupted staging in {}",
+            stage.display()
+        );
+        return Ok(None);
+    }
+    let aside = aside_path(data, std::fs::read_to_string(&ready)?.parse()?);
+    let has_replacement = replacement.try_exists()?;
+    if !can_rejoin {
+        std::fs::rename(&ready, &rollback)?;
+        rollback_rejoin(data, &aside, &replacement, &rollback)?;
+        return Ok(None);
+    }
+    if has_replacement && data.try_exists()? {
+        if let Err(err) = move_aside(data, &aside) {
+            std::fs::remove_file(&ready)?;
+            std::fs::remove_dir_all(&stage)?;
+            return Err(err);
+        }
+    }
+    if !aside.is_dir() {
+        return Err(format!(
+            "Replica swap has no original at {}; investigate before starting",
+            aside.display()
+        )
+        .into());
+    }
+    let installed = async {
+        if has_replacement {
+            std::fs::rename(&replacement, data)?;
+        }
+        if !rocky_prism::enroll::joined_by_invitation(data) {
+            return Err("The staged replica has no completed invitation".into());
+        }
+        let client = PrismClient::open_or_create(data_dir.into(), Some(network)).await?;
+        let record_swap = || -> Result<(), Failure> {
+            let finished_at = stage.join("finished-at");
+            std::fs::write(&finished_at, unix_now()?.to_string())?;
+            std::fs::rename(finished_at, rejoined_marker(data_dir))?;
+            // End the swap before serving with the replacement. Only an
+            // empty staging directory may be left behind after this point.
+            std::fs::remove_file(&ready)?;
+            Ok(())
+        };
+        if let Err(err) = record_swap() {
+            client.close().await?;
+            return Err(err);
+        }
+        Ok(client)
+    }
+    .await;
+    match installed {
+        Ok(client) => {
+            if let Err(err) = std::fs::remove_dir_all(&stage) {
+                eprintln!(
+                    "prism-worker: replica: could not remove {}: {err}",
+                    stage.display()
+                );
+            }
+            eprintln!(
+                "prism-worker: replica: installed the replacement and kept the old replica in {}; \
+                 run prism-worker make-admins if this worker should be an admin",
+                aside.display()
+            );
+            Ok(Some(client))
+        }
+        Err(err) => {
+            std::fs::rename(&ready, &rollback)?;
+            rollback_rejoin(data, &aside, &replacement, &rollback)?;
+            Err(err)
+        }
+    }
+}
+
+fn rollback_rejoin(
+    data: &Path,
+    aside: &Path,
+    replacement: &Path,
+    marker: &Path,
+) -> Result<(), Failure> {
+    if aside.try_exists()? {
+        if data.try_exists()? {
+            if replacement.try_exists()? {
+                return Err(format!(
+                    "Conflicting replica paths during rollback at {}",
+                    data.display()
+                )
+                .into());
+            }
+            std::fs::rename(data, replacement)?;
+        }
+        std::fs::rename(aside, data)?;
+    }
+    let stage = marker.parent().expect("marker is in staging directory");
+    std::fs::remove_file(marker)?;
+    std::fs::remove_dir_all(stage)?;
+    eprintln!(
+        "prism-worker: replica: kept the original replica at {} after an interrupted or failed swap",
+        data.display()
+    );
+    Ok(())
+}
+
 /// The replicas set aside next to `data_dir` ([`set_aside`]), newest first.
-pub(crate) fn asides(data_dir: &Path) -> Result<Vec<PathBuf>, Failure> {
+fn asides(data_dir: &Path) -> Result<Vec<PathBuf>, Failure> {
     let (Some(parent), Some(name)) = (data_dir.parent(), data_dir.file_name()) else {
         return Ok(Vec::new());
     };
@@ -777,26 +972,65 @@ fn restore_android(data_dir: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The bytes of the files under `path`; what can't be read counts as 0.
-fn dir_size(path: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
+/// Logical bytes under `path`. Counting sparse files at their full length
+/// leaves room for the replacement even if Rocky writes them densely.
+fn dir_size(path: &Path) -> std::io::Result<u64> {
+    let mut bytes = 0u64;
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let len = if kind.is_dir() {
+            dir_size(&entry.path())?
+        } else if kind.is_file() {
+            entry.metadata()?.len()
+        } else {
+            0
+        };
+        bytes = bytes.saturating_add(len);
+    }
+    Ok(bytes)
+}
+
+fn available_bytes(dir: &Path) -> std::io::Result<u128> {
+    use std::os::fd::AsRawFd;
+    let dir = std::fs::File::open(dir)?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // fstatvfs initializes the output on success. The descriptor stays open.
+    let stats = unsafe {
+        if libc::fstatvfs(dir.as_raw_fd(), stats.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        stats.assume_init()
     };
-    entries
-        .filter_map(Result::ok)
-        .map(|e| match e.file_type() {
-            Ok(t) if t.is_dir() => dir_size(&e.path()),
-            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
-            _ => 0,
-        })
-        .sum()
+    Ok(u128::from(stats.f_bavail) * u128::from(stats.f_frsize))
+}
+
+fn check_rejoin_space(data: &Path) -> Result<(), Failure> {
+    let parent = data
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let size = dir_size(data)?;
+    let margin = REJOIN_MARGIN.max(size.div_ceil(4));
+    let required = u128::from(size) + u128::from(margin);
+    let available = available_bytes(parent)?;
+    if available < required {
+        return Err(format!(
+            "Insufficient disk space to stage a replica at {} ({} MiB available, {} MiB required).",
+            parent.display(),
+            available / (1 << 20),
+            required.div_ceil(1 << 20)
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// What [`report_asides`] logs: how many replicas are set aside next to
 /// `data_dir`, how large they are together, and which; `None` for none.
 fn asides_report(data_dir: &Path) -> Option<String> {
     let asides = asides(data_dir).ok().filter(|a| !a.is_empty())?;
-    let bytes: u64 = asides.iter().map(|a| dir_size(a)).sum();
+    let bytes: u64 = asides.iter().filter_map(|a| dir_size(a).ok()).sum();
     let names: Vec<String> = asides.iter().map(|a| a.display().to_string()).collect();
     Some(format!(
         "prism-worker: replica: {} replica(s) set aside next to {}, {} MiB together (at most \
@@ -819,14 +1053,15 @@ async fn open_existing(
     data_dir: String,
     network: Network,
     pod0: Option<&AutoJoin>,
+    secret: impl Fn(&str) -> Option<String>,
 ) -> Result<PrismClient, Failure> {
-    if auth::secret("PRISM_WORKER_INVITATION").is_none()
+    if secret("PRISM_WORKER_INVITATION").is_none()
         && needs_auto_join(&data_dir)
         && let Some(pod0) = pod0
     {
         return auto_join(data_dir, network, pod0).await;
     }
-    open_from(data_dir, network, auth::secret).await
+    open_from(data_dir, network, secret).await
 }
 
 /// An empty directory, or one whose auto-join never finished. The invitation
@@ -845,12 +1080,9 @@ fn is_empty_dir(path: &str) -> bool {
 }
 
 /// How a pod other than pod 0 reaches pod 0 to join it.
-#[derive(Clone)]
-pub(crate) struct AutoJoin {
+struct AutoJoin {
     /// Pod 0's HTTP port: `/v1/rocky/invite` and `/v1/rocky/peers`.
     bootstrap_url: String,
-    /// Pod 0's internal edge port: `/v1/rocky/rejoined`.
-    internal_url: String,
     /// This pod's name (`prism-worker-<n>`), its invitation label.
     node_name: String,
     /// The admin token, from `PRISM_EVENT_KEY`.
@@ -873,7 +1105,6 @@ fn auto_join_config_from(env: impl Fn(&str) -> Option<String>) -> Option<AutoJoi
     let token = auth::admin_token(key.as_bytes())?;
     Some(AutoJoin {
         bootstrap_url: format!("http://{prefix}-0.{peer_domain}:8080"),
-        internal_url: format!("http://{prefix}-0.{peer_domain}:8081"),
         node_name: node,
         token,
     })
@@ -945,9 +1176,6 @@ async fn join_pod_0(
     http: &reqwest::Client,
     (invitation, bootstrap_contact): (String, String),
 ) -> Result<PrismClient, Failure> {
-    // The marker lives next to the replica so Rocky's join can replace its
-    // contents. A restart after a successful join still asks for promotion.
-    std::fs::write(pending_admin_marker(&data_dir), "")?;
     let (client, added) = PrismClient::open_invited_with_peers(
         data_dir,
         invitation,
@@ -972,88 +1200,6 @@ async fn join_pod_0(
         client.node().await?
     );
     Ok(client)
-}
-
-fn pending_admin_marker(data_dir: &str) -> PathBuf {
-    PathBuf::from(format!("{}-restore-admin", data_dir.trim_end_matches('/')))
-}
-
-async fn restore_pending_admin(
-    data_dir: &str,
-    pod0: &AutoJoin,
-    client: &PrismClient,
-) -> Result<(), Failure> {
-    let marker = pending_admin_marker(data_dir);
-    if marker.try_exists()? && restore_admin(&pod_0_http()?, pod0, client).await {
-        std::fs::remove_file(marker)?;
-    }
-    Ok(())
-}
-
-/// Asks pod 0 (`POST /v1/rocky/rejoined` on its internal port) to make this
-/// pod's new person an admin when its former person under the same name
-/// was one. Returns whether pod 0 settled the request. Failures leave the
-/// marker in place so the next start tries again.
-async fn restore_admin(http: &reqwest::Client, pod0: &AutoJoin, client: &PrismClient) -> bool {
-    let me = match client.admin_status().await {
-        Ok(me) if me.admin => return true,
-        Ok(me) => me,
-        Err(err) => {
-            eprintln!("prism-worker: rocky: admin standing not restored, reading it failed: {err}");
-            return false;
-        }
-    };
-    let url = format!("{}/v1/rocky/rejoined", pod0.internal_url);
-    let body = serde_json::json!({ "name": pod0.node_name, "person": me.person });
-    let mut last = String::new();
-    // The join reaches pod 0's member list a moment after it finishes.
-    for attempt in 1..=15 {
-        match http
-            .post(&url)
-            .bearer_auth(&pod0.token)
-            .json(&body)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                let answer: serde_json::Value = resp.json().await.unwrap_or_default();
-                let outcome = answer["outcome"].as_str().unwrap_or("unknown");
-                if matches!(outcome, "promoted" | "alreadyAdmin" | "notFormerAdmin") {
-                    eprintln!(
-                        "prism-worker: rocky: admin standing of {} (person {}): {outcome}",
-                        pod0.node_name, me.person
-                    );
-                    return true;
-                }
-                last = format!(
-                    "{outcome}: {}",
-                    answer["error"].as_str().unwrap_or_default()
-                );
-                break;
-            }
-            Ok(resp) => {
-                let status = resp.status();
-                let answer: serde_json::Value = resp.json().await.unwrap_or_default();
-                last = format!(
-                    "HTTP {status}: {}",
-                    answer["error"].as_str().unwrap_or_default()
-                );
-                if !status.is_server_error() && answer["code"] != "unknown_person" {
-                    break;
-                }
-            }
-            Err(err) => last = err.to_string(),
-        }
-        if attempt < 15 {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    }
-    eprintln!(
-        "prism-worker: rocky: admin standing of {} (person {}) not restored ({last}); \
-         the next start tries again",
-        pod0.node_name, me.person
-    );
-    false
 }
 
 /// Adds the configured peer contacts one by one, skipping (and logging) one
@@ -1179,6 +1325,7 @@ mod tests {
             loopback().await,
             old_replica(),
             None,
+            |_| None,
         )
         .await
         .err()
@@ -1287,6 +1434,7 @@ mod tests {
             loopback().await,
             old_replica(),
             None,
+            |_| None,
         )
         .await
         .expect("swapped in");
@@ -1429,7 +1577,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let data = dir.path().join("prism").display().to_string();
         // Nothing prepared: no lock to wait for, and no lock file made.
-        assert!(wait_for_next(&data).await.expect("lock").is_none());
+        assert!(wait_for_next(&data, false).await.expect("lock").is_none());
         assert!(!next_lock_path(&data).exists());
 
         std::fs::create_dir_all(next_dir(&data)).expect("mkdir");
@@ -1438,7 +1586,7 @@ mod tests {
         let starting = {
             let data = data.clone();
             tokio::spawn(async move {
-                wait_for_next(&data)
+                wait_for_next(&data, false)
                     .await
                     .map(|l| l.is_some())
                     .map_err(|e| e.to_string())
@@ -1611,44 +1759,31 @@ mod tests {
 
     const KEY: &[u8] = b"test-event-key-0123456789abcdef0123456789";
 
-    /// Pod 0 serving its HTTP port and its internal edge port on loopback,
-    /// as a pod other than pod 0 reaches them ([`AutoJoin`]).
-    async fn serve_pod_0(dir: &Path) -> (std::sync::Arc<PrismClient>, AutoJoin) {
-        let client = std::sync::Arc::new(
-            open_from(
-                dir.display().to_string(),
-                loopback().await,
-                env(BTreeMap::new()),
-            )
+    async fn serve_http(app: axum::Router) -> AutoJoin {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("pod 0"),
-        );
-        let state = crate::http::AppState::new(std::sync::Arc::clone(&client), Some(KEY.to_vec()))
-            .with_node("prism-worker-0")
-            .with_config(std::sync::Arc::new(
-                crate::config::Config::parse("{}").expect("config"),
-            ))
-            .with_secrets(std::sync::Arc::new(|_: &str| None))
-            .with_data_dir(dir.to_path_buf());
-        let serve = |app: axum::Router| async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind");
-            let addr = listener.local_addr().expect("addr");
-            tokio::spawn(async move {
-                let _ = axum::serve(listener, app).await;
-            });
-            format!("http://{addr}")
-        };
-        let bootstrap_url = serve(crate::http::router(state.clone())).await;
-        let internal_url = serve(crate::publications::edge_router(state)).await;
-        let pod0 = AutoJoin {
-            bootstrap_url,
-            internal_url,
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        AutoJoin {
+            bootstrap_url: format!("http://{addr}"),
             node_name: "prism-worker-1".into(),
             token: crate::auth::admin_token(KEY).expect("token"),
-        };
-        (client, pod0)
+        }
+    }
+
+    async fn serve_pod_0(dir: &Path) -> AutoJoin {
+        let client = std::sync::Arc::new(
+            open_from(dir.display().to_string(), loopback().await, |_| None)
+                .await
+                .expect("pod 0"),
+        );
+        let state = crate::http::AppState::new(client, Some(KEY.to_vec()))
+            .with_node("prism-worker-0")
+            .with_data_dir(dir.to_path_buf());
+        serve_http(crate::http::router(state)).await
     }
 
     /// A pod 0 nobody answers for: a loopback port just closed.
@@ -1659,20 +1794,9 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().expect("addr"));
         drop(listener);
         AutoJoin {
-            bootstrap_url: url.clone(),
-            internal_url: url,
+            bootstrap_url: url,
             node_name: "prism-worker-1".into(),
             token: crate::auth::admin_token(KEY).expect("token"),
-        }
-    }
-
-    async fn standing(pod0: &PrismClient, person: &str) -> Option<bool> {
-        match pod0.members().await.expect("members") {
-            rocky_prism::Members::Listed(members) => members
-                .into_iter()
-                .find(|m| m.person == person)
-                .map(|m| m.admin),
-            rocky_prism::Members::NotAdmin => panic!("pod 0 is an admin"),
         }
     }
 
@@ -1695,6 +1819,7 @@ mod tests {
             !rejoined_marker(&data.display().to_string()).exists(),
             "no rejoin noted"
         );
+        assert!(!rejoin_stage(&data.display().to_string()).exists());
     }
 
     #[test]
@@ -1717,10 +1842,6 @@ mod tests {
         assert_eq!(
             pod2.bootstrap_url,
             "http://prism-worker-0.prism-worker.ns.svc:8080"
-        );
-        assert_eq!(
-            pod2.internal_url,
-            "http://prism-worker-0.prism-worker.ns.svc:8081"
         );
         assert_eq!(pod2.node_name, "prism-worker-2");
     }
@@ -1747,6 +1868,7 @@ mod tests {
             loopback().await,
             broken_replica(),
             None,
+            |_| None,
         )
         .await
         .err()
@@ -1766,6 +1888,7 @@ mod tests {
                 loopback().await,
                 unopenable,
                 Some(&unreachable_pod_0().await),
+                |_| None,
             )
             .await
             .err()
@@ -1886,105 +2009,243 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_broken_replica_is_set_aside_and_the_pod_joins_pod_0_again_as_the_admin_it_was() {
+    async fn a_follower_installs_the_replacement_and_keeps_its_old_replica() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (pod0, pod0_url) = serve_pod_0(&dir.path().join("pod0")).await;
-        let root = std::fs::read_to_string(dir.path().join("pod0").join("prism-root.key"))
-            .expect("root key");
+        let pod0 = serve_pod_0(&dir.path().join("pod0")).await;
         let data = dir.path().join("prism");
-        // Pod 1 joined pod 0 by itself, and make-admins promoted it.
         let data_dir = data.display().to_string();
-        let first = open_with_pod_0(data_dir.clone(), loopback().await, Some(pod0_url.clone()))
+        let first = open_with_pod_0(data_dir.clone(), loopback().await, None, |_| None)
             .await
-            .expect("first join");
-        let pending = pending_admin_marker(&data_dir);
-        assert!(!pending.exists(), "nothing to restore on the first join");
-        let former = first.admin_status().await.expect("status").person;
-        let promoted = pod0
-            .make_admins(std::slice::from_ref(&former), &root)
-            .await
-            .expect("promote");
-        assert_eq!(promoted[0].outcome, rocky_prism::PromotionOutcome::Promoted);
-        // A linked owner replacement leaves the original root on the same
-        // volume alongside the active replica.
-        let owner_aside = dir.path().join("pod0-old-1");
-        std::fs::create_dir(&owner_aside).expect("owner set aside");
-        std::fs::rename(
-            dir.path().join("pod0/prism-root.key"),
-            owner_aside.join("prism-root.key"),
-        )
-        .expect("root key stays in the archive");
-        std::fs::create_dir_all(data.join("android")).expect("mkdir");
-        std::fs::write(data.join("android").join("1.apk"), "apk").expect("write");
+            .expect("first replica");
+        let old_node = first.node().await.expect("node");
         first.close().await.expect("close");
-        // A replica set aside before (kept for diagnostics): never touched.
+        std::fs::create_dir_all(data.join("android")).expect("mkdir");
+        std::fs::write(data.join("android/1.apk"), "apk").expect("write");
         let kept = dir.path().join("prism-old-1");
-        std::fs::create_dir_all(&kept).expect("mkdir");
-        std::fs::write(kept.join("rocky.sqlite"), "kept").expect("write");
-        // `joined` counts seconds: the new person joins in a later one.
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        replica(&kept);
 
-        let started = unix_now().expect("now");
         let rejoined = recover(
             data_dir.clone(),
             loopback().await,
             broken_replica(),
-            Some(&pod0_url),
+            Some(&pod0),
+            |_| None,
         )
         .await
         .expect("joined again");
-        let person = rejoined.admin_status().await.expect("status").person;
-        assert_ne!(person, former, "a new person under the same name");
-        // Pod 0 answers invitations, but its internal promotion route is
-        // temporarily unavailable. The same replica retries on restart.
-        let without_internal = AutoJoin {
-            internal_url: pod0_url.bootstrap_url.clone(),
-            ..pod0_url.clone()
-        };
-        restore_pending_admin(&data_dir, &without_internal, &rejoined)
-            .await
-            .expect("deferred");
-        assert!(pending.is_file(), "promotion is still pending");
-        assert_eq!(standing(&pod0, &person).await, Some(false));
-        rejoined.close().await.expect("close before retrying");
-        let rejoined = open_with_pod_0(data_dir, loopback().await, Some(pod0_url))
+        let replacement_node = rejoined.node().await.expect("node");
+        assert_ne!(replacement_node, old_node);
+        assert!(!rejoined.admin_status().await.expect("standing").admin);
+        rejoined.close().await.expect("close");
+
+        let restarted = open_with_pod_0(data_dir.clone(), loopback().await, Some(pod0), |_| None)
             .await
             .expect("restart");
-        assert_eq!(
-            rejoined.admin_status().await.expect("status").person,
-            person
-        );
-        assert!(!pending.exists(), "promotion settled");
-        assert_eq!(standing(&pod0, &person).await, Some(true), "an admin again");
-        assert!(
-            std::fs::read_to_string(owner_aside.join("prism-root.key")).expect("preserved root")
-                == root
-        );
-        assert_eq!(
-            standing(&pod0, &former).await,
-            Some(true),
-            "the former person is never demoted"
-        );
-        // Set aside, never deleted, and noted for the repeat guard.
-        let asides = asides(&data).expect("asides");
-        assert_eq!(asides.len(), 2);
-        let noted: u64 = std::fs::read_to_string(rejoined_marker(&data.display().to_string()))
-            .expect("marker")
-            .parse()
-            .expect("seconds");
-        assert!((started..started + 60).contains(&noted), "{noted}");
-        assert!(
-            rocky_prism::enroll::joined_by_invitation(&asides[0]),
-            "the newest replica set aside is the one that broke"
-        );
+        assert_eq!(restarted.node().await.expect("node"), replacement_node);
+        assert!(rejoined_marker(&data_dir).is_file());
+        assert!(!rejoin_stage(&data_dir).exists());
+        let archives = asides(&data).expect("asides");
+        assert_eq!(archives.len(), 2);
+        let old = PrismClient::open_or_create(archives[0].display().to_string(), None)
+            .await
+            .expect("preserved replica");
+        assert_eq!(old.node().await.expect("node"), old_node);
         assert_eq!(
             std::fs::read(kept.join("rocky.sqlite")).expect("kept"),
-            b"kept"
+            b"broken"
         );
         assert_eq!(
-            std::fs::read(data.join("android").join("1.apk")).expect("apk"),
+            std::fs::read(data.join("android/1.apk")).expect("apk"),
             b"apk"
         );
-        rejoined.close().await.expect("close");
+        old.close().await.expect("close");
+        restarted.close().await.expect("close");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_http_invitation_with_a_dead_rocky_route_leaves_the_replica_in_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let attachment = rocky_tcp::Options::new(([127, 0, 0, 1], 0).into())
+            .start()
+            .await
+            .expect("Rocky route");
+        let pod0 = PrismClient::open_or_create(
+            dir.path().join("pod0").display().to_string(),
+            Some(Network::Borrowed(attachment.transport())),
+        )
+        .await
+        .expect("pod 0");
+        let invitation = pod0.invite(Some("prism-worker-1")).await.expect("invite");
+        let contact = pod0.contact().await.expect("contact");
+        pod0.close().await.expect("close");
+        attachment.close().await;
+        let app = axum::Router::new().route(
+            "/v1/rocky/invite",
+            axum::routing::post(move || async move {
+                axum::Json(serde_json::json!({"invitation": invitation, "contact": contact}))
+            }),
+        );
+        let pod0 = serve_http(app).await;
+        let data = dir.path().join("prism");
+        replica(&data);
+        let err = recover(
+            data.display().to_string(),
+            loopback().await,
+            broken_replica(),
+            Some(&pod0),
+            |_| None,
+        )
+        .await
+        .err()
+        .expect("Rocky join failed");
+        assert!(
+            err.to_string().contains("Could not stage a replacement"),
+            "{err}"
+        );
+        untouched(&data);
+    }
+
+    #[tokio::test]
+    async fn insufficient_disk_space_refuses_recovery_before_asking_pod_0() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        replica(&data);
+        // Sparse, so this models a full-volume replica without filling the disk.
+        let available = available_bytes(dir.path()).expect("available space");
+        let sparse = std::fs::File::create(data.join("sparse")).expect("sparse file");
+        sparse
+            .set_len(available.try_into().expect("fits in u64"))
+            .expect("length");
+        let err = recover(
+            data.display().to_string(),
+            loopback().await,
+            broken_replica(),
+            Some(&unreachable_pod_0().await),
+            |_| None,
+        )
+        .await
+        .err()
+        .expect("disk budget refusal");
+        assert!(err.to_string().contains("Insufficient disk space"), "{err}");
+        untouched(&data);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_verified_replacement_finishes_installing_after_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pod0 = serve_pod_0(&dir.path().join("pod0")).await;
+        for step in 0..3 {
+            let data = dir.path().join(format!("prism-{step}"));
+            let data_dir = data.display().to_string();
+            replica(&data);
+            let stage = rejoin_stage(&data_dir);
+            let replacement = stage.join("replica");
+            let joined = auto_join(replacement.display().to_string(), loopback().await, &pod0)
+                .await
+                .expect("staged join");
+            let node = joined.node().await.expect("replacement node");
+            joined.close().await.expect("close");
+            let at = 1_800_000_000u64;
+            std::fs::write(stage.join(REJOIN_READY), at.to_string()).expect("ready");
+            let aside = aside_path(&data, at);
+            if step >= 1 {
+                move_aside(&data, &aside).expect("first rename");
+            }
+            if step >= 2 {
+                std::fs::rename(&replacement, &data).expect("second rename");
+            }
+            let resumed_at = unix_now().expect("now");
+            let restarted = open_with_pod_0(
+                data_dir.clone(),
+                loopback().await,
+                Some(unreachable_pod_0().await),
+                |_| None,
+            )
+            .await
+            .expect("resume the swap without a new invitation");
+            assert_eq!(restarted.node().await.expect("node"), node);
+            assert_eq!(
+                std::fs::read(aside.join("rocky.sqlite")).expect("kept"),
+                b"broken"
+            );
+            assert!(!stage.exists());
+            let guarded_at = std::fs::read_to_string(rejoined_marker(&data_dir))
+                .expect("guard")
+                .parse::<u64>()
+                .expect("timestamp");
+            assert!(guarded_at >= resumed_at);
+            restarted.close().await.expect("close");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_install_that_cannot_reopen_puts_the_original_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        let data_dir = data.display().to_string();
+        replica(&data);
+        let stage = rejoin_stage(&data_dir);
+        let replacement = stage.join("replica");
+        std::fs::create_dir_all(&replacement).expect("stage");
+        std::fs::write(replacement.join("prism-invitation.sha256"), "digest").expect("joined");
+        std::fs::write(replacement.join("prism-identity.key"), "broken key").expect("broken");
+        std::fs::write(stage.join(REJOIN_READY), "1800000000").expect("ready");
+        let err = finish_rejoin(&data_dir, loopback().await, true)
+            .await
+            .err()
+            .expect("reopen failed");
+        assert!(err.to_string().contains("invalid identity key"), "{err}");
+        untouched(&data);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_replica_with_a_configured_invitation_keeps_its_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        let data_dir = data.display().to_string();
+        let owner = PrismClient::open_or_create(
+            dir.path().join("owner").display().to_string(),
+            Some(loopback().await),
+        )
+        .await
+        .expect("owner");
+        let invitation = owner.invite(Some("prism-worker-1")).await.expect("invite");
+        let invitation_file = dir.path().join("invitation");
+        std::fs::write(&invitation_file, invitation).expect("write");
+        let config = env(BTreeMap::from([(
+            "PRISM_WORKER_INVITATION_FILE",
+            invitation_file.display().to_string(),
+        )]));
+        let secret = |key: &str| auth::secret_from(key, &config);
+        open_from(data_dir.clone(), loopback().await, secret)
+            .await
+            .expect("configured join")
+            .close()
+            .await
+            .expect("close");
+        let path = data.join("rocky.sqlite");
+        // Rocky reports an unsupported on-disk format as UnsupportedGeneration.
+        rusqlite::Connection::open(&path)
+            .expect("SQLite")
+            .pragma_update(None, "application_id", 1)
+            .expect("change format");
+        let before = std::fs::read(&path).expect("old replica");
+        let err = open_with_pod_0(
+            data_dir.clone(),
+            loopback().await,
+            Some(unreachable_pod_0().await),
+            secret,
+        )
+        .await
+        .err()
+        .expect("explicit invitation takes precedence");
+        assert!(
+            err.to_string().contains("Supply a fresh invitation"),
+            "{err}"
+        );
+        assert!(std::fs::read(&path).expect("kept") == before);
+        assert!(asides(&data).expect("asides").is_empty());
+        assert!(!rejoin_stage(&data_dir).exists());
+        owner.close().await.expect("close");
     }
 }
