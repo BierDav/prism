@@ -38,6 +38,7 @@ namespace {
 // up to Admonition; a node of a later type (Video) is left out of the tree.
 constexpr jint kKotlinNodeTypes = static_cast<jint>(NodeType::Admonition) + 1;
 
+// Null, with an exception pending, when the JVM cannot allocate it.
 jstring javaString(JNIEnv *env, std::string_view utf8) {
   std::u16string utf16 = toUtf16(utf8);
   return env->NewString(reinterpret_cast<const jchar *>(utf16.data()), static_cast<jsize>(utf16.size()));
@@ -45,6 +46,9 @@ jstring javaString(JNIEnv *env, std::string_view utf8) {
 
 std::string utf8String(JNIEnv *env, jstring string) {
   if (!string)
+    return {};
+  // Prism: longer text is over the parser's budget anyway (MD4CParser.hpp); it is not copied.
+  if (static_cast<size_t>(env->GetStringLength(string)) > kMaxMarkdownBytes)
     return {};
   std::u16string utf16(static_cast<size_t>(env->GetStringLength(string)), u'\0');
   env->GetStringRegion(string, 0, static_cast<jsize>(utf16.size()), reinterpret_cast<jchar *>(utf16.data()));
@@ -105,46 +109,93 @@ public:
     }
   }
 
-  jobject create(const MarkdownASTNode &node) {
-    if (!ready_)
+  // The Kotlin tree of `node`, or null: then nothing is pending in the JVM, and the whole
+  // conversion is given up (a failed allocation, a JNI error, or a tree over the budget).
+  jobject convert(const MarkdownASTNode &node) {
+    jobject result = create(node, 0);
+    if (failed_ || env_->ExceptionCheck()) {
+      env_->ExceptionClear();
+      if (result)
+        env_->DeleteLocalRef(result);
       return nullptr;
+    }
+    return result;
+  }
+
+private:
+  // Whether a JNI call failed: an exception is pending, or it returned null.
+  bool failedOn(const void *made) {
+    if (!made || env_->ExceptionCheck())
+      failed_ = true;
+    return failed_;
+  }
+
+  jobject create(const MarkdownASTNode &node, size_t depth) {
+    if (!ready_ || failed_)
+      return nullptr;
+    // MD4CParser already rejects deeper trees; this keeps the recursion bounded whatever the tree.
+    if (depth > kMaxTreeDepth + 4) {
+      failed_ = true;
+      return nullptr;
+    }
     const jint ordinal = static_cast<jint>(node.type);
     if (ordinal < 0 || ordinal >= kKotlinNodeTypes || ordinal >= env_->GetArrayLength(nodeTypes_))
       return nullptr;
-    // A deep tree holds a frame of local references per level.
-    if (env_->PushLocalFrame(16) != 0)
+    // A frame of local references per level, freed however this level ends.
+    if (env_->PushLocalFrame(16) != 0) {
+      failed_ = true;
       return nullptr;
+    }
     jobject type = env_->GetObjectArrayElement(nodeTypes_, ordinal);
+    if (failedOn(type))
+      return env_->PopLocalFrame(nullptr);
     jstring content = javaString(env_, node.content);
+    if (failedOn(content))
+      return env_->PopLocalFrame(nullptr);
     jobject attributes = env_->NewObject(mapClass_, mapInit_);
+    if (failedOn(attributes))
+      return env_->PopLocalFrame(nullptr);
     for (const auto &[key, value] : node.attributes) {
       jstring k = javaString(env_, key);
+      if (failedOn(k))
+        return env_->PopLocalFrame(nullptr);
       jstring v = javaString(env_, value);
+      if (failedOn(v))
+        return env_->PopLocalFrame(nullptr);
       jobject previous = env_->CallObjectMethod(attributes, mapPut_, k, v);
+      if (env_->ExceptionCheck()) {
+        failed_ = true;
+        return env_->PopLocalFrame(nullptr);
+      }
       if (previous)
         env_->DeleteLocalRef(previous);
       env_->DeleteLocalRef(k);
       env_->DeleteLocalRef(v);
     }
     jobject children = env_->NewObject(listClass_, listInit_, static_cast<jint>(node.children.size()));
+    if (failedOn(children))
+      return env_->PopLocalFrame(nullptr);
     for (const auto &child : node.children) {
       if (!child)
         continue;
-      jobject javaChild = create(*child);
-      if (env_->ExceptionCheck())
+      jobject javaChild = create(*child, depth + 1);
+      if (failed_)
         return env_->PopLocalFrame(nullptr);
       if (javaChild) {
         env_->CallBooleanMethod(children, listAdd_, javaChild);
         env_->DeleteLocalRef(javaChild);
+        if (env_->ExceptionCheck()) {
+          failed_ = true;
+          return env_->PopLocalFrame(nullptr);
+        }
       }
     }
     jobject result = env_->NewObject(nodeClass_, nodeInit_, type, content, attributes, children);
-    if (env_->ExceptionCheck())
+    if (failedOn(result))
       return env_->PopLocalFrame(nullptr);
     return env_->PopLocalFrame(result);
   }
 
-private:
   bool lookUp() {
     nodeClass_ = env_->FindClass("com/swmansion/enriched/markdown/parser/MarkdownASTNode");
     if (!nodeClass_)
@@ -174,6 +225,7 @@ private:
 
   JNIEnv *env_;
   bool ready_ = false;
+  bool failed_ = false;
   jclass nodeClass_ = nullptr;
   jclass mapClass_ = nullptr;
   jclass listClass_ = nullptr;
@@ -190,11 +242,18 @@ jobject parseMarkdown(JNIEnv *env, jclass, jstring markdown, jobject flags) {
   if (!markdown)
     return nullptr;
   try {
+    if (static_cast<size_t>(env->GetStringLength(markdown)) > kMaxMarkdownBytes)
+      return nullptr;
+    const Md4cFlags md4cFlags = flagsFromJava(env, flags);
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      return nullptr;
+    }
     MD4CParser parser;
-    auto ast = parser.parse(utf8String(env, markdown), flagsFromJava(env, flags));
+    auto ast = parser.parse(utf8String(env, markdown), md4cFlags);
     if (!ast)
       return nullptr;
-    return NodeFactory(env).create(*ast);
+    return NodeFactory(env).convert(*ast);
   } catch (const std::exception &e) {
     LOGE("Exception during parsing: %s", e.what());
   } catch (...) {
@@ -213,10 +272,21 @@ jstring renderableForStreaming(JNIEnv *env, jclass, jstring markdown, jobject fl
   if (!markdown)
     return nullptr;
   try {
+    if (static_cast<size_t>(env->GetStringLength(markdown)) > kMaxMarkdownBytes)
+      return nullptr;
     StreamingOptions options;
     options.flags = flagsFromJava(env, flags);
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      return nullptr;
+    }
     StreamingSnapshot snapshot = DocumentStore::shared().snapshot(utf8String(env, markdown), options);
-    return javaString(env, snapshot.markdown);
+    jstring result = javaString(env, snapshot.markdown);
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      return nullptr;
+    }
+    return result;
   } catch (const std::exception &e) {
     LOGE("Exception during streaming repair: %s", e.what());
   } catch (...) {
@@ -227,12 +297,20 @@ jstring renderableForStreaming(JNIEnv *env, jclass, jstring markdown, jobject fl
 
 // CodeBlockLanguages.nativeDisplayName(String): String
 jstring displayName(JNIEnv *env, jclass, jstring language) {
-  return javaString(env, displayNameForLanguage(utf8String(env, language)));
+  try {
+    return javaString(env, displayNameForLanguage(utf8String(env, language)));
+  } catch (...) {
+    return language;
+  }
 }
 
 // LatexSpeech.nativeSpokenForm(String): String
 jstring spokenForm(JNIEnv *env, jclass, jstring latex) {
-  return javaString(env, spokenLatex(utf8String(env, latex)));
+  try {
+    return javaString(env, spokenLatex(utf8String(env, latex)));
+  } catch (...) {
+    return latex;
+  }
 }
 
 bool registerNatives(JNIEnv *env, const char *className, const JNINativeMethod *methods, jint count) {

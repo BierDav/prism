@@ -22,10 +22,10 @@ plugins:
     library: rocky_prism_ffi
     abis: [arm64-v8a, armeabi-v7a]
     rustAbis: [arm64-v8a]
-    # The assistant's Markdown engine (../vendor/enriched-markdown), for
-    # every ABI: small (C and C++, no LTO of minutes).
+    # The assistant's Markdown engine (../vendor/enriched-markdown, a cargo
+    # workspace of its own), for every ABI: small (C and C++, seconds).
     crates:
-      - prism-markdown prism_markdown
+      - vendor/enriched-markdown prism_markdown
     minSdk: 31
     prebuilts:
       # `<sha256> <url>`: android/netbird and android/shizuku, built by

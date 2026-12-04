@@ -2,14 +2,16 @@
 // adapter, on the JVM: the host build of libprism_markdown (cargo, with
 // PRISM_MARKDOWN_HOST_JNI=1 and the test JVM's jni.h), loaded by the
 // vendored Parser, parses the assistant's kind of answer and repairs a
-// streaming one; and the links the transcript lets through
-// (assistant/AssistantMarkdown.kt).
+// streaming one, and rejects text over its budget (too deep or too large)
+// instead of exhausting a stack; and the links the transcript lets through
+// and the sites they name (assistant/AssistantMarkdown.kt).
 //
 //   ./kotlin test -m android (AppTest.kt)
 //
 // Without cargo on PATH the JNI half is skipped, with a line saying so.
 
 import at.quickme.prism.assistant.AssistantLinks
+import at.quickme.prism.assistant.MarkdownBudget
 import com.swmansion.enriched.markdown.parser.MarkdownASTNode
 import com.swmansion.enriched.markdown.parser.MarkdownASTNode.NodeType
 import com.swmansion.enriched.markdown.parser.Md4cFlags
@@ -34,7 +36,24 @@ fun markdownChecks() {
     check(AssistantLinks.web("file:///sdcard/secret.txt") == null, "no file: links")
     check(AssistantLinks.web("https:///no-host") == null, "a web link needs a host")
     check(AssistantLinks.web("not a url") == null, "text is no link")
-    check(AssistantLinks.site("https://www.example.org/a") == "example.org", "a link names its site")
+    check(AssistantLinks.web("https://pаypal.com/") == null, "a host with a lookalike letter (Cyrillic а) is no link")
+
+    // The site a link names after its label: the full host, unless the label is that very URL.
+    check(AssistantLinks.site("docs", "https://www.example.org/a") == "www.example.org", "a link names its full host")
+    check(AssistantLinks.site("paypal.com", "https://paypal.com.evil.example/login") == "paypal.com.evil.example", "a label naming a site doesn't hide the real one")
+    check(AssistantLinks.site("https://paypal.com", "https://paypal.com.evil.example") == "paypal.com.evil.example", "nor does a label that is another URL")
+    check(AssistantLinks.site("see paypal.com here", "https://paypal.com") == "paypal.com", "a label merely mentioning the host still names it")
+    check(AssistantLinks.site("www.example.org", "http://www.example.org") == null, "an autolink names nothing more")
+    check(AssistantLinks.site("https://Example.org/a", "https://example.org/a") == null, "nor a label that is the URL itself")
+    check(AssistantLinks.site("example.org", "https://example.org/b") == null, "nor a label that is its host")
+    check(AssistantLinks.site("https://paypal.com@evil.example", "https://paypal.com@evil.example") == null, "a URL label shows its own userinfo trick")
+    check(AssistantLinks.site("https://example.org", "https://example.org.evil.example") == "example.org.evil.example", "a label host that is a prefix of the target's isn't it")
+
+    // Plain text, for what the engine can't take.
+    check(MarkdownBudget.plain("short") == "short", "short text shows whole")
+    val long = MarkdownBudget.plain("x".repeat(MarkdownBudget.PLAIN_CHARS * 3))
+    check(long.length == MarkdownBudget.PLAIN_CHARS + 1 && long.endsWith("…"), "long text is cut")
+    check(!MarkdownBudget.accepts("x".repeat(MarkdownBudget.MAX_CHARS + 1)), "text over the budget never reaches the engine")
 
     // --- The engine, through JNI ---
     val library = hostLibrary()
@@ -43,6 +62,7 @@ fun markdownChecks() {
     } else {
         System.setProperty("prism.markdown.library", library.absolutePath)
         jniChecks()
+        budgetChecks()
     }
     check(failed == 0, "$failed Markdown check(s) failed")
     if (failed > 0) throw AssertionError("$failed Markdown check(s) failed")
@@ -100,6 +120,27 @@ private fun jniChecks() {
     check(Parser.shared.renderableForStreaming(finished).trimEnd() == finished.trimEnd(), "finished text streams as it is")
 }
 
+/** Untrusted text over the parser's budget (MD4CParser.hpp) is rejected, not parsed: no exhausted stack. */
+private fun budgetChecks() {
+    check(Parser.isAvailable && MarkdownBudget.accepts("# hi"), "the engine takes ordinary text")
+    val quotes = "> ".repeat(20_000) + "deep"
+    check(Parser.shared.parseMarkdown(quotes) == null, "20,000 nested quotes are rejected")
+    val lists = (0 until 300).joinToString("\n") { "  ".repeat(it) + "- item" }
+    check(Parser.shared.parseMarkdown(lists) == null, "300 nested lists are rejected")
+    val emphasis = "*".repeat(30_000) + "x" + "*".repeat(30_000)
+    check(runCatching { Parser.shared.parseMarkdown(emphasis) }.isSuccess, "30,000 nested emphasis markers don't crash")
+    val links = "[".repeat(30_000) + "x" + "](https://example.org)".repeat(30_000)
+    check(runCatching { Parser.shared.parseMarkdown(links) }.isSuccess, "30,000 nested link brackets don't crash")
+    val ten = (1..10).joinToString("") { "> " } + "fine"
+    check(Parser.shared.parseMarkdown(ten)?.find(NodeType.Blockquote) != null, "ten nested quotes still parse")
+    check(Parser.shared.parseMarkdown("a".repeat(600 * 1024)) == null, "600 KB of text is rejected")
+    check(Parser.shared.parseMarkdown("*a* ".repeat(30_000)) == null, "60,000 nodes are rejected")
+    val paragraphs = "A paragraph with **bold**.\n\n".repeat(3_000)
+    check(Parser.shared.parseMarkdown(paragraphs)?.children?.size == 3_000, "3,000 paragraphs (80 KB) still parse")
+    check(Parser.shared.renderableForStreaming("a".repeat(600 * 1024)).length == 600 * 1024, "a stream over the budget passes through unrepaired")
+    check(Parser.shared.renderableForStreaming(quotes).isNotEmpty(), "and so does a deep one")
+}
+
 private fun MarkdownASTNode.find(type: NodeType): MarkdownASTNode? {
     for (child in children) {
         if (child.type == type) return child
@@ -116,11 +157,12 @@ private fun hostLibrary(): File? {
         .map { File(it, "cargo") }.firstOrNull { it.canExecute() }
         ?: File(System.getProperty("user.home"), ".cargo/bin/cargo").takeIf { it.canExecute() }
         ?: return null
-    // The test runs in android/; the workspace is the repository.
-    val root = generateSequence(File("").absoluteFile) { it.parentFile }.first { File(it, "Cargo.toml").isFile && File(it, "vendor").isDirectory }
+    // The test runs in android/; the crate is a workspace of its own in the repository's vendor/.
+    val crate = generateSequence(File("").absoluteFile) { it.parentFile }
+        .map { File(it, "vendor/enriched-markdown") }.first { File(it, "Cargo.toml").isFile }
     val process = ProcessBuilder(
-        cargo.path, "rustc", "-p", "prism-markdown", "--lib", "--crate-type", "cdylib", "--message-format=json-render-diagnostics",
-    ).directory(root).redirectError(ProcessBuilder.Redirect.INHERIT).apply {
+        cargo.path, "rustc", "--locked", "--lib", "--crate-type", "cdylib", "--message-format=json-render-diagnostics",
+    ).directory(crate).redirectError(ProcessBuilder.Redirect.INHERIT).apply {
         environment()["PRISM_MARKDOWN_HOST_JNI"] = "1"
         environment()["JAVA_HOME"] = System.getProperty("java.home")
     }.start()

@@ -21,12 +21,21 @@ data class Md4cFlags(
 
 class Parser {
   companion object {
+    /**
+     * Prism: whether the native library loaded; without it nothing parses, and callers show plain text.
+     * Declared before the `init` that sets it: a companion initializes in order.
+     */
+    @JvmStatic
+    var isAvailable: Boolean = false
+      private set
+
     init {
       try {
         // Prism: the core and its JNI adapter are libprism_markdown.so (README.md); the
         // JVM test names the host build of it.
         val path = System.getProperty("prism.markdown.library")
         if (path != null) System.load(path) else System.loadLibrary("prism_markdown")
+        isAvailable = true
       } catch (e: UnsatisfiedLinkError) {
         Log.e("MarkdownParser", "Failed to load native library", e)
       }
@@ -60,7 +69,8 @@ class Parser {
   ): String =
     try {
       nativeRenderableForStreaming(markdown, flags) ?: markdown
-    } catch (e: UnsatisfiedLinkError) {
+    } catch (e: Throwable) {
+      // Prism: no library, or memory exhausted by a document; it then parses as it stands.
       markdown
     }
 
@@ -73,14 +83,13 @@ class Parser {
     }
 
     try {
-      val ast = nativeParseMarkdown(markdown, flags)
-      if (ast != null) {
-        return ast
-      }
-      Log.w("MarkdownParser", "Native parser returned null")
-      return null
-    } catch (e: Exception) {
-      Log.e("MarkdownParser", "MD4C parsing failed: ${e.message}", e)
+      // Prism: null is the parser rejecting the document (over its budget, MD4CParser.hpp), which
+      // the caller shows as plain text; not worth a warning.
+      return nativeParseMarkdown(markdown, flags)
+    } catch (e: Throwable) {
+      // Prism: errors too (no library, memory exhausted by a document): the document is rejected.
+      // The log must not throw either (android.util.Log is a stub on the JVM test's classpath).
+      runCatching { Log.e("MarkdownParser", "MD4C parsing failed: ${e.message}", e) }
       return null
     }
   }

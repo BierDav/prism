@@ -10,6 +10,7 @@ import android.util.Log
 import android.view.View
 import androidx.annotation.VisibleForTesting
 import com.swmansion.enriched.markdown.parser.MarkdownASTNode
+import com.swmansion.enriched.markdown.parser.Md4cFlags
 import com.swmansion.enriched.markdown.parser.Parser
 import com.swmansion.enriched.markdown.plugin.InternalPluginApi
 import com.swmansion.enriched.markdown.plugin.MarkdownPlugin
@@ -32,6 +33,8 @@ import com.swmansion.enriched.markdown.utils.text.interaction.TaskListTapUtils
 import com.swmansion.enriched.markdown.utils.text.interaction.TaskListToggleUtils
 import com.swmansion.enriched.markdown.utils.text.view.SelectionMenuConfig
 import com.swmansion.enriched.markdown.utils.text.view.applySelectionColors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 import kotlin.math.min
 
@@ -360,6 +363,8 @@ class EnrichedMarkdown(
    */
   fun prepareForViewReuse() {
     ++currentRenderId
+    pendingRender.set(null)
+    onRenderResult = null
     setOnLinkPressCallback(null)
     setOnLinkLongPressCallback(null)
     setOnTaskListItemPressCallback(null)
@@ -416,6 +421,26 @@ class EnrichedMarkdown(
     }
   }
 
+  /** Prism: one render's inputs, as the view's state was when it was scheduled. */
+  private class RenderRequest(
+    val id: Long,
+    val markdown: String,
+    val flags: Md4cFlags,
+    val streaming: Boolean,
+    val renderSegments: (MarkdownASTNode) -> List<RenderedSegment>,
+  )
+
+  // Prism: only the newest request waits, and at most one job per view is queued, so a stream's
+  // updates coalesce instead of queueing a parse of the whole document each.
+  private val pendingRender = AtomicReference<RenderRequest?>(null)
+  private val renderQueued = AtomicBoolean(false)
+
+  /**
+   * Prism: told on the main thread after each render lands, with whether the engine rejected the
+   * markdown (over the parser's budget, or it could not be parsed or rendered) and showed nothing.
+   */
+  var onRenderResult: ((rejected: Boolean) -> Unit)? = null
+
   private fun scheduleRender() {
     val markdown = currentMarkdown
     val parserFlags = pluginSnapshot.adjustParserFlags(options.toParserFlags())
@@ -427,36 +452,60 @@ class EnrichedMarkdown(
     pendingSegments = null
 
     if (markdown.isEmpty()) {
+      pendingRender.set(null)
       landRenderedSegments(emptyList())
       return
     }
 
+    pendingRender.set(RenderRequest(renderId, markdown, parserFlags, streaming, renderSegments))
+    if (renderQueued.compareAndSet(false, true)) submitRenderJob()
+  }
+
+  private fun submitRenderJob() {
     MarkdownRenderDispatcher.submit(
       owner = this,
       priority = if (isAttachedToWindow) 1 else 0,
-      isCancelled = { renderId != currentRenderId },
+      isCancelled = { false },
     ) {
-      if (renderId != currentRenderId) return@submit
-
+      val request = pendingRender.getAndSet(null)
       try {
-        val renderable = if (streaming) parser.renderableForStreaming(markdown, parserFlags) else markdown
-        val ast =
-          parser.parseMarkdown(renderable, parserFlags) ?: run {
-            mainHandler.post { if (renderId == currentRenderId) landRenderedSegments(emptyList()) }
-            return@submit
-          }
-
-        if (renderId != currentRenderId) return@submit
-
-        val renderedSegments = renderSegments(ast)
-
-        if (renderId != currentRenderId) return@submit
-
-        mainHandler.post { if (renderId == currentRenderId) landRenderedSegments(renderedSegments) }
-      } catch (e: Exception) {
-        Log.e(TAG, "Render failed: ${e.message}", e)
-        mainHandler.post { if (renderId == currentRenderId) landRenderedSegments(emptyList()) }
+        if (request != null && request.id == currentRenderId) render(request)
+      } finally {
+        renderQueued.set(false)
+        // A request that came while this one rendered: another job, behind the other views' work.
+        if (pendingRender.get() != null && renderQueued.compareAndSet(false, true)) submitRenderJob()
       }
+    }
+  }
+
+  private fun render(request: RenderRequest) {
+    val renderId = request.id
+    fun land(
+      segments: List<RenderedSegment>,
+      rejected: Boolean,
+    ) = mainHandler.post {
+      if (renderId == currentRenderId) {
+        landRenderedSegments(segments)
+        onRenderResult?.invoke(rejected)
+      }
+    }
+    try {
+      val renderable =
+        if (request.streaming) parser.renderableForStreaming(request.markdown, request.flags) else request.markdown
+      val ast = parser.parseMarkdown(renderable, request.flags)
+      if (ast == null) {
+        // Blank text (a stream whose start is still held back) is nothing to show, not a rejection.
+        land(emptyList(), rejected = renderable.isNotBlank())
+        return
+      }
+      if (renderId != currentRenderId) return
+      val renderedSegments = request.renderSegments(ast)
+      if (renderId != currentRenderId) return
+      land(renderedSegments, rejected = false)
+    } catch (e: Throwable) {
+      // Errors too (a stack or memory exhausted by a document): the render thread must live on.
+      Log.e(TAG, "Render failed: ${e.message}", e)
+      land(emptyList(), rejected = true)
     }
   }
 

@@ -39,7 +39,9 @@ carried over, into `jni/`.
 `libprism_markdown.so`, upstream's `libenriched_markdown_parser.so` (and the
 React Native package's `libreact_codegen_EnrichedMarkdownTextSpec.so`)
 renamed. The Kotlin Toolchain has no CMake build, so this directory is also a
-Rust crate (`prism-markdown`, a workspace member): `build.rs` compiles `cpp/`
+Rust crate (`prism-markdown`, a cargo workspace of its own, so the
+repository's workspace and the fleet's builds of it, Nix and the worker image,
+never see it): `build.rs` compiles `cpp/`
 and `jni/` with the `cc` crate (the NDK's clang, libc++ linked statically)
 and `rust/lib.rs` exports `JNI_OnLoad`, which hands over to the adapter.
 build-plugins/android-natives builds it as a cdylib for every ABI the APK
@@ -54,7 +56,7 @@ The adapter registers the natives by their upstream Kotlin names
 - `CodeBlockLanguages.nativeDisplayName(String): String`
 - `LatexSpeech.nativeSpokenForm(String): String`
 
-On the host, `PRISM_MARKDOWN_HOST_JNI=1 cargo rustc -p prism-markdown --lib --crate-type cdylib`
+On the host, `PRISM_MARKDOWN_HOST_JNI=1 cargo rustc --lib --crate-type cdylib` here
 builds it against the JDK's `jni.h` (`JAVA_HOME`), for the app's JVM test
 (`android/test/MarkdownTest.kt`); without that variable a host build of the
 crate is empty.
@@ -63,12 +65,31 @@ crate is empty.
 
 Kept small, so a later version can be taken over the same way:
 
-- `parser/Parser.kt`: loads `prism_markdown`; `renderableForStreaming`, the streaming session.
-- `EnrichedMarkdown.kt`: `setStreaming`, which renders the streaming snapshot of the markdown while it arrives.
+- `parser/Parser.kt`: loads `prism_markdown` (`isAvailable` says whether it did);
+  `renderableForStreaming`, the streaming session; a rejected document or any
+  `Throwable` from native code is null, not a crash.
+- `cpp/parser/MD4CParser.{hpp,cpp}`: a budget for untrusted text. A document
+  over 512 KB, over 48 levels deep or over 50,000 nodes is rejected (`parse()`
+  returns null): every md4c callback stops the parse once the tree being built
+  goes over it, so no deeper tree, and no deeper recursion over one, exists.
+- `EnrichedMarkdown.kt`: `setStreaming`, which renders the streaming snapshot
+  of the markdown while it arrives; renders coalesce (only the newest request
+  waits, at most one job per view is queued); `onRenderResult` tells the host a
+  render was rejected, which the app then shows as plain text; a `Throwable`
+  doesn't end the render thread.
 - `AppCompatTextView`/`AppCompatImageButton` → the platform's `TextView`/`ImageButton`
   (`TextViewSetup.kt`, `AccessibleMarkdownTextView.kt`, `CodeBlockContainerView.kt`,
   `TableContainerView.kt`): the app has no AppCompat, and nothing here needs it.
 - The native method bindings: `jni/` instead of `parser/src/main/cpp/jni/` (fbjni).
+  The adapter stops at the first failed JNI call or pending exception, clears
+  it and returns null, and bounds its own recursion.
+
+## Licenses in the APK
+
+`android/assets/licenses/`: `LICENSE.enriched-markdown` (this directory's
+`LICENSE`), `LICENSE.md4c` (`cpp/enrmrkd/LICENSE.md4c`, from md4c's source
+headers), `LICENSE.remend` (Vercel's notice in `cpp/repair/LICENSE.remend` with
+the Apache License 2.0's text) and `NOTICE.enriched-markdown`.
 
 ## Left out
 

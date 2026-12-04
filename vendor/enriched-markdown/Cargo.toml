@@ -1,13 +1,20 @@
+# libprism_markdown.so (README.md): the vendored enriched-markdown core and
+# its JNI adapter. A workspace of its own, outside the repository's: the
+# fleet's builds of that one (Nix, the worker image) never see it, and only
+# the Android app's build (build-plugins/android-natives, android/module.yaml)
+# and its JVM test (android/test/MarkdownTest.kt) build it.
+[workspace]
+
 [package]
 name = "prism-markdown"
 description = "libprism_markdown.so: the vendored enriched-markdown core (md4c, streaming repair) and its JNI adapter, for the Android app"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-# The vendored C and C++ (cpp/) and the Kotlin (src/) are Software Mansion's
-# and md4c's, under MIT (LICENSE); this crate and jni/ are Prism's.
-license = "MIT AND AGPL-3.0-or-later"
-publish.workspace = true
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+# The vendored C and C++ (cpp/) and the Kotlin (src/) are Software Mansion's,
+# md4c's (MIT) and remend's (Apache-2.0); this crate and jni/ are Prism's.
+license = "MIT AND Apache-2.0 AND AGPL-3.0-or-later"
+publish = false
 
 [lib]
 path = "rust/lib.rs"
@@ -17,3 +24,12 @@ crate-type = ["lib"]
 
 [build-dependencies]
 cc = "1.2"
+
+# As the repository's workspace builds the app's other libraries: small over
+# fast, as the APK stores them uncompressed.
+[profile.android]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

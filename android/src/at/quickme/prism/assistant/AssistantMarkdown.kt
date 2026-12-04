@@ -3,9 +3,11 @@
 // its README.md), in the app's Material colours and type.
 //
 // The model's text is untrusted. Only web links (http, https) are links, and
-// each names its site after it unless its text already does; any other link
-// is its text alone. An image is never loaded: it shows as a link to it, by
-// its description. Raw HTML stays text (the engine has no HTML renderer).
+// each names its site (its full host) after it unless its text is itself a
+// URL of exactly that host; any other link is its text alone. An image is
+// never loaded: it shows as a link to it, by its description. Raw HTML stays
+// text (the engine has no HTML renderer). Text the engine can't take (too
+// large or nested, MarkdownBudget, MD4CParser.hpp) is shown as plain text.
 
 package at.quickme.prism.assistant
 
@@ -14,13 +16,17 @@ import android.graphics.Color as AndroidColor
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
@@ -35,6 +41,7 @@ import com.swmansion.enriched.markdown.MarkdownOptions
 import com.swmansion.enriched.markdown.compose.MarkdownStyle
 import com.swmansion.enriched.markdown.compose.material3.materialMarkdownStyle
 import com.swmansion.enriched.markdown.parser.MarkdownASTNode
+import com.swmansion.enriched.markdown.parser.Parser
 import com.swmansion.enriched.markdown.plugin.InternalPluginApi
 import com.swmansion.enriched.markdown.plugin.MarkdownPlugin
 import com.swmansion.enriched.markdown.plugin.PluginRegistry
@@ -50,16 +57,29 @@ import java.net.URI
  * browser. [streaming] while it is still arriving: the engine's streaming
  * session repairs its unfinished end (an open `**`, a half-written link or
  * table row), and each update re-renders only the blocks that changed.
+ *
+ * Text the engine can't take is shown as plain text, at most
+ * [MarkdownBudget.PLAIN_CHARS] of it: text over [MarkdownBudget.MAX_CHARS],
+ * text the parser rejects (nested or large beyond its budget, MD4CParser.hpp)
+ * or fails on, and any text when the native library didn't load.
  */
 @OptIn(InternalPluginApi::class)
 @Composable
 fun AssistantMarkdown(markdown: String, modifier: Modifier = Modifier, streaming: Boolean = false) {
+    // The text the engine last rejected: its continuations (a stream) stay plain too.
+    var rejected by remember { mutableStateOf<String?>(null) }
+    val plain = !MarkdownBudget.accepts(markdown) || rejected?.let { markdown.startsWith(it) } == true
+    if (plain) {
+        PlainMarkdown(markdown, modifier)
+        return
+    }
     val colors = MaterialTheme.colorScheme
     val typography = MaterialTheme.typography
     val density = LocalDensity.current
     val fonts = LocalFontFamilyResolver.current
     val uriHandler = LocalUriHandler.current
     val open by rememberUpdatedState { url: String -> AssistantLinks.web(url)?.let { runCatching { uriHandler.openUri(it) } } }
+    val reject by rememberUpdatedState { text: String -> rejected = text }
     val style = remember(colors, typography) { assistantMarkdownStyle(colors, typography) }
     AndroidView(
         modifier = modifier,
@@ -75,6 +95,7 @@ fun AssistantMarkdown(markdown: String, modifier: Modifier = Modifier, streaming
         },
         update = { view ->
             view.setOnLinkPressCallback { url -> open(url) }
+            view.onRenderResult = { failed -> if (failed) reject(view.currentMarkdown) }
             view.setPlugins(PLUGINS)
             view.setOptions(OPTIONS)
             view.setEnableTaskListItemToggle(false)
@@ -88,6 +109,31 @@ fun AssistantMarkdown(markdown: String, modifier: Modifier = Modifier, streaming
         onReset = { view -> view.prepareForViewReuse() },
         onRelease = { view -> view.prepareForViewReuse() },
     )
+}
+
+/** The text the engine is given at all; past it, [PlainMarkdown]. */
+internal object MarkdownBudget {
+    /** The longest text the engine parses: a long answer is a few thousand characters. */
+    const val MAX_CHARS = 100_000
+
+    /** The most of a text [PlainMarkdown] shows. */
+    const val PLAIN_CHARS = 20_000
+
+    /** Whether [markdown] goes to the engine: short enough, and its library loaded. */
+    fun accepts(markdown: String): Boolean = markdown.length <= MAX_CHARS && Parser.isAvailable
+
+    /** What [PlainMarkdown] shows of [markdown]. */
+    fun plain(markdown: String): String =
+        if (markdown.length <= PLAIN_CHARS) markdown else markdown.take(PLAIN_CHARS).trimEnd() + "…"
+}
+
+/** [markdown] as plain, selectable text, cut at [MarkdownBudget.PLAIN_CHARS]: what the engine couldn't take. */
+@Composable
+private fun PlainMarkdown(markdown: String, modifier: Modifier) {
+    val shown = remember(markdown) { MarkdownBudget.plain(markdown) }
+    SelectionContainer(modifier) {
+        Text(shown, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+    }
 }
 
 /**
@@ -202,8 +248,29 @@ internal object AssistantLinks : MarkdownPlugin {
         return if (uri.host.isNullOrEmpty()) null else url.trim()
     }
 
-    /** The site [url] names after its text: its host, without "www.". */
-    fun site(url: String): String? = runCatching { URI(url.trim()).host }.getOrNull()?.removePrefix("www.")?.takeIf { it.isNotEmpty() }
+    /** The host of [url], in lower case, or null. */
+    fun host(url: String): String? = runCatching { URI(url.trim()).host }.getOrNull()?.lowercase()?.takeIf { it.isNotEmpty() }
+
+    /**
+     * What a link to [target] labelled [label] names after its label: the
+     * target's full host, unless the label is itself a URL with exactly
+     * that host (an autolink, or `[https://example.org](https://example.org/a)`).
+     * A label that merely mentions a site proves nothing: "paypal.com" may
+     * link to paypal.com.evil.example.
+     */
+    fun site(label: String, target: String): String? {
+        val host = host(target) ?: return null
+        val text = label.trim()
+        val shown = if (text.isEmpty() || text.any { it.isWhitespace() }) null
+        else host(if ("://" in text) text else "http://$text")
+        return if (shown == host && labelIsUrl(text)) null else host
+    }
+
+    /** Whether [text] is a URL as a whole: a web link, or a host and path without a scheme (www.example.org/a). */
+    private fun labelIsUrl(text: String): Boolean {
+        if ("://" in text) return web(text) != null
+        return Regex("""^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?::\d+)?(?:[/?#]\S*)?$""").matches(text)
+    }
 
     private class Renderer(private val image: Boolean) : NodeRenderer {
         override fun render(
@@ -226,8 +293,7 @@ internal object AssistantLinks : MarkdownPlugin {
                 LinkSpan(target, onLinkPress, onLinkLongPress, factory.styleCache, blockStyle, factory.context),
                 start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
             )
-            val site = site(target) ?: return
-            if (builder.subSequence(start, end).contains(site, ignoreCase = true)) return
+            val site = site(builder.subSequence(start, end).toString(), target) ?: return
             val siteStart = builder.length
             builder.append(" (").append(site).append(')')
             val color = factory.styleCache.linkColor

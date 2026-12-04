@@ -12,3 +12,4 @@ worker/target/
 
 # @prism/sdk (sdk/)
 /sdk/node_modules/
+/vendor/enriched-markdown/target/

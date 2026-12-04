@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["cli", "rocky-prism", "rocky-prism-ffi", "uniffi-bindgen", "vendor/enriched-markdown", "worker"]
+members = ["cli", "rocky-prism", "rocky-prism-ffi", "uniffi-bindgen", "worker"]
 
 [workspace.package]
 version = "0.1.0"

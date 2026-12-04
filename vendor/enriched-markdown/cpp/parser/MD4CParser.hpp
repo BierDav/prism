@@ -29,12 +29,19 @@ struct Md4cFlags {
   }
 };
 
+// Prism: the budget an untrusted document gets (vendor/enriched-markdown/README.md). A document
+// over it is rejected (parse() returns null) rather than parsed: the tree's depth bounds the
+// recursion of every pass over it, here and in the renderers.
+constexpr size_t kMaxMarkdownBytes = 512 * 1024;
+constexpr size_t kMaxTreeDepth = 48;
+constexpr size_t kMaxTreeNodes = 50000;
+
 class MD4CParser {
 public:
   MD4CParser();
   ~MD4CParser();
 
-  // Parse markdown string and return AST root node
+  // Parse markdown string and return AST root node; null when it is over the budget above (Prism).
   std::shared_ptr<MarkdownASTNode> parse(const std::string &markdown, const Md4cFlags &flags = Md4cFlags{},
                                          bool isGFM = true);
 

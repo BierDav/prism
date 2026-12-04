@@ -31,7 +31,9 @@ import kotlin.io.path.readBytes
  * - [crate]'s cdylib for each of [rustAbis] (some of [abis]), built by cargo with the workspace's `android` profile (small: opt-level s,
  *   fat LTO, stripped, as the library is stored uncompressed in the APK) and linked by the NDK's clang for 16 KB
  *   pages.
- * - each of [crates] (`<crate> <library>`) the same way, for every one of [abis].
+ * - each of [crates] (`<directory> <library>`: a crate with a workspace of its own, in that directory of the
+ *   repository) the same way, for every one of [abis], always by cargo: PRISM_ANDROID_NATIVES_CACHE (below) is
+ *   [crate]'s alone.
  *   Rust's standard library for each target comes from rustup (`rustup target add`); without rustup it must
  *   already be installed.
  * - every one of [prebuilts]: downloaded into [downloads] unless it is there with its hash, its `lib/<abi>/` libraries
@@ -65,12 +67,14 @@ fun buildNatives(
     deleteTree(staging)
     for (prebuilt in prebuilts) unpack(fetch(prebuilt, downloads), staging, abis)
     check(abis.containsAll(rustAbis)) { "rustAbis $rustAbis are not all in abis $abis" }
-    buildRust(root, crate, library, rustAbis, minSdk, ndkVersion, staging / "lib")
+    buildRust(root, listOf("-p", crate), library, rustAbis, minSdk, ndkVersion, staging / "lib", cached = true)
     for (extra in crates) {
-        val (extraCrate, extraLibrary) = extra.trim().split(Regex("\\s+")).also {
-            check(it.size == 2) { "a crate is `<crate> <library>`, not `$extra`" }
+        val (directory, extraLibrary) = extra.trim().split(Regex("\\s+")).also {
+            check(it.size == 2) { "a crate is `<directory> <library>`, not `$extra`" }
         }
-        buildRust(root, extraCrate, extraLibrary, abis, minSdk, ndkVersion, staging / "lib")
+        val dir = root.resolve(directory).normalize()
+        check(dir.startsWith(root) && (dir / "Cargo.toml").isRegularFile()) { "$directory has no Cargo.toml in $root" }
+        buildRust(dir, emptyList(), extraLibrary, abis, minSdk, ndkVersion, staging / "lib", cached = false)
     }
     // Every ABI's directory, even one without a prebuilt, so syncTree has something to compare against.
     abis.forEach { (staging / "lib" / it).createDirectories() }
@@ -80,8 +84,22 @@ fun buildNatives(
     deleteTree(staging)
 }
 
-private fun buildRust(root: Path, crate: String, library: String, abis: List<String>, minSdk: Int, ndkVersion: String, into: Path) {
-    val cache = System.getenv("PRISM_ANDROID_NATIVES_CACHE")?.takeIf { it.isNotBlank() }?.let(::Path)
+/**
+ * [library]'s cdylib for [abis], built by cargo in [root] (a workspace) for the package [select] picks (none: the
+ * workspace's own), into `[into]/<abi>/`. Only a [cached] one is taken from and put into PRISM_ANDROID_NATIVES_CACHE,
+ * which CI keys by Rocky's sources.
+ */
+private fun buildRust(
+    root: Path,
+    select: List<String>,
+    library: String,
+    abis: List<String>,
+    minSdk: Int,
+    ndkVersion: String,
+    into: Path,
+    cached: Boolean,
+) {
+    val cache = System.getenv("PRISM_ANDROID_NATIVES_CACHE")?.takeIf { cached && it.isNotBlank() }?.let(::Path)
     val file = "lib$library.so"
     if (cache != null && abis.all { (cache / it / file).isRegularFile() }) {
         for (abi in abis) {
@@ -116,7 +134,7 @@ private fun buildRust(root: Path, crate: String, library: String, abis: List<Str
             "BINDGEN_EXTRA_CLANG_ARGS_$variable" to "--target=${target.clang}$minSdk --sysroot=${toolchain / "sysroot"}",
         )
         run(
-            listOf(cargo, "rustc", "--profile", "android", "-p", crate, "--lib", "--crate-type", "cdylib", "--target", target.rust),
+            listOf(cargo, "rustc", "--profile", "android") + select + listOf("--lib", "--crate-type", "cdylib", "--target", target.rust),
             root,
             env,
         )

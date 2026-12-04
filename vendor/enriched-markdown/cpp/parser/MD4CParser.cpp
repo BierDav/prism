@@ -136,6 +136,16 @@ public:
   const char *inputText = nullptr;
   bool inHtmlBlock = false;
   std::string htmlBlockContent;
+  // Prism: nodes made so far and whether the document went over the budget (MD4CParser.hpp).
+  size_t nodeCount = 0;
+  bool overBudget = false;
+
+  // Counts a new node; false once the document is over the budget.
+  bool admit() {
+    if (++nodeCount > kMaxTreeNodes)
+      overBudget = true;
+    return !overBudget;
+  }
 
   static const std::string ATTR_LEVEL;
   static const std::string ATTR_URL;
@@ -161,13 +171,15 @@ public:
     currentText.reserve(256);
     inHtmlBlock = false;
     htmlBlockContent.clear();
+    nodeCount = 0;
+    overBudget = false;
   }
 
   void flushText() {
     if (trackWindowsPaths)
       scanWindowsPath();
     pathScanned = 0;
-    if (!currentText.empty() && !nodeStack.empty()) {
+    if (!currentText.empty() && !nodeStack.empty() && admit()) {
       auto textNode = std::make_shared<MarkdownASTNode>(NodeType::Text);
       textNode->content = std::move(currentText);
       nodeStack.back()->addChild(std::move(textNode));
@@ -209,7 +221,9 @@ public:
     flushText();
     if (!node || !carriesWindowsPath(node->type))
       resetWindowsPath();
-    if (node && !nodeStack.empty()) {
+    if (nodeStack.size() > kMaxTreeDepth)
+      overBudget = true;
+    if (node && !nodeStack.empty() && admit()) {
       nodeStack.back()->addChild(node);
       nodeStack.push_back(std::move(node));
     }
@@ -227,7 +241,7 @@ public:
   void addInlineNode(std::shared_ptr<MarkdownASTNode> node) {
     flushText();
     resetWindowsPath();
-    if (node && !nodeStack.empty()) {
+    if (node && !nodeStack.empty() && admit()) {
       nodeStack.back()->addChild(node);
     }
   }
@@ -444,10 +458,10 @@ public:
       impl->inHtmlBlock = false;
       auto node = tryPromoteHtmlBlock(impl->htmlBlockContent);
       impl->htmlBlockContent.clear();
-      if (node && !impl->nodeStack.empty()) {
+      if (node && !impl->nodeStack.empty() && impl->admit()) {
         impl->nodeStack.back()->addChild(std::move(node));
       }
-      return 0;
+      return impl->overBudget ? 1 : 0;
     }
 
     if (type != ENRMRKD_BLOCK_DOC && !impl->nodeStack.empty()) {
@@ -572,6 +586,27 @@ public:
     }
 
     return 0;
+  }
+
+  // Prism: each callback through these, which stop md4c (a non-zero return) as soon as the
+  // document is over the budget, so no deeper or larger tree is ever built.
+  static int stopsOverBudget(int result, void *userdata) {
+    return (userdata && static_cast<Impl *>(userdata)->overBudget) ? 1 : result;
+  }
+  static int enterBlockBudgeted(ENRMRKD_BLOCKTYPE type, void *detail, void *userdata) {
+    return stopsOverBudget(enterBlock(type, detail, userdata), userdata);
+  }
+  static int leaveBlockBudgeted(ENRMRKD_BLOCKTYPE type, void *detail, void *userdata) {
+    return stopsOverBudget(leaveBlock(type, detail, userdata), userdata);
+  }
+  static int enterSpanBudgeted(ENRMRKD_SPANTYPE type, void *detail, void *userdata) {
+    return stopsOverBudget(enterSpan(type, detail, userdata), userdata);
+  }
+  static int leaveSpanBudgeted(ENRMRKD_SPANTYPE type, void *detail, void *userdata) {
+    return stopsOverBudget(leaveSpan(type, detail, userdata), userdata);
+  }
+  static int textBudgeted(ENRMRKD_TEXTTYPE type, const ENRMRKD_CHAR *text, ENRMRKD_SIZE size, void *userdata) {
+    return stopsOverBudget(Impl::text(type, text, size, userdata), userdata);
   }
 
   static int text(ENRMRKD_TEXTTYPE type, const ENRMRKD_CHAR *text, ENRMRKD_SIZE size, void *userdata) {
@@ -987,6 +1022,10 @@ std::shared_ptr<MarkdownASTNode> MD4CParser::parse(const std::string &markdown, 
   if (markdown.empty()) {
     return std::make_shared<MarkdownASTNode>(NodeType::Document);
   }
+  // Prism: a document over the budget is not parsed at all (MD4CParser.hpp).
+  if (markdown.size() > kMaxMarkdownBytes) {
+    return nullptr;
+  }
 
   // Estimate stack depth based on markdown size
   // Heuristic: ~1 nesting level per 500-1000 characters for typical markdown
@@ -1043,7 +1082,12 @@ std::shared_ptr<MarkdownASTNode> MD4CParser::parse(const std::string &markdown, 
   // Configure MD4C parser with callbacks
   ENRMRKD_PARSER parser = {
       0, // abi_version
-      flags,   &Impl::enterBlock, &Impl::leaveBlock, &Impl::enterSpan, &Impl::leaveSpan, &Impl::text,
+      flags,
+      &Impl::enterBlockBudgeted,
+      &Impl::leaveBlockBudgeted,
+      &Impl::enterSpanBudgeted,
+      &Impl::leaveSpanBudgeted,
+      &Impl::textBudgeted,
       nullptr, // debug_log
       nullptr  // syntax
   };
@@ -1051,12 +1095,22 @@ std::shared_ptr<MarkdownASTNode> MD4CParser::parse(const std::string &markdown, 
   // Parse the markdown
   int result = enrmrkd_parse(markdown.c_str(), static_cast<ENRMRKD_SIZE>(markdown.size()), &parser, impl_.get());
 
+  if (impl_->overBudget) {
+    // Prism: over the budget (MD4CParser.hpp): rejected, and the partial tree let go.
+    impl_->reset(0);
+    return nullptr;
+  }
+
   if (result != 0) {
     // Parsing failed, return empty document
     return std::make_shared<MarkdownASTNode>(NodeType::Document);
   }
 
   impl_->flushText();
+  if (impl_->overBudget) {
+    impl_->reset(0);
+    return nullptr;
+  }
 
   if (impl_->root) {
     promoteDisplayMathFromParagraphs(*impl_->root);
