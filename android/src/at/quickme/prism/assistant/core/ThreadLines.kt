@@ -56,6 +56,18 @@ object ThreadLines {
         }
     }
 
+    /**
+     * The ID of the entry ([entries]) whose answer is still arriving, or
+     * null: the thread's last item, an answer T3 still runs, while the
+     * thread is [active] (as the app reads a thread's answers aloud only
+     * once they're done, AssistActivity). The chat renders it streaming
+     * (MarkdownText): its unfinished end repaired.
+     */
+    fun streamingAnswer(items: List<ActivityItem>, active: Boolean): String? {
+        val last = items.lastOrNull() ?: return null
+        return if (active && last.type == "assistant_message" && last.status == "running") PREFIX + last.id else null
+    }
+
     /** Whether [item] is the thread's copy of the request it was launched with (cut at 4,000 characters by the server). */
     fun isLaunch(item: ActivityItem, launch: String): Boolean {
         val text = item.text.trim()

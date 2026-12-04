@@ -57,6 +57,16 @@ class ThreadLinesTest {
     }
 
     @Test
+    fun onlyTheLastAnswerOfARunningThreadStreams() {
+        val running = item("2", "assistant_message", "Half **an", status = "running")
+        assertEquals("t3:2", ThreadLines.streamingAnswer(listOf(item("1", "user_message", "Hi"), running), active = true))
+        assertEquals(null, ThreadLines.streamingAnswer(listOf(running), active = false), "not once the thread stopped")
+        assertEquals(null, ThreadLines.streamingAnswer(listOf(running, item("3", "command_execution", status = "running")), active = true), "not once a step follows it")
+        assertEquals(null, ThreadLines.streamingAnswer(listOf(item("2", "assistant_message", "Done.")), active = true), "not a finished answer")
+        assertEquals(null, ThreadLines.streamingAnswer(emptyList(), active = true))
+    }
+
+    @Test
     fun theLaunchRequestIsLeftOutAndAppendedContextCut() {
         val request = "Fix the backup\n\n[Earlier conversation]\nOwner: hi"
         val rows = ThreadLines.entries(

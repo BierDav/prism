@@ -90,6 +90,7 @@ internal fun LazyListScope.threadItems(
             )
         }
         val entries = ThreadLines.entries(agent.activity?.items.orEmpty(), agent.launch)
+        val streaming = ThreadLines.streamingAnswer(agent.activity?.items.orEmpty(), agent.activity?.agent?.active == true)
         items(entries, key = { it.id }) { e ->
             val fresh = remember(e.id) { seen?.add(e.id) == true }
             val kind = when (e) {
@@ -97,7 +98,7 @@ internal fun LazyListScope.threadItems(
                 is Entry.Step -> if (e.failed) Entrance.SHAKE else Entrance.RISE
                 else -> Entrance.RISE
             }
-            Box(Modifier.animateItem().entrance(fresh, kind)) { ThreadEntry(e, now) }
+            Box(Modifier.animateItem().entrance(fresh, kind)) { ThreadEntry(e, now, streaming = e.id == streaming) }
         }
         val pending = agent.pending
         items(pending.size, key = { "t3-pending:$it" }) { i ->
@@ -133,12 +134,15 @@ internal fun LazyListScope.threadItems(
     }
 }
 
-/** One of the thread's rows, as the chat's own (TranscriptEntry); they have no surfaces. */
+/**
+ * One of the thread's rows, as the chat's own (TranscriptEntry); they have no
+ * surfaces. [streaming]: an answer still arriving (ThreadLines.streamingAnswer).
+ */
 @Composable
-private fun ThreadEntry(e: Entry, now: (() -> Long)?) {
+private fun ThreadEntry(e: Entry, now: (() -> Long)?, streaming: Boolean = false) {
     when (e) {
         is Entry.User -> UserLine(e)
-        is Entry.Answer -> MarkdownText(e.text)
+        is Entry.Answer -> MarkdownText(e.text, streaming = streaming)
         is Entry.Step -> StepLine(e)
         else -> Unit
     }

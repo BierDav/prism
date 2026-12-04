@@ -582,9 +582,10 @@ private fun ProblemLine(text: String) {
 
 /**
  * The assistant's Markdown, rendered by enriched-markdown, the engine T3's
- * app uses (AssistantMarkdown.kt); links name their site. Answers arrive
- * whole today (Transcript.after adds an Entry.Answer once), so no caller
- * passes [streaming]; it is for one that shows text while it still arrives.
+ * app uses (AssistantMarkdown.kt); links name their site. [streaming] while
+ * the text still arrives: a T3 thread's answer T3 still runs
+ * (ThreadView.kt). The assistant's own answers arrive whole
+ * (Transcript.after adds an Entry.Answer once).
  */
 @Composable
 fun MarkdownText(text: String, modifier: Modifier = Modifier, streaming: Boolean = false) {
