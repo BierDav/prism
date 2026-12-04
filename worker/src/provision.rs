@@ -27,6 +27,20 @@ const IMPORT_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 const CATCH_UP_WAIT: Duration = Duration::from_secs(5 * 60);
 /// The pause between [`catch_up`]'s sync passes.
 const CATCH_UP_PAUSE: Duration = Duration::from_secs(2);
+/// A replica of a pod other than pod 0 that breaks again within this long of
+/// the pod's last automatic set-aside ([`rejoined_marker`]) stays in place:
+/// the pod stops with the error instead of setting replicas aside over and
+/// over.
+const REJOIN_GUARD: Duration = Duration::from_secs(24 * 60 * 60);
+/// A pod other than pod 0 sets no replica aside by itself while this many
+/// are already set aside next to its data directory
+/// (`<data_dir>-old-<unix seconds>`): it stops with an error naming them.
+/// Nothing ever deletes a replica set aside; operators and the Rocky team
+/// keep some for diagnostics, and clean up by hand.
+const MAX_ASIDE: usize = 3;
+/// How many times a pod with a broken replica asks pod 0 for an invitation
+/// before it stops and leaves the replica in place for the next start.
+const REJOIN_ATTEMPTS: u32 = 5;
 
 /// Runs the subcommand in `args` (as from `std::env::args`), if there is one.
 pub async fn command(args: &[String]) -> Option<Result<(), Failure>> {
@@ -521,21 +535,36 @@ fn print(text: String) -> Result<(), Failure> {
 /// in `data_dir`.
 ///
 /// A replica from an older Rocky (its replica format, [`PrismError::OldReplica`])
-/// is set aside next to the data directory, never deleted: pod 0 then swaps
-/// in the owner device `link-owner` prepared, any other pod joins again from
-/// pod 0. Pod 0 without a prepared replica stops with the error; it never
-/// creates a new database in place of the old one. A swap cut short is
-/// finished first, and the app releases move back once a replica opens.
+/// or one Rocky says is broken for good ([`PrismError::BrokenReplica`]) is
+/// set aside next to the data directory, never deleted: pod 0 then swaps in
+/// the owner device `link-owner` prepared, any other pod joins again from
+/// pod 0 ([`rejoin`]: only while pod 0 answers, at most once per
+/// [`REJOIN_GUARD`], and while fewer than [`MAX_ASIDE`] are set aside). Pod 0
+/// without a prepared replica stops with the error; it never creates a new
+/// database in place of the old one. A swap cut short is finished first,
+/// and the app releases move back once a replica opens.
 pub async fn open(data_dir: String, network: Network) -> Result<PrismClient, Failure> {
+    open_with_pod_0(data_dir, network, auto_join_config()).await
+}
+
+async fn open_with_pod_0(
+    data_dir: String,
+    network: Network,
+    pod0: Option<AutoJoin>,
+) -> Result<PrismClient, Failure> {
     let _lock = wait_for_next(&data_dir).await?;
     finish_swap(Path::new(&data_dir))?;
-    let client = match open_existing(data_dir.clone(), network.clone()).await {
-        Err(err) if is_old_replica(&err) => {
-            recover(data_dir.clone(), network, err, auto_join_config().is_some()).await
+    report_asides(Path::new(&data_dir));
+    let client = match open_existing(data_dir.clone(), network.clone(), pod0.as_ref()).await {
+        Err(err) if is_unopenable(&err) => {
+            recover(data_dir.clone(), network, err, pod0.as_ref()).await
         }
         opened => opened,
     }?;
     restore_android(Path::new(&data_dir))?;
+    if let Some(pod0) = pod0.as_ref() {
+        restore_pending_admin(&data_dir, pod0, &client).await?;
+    }
     Ok(client)
 }
 
@@ -552,10 +581,13 @@ fn finish_swap(data_dir: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-fn is_old_replica(err: &Failure) -> bool {
+/// A replica Rocky won't open and can't repair in place: from an older
+/// Rocky, or broken for good (`rocky_prism::is_broken_replica`, typed by
+/// Rocky's `ErrorKind`, never by its message).
+fn is_unopenable(err: &Failure) -> bool {
     matches!(
         err.downcast_ref::<PrismError>(),
-        Some(PrismError::OldReplica(_))
+        Some(PrismError::OldReplica(_) | PrismError::BrokenReplica(_))
     )
 }
 
@@ -563,7 +595,7 @@ async fn recover(
     data_dir: String,
     network: Network,
     err: Failure,
-    rejoins: bool,
+    rejoin_from: Option<&AutoJoin>,
 ) -> Result<PrismClient, Failure> {
     let next = next_dir(&data_dir);
     if next.join(LINKED).exists() {
@@ -575,23 +607,115 @@ async fn recover(
             "prism-worker: {err}; set it aside in {} and opened the linked owner replica",
             aside.display()
         );
-        return open_existing(data_dir, network).await;
+        return open_existing(data_dir, network, rejoin_from).await;
     }
-    if !rejoins {
+    let Some(pod0) = rejoin_from else {
+        eprintln!(
+            "prism-worker: replica: keeping it in place, pod 0 never sets its replica aside \
+             by itself: {err}"
+        );
         return Err(format!(
             "{err} This worker never creates a database in place of it: prepare its new \
              replica in {} with `prism-worker link-owner`.",
             next.display()
         )
         .into());
+    };
+    rejoin(data_dir, network, err, pod0, unix_now()?).await
+}
+
+fn unix_now() -> Result<u64, Failure> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs())
+}
+
+/// Where a pod other than pod 0 notes when it last set its replica aside by
+/// itself ([`rejoin`]), unix seconds: next to the data directory, so the
+/// fresh replica's join never clears it.
+fn rejoined_marker(data_dir: &str) -> PathBuf {
+    PathBuf::from(format!("{}-rejoined", data_dir.trim_end_matches('/')))
+}
+
+/// A pod other than pod 0 whose replica Rocky won't open: when pod 0 answers
+/// with an invitation, the replica is set aside ([`set_aside`], never
+/// deleted), and the pod joins pod 0 again ([`join_pod_0`]), getting back its admin standing.
+/// While pod 0 doesn't answer, within [`REJOIN_GUARD`] of the last
+/// set-aside, or with [`MAX_ASIDE`] replicas set aside already, the replica
+/// stays in place and the start fails: an outage of pod 0 never makes the
+/// followers drop their replicas, a replica that breaks again right after
+/// joining (as a fresh join can, while Rocky refuses replication data on
+/// its dependency quota) needs a person to look, and replicas set aside
+/// never fill the volume.
+async fn rejoin(
+    data_dir: String,
+    network: Network,
+    err: Failure,
+    pod0: &AutoJoin,
+    now: u64,
+) -> Result<PrismClient, Failure> {
+    let marker = rejoined_marker(&data_dir);
+    if let Some(at) = std::fs::read_to_string(&marker)
+        .ok()
+        .and_then(|at| at.trim().parse::<u64>().ok())
+        && now.saturating_sub(at) < REJOIN_GUARD.as_secs()
+    {
+        let ago = now.saturating_sub(at) / 60;
+        eprintln!(
+            "prism-worker: replica: keeping it in place after a recovery attempt {ago} min \
+             ago ({}): {err}",
+            marker.display()
+        );
+        return Err(format!(
+            "{err} This pod attempted recovery {ago} min ago and is keeping this replica in \
+             place. Investigate the failure before removing {} to allow another attempt.",
+            marker.display()
+        )
+        .into());
     }
+    let earlier = asides(Path::new(&data_dir))?;
+    if earlier.len() >= MAX_ASIDE {
+        let names: Vec<String> = earlier.iter().map(|a| a.display().to_string()).collect();
+        eprintln!(
+            "prism-worker: replica: keeping it in place, {} replicas are set aside already \
+             (at most {MAX_ASIDE}): {}: {err}",
+            earlier.len(),
+            names.join(", ")
+        );
+        return Err(format!(
+            "{err} {} replicas are set aside already, at most {MAX_ASIDE}, so this one stays in \
+             place: delete the ones nobody needs by hand ({}), and the next start sets this \
+             one aside and joins again.",
+            earlier.len(),
+            names.join(", ")
+        )
+        .into());
+    }
+    let http = pod_0_http()?;
+    let invited = match request_invitation(&http, pod0, REJOIN_ATTEMPTS).await {
+        Ok(invited) => invited,
+        Err(unanswered) => {
+            eprintln!(
+                "prism-worker: replica: keeping it in place, pod 0 isn't answering \
+                 ({unanswered}); the next start tries again: {err}"
+            );
+            return Err(format!(
+                "{err} Pod 0 isn't answering ({unanswered}), so the replica stays in place; \
+                 the next start tries again."
+            )
+            .into());
+        }
+    };
+    // Arm the guard before moving the replica so a stop between the two
+    // operations cannot leave an unguarded set-aside.
+    std::fs::write(&marker, now.to_string())?;
     let aside = set_aside(Path::new(&data_dir))?;
-    std::fs::create_dir_all(&data_dir)?;
     eprintln!(
-        "prism-worker: {err}; set it aside in {} and joining again",
+        "prism-worker: replica: set it aside in {} and joining pod 0 again: {err}",
         aside.display()
     );
-    open_existing(data_dir, network).await
+    std::fs::create_dir_all(&data_dir)?;
+    join_pod_0(data_dir, network, pod0, &http, invited).await
 }
 
 /// Moves the data directory to `<data_dir>-old-<unix seconds>` and returns it.
@@ -607,23 +731,21 @@ fn set_aside(data_dir: &Path) -> Result<PathBuf, Failure> {
     Ok(aside)
 }
 
-/// The app releases (`android/`) aren't part of the replica: without them,
-/// they move back from the newest replica set aside that has them.
-fn restore_android(data_dir: &Path) -> Result<(), Failure> {
-    let to = data_dir.join("android");
+/// The replicas set aside next to `data_dir` ([`set_aside`]), newest first.
+pub(crate) fn asides(data_dir: &Path) -> Result<Vec<PathBuf>, Failure> {
     let (Some(parent), Some(name)) = (data_dir.parent(), data_dir.file_name()) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let parent = if parent.as_os_str().is_empty() {
         Path::new(".")
     } else {
         parent
     };
-    if to.exists() || !parent.exists() {
-        return Ok(());
+    if !parent.exists() {
+        return Ok(Vec::new());
     }
     let prefix = format!("{}-old-", name.to_string_lossy());
-    let newest = std::fs::read_dir(parent)?
+    let mut found: Vec<(u64, PathBuf)> = std::fs::read_dir(parent)?
         .filter_map(Result::ok)
         .filter_map(|e| {
             let since: u64 = e
@@ -632,24 +754,77 @@ fn restore_android(data_dir: &Path) -> Result<(), Failure> {
                 .strip_prefix(&prefix)?
                 .parse()
                 .ok()?;
-            e.path()
-                .join("android")
-                .is_dir()
-                .then_some((since, e.path()))
+            e.file_type().ok()?.is_dir().then_some((since, e.path()))
         })
-        .max();
-    if let Some((_, aside)) = newest {
+        .collect();
+    found.sort_by(|a, b| b.cmp(a));
+    Ok(found.into_iter().map(|(_, path)| path).collect())
+}
+
+/// The app releases (`android/`) aren't part of the replica: without them,
+/// they move back from the newest replica set aside that has them.
+fn restore_android(data_dir: &Path) -> Result<(), Failure> {
+    let to = data_dir.join("android");
+    if to.exists() {
+        return Ok(());
+    }
+    if let Some(aside) = asides(data_dir)?
+        .into_iter()
+        .find(|aside| aside.join("android").is_dir())
+    {
         std::fs::rename(aside.join("android"), to)?;
     }
     Ok(())
 }
 
-async fn open_existing(data_dir: String, network: Network) -> Result<PrismClient, Failure> {
+/// The bytes of the files under `path`; what can't be read counts as 0.
+fn dir_size(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// What [`report_asides`] logs: how many replicas are set aside next to
+/// `data_dir`, how large they are together, and which; `None` for none.
+fn asides_report(data_dir: &Path) -> Option<String> {
+    let asides = asides(data_dir).ok().filter(|a| !a.is_empty())?;
+    let bytes: u64 = asides.iter().map(|a| dir_size(a)).sum();
+    let names: Vec<String> = asides.iter().map(|a| a.display().to_string()).collect();
+    Some(format!(
+        "prism-worker: replica: {} replica(s) set aside next to {}, {} MiB together (at most \
+         {MAX_ASIDE} before a pod stops setting more aside; delete by hand): {}",
+        asides.len(),
+        data_dir.display(),
+        bytes.div_ceil(1 << 20),
+        names.join(", ")
+    ))
+}
+
+/// Logs the replicas set aside on every start, so they are never forgotten.
+fn report_asides(data_dir: &Path) {
+    if let Some(report) = asides_report(data_dir) {
+        eprintln!("{report}");
+    }
+}
+
+async fn open_existing(
+    data_dir: String,
+    network: Network,
+    pod0: Option<&AutoJoin>,
+) -> Result<PrismClient, Failure> {
     if auth::secret("PRISM_WORKER_INVITATION").is_none()
         && needs_auto_join(&data_dir)
-        && let Some((bootstrap_url, node_name, token)) = auto_join_config()
+        && let Some(pod0) = pod0
     {
-        return auto_join(data_dir, network, &bootstrap_url, &node_name, &token).await;
+        return auto_join(data_dir, network, pod0).await;
     }
     open_from(data_dir, network, auth::secret).await
 }
@@ -669,37 +844,61 @@ fn is_empty_dir(path: &str) -> bool {
     }
 }
 
-fn auto_join_config() -> Option<(String, String, String)> {
-    let node = std::env::var("PRISM_WORKER_NODE").ok()?;
-    let peer_domain = std::env::var("PRISM_WORKER_PEER_DOMAIN").ok()?;
+/// How a pod other than pod 0 reaches pod 0 to join it.
+#[derive(Clone)]
+pub(crate) struct AutoJoin {
+    /// Pod 0's HTTP port: `/v1/rocky/invite` and `/v1/rocky/peers`.
+    bootstrap_url: String,
+    /// Pod 0's internal edge port: `/v1/rocky/rejoined`.
+    internal_url: String,
+    /// This pod's name (`prism-worker-<n>`), its invitation label.
+    node_name: String,
+    /// The admin token, from `PRISM_EVENT_KEY`.
+    token: String,
+}
+
+/// `None` on pod 0, which never joins another replica.
+fn auto_join_config() -> Option<AutoJoin> {
+    auto_join_config_from(|key| std::env::var(key).ok())
+}
+
+fn auto_join_config_from(env: impl Fn(&str) -> Option<String>) -> Option<AutoJoin> {
+    let node = env("PRISM_WORKER_NODE")?;
+    let peer_domain = env("PRISM_WORKER_PEER_DOMAIN")?;
     let (prefix, ordinal) = node.rsplit_once('-')?;
     if ordinal == "0" || peer_domain.is_empty() {
         return None;
     }
-    let key = auth::secret("PRISM_EVENT_KEY")?;
+    let key = auth::secret_from("PRISM_EVENT_KEY", &env)?;
     let token = auth::admin_token(key.as_bytes())?;
-    let bootstrap_url = format!("http://{prefix}-0.{peer_domain}:8080");
-    Some((bootstrap_url, node, token))
+    Some(AutoJoin {
+        bootstrap_url: format!("http://{prefix}-0.{peer_domain}:8080"),
+        internal_url: format!("http://{prefix}-0.{peer_domain}:8081"),
+        node_name: node,
+        token,
+    })
 }
 
-async fn auto_join(
-    data_dir: String,
-    network: Network,
-    bootstrap_url: &str,
-    node_name: &str,
-    token: &str,
-) -> Result<PrismClient, Failure> {
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?;
-    let invite_url = format!("{bootstrap_url}/v1/rocky/invite");
+fn pod_0_http() -> Result<reqwest::Client, Failure> {
+    Ok(reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?)
+}
+
+/// Asks pod 0 for an invitation (`POST /v1/rocky/invite`), up to `attempts`
+/// times 2 seconds apart. Returns the invitation and pod 0's contact.
+async fn request_invitation(
+    http: &reqwest::Client,
+    pod0: &AutoJoin,
+    attempts: u32,
+) -> Result<(String, String), Failure> {
+    let invite_url = format!("{}/v1/rocky/invite", pod0.bootstrap_url);
     let mut last_err = String::new();
-    let mut joined: Option<(String, String)> = None;
-    for attempt in 1..=30 {
+    for attempt in 1..=attempts {
         match http
             .post(&invite_url)
-            .bearer_auth(token)
-            .json(&serde_json::json!({ "name": node_name }))
+            .bearer_auth(&pod0.token)
+            .json(&serde_json::json!({ "name": pod0.node_name }))
             .send()
             .await
         {
@@ -713,22 +912,42 @@ async fn auto_join(
                     .as_str()
                     .ok_or("missing contact in /v1/rocky/invite response")?
                     .to_string();
-                joined = Some((invitation, contact));
-                break;
+                return Ok((invitation, contact));
             }
-            Ok(resp) => {
-                last_err = format!("HTTP {}", resp.status());
-            }
-            Err(err) => {
-                last_err = err.to_string();
-            }
+            Ok(resp) => last_err = format!("HTTP {}", resp.status()),
+            Err(err) => last_err = err.to_string(),
         }
-        eprintln!("prism-worker: waiting for {invite_url} (attempt {attempt}/30): {last_err}");
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        eprintln!(
+            "prism-worker: waiting for {invite_url} (attempt {attempt}/{attempts}): {last_err}"
+        );
+        if attempt < attempts {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
     }
-    let (invitation, bootstrap_contact) = joined.ok_or_else(|| {
-        format!("could not obtain Rocky invitation from {invite_url}: {last_err}")
-    })?;
+    Err(format!("could not obtain Rocky invitation from {invite_url}: {last_err}").into())
+}
+
+async fn auto_join(
+    data_dir: String,
+    network: Network,
+    pod0: &AutoJoin,
+) -> Result<PrismClient, Failure> {
+    let http = pod_0_http()?;
+    let invited = request_invitation(&http, pod0, 30).await?;
+    join_pod_0(data_dir, network, pod0, &http, invited).await
+}
+
+/// Joins pod 0 with its invitation and registers this pod's contact.
+async fn join_pod_0(
+    data_dir: String,
+    network: Network,
+    pod0: &AutoJoin,
+    http: &reqwest::Client,
+    (invitation, bootstrap_contact): (String, String),
+) -> Result<PrismClient, Failure> {
+    // The marker lives next to the replica so Rocky's join can replace its
+    // contents. A restart after a successful join still asks for promotion.
+    std::fs::write(pending_admin_marker(&data_dir), "")?;
     let (client, added) = PrismClient::open_invited_with_peers(
         data_dir,
         invitation,
@@ -737,10 +956,10 @@ async fn auto_join(
     )
     .await?;
     let my_contact = client.contact().await?;
-    let peers_url = format!("{bootstrap_url}/v1/rocky/peers");
+    let peers_url = format!("{}/v1/rocky/peers", pod0.bootstrap_url);
     if let Err(err) = http
         .post(&peers_url)
-        .bearer_auth(token)
+        .bearer_auth(&pod0.token)
         .json(&serde_json::json!({ "peers": [my_contact] }))
         .send()
         .await
@@ -748,10 +967,93 @@ async fn auto_join(
         eprintln!("prism-worker: could not register contact with {peers_url}: {err}");
     }
     eprintln!(
-        "prism-worker: auto-joined {bootstrap_url} as node {}, {added} peer(s)",
+        "prism-worker: auto-joined {} as node {}, {added} peer(s)",
+        pod0.bootstrap_url,
         client.node().await?
     );
     Ok(client)
+}
+
+fn pending_admin_marker(data_dir: &str) -> PathBuf {
+    PathBuf::from(format!("{}-restore-admin", data_dir.trim_end_matches('/')))
+}
+
+async fn restore_pending_admin(
+    data_dir: &str,
+    pod0: &AutoJoin,
+    client: &PrismClient,
+) -> Result<(), Failure> {
+    let marker = pending_admin_marker(data_dir);
+    if marker.try_exists()? && restore_admin(&pod_0_http()?, pod0, client).await {
+        std::fs::remove_file(marker)?;
+    }
+    Ok(())
+}
+
+/// Asks pod 0 (`POST /v1/rocky/rejoined` on its internal port) to make this
+/// pod's new person an admin when its former person under the same name
+/// was one. Returns whether pod 0 settled the request. Failures leave the
+/// marker in place so the next start tries again.
+async fn restore_admin(http: &reqwest::Client, pod0: &AutoJoin, client: &PrismClient) -> bool {
+    let me = match client.admin_status().await {
+        Ok(me) if me.admin => return true,
+        Ok(me) => me,
+        Err(err) => {
+            eprintln!("prism-worker: rocky: admin standing not restored, reading it failed: {err}");
+            return false;
+        }
+    };
+    let url = format!("{}/v1/rocky/rejoined", pod0.internal_url);
+    let body = serde_json::json!({ "name": pod0.node_name, "person": me.person });
+    let mut last = String::new();
+    // The join reaches pod 0's member list a moment after it finishes.
+    for attempt in 1..=15 {
+        match http
+            .post(&url)
+            .bearer_auth(&pod0.token)
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let answer: serde_json::Value = resp.json().await.unwrap_or_default();
+                let outcome = answer["outcome"].as_str().unwrap_or("unknown");
+                if matches!(outcome, "promoted" | "alreadyAdmin" | "notFormerAdmin") {
+                    eprintln!(
+                        "prism-worker: rocky: admin standing of {} (person {}): {outcome}",
+                        pod0.node_name, me.person
+                    );
+                    return true;
+                }
+                last = format!(
+                    "{outcome}: {}",
+                    answer["error"].as_str().unwrap_or_default()
+                );
+                break;
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let answer: serde_json::Value = resp.json().await.unwrap_or_default();
+                last = format!(
+                    "HTTP {status}: {}",
+                    answer["error"].as_str().unwrap_or_default()
+                );
+                if !status.is_server_error() && answer["code"] != "unknown_person" {
+                    break;
+                }
+            }
+            Err(err) => last = err.to_string(),
+        }
+        if attempt < 15 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+    eprintln!(
+        "prism-worker: rocky: admin standing of {} (person {}) not restored ({last}); \
+         the next start tries again",
+        pod0.node_name, me.person
+    );
+    false
 }
 
 /// Adds the configured peer contacts one by one, skipping (and logging) one
@@ -876,7 +1178,7 @@ mod tests {
             data.display().to_string(),
             loopback().await,
             old_replica(),
-            false,
+            None,
         )
         .await
         .err()
@@ -984,7 +1286,7 @@ mod tests {
             data.display().to_string(),
             loopback().await,
             old_replica(),
-            false,
+            None,
         )
         .await
         .expect("swapped in");
@@ -1296,5 +1598,393 @@ mod tests {
             client.close().await.expect("close");
         }
         old_app.close().await;
+    }
+
+    /// The classification Rocky's coming kind gets
+    /// (`rocky_prism::is_broken_replica`, false for every kind today),
+    /// injected: these tests drive the rest of the path with it.
+    fn broken_replica() -> Failure {
+        Box::new(PrismError::BrokenReplica(
+            "identity ledger or summary differs from its history".into(),
+        ))
+    }
+
+    const KEY: &[u8] = b"test-event-key-0123456789abcdef0123456789";
+
+    /// Pod 0 serving its HTTP port and its internal edge port on loopback,
+    /// as a pod other than pod 0 reaches them ([`AutoJoin`]).
+    async fn serve_pod_0(dir: &Path) -> (std::sync::Arc<PrismClient>, AutoJoin) {
+        let client = std::sync::Arc::new(
+            open_from(
+                dir.display().to_string(),
+                loopback().await,
+                env(BTreeMap::new()),
+            )
+            .await
+            .expect("pod 0"),
+        );
+        let state = crate::http::AppState::new(std::sync::Arc::clone(&client), Some(KEY.to_vec()))
+            .with_node("prism-worker-0")
+            .with_config(std::sync::Arc::new(
+                crate::config::Config::parse("{}").expect("config"),
+            ))
+            .with_secrets(std::sync::Arc::new(|_: &str| None))
+            .with_data_dir(dir.to_path_buf());
+        let serve = |app: axum::Router| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{addr}")
+        };
+        let bootstrap_url = serve(crate::http::router(state.clone())).await;
+        let internal_url = serve(crate::publications::edge_router(state)).await;
+        let pod0 = AutoJoin {
+            bootstrap_url,
+            internal_url,
+            node_name: "prism-worker-1".into(),
+            token: crate::auth::admin_token(KEY).expect("token"),
+        };
+        (client, pod0)
+    }
+
+    /// A pod 0 nobody answers for: a loopback port just closed.
+    async fn unreachable_pod_0() -> AutoJoin {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        drop(listener);
+        AutoJoin {
+            bootstrap_url: url.clone(),
+            internal_url: url,
+            node_name: "prism-worker-1".into(),
+            token: crate::auth::admin_token(KEY).expect("token"),
+        }
+    }
+
+    async fn standing(pod0: &PrismClient, person: &str) -> Option<bool> {
+        match pod0.members().await.expect("members") {
+            rocky_prism::Members::Listed(members) => members
+                .into_iter()
+                .find(|m| m.person == person)
+                .map(|m| m.admin),
+            rocky_prism::Members::NotAdmin => panic!("pod 0 is an admin"),
+        }
+    }
+
+    /// A replica with these files in `data`, and nothing next to it.
+    fn replica(data: &Path) {
+        std::fs::create_dir_all(data).expect("mkdir");
+        std::fs::write(data.join("rocky.sqlite"), "broken").expect("write");
+    }
+
+    fn untouched(data: &Path) {
+        assert_eq!(
+            std::fs::read(data.join("rocky.sqlite")).expect("kept"),
+            b"broken"
+        );
+        assert!(
+            asides(data).expect("asides").is_empty(),
+            "nothing set aside"
+        );
+        assert!(
+            !rejoined_marker(&data.display().to_string()).exists(),
+            "no rejoin noted"
+        );
+    }
+
+    #[test]
+    fn only_a_pod_other_than_pod_0_joins_pod_0() {
+        let vars = |node: &str| {
+            BTreeMap::from([
+                ("PRISM_WORKER_NODE", node.to_string()),
+                (
+                    "PRISM_WORKER_PEER_DOMAIN",
+                    "prism-worker.ns.svc".to_string(),
+                ),
+                (
+                    "PRISM_EVENT_KEY",
+                    String::from_utf8(KEY.to_vec()).expect("utf-8"),
+                ),
+            ])
+        };
+        assert!(auto_join_config_from(env(vars("prism-worker-0"))).is_none());
+        let pod2 = auto_join_config_from(env(vars("prism-worker-2"))).expect("pod 2 joins");
+        assert_eq!(
+            pod2.bootstrap_url,
+            "http://prism-worker-0.prism-worker.ns.svc:8080"
+        );
+        assert_eq!(
+            pod2.internal_url,
+            "http://prism-worker-0.prism-worker.ns.svc:8081"
+        );
+        assert_eq!(pod2.node_name, "prism-worker-2");
+    }
+
+    #[test]
+    fn only_old_and_broken_replicas_are_set_aside() {
+        assert!(is_unopenable(&old_replica()));
+        assert!(is_unopenable(&broken_replica()));
+        for other in [
+            PrismError::Storage("I/O: disk full".into()),
+            PrismError::Unavailable("busy".into()),
+        ] {
+            assert!(!is_unopenable(&(Box::new(other) as Failure)));
+        }
+    }
+
+    #[tokio::test]
+    async fn pod_0_never_sets_a_broken_replica_aside() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        replica(&data);
+        let err = recover(
+            data.display().to_string(),
+            loopback().await,
+            broken_replica(),
+            None,
+        )
+        .await
+        .err()
+        .expect("refused");
+        assert!(err.to_string().contains("link-owner"), "{err}");
+        untouched(&data);
+    }
+
+    #[tokio::test]
+    async fn a_broken_replica_stays_in_place_while_pod_0_does_not_answer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        replica(&data);
+        for unopenable in [broken_replica(), old_replica()] {
+            let err = recover(
+                data.display().to_string(),
+                loopback().await,
+                unopenable,
+                Some(&unreachable_pod_0().await),
+            )
+            .await
+            .err()
+            .expect("refused");
+            assert!(err.to_string().contains("Pod 0 isn't answering"), "{err}");
+            untouched(&data);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replica_that_breaks_again_soon_after_a_rejoin_stays_in_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        replica(&data);
+        let marker = rejoined_marker(&data.display().to_string());
+        let now = 1_800_000_000;
+        // The last automatic rejoin was an hour ago: kept in place, before
+        // pod 0 is even asked.
+        std::fs::write(&marker, (now - 60 * 60).to_string()).expect("write");
+        let err = rejoin(
+            data.display().to_string(),
+            loopback().await,
+            broken_replica(),
+            &unreachable_pod_0().await,
+            now,
+        )
+        .await
+        .err()
+        .expect("refused");
+        assert!(err.to_string().contains("60 min ago"), "{err}");
+        assert!(
+            err.to_string().contains(&marker.display().to_string()),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(data.join("rocky.sqlite")).expect("kept"),
+            b"broken"
+        );
+        assert!(asides(&data).expect("asides").is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&marker).expect("marker"),
+            (now - 60 * 60).to_string(),
+            "the marker is left as it was"
+        );
+        // A day later the guard has lapsed: it asks pod 0 again (which
+        // doesn't answer here, so the replica still stays).
+        std::fs::write(&marker, (now - REJOIN_GUARD.as_secs()).to_string()).expect("write");
+        let err = rejoin(
+            data.display().to_string(),
+            loopback().await,
+            broken_replica(),
+            &unreachable_pod_0().await,
+            now,
+        )
+        .await
+        .err()
+        .expect("refused");
+        assert!(err.to_string().contains("Pod 0 isn't answering"), "{err}");
+        assert!(asides(&data).expect("asides").is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_replica_is_set_aside_past_the_limit_and_none_is_ever_deleted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        replica(&data);
+        assert_eq!(asides_report(&data), None, "nothing to report");
+        for since in 1..=MAX_ASIDE {
+            let aside = dir.path().join(format!("prism-old-{since}"));
+            std::fs::create_dir_all(aside.join("android")).expect("mkdir");
+            std::fs::write(aside.join("rocky.sqlite"), vec![0u8; 1 << 20]).expect("write");
+        }
+        // Not replicas set aside: not counted.
+        std::fs::create_dir_all(dir.path().join("prism-next")).expect("mkdir");
+        std::fs::create_dir_all(dir.path().join("prism-old-notes")).expect("mkdir");
+        let report = asides_report(&data).expect("reported on start");
+        assert!(
+            report.contains(&format!("{MAX_ASIDE} replica(s) set aside")),
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!("{MAX_ASIDE} MiB together")),
+            "{report}"
+        );
+        assert!(report.contains("prism-old-1"), "{report}");
+
+        // Checked before pod 0 is even asked.
+        let err = rejoin(
+            data.display().to_string(),
+            loopback().await,
+            broken_replica(),
+            &unreachable_pod_0().await,
+            1_800_000_000,
+        )
+        .await
+        .err()
+        .expect("refused");
+        for since in 1..=MAX_ASIDE {
+            let aside = dir.path().join(format!("prism-old-{since}"));
+            assert!(
+                err.to_string().contains(&aside.display().to_string()),
+                "names {}: {err}",
+                aside.display()
+            );
+            assert!(aside.join("rocky.sqlite").is_file(), "never deleted");
+        }
+        untouched_but_for_asides(&data, MAX_ASIDE);
+    }
+
+    /// `data` as [`replica`] left it, nothing new set aside next to it.
+    fn untouched_but_for_asides(data: &Path, earlier: usize) {
+        assert_eq!(
+            std::fs::read(data.join("rocky.sqlite")).expect("kept"),
+            b"broken"
+        );
+        assert_eq!(asides(data).expect("asides").len(), earlier);
+        assert!(!rejoined_marker(&data.display().to_string()).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_broken_replica_is_set_aside_and_the_pod_joins_pod_0_again_as_the_admin_it_was() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (pod0, pod0_url) = serve_pod_0(&dir.path().join("pod0")).await;
+        let root = std::fs::read_to_string(dir.path().join("pod0").join("prism-root.key"))
+            .expect("root key");
+        let data = dir.path().join("prism");
+        // Pod 1 joined pod 0 by itself, and make-admins promoted it.
+        let data_dir = data.display().to_string();
+        let first = open_with_pod_0(data_dir.clone(), loopback().await, Some(pod0_url.clone()))
+            .await
+            .expect("first join");
+        let pending = pending_admin_marker(&data_dir);
+        assert!(!pending.exists(), "nothing to restore on the first join");
+        let former = first.admin_status().await.expect("status").person;
+        let promoted = pod0
+            .make_admins(std::slice::from_ref(&former), &root)
+            .await
+            .expect("promote");
+        assert_eq!(promoted[0].outcome, rocky_prism::PromotionOutcome::Promoted);
+        // A linked owner replacement leaves the original root on the same
+        // volume alongside the active replica.
+        let owner_aside = dir.path().join("pod0-old-1");
+        std::fs::create_dir(&owner_aside).expect("owner set aside");
+        std::fs::rename(
+            dir.path().join("pod0/prism-root.key"),
+            owner_aside.join("prism-root.key"),
+        )
+        .expect("root key stays in the archive");
+        std::fs::create_dir_all(data.join("android")).expect("mkdir");
+        std::fs::write(data.join("android").join("1.apk"), "apk").expect("write");
+        first.close().await.expect("close");
+        // A replica set aside before (kept for diagnostics): never touched.
+        let kept = dir.path().join("prism-old-1");
+        std::fs::create_dir_all(&kept).expect("mkdir");
+        std::fs::write(kept.join("rocky.sqlite"), "kept").expect("write");
+        // `joined` counts seconds: the new person joins in a later one.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        let started = unix_now().expect("now");
+        let rejoined = recover(
+            data_dir.clone(),
+            loopback().await,
+            broken_replica(),
+            Some(&pod0_url),
+        )
+        .await
+        .expect("joined again");
+        let person = rejoined.admin_status().await.expect("status").person;
+        assert_ne!(person, former, "a new person under the same name");
+        // Pod 0 answers invitations, but its internal promotion route is
+        // temporarily unavailable. The same replica retries on restart.
+        let without_internal = AutoJoin {
+            internal_url: pod0_url.bootstrap_url.clone(),
+            ..pod0_url.clone()
+        };
+        restore_pending_admin(&data_dir, &without_internal, &rejoined)
+            .await
+            .expect("deferred");
+        assert!(pending.is_file(), "promotion is still pending");
+        assert_eq!(standing(&pod0, &person).await, Some(false));
+        rejoined.close().await.expect("close before retrying");
+        let rejoined = open_with_pod_0(data_dir, loopback().await, Some(pod0_url))
+            .await
+            .expect("restart");
+        assert_eq!(
+            rejoined.admin_status().await.expect("status").person,
+            person
+        );
+        assert!(!pending.exists(), "promotion settled");
+        assert_eq!(standing(&pod0, &person).await, Some(true), "an admin again");
+        assert!(
+            std::fs::read_to_string(owner_aside.join("prism-root.key")).expect("preserved root")
+                == root
+        );
+        assert_eq!(
+            standing(&pod0, &former).await,
+            Some(true),
+            "the former person is never demoted"
+        );
+        // Set aside, never deleted, and noted for the repeat guard.
+        let asides = asides(&data).expect("asides");
+        assert_eq!(asides.len(), 2);
+        let noted: u64 = std::fs::read_to_string(rejoined_marker(&data.display().to_string()))
+            .expect("marker")
+            .parse()
+            .expect("seconds");
+        assert!((started..started + 60).contains(&noted), "{noted}");
+        assert!(
+            rocky_prism::enroll::joined_by_invitation(&asides[0]),
+            "the newest replica set aside is the one that broke"
+        );
+        assert_eq!(
+            std::fs::read(kept.join("rocky.sqlite")).expect("kept"),
+            b"kept"
+        );
+        assert_eq!(
+            std::fs::read(data.join("android").join("1.apk")).expect("apk"),
+            b"apk"
+        );
+        rejoined.close().await.expect("close");
     }
 }

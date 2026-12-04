@@ -3997,15 +3997,8 @@ pub enum Unlink {
 pub(crate) fn storage_err<E: std::fmt::Display + 'static>(err: E) -> PrismError {
     let any: &dyn std::any::Any = &err;
     if let Some(error) = any.downcast_ref::<rocky_sdk::Error>() {
-        if matches!(error.kind(), rocky_sdk::ErrorKind::UnsupportedGeneration) {
-            return crate::types::old_replica(error);
-        }
-        if matches!(error.kind(), rocky_sdk::ErrorKind::SchemaMismatch { .. }) {
-            return PrismError::SchemaMismatch(error.to_string());
-        }
-        if error.retryable() {
-            return PrismError::Unavailable(error.to_string());
-        }
+        // One classification by Rocky's kind, `From<rocky_sdk::Error>`.
+        return PrismError::from(error.clone());
     }
     PrismError::Storage(err.to_string())
 }
