@@ -999,10 +999,13 @@ device without clearing its directory in place:
    moves into place. Each rename is synced.
 4. The backup goes, then the staging.
 
-The next open with the same invitation picks up a stop at any step, since
-Rocky may have spent the invitation by then. Before `ready`, it resumes the
-staged join. After `ready`, it finishes the swap. A failed attempt keeps its
-staging for the same reason.
+The next open with the same invitation checks the installed replica first.
+If `<dir>` already holds that invitation's replica, a stop cut the cleanup
+after the swap short, and the backup and staging go without another join.
+Otherwise it picks up a stop at any step, since Rocky may have spent the
+invitation by then. Before `ready`, it resumes the staged join. After
+`ready`, it finishes the swap. A failed attempt keeps its staging for the
+same reason.
 
 The next open with another invitation clears staging that is still joining.
 It deletes nothing that is `ready`: if a swap to that invitation stopped
@@ -1012,15 +1015,30 @@ operator goes back to the old one, the backup moves back into place.
 The names are fixed, so nothing leaks. The volume needs room for two
 replicas while this runs.
 
+Every digest file (`prism-invitation.sha256`, `prism-joining`, `joining`,
+`ready`) is written whole: to `<name>.tmp`, synced, renamed into place, and
+the directory synced. One that is empty or cut short anyway (written in
+place by an older Prism, or damaged) is unknown: never a match and never a
+valid marker. A replica whose digest is unknown opens in place and is not
+re-enrolled on a guess. A whole `prism-joining` restores its digest. An
+unknown `ready` counts as ready only next to this invitation's `joining`.
+With an unknown `joining`, the staged replica's own digest decides. A
+staged replica whose invitation stays unknown is kept, and re-enrolling
+then needs a person to remove the staging.
+
 A worker with a configured invitation (`PRISM_WORKER_INVITATION(_FILE)`)
-opens in place the replica that invitation joined, resumes in place a join
+opens in place the replica that invitation joined, or one whose digest is
+empty or cut short (logged), resumes in place a join
 with it that a stop cut short (its `prism-joining` record names that
 invitation, or only the person key is there), or joins into an empty data
 directory. A join staged in `/data/prism-invite/replica` for another
 invitation then moves to `/data/prism-old-<unix seconds>` intact instead of
 blocking it, unless Rocky never finished it (its `identity.join.json` is
 still there): the configured join resumes over that in place, as Rocky
-replaces another invitation's unfinished join itself. Otherwise (another replica, or a recovery in progress in
+replaces another invitation's unfinished join itself. A staged join whose
+digest is empty or cut short is resumed the same way, and its whole
+`prism-joining` restores the digest. Otherwise (another replica, or a
+recovery in progress in
 `/data/prism-rejoin`), `install_configured_invitation` joins in
 `/data/prism-invite/replica` and verifies the join while every existing
 replica stays where it is. Only then do the recovery (journal and
