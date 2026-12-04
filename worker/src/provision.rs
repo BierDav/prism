@@ -2238,7 +2238,7 @@ mod tests {
     }
 
     /// The classification Rocky's coming kind gets
-    /// (`rocky_prism::is_broken_replica`, false for every kind today),
+    /// (`rocky_prism::is_broken_replica`, Rocky's `ReplicaDiverged`),
     /// injected: these tests drive the rest of the path with it.
     fn broken_replica() -> Failure {
         Box::new(PrismError::BrokenReplica(
