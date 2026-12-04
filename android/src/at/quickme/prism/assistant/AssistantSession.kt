@@ -57,6 +57,7 @@ import at.quickme.prism.assistant.core.AssistantRoute
 import at.quickme.prism.assistant.core.AttachmentSummary
 import at.quickme.prism.assistant.core.T3AssistantPrompt
 import at.quickme.prism.assistant.core.assistantRoute
+import at.quickme.prism.assistant.core.opensConversation
 import at.quickme.prism.assistant.core.ScreenContext
 import at.quickme.prism.assistant.core.Toggles
 import at.quickme.prism.assistant.core.Args
@@ -68,6 +69,7 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import at.quickme.prism.shared.Agent
+import at.quickme.prism.shared.AgentImage
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.StoredEntry
@@ -76,6 +78,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -200,7 +203,7 @@ class AssistantSession(
         required = listOf(stringParam("request", "The owner's task with relevant context, ready for T3 to continue")),
     ) {
         override suspend fun run(args: Args): ToolOutput {
-            val request = formatForThread(args.string("request"), screen, turn.message.attachments, turn.message.text)
+            val request = formatForThread(args.string("request"), screen, withScreenshot(turn.message))
             // Recording the tool result commits the transfer before any remote launch.
             return ToolOutput(Transcript.TRANSFER_NOTE, newHandoff(request))
         }
@@ -210,12 +213,29 @@ class AssistantSession(
     suspend fun send(text: String, attachments: List<AssistAttachment> = emptyList(), shown: String? = null, background: Boolean = false) =
         send(text, attachments, shown, background, tap = null)
 
+    /**
+     * Sends a message the owner wrote or said in the overlay, on the buds or
+     * on the watch. From the overlay (the buds open it too) the screen under
+     * it goes with it, as it is now: what is open there and a screenshot,
+     * when ScreenPrivacy allows; Koog and a T3 thread get the same.
+     */
     internal fun post(
         text: String,
         attachments: List<AssistAttachment> = emptyList(),
         source: AssistantRouteSource,
         requestId: String = PrismClient.requestId(),
-    ): Turns.Sent = turns.post(Steering(text, attachments, source = source, requestId = requestId))
+    ): Turns.Sent = turns.post(Steering(text, attachments, source = source, requestId = requestId, screen = screenNow(source)))
+
+    /** The screen under the overlay as the owner sends from it, or null when the assistant may not look. */
+    private fun screenNow(source: AssistantRouteSource): SentScreen? {
+        if (source == AssistantRouteSource.WATCH || !ScreenPrivacy.allowed(app)) return null
+        val description = PrismAssistantSession.current?.under?.let(ScreenContext::describe).orEmpty()
+        val guarded = ScreenPrivacy.guard(app, capture)
+        val shot = if (guarded == ScreenCapture.None) null else turnScope.async(Dispatchers.IO) {
+            runCatching { guarded.capture() }.getOrNull()
+        }
+        return SentScreen(description, shot)
+    }
 
     private suspend fun send(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?) =
         turns.send(
@@ -227,12 +247,14 @@ class AssistantSession(
     private suspend fun runTurn(t: Turns.Turn) {
         val mine = t.conversation
         val (text, attachments, shown) = t.message
-        val mayUseScreen = !t.background && t.message.source != AssistantRouteSource.WATCH &&
-            (ScreenContext.isDeictic(text) || attachments.any { it.screenshot })
-        val screen = if (mayUseScreen) PrismAssistantSession.current?.under?.let(ScreenContext::describe).orEmpty() else ""
+        // What Koog and a T3 thread get of the phone's screen: the same.
+        val sent = t.message.screen?.takeIf { !t.background }
+        val screen = sent?.description.orEmpty()
         val configuredForTurn = configured
+        // Level 1 takes only the message that opens the conversation.
+        val opens = opensConversation(t.opening, transcript)
         try {
-            val route = assistantRoute(transcript, configuredForTurn) {
+            val route = assistantRoute(transcript, configuredForTurn, opens) {
                 val source = t.message.source
                 if (source == null || attachments.isNotEmpty() || text.isBlank()) null
                 else LocalRouter(app, from = { context }).tryHandle(text, source, configuredForTurn)
@@ -241,8 +263,9 @@ class AssistantSession(
             when (route) {
                 is AssistantRoute.Thread -> {
                     val id = startThread(mine, route.entryId, route.handoff) ?: return
-                    val prompt = formatForThread(text, screen, attachments)
-                    PrismApi.call(app) { sendToAgent(id, T3AssistantPrompt.fit(prompt), t.message.requestId) }
+                    val files = withScreenshot(t.message)
+                    val prompt = formatForThread(text, screen, files)
+                    PrismApi.call(app) { sendToAgent(id, T3AssistantPrompt.fit(prompt), t.message.requestId, threadImages(files)) }
                     activeAt = nowSeconds()
                     PrismPush.changed()
                 }
@@ -251,11 +274,14 @@ class AssistantSession(
                     apply(Event.Answer(route.answer))
                 }
                 AssistantRoute.Koog -> {
-                    val lazyCapture = if (mayUseScreen) ScreenCapture { withContext(Dispatchers.IO) { capture.capture() } } else ScreenCapture.None
+                    // take_screenshot: the screen as the owner sent the latest message, then as it is.
+                    val lazyCapture = if (sent != null) ScreenCapture {
+                        t.takeScreenshot() ?: withContext(Dispatchers.IO) { ScreenPrivacy.guard(app, capture).capture() }
+                    } else ScreenCapture.None
                     runKoog(t, screen, lazyCapture)
                     if (conversationId != mine) return
                     handoff?.takeIf { (_, card) -> card.agentId.isBlank() }?.let { (id, card) ->
-                        startThread(mine, id, card)
+                        startThread(mine, id, card)?.let { agent -> sendPictures(agent, t.message) }
                     }
                 }
                 AssistantRoute.StartThread -> {
@@ -266,14 +292,14 @@ class AssistantSession(
                             else -> null
                         }
                     }
-                    val prompt = formatForThread(text, screen, attachments) +
+                    val prompt = formatForThread(text, screen, withScreenshot(t.message)) +
                         previous.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "\n\n[Earlier conversation]\n").orEmpty()
                     apply(Event.Said(shown ?: text, attachments.map { it.name }))
                     val card = newHandoff(prompt, t.message.requestId, text)
                     transcript = transcript.beginTransfer(card)
                     save()
                     val (id, transfer) = checkNotNull(handoff)
-                    startThread(mine, id, transfer)
+                    startThread(mine, id, transfer)?.let { agent -> sendPictures(agent, t.message) }
                 }
             }
         } catch (e: CancellationException) {
@@ -299,10 +325,31 @@ class AssistantSession(
         text: String,
         screen: String,
         attachments: List<AssistAttachment>,
-        screenRequest: String = text,
     ): String = T3AssistantPrompt.format(
-        text, screen, attachments.map { AttachmentSummary(it.name, it.mimeType, it.bytes, it.screenshot) }, screenRequest,
+        text, screen, attachments.map { AttachmentSummary(it.name, it.mimeType, it.bytes, it.screenshot) },
     )
+
+    /** What [m] attached, and the screen as it was sent, unless the owner attached a screenshot themselves. */
+    private suspend fun withScreenshot(m: Steering): List<AssistAttachment> {
+        if (m.attachments.any { it.screenshot }) return m.attachments
+        return m.attachments + listOfNotNull(m.screenshot ?: m.screen?.screenshot())
+    }
+
+    /**
+     * A new thread's request went as text (a launch takes no pictures): its
+     * pictures follow at once, so the thread sees the screen as the owner did.
+     */
+    private suspend fun sendPictures(agentId: String, m: Steering) {
+        val images = threadImages(withScreenshot(m))
+        if (images.isEmpty()) return
+        try {
+            PrismApi.call(app) { sendToAgent(agentId, PICTURES_NOTE, m.requestId + ":pictures", images) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "sending the request's pictures to the thread failed (${e.javaClass.simpleName})")
+        }
+    }
 
     /** The same persisted request ID is retried when the leader is still launching the thread. */
     private suspend fun startThread(mine: String, entryId: String, card: HandoffCard): String? {
@@ -348,6 +395,10 @@ class AssistantSession(
                 saved = { if (conversationId == mine) { history = it; save() } },
                 note = notes.take(),
                 shown = shown,
+                found = t.message.found,
+                // What the owner sends meanwhile steers this turn, never a new pass through Level 1.
+                drain = t::drain,
+                drainFinal = t::awaitDrain,
             )
             if (conversationId == mine) history = result
         } catch (e: CancellationException) {
@@ -709,6 +760,7 @@ class AssistantSession(
 
     companion object {
         private const val TAG = "PrismAssistant"
+        private const val PICTURES_NOTE = "The pictures sent with the request above: the phone's screen as the owner sent it, and what they attached."
         private val readOnlyTools = setOf(
             Tools.WEATHER, Tools.FIND_CONTACTS, Tools.CALL_HISTORY, Tools.CALENDAR,
             Tools.MATRIX_ROOMS, Tools.MATRIX_READ, Tools.MAIL_ACCOUNTS, Tools.MAIL_LIST, Tools.MAIL_READ,
@@ -775,6 +827,44 @@ internal fun scaleImage(a: AssistAttachment): AssistAttachment {
 }
 
 private const val MAX_IMAGE = 1600
+
+/**
+ * What a T3 thread takes as attachments (the API's limits, rocky-prism-ffi
+ * api.rs): at most 4 images of at most 1 MB, 2 MB together.
+ */
+private const val THREAD_IMAGES = 4
+private const val THREAD_IMAGE_BYTES = 1024 * 1024
+private const val THREAD_IMAGES_BYTES = 2 * 1024 * 1024
+private val THREAD_IMAGE_TYPES = setOf("image/jpeg", "image/png", "image/webp", "image/gif")
+
+/**
+ * The images of [files] as a T3 thread takes them: JPEG, PNG, WebP or GIF,
+ * re-encoded smaller when too large, in order while they fit the limits.
+ */
+internal suspend fun threadImages(files: List<AssistAttachment>): List<AgentImage> = withContext(Dispatchers.Default) {
+    var total = 0
+    files.filter { it.isImage }.mapNotNull(::threadImage)
+        .takeWhile { total += it.bytes.size; total <= THREAD_IMAGES_BYTES }
+        .take(THREAD_IMAGES)
+}
+
+private fun threadImage(a: AssistAttachment): AgentImage? {
+    if (a.mimeType in THREAD_IMAGE_TYPES && a.bytes.size <= THREAD_IMAGE_BYTES) return AgentImage(a.name, a.mimeType, a.bytes)
+    if (a.mimeType == "image/gif") return null
+    return runCatching {
+        val decoded = BitmapFactory.decodeByteArray(a.bytes, 0, a.bytes.size) ?: return null
+        for (side in listOf(MAX_IMAGE, 1280, 960)) {
+            val scale = minOf(1f, side.toFloat() / maxOf(decoded.width, decoded.height))
+            val bitmap = if (scale < 1f) Bitmap.createScaledBitmap(decoded, (decoded.width * scale).toInt(), (decoded.height * scale).toInt(), true) else decoded
+            val out = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 80, out)
+            if (out.size() <= THREAD_IMAGE_BYTES) {
+                return AgentImage(a.name.substringBeforeLast('.') + ".jpg", "image/jpeg", out.toByteArray())
+            }
+        }
+        null
+    }.getOrNull()
+}
 
 private fun nowSeconds() = System.currentTimeMillis() / 1000
 

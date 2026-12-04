@@ -258,6 +258,9 @@ impl FakeNtfy {
 /// Pending user-input requests per thread: (request ID, payload).
 pub type PendingByThread = BTreeMap<String, Vec<(String, Value)>>;
 
+/// An uploaded attachment: (attachment ID, content type, bytes).
+pub type Upload = (String, String, Vec<u8>);
+
 /// T3's MCP endpoint: sessions, capabilities, projects, links and launches
 /// deduplicated by `clientRequestId` within one MCP session, as T3 does: a
 /// launch on another session (another runner, a restarted one) starts
@@ -306,12 +309,18 @@ pub struct FakeT3 {
     /// Tools that fail with T3's coded failure (`code`, message) instead,
     /// as T3 answers them (`OrchestratorMcpFailure`).
     pub failing_tools: Arc<Mutex<BTreeMap<String, (String, String)>>>,
+    /// `t3_thread_send` and `t3_thread_send_attachments` calls: (tool, arguments).
+    pub sends: Arc<Mutex<Vec<(String, Value)>>>,
+    pub uploads: Arc<Mutex<Vec<Upload>>>,
+    /// Uploads answer this HTTP status (0: 204, as T3 answers).
+    pub upload_status: Arc<std::sync::atomic::AtomicU16>,
 }
 
 impl FakeT3 {
     pub fn router(&self) -> Router {
         Router::new()
             .route("/mcp", post(mcp))
+            .route("/api/attachments/upload/{token}", post(upload))
             .with_state(self.clone())
     }
 
@@ -323,6 +332,31 @@ impl FakeT3 {
     pub fn launch_calls(&self) -> usize {
         self.launches.lock().expect("launches").len()
     }
+}
+
+/// T3's signed upload URL: the token is the attachment ID here.
+async fn upload(
+    State(f): State<FakeT3>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let status = f.upload_status.load(std::sync::atomic::Ordering::SeqCst);
+    if status != 0 {
+        return StatusCode::from_u16(status)
+            .expect("status")
+            .into_response();
+    }
+    let mime = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    f.uploads
+        .lock()
+        .expect("uploads")
+        .push((token, mime, body.to_vec()));
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>) -> Response {
@@ -478,6 +512,22 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
                 }
                 _ => return tool_error("unknown action"),
             }
+        }
+        "t3_thread_send" | "t3_thread_send_attachments" => {
+            f.sends
+                .lock()
+                .expect("sends")
+                .push((tool.to_string(), args.clone()));
+            json!({"ok": true})
+        }
+        "t3_attachment_prepare_upload" => {
+            let n = f.uploads.lock().expect("uploads").len() + 1;
+            let id = format!("pending-{n}");
+            json!({
+                "attachmentId": id,
+                "relativeUrl": format!("/api/attachments/upload/{id}"),
+                "uploadUrl": format!("http://127.0.0.1:1/api/attachments/upload/{id}"),
+            })
         }
         "t3_thread_interrupt" => {
             f.interrupts.lock().expect("interrupts").push(args.clone());

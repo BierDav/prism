@@ -12,6 +12,7 @@ import android.service.voice.VoiceInteractionSessionService
 import android.speech.RecognitionService
 import android.speech.SpeechRecognizer
 import android.util.Log
+import android.app.KeyguardManager
 import android.app.assist.AssistStructure
 import at.quickme.prism.assistant.core.ScreenContext
 import at.quickme.prism.watch.Watch
@@ -116,19 +117,40 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     @Volatile var under: ScreenContext.Under? = null
         private set
 
+    /**
+     * The window under the overlay is secure (FLAG_SECURE: Android blocks its
+     * assist structure): the assistant neither captures nor describes the
+     * screen while this overlay shows (assistant/ScreenPrivacy.kt).
+     */
+    @Volatile var secure = false
+        private set
+
+    private fun locked() = context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+
     override fun onPrepareShow(args: Bundle?, showFlags: Int) {
         setUiEnabled(false) // The activity draws the overlay in the assistant layer.
         // A new invocation: the last one's screen is stale; this one's comes after onShow.
         screenshot = null
         screenshotAt = 0L
         under = null
+        secure = false
     }
 
     override fun onHandleAssist(state: AssistState) {
         if (!state.isFocused) return
+        // Opened on the lock screen: what shows there is not the owner's to share.
+        if (locked()) return
         val structure = state.assistStructure ?: return
         val pkg = structure.activityComponent?.packageName ?: return
         if (pkg == context.packageName) return
+        if ((0 until structure.windowNodeCount).any { w ->
+                structure.getWindowNodeAt(w).rootViewNode?.isAssistBlocked != false
+            }) {
+            secure = true
+            screenshot = null
+            screenshotAt = 0L
+            return
+        }
         val nodes = ArrayList<ScreenContext.Node>()
         for (w in 0 until structure.windowNodeCount) collect(structure.getWindowNodeAt(w).rootViewNode, nodes)
         val app = runCatching {
@@ -150,6 +172,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
+        if (screenshot != null && (secure || locked())) return
         this.screenshot = screenshot
         screenshotAt = if (screenshot != null) android.os.SystemClock.elapsedRealtime() else 0L
     }
@@ -217,6 +240,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         screenshot = null
         screenshotAt = 0L
         under = null
+        secure = false
         if (current === this) current = null
         val activity = overlay
         overlay = null

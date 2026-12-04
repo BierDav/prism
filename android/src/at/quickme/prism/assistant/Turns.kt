@@ -46,7 +46,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * A message the owner sent: what they wrote or said, what they attached,
  * what the transcript shows when not [text] (an action on a surface), what
  * the phone found for it (Lookup.framed), and the screen captured at the
- * moment it was sent ([screenshot]).
+ * moment it was sent ([screenshot], or [screen] while that capture runs).
  */
 data class Steering(
     val text: String,
@@ -56,7 +56,19 @@ data class Steering(
     val screenshot: AssistAttachment? = null,
     val source: AssistantRouteSource? = null,
     val requestId: String = PrismClient.requestId(),
+    /** The phone's screen as the message was sent; null: the assistant may not look at it (watch, background, privacy). */
+    val screen: SentScreen? = null,
 )
+
+/**
+ * The phone's screen at the moment a message was sent: what is open under
+ * the overlay ([description], ScreenContext.describe) and a screenshot,
+ * taken from then on without holding the message back (Level 1 never
+ * waits for it); Koog and the T3 thread each wait for it when they use it.
+ */
+class SentScreen(val description: String, private val shot: Deferred<AssistAttachment?>?) {
+    suspend fun screenshot(): AssistAttachment? = shot?.await()
+}
 
 class Turns(
     /** Where turns and the messages' preparation run, on the main thread; it outlives the overlay. */
@@ -84,11 +96,17 @@ class Turns(
         val background: Boolean,
         /** The owner's tap on a surface that started it (act), only when it did. */
         val tap: OwnerTap?,
+        /**
+         * The first turn these turns started in [conversation]: only its
+         * message may go through Level 1 (assistantRoute). A message sent
+         * while it runs steers it or starts a later turn, never an opening one.
+         */
+        val opening: Boolean = false,
     ) {
         internal lateinit var job: Job
 
-        /** The screen as it was when the owner sent the latest message, until a screenshot takes it. */
-        private var pending: AssistAttachment? = if (background) null else message.screenshot
+        /** The latest message, whose screen the next screenshot shows, until a screenshot takes it. */
+        private var pending: Steering? = if (background) null else message
 
         /**
          * The screen at the latest send, once: the first screenshot after a
@@ -96,7 +114,10 @@ class Turns(
          * (after the turn opened an app, say) are null, so the caller
          * captures the screen as it is then.
          */
-        @Synchronized fun takeScreenshot(): AssistAttachment? = pending.also { pending = null }
+        suspend fun takeScreenshot(): AssistAttachment? {
+            val latest = synchronized(this) { pending.also { pending = null } } ?: return null
+            return latest.screenshot ?: latest.screen?.screenshot()
+        }
 
         /**
          * What was sent for this turn since it last looked, taken from the
@@ -107,7 +128,7 @@ class Turns(
          * has moved on from). A background turn never takes one.
          */
         fun drain(): List<Steering> = take(this).also { steered ->
-            if (!background && steered.isNotEmpty()) synchronized(this) { pending = steered.last().screenshot }
+            if (!background && steered.isNotEmpty()) synchronized(this) { pending = steered.last() }
         }
 
         /**
@@ -175,6 +196,8 @@ class Turns(
     /** In send order. Guarded by itself: the harness drains it from its own thread. */
     private val queue = ArrayDeque<Sent>()
     private var current: Turn? = null // main thread
+    /** The conversations a turn was started in. Main thread. */
+    private val begun = HashSet<String>()
 
     /** A turn is running. Main thread. */
     var running = false
@@ -311,7 +334,7 @@ class Turns(
     }
 
     private fun start(s: Sent) {
-        val t = Turn(s.conversation, s.message, s.background, s.tap)
+        val t = Turn(s.conversation, s.message, s.background, s.tap, opening = begun.add(s.conversation))
         synchronized(queue) { s.takenBy = t }
         // Undispatched: the body is entered at once, so its finally runs
         // however soon the turn is stopped.
@@ -378,6 +401,7 @@ class Turns(
      * running turn is the caller's to stop.
      */
     fun drop(conversation: String) {
+        begun.remove(conversation)
         val gone = synchronized(queue) { queue.filter { it.conversation == conversation }.also { queue.removeAll(it.toSet()) } }
         gone.forEach {
             it.preparation?.cancel()

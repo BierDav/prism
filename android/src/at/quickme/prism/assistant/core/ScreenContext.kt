@@ -59,7 +59,7 @@ object ScreenContext {
     /**
      * Whether [request] refers to what is currently on screen ("this", "here",
      * "page", "screen", "chat", "dies*", "hier", "bildschirm", "seite").
-     * Used to gate `[Screen context]` injection so unrelated prompts stay lean.
+     * Recorded with each Level 1 route (telemetry's `deictic_screen`).
      */
     fun isDeictic(request: String): Boolean {
         if (request.isBlank()) return false

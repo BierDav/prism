@@ -34,23 +34,19 @@ object T3AssistantPrompt {
      * Builds the prompt sent to a T3 thread.
      *
      * Keeps [request] first, then appends screen context (when [screenContext]
-     * is non-blank) and attachment handoff blocks (when [attachments] is
-     * non-empty).
+     * is non-blank: the caller gives it whenever Koog would get it) and
+     * attachment handoff blocks (when [attachments] is non-empty).
      */
     fun format(
         request: String,
         screenContext: String = "",
         attachments: List<AttachmentSummary> = emptyList(),
-        /** The owner's wording when [request] is a handoff written by Koog. */
-        screenRequest: String = request,
     ): String {
         val parts = ArrayList<String>()
         val trimmed = request.trim()
         if (trimmed.isNotEmpty()) parts.add(trimmed)
         val screen = screenContext.trim()
-        val includeScreen = screen.isNotEmpty() &&
-            (ScreenContext.isDeictic(screenRequest) || attachments.any { it.screenshot })
-        if (includeScreen) {
+        if (screen.isNotEmpty()) {
             parts.add("[Screen context]\n$screen")
         }
         if (attachments.isNotEmpty()) {

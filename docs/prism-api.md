@@ -325,7 +325,12 @@ the agent runs. A T3 that does not answer gives `503`.
 `POST /v1/agents/{id}/messages` with `{"text": "…", "requestId": "…"}` sends
 the owner's message into the agent's thread: it starts a new turn when the
 agent is idle, or steers the running one. `text` is required, at most 10,000
-characters. It answers `200 {"agent": Agent}` with the agent `running`; the
+characters. `attachments`, optional, are up to 4 pictures sent with it,
+`[{"name", "mimeType", "data"}]`, `data` base64 of a JPEG, PNG, WebP or GIF
+of at most 1 MB, 2 MB together: the worker uploads them to the thread's T3 and sends them
+with the text as one message (`t3_thread_send_attachments`). A thread reached
+through another T3's link, or an upload T3 refuses, gets the text alone with
+a note that the pictures are missing. It answers `200 {"agent": Agent}` with the agent `running`; the
 server follows the turn and pushes `agent.finished` when it ends, as for the
 first. A T3 that does not answer gives `503` and nothing is sent.
 
