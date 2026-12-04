@@ -187,6 +187,33 @@ pub struct AgentMessageRow {
     pub error: String,
 }
 
+/// An image a follow-up sends with its text: uploaded to the thread's T3
+/// ahead of the message (the workers' `POST /v1/agents/{id}/attachments`),
+/// so only this reference is kept, in the `settings` row
+/// [`message_attachments_key`], never the image.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageAttachment {
+    /// T3's attachment ID (`t3_attachment_prepare_upload`).
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: u64,
+}
+
+/// Prefix of the `settings` key holding a follow-up's staged attachment references.
+pub const MESSAGE_ATTACHMENTS_PREFIX: &str = "agent.message.attachments.";
+
+/// What a follow-up's attachment row holds once its references expired
+/// unsent ([`PrismClient::prune_message_attachments`]).
+pub const MESSAGE_ATTACHMENTS_EXPIRED: &str = "expired";
+
+/// The `settings` key of follow-up `request_id`'s attachments.
+pub fn message_attachments_key(request_id: &str) -> String {
+    format!("{MESSAGE_ATTACHMENTS_PREFIX}{request_id}")
+}
+
 /// An `agent_messages` row that sends its text to the agent.
 pub const AGENT_MESSAGE: &str = "message";
 /// An `agent_messages` row that stops the agent's run.
@@ -1440,8 +1467,129 @@ impl PrismClient {
         requested_by: &str,
         now: i64,
     ) -> Result<(), PrismError> {
-        self.write_agent_message(request_id, agent_id, AGENT_MESSAGE, text, requested_by, now)
+        self.request_agent_message_with(request_id, agent_id, text, &[], requested_by, now)
             .await
+    }
+
+    /// A follow-up with images already uploaded to the thread's T3: their
+    /// references go into `settings` ([`message_attachments_key`]) in the
+    /// same transaction as the message row.
+    pub async fn request_agent_message_with(
+        &self,
+        request_id: &str,
+        agent_id: &str,
+        text: &str,
+        attachments: &[MessageAttachment],
+        requested_by: &str,
+        now: i64,
+    ) -> Result<(), PrismError> {
+        self.write_agent_message(
+            request_id,
+            agent_id,
+            AGENT_MESSAGE,
+            text,
+            attachments,
+            requested_by,
+            now,
+        )
+        .await
+    }
+
+    /// The images follow-up `request_id` sends ([`Self::request_agent_message_with`]).
+    pub async fn agent_message_attachments(
+        &self,
+        request_id: &str,
+    ) -> Result<Vec<MessageAttachment>, PrismError> {
+        Ok(self
+            .get_setting(&message_attachments_key(request_id))
+            .await?
+            .and_then(|refs| serde_json::from_str(&refs).ok())
+            .unwrap_or_default())
+    }
+
+    /// Drops follow-up `request_id`'s image references once it was sent.
+    pub async fn forget_agent_message_attachments(
+        &self,
+        request_id: &str,
+    ) -> Result<(), PrismError> {
+        self.delete_setting(&message_attachments_key(request_id))
+            .await
+            .map(drop)
+    }
+
+    /// Whether follow-up `request_id`'s image references expired before it
+    /// was sent ([`Self::prune_message_attachments`]): it goes with a note
+    /// that its pictures are missing.
+    pub async fn agent_message_attachments_expired(
+        &self,
+        request_id: &str,
+    ) -> Result<bool, PrismError> {
+        Ok(self
+            .get_setting(&message_attachments_key(request_id))
+            .await?
+            .is_some_and(|value| value == MESSAGE_ATTACHMENTS_EXPIRED))
+    }
+
+    /// Expires forgotten `agent.message.attachments.*` rows in `settings`:
+    ///
+    /// - a row whose `agent_messages` row finished, or is gone (pruned) and
+    ///   the row is older than `before` or already expired, is deleted;
+    /// - a row older than `before` whose message is still unsent becomes
+    ///   [`MESSAGE_ATTACHMENTS_EXPIRED`] (at `now`), so the message still
+    ///   goes, with a note that its pictures are missing, and the row goes
+    ///   once it has.
+    ///
+    /// Returns how many rows changed. Opens no write transaction when none.
+    pub async fn prune_message_attachments(
+        &self,
+        before: i64,
+        now: i64,
+    ) -> Result<usize, PrismError> {
+        let rows = self.list_settings().await?;
+        let mut delete = Vec::new();
+        let mut expire = Vec::new();
+        for row in rows {
+            let Some(request_id) = row.key.strip_prefix(MESSAGE_ATTACHMENTS_PREFIX) else {
+                continue;
+            };
+            let expired = row.value == MESSAGE_ATTACHMENTS_EXPIRED;
+            let old = row.updated_at < before;
+            let mut msg_rows = self
+                .db
+                .query(
+                    "SELECT done_at FROM agent_messages WHERE request_id = ? LIMIT 1",
+                    params![request_id],
+                )
+                .await
+                .map_err(storage_err)?;
+            match msg_rows.next().await.map_err(storage_err)? {
+                Some(msg) if col_opt_i64(&msg, "done_at").is_some() => delete.push(row.key),
+                Some(_) if old && !expired => expire.push(row.key),
+                Some(_) => {}
+                None if old || expired => delete.push(row.key),
+                None => {}
+            }
+        }
+        if delete.is_empty() && expire.is_empty() {
+            return Ok(0);
+        }
+        let count = delete.len() + expire.len();
+        let _guard = self.alerts_lock.lock().await;
+        self.db
+            .write(async move |tx| {
+                for key in delete {
+                    tx.execute("DELETE FROM settings WHERE key = ?", params![key])
+                        .await?;
+                }
+                for key in expire {
+                    crate::alerts::set_setting_tx(tx, &key, MESSAGE_ATTACHMENTS_EXPIRED, now)
+                        .await?;
+                }
+                Ok::<_, rocky_sdk::Error>(())
+            })
+            .await
+            .map_err(storage_err)?;
+        Ok(count)
     }
 
     /// Asks the leader to stop the agent's run (Go's `StopAgent`).
@@ -1452,16 +1600,18 @@ impl PrismClient {
         requested_by: &str,
         now: i64,
     ) -> Result<(), PrismError> {
-        self.write_agent_message(request_id, agent_id, AGENT_STOP, "", requested_by, now)
+        self.write_agent_message(request_id, agent_id, AGENT_STOP, "", &[], requested_by, now)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_agent_message(
         &self,
         request_id: &str,
         agent_id: &str,
         kind: &str,
         text: &str,
+        attachments: &[MessageAttachment],
         requested_by: &str,
         now: i64,
     ) -> Result<(), PrismError> {
@@ -1474,23 +1624,47 @@ impl PrismClient {
             return Ok(());
         }
         let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
-        self.insert_one(
-            "agent_messages",
-            "INSERT INTO agent_messages (id, request_id, agent_id, kind, text, requested_by, requested_at, claimed_by, claimed_at, done_at, error)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
-            params![
-                request_id,
-                agent_id,
-                kind,
-                text,
-                requested_by,
-                now,
-                claimed_by,
-                claimed_at,
-                SqlValue::Null,
-            ],
-        )
+        let args = params![
+            request_id,
+            agent_id,
+            kind,
+            text,
+            requested_by,
+            now,
+            claimed_by,
+            claimed_at,
+            SqlValue::Null,
+        ];
+        let refs = if attachments.is_empty() {
+            None
+        } else {
+            let value = serde_json::to_string(attachments)
+                .map_err(|e| PrismError::Storage(e.to_string()))?;
+            Some((message_attachments_key(request_id), value))
+        };
+        self.db
+            .write(async move |tx| {
+                if let Some((key, value)) = refs {
+                    let id = tx.next_id("settings").await?;
+                    tx.execute(
+                        "INSERT INTO settings (id, key, value, updated_at) VALUES (?, ?, ?, ?)",
+                        params![id, key, value, now],
+                    )
+                    .await?;
+                }
+                let id = tx.next_id("agent_messages").await?;
+                let mut args = args;
+                args.insert(0, id.into());
+                tx.execute(
+                    "INSERT INTO agent_messages (id, request_id, agent_id, kind, text, requested_by, requested_at, claimed_by, claimed_at, done_at, error)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
+                    args,
+                )
+                .await
+            })
         .await
+        .map(drop)
+        .map_err(storage_err)
     }
 
     pub async fn claimable_agent_messages(

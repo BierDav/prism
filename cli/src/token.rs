@@ -5,7 +5,7 @@ use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// `^[a-z0-9][a-z0-9-]{0,62}$`, the machine (and device) name rule.
+/// `^[a-z0-9][a-z0-9-]{0,62}$`, the machine name rule.
 pub fn valid_machine_name(name: &str) -> bool {
     let b = name.as_bytes();
     !b.is_empty()
@@ -13,6 +13,17 @@ pub fn valid_machine_name(name: &str) -> bool {
         && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
         && b.iter()
             .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+/// A device name as the workers take it (`rocky_prism::is_valid_device_name`,
+/// which this mirrors): a DNS label, so no leading or trailing `-`.
+pub fn valid_device_name(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Go's `Secret`: NAME, read from the file NAME_FILE names when that is set
@@ -57,6 +68,21 @@ pub fn admin_token(key: &[u8]) -> Result<String, String> {
     ))
 }
 
+/// A device's upload token (`worker/src/auth.rs`, `verify_device_upload_token`):
+/// `device:<device>.<hex HMAC-SHA256>`.
+pub fn device_upload_token(key: &[u8], device: &str) -> Result<String, String> {
+    let mut mac = mac(key)?;
+    if !valid_device_name(device) {
+        return Err(format!("invalid device name {}", go_quote(device)));
+    }
+    mac.update(b"prism-device-upload-v1:");
+    mac.update(device.as_bytes());
+    Ok(format!(
+        "device:{device}.{}",
+        hex::encode(mac.finalize().into_bytes())
+    ))
+}
+
 /// Go's `%q` for the names `prism` quotes.
 pub fn go_quote(s: &str) -> String {
     serde_json::Value::String(s.to_string()).to_string()
@@ -97,6 +123,19 @@ mod tests {
             machine_token(KEY.as_bytes(), "David"),
             Err("invalid machine name \"David\"".into())
         );
+    }
+
+    #[test]
+    fn device_tokens_refuse_names_the_workers_refuse() {
+        let token = device_upload_token(KEY.as_bytes(), "david-pixel").unwrap();
+        assert!(token.starts_with("device:david-pixel."), "{token}");
+        // A machine name may end in `-`; a device name (a DNS label) may not.
+        assert!(valid_machine_name("pixel-"));
+        for bad in ["pixel-", "-pixel", "Pixel", "", &"a".repeat(64)] {
+            assert!(!valid_device_name(bad), "{bad:?}");
+            assert!(device_upload_token(KEY.as_bytes(), bad).is_err(), "{bad:?}");
+        }
+        assert!(valid_device_name("0pixel-7"));
     }
 
     #[test]

@@ -578,7 +578,8 @@ class Server private constructor() : Binder() {
             Protocol.PRISM_CAPTURE_TASK -> {
                 enforcePrism("captureTask")
                 val excludeClass = data.readString() ?: ""
-                val bitmap = Hidden.captureUnderlyingTask(excludeClass)
+                val excludePackages = data.createStringArray()?.map { it.lowercase() }?.toSet().orEmpty()
+                val bitmap = Hidden.captureUnderlyingTask(excludeClass, excludePackages)
                 reply?.writeNoException()
                 if (bitmap != null) {
                     // Recycled however writing it goes (the parcel can be too small and throw).

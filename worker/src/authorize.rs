@@ -1,5 +1,7 @@
 use crate::admin::error;
-use crate::auth::{verify_admin_token, verify_automation_token, verify_machine_token};
+use crate::auth::{
+    verify_admin_token, verify_automation_token, verify_device_upload_token, verify_machine_token,
+};
 use crate::http::{AppState, Replays, dedupe_replays};
 use crate::telemetry::PASSWORD_SECRET;
 use axum::{
@@ -29,6 +31,11 @@ pub(crate) enum SurfacePermission {
     MemoryWrite,
     ClusterAlerts,
     TelemetryWrite,
+    /// Staging an image for an agent's thread (`agent_attachments.rs`): a
+    /// machine's token (scoped to that machine's agents) or a per-device
+    /// upload token (`device:<name>.<sig>`). It attaches nothing by itself;
+    /// the returned worker-signed reference binds it to the agent.
+    DeviceUpload,
     EdgeConfig,
 }
 
@@ -42,11 +49,15 @@ pub(crate) struct AuthorizationContext<'a> {
 pub(crate) struct MachineIdentity(pub String);
 
 #[derive(Clone)]
+pub(crate) struct DeviceIdentity(pub String);
+
+#[derive(Clone)]
 pub(crate) struct TelemetryCredential(pub String);
 
 pub(crate) enum Grant {
     Allowed,
     Machine(MachineIdentity),
+    Device(DeviceIdentity),
     Telemetry(TelemetryCredential),
 }
 
@@ -199,6 +210,35 @@ pub(crate) fn authorize(
                 "unauthorized",
             ))
         }
+        Permission::DeviceUpload => {
+            let key = key.ok_or_else(|| {
+                error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Attachment uploads need PRISM_EVENT_KEY.",
+                    "unavailable",
+                )
+            })?;
+            if let Some(device) = bearer.and_then(|token| verify_device_upload_token(key, token)) {
+                // Only a configured device uploads: removing it from
+                // `devices` revokes its token (none passes while none is).
+                if !state.cfg.devices.contains_key(&device) {
+                    return Err(error(
+                        StatusCode::FORBIDDEN,
+                        format!("{device} is not a configured Prism device."),
+                        "forbidden",
+                    ));
+                }
+                return Ok(Grant::Device(DeviceIdentity(device)));
+            }
+            if let Some(name) = bearer.and_then(|token| verify_machine_token(key, token)) {
+                return Ok(Grant::Machine(MachineIdentity(name)));
+            }
+            Err(error(
+                StatusCode::UNAUTHORIZED,
+                "Uploading a picture needs a device upload token or the agent machine's token.",
+                "unauthorized",
+            ))
+        }
         Permission::EdgeConfig => {
             let denied = || {
                 error(
@@ -330,6 +370,9 @@ async fn enforce(
         Ok(Grant::Allowed) => {}
         Ok(Grant::Machine(machine)) => {
             request.extensions_mut().insert(machine);
+        }
+        Ok(Grant::Device(device)) => {
+            request.extensions_mut().insert(device);
         }
         Ok(Grant::Telemetry(credential)) => {
             request.extensions_mut().insert(credential);
@@ -463,11 +506,114 @@ mod tests {
             P::DevHost,
             P::ReleasePublisher,
             P::SettingsPublisher,
+            P::DeviceUpload,
             P::EdgeConfig,
         ] {
             assert!(
                 matches!(check(denied, &auto), Err(StatusCode::UNAUTHORIZED)),
                 "automation token must be rejected on {denied:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn device_upload_tokens_are_scoped_to_uploads_and_reject_telemetry_basic_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(
+            PrismClient::open_or_create(dir.path().display().to_string(), None)
+                .await
+                .unwrap(),
+        );
+        let key = b"prism-test-event-key-0123456789abcdef";
+        let phone = crate::auth::device_upload_token(key, "david-pixel").unwrap();
+        let unknown = crate::auth::device_upload_token(key, "stranger-phone").unwrap();
+        let cfg = crate::config::Config::parse(
+            &serde_json::json!({
+                "devices": {"david-pixel": {"key": "k"}},
+                "telemetry_url": "http://127.0.0.1:1/write",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let state = AppState::new(client.clone(), Some(key.to_vec()))
+            .with_secrets(Arc::new(|name| {
+                (name == PASSWORD_SECRET).then(|| "telemetry-secret".to_string())
+            }))
+            .with_config(Arc::new(cfg));
+        let unconfigured = AppState::new(client.clone(), None);
+        // No `devices` configured: no device token passes.
+        let no_devices = AppState::new(client, Some(key.to_vec()));
+
+        let check_header = |s: &AppState, permission, auth_header: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(auth) = auth_header {
+                headers.insert(header::AUTHORIZATION, auth.parse().unwrap());
+            }
+            authorize(
+                AuthorizationContext {
+                    state: s,
+                    headers: &headers,
+                    edge_token: Some("edge-secret"),
+                },
+                permission,
+            )
+            .map_err(|response| response.status())
+        };
+
+        use SurfacePermission as P;
+        // Device upload token is accepted for DeviceUpload and yields DeviceIdentity.
+        let bearer_phone = format!("Bearer {phone}");
+        let Ok(Grant::Device(DeviceIdentity(dev))) =
+            check_header(&state, P::DeviceUpload, Some(&bearer_phone))
+        else {
+            panic!("configured device upload token must grant DeviceIdentity");
+        };
+        assert_eq!(dev, "david-pixel");
+
+        // Unknown device rejected when cfg.devices is populated.
+        let bearer_unknown = format!("Bearer {unknown}");
+        assert!(matches!(
+            check_header(&state, P::DeviceUpload, Some(&bearer_unknown)),
+            Err(StatusCode::FORBIDDEN)
+        ));
+
+        // A worker without configured devices refuses every device token.
+        assert!(matches!(
+            check_header(&no_devices, P::DeviceUpload, Some(&bearer_phone)),
+            Err(StatusCode::FORBIDDEN)
+        ));
+
+        // Shared telemetry Basic auth must NEVER be accepted for DeviceUpload.
+        let telemetry_basic = format!("Basic {}", BASE64.encode(b"prism_phone:telemetry-secret"));
+        assert!(matches!(
+            check_header(&state, P::DeviceUpload, Some(&telemetry_basic)),
+            Err(StatusCode::UNAUTHORIZED)
+        ));
+
+        // Unconfigured worker (no PRISM_EVENT_KEY) answers 503.
+        assert!(matches!(
+            check_header(&unconfigured, P::DeviceUpload, Some(&bearer_phone)),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        ));
+
+        // Device upload token is rejected on every other permission.
+        for denied in [
+            P::Admin,
+            P::Machine,
+            P::DevHost,
+            P::ReleasePublisher,
+            P::SettingsPublisher,
+            P::MemoryRead,
+            P::MemoryWrite,
+            P::ProxyFetch,
+            P::EdgeConfig,
+        ] {
+            assert!(
+                matches!(
+                    check_header(&state, denied, Some(&bearer_phone)),
+                    Err(StatusCode::UNAUTHORIZED)
+                ),
+                "device upload token must be rejected on {denied:?}"
             );
         }
     }

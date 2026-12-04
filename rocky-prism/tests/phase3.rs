@@ -677,3 +677,145 @@ async fn thread_finishes_are_one_row_per_thread_and_pruned() {
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].thread_id, "t1");
 }
+
+#[tokio::test]
+async fn forgotten_message_attachments_are_pruned() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+        .await
+        .expect("open");
+    let att = rocky_prism::MessageAttachment {
+        id: "att-1".into(),
+        name: "screen.jpg".into(),
+        mime_type: "image/jpeg".into(),
+        size_bytes: 123,
+    };
+    let now = 1_800_000_000;
+    // Unrelated setting must stay untouched.
+    client
+        .set_setting("android.settings.david-pixel", "{}", now - 10_000)
+        .await
+        .unwrap();
+    // Stale unsent message (older than cutoff): its refs expire, the row stays a marker.
+    client
+        .request_agent_message_with(
+            "stale",
+            "t1",
+            "hi",
+            std::slice::from_ref(&att),
+            "david-pixel",
+            now - 5_000,
+        )
+        .await
+        .unwrap();
+    // Fresh unfinished message (newer than cutoff): kept.
+    client
+        .request_agent_message_with(
+            "fresh",
+            "t1",
+            "hi",
+            std::slice::from_ref(&att),
+            "david-pixel",
+            now - 10,
+        )
+        .await
+        .unwrap();
+    // Fresh finished message whose forget step was skipped (crash recovery): pruned.
+    client
+        .request_agent_message_with(
+            "finished",
+            "t1",
+            "hi",
+            std::slice::from_ref(&att),
+            "david-pixel",
+            now - 10,
+        )
+        .await
+        .unwrap();
+    assert!(
+        client
+            .claim_agent_message("finished", "w0", now - 5, 0)
+            .await
+            .unwrap()
+    );
+    client
+        .finish_agent_message("finished", "w0", now - 5, "")
+        .await
+        .unwrap();
+
+    let pruned = client
+        .prune_message_attachments(now - 1_000, now)
+        .await
+        .unwrap();
+    assert_eq!(pruned, 2);
+    assert!(
+        client
+            .agent_message_attachments_expired("stale")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !client
+            .agent_message_attachments_expired("fresh")
+            .await
+            .unwrap()
+    );
+    assert!(
+        client
+            .agent_message_attachments("stale")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        client
+            .agent_message_attachments("finished")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        client.agent_message_attachments("fresh").await.unwrap(),
+        vec![att]
+    );
+    assert_eq!(
+        client
+            .get_setting("android.settings.david-pixel")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("{}")
+    );
+    // Second prune is a no-op: the marker stays while its message is unsent.
+    assert_eq!(
+        client
+            .prune_message_attachments(now - 1_000, now)
+            .await
+            .unwrap(),
+        0
+    );
+    // Once it was sent, the marker goes.
+    assert!(
+        client
+            .claim_agent_message("stale", "w0", now, 0)
+            .await
+            .unwrap()
+    );
+    client
+        .finish_agent_message("stale", "w0", now, "")
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .prune_message_attachments(now - 1_000, now)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        !client
+            .agent_message_attachments_expired("stale")
+            .await
+            .unwrap()
+    );
+}

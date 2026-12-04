@@ -26,6 +26,8 @@ use tokio::sync::watch;
 pub const CLAIM_TIMEOUT_SECS: i64 = 5 * 60;
 /// How long finished requests and closed approvals and questions stay.
 const PHASE3_KEEP_SECS: i64 = 7 * 24 * 60 * 60;
+/// How long forgotten staged picture references stay in `settings` before pruning.
+const MESSAGE_ATTACHMENTS_KEEP_SECS: i64 = 24 * 60 * 60;
 const TICK: Duration = Duration::from_secs(2);
 const RECONCILE_EVERY: Duration = Duration::from_secs(60);
 const SCAN_EVERY: Duration = Duration::from_secs(30);
@@ -47,6 +49,8 @@ pub struct LeaderWork {
     pub http: reqwest::Client,
     pub now: Clock,
     pub usage: Option<Arc<crate::usage::UsageSource>>,
+    /// Signing key (`PRISM_EVENT_KEY`) used to verify staged attachment references.
+    pub event_key: Option<Vec<u8>>,
     /// When each request whose launch waits is tried again.
     retries: crate::launches::Retries,
     pub(crate) host: bool,
@@ -74,6 +78,7 @@ impl LeaderWork {
             worker,
             now: Arc::new(|| Utc::now().timestamp()),
             usage: None,
+            event_key: None,
             retries: Default::default(),
             host: false,
             last_mark_write: std::sync::Mutex::new(None),
@@ -162,6 +167,7 @@ impl LeaderWork {
             &self.worker,
             (self.now)(),
             CLAIM_TIMEOUT_SECS,
+            self.event_key.as_deref(),
         )
         .await?;
         self.deliver_release_pushes()
@@ -834,6 +840,12 @@ pub(crate) async fn prune_scans(client: &PrismClient, now: i64) {
     }
     if let Err(err) = client.prune_launches(now - PHASE3_KEEP_SECS).await {
         eprintln!("prism-worker: pruning launch records failed: {err}");
+    }
+    if let Err(err) = client
+        .prune_message_attachments(now - MESSAGE_ATTACHMENTS_KEEP_SECS, now)
+        .await
+    {
+        eprintln!("prism-worker: pruning picture references failed: {err}");
     }
 }
 

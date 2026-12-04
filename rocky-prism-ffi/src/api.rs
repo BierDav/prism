@@ -78,6 +78,11 @@ const CONVERSATION_LIMIT: usize = 500;
 const CLUSTER_TARGET: &str = "cluster";
 const AGENT_TASKS: [&str; 5] = ["alert", "fix", "deploy", "retire", "do"];
 const MAX_TEXT_CHARS: usize = 10_000;
+/// The most images one follow-up refers to (uploaded ahead to its T3).
+const MAX_MESSAGE_ATTACHMENTS: usize = 4;
+const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024;
+/// The images T3 takes as attachments.
+const ATTACHMENT_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/webp", "image/gif"];
 const MAX_REQUEST_ID_BYTES: usize = 200;
 const POLL: Duration = Duration::from_millis(200);
 /// How long a health check's answer holds: reachable, and unreachable.
@@ -314,6 +319,67 @@ fn str_field(body: &Value, key: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string()
+}
+
+/// A follow-up's `attachments`: the images the workers already uploaded to
+/// the thread's T3 (`POST /v1/agents/{id}/attachments`), as
+/// `[{id, name, mimeType, sizeBytes}]`, at most [`MAX_MESSAGE_ATTACHMENTS`].
+/// Only these references are stored (in `settings`), never the images.
+fn message_attachments(body: &Value) -> Result<Vec<rocky_prism::MessageAttachment>, ApiError> {
+    let Some(items) = body.get("attachments").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = items.as_array() else {
+        return Err(ApiError::invalid("Attachments must be a list."));
+    };
+    if items.len() > MAX_MESSAGE_ATTACHMENTS {
+        return Err(ApiError::invalid(format!(
+            "Send at most {MAX_MESSAGE_ATTACHMENTS} pictures with a message."
+        )));
+    }
+    items
+        .iter()
+        .map(|item| {
+            let id = str_field(item, "id");
+            if id.trim().is_empty()
+                || id.len() > 256
+                || !id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_:.".contains(c))
+            {
+                return Err(ApiError::invalid("A picture has no valid attachment ID."));
+            }
+            let mime = str_field(item, "mimeType");
+            if !ATTACHMENT_TYPES.contains(&mime.as_str()) {
+                return Err(ApiError::invalid(
+                    "Only JPEG, PNG, WebP or GIF pictures can be sent to an agent.",
+                ));
+            }
+            let size = item.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0);
+            if !(1..=MAX_ATTACHMENT_BYTES).contains(&size) {
+                return Err(ApiError::invalid("A picture is empty or larger than 1 MB."));
+            }
+            let raw_name = str_field(item, "name");
+            let name: String = raw_name
+                .chars()
+                .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+                .take(100)
+                .collect();
+            if matches!(raw_name.trim(), "." | "..") || matches!(name.trim(), "." | "..") {
+                return Err(ApiError::invalid("A picture has an invalid file name."));
+            }
+            Ok(rocky_prism::MessageAttachment {
+                id,
+                name: if name.trim().is_empty() {
+                    "image".into()
+                } else {
+                    name
+                },
+                mime_type: mime,
+                size_bytes: size,
+            })
+        })
+        .collect()
 }
 
 fn parse(json: &str) -> Value {
@@ -1064,11 +1130,19 @@ impl Api {
                 "Please keep the message under 10,000 characters.",
             ));
         }
+        let attachments = message_attachments(body)?;
         let request_id = self.request_id(body, &format!("message:{id}:{text}"))?;
         let c = &self.client;
         probe_host_for(c, agent_machine(&agent)).await;
         retrying(|| {
-            c.request_agent_message(&request_id, id, text.trim(), &self.device, now_unix())
+            c.request_agent_message_with(
+                &request_id,
+                id,
+                text.trim(),
+                &attachments,
+                &self.device,
+                now_unix(),
+            )
         })
         .await?;
         let unreachable = self
@@ -2391,6 +2465,55 @@ mod tests {
         assert_eq!(query(&q, "state"), Some("recent"));
         assert_eq!(query(&q, "x"), Some("a b"));
         assert_eq!(decode("100%"), "100%");
+    }
+
+    #[test]
+    fn a_follow_ups_pictures_are_checked() {
+        let one = |id: &str, name: &str, mime: &str, size: u64| json!({"id": id, "name": name, "mimeType": mime, "sizeBytes": size});
+        assert!(
+            message_attachments(&json!({"text": "hi"}))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            message_attachments(&json!({"attachments": null}))
+                .unwrap()
+                .is_empty()
+        );
+        let got = message_attachments(
+            &json!({"attachments": [one("pending-1", "a/b\nscreen.jpg", "image/jpeg", 10)]}),
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![rocky_prism::MessageAttachment {
+                id: "pending-1".into(),
+                name: "abscreen.jpg".into(),
+                mime_type: "image/jpeg".into(),
+                size_bytes: 10,
+            }]
+        );
+        assert_eq!(
+            message_attachments(&json!({"attachments": [one("p", "", "image/png", 1)]})).unwrap()
+                [0]
+            .name,
+            "image"
+        );
+        for bad in [
+            json!({"attachments": "x"}),
+            json!({"attachments": [one("", "x.jpg", "image/jpeg", 1)]}),
+            json!({"attachments": [one("a b", "x.jpg", "image/jpeg", 1)]}),
+            json!({"attachments": [one("p", "x.pdf", "application/pdf", 1)]}),
+            json!({"attachments": [one("p", "x.jpg", "image/jpeg", 0)]}),
+            json!({"attachments": [one("p", "x.jpg", "image/jpeg", MAX_ATTACHMENT_BYTES + 1)]}),
+            json!({"attachments": [one("p", ".", "image/jpeg", 1)]}),
+            json!({"attachments": [one("p", "..", "image/jpeg", 1)]}),
+            json!({"attachments": [one("p", "../", "image/jpeg", 1)]}),
+            json!({"attachments": [one("p", " . ", "image/jpeg", 1)]}),
+            json!({"attachments": vec![one("p", "x.jpg", "image/jpeg", 1); MAX_MESSAGE_ATTACHMENTS + 1]}),
+        ] {
+            assert_eq!(message_attachments(&bad).unwrap_err().status, 400, "{bad}");
+        }
     }
 
     #[test]

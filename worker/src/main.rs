@@ -207,6 +207,7 @@ fn start_leader(
         Arc::clone(&state.secrets),
     );
     work.usage = state.usage.clone();
+    work.event_key = state.event_key.clone();
     let lease_cfg = lease::LeaseConfig::from_env(&state.node);
     Ok(leader::Leader::start_lease(work, lease_cfg)?)
 }
