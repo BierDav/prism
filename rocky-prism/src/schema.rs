@@ -15,14 +15,12 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// and `micro_app_spaces` for registrations and wake requests. Version 12
 /// added `running_threads`, the top-level T3 threads running on every host,
 /// and `project_icons`, their projects' favicons
-/// (rocky-prism/src/running_threads.rs). Version 13 added `space_threads`,
-/// which T3 thread belongs to which Space. Version 14 adds
-/// `agent_messages.attachments`, the pictures a follow-up carries (the
-/// phone's screen when the owner sent it). All are
+/// (rocky-prism/src/running_threads.rs). Version 13 adds `space_threads`,
+/// which T3 thread belongs to which Space. All are
 /// additive changes, which the first issuer opening with them publishes as a
 /// `continue` seal and every other replica follows (docs/worker.md,
 /// "Schema changes").
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 13;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
@@ -395,8 +393,6 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
         .table(
             // Device request to send a follow-up message to an agent, or to stop it.
             // `kind` is `message` (send `text`) or `stop` (interrupt the run).
-            // `attachments`: a message's images, a JSON array of
-            // `{name, mimeType, data}` with `data` base64 ("" for none).
             Table::replayed("agent_messages")
                 .column(Column::new("request_id", Affinity::Text).required())
                 .column(Column::new("agent_id", Affinity::Text).required())
@@ -411,12 +407,7 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 .column(Column::new("claimed_by", Affinity::Text))
                 .column(Column::new("claimed_at", Affinity::Integer))
                 .column(Column::new("done_at", Affinity::Integer))
-                .column(Column::new("error", Affinity::Text).required().default(""))
-                .column(
-                    Column::new("attachments", Affinity::Text)
-                        .required()
-                        .default(""),
-                ),
+                .column(Column::new("error", Affinity::Text).required().default("")),
         )
         .table(
             // Latest activity items of an agent, refreshed by the leader.

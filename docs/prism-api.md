@@ -325,14 +325,30 @@ the agent runs. A T3 that does not answer gives `503`.
 `POST /v1/agents/{id}/messages` with `{"text": "…", "requestId": "…"}` sends
 the owner's message into the agent's thread: it starts a new turn when the
 agent is idle, or steers the running one. `text` is required, at most 10,000
-characters. `attachments`, optional, are up to 4 pictures sent with it,
-`[{"name", "mimeType", "data"}]`, `data` base64 of a JPEG, PNG, WebP or GIF
-of at most 1 MB, 2 MB together: the worker uploads them to the thread's T3 and sends them
-with the text as one message (`t3_thread_send_attachments`). A thread reached
-through another T3's link, or an upload T3 refuses, gets the text alone with
-a note that the pictures are missing. It answers `200 {"agent": Agent}` with the agent `running`; the
+characters. `attachments`, optional, are up to 4 images sent with it, as
+`[{"id", "name", "mimeType", "sizeBytes"}]`: each is staged on the thread's
+T3 first through the workers' `POST /v1/agents/{id}/attachments` (below).
+Rocky stores the references in `settings` until the message is processed.
+The worker sends them with the text as one message
+(`t3_thread_send_attachments`). If the thread is linked through another T3
+or T3 refuses the attachments, it gets the text with a note that the
+pictures are missing. It answers `200 {"agent": Agent}` with the agent `running`; the
 server follows the turn and pushes `agent.finished` when it ends, as for the
 first. A T3 that does not answer gives `503` and nothing is sent.
+
+### Stage a picture for a follow-up (workers)
+
+`POST /v1/agents/{id}/attachments?name=<file name>` on the workers (not the
+replica), with the image itself as the body (`Content-Type` `image/jpeg`,
+`image/png`, `image/webp` or `image/gif`, at most 1 MB), uploads it to the
+T3 the agent's thread runs on (`t3_attachment_prepare_upload`) and answers
+`201 {"attachment": {"id", "name", "mimeType", "sizeBytes"}}`, the
+reference a follow-up's `attachments` carries. It attaches nothing by
+itself. It takes a machine token, or the phone's worker login (Basic
+`telemetry_user` and the telemetry password, the only worker credential the
+phone holds). `Idempotency-Key` replays the original response on the same
+worker for up to ten minutes. The worker returns `409 linked` if the thread
+runs through another T3's link and `503` if T3 can't stage the picture.
 
 ### Stop it
 

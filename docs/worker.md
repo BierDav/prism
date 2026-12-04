@@ -105,12 +105,9 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   device requests to start a new agent. When `machine` or `project_id` is empty
   and `text_generation` is configured, the leader picks them automatically
   (magic picks).
-- `agent_messages(request_id, agent_id, kind, text, attachments, requested_by, requested_at, claimed_by, claimed_at, done_at, error)`:
+- `agent_messages(request_id, agent_id, kind, text, requested_by, requested_at, claimed_by, claimed_at, done_at, error)`:
   `kind` `message` (the default): a follow-up sent into an existing agent
-  thread via `t3_thread_send`, or, with `attachments` (schema 14: a JSON
-  array of `{name, mimeType, data}`, base64 images), uploaded to the
-  thread's T3 (`t3_attachment_prepare_upload`) and sent with the text via
-  `t3_thread_send_attachments`; `kind` `stop`: the agent's run is stopped with
+  thread via `t3_thread_send`; `kind` `stop`: the agent's run is stopped with
   `t3_thread_interrupt` (`stop: true`), as Go's `StopAgent` did. An agent
   that is not `active` is left alone.
 - `presence(device, present, reason, last_input_at, changed_at, updated_at)`:
@@ -685,7 +682,12 @@ sums their token counts, reports the longer call's duration, and stores the
 results by branch. `total_ms` covers routing and local execution up to the
 handoff to T3 or the local response.
 
-Provision the table in ClickHouse before sending decisions.
+Provision the table in ClickHouse before sending decisions. The worker never
+creates it: the cluster's ClickHouse schema is `selfhosted-platform`'s
+`manifests/cliproxy-analytics/schema.sql` (Argo CD app `cliproxy-analytics`),
+which must carry this table as it carries `observability.placement_decisions`.
+Until it does, ClickHouse rejects the writes with `UNKNOWN_TABLE` and the
+worker logs the failed insert's HTTP status.
 
 ```sql
 CREATE TABLE IF NOT EXISTS observability.prism_assistant_routes (
@@ -806,6 +808,12 @@ The worker keeps the paths that outside callers use:
 - `POST /v1/telemetry/assistant-routes` records Android Assistant decisions
   in ClickHouse using the phone's telemetry credential. See
   [Assistant routing decisions](#assistant-routing-decisions).
+- `POST /v1/agents/{id}/attachments` stages an image the phone sends with a
+  follow-up on the agent's T3 and answers its attachment ID; the follow-up
+  (`agent_messages`) refers to it through a `settings` row
+  (`agent.message.attachments.<request_id>`), never the image, and the
+  worker sending it hands it to `t3_thread_send_attachments`. A machine token
+  or the phone's telemetry login. See `docs/prism-api.md`.
 - `POST /v1/publications`, `PUT|DELETE /v1/publications/{id}`: `prism
   publish` creates, renews and ends a publication (machine token, "Publications")
 - `GET|POST /v1/contacts`, `GET|PATCH|DELETE /v1/contacts/{id}`: `prism
