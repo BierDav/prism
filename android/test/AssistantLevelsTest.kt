@@ -531,6 +531,8 @@ class AssistantLevelsTest {
                     "L1:read this error",
                     "koog:read this error",
                     "startThread:r1",
+                    // The photo follows the new thread's launch.
+                    "pictures:agent-r1:r1:1",
                     "thread:agent-r1:turn off the lights",
                 ),
                 h.onMain { h.log.toList() },
