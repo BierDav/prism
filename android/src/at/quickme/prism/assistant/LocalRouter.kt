@@ -1,9 +1,9 @@
-// Fast local assistant router: orchestrates Jev (jev-1.14.0) 2-stage
-// classification and deterministic local action execution (LocalActionExecutor).
+// Fast local assistant router: orchestrates the 2-stage System One
+// classification (JevClient) and deterministic local action execution
+// (LocalActionExecutor).
 //
-// - If `typesafe_api_key` is blank, falls back without calling Jev.
-// - Supports executing 1 or multiple local capabilities in parallel when
-//   `needs_agent <= 0.3` and capability probabilities `> 0.7`.
+// - The router picks one local action, `multi` (several, each run when its
+//   probability is `> 0.7`), `agent` (a T3 thread) or `other` (Koog).
 
 package at.quickme.prism.assistant
 

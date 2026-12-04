@@ -30,7 +30,7 @@ object Settings {
         "relay_url", "relay_token", "t3_url", "prism_url", "rocky_provisioning", "rocky_peers", "device_name",
         "telemetry_url", "telemetry_user", "telemetry_password", "netbird_setup_key", "netbird_management_url",
         "background_restricted", "background_charging_only", "activity_recognition_denied", "background_exempt", "hotspot_key",
-        "assistant_url", "assistant_api_key", "assistant_model", "typesafe_api_key", "dictation_model", "dictation_language",
+        "assistant_url", "assistant_api_key", "assistant_model", "dictation_model", "dictation_language",
         "call_mac", "watch_name",
     )
 
@@ -204,10 +204,6 @@ object Settings {
     /** Exa's API key for the assistant's web search (assistant/WebTools.kt); unset, Exa's free tier, which is rate limited. */
     @JvmStatic
     fun exaApiKey(c: Context): String = get(c, "exa_api_key")
-
-    /** Typesafe AI Jev API key for the fast local assistant router (assistant/JevClient.kt); optional. */
-    @JvmStatic
-    fun typesafeApiKey(c: Context): String = get(c, "typesafe_api_key")
 
     /**
      * The assistant's model on the gateway when no Assistant profile picks
