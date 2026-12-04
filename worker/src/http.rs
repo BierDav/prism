@@ -294,6 +294,23 @@ pub fn api_routes(state: AppState) -> Router {
                 .delete(crate::memories::delete_memory),
         )
         .route(
+            "/v1/threads/{id}/status",
+            Permission::DevHost,
+            get(crate::agent_status::get_status)
+                .put(crate::agent_status::put_status)
+                .delete(crate::agent_status::delete_status),
+        )
+        .route(
+            "/v1/outbound-messages",
+            Permission::DevHost,
+            post(crate::agent_status::post_message),
+        )
+        .route(
+            "/v1/outbound-messages/{id}",
+            Permission::DevHost,
+            get(crate::agent_status::get_message),
+        )
+        .route(
             "/v1/automations",
             Permission::DevHost,
             get(crate::automations::list_automations).put(crate::automations::upsert_automation),

@@ -6,12 +6,19 @@ import { resolveConfig, type ConfigSources } from "./config.ts";
 import { PrismError, errorFromResponse } from "./errors.ts";
 import { getLocalDoc, searchLocalDocs } from "./docs/registry.ts";
 import type {
+  AgentStatus,
   DeleteMemoryOptions,
   DocEntry,
   DocHit,
   MemoryEntry,
+  OutboundMessage,
   SaveMemoryInput,
   SearchOptions,
+  SendMessageInput,
+  StatusOptions,
+  StatusSummary,
+  StatusSurface,
+  WaitOptions,
 } from "./types.ts";
 
 export interface PrismClientOptions {
@@ -21,6 +28,8 @@ export interface PrismClientOptions {
   token?: string;
   /** Per-request timeout in milliseconds (default 30 000). */
   timeoutMs?: number;
+  /** The T3 thread this script runs for; defaults to `PRISM_THREAD_ID`, then `T3CODE_THREAD_ID`. */
+  threadId?: string;
   /** The fetch implementation (tests pass their own). */
   fetch?: typeof fetch;
   /** Where configuration comes from (tests pass their own). */
@@ -66,6 +75,12 @@ export class PrismClient {
   readonly docs: DocsApi;
   /** Shared cross-agent memory. */
   readonly memory: MemoryApi;
+  /** This thread's status, which the owner sees on their phone. */
+  readonly status: StatusApi;
+  /** Messages sent as the owner, once they approve. */
+  readonly messages: MessagesApi;
+  /** The T3 thread this client speaks for, if known (`PRISM_THREAD_ID`, then `T3CODE_THREAD_ID`). */
+  readonly threadId: string | undefined;
 
   constructor(options: PrismClientOptions = {}) {
     const config = resolveConfig(options, options.sources);
@@ -73,8 +88,24 @@ export class PrismClient {
     this.#token = config.token;
     this.#timeoutMs = options.timeoutMs ?? 30_000;
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
+    const env = options.sources?.env ?? process.env;
+    this.threadId = [options.threadId, env.PRISM_THREAD_ID, env.T3CODE_THREAD_ID].map((v) => v?.trim()).find((v) => v) || undefined;
     this.docs = new DocsApi(this);
     this.memory = new MemoryApi(this);
+    this.status = new StatusApi(this);
+    this.messages = new MessagesApi(this);
+  }
+
+  /** @internal The thread a call is about: the one it names, else this client's. */
+  thread(explicit: string | undefined, what: string): string {
+    const id = explicit?.trim() || this.threadId;
+    if (!id) {
+      throw new PrismError(
+        `${what} needs the T3 thread: T3 sets T3CODE_THREAD_ID in its agents' shells; elsewhere set PRISM_THREAD_ID or pass { threadId }`,
+        "config",
+      );
+    }
+    return id;
   }
 
   /** @internal Sends one request to Prism and returns its raw answer, throwing on network errors. */
@@ -277,5 +308,197 @@ export class MemoryApi {
     requireText(key, "key");
     const qs = options?.expectedVersion !== undefined ? `?${new URLSearchParams({ expectedVersion: String(options.expectedVersion) }).toString()}` : "";
     await this.#client.call<void>("DELETE", `/v1/memories/${seg(key)}${qs}`);
+  }
+}
+
+/** Prism's A2UI catalog, the only one a status surface may use. */
+export const PRISM_CATALOG_ID = "https://prism.quickme.at/a2ui/catalog/v1";
+
+/**
+ * A status surface from a few fields: a title, an optional detail, progress
+ * bar, metric tiles and checklist, in that order. `prism.status.set` calls it
+ * for a `StatusSummary`.
+ */
+export function statusSurface(summary: StatusSummary, surfaceId = "status"): StatusSurface {
+  requireText(summary?.title, "title");
+  const components: StatusSurface["components"] = [];
+  const children: string[] = [];
+  const add = (c: StatusSurface["components"][number]) => {
+    components.push(c);
+    children.push(c.id);
+  };
+  add({ id: "title", component: "Text", text: summary.title, variant: "h3" });
+  if (summary.detail) add({ id: "detail", component: "Text", text: summary.detail });
+  if (summary.progress !== undefined) {
+    const value = Math.min(1, Math.max(0, Number(summary.progress)));
+    add({ id: "progress", component: "Progress", value, ...(summary.progressLabel ? { label: summary.progressLabel } : {}) });
+  }
+  if (summary.metrics?.length) {
+    const tiles = summary.metrics.map((m, i) => {
+      const tile: StatusSurface["components"][number] = { id: `metric${i}`, component: "Metric", label: m.label, value: m.value };
+      if (m.unit !== undefined) tile.unit = m.unit;
+      if (m.caption !== undefined) tile.caption = m.caption;
+      if (m.tone !== undefined) tile.tone = m.tone;
+      return tile;
+    });
+    add({ id: "metrics", component: "Row", children: tiles.map((t) => t.id) });
+    components.push(...tiles);
+  }
+  if (summary.steps?.length) {
+    add({ id: "steps", component: "Checklist", items: summary.steps.map((s) => ({ label: s.label, state: s.state })) });
+  }
+  return {
+    surfaceId,
+    catalogId: PRISM_CATALOG_ID,
+    components: [{ id: "root", component: "Column", children }, ...components],
+    dataModel: {},
+  };
+}
+
+export class StatusApi {
+  readonly #client: PrismClient;
+  constructor(client: PrismClient) {
+    this.#client = client;
+  }
+
+  /**
+   * Publishes this thread's current status, which the owner sees on their
+   * phone with the thread's activity. Pass a `StatusSummary` (title, detail,
+   * progress, metrics, steps) or a full A2UI v1.0 `StatusSurface` in Prism's
+   * catalog. Choose the layout that fits the task; call it again whenever
+   * the task or its progress changes (after the owner steers you, too). It
+   * replaces the previous status. Prism checks the surface: display-only
+   * components (Text, Image, Icon, Row, Column, List, Card, Tabs, Divider,
+   * Progress, Metric, Checklist), no actions, at most 100 components and
+   * 16 KiB; a refusal throws `invalid` with every problem in its message.
+   *
+   * @topic status.set
+   * @example
+   * await prism.status.set({
+   *   title: "Fixing the flaky upload test",
+   *   progress: 0.4,
+   *   progressLabel: "2 of 5 steps",
+   *   metrics: [{ label: "Tests", value: "412/415", tone: "warning" }],
+   *   steps: [
+   *     { label: "Reproduce", state: "done" },
+   *     { label: "Find the race", state: "active" },
+   *     { label: "Fix and verify", state: "pending" },
+   *   ],
+   * });
+   * @example
+   * await prism.status.set({
+   *   surfaceId: "status",
+   *   components: [
+   *     { id: "root", component: "Column", children: ["head", "bar"] },
+   *     { id: "head", component: "Text", text: { "@path": "/headline" }, variant: "h3" },
+   *     { id: "bar", component: "Progress", value: 0.8, label: "Deploying" },
+   *   ],
+   *   dataModel: { headline: "Rolling out v2.3" },
+   * });
+   */
+  async set(status: StatusSurface | StatusSummary, options: StatusOptions = {}): Promise<AgentStatus> {
+    const thread = this.#client.thread(options.threadId, "status.set");
+    if (!status || typeof status !== "object") throw new PrismError("status must be an object", "invalid");
+    const surface = "components" in status ? status : statusSurface(status as StatusSummary);
+    const answer = await this.#client.call<{ status: AgentStatus }>("PUT", `/v1/threads/${seg(thread)}/status`, { surface });
+    return answer.status;
+  }
+
+  /**
+   * Reads the status this thread (or `threadId`) published last, or null
+   * when it has none.
+   *
+   * @topic status.get
+   */
+  async get(options: StatusOptions = {}): Promise<AgentStatus | null> {
+    const thread = this.#client.thread(options.threadId, "status.get");
+    try {
+      const answer = await this.#client.call<{ status: AgentStatus }>("GET", `/v1/threads/${seg(thread)}/status`);
+      return answer.status;
+    } catch (err) {
+      if (err instanceof PrismError && err.code === "not_found") return null;
+      throw err;
+    }
+  }
+
+  /**
+   * Removes this thread's status, for instance when its work is done and a
+   * final summary says it all. Clearing a thread without a status is fine.
+   *
+   * @topic status.clear
+   * @example
+   * await prism.status.clear();
+   */
+  async clear(options: StatusOptions = {}): Promise<void> {
+    const thread = this.#client.thread(options.threadId, "status.clear");
+    await this.#client.call<void>("DELETE", `/v1/threads/${seg(thread)}/status`);
+  }
+}
+
+const FINISHED = new Set(["sent", "failed", "declined", "expired"]);
+
+export class MessagesApi {
+  readonly #client: PrismClient;
+  constructor(client: PrismClient) {
+    this.#client = client;
+  }
+
+  /**
+   * Asks to send a message as the owner, over Matrix. It is an outward
+   * action, so it never goes out unasked: the owner's phone shows an
+   * approval with the recipient and the exact text, and only their signed
+   * approval releases it. Then the phone sends it with the owner's own
+   * Matrix session, finding the recipient as the phone's assistant does (a
+   * room's or contact's name, or a room ID). Returns at once with state
+   * `awaiting_approval`; follow it with `prism.messages.wait(id)` or
+   * `prism.messages.get(id)`. The owner has 24 hours to answer.
+   *
+   * @topic messages.send
+   * @example
+   * const msg = await prism.messages.send({ to: "Papa", text: "Landing at 18:40" });
+   * const done = await prism.messages.wait(msg.id);
+   * if (done.state !== "sent") console.log(`Not sent: ${done.state} ${done.error ?? ""}`);
+   */
+  async send(input: SendMessageInput): Promise<OutboundMessage> {
+    const body = {
+      to: requireText(input?.to, "to"),
+      text: requireText(input?.text, "text"),
+      network: input.network ?? "matrix",
+      requestId: input.requestId ?? crypto.randomUUID(),
+      ...((input.threadId ?? this.#client.threadId) ? { threadId: input.threadId ?? this.#client.threadId } : {}),
+    };
+    const answer = await this.#client.call<{ message: OutboundMessage }>("POST", "/v1/outbound-messages", body);
+    return answer.message;
+  }
+
+  /**
+   * Reads how far a message got: waiting for the owner, declined, expired,
+   * approved, sending, sent (with its room and event) or failed (with why).
+   *
+   * @topic messages.get
+   */
+  async get(id: string): Promise<OutboundMessage> {
+    requireText(id, "id");
+    const answer = await this.#client.call<{ message: OutboundMessage }>("GET", `/v1/outbound-messages/${seg(id)}`);
+    return answer.message;
+  }
+
+  /**
+   * Waits until a message is sent, failed, declined or expired, and returns
+   * it; after `timeoutMs` (10 minutes by default) it returns the message as
+   * it is then. The owner may take longer to answer: check `state`.
+   *
+   * @topic messages.wait
+   * @example
+   * const msg = await prism.messages.wait(id, { timeoutMs: 120_000 });
+   */
+  async wait(id: string, options: WaitOptions = {}): Promise<OutboundMessage> {
+    const deadline = Date.now() + (options.timeoutMs ?? 600_000);
+    const interval = Math.max(10, options.intervalMs ?? 5_000);
+    for (;;) {
+      const message = await this.get(id);
+      if (FINISHED.has(message.state) || Date.now() + interval > deadline) return message;
+      await new Promise((resolve) => setTimeout(resolve, interval));
+    }
   }
 }

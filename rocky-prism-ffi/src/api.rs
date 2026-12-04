@@ -411,6 +411,14 @@ async fn workers_reachable(url: &str) -> bool {
 }
 
 impl Api {
+    /// This device's name, which a claim or an outcome is recorded under.
+    fn sender(&self) -> Result<String, ApiError> {
+        if self.device.trim().is_empty() {
+            return Err(ApiError::invalid("This device has no name."));
+        }
+        Ok(self.device.clone())
+    }
+
     async fn route(&self, request: &ApiRequest) -> Result<Reply, ApiError> {
         let (segments, q) = split(&request.path);
         let body = match request.body.as_deref().map(str::trim) {
@@ -576,6 +584,35 @@ impl Api {
                 let (c, id) = (&self.client, request_id.to_string());
                 retrying(|| c.finish_call_request(&id, now_unix(), err.as_deref())).await?;
                 ok(json!({"ok": true}))
+            }
+            // Messages agents asked to send as the owner, which the owner
+            // approved: the phone sends them with its Matrix session
+            // (worker/src/agent_status.rs, android's OutboundMessages.kt).
+            ("GET", ["v1", "outbound-messages", "deliverable"]) => {
+                let now = now_unix();
+                let rows = self.client.deliverable_outbound_messages(now).await?;
+                ok(
+                    json!({"messages": rows.iter().map(|m| prism_worker::agent_status::message_json(m, now)).collect::<Vec<_>>()}),
+                )
+            }
+            ("POST", ["v1", "outbound-messages", id, "claim"]) => {
+                let (c, id, device) = (&self.client, id.to_string(), self.sender()?);
+                let row = retrying(|| c.claim_outbound_message(&id, &device, now_unix())).await?;
+                ok(json!({"message": prism_worker::agent_status::message_json(&row, now_unix())}))
+            }
+            ("POST", ["v1", "outbound-messages", id, "done"]) => {
+                let error = str_field(&body, "error").trim().to_string();
+                let outcome = if error.is_empty() {
+                    Ok((str_field(&body, "room"), str_field(&body, "eventId")))
+                } else {
+                    Err(error)
+                };
+                let (c, id, device) = (&self.client, id.to_string(), self.sender()?);
+                let row = retrying(|| {
+                    c.finish_outbound_message(&id, &device, outcome.clone(), now_unix())
+                })
+                .await?;
+                ok(json!({"message": prism_worker::agent_status::message_json(&row, now_unix())}))
             }
             ("GET", ["v1", "publications"]) => self.publications().await,
             ("POST", ["v1", "publications", id, "stop"]) => {
@@ -941,7 +978,19 @@ impl Api {
             None => (String::new(), json!([])),
         };
         let items = if items.is_array() { items } else { json!([]) };
-        ok(json!({"agent": self.agent_view(&agent), "status": status, "items": items}))
+        let mut out = json!({"agent": self.agent_view(&agent), "status": status, "items": items});
+        // The thread's own status, an A2UI surface it published with the
+        // Prism SDK (worker/src/agent_status.rs validated it).
+        if let Some(surface) = self
+            .client
+            .get_agent_status(id)
+            .await?
+            .map(|s| parse(&s.surface_json))
+            .filter(Value::is_object)
+        {
+            out["statusSurface"] = surface;
+        }
+        ok(out)
     }
 
     async fn start_agent(&self, body: &Value) -> Result<Reply, ApiError> {

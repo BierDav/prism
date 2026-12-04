@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { generate, OUTPUT } from "../scripts/gen-docs.ts";
-import { DocsApi, MemoryApi, PrismError } from "../src/index.ts";
+import { DocsApi, MemoryApi, MessagesApi, PrismError, StatusApi } from "../src/index.ts";
 import { LOCAL_DOCS } from "../src/docs/registry.ts";
 import { json, mockClient } from "./helpers.ts";
 
@@ -21,9 +21,11 @@ describe("generated docs", () => {
     const expected = [
       ...methods(DocsApi.prototype).map((m) => `docs.${m}`),
       ...methods(MemoryApi.prototype).map((m) => `memory.${m}`),
+      ...methods(StatusApi.prototype).map((m) => `status.${m}`),
+      ...methods(MessagesApi.prototype).map((m) => `messages.${m}`),
       "fetch",
     ];
-    expect(expected).toHaveLength(7);
+    expect(expected).toHaveLength(13);
     for (const topic of expected) expect(topics.has(topic)).toBe(true);
   });
 
