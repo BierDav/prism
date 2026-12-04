@@ -223,6 +223,38 @@ object Matrix {
     fun localpart(userId: String): String = userId.removePrefix("@").substringBefore(':')
 
     /**
+     * The one room a message the owner approves goes to (the Prism SDK's
+     * `messages.send`): stricter than [find], which the assistant uses with
+     * the owner in the conversation. Only [joined] rooms count. A room ID
+     * must be one of them. Otherwise, in order, the query must match exactly
+     * one room by its exact name, one room by part of its name, or one of
+     * [chats], the contact's own chats. Two or more candidates at the first
+     * step that matches are an error naming them. The phone never guesses
+     * between them.
+     */
+    fun recipient(joined: List<Room>, query: String, chats: List<Room> = emptyList()): Room {
+        val q = query.trim()
+        require(q.isNotEmpty()) { "No recipient given." }
+        if (q.startsWith("!") && ':' in q) {
+            return requireNotNull(joined.firstOrNull { it.id == q }) { "The owner's Matrix account is not in room $q." }
+        }
+        fun one(found: List<Room>): Room? = when (found.size) {
+            0 -> null
+            1 -> found.single()
+            else -> throw IllegalArgumentException(
+                "\"$q\" matches several Matrix rooms: " +
+                    found.take(6).joinToString(", ") { "${it.name} (${it.id})" } + ". Name one exactly or use its room ID.",
+            )
+        }
+        val lower = q.lowercase()
+        one(joined.filter { it.name.lowercase() == lower })?.let { return it }
+        one(find(joined, q))?.let { return it }
+        val ids = joined.map { it.id }.toSet()
+        one(chats.filter { it.id in ids }.distinctBy { it.id })?.let { return it }
+        throw IllegalArgumentException("No Matrix room or contact matches \"$q\".")
+    }
+
+    /**
      * The rooms that best match [query]: an exact room ID or name first, then
      * names that contain it, then names that contain all its words.
      */

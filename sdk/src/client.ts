@@ -37,6 +37,8 @@ export interface PrismClientOptions {
 }
 
 const seg = (value: string) => encodeURIComponent(value);
+/** The longest `retryAfter` (seconds) `status.set` waits out before trying once more. */
+const STATUS_RETRY_MAX_SECS = 10;
 
 function requireText(value: unknown, what: string): string {
   if (typeof value !== "string" || !value.trim()) {
@@ -371,6 +373,8 @@ export class StatusApi {
    * components (Text, Image, Icon, Row, Column, List, Card, Tabs, Divider,
    * Progress, Metric, Checklist), no actions, at most 100 components and
    * 16 KiB; a refusal throws `invalid` with every problem in its message.
+   * Prism takes one status every five seconds per thread: a sooner update
+   * waits out Prism's `retryAfter` once, then throws `rate_limited`.
    *
    * @topic status.set
    * @example
@@ -400,8 +404,17 @@ export class StatusApi {
     const thread = this.#client.thread(options.threadId, "status.set");
     if (!status || typeof status !== "object") throw new PrismError("status must be an object", "invalid");
     const surface = "components" in status ? status : statusSurface(status as StatusSummary);
-    const answer = await this.#client.call<{ status: AgentStatus }>("PUT", `/v1/threads/${seg(thread)}/status`, { surface });
-    return answer.status;
+    const put = () => this.#client.call<{ status: AgentStatus }>("PUT", `/v1/threads/${seg(thread)}/status`, { surface });
+    try {
+      return (await put()).status;
+    } catch (err) {
+      // Prism takes one status every few seconds per thread: wait out a short
+      // refusal once rather than drop the update.
+      const wait = err instanceof PrismError && err.code === "rate_limited" ? err.retryAfter : undefined;
+      if (wait === undefined || wait > STATUS_RETRY_MAX_SECS) throw err;
+      await new Promise((done) => setTimeout(done, wait * 1000));
+      return (await put()).status;
+    }
   }
 
   /**

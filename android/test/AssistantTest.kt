@@ -154,6 +154,23 @@ internal fun assistantChecks() {
     check(Matrix.find(rooms, "team").single().id == "!team:example.org", "a room by name")
     check(Matrix.find(rooms, "!dm:example.org").single().name == "Anna", "a room by ID")
     check(Matrix.find(rooms, "nobody").isEmpty(), "no room")
+    // The SDK's messages: one joined room or an error, never a guess.
+    val joined = listOf(
+        Matrix.Room("!a1:x", "Anna"), Matrix.Room("!a2:x", "Anna"), Matrix.Room("!t:x", "Team Alpha"),
+        Matrix.Room("!t2:x", "Team Beta"), Matrix.Room("!h:x", "Herbert Bieregger", direct = true),
+    )
+    fun refused(query: String, chats: List<Matrix.Room> = emptyList()) =
+        runCatching { Matrix.recipient(joined, query, chats) }.exceptionOrNull() is IllegalArgumentException
+    check(Matrix.recipient(joined, "!t:x").name == "Team Alpha", "a joined room by ID")
+    check(refused("!other:x"), "a room ID the account is not in is refused")
+    check(refused("Anna"), "two rooms of the same name are ambiguous")
+    check(refused("team"), "two rooms containing the name are ambiguous")
+    check(Matrix.recipient(joined, "team beta").id == "!t2:x", "an exact name, case aside")
+    check(Matrix.recipient(joined, "alpha").id == "!t:x", "part of one room's name")
+    check(Matrix.recipient(joined, "Papa", listOf(joined[4])).id == "!h:x", "a contact's single chat")
+    check(refused("Papa", listOf(joined[4], joined[2])), "a contact with two chats is ambiguous")
+    check(refused("Papa", listOf(Matrix.Room("!gone:x", "Herbert"))), "a contact chat the account left is not a destination")
+    check(refused("nobody") && refused("  "), "no match and an empty recipient are refused")
     val sliding = Matrix.decodeSlidingRooms(SLIDING)
     check(sliding.map { it.name } == listOf("Team", "Anna", "Bob", "!new:example.org"), "sliding sync rooms in the list's order, an unnamed one by its heroes, else by ID: ${sliding.map { it.name }}")
     check(sliding[0].encrypted && !sliding[1].encrypted && sliding[1].direct && !sliding[0].direct, "encryption from required_state, direct from is_dm")

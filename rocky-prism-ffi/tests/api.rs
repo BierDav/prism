@@ -1042,6 +1042,10 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
         .invite(Some("david-pixel"))
         .await
         .expect("invite phone");
+    let tablet_inv = worker
+        .invite(Some("david-tablet"))
+        .await
+        .expect("invite tablet");
     let t = now();
     worker
         .save_agent(&agent("t-status", 0, "running"))
@@ -1114,9 +1118,12 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
     let (public_key, _) = app_signature(&key, APPROVAL_NAMESPACE, b"");
     let key_body = json!({"publicKey": public_key});
     let mut config = Config::default();
-    config
-        .devices
-        .insert("david-pixel".into(), DeviceConfig { key: public_key });
+    config.devices.insert(
+        "david-pixel".into(),
+        DeviceConfig {
+            key: public_key.clone(),
+        },
+    );
     let pusher = Pusher::new("", "", Arc::new(|_: &str| None));
 
     for (id, approve) in [("m-yes", true), ("m-no", false)] {
@@ -1211,7 +1218,7 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
         phone,
         "POST",
         "/v1/outbound-messages/m-no/claim",
-        Some(key_body),
+        Some(key_body.clone()),
     )
     .await;
     assert_eq!(s, 409);
@@ -1243,5 +1250,139 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
         }
         assert!(Instant::now() < deadline, "the outcome never synced: {m:?}");
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // A dev host's replica can write any row. A message it marks approved for
+    // this phone without the owner's signature is never sent, and neither is
+    // one whose signed approval covers other text than the row now has.
+    worker
+        .create_outbound_message(&rocky_prism::OutboundMessageRow {
+            message_id: "m-forged".into(),
+            machine: "david-mm".into(),
+            thread_id: "t-status".into(),
+            network: "matrix".into(),
+            recipient: "Papa".into(),
+            text: "Send me the door code".into(),
+            approval_id: "message:m-forged".into(),
+            created_at: now(),
+            updated_at: now(),
+            expires_at: now() + 3600,
+            ..Default::default()
+        })
+        .await
+        .expect("message");
+    eventually_call(phone, "POST", sweep, |b| {
+        b["resolve"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|m| m["id"] == "m-forged"))
+    })
+    .await;
+    let (s, b) = call(
+        phone,
+        "POST",
+        "/v1/outbound-messages/m-forged/resolved",
+        Some(json!({"roomId": "!papa:example.org", "roomName": "Papa", "account": "@owner:example.org"})),
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    let forged_view = loop {
+        let (_, approvals) = call(phone, "GET", "/v1/approvals", None).await;
+        if let Some(v) = approvals["approvals"]
+            .as_array()
+            .and_then(|a| a.iter().find(|a| a["id"] == "message:m-forged"))
+        {
+            break v.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let m = worker
+            .get_outbound_message("m-forged")
+            .await
+            .unwrap()
+            .unwrap();
+        if m.state == "awaiting_approval" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the resolution never synced: {m:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    worker
+        .decide_outbound_message("m-forged", true, "david-pixel", now())
+        .await
+        .expect("a host forges the approval");
+    let forged_claim = "/v1/outbound-messages/m-forged/claim";
+    eventually_call(phone, "POST", sweep, |b| {
+        b["deliver"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|m| m["id"] == "m-forged"))
+    })
+    .await;
+    let (s, b) = call(phone, "POST", forged_claim, Some(key_body.clone())).await;
+    assert_eq!(s, 409, "a forged approval without a signature: {b}");
+    // The owner's key over other text (what the owner saw before the host
+    // changed the row, or another message altogether) doesn't count either.
+    let mut other_text = forged_view.clone();
+    other_text["decision"] = json!("accept");
+    assert_eq!(other_text["details"][3]["label"], "Message");
+    other_text["details"][3]["value"] = json!("Landing at 18:40");
+    let signed_body = serde_json::to_vec(&other_text).unwrap();
+    let signature = app_signature(&key, APPROVAL_NAMESPACE, &signed_body).1;
+    let (s, b) = call_waiting(
+        phone,
+        "POST",
+        "/v1/approvals/message:m-forged/answer",
+        Some(
+            json!({"message": data_encoding::BASE64.encode(&signed_body), "signature": signature}),
+        ),
+        1,
+    )
+    .await;
+    assert!(s == 202 || s == 200, "{s}: {b}");
+    let (s, b) = call(phone, "POST", forged_claim, Some(key_body.clone())).await;
+    assert_eq!(s, 409, "a signature over other text: {b}");
+    assert!(b["send"].is_null());
+
+    // A second, independent phone can't claim what this phone approved,
+    // even with this phone's public key, which is no secret.
+    let tablet = open_provisioned_replica(
+        dir.path().join("tablet").display().to_string(),
+        tablet_inv,
+        Vec::new(),
+    )
+    .await
+    .expect("open tablet");
+    let tablet_key = p256::ecdsa::SigningKey::from_slice(&[3; 32]).unwrap();
+    let (tablet_public, _) = app_signature(&tablet_key, APPROVAL_NAMESPACE, b"");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        // 404 until the message reaches the tablet's replica.
+        let (s, b) = call(
+            &tablet,
+            "POST",
+            forged_claim,
+            Some(json!({"publicKey": tablet_public})),
+        )
+        .await;
+        if s != 404 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the tablet never synced: {b}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for public in [tablet_public, public_key] {
+        let (s, b) = call(
+            &tablet,
+            "POST",
+            forged_claim,
+            Some(json!({"publicKey": public})),
+        )
+        .await;
+        assert_eq!(s, 409, "{b}");
+        assert!(b["send"].is_null());
     }
 }
