@@ -223,6 +223,12 @@ object Matrix {
     fun localpart(userId: String): String = userId.removePrefix("@").substringBefore(':')
 
     /**
+     * Definite recipient lookup failure from [recipient]: empty recipient,
+     * room ID the account is not in, ambiguous matches, or no match.
+     */
+    class RecipientResolutionException(message: String) : IllegalArgumentException(message)
+
+    /**
      * The one room a message the owner approves goes to (the Prism SDK's
      * `messages.send`): stricter than [find], which the assistant uses with
      * the owner in the conversation. Only [joined] rooms count. A room ID
@@ -234,14 +240,15 @@ object Matrix {
      */
     fun recipient(joined: List<Room>, query: String, chats: List<Room> = emptyList()): Room {
         val q = query.trim()
-        require(q.isNotEmpty()) { "No recipient given." }
+        if (q.isEmpty()) throw RecipientResolutionException("No recipient given.")
         if (q.startsWith("!") && ':' in q) {
-            return requireNotNull(joined.firstOrNull { it.id == q }) { "The owner's Matrix account is not in room $q." }
+            return joined.firstOrNull { it.id == q }
+                ?: throw RecipientResolutionException("The owner's Matrix account is not in room $q.")
         }
         fun one(found: List<Room>): Room? = when (found.size) {
             0 -> null
             1 -> found.single()
-            else -> throw IllegalArgumentException(
+            else -> throw RecipientResolutionException(
                 "\"$q\" matches several Matrix rooms: " +
                     found.take(6).joinToString(", ") { "${it.name} (${it.id})" } + ". Name one exactly or use its room ID.",
             )
@@ -251,7 +258,7 @@ object Matrix {
         one(find(joined, q))?.let { return it }
         val ids = joined.map { it.id }.toSet()
         one(chats.filter { it.id in ids }.distinctBy { it.id })?.let { return it }
-        throw IllegalArgumentException("No Matrix room or contact matches \"$q\".")
+        throw RecipientResolutionException("No Matrix room or contact matches \"$q\".")
     }
 
     /**

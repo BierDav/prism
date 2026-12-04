@@ -39,12 +39,13 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
-/// What every thread Prism starts is told about the SDK, after the first
-/// line of its prompt (crate::agents, crate::t3::T3Hub::agent_prompt).
-pub const SDK_PROMPT_NOTE: &str = "The owner follows you on their phone. Publish your status there with the Prism SDK \
-(`import { prism } from \"@prism/sdk\"` in a Bun script): call `prism.status.set(surface)` with an A2UI surface \
-(progress, metrics, a checklist, text) when you start, and again whenever your task or progress changes. \
-`prism.messages.send({ to, text })` sends a message as the owner once they approve it. \
+/// What threads Prism starts on dev hosts are told about the SDK, after the
+/// first line of their prompt (crate::agents, crate::t3::T3Hub::agent_prompt).
+pub const SDK_PROMPT_NOTE: &str = "The owner follows you on their phone. If `@prism/sdk` is available on this host \
+(`import { prism } from \"@prism/sdk\"` in a Bun script), check what this Prism version supports first: \
+if `prism.docs.get(\"status.set\")` succeeds, call `prism.status.set(surface)` with an A2UI surface \
+(progress, metrics, a checklist, text) when you start, and again whenever your task or progress changes; \
+if `prism.docs.get(\"messages.send\")` succeeds, `prism.messages.send({ to, text })` asks to send a Matrix message as the owner once they approve it. \
 Use `prism.docs.search(\"status\")` and `prism.docs.search(\"messages\")` for examples.";
 
 /// Prism's A2UI catalog (android/…/assistant/core/PrismCatalog.kt).
@@ -804,10 +805,8 @@ pub(crate) async fn known_thread(
 ) -> Result<Option<KnownThread>, PrismError> {
     let client = &state.client;
     if let Some(t) = client
-        .list_running_thread_rows()
+        .running_thread_for_owner(id, (state.now_fn)())
         .await?
-        .into_iter()
-        .find(|t| t.thread_id == id)
     {
         return Ok(Some(KnownThread {
             host: t.host,
@@ -866,6 +865,7 @@ async fn owned_thread(state: &AppState, id: &str, machine: &str) -> Result<Known
             ),
             "not_found",
         )),
+        Err(PrismError::Conflict(msg)) => Err(error(StatusCode::FORBIDDEN, msg, "forbidden")),
         Err(e) => Err(storage(e)),
     }
 }
@@ -1023,11 +1023,10 @@ pub fn message_json(m: &OutboundMessageRow, now: i64) -> Value {
 }
 
 /// What the owner sees and signs for the resolved message `m`: the one
-/// room it goes to (its name and ID), the account that sends it, the exact
-/// text and the deadline. The phone sends only what an answer it signed
-/// over exactly this view allows (rocky-prism-ffi, `claim`), so every field
-/// here comes from the message as the worker and the resolving phone wrote
-/// it, never from the agent's thread alone.
+/// room ID it goes to (never an untrusted display name from the replica),
+/// the account that sends it, the exact text and the deadline. The phone
+/// sends only what an answer it signed over exactly this view allows
+/// (rocky-prism-ffi, `claim`) and only to a joined room it locally resolved.
 pub fn message_approval(m: &OutboundMessageRow) -> ApprovalView {
     let network = if m.network == "matrix" {
         "Matrix"
@@ -1046,13 +1045,12 @@ pub fn message_approval(m: &OutboundMessageRow) -> ApprovalView {
     };
     ApprovalView {
         id: m.approval_id.clone(),
-        title: truncate(&format!("Send a {network} message to {}", m.room_name), 200),
+        title: truncate(&format!("Send a {network} message to {}", m.room_id), 200),
         source: format!("An agent on {}", m.machine),
         requested_at: m.created_at,
         expires_at: m.expires_at,
         summary: truncate(&m.text, 300),
         details: vec![
-            detail("To", &m.room_name, false),
             detail("Room ID", &m.room_id, true),
             detail("From", &m.account, true),
             detail("Message", &m.text, false),
@@ -1170,6 +1168,9 @@ pub(crate) async fn post_message(
                 );
             }
             Ok(None) => Default::default(),
+            Err(PrismError::Conflict(msg)) => {
+                return error(StatusCode::FORBIDDEN, msg, "forbidden");
+            }
             Err(e) => return storage(e),
         }
     };

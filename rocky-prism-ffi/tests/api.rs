@@ -1324,12 +1324,22 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
     .await;
     let (s, b) = call(phone, "POST", forged_claim, Some(key_body.clone())).await;
     assert_eq!(s, 409, "a forged approval without a signature: {b}");
+    // The approval title uses the room ID, never an untrusted room name.
+    assert_eq!(
+        forged_view["title"],
+        "Send a Matrix message to !papa:example.org"
+    );
     // The owner's key over other text (what the owner saw before the host
     // changed the row, or another message altogether) doesn't count either.
     let mut other_text = forged_view.clone();
     other_text["decision"] = json!("accept");
-    assert_eq!(other_text["details"][3]["label"], "Message");
-    other_text["details"][3]["value"] = json!("Landing at 18:40");
+    let message_detail = other_text["details"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d["label"] == "Message")
+        .expect("Message detail");
+    message_detail["value"] = json!("Landing at 18:40");
     let signed_body = serde_json::to_vec(&other_text).unwrap();
     let signature = app_signature(&key, APPROVAL_NAMESPACE, &signed_body).1;
     let (s, b) = call_waiting(

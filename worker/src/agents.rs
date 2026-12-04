@@ -499,11 +499,15 @@ async fn plan_first(
     project_id: &str,
 ) -> Result<LaunchRecord, LaunchError> {
     let title = agent_title(req.request_text.trim(), target_name);
-    let prompt = format!(
-        "{LAUNCH_PROMPT_PREFIX}\n{}\n\n{}",
-        crate::agent_status::SDK_PROMPT_NOTE,
-        req.request_text
-    );
+    let prompt = if t3.target_is_dev_host(target_name) {
+        format!(
+            "{LAUNCH_PROMPT_PREFIX}\n{}\n\n{}",
+            crate::agent_status::SDK_PROMPT_NOTE,
+            req.request_text
+        )
+    } else {
+        format!("{LAUNCH_PROMPT_PREFIX}\n\n{}", req.request_text)
+    };
     // A launch that names no model starts with the one the owner picked
     // in the apps (`PUT /v1/settings/model`, the `model` setting).
     let model_json = if req.model_json.is_empty() {

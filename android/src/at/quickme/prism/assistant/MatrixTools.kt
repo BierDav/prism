@@ -170,6 +170,8 @@ class MatrixClient(
 
     private suspend fun sendContent(roomId: String, content: JsonObject, transactionId: String? = null): String {
         requireSetUp()
+        // Matrix SDK's Room.sendRaw does not accept a caller transaction ID (it generates its own);
+        // at-most-once delivery for encrypted SDK messages relies on OutboundMessages's local sent record.
         if (encrypted(roomId)) return crypto().send(roomId, content)
         val txn = transactionId ?: "prism-" + UUID.randomUUID()
         return Matrix.eventId(

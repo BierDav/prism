@@ -582,7 +582,7 @@ async fn a_message_is_resolved_then_approved_by_the_owners_signature() {
             .is_empty()
     );
     let view: ApprovalView = serde_json::from_str(&approval.payload).unwrap();
-    assert_eq!(view.title, "Send a Matrix message to Papa");
+    assert_eq!(view.title, "Send a Matrix message to !papa:example.org");
     let detail = |label: &str| {
         view.details
             .iter()
@@ -591,6 +591,7 @@ async fn a_message_is_resolved_then_approved_by_the_owners_signature() {
             .value
             .clone()
     };
+    assert!(view.details.iter().all(|d| d.label != "To"));
     assert_eq!(detail("Room ID"), "!papa:example.org");
     assert_eq!(detail("From"), "@owner:example.org");
     assert_eq!(detail("Message"), "Landing at 18:40");
@@ -627,7 +628,8 @@ async fn a_message_is_resolved_then_approved_by_the_owners_signature() {
         .is_err()
     );
     let mut changed = view.clone();
-    changed.details[1].value = "!attacker:example.org".into();
+    assert_eq!(changed.details[0].label, "Room ID");
+    changed.details[0].value = "!attacker:example.org".into();
     let (_, sig) = app_signature(
         &o.key,
         APPROVAL_NAMESPACE,
@@ -821,9 +823,77 @@ async fn a_host_that_asks_too_often_is_refused() {
 }
 
 #[test]
-fn every_thread_prism_starts_hears_of_the_sdk() {
+fn spoofed_room_name_never_enters_the_signed_approval() {
+    let row = rocky_prism::OutboundMessageRow {
+        message_id: "m-spoof".into(),
+        machine: "david-mm".into(),
+        network: "matrix".into(),
+        recipient: "someone".into(),
+        text: "Send the code".into(),
+        approval_id: "message:m-spoof".into(),
+        room_id: "!attacker:example.org".into(),
+        room_name: "Mom".into(),
+        account: "@owner:example.org".into(),
+        resolved_by: "david-pixel".into(),
+        created_at: NOW,
+        expires_at: NOW + rocky_prism::MESSAGE_APPROVAL_SECS,
+        ..Default::default()
+    };
+    let view = message_approval(&row);
+    assert_eq!(view.title, "Send a Matrix message to !attacker:example.org");
+    let raw = serde_json::to_string(&view).unwrap();
+    assert!(!raw.contains("Mom"), "untrusted room_name leaked: {raw}");
+}
+
+#[tokio::test]
+async fn sdk_prompt_note_is_conditional_and_gated_to_dev_hosts() {
     assert!(SDK_PROMPT_NOTE.contains("@prism/sdk"));
+    assert!(SDK_PROMPT_NOTE.contains("prism.docs.get(\"status.set\")"));
+    assert!(SDK_PROMPT_NOTE.contains("prism.docs.get(\"messages.send\")"));
     assert!(SDK_PROMPT_NOTE.contains("prism.status.set"));
     assert!(SDK_PROMPT_NOTE.contains("prism.messages.send"));
     assert!(SDK_PROMPT_NOTE.contains("prism.docs.search"));
+
+    let mut cfg = Config {
+        cluster_machine: "david-server".into(),
+        ..Default::default()
+    };
+    cfg.publish
+        .machines
+        .insert("david-mm".into(), "100.64.0.10".into());
+    cfg.publish
+        .machines
+        .insert("david-server".into(), "100.64.0.11".into());
+    let hub = crate::t3::T3Hub::new(Arc::new(cfg), Arc::new(|_| None));
+    assert!(hub.target_is_dev_host("david-mm"));
+    assert!(hub.target_is_dev_host("cluster"));
+    assert!(!hub.target_is_dev_host("robin-nb"));
+
+    let app = app().await;
+    app.client
+        .record_alert_webhook(
+            br#"{"status":"firing","alerts":[{"fingerprint":"f1","status":"firing","labels":{"alertname":"TestAlert"}}]}"#,
+            NOW,
+        )
+        .await
+        .unwrap();
+    let alert = app.client.alert_rows().await.unwrap().pop().unwrap();
+    let dev_target = crate::t3::Target {
+        name: "david-mm".into(),
+        host: "david-mm".into(),
+        ..Default::default()
+    };
+    let other_target = crate::t3::Target {
+        name: "robin-nb".into(),
+        host: "robin-nb".into(),
+        ..Default::default()
+    };
+    assert!(
+        hub.agent_prompt(&dev_target, "investigate", "", &alert)
+            .contains(SDK_PROMPT_NOTE)
+    );
+    assert!(
+        !hub.agent_prompt(&other_target, "investigate", "", &alert)
+            .contains(SDK_PROMPT_NOTE)
+    );
 }

@@ -18,6 +18,8 @@ import at.quickme.prism.assistant.core.Markdown
 import at.quickme.prism.assistant.core.Matrix
 import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.ModelPick
+import at.quickme.prism.assistant.core.Outbound
+import at.quickme.prism.assistant.core.OutboundKeyValueStore
 import at.quickme.prism.assistant.core.PhoneNumbers
 import at.quickme.prism.assistant.core.ProfileModel
 import at.quickme.prism.assistant.core.Problems
@@ -171,6 +173,99 @@ internal fun assistantChecks() {
     check(refused("Papa", listOf(joined[4], joined[2])), "a contact with two chats is ambiguous")
     check(refused("Papa", listOf(Matrix.Room("!gone:x", "Herbert"))), "a contact chat the account left is not a destination")
     check(refused("nobody") && refused("  "), "no match and an empty recipient are refused")
+
+    // --- Outbound SDK messages: resolution filtering, target verification, late `/done` replay ---
+    check(
+        Outbound.isDefiniteResolutionError(runCatching { Matrix.recipient(joined, "nobody") }.exceptionOrNull()!!),
+        "no matching room is a definite recipient error",
+    )
+    check(
+        Outbound.isDefiniteResolutionError(runCatching { Matrix.recipient(joined, "Anna") }.exceptionOrNull()!!),
+        "ambiguous rooms are a definite recipient error",
+    )
+    check(
+        Outbound.isDefiniteResolutionError(runCatching { Matrix.recipient(joined, "!other:x") }.exceptionOrNull()!!),
+        "an unjoined room ID is a definite recipient error",
+    )
+    check(
+        !Outbound.isDefiniteResolutionError(IllegalStateException("Matrix isn't set up on this phone")),
+        "unconfigured Matrix is not a terminal recipient error",
+    )
+    check(
+        !Outbound.isDefiniteResolutionError(ToolArgumentException("network blip")),
+        "tool/auth errors are not terminal recipient errors",
+    )
+    check(
+        !Outbound.isDefiniteResolutionError(java.io.IOException("timeout")),
+        "network I/O errors are not terminal recipient errors",
+    )
+
+    val mapStore = {
+        val m = linkedMapOf<String, Any?>()
+        object : OutboundKeyValueStore {
+            override fun all(): Map<String, Any?> = LinkedHashMap(m)
+            override fun get(key: String): Any? = m[key]
+            override fun put(key: String, value: String): Boolean { m[key] = value; return true }
+            override fun remove(keys: Collection<String>) { for (k in keys) m.remove(k) }
+        }
+    }
+    val resStore = Outbound.ResolutionStore(mapStore())
+    resStore.record("m1", "!h:x", "@owner:x", now = 10_000L)
+    val joinedIds = joined.map { it.id }.toSet()
+    check(
+        runCatching {
+            Outbound.verifyDeliveryTarget(resStore.get("m1"), "!h:x", "@owner:x", "@owner:x", joinedIds)
+        }.isSuccess,
+        "a room this phone resolved and still joins is allowed",
+    )
+    check(
+        runCatching {
+            Outbound.verifyDeliveryTarget(resStore.get("m-forged"), "!h:x", "@owner:x", "@owner:x", joinedIds)
+        }.isFailure,
+        "a forged message this phone never resolved is refused",
+    )
+    check(
+        runCatching {
+            Outbound.verifyDeliveryTarget(resStore.get("m1"), "!attacker:x", "@owner:x", "@owner:x", joinedIds + "!attacker:x")
+        }.isFailure,
+        "a room ID different from what this phone resolved is refused",
+    )
+    check(
+        runCatching {
+            Outbound.verifyDeliveryTarget(resStore.get("m1"), "!h:x", "@owner:x", "@other:x", joinedIds)
+        }.isFailure,
+        "a changed Matrix account after approval is refused",
+    )
+    check(
+        runCatching {
+            Outbound.verifyDeliveryTarget(resStore.get("m1"), "!h:x", "@owner:x", "@owner:x", emptySet())
+        }.isFailure,
+        "a room the phone left after resolution is refused",
+    )
+
+    val sentBacking = linkedMapOf<String, Any?>("legacy-msg" to 10_000L)
+    val deliveryStore = Outbound.DeliveryStore(
+        object : OutboundKeyValueStore {
+            override fun all(): Map<String, Any?> = LinkedHashMap(sentBacking)
+            override fun get(key: String): Any? = sentBacking[key]
+            override fun put(key: String, value: String): Boolean { sentBacking[key] = value; return true }
+            override fun remove(keys: Collection<String>) { for (k in keys) sentBacking.remove(k) }
+        },
+    )
+    check(!deliveryStore.markSending("legacy-msg", 11_000L), "legacy Long timestamp still blocks a second send")
+    check(deliveryStore.pendingConfirmations(11_000L).isEmpty(), "legacy entries are already treated as confirmed")
+    check(deliveryStore.markSending("m1", 11_000L), "first send marks sending")
+    check(!deliveryStore.markSending("m1", 12_000L), "second send attempt is refused")
+    check(deliveryStore.pendingConfirmations(12_000L).isEmpty(), "in-flight sending is not replayed as a finished outcome")
+    check(deliveryStore.recordOutcome("m1", eventId = "\$ev1", now = 12_000L), "outcome is persisted for replay")
+    check(!deliveryStore.recordOutcome("m1", error = "later error", now = 13_000L), "existing sent outcome is never overwritten")
+    val pending = deliveryStore.pendingConfirmations(13_000L)
+    check(pending.size == 1 && pending[0].first == "m1" && pending[0].second.eventId == "\$ev1", "unconfirmed sent outcome waits for replay")
+    deliveryStore.markConfirmed("m1", 14_000L)
+    check(deliveryStore.pendingConfirmations(14_000L).isEmpty(), "confirmed outcome stops replaying")
+    check(!deliveryStore.markSending("m1", 15_000L), "confirmed message still cannot be sent again within KEEP_MS")
+    check(Outbound.isTerminalConfirmationStatus(404) && Outbound.isTerminalConfirmationStatus(409), "404 and 409 end confirmation retries")
+    check(!Outbound.isTerminalConfirmationStatus(500) && !Outbound.isTerminalConfirmationStatus(0), "transient HTTP errors keep retrying confirmation")
     val sliding = Matrix.decodeSlidingRooms(SLIDING)
     check(sliding.map { it.name } == listOf("Team", "Anna", "Bob", "!new:example.org"), "sliding sync rooms in the list's order, an unnamed one by its heroes, else by ID: ${sliding.map { it.name }}")
     check(sliding[0].encrypted && !sliding[1].encrypted && sliding[1].direct && !sliding[0].direct, "encryption from required_state, direct from is_dm")
