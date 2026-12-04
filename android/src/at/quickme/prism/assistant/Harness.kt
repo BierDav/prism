@@ -347,6 +347,9 @@ class Harness(
     private fun RequestMessagePartsBuilder.steeringParts(s: Steering) {
         part(MessagePart.Text(STEERING))
         userParts(s.text, s.attachments, found = s.found)
+        s.screen?.description?.takeIf { it.isNotBlank() }?.let {
+            part(MessagePart.Text("[Screen context]\n$it"))
+        }
     }
 
     private fun RequestMessagePartsBuilder.userParts(

@@ -682,7 +682,12 @@ sums their token counts, reports the longer call's duration, and stores the
 results by branch. `total_ms` covers routing and local execution up to the
 handoff to T3 or the local response.
 
-Provision the table in ClickHouse before sending decisions.
+Provision the table in ClickHouse before sending decisions. The worker never
+creates it: the cluster's ClickHouse schema is `selfhosted-platform`'s
+`manifests/cliproxy-analytics/schema.sql` (Argo CD app `cliproxy-analytics`),
+which must carry this table as it carries `observability.placement_decisions`.
+Until it does, ClickHouse rejects the writes with `UNKNOWN_TABLE` and the
+worker logs the failed insert's HTTP status.
 
 ```sql
 CREATE TABLE IF NOT EXISTS observability.prism_assistant_routes (
@@ -803,6 +808,22 @@ The worker keeps the paths that outside callers use:
 - `POST /v1/telemetry/assistant-routes` records Android Assistant decisions
   in ClickHouse using the phone's telemetry credential. See
   [Assistant routing decisions](#assistant-routing-decisions).
+- `POST /v1/agents/{id}/attachments` stages an image the phone (with its
+  per-device bearer `upload_token`, `device:<name>.<sig>` from `prism token
+  --device <name>`, kept in the replicated `android.settings.<device>` row
+  and valid only while the device is in `devices`: removing it revokes the
+  token once the workers and `prism host`s restart or roll out with the new
+  config, which they read once at start; an empty `devices` refuses every
+  device upload) or the agent's own machine (scoped machine token, `403`
+  otherwise; telemetry login is rejected) sends with a follow-up on the
+  agent's T3 using `thread_route` (including `prism host`), checks image magic
+  bytes and file names, enforces a per-caller rate limit (`429`), and answers
+  a worker-signed attachment reference (`<rawId>.<hmac>`). The follow-up
+  (`agent_messages`) refers to it through a `settings` row
+  (`agent.message.attachments.<request_id>`, pruned periodically when stale or
+  finished), never the image, and the worker verifies the signature against
+  the agent ID before handing the raw ID to `t3_thread_send_attachments`. See
+  `docs/prism-api.md`.
 - `POST /v1/publications`, `PUT|DELETE /v1/publications/{id}`: `prism
   publish` creates, renews and ends a publication (machine token, "Publications")
 - `GET|POST /v1/contacts`, `GET|PATCH|DELETE /v1/contacts/{id}`: `prism

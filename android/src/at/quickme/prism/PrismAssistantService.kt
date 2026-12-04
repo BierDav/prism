@@ -12,7 +12,10 @@ import android.service.voice.VoiceInteractionSessionService
 import android.speech.RecognitionService
 import android.speech.SpeechRecognizer
 import android.util.Log
+import android.app.KeyguardManager
 import android.app.assist.AssistStructure
+import at.quickme.prism.assistant.ScreenPrivacy
+import at.quickme.prism.assistant.core.FullScreenGuard
 import at.quickme.prism.assistant.core.ScreenContext
 import at.quickme.prism.watch.Watch
 import at.quickme.prism.watch.WatchAssistActivity
@@ -94,7 +97,7 @@ class PrismAssistantSessionService : VoiceInteractionSessionService() {
 
 internal class PrismAssistantSession(private val context: Context) : VoiceInteractionSession(context) {
     companion object {
-        var current: PrismAssistantSession? = null
+        @Volatile var current: PrismAssistantSession? = null
             private set
     }
 
@@ -104,37 +107,84 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     var fromBuds = false
         private set
 
-    /** The screen as it was when this invocation began, without the overlay, if Android sent it. */
-    @Volatile var screenshot: Bitmap? = null
-        private set
+    /** Android's invocation screenshot as it arrived; [screenshot] says whether it may be used. */
+    @Volatile private var shot: Bitmap? = null
+    @Volatile private var shotAt: Long = 0L
+
+    /**
+     * The screen as it was when this invocation began, without the overlay, if
+     * Android sent it and every app on it may be shown ([FullScreenGuard]).
+     */
+    val screenshot: Bitmap? get() = shot?.takeIf { fullScreen.allowsFullScreenshot }
 
     /** When [screenshot] came (SystemClock.elapsedRealtime), 0 without one. */
-    @Volatile var screenshotAt: Long = 0L
-        private set
+    val screenshotAt: Long get() = if (screenshot != null) shotAt else 0L
 
     /** What was open under the overlay when this invocation began, if Android said (core/ScreenContext.kt). */
     @Volatile var under: ScreenContext.Under? = null
         private set
 
+    /**
+     * The window under the overlay is secure (FLAG_SECURE: Android blocks its
+     * assist structure): the assistant neither captures nor describes the
+     * screen while this overlay shows (assistant/ScreenPrivacy.kt). Null
+     * until Android sends the focused window's assist data.
+     */
+    @Volatile var secure: Boolean? = null
+        private set
+
+    private fun locked() = context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+
     override fun onPrepareShow(args: Bundle?, showFlags: Int) {
         setUiEnabled(false) // The activity draws the overlay in the assistant layer.
         // A new invocation: the last one's screen is stale; this one's comes after onShow.
-        screenshot = null
-        screenshotAt = 0L
+        shot = null
+        shotAt = 0L
         under = null
+        secure = null
+        fullScreen.reset()
     }
 
+    /** Keeps the invocation screenshot unusable until every app on the display reported and may be shown (split screen). */
+    private val fullScreen = FullScreenGuard()
+
+    private fun blocksAssist(structure: AssistStructure): Boolean =
+        structure.windowNodeCount == 0 || (0 until structure.windowNodeCount).any { w ->
+            structure.getWindowNodeAt(w).rootViewNode?.isAssistBlocked != false
+        }
+
     override fun onHandleAssist(state: AssistState) {
+        // Every activity on the display shows in the invocation screenshot
+        // (split screen, freeform): each decides whether it may be used.
+        val reported = state.assistStructure
+        fullScreen.onWindow(
+            state.index,
+            state.count,
+            reported?.activityComponent?.packageName,
+            reported == null || blocksAssist(reported),
+            ScreenPrivacy.excludedPackages(context),
+            context.packageName,
+        )
         if (!state.isFocused) return
+        // Opened on the lock screen: what shows there is not the owner's to share.
+        if (locked()) return
         val structure = state.assistStructure ?: return
         val pkg = structure.activityComponent?.packageName ?: return
         if (pkg == context.packageName) return
+        if (ScreenPrivacy.isPackageExcluded(context, pkg) || blocksAssist(structure)) {
+            secure = true
+            under = null
+            shot = null
+            shotAt = 0L
+            return
+        }
         val nodes = ArrayList<ScreenContext.Node>()
         for (w in 0 until structure.windowNodeCount) collect(structure.getWindowNodeAt(w).rootViewNode, nodes)
         val app = runCatching {
             context.packageManager.getApplicationLabel(context.packageManager.getApplicationInfo(pkg, 0)).toString()
         }.getOrDefault(pkg)
         under = ScreenContext.read(app, pkg, state.assistContent?.webUri?.toString(), nodes)
+        secure = false
     }
 
     /** The structure's views, depth first, at most 3000 (an app's whole screen is far fewer). */
@@ -150,8 +200,9 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
-        this.screenshot = screenshot
-        screenshotAt = if (screenshot != null) android.os.SystemClock.elapsedRealtime() else 0L
+        if (screenshot != null && (secure == true || locked())) return
+        shot = screenshot
+        shotAt = if (screenshot != null) android.os.SystemClock.elapsedRealtime() else 0L
     }
 
     override fun onShow(args: Bundle?, showFlags: Int) {
@@ -214,9 +265,10 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     }
 
     private fun dismiss() {
-        screenshot = null
-        screenshotAt = 0L
+        shot = null
+        shotAt = 0L
         under = null
+        secure = null
         if (current === this) current = null
         val activity = overlay
         overlay = null

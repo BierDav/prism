@@ -63,6 +63,11 @@ pub struct AppState {
     pub metrics: Option<Arc<crate::metrics::HostMetricsSource>>,
     /// Manages background Bun/TS automation scripts on `prism host`.
     pub automations: Arc<crate::automations::AutomationManager>,
+    /// On `prism host`, this host's own machine name and local T3 config so
+    /// attachment staging routes identically to `HostWork` (`thread_route`).
+    pub local_t3: Option<(String, crate::host::HostT3)>,
+    /// Per-caller rate limiter for `POST /v1/agents/{id}/attachments`.
+    pub attachment_limiter: crate::agent_attachments::AttachmentRateLimiter,
 }
 
 pub type PeerHttp = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -92,6 +97,8 @@ impl AppState {
                 PathBuf::from("./local/prism"),
                 "http://127.0.0.1:7412",
             )),
+            local_t3: None,
+            attachment_limiter: crate::agent_attachments::AttachmentRateLimiter::default(),
         }
     }
 
@@ -136,6 +143,20 @@ impl AppState {
 
     pub(crate) fn with_host_api(mut self, cluster_url: &str) -> Self {
         self.host_cluster_url = Some(cluster_url.trim_end_matches('/').to_string());
+        self
+    }
+
+    pub(crate) fn with_local_t3(mut self, machine: &str, t3: crate::host::HostT3) -> Self {
+        self.local_t3 = Some((machine.to_string(), t3));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_attachment_limiter(
+        mut self,
+        limiter: crate::agent_attachments::AttachmentRateLimiter,
+    ) -> Self {
+        self.attachment_limiter = limiter;
         self
     }
 
@@ -382,6 +403,13 @@ pub fn api_routes(state: AppState) -> Router {
             Permission::TelemetryWrite,
             post(crate::telemetry::post_write)
                 .layer(DefaultBodyLimit::max(crate::telemetry::MAX_BODY + 1)),
+        )
+        .route(
+            "/v1/agents/{id}/attachments",
+            Permission::DeviceUpload,
+            post(crate::agent_attachments::upload).layer(DefaultBodyLimit::max(
+                crate::agent_attachments::MAX_BYTES + 1,
+            )),
         )
         .route(
             "/v1/telemetry/assistant-routes",

@@ -17,6 +17,15 @@
 // (the chat strip swaps sessions) leaves this one's turn running in the
 // background, and what was sent for it stays queued here.
 //
+// Until the conversation is handed off to a T3 thread, Level 1 (System One:
+// LocalRouter, through [decide]) looks at every message the owner sends, as
+// the last step of its preparation and one message at a time in send order,
+// before it steers or starts anything. A message it answers locally is
+// answered at once ([onLocal]), running turn or not, and starts and steers
+// nothing. One it hands to Koog steers the running turn like any other; one
+// it hands to a T3 thread waits for the running turn to end and starts the
+// next ([Steering.level1]).
+//
 // Whether a message steers or starts a turn is decided on the main thread
 // in one step with nothing suspending ([pump], [take]), and a turn's end
 // checks the queue on the main thread too, in its finally ([ended]): so a
@@ -26,9 +35,11 @@
 
 package at.quickme.prism.assistant
 
+import at.quickme.prism.assistant.core.LocalRouteResult
 import at.quickme.prism.assistant.core.OwnerTap
 import at.quickme.prism.shared.PrismClient
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -46,7 +57,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * A message the owner sent: what they wrote or said, what they attached,
  * what the transcript shows when not [text] (an action on a surface), what
  * the phone found for it (Lookup.framed), and the screen captured at the
- * moment it was sent ([screenshot]).
+ * moment it was sent ([screenshot], or [screen] while that capture runs).
  */
 data class Steering(
     val text: String,
@@ -56,7 +67,21 @@ data class Steering(
     val screenshot: AssistAttachment? = null,
     val source: AssistantRouteSource? = null,
     val requestId: String = PrismClient.requestId(),
+    /** The phone's screen as the message was sent; null: the assistant may not look at it (watch, background, privacy). */
+    val screen: SentScreen? = null,
+    /** What Level 1 made of it, once it looked ([Turns.decide]); null: it didn't (background, handed off, nothing for it to read). */
+    val level1: LocalRouteResult? = null,
 )
+
+/**
+ * The phone's screen at the moment a message was sent: what is open under
+ * the overlay ([description], ScreenContext.describe) and a screenshot,
+ * taken from then on without holding the message back (Level 1 never
+ * waits for it); Koog and the T3 thread each wait for it when they use it.
+ */
+class SentScreen(val description: String, private val shot: Deferred<AssistAttachment?>?) {
+    suspend fun screenshot(): AssistAttachment? = shot?.await()
+}
 
 class Turns(
     /** Where turns and the messages' preparation run, on the main thread; it outlives the overlay. */
@@ -75,6 +100,16 @@ class Turns(
     private val onPreparing: (Boolean) -> Unit = {},
     /** Called when capture or lookup exceeds [prepareTimeoutMs] and its IO thread may remain blocked. */
     private val onPrepareTimeout: (String) -> Unit = {},
+    /**
+     * Level 1's look at a message of a conversation, the last step of its
+     * preparation (never for a background one), in send order; null when
+     * it doesn't look (the conversation was handed off, say).
+     */
+    private val decide: (suspend (conversation: String, Steering) -> LocalRouteResult?)? = null,
+    /** Main thread: a message Level 1 answered ([LocalRouteResult.Handled]), in its turn in the order, instead of steering or starting one. */
+    private val onLocal: (conversation: String, Steering) -> Unit = { _, _ -> },
+    /** Whether Koog is configured: without it, any Level 1 fallback goes to a thread (assistantRoute). */
+    private val koogConfigured: () -> Boolean = { true },
 ) {
     /** A turn: of [conversation], begun by [message]. */
     inner class Turn internal constructor(
@@ -87,8 +122,13 @@ class Turns(
     ) {
         internal lateinit var job: Job
 
-        /** The screen as it was when the owner sent the latest message, until a screenshot takes it. */
-        private var pending: AssistAttachment? = if (background) null else message.screenshot
+        /** The latest message Koog has seen, including its context if Koog hands off. */
+        @Volatile
+        var latestMessage: Steering = message
+            private set
+
+        /** The latest message, whose screen the next screenshot shows, until a screenshot takes it. */
+        private var pending: Steering? = if (background) null else message
 
         /**
          * The screen at the latest send, once: the first screenshot after a
@@ -96,7 +136,10 @@ class Turns(
          * (after the turn opened an app, say) are null, so the caller
          * captures the screen as it is then.
          */
-        @Synchronized fun takeScreenshot(): AssistAttachment? = pending.also { pending = null }
+        suspend fun takeScreenshot(): AssistAttachment? {
+            val latest = synchronized(this) { pending.also { pending = null } } ?: return null
+            return latest.screenshot ?: latest.screen?.screenshot()
+        }
 
         /**
          * What was sent for this turn since it last looked, taken from the
@@ -107,7 +150,10 @@ class Turns(
          * has moved on from). A background turn never takes one.
          */
         fun drain(): List<Steering> = take(this).also { steered ->
-            if (!background && steered.isNotEmpty()) synchronized(this) { pending = steered.last().screenshot }
+            if (steered.isNotEmpty()) synchronized(this) {
+                latestMessage = steered.last()
+                if (!background) pending = latestMessage
+            }
         }
 
         /**
@@ -175,6 +221,8 @@ class Turns(
     /** In send order. Guarded by itself: the harness drains it from its own thread. */
     private val queue = ArrayDeque<Sent>()
     private var current: Turn? = null // main thread
+    /** The preparation that last asked Level 1 ([decide]): the next one asks after it. Main thread. */
+    private var lastDecision: Job? = null
 
     /** A turn is running. Main thread. */
     var running = false
@@ -231,11 +279,13 @@ class Turns(
     ): Sent {
         val s = Sent(conversation(), message, background, tap)
         synchronized(queue) { queue.addLast(s) }
-        if (capture == null && lookup == null) {
+        val decides = decide.takeIf { !background }
+        if (capture == null && lookup == null && decides == null) {
             prepared(s, message)
             return s
         }
         updatePreparing()
+        val previous = lastDecision
         // Undispatched: the capture starts now, as the owner sends.
         // Capture and lookup run on IO outside the inner coroutineScope so a
         // stalled blocking call (e.g. a wedged shell Binder) is abandoned at
@@ -255,13 +305,34 @@ class Turns(
                     val f = foundDeferred?.let { async { awaitBounded(it, "lookup") } }
                     (message.screenshot ?: c?.await()) to (message.found ?: f?.await())
                 }
-                withContext(main) { prepared(s, message.copy(found = found, screenshot = shot)) }
+                var ready = message.copy(found = found, screenshot = shot)
+                if (decides != null) {
+                    // One at a time, in send order: Level 1 acts (it may call
+                    // or switch a light). Once an earlier message in the same
+                    // conversation is already queued to hand off to a T3 thread
+                    // (forThread()), skip decide so a later message neither
+                    // acts locally ahead of the hand-off nor lands after it.
+                    previous?.join()
+                    if (!hasQueuedHandoffBefore(s)) {
+                        // Level 1 failing hands the message on, as its fallback does.
+                        val verdict = try {
+                            decides(s.conversation, ready)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            null
+                        }
+                        ready = ready.copy(level1 = verdict)
+                    }
+                }
+                withContext(main) { prepared(s, ready) }
             } finally {
                 shotDeferred?.cancel()
                 foundDeferred?.cancel()
             }
         }
         s.preparation = job
+        if (decides != null) lastDecision = job
         return s
     }
 
@@ -286,7 +357,47 @@ class Turns(
             s.preparing = false
         }
         updatePreparing()
+        answerLocal()
         pump()
+    }
+
+    /** Level 1 answered it: no turn takes it. */
+    private fun Sent.local() = message.level1 is LocalRouteResult.Handled
+
+    /** True when an earlier message in [s]'s conversation is already queued to hand off to a T3 thread. */
+    private fun hasQueuedHandoffBefore(s: Sent): Boolean = synchronized(queue) {
+        for (item in queue) {
+            if (item === s) break
+            if (item.conversation == s.conversation && !item.preparing && item.forThread()) return true
+        }
+        false
+    }
+
+    /** It goes to a T3 thread as assistantRoute decides: it starts a turn of its own rather than steer Koog's. */
+    private fun Sent.forThread() = when (val verdict = message.level1) {
+        is LocalRouteResult.Handled -> false
+        is LocalRouteResult.Fallback -> !verdict.useKoog(koogConfigured())
+        // Level 1 didn't look (attachments, say): Koog's, or a thread's without Koog.
+        null -> !koogConfigured()
+    }
+
+    /**
+     * Main thread: the messages at the head of the queue Level 1 answered
+     * are answered now ([onLocal]), a turn running or not; they start and
+     * steer nothing.
+     */
+    private fun answerLocal() {
+        while (true) {
+            val next = synchronized(queue) {
+                queue.firstOrNull()?.takeIf { !it.preparing && it.local() }?.also { queue.removeFirst() }
+            } ?: return
+            answered(next)
+        }
+    }
+
+    private fun answered(s: Sent) {
+        if (s.conversation == conversation()) onLocal(s.conversation, s.message)
+        s.done.complete()
     }
 
     /**
@@ -304,6 +415,10 @@ class Turns(
             // doesn't happen; if it did, the message goes, not elsewhere.
             if (next.conversation != conversation()) {
                 next.done.complete()
+                continue
+            }
+            if (next.local()) {
+                answered(next)
                 continue
             }
             start(next)
@@ -332,18 +447,28 @@ class Turns(
     private fun take(t: Turn): List<Steering> {
         // Stopped: what is queued starts the next turn rather than vanish into this one.
         if (t.job.isCancelled) return emptyList()
+        val local = ArrayList<Sent>()
         val taken = synchronized(queue) {
             val out = ArrayList<Sent>()
-            // In send order: one still preparing, or of another conversation, holds back what came after it.
+            // In send order: one still preparing, or of another conversation,
+            // holds back what came after it; so does one Level 1 hands to a
+            // T3 thread (it starts the next turn). One Level 1 answered is
+            // answered, and steers nothing.
             while (true) {
                 val head = queue.firstOrNull() ?: break
-                if (head.preparing || head.conversation != t.conversation) break
+                if (head.preparing || head.conversation != t.conversation || head.forThread()) break
                 queue.removeFirst()
+                if (head.local()) {
+                    local += head
+                    continue
+                }
                 head.takenBy = t
                 out += head
             }
             out
         }
+        // The harness drains from its own thread: the answers go on the main one.
+        if (local.isNotEmpty()) scope.launch(main) { local.forEach { answered(it) } }
         for (s in taken) t.job.invokeOnCompletion { s.done.complete() }
         return taken.map { it.message }
     }

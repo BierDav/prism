@@ -657,6 +657,8 @@ pub struct HostWork {
     /// Where its workload records and load go (`run_records_url` in its
     /// local config); None: it only answers its load in `/health`.
     pub workload_log: Option<Arc<crate::workloads::WorkloadLog>>,
+    /// Signing key (`PRISM_EVENT_KEY`) used to verify staged attachment references.
+    pub event_key: Option<Vec<u8>>,
 }
 
 /// What [`HostWork::measure`] keeps between ticks.
@@ -704,6 +706,7 @@ impl HostWork {
             advertised,
             space_lifecycle: Default::default(),
             workload_log: None,
+            event_key: None,
         }
     }
 
@@ -995,7 +998,16 @@ impl HostWork {
                 continue;
             }
             let key = run_key(RequestTable::AgentMessages, &msg.request_id);
-            match process_agent_message(&self.client, &r.hub, &claim, now, msg).await {
+            match process_agent_message(
+                &self.client,
+                &r.hub,
+                &claim,
+                now,
+                msg,
+                self.event_key.as_deref(),
+            )
+            .await
+            {
                 Ok(()) => {
                     self.ran(&key);
                     ran += 1;
@@ -2455,12 +2467,13 @@ pub async fn main() -> Result<(), Failure> {
         }
         let cfg = Arc::new(cfg);
         let secrets = crate::auth::configured_secrets(&cfg, true);
-        let work = crate::leader::LeaderWork::for_host(
+        let mut work = crate::leader::LeaderWork::for_host(
             Arc::clone(&client),
             cfg,
             settings.machine.clone(),
             secrets,
         );
+        work.event_key = crate::auth::secret_from("PRISM_EVENT_KEY", env).map(String::into_bytes);
         crate::leader::Leader::start(work)
     });
     // The host API (P10 step 3) on /health's listeners, `/health` included.
@@ -2483,7 +2496,8 @@ pub async fn main() -> Result<(), Failure> {
         &settings.cluster_url,
         env,
     )
-    .with_apk_store(apk_store);
+    .with_apk_store(apk_store)
+    .with_local_t3(&settings.machine, settings.t3.clone());
     let traefik = crate::host_api::TraefikAccess::from_env(env);
     eprintln!(
         "prism-worker: host API on {:?} (admin routes on loopback only), {source}{}{}; {}; {}",
@@ -2512,6 +2526,7 @@ pub async fn main() -> Result<(), Failure> {
         apk_store,
     );
     let usage = state.usage.clone();
+    let host_event_key = state.event_key.clone();
     let (eligible_tx, eligible) = tokio::sync::watch::channel(crate::lease::Eligibility::Unknown);
     let mesh_health = leader.as_ref().map(|leader| leader.health.clone());
     let api_router = crate::host_api::host_router_with_mesh(
@@ -2554,6 +2569,7 @@ pub async fn main() -> Result<(), Failure> {
     work.dns_name = settings.dns_name.clone();
     work.advertised = advertised;
     work.workload_log = workload_log;
+    work.event_key = host_event_key;
     let netbird_task = netbird_listener.map(|listener| {
         tokio::spawn(async move {
             if let Err(err) = forward_rocky(listener, rocky_bind).await {

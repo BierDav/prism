@@ -167,6 +167,8 @@ data class HandoffCard(
     val failed: String = "",
     /** The placement profile the agent starts on, when not the default one (AgentProfile). */
     val profile: String = "",
+    /** Pictures from the initial request still need to be sent once [agentId] is bound. */
+    val pendingPictures: Boolean = false,
 ) : Card
 
 /** T3 agents listed. */

@@ -124,10 +124,27 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
 
     /** Sends a follow-up into the agent's thread: a new turn when it is idle, else it steers the running one. */
     @Throws(Exception::class)
-    suspend fun sendToAgent(id: String, text: String, requestId: String): Agent {
+    suspend fun sendToAgent(id: String, text: String, requestId: String): Agent =
+        sendToAgent(id, text, requestId, emptyList())
+
+    /**
+     * A follow-up with [attachments]: at most 4 images the workers already
+     * staged on the thread's T3 (`POST /v1/agents/{id}/attachments`), which
+     * the thread gets with the text as T3 attachments.
+     */
+    @Throws(Exception::class)
+    suspend fun sendToAgent(id: String, text: String, requestId: String, attachments: List<AgentAttachment>): Agent {
         val body = buildJsonObject {
             put("text", text.trim())
             put("requestId", requestId)
+            if (attachments.isNotEmpty()) put("attachments", JsonArray(attachments.map { a ->
+                buildJsonObject {
+                    put("id", a.id)
+                    put("name", a.name)
+                    put("mimeType", a.mimeType)
+                    put("sizeBytes", a.sizeBytes)
+                }
+            }))
         }
         return decode(send("POST", "/v1/agents/${T3Links.encode(id)}/messages", body), AgentAnswer.serializer()).agent
     }
@@ -689,6 +706,10 @@ private class PublicationList(val publications: List<Publication> = emptyList())
 
 @Serializable
 private class AgentAnswer(val agent: Agent)
+
+/** An image staged on an agent's T3 for a follow-up ([PrismClient.sendToAgent]): T3's attachment ID. */
+@Serializable
+data class AgentAttachment(val id: String, val name: String, val mimeType: String, val sizeBytes: Long)
 
 @Serializable
 private class QuestionList(val questions: List<Question> = emptyList())

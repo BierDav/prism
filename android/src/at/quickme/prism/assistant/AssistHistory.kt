@@ -288,7 +288,7 @@ private fun HistoryScreen(open: String? = null, ask: AssistHistory.AskFallback? 
         text = ""
         inChat = true
         if (id == null) {
-            show(AssistantSession(context, PhoneScreenCapture.shellOnly(), resume = false))
+            show(AssistantSession(context, PhoneScreenCapture.shellOnly(context), resume = false))
             return
         }
         AssistantSession.live(id)?.let { live ->
@@ -317,7 +317,7 @@ private fun HistoryScreen(open: String? = null, ask: AssistHistory.AskFallback? 
                         return@launch
                     }
                 }
-                show(live ?: AssistantSession(context, PhoneScreenCapture.shellOnly(), resume = false).also { it.open(loaded) })
+                show(live ?: AssistantSession(context, PhoneScreenCapture.shellOnly(context), resume = false).also { it.open(loaded) })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

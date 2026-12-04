@@ -311,6 +311,36 @@ impl McpClient {
         Ok(())
     }
 
+    /// Uploads `bytes` to the T3 path `relative` that
+    /// `t3_attachment_prepare_upload` handed out (a signed URL on this T3's
+    /// origin; its absolute `uploadUrl` names T3's own loopback address).
+    pub async fn upload(&self, relative: &str, bytes: Vec<u8>, mime: &str) -> Result<(), T3Error> {
+        if !relative.starts_with('/') || relative.starts_with("//") {
+            return Err(T3Error::Other("T3 handed out no upload path".into()));
+        }
+        let origin = self.url.strip_suffix("/mcp").unwrap_or(&self.url);
+        let resp = self
+            .http
+            .post(format!("{}{relative}", origin.trim_end_matches('/')))
+            .bearer_auth((self.token)())
+            .header("Content-Type", mime)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|err| {
+                if err.is_connect() {
+                    T3Error::Unreachable("T3 is unreachable".into())
+                } else {
+                    T3Error::Other("T3 upload failed".into())
+                }
+            })?;
+        let status = resp.status().as_u16();
+        if status >= 300 {
+            return Err(T3Error::Status(status));
+        }
+        Ok(())
+    }
+
     /// The MCP session it holds now ("" before the first call).
     pub async fn session_id(&self) -> String {
         self.session.lock().await.clone()
@@ -457,6 +487,24 @@ impl T3Hub {
             obj.insert("environmentId".into(), json!(environment_id));
         }
         client.call(tool, args).await
+    }
+
+    /// Uploads an attachment's bytes to `machine`'s T3 ([`McpClient::upload`]).
+    pub async fn upload(
+        &self,
+        machine: &str,
+        relative: &str,
+        bytes: Vec<u8>,
+        mime: &str,
+    ) -> Result<(), T3Error> {
+        if let Some(local) = &self.local_machine
+            && local != machine
+        {
+            return Err(T3Error::unavailable(format!(
+                "This Prism host only uses T3 on {local}."
+            )));
+        }
+        self.client(machine)?.upload(relative, bytes, mime).await
     }
 
     /// Loads paired T3 sessions from Rocky so `T3Hub` can call paired machines.

@@ -257,13 +257,14 @@ object Shell {
      * available. Blocks: call off the main thread.
      */
     @JvmStatic
-    fun captureUnderlyingTask(excludeClass: String): Bitmap? {
+    fun captureUnderlyingTask(excludeClass: String, excludePackages: Set<String> = emptySet()): Bitmap? {
         check(Looper.myLooper() != Looper.getMainLooper()) { "Shell.captureUnderlyingTask blocks; call it off the main thread" }
         val s = server ?: return null
         if (!s.isBinderAlive) return null
         return try {
             transact(s, Protocol.DESCRIPTOR, Protocol.PRISM_CAPTURE_TASK, {
                 writeString(excludeClass)
+                writeStringArray(excludePackages.toTypedArray())
             }) {
                 if (readInt() != 0) Bitmap.CREATOR.createFromParcel(this) else null
             }

@@ -29,15 +29,16 @@ class LocalIntentTest {
     }
 
     @Test
-    fun t3PromptGatesScreenContextByDeicticOrScreenshot() {
+    fun t3PromptCarriesTheScreenContextItIsGiven() {
         val screen = "Under the overlay the owner has Firefox open, showing https://example.com."
 
+        // The session gives the thread the screen whenever Koog would get it, deictic or not.
         val nonDeictic = T3AssistantPrompt.format(
             request = "Turn off the kitchen lights",
             screenContext = screen,
         )
-        assertFalse("[Screen context]" in nonDeictic)
-        assertEquals("Turn off the kitchen lights", nonDeictic)
+        assertEquals("Turn off the kitchen lights\n\n[Screen context]\n$screen", nonDeictic)
+        assertEquals("Turn off the kitchen lights", T3AssistantPrompt.format("Turn off the kitchen lights"))
 
         val deictic = T3AssistantPrompt.format(
             request = "Summarize this page",

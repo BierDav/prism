@@ -20,6 +20,16 @@ class T3AssistantPromptTest {
     }
 
     @Test
+    fun screenContextGoesWithEveryRequestItIsGivenFor() {
+        // Koog gets the screen with every message from the overlay; so does the thread.
+        val out = T3AssistantPrompt.format(
+            request = "remind me to buy milk",
+            screenContext = "Under the overlay the owner has Firefox open.",
+        )
+        assertEquals("remind me to buy milk\n\n[Screen context]\nUnder the overlay the owner has Firefox open.", out)
+    }
+
+    @Test
     fun formatsTextAndBinaryAttachments() {
         val textAtt = AttachmentSummary(
             name = "notes.txt",

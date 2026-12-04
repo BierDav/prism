@@ -25,6 +25,14 @@ object Http {
         url: String,
         body: String? = null,
         headers: Map<String, String> = emptyMap(),
+    ): String = requestBytes(method, url, body?.toByteArray(), headers)
+
+    /** [method] on [url] with [body] as is (its type in [headers]); the answer's text. */
+    suspend fun requestBytes(
+        method: String,
+        url: String,
+        body: ByteArray?,
+        headers: Map<String, String>,
     ): String = withContext(Dispatchers.IO) {
         val c = URI(url).toURL().openConnection() as HttpURLConnection
         try {
@@ -39,7 +47,7 @@ object Http {
                 if (headers.keys.none { it.equals("Content-Type", ignoreCase = true) }) {
                     c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 }
-                c.outputStream.use { it.write(body.toByteArray()) }
+                c.outputStream.use { it.write(body) }
             }
             val status = c.responseCode
             val text = (if (status in 200..299) c.inputStream else c.errorStream)?.use { it.readBytes().decodeToString() }.orEmpty()

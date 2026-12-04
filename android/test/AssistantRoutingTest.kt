@@ -40,34 +40,34 @@ class AssistantRoutingTest {
 
     @Test
     fun tier1JevHandlesLocalActions() = runBlocking<Unit> {
-        assertEquals(AssistantRoute.Local("Calling Anna"), assistantRoute(Transcript(), koogConfigured = true) { handled() })
+        assertEquals(AssistantRoute.Local("Calling Anna"), assistantRoute(Transcript(), koogConfigured = true, level1 = handled()))
     }
 
     @Test
     fun tier2KoogTakesSimpleRequests() = runBlocking<Unit> {
-        assertEquals(AssistantRoute.Koog, assistantRoute(Transcript(), koogConfigured = true) { fallback() })
+        assertEquals(AssistantRoute.Koog, assistantRoute(Transcript(), koogConfigured = true, level1 = fallback()))
         // No Jev verdict (attachments, blank text, no source): still Koog.
-        assertEquals(AssistantRoute.Koog, assistantRoute(Transcript(), koogConfigured = true) { null })
+        assertEquals(AssistantRoute.Koog, assistantRoute(Transcript(), koogConfigured = true, level1 = null))
     }
 
     @Test
     fun tier3WhenJevSaysNeedsAgent() = runBlocking<Unit> {
-        assertEquals(AssistantRoute.StartThread, assistantRoute(Transcript(), koogConfigured = true) { fallback(needsAgent = true) })
+        assertEquals(AssistantRoute.StartThread, assistantRoute(Transcript(), koogConfigured = true, level1 = fallback(needsAgent = true)))
     }
 
     @Test
     fun tier3WhenKoogIsNotConfigured() = runBlocking<Unit> {
-        assertEquals(AssistantRoute.StartThread, assistantRoute(Transcript(), koogConfigured = false) { fallback() })
-        assertEquals(AssistantRoute.StartThread, assistantRoute(Transcript(), koogConfigured = false) { null })
+        assertEquals(AssistantRoute.StartThread, assistantRoute(Transcript(), koogConfigured = false, level1 = fallback()))
+        assertEquals(AssistantRoute.StartThread, assistantRoute(Transcript(), koogConfigured = false, level1 = null))
         // Local actions still work without the gateway.
-        assertEquals(AssistantRoute.Local("Calling Anna"), assistantRoute(Transcript(), koogConfigured = false) { handled() })
+        assertEquals(AssistantRoute.Local("Calling Anna"), assistantRoute(Transcript(), koogConfigured = false, level1 = handled()))
     }
 
     @Test
     fun earlierKoogAnswersDoNotBindTheConversation() = runBlocking<Unit> {
         val t = Transcript().after(Event.Said("how long do Vanillekipferl bake?")).after(Event.Answer("About 10 to 12 minutes."))
         assertNull(t.t3Handoff())
-        assertEquals(AssistantRoute.Koog, assistantRoute(t, koogConfigured = true) { fallback() })
+        assertEquals(AssistantRoute.Koog, assistantRoute(t, koogConfigured = true, level1 = fallback()))
     }
 
     // --- One-way transfer ---
@@ -92,22 +92,21 @@ class AssistantRoutingTest {
     @Test
     fun everyTurnAfterTransferGoesToTheThread() = runBlocking<Unit> {
         var t = transferred()
-        var localCalls = 0
-        val local: suspend () -> LocalRouteResult? = { localCalls++; handled() }
+        // Whatever Level 1 would say (it doesn't look once handed off, Turns.decide).
+        val local = handled()
         // Pending (no agent yet), Koog configured or not, Jev would handle it: still the thread.
         for (configured in listOf(true, false)) {
-            assertIs<AssistantRoute.Thread>(assistantRoute(t, configured, local))
+            assertIs<AssistantRoute.Thread>(assistantRoute(t, configured, level1 = local))
         }
         val (id, _) = assertNotNull(t.t3Handoff())
         t = t.bindThread(id, "agent-1", "Worker refactor")
         repeat(5) { i ->
             t = t.after(Event.Said("follow-up $i"))
-            val route = assistantRoute(t, koogConfigured = true, local)
+            val route = assistantRoute(t, koogConfigured = true, level1 = local)
             assertIs<AssistantRoute.Thread>(route)
             assertEquals("agent-1", route.handoff.agentId)
             assertEquals(id, route.entryId)
         }
-        assertEquals(0, localCalls, "Jev must not run once the conversation is bound to a thread")
     }
 
     @Test
@@ -132,7 +131,7 @@ class AssistantRoutingTest {
         assertEquals("req-3", card.requestId)
         val entry = t.entries.filterIsInstance<Entry.Ui>().single()
         assertFalse(entry.hidden)
-        assertIs<AssistantRoute.Thread>(assistantRoute(t, koogConfigured = true) { fallback() })
+        assertIs<AssistantRoute.Thread>(assistantRoute(t, koogConfigured = true, level1 = fallback()))
     }
 
     // --- Koog ends its turn on escalation ---
