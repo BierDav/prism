@@ -1020,7 +1020,22 @@ Every digest file (`prism-invitation.sha256`, `prism-joining`, `joining`,
 the directory synced. One that is empty or cut short anyway (written in
 place by an older Prism, or damaged) is unknown: never a match and never a
 valid marker. A replica whose digest is unknown opens in place and is not
-re-enrolled on a guess. A whole `prism-joining` restores its digest. An
+re-enrolled on a guess. A whole `prism-joining` restores its digest.
+
+A replica with no digest and no `prism-joining` at all is what an older
+Prism left when it stopped between Rocky's join and writing the digest.
+Before re-enrolling such a directory, Prism asks Rocky to open it in place,
+and Rocky's error kind decides:
+
+- It opens: an installed replica whose invitation is unknown. It opens in
+  place with any invitation, and no digest is guessed.
+- `JoinUnfinished` (Rocky's own join intent is there): the join resumes in
+  place with the invitation presented.
+- `NoDatabase` or `UnsupportedGeneration`: no current replica, so it
+  re-enrolls through the staged join above.
+- Any other failure is returned, and nothing is staged.
+
+An
 unknown `ready` counts as ready only next to this invitation's `joining`.
 With an unknown `joining`, the staged replica's own digest decides. A
 staged replica whose invitation stays unknown is kept, and re-enrolling
@@ -1032,28 +1047,44 @@ empty or cut short (logged), resumes in place a join
 with it that a stop cut short (its `prism-joining` record names that
 invitation, or only the person key is there), or joins into an empty data
 directory. A join staged in `/data/prism-invite/replica` for another
-invitation then moves to `/data/prism-old-<unix seconds>` intact instead of
-blocking it, unless Rocky never finished it (its `identity.join.json` is
-still there): the configured join resumes over that in place, as Rocky
-replaces another invitation's unfinished join itself. A staged join whose
-digest is empty or cut short is resumed the same way, and its whole
-`prism-joining` restores the digest. Otherwise (another replica, or a
-recovery in progress in
+invitation then goes so it can't block that replica. A replica moves to
+`/data/prism-old-<unix seconds>` intact. A join Rocky never finished is no
+replica: its `identity.join.json` is still there, and Rocky, asked to open
+it, reports `JoinUnfinished` by its error kind. It is removed with the
+staging and takes no aside slot. One whose join Rocky did finish, with its
+intent left behind by a stop, opens, so it moves aside as a replica.
+
+Otherwise (another replica, a staged join, or a recovery in progress in
 `/data/prism-rejoin`), `install_configured_invitation` joins in
 `/data/prism-invite/replica` and verifies the join while every existing
-replica stays where it is. Only then do the recovery (journal and
-replacement included) and the replica in `/data/prism` move to
-`/data/prism-old-<unix seconds>`, never deleted and within the limit of
-three, and the new replica into place. An empty `/data/prism` is removed
+replica stays where it is. A staged join Rocky never finished (its
+`identity.join.json` is still there) is resumed over in place with the
+configured invitation, as Rocky replaces another invitation's unfinished
+join itself. A staged join whose digest is empty or cut short is resumed
+the same way, and its whole `prism-joining` restores the digest. A staged
+replica of another invitation moves to `/data/prism-old-<unix seconds>`
+intact before the join. If Rocky had finished the staged join and a stop
+left its intent behind, opening it records the other invitation. That
+replica then moves aside and the configured join runs again in the same
+start.
+
+Only once the join is verified do the recovery (journal and replacement
+included) and the replica in `/data/prism` move to
+`/data/prism-old-<unix seconds>`, never deleted, and the new replica into
+place. Before anything moves, the replicas this sets aside (the one in
+`/data/prism`, a recovery, and a staged replica of another invitation)
+are counted. When they would take the total past three, the start stops
+and keeps every replica where it is. An empty `/data/prism` is removed
 rather than set aside, so it never counts against that limit. A failed
 join keeps its staging for the next start, and a stop at any point resumes
 from the verified staged replica without asking the issuer again.
 
-One exception to the limit: once the configured invitation's replica is in
-place, a recovery it supersedes, or a replica staged for another
-invitation, still moves aside. That is a rename of what is already on the
-volume and adds no disk. The start logs when more than three replicas are
-set aside, and an operator deletes the ones nobody needs by hand.
+One exception to the limit: when `/data/prism` already holds the
+configured invitation's replica, a recovery it supersedes, or a replica
+staged for another invitation, still moves aside. That is a rename of what
+is already on the volume and adds no disk. The start logs when more than
+three replicas are set aside, and an operator deletes the ones nobody
+needs by hand.
 
 Before calling Rocky, a first join records Prism's intent in the directory
 (`prism-joining`, holding the invitation's digest). Rocky writes its

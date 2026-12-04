@@ -80,6 +80,33 @@ async fn opens_as(device: &Path, invitation: &str, node: &str, what: &str) {
     client.close().await.expect("close");
 }
 
+/// Review 7, finding 1: an installed replica with no invitation digest and
+/// no join intent, as an older Prism left it when it stopped between Rocky's
+/// join and writing the digest. Rocky opens it, so it opens in place with
+/// its spent invitation (and with any other), never re-enrolled on a guess;
+/// nothing is staged and nothing is guessed into a digest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_without_any_digest_opens_in_place() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let issuer = issuer(dir.path()).await;
+    let device = dir.path().join("phone");
+    let (invitation, node) = enrolled(&issuer, &device).await;
+    std::fs::remove_file(device.join("prism-invitation.sha256")).expect("no digest");
+    assert!(!device.join("prism-joining").exists());
+    let other = issuer.invite(Some("david-pixel")).await.expect("invite");
+    for (what, presented) in [("its invitation", &invitation), ("another", &other)] {
+        for open in 0..2 {
+            opens_as(&device, presented, &node, &format!("{what}, open {open}")).await;
+        }
+        assert_eq!(leftovers(&device), Vec::<String>::new(), "{what}");
+        assert!(
+            !rocky_prism::enroll::joined_by_invitation(&device),
+            "{what}: nothing guessed"
+        );
+    }
+    issuer.close().await.expect("close");
+}
+
 /// The installed replica's digest empty or cut short: the replica opens in
 /// place with its spent invitation, never re-enrolled. With its whole join
 /// intent still there (a stop while the digest was written), the digest is
