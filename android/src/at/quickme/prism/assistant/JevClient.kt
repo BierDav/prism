@@ -1,7 +1,7 @@
 // System One client for fast local intent routing, through the cluster's
-// decision proxy (selfhosted-platform manifests/decisions): a small decision
-// model on david-mm-linz, TypeSafe Jev when that Mac does not answer. The
-// proxy holds the TypeSafe key and admits only the owner's NetBird devices.
+// decision proxy (selfhosted-platform manifests/decisions), which forwards to
+// TypeSafe Jev. The proxy holds the TypeSafe key, logs each call and admits
+// only the owner's NetBird devices.
 // - Call 1 (router): the raw utterance and one choice question; for `multi`,
 //   a second call with the six capability yes/no questions.
 // - Call 2 (branch-specific, only when needed): smart home or device setting details.
