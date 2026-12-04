@@ -1068,14 +1068,40 @@ impl T3Hub {
         )
     }
 
+    /// Whether a thread running on `host` has the Prism SDK (`publish.machines`).
+    pub fn is_dev_host(&self, host: &str) -> bool {
+        let host = if host.is_empty() {
+            self.cfg.cluster_machine.as_str()
+        } else {
+            host
+        };
+        !host.is_empty() && self.cfg.publish.machines.contains_key(host)
+    }
+
+    /// Whether a T3 agent started for `target_name` runs on a dev host.
+    pub fn target_is_dev_host(&self, target_name: &str) -> bool {
+        if target_name == CLUSTER_TARGET || target_name.is_empty() {
+            return self.is_dev_host(&self.cfg.cluster_machine);
+        }
+        if let Some((key, _)) = self.cfg.machine_by_name(target_name) {
+            return self.is_dev_host(&key);
+        }
+        self.is_dev_host(target_name)
+    }
+
     /// The first message of a fix thread: this run's facts; how to work
     /// lives in fleet's `prism` skill.
     pub fn agent_prompt(&self, t: &Target, task: &str, request: &str, row: &AlertRow) -> String {
+        let sdk_note = if self.is_dev_host(&t.host) {
+            format!("\n{}", crate::agent_status::SDK_PROMPT_NOTE)
+        } else {
+            String::new()
+        };
         let mut s = format!(
             "/prism\n\nPrism, the owner's alert and operations app, started you. \
              Follow the `prism` skill; its \"{task}\" section covers this task. \
              Without the skill: end every turn with a short, self-contained summary, which Prism shows the owner, \
-             and ask the owner with your ask-user-question tool when a decision is theirs.\n\n"
+             and ask the owner with your ask-user-question tool when a decision is theirs.{sdk_note}\n\n"
         );
         s += &format!("Task: {task}\nTarget: {}\n", self.target_line(t));
         if !t.machine.description.is_empty() {

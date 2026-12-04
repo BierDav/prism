@@ -314,6 +314,7 @@ answers:
 | `items[].type` | T3's item type: `user_message`, `assistant_message`, `command_execution`, `file_change`, a tool call (`mcp_tool_call`, `dynamic_tool_call`, `web_search`, …), `plan` and others. Show unknown types plainly. Reasoning is left out. |
 | `items[].status` | `running`, `completed` or `failed`. |
 | `items[].title`, `items[].text` | Untrusted. Messages are Markdown, at most 4,000 characters; every other step's text is cut to 300. `truncated` says the text was cut. |
+| `statusSurface` | Optional. The thread's own status, which it published with the Prism SDK (`prism.status.set`, docs/prism-sdk.md "Status"): an A2UI v1.0 surface `{surfaceId, catalogId, components, dataModel}` in Prism's catalog, display-only (no actions). Left out while the thread has published none. Untrusted, like `items`. |
 
 The prompt Prism launched the agent with is not shown: the thread's first
 message is the owner's request instead, or left out when the agent had none

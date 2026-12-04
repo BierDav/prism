@@ -11,11 +11,11 @@ export const CONCEPT_DOCS: DocEntry[] = [
     source: "sdk",
     body: [
       'Import the ready client with `import { prism } from "@prism/sdk"` and run scripts with Bun.',
-      "Use `prism.fetch` for credentialed requests, `prism.docs` for API documentation, and `prism.memory` for shared cross-agent memory.",
+      "Use `prism.fetch` for credentialed requests, `prism.docs` for API documentation, `prism.memory` for shared cross-agent memory, `prism.status` to show the owner what your thread is doing, and `prism.messages` to send a message as the owner once they approve it.",
       "Load docs progressively: `prism.docs.search(query)` returns short hits; `prism.docs.get(topic)` loads one topic with its signature, examples and related topics.",
     ].join("\n\n"),
     examples: ['import { prism } from "@prism/sdk";\nconst hits = await prism.docs.search("shared memory", { scope: "sdk" });'],
-    related: ["config", "errors", "fetch", "docs.search", "memory.search"],
+    related: ["config", "errors", "fetch", "docs.search", "memory.search", "status", "messages"],
   },
   {
     topic: "config",
@@ -44,5 +44,37 @@ export const CONCEPT_DOCS: DocEntry[] = [
       'import { prism, PrismError } from "@prism/sdk";\ntry {\n  await prism.memory.get("missing");\n} catch (err) {\n  if (err instanceof PrismError && err.code === "not_found") console.log("no such memory");\n  else throw err;\n}',
     ],
     related: ["overview", "fetch"],
+  },
+  {
+    topic: "status",
+    title: "Thread status on the owner's phone",
+    summary: "Publish what your T3 thread is doing as an A2UI surface; the owner's phone shows it with the thread.",
+    source: "sdk",
+    body: [
+      "The owner follows a T3 thread from their phone. `prism.status.set(status)` publishes the thread's current status there; it replaces the previous one. Publish one when you start and update it whenever your task or progress changes, for instance after the owner steers you. `prism.status.clear()` removes it.",
+      "Pass a `StatusSummary` ({title, detail, progress, progressLabel, metrics, steps}) and the SDK builds the surface, or design your own A2UI v1.0 surface `{surfaceId, catalogId, components, dataModel}` in Prism's catalog (https://prism.quickme.at/a2ui/catalog/v1); the component with id `root` is drawn. Choose the layout that fits the task: a checklist for a plan, metric tiles for test or benchmark figures, a progress bar for a long job, text for anything else.",
+      "Status surfaces only show: Text, Image, Icon, Row, Column, List, Card, Tabs, Divider, plus Progress (`value` 0 to 1, `label`), Metric (`label`, `value`, `unit`, `caption`, `tone`: neutral, good, warning or bad) and Checklist (`title`, `items` of {label, state}; state is pending, active, done, failed or skipped). Values may bind to the data model with {\"@path\": \"/key\"} or call a formatting function with {\"@call\": …}. No buttons, inputs or actions; at most 100 components and 16 KiB. Prism refuses anything else with `invalid` and lists every problem.",
+      "The status belongs to the calling thread: T3 sets `T3CODE_THREAD_ID` in its agents' shells and the SDK reads it (`PRISM_THREAD_ID` overrides it, as does `{ threadId }`). Only the dev host that runs a thread may change its status.",
+    ].join("\n\n"),
+    examples: [
+      'import { prism } from "@prism/sdk";\nawait prism.status.set({\n  title: "Upgrading the cluster to Postgres 17",\n  progress: 0.25,\n  steps: [\n    { label: "Back up", state: "done" },\n    { label: "Upgrade replicas", state: "active" },\n    { label: "Switch over", state: "pending" },\n  ],\n});',
+    ],
+    related: ["status.set", "status.clear", "types.StatusSurface", "types.StatusSummary", "types.StatusComponent"],
+  },
+  {
+    topic: "messages",
+    title: "Sending messages as the owner",
+    summary: "Ask to send a Matrix message as the owner; it goes out only after the owner approves it on their phone.",
+    source: "sdk",
+    body: [
+      "`prism.messages.send({ to, text })` asks to send a message as the owner over Matrix, the owner's chat network (it bridges WhatsApp, Signal, SMS and more). The owner's Matrix session and its end-to-end keys live only on their phone, so the phone sends it.",
+      "The phone resolves `to` like its assistant does, using a Matrix room ID, room name or a contact's chat. Several matches or none fail the message with the reason in `error`. You can try again with a room ID or a more exact name.",
+      "The phone shows the resolved room, sending account and exact text. Approving signs those details with the phone's device key. Prism verifies that signature before the same phone can send. Requests expire after 24 hours.",
+      "A new message starts in `resolving`, then moves to `awaiting_approval`, `approved`, and `sending` on the way to `sent`. Other outcomes are `failed`, `declined`, and `expired`. `prism.messages.wait(id)` waits for the outcome. `prism.messages.get(id)` reads it. Only the dev host that asked can read a message.",
+    ].join("\n\n"),
+    examples: [
+      'import { prism } from "@prism/sdk";\nconst msg = await prism.messages.send({ to: "Anna", text: "The build is green, merging now." });\nconst done = await prism.messages.wait(msg.id);\nconsole.log(done.state, done.error ?? "");',
+    ],
+    related: ["messages.send", "messages.wait", "messages.get", "types.OutboundMessage", "types.SendMessageInput"],
   },
 ];
