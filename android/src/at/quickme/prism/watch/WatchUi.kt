@@ -212,7 +212,7 @@ class WatchApproveActivity : ComponentActivity() {
                 if (approval.source.isNotBlank()) item { Line(at.quickme.prism.core.Text.visible(approval.source), small = true) }
                 if (approval.summary.isNotBlank()) item { Line(at.quickme.prism.core.Text.visible(approval.summary), small = true) }
                 for (d in approval.details) {
-                    item { Line(d.label + ": " + at.quickme.prism.core.Text.visible(d.value), small = true) }
+                    item { Line(d.label + ": " + at.quickme.prism.core.Text.visible(d.value, lines = d.lines), small = true) }
                     if (d.label == Outbound.ROOM_ID_LABEL && room != null) item {
                         Line("On the phone: " + at.quickme.prism.core.Text.visible(room.localName.ifBlank { "no room by that ID" }), small = true)
                     }

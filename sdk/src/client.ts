@@ -577,7 +577,7 @@ function normalizeAddresses(value: string | string[] | undefined, what: string, 
     return [];
   }
   const list = Array.isArray(value) ? value : [value];
-  const cleaned = list.map((s) => (typeof s === "string" ? s.trim() : "")).filter(Boolean);
+  const cleaned = list.flatMap((s) => (typeof s === "string" ? splitAddressList(s) : [])).filter(Boolean);
   if (required && cleaned.length === 0) {
     throw new PrismError(`${what} must contain at least one email address`, "invalid");
   }
@@ -710,6 +710,15 @@ export class MailApi {
       }
       if (state === "expired") {
         throw new PrismError("The email send approval expired.", "approval_expired", 410);
+      }
+      if (state === "sending") {
+        throw new PrismError("This email approval is already being sent.", "approval_in_progress", 409);
+      }
+      if (state === "sent") {
+        throw new PrismError("This email approval was already used and sent.", "approval_replayed", 409);
+      }
+      if (state === "failed") {
+        throw new PrismError("Sending this email failed after approval.", "send_failed", 502);
       }
       if (Date.now() + interval > deadline) {
         throw new PrismError("Timed out waiting for the owner to approve sending this email.", "approval_timeout", 408);

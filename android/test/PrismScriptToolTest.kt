@@ -133,4 +133,27 @@ class PrismScriptToolTest {
         assertEquals(Tools.MAIL_LIST, PrismSdkAliases.resolveToolName("mail_list"))
         assertEquals(Tools.MATRIX_SEND, PrismSdkAliases.resolveToolName("matrix.send"))
     }
+
+    @Test
+    fun prismRunRefusesMultipleCardProducersUpFrontWithoutSideEffects() = runBlocking {
+        var calls = 0
+        val fakeMatrix = object : at.quickme.prism.assistant.AssistantTool(
+            Tools.MATRIX_SEND,
+            "Send Matrix message",
+            required = listOf(at.quickme.prism.assistant.stringParam("to", "Recipient")),
+        ) {
+            override suspend fun run(args: at.quickme.prism.assistant.core.Args): at.quickme.prism.assistant.ToolOutput {
+                calls++
+                return at.quickme.prism.assistant.ToolOutput("sent to ${args.string("to")}")
+            }
+        }
+        val tool = at.quickme.prism.assistant.buildPrismRunTool(listOf(fakeMatrix))
+        val batch = """[{"call":"matrix.send","args":{"to":"Alice"}},{"call":"matrix.send","args":{"to":"Bob"}}]"""
+        assertFailsWith<ToolArgumentException> {
+            tool.run(at.quickme.prism.assistant.core.Args(kotlinx.serialization.json.buildJsonObject {
+                put("calls", kotlinx.serialization.json.JsonPrimitive(batch))
+            }))
+        }
+        assertEquals(0, calls, "no delegate should run when batch is refused up front")
+    }
 }

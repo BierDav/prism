@@ -243,54 +243,8 @@ class AssistantSession(
         )
     }
 
-    private fun prismRunTool(delegates: List<AssistantTool>): AssistantTool {
-        val byName = delegates.associateBy { it.name }
-        val catalog = delegates.joinToString("\n") { tool ->
-            val sdkName = PrismSdkAliases.toolToSdk[tool.name] ?: tool.name
-            val params = (tool.required.map { "${it.name}*" } + tool.optional.map { it.name }).joinToString(", ")
-            "- $sdkName($params): ${tool.description}"
-        }
-        return object : AssistantTool(
-            Tools.PRISM_RUN,
-            "Run one or more Prism SDK calls in a single turn. Pass a JSON array of {\"call\": \"namespace.method\", \"args\": {...}} objects (at most ${PrismScriptRunner.MAX_STEPS} steps). Batch independent or sequential lookups together to minimize tool calls.\nAvailable calls:\n$catalog",
-            required = listOf(stringParam("calls", "JSON array of {\"call\": \"...\", \"args\": {...}} steps")),
-        ) {
-            override suspend fun run(args: Args): ToolOutput {
-                val steps = PrismScriptRunner.parse(args.string("calls"))
-                val cards = mutableListOf<at.quickme.prism.assistant.core.Card>()
-                val images = mutableListOf<AssistAttachment>()
-                val uis = mutableListOf<at.quickme.prism.assistant.core.UiChange>()
-                val results = PrismScriptRunner.run(steps) { toolName, stepArgs ->
-                    val target = byName[toolName]
-                        ?: throw at.quickme.prism.assistant.core.ToolArgumentException("Unknown or unavailable call: $toolName")
-                    val out = target.run(Args(stepArgs))
-                    if (out.card != null) {
-                        if (cards.isNotEmpty()) {
-                            throw at.quickme.prism.assistant.core.ToolArgumentException("prism_run: at most one step per batch may produce a card")
-                        }
-                        cards.add(out.card)
-                    }
-                    if (out.image != null) {
-                        if (images.isNotEmpty()) {
-                            throw at.quickme.prism.assistant.core.ToolArgumentException("prism_run: at most one step per batch may produce an image")
-                        }
-                        images.add(out.image)
-                    }
-                    if (out.ui != null) {
-                        if (uis.isNotEmpty()) {
-                            throw at.quickme.prism.assistant.core.ToolArgumentException("prism_run: at most one step per batch may produce a UI change")
-                        }
-                        uis.add(out.ui)
-                    }
-                    out.text
-                }
-                val formatted = PrismScriptRunner.format(results)
-                val anyFailed = results.any { !it.ok }
-                val text = if (anyFailed) "ERROR: batch stopped after step failure\n$formatted" else formatted
-                return ToolOutput(text, card = cards.lastOrNull(), image = images.lastOrNull(), ui = uis.lastOrNull())
-            }
-        }
-    }
+    private fun prismRunTool(delegates: List<AssistantTool>): AssistantTool =
+        buildPrismRunTool(delegates)
 
     private fun escalationTool(turn: Turns.Turn) = object : AssistantTool(
         Tools.ESCALATE_T3,
@@ -967,5 +921,57 @@ internal class AssistantMemory(context: Context) {
         const val LAST_TITLE = "harness_last_title"
         /** As the overlay's own (AssistMemory): a minute. */
         const val RESUME_MS = 60 * 1000L
+    }
+}
+
+/** Tools known to produce a transcript card, image, or UI change. */
+private val PRISM_RUN_CARD_PRODUCERS = setOf(
+    Tools.MATRIX_SEND,
+    Tools.WEATHER,
+    Tools.START_T3,
+    Tools.CREATE_SUBSCRIPTION,
+    Tools.DELETE_SUBSCRIPTION,
+    Tools.SHOW_UI,
+)
+
+internal fun buildPrismRunTool(delegates: List<AssistantTool>): AssistantTool {
+    val byName = delegates.associateBy { it.name }
+    val catalog = delegates.joinToString("\n") { tool ->
+        val sdkName = PrismSdkAliases.toolToSdk[tool.name] ?: tool.name
+        val params = (tool.required.map { "${it.name}*" } + tool.optional.map { it.name }).joinToString(", ")
+        "- $sdkName($params): ${tool.description}"
+    }
+    return object : AssistantTool(
+        Tools.PRISM_RUN,
+        "Run one or more Prism SDK calls in a single turn. Pass a JSON array of {\"call\": \"namespace.method\", \"args\": {...}} objects (at most ${PrismScriptRunner.MAX_STEPS} steps). Batch independent or sequential lookups together to minimize tool calls.\nAvailable calls:\n$catalog",
+        required = listOf(stringParam("calls", "JSON array of {\"call\": \"...\", \"args\": {...}} steps")),
+    ) {
+        override suspend fun run(args: Args): ToolOutput {
+            val steps = PrismScriptRunner.parse(args.string("calls"))
+            val cardSteps = steps.count { step ->
+                PrismSdkAliases.resolveToolName(step.call) in PRISM_RUN_CARD_PRODUCERS
+            }
+            if (cardSteps > 1) {
+                throw at.quickme.prism.assistant.core.ToolArgumentException(
+                    "prism_run: at most one step per batch may produce a card, image, or UI change (found $cardSteps); split them into separate calls"
+                )
+            }
+            var card: at.quickme.prism.assistant.core.Card? = null
+            var image: AssistAttachment? = null
+            var ui: at.quickme.prism.assistant.core.UiChange? = null
+            val results = PrismScriptRunner.run(steps) { toolName, stepArgs ->
+                val target = byName[toolName]
+                    ?: throw at.quickme.prism.assistant.core.ToolArgumentException("Unknown or unavailable call: $toolName")
+                val out = target.run(Args(stepArgs))
+                if (out.card != null && card == null) card = out.card
+                if (out.image != null && image == null) image = out.image
+                if (out.ui != null && ui == null) ui = out.ui
+                out.text
+            }
+            val formatted = PrismScriptRunner.format(results)
+            val anyFailed = results.any { !it.ok }
+            val text = if (anyFailed) "ERROR: batch stopped after step failure\n$formatted" else formatted
+            return ToolOutput(text, card = card, image = image, ui = ui)
+        }
     }
 }

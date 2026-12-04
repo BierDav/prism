@@ -735,13 +735,15 @@ pub async fn process_approval_answer(
         .approval_id
         .starts_with(crate::mail_api::MAIL_APPROVAL_PREFIX)
     {
+        let decoded_message =
+            std::str::from_utf8(&message).map_err(|_| "Invalid approval answer.".to_string())?;
         return crate::mail_api::answer_mail_approval(
             client,
             pusher,
             &stored_row,
             &decision,
             &req.requested_by,
-            &req.message,
+            decoded_message,
             &req.signature,
             now,
         )

@@ -281,7 +281,7 @@ pub struct MailMessage {
 }
 
 /// One attachment to include in an outgoing email.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MailAttachmentInput {
     pub filename: String,
@@ -292,7 +292,7 @@ pub struct MailAttachmentInput {
 }
 
 /// Request body for `POST /v1/mail/send`.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendMailRequest {
     pub to: Vec<String>,
@@ -998,13 +998,16 @@ fn bare_email(addr: &str) -> Result<String, String> {
     let email = if let Some(open) = s.rfind('<')
         && let Some(close) = s[open + 1..].find('>')
     {
+        if !s[open + 1 + close + 1..].trim().is_empty() {
+            return Err(format!("invalid email address: {addr:?}"));
+        }
         s[open + 1..open + 1 + close].trim()
     } else {
         s.as_str()
     };
     if !email.is_ascii()
         || !email.contains('@')
-        || email.contains([' ', '\t', '<', '>'])
+        || email.contains([' ', '\t', '<', '>', ',', ';', '"', '(', ')'])
         || email.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return Err(format!("invalid email address: {addr:?}"));
@@ -1057,15 +1060,35 @@ fn encode_rfc2047(val: &str) -> String {
 /// containing RFC 5322 specials (commas, quotes, etc.).
 fn encode_address_header(addr: &str) -> String {
     if let Some(open) = addr.rfind('<') {
-        let name = addr[..open].trim().trim_matches('"');
+        let raw_name = addr[..open].trim();
         let rest = addr[open..].trim();
+        let already_quoted = raw_name.len() >= 2 && raw_name.starts_with('"') && raw_name.ends_with('"');
+        let name = if already_quoted {
+            let inner = &raw_name[1..raw_name.len() - 1];
+            // Unescape quoted-pairs so re-escaping never doubles backslashes/quotes.
+            let mut unescaped = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\'
+                    && let Some(next) = chars.next()
+                {
+                    unescaped.push(next);
+                } else {
+                    unescaped.push(c);
+                }
+            }
+            unescaped
+        } else {
+            raw_name.to_string()
+        };
         if !name.is_empty() {
             if !name.is_ascii() {
-                return format!("{} {rest}", encode_rfc2047(name));
+                return format!("{} {rest}", encode_rfc2047(&name));
             }
-            if name
-                .chars()
-                .any(|c| matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | ':' | ';' | '@' | '\\' | ',' | '.' | '"'))
+            if already_quoted
+                || name
+                    .chars()
+                    .any(|c| matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | ':' | ';' | '@' | '\\' | ',' | '.' | '"'))
             {
                 let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
                 return format!("\"{escaped}\" {rest}");

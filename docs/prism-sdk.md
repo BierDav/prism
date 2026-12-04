@@ -300,9 +300,18 @@ inspection (`mail.get`), and owner-approved sending/replying (`mail.send`,
   (including an explicit `Delivers to` envelope list) and delivered via the
   SMTP/JMAP submission envelope, but are never written into MIME headers or
   stored JMAP Email objects.
-- **Send outcome:** failed sends record `failed` (not `sent`) on the approval.
-  A network timeout after SMTP `DATA` may still have delivered the mail; do not
-  blindly re-send without checking the Sent folder or asking the owner.
+- **Send outcome:** failed sends (including transient SMTP errors) transition
+  the approval to `failed` and use up the approval; request a new approval to
+  retry. A network timeout after SMTP `DATA` may still have delivered the mail;
+  do not blindly re-send without checking the Sent folder or asking the owner.
+- **Trust boundary:** `POST /v1/mail/send` with an `approvalId` is executed by
+  the cluster leader (using the leader's own `cfg.devices` to verify the owner's
+  SSH signature and atomically claim the single-use approval), never locally on
+  a dev host's `prism host` loopback server. Note that `mail.accounts`
+  credentials still replicate to every Rocky replica today, so a compromised dev
+  host with direct replica access can read those credentials; leader-only
+  execution enforces the approval boundary for SDK callers until per-role
+  credential isolation is added.
 
 ## Development
 

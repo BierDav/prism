@@ -42,8 +42,9 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// Prefix of Rocky `approvals` rows opened for SDK mail sends.
-pub const MAIL_APPROVAL_PREFIX: &str = "mail:";
-const MAIL_APPROVAL_MACHINE_PREFIX: &str = "mail:";
+pub const MAIL_APPROVAL_PREFIX: &str = rocky_prism::MAIL_APPROVAL_PREFIX;
+#[cfg(feature = "scripts")]
+const MAIL_APPROVAL_MACHINE_PREFIX: &str = rocky_prism::MAIL_APPROVAL_PREFIX;
 /// How long an email send approval stays valid (15 minutes).
 pub const MAIL_APPROVAL_SECS: i64 = 15 * 60;
 
@@ -125,8 +126,11 @@ static POLL_LIMITER: LazyLock<RateLimiter> =
 const STATE_OPEN: &str = "open";
 const STATE_APPROVED_PREFIX: &str = "approved:";
 const STATE_DECLINED_PREFIX: &str = "declined:";
+#[cfg(feature = "scripts")]
 const STATE_SENDING: &str = "sending";
+#[cfg(feature = "scripts")]
 const STATE_SENT: &str = "sent";
+#[cfg(feature = "scripts")]
 const STATE_FAILED: &str = "failed";
 const STATE_CLOSED: &str = "closed";
 
@@ -137,12 +141,14 @@ struct SignedMailDecision {
     signature: String,
 }
 
+#[cfg(feature = "scripts")]
 fn approval_caller(row: &ApprovalRow) -> &str {
     row.machine
         .strip_prefix(MAIL_APPROVAL_MACHINE_PREFIX)
         .unwrap_or(&row.machine)
 }
 
+#[cfg(feature = "scripts")]
 fn mail_machine_key(caller: &str) -> String {
     format!("{MAIL_APPROVAL_MACHINE_PREFIX}{caller}")
 }
@@ -511,10 +517,31 @@ async fn consume_approved_mail(
             "forbidden",
         )
     })?;
-    if !proof.message.contains(approval_id) || !proof.message.contains("accept") {
+    let stored_view: ApprovalView = serde_json::from_str(&row.payload).map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Stored email approval payload is invalid.",
+            "unavailable",
+        )
+    })?;
+    let mut signed_view: ApprovalView = serde_json::from_str(&proof.message).map_err(|_| {
+        error(
+            StatusCode::FORBIDDEN,
+            "Signed approval message is not a valid ApprovalView.",
+            "forbidden",
+        )
+    })?;
+    let signed_decision = signed_view.decision.clone();
+    signed_view.decision = stored_view.decision.clone();
+    let expected_suffix = format!(".{payload_hash}");
+    if signed_view.id != approval_id
+        || signed_decision != "accept"
+        || !signed_view.id.ends_with(&expected_suffix)
+        || signed_view != stored_view
+    {
         return Err(error(
             StatusCode::FORBIDDEN,
-            "Signed approval message does not match this email approval.",
+            "Signed approval message does not match this email approval or payload.",
             "forbidden",
         ));
     }
@@ -564,7 +591,7 @@ pub struct GetParams {
 }
 
 #[cfg(feature = "scripts")]
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendMailHttpRequest {
     #[serde(flatten)]
@@ -809,6 +836,58 @@ pub(crate) async fn send_mail(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        // Approved sends must run on the cluster leader (with the leader's own
+        // `cfg.devices`), never locally on a dev host's `prism host` loopback.
+        if state.host_token.is_some() {
+            let Some(cluster_url) = state
+                .host_cluster_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Approved email sends must be executed by the cluster leader, not a dev host.",
+                    "unavailable",
+                );
+            };
+            let Some(token) = state.host_token.as_deref() else {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Missing host token to forward approved email send to cluster leader.",
+                    "unavailable",
+                );
+            };
+            let url = format!("{}/v1/mail/send", cluster_url.trim_end_matches('/'));
+            let http = reqwest::Client::builder()
+                .timeout(REQUEST_TIMEOUT)
+                .build()
+                .unwrap_or_default();
+            return match http
+                .post(&url)
+                .bearer_auth(token)
+                .json(&req)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = StatusCode::from_u16(resp.status().as_u16())
+                        .unwrap_or(StatusCode::BAD_GATEWAY);
+                    let body = resp.bytes().await.unwrap_or_default();
+                    (
+                        status,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        body,
+                    )
+                        .into_response()
+                }
+                Err(e) => error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Could not forward approved email send to cluster leader: {e}"),
+                    "unavailable",
+                ),
+            };
+        }
         if let Err(resp) = consume_approved_mail(
             &state.client,
             &state.cfg,
@@ -903,7 +982,7 @@ pub(crate) async fn send_mail(
             "unavailable",
         );
     }
-    let approval_id = format!("{MAIL_APPROVAL_PREFIX}{}", hex::encode(rand));
+    let approval_id = format!("{MAIL_APPROVAL_PREFIX}{}.{payload_hash}", hex::encode(rand));
     let expires_at = now + MAIL_APPROVAL_SECS;
     let view = match mail_approval_view(
         &approval_id,
@@ -1138,7 +1217,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mail_approval_verifies_signature_rejects_forged_state_and_concurrent_double_spend() {
+    async fn mail_approval_real_phone_path_verifies_signature_rejects_forged_and_double_spend() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().display().to_string();
         let client = PrismClient::open_or_create(path, None).await.unwrap();
@@ -1147,14 +1226,10 @@ mod tests {
 
         let req = sample_req("Quarterly report");
         let hash = mail_payload_hash("me@example.com", &req);
-        let msg = "approve mail:sig-1 accept";
-        let (pubkey, sig) = test_ed25519_sshsig(msg);
-        let mut cfg = Config::default();
-        cfg.devices
-            .insert("pixel".into(), crate::config::DeviceConfig { key: pubkey });
+        let approval_id = format!("{MAIL_APPROVAL_PREFIX}sig1.{hash}");
 
         let view = mail_approval_view(
-            "mail:sig-1",
+            &approval_id,
             "dev-host",
             "me@example.com",
             &req,
@@ -1163,13 +1238,22 @@ mod tests {
             now + 600,
         )
         .unwrap();
+        // Serialize exactly like Kotlin's `Approvals.message(approval)` (including `"lines"`).
+        let signed_json = serde_json::to_string(&view).unwrap();
+        assert!(signed_json.contains("\"lines\":true"));
+        assert!(signed_json.contains("\"lines\":false"));
+        let (pubkey, sig) = test_ed25519_sshsig(&signed_json);
+        let mut cfg = Config::default();
+        cfg.devices
+            .insert("pixel".into(), crate::config::DeviceConfig { key: pubkey });
+
         client
             .upsert_open_approval(&ApprovalRow {
-                approval_id: "mail:sig-1".into(),
+                approval_id: approval_id.clone(),
                 machine: mail_machine_key("dev-host"),
                 thread_id: String::new(),
                 request_id: hash.clone(),
-                payload: serde_json::to_string(&view).unwrap(),
+                payload: signed_json.clone(),
                 state: STATE_OPEN.into(),
                 created_at: now,
                 updated_at: now,
@@ -1177,28 +1261,54 @@ mod tests {
             .await
             .unwrap();
 
-        // Record signed approval.
-        let stored = client.get_open_approval("mail:sig-1").await.unwrap().unwrap();
-        answer_mail_approval(&client, &pusher, &stored, "accept", "pixel", msg, &sig, now + 1)
+        // Drive the real phone path: base64(JSON) -> `process_approval_answer` -> `consume_approved_mail`.
+        let answer_req = rocky_prism::ApprovalAnswerRow {
+            request_id: "ans-1".into(),
+            approval_id: approval_id.clone(),
+            requested_by: "pixel".into(),
+            requested_at: now + 1,
+            message: data_encoding::BASE64.encode(signed_json.as_bytes()),
+            signature: sig,
+            claimed_by: None,
+            claimed_at: None,
+            done_at: None,
+            error: String::new(),
+        };
+        crate::approvals::process_approval_answer(
+            &client,
+            &cfg,
+            &pusher,
+            &answer_req,
+            &[],
+            now + 1,
+        )
+        .await
+        .expect("real phone approval answer must succeed");
+
+        // Payload mismatch is rejected before consuming.
+        let wrong_hash = mail_payload_hash("me@example.com", &sample_req("Tampered subject"));
+        let err = consume_approved_mail(&client, &cfg, &approval_id, "dev-host", &wrong_hash, now + 2)
             .await
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
 
         // Two concurrent consumers: exactly one succeeds, the other gets 409.
         let (r1, r2) = tokio::join!(
-            consume_approved_mail(&client, &cfg, "mail:sig-1", "dev-host", &hash, now + 2),
-            consume_approved_mail(&client, &cfg, "mail:sig-1", "dev-host", &hash, now + 2),
+            consume_approved_mail(&client, &cfg, &approval_id, "dev-host", &hash, now + 2),
+            consume_approved_mail(&client, &cfg, &approval_id, "dev-host", &hash, now + 2),
         );
         let ok_count = [r1.is_ok(), r2.is_ok()].into_iter().filter(|&b| b).count();
         assert_eq!(ok_count, 1, "exactly one concurrent consumer may succeed");
 
         // Forged state string without a valid signature is rejected with 403.
+        let forged_id = format!("{MAIL_APPROVAL_PREFIX}forged.{hash}");
         client
             .upsert_open_approval(&ApprovalRow {
-                approval_id: "mail:forged".into(),
+                approval_id: forged_id.clone(),
                 machine: mail_machine_key("dev-host"),
                 thread_id: String::new(),
                 request_id: hash.clone(),
-                payload: serde_json::to_string(&view).unwrap(),
+                payload: signed_json,
                 state: STATE_OPEN.into(),
                 created_at: now,
                 updated_at: now,
@@ -1206,10 +1316,10 @@ mod tests {
             .await
             .unwrap();
         client
-            .transition_approval_state("mail:forged", STATE_OPEN, "approved:pixel", now + 1)
+            .transition_approval_state(&forged_id, STATE_OPEN, "approved:pixel", now + 1)
             .await
             .unwrap();
-        let err = consume_approved_mail(&client, &cfg, "mail:forged", "dev-host", &hash, now + 2)
+        let err = consume_approved_mail(&client, &cfg, &forged_id, "dev-host", &hash, now + 2)
             .await
             .unwrap_err();
         assert_eq!(err.status(), StatusCode::FORBIDDEN);
@@ -1244,6 +1354,14 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+        // `approval_answer_host` strips `MAIL_APPROVAL_PREFIX` from `row.machine`.
+        assert!(
+            client
+                .approval_answer_host("mail:keep-open", now)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }
