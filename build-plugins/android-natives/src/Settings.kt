@@ -19,6 +19,12 @@ interface Settings {
      */
     val rustAbis: List<String> get() = listOf("arm64-v8a", "armeabi-v7a")
 
+    /**
+     * More crates' cdylibs, each as `<crate> <library>` (`cargo rustc -p`, the library's name without `lib` and
+     * extension), built like [crate] but for every one of [abis]: libraries every device loads.
+     */
+    val crates: List<String> get() = emptyList()
+
     /** The API level the NDK's clang targets: the app's minSdk. */
     val minSdk: Int get() = 31
 

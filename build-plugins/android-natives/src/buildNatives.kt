@@ -31,6 +31,7 @@ import kotlin.io.path.readBytes
  * - [crate]'s cdylib for each of [rustAbis] (some of [abis]), built by cargo with the workspace's `android` profile (small: opt-level s,
  *   fat LTO, stripped, as the library is stored uncompressed in the APK) and linked by the NDK's clang for 16 KB
  *   pages.
+ * - each of [crates] (`<crate> <library>`) the same way, for every one of [abis].
  *   Rust's standard library for each target comes from rustup (`rustup target add`); without rustup it must
  *   already be installed.
  * - every one of [prebuilts]: downloaded into [downloads] unless it is there with its hash, its `lib/<abi>/` libraries
@@ -51,6 +52,7 @@ fun buildNatives(
     library: String,
     abis: List<String>,
     rustAbis: List<String>,
+    crates: List<String>,
     minSdk: Int,
     ndkVersion: String,
     prebuilts: List<String>,
@@ -64,6 +66,12 @@ fun buildNatives(
     for (prebuilt in prebuilts) unpack(fetch(prebuilt, downloads), staging, abis)
     check(abis.containsAll(rustAbis)) { "rustAbis $rustAbis are not all in abis $abis" }
     buildRust(root, crate, library, rustAbis, minSdk, ndkVersion, staging / "lib")
+    for (extra in crates) {
+        val (extraCrate, extraLibrary) = extra.trim().split(Regex("\\s+")).also {
+            check(it.size == 2) { "a crate is `<crate> <library>`, not `$extra`" }
+        }
+        buildRust(root, extraCrate, extraLibrary, abis, minSdk, ndkVersion, staging / "lib")
+    }
     // Every ABI's directory, even one without a prebuilt, so syncTree has something to compare against.
     abis.forEach { (staging / "lib" / it).createDirectories() }
     (staging / "java").createDirectories()

@@ -1825,6 +1825,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism-markdown"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "prism-uniffi-bindgen"
 version = "0.1.0"
 dependencies = [

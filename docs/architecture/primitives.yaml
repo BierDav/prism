@@ -32,6 +32,17 @@ primitives:
     adrs:
       - docs/decisions/0002-inbox-and-garden.md
 
+  - id: assistant-markdown
+    group: clients
+    name: Assistant Markdown engine
+    summary: The Android assistant's answers rendered by enriched-markdown, the engine T3's mobile app uses, vendored without React Native (md4c, streaming repair, renderers) with its JNI adapter as a Rust-built native library.
+    code:
+      - vendor/enriched-markdown/
+      - android/src/at/quickme/prism/assistant/AssistantMarkdown.kt
+    docs:
+      - vendor/enriched-markdown/README.md
+    adrs: []
+
   - id: macos-app
     group: clients
     name: macOS app

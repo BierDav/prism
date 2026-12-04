@@ -22,6 +22,10 @@ plugins:
     library: rocky_prism_ffi
     abis: [arm64-v8a, armeabi-v7a]
     rustAbis: [arm64-v8a]
+    # The assistant's Markdown engine (../vendor/enriched-markdown), for
+    # every ABI: small (C and C++, no LTO of minutes).
+    crates:
+      - prism-markdown prism_markdown
     minSdk: 31
     prebuilts:
       # `<sha256> <url>`: android/netbird and android/shizuku, built by
@@ -30,6 +34,9 @@ plugins:
 
 dependencies:
   - ../shared
+  # The assistant's Markdown (assistant/AssistantMarkdown.kt): the engine
+  # T3's mobile app renders chat with, vendored.
+  - ../vendor/enriched-markdown
   - $libs.coroutines.android
   - $libs.activity.compose
   - $libs.material3
