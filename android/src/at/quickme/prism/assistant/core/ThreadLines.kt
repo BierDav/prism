@@ -173,8 +173,14 @@ object ThreadStatus {
         return Fallback(state(agent), name, line)
     }
 
-    /** What a status surface may be built of: layout and text, nothing that acts, loads or asks. */
-    val DISPLAY_ONLY = setOf("Text", "Icon", "Row", "Column", "List", "Card", "Divider")
+    /**
+     * What a status surface may be built of: layout, text and the status
+     * components (PrismCatalog.status: Progress, Metric, Checklist), nothing
+     * that acts, loads or asks. The worker also lets Image and Tabs through
+     * (docs/prism-sdk.md); the overlay doesn't (an image would fetch an
+     * untrusted URL from the phone), and shows the fallback instead.
+     */
+    val DISPLAY_ONLY = setOf("Text", "Icon", "Row", "Column", "List", "Card", "Divider") + PrismCatalog.status.map { it.name }
 
     /** At most this many components: a status, not a page. */
     const val MAX_COMPONENTS = 60

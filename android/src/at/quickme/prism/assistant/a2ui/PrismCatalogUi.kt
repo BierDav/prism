@@ -161,7 +161,7 @@ fun prismCatalog(context: Context): A2uiCatalog {
     )
     return A2uiCatalog(
         catalogId = PrismCatalog.ID,
-        components = basic.components + PrismCatalog.cards.map(::CardComponent) + ToolResultComponent,
+        components = basic.components + statusComponents + PrismCatalog.cards.map(::CardComponent) + ToolResultComponent,
         // Only functions that compute: openUrl would make the phone act from a surface the model wrote.
         functions = A2uiFunctionCollection(basic.toA2uiCatalog().functions.filter { it.definition.name in PrismCatalog.FUNCTIONS }),
     )
@@ -232,12 +232,20 @@ private object ToolResultComponent : A2uiComponent {
 
 // --- Layout ---
 
-/** A child by its reference, drawn when it resolved; [weighted] gives a Row's or Column's child its weight. */
+/**
+ * A child by its reference, drawn when it resolved; [weighted] gives a Row's
+ * or Column's child its weight. In a Row ([tiles]) a tile (a Metric) without
+ * a weight of its own takes an equal share.
+ */
 @Composable
-private fun A2uiComponentScope.Child(ref: A2uiComponentReference, modifier: Modifier = Modifier, weighted: (Modifier, Float) -> Modifier = { m, _ -> m }) {
+private fun A2uiComponentScope.Child(
+    ref: A2uiComponentReference, modifier: Modifier = Modifier, tiles: Boolean = false,
+    weighted: (Modifier, Float) -> Modifier = { m, _ -> m },
+) {
     val state = observeA2uiComponentState(ref)
     if (state is A2uiComponentState.Success) {
         val weight = state.component.properties[A2uiBasicCatalogV1.WeightProperty]?.toFloat()?.takeIf { it > 0f }
+            ?: 1f.takeIf { tiles && state.component.type in TILES }
         A2uiComponent(state.component, if (weight != null) weighted(modifier, weight) else modifier)
     }
 }
@@ -282,7 +290,7 @@ private object RowUi : RowSpec {
         ) {
             val row: RowScope = this
             children.forEach { ref ->
-                Child(ref, if (justify == RowSpec.Justify.Stretch) with(row) { Modifier.weight(1f) } else Modifier) { m, w -> with(row) { m.weight(w) } }
+                Child(ref, if (justify == RowSpec.Justify.Stretch) with(row) { Modifier.weight(1f) } else Modifier, tiles = true) { m, w -> with(row) { m.weight(w) } }
             }
         }
     }

@@ -2,7 +2,8 @@
 // thread's rows going on with the chat's own (Open in T3 and Stop in the
 // title bar, a follow-up still sending); in the overlay, only where the
 // thread is now (the fallback line, or the status surface the thread
-// composes), and what it asks inline: its question and its approval.
+// composes: text, a progress bar, metric tiles, a checklist, or all of
+// them), and what it asks inline: its question and its approval.
 
 package at.quickme.prism.previews
 
@@ -123,6 +124,66 @@ private fun ThreadQuestionPreview() = OverlayThread {
 private fun ThreadApprovalPreview() = OverlayThread {
     followed(it, activity(state = "waiting"), approval = Sample.approval())
 }
+
+/** A status as a progress bar: how far the backup is, and a step that can't tell (it moves on its own). */
+@PartPreviews
+@Composable
+private fun ThreadStatusProgressPreview() = OverlayThread { followed(it, activity(surface = status(
+    """{"id": "root", "component": "Column", "children": ["title", "bar", "verify"]},
+       {"id": "title", "component": "Text", "text": "Backing up Paperless", "variant": "h4"},
+       {"id": "bar", "component": "Progress", "value": {"@path": "/done"}, "label": "2 of 3 snapshots written"},
+       {"id": "verify", "component": "Progress", "label": "Checking the repository"}""",
+    """{"done": 0.66}""",
+))) }
+
+/** A status as a metrics dashboard: four tiles in two rows, each in its tone. */
+@PartPreviews
+@Composable
+private fun ThreadStatusMetricsPreview() = OverlayThread { followed(it, activity(surface = status(
+    """{"id": "root", "component": "Column", "children": ["title", "top", "bottom"]},
+       {"id": "title", "component": "Text", "text": "Upload test benchmark", "variant": "h4"},
+       {"id": "top", "component": "Row", "children": ["tests", "p95"]},
+       {"id": "bottom", "component": "Row", "children": ["flaky", "cost"]},
+       {"id": "tests", "component": "Metric", "label": "Tests", "value": "412/415", "caption": "3 failing", "tone": "warning"},
+       {"id": "p95", "component": "Metric", "label": "p95", "value": 41.5, "unit": "ms", "caption": "−12% since main", "tone": "good"},
+       {"id": "flaky", "component": "Metric", "label": "Flaky runs", "value": 2, "caption": "of 50", "tone": "bad"},
+       {"id": "cost", "component": "Metric", "label": "Spent", "value": {"@path": "/cost"}, "unit": "USD"}""",
+    """{"cost": 1.84}""",
+))) }
+
+/** A status as a checklist: done, failed, skipped, the active step spinning, pending; "n of m" at the top. */
+@PartPreviews
+@Composable
+private fun ThreadStatusChecklistPreview() = OverlayThread { followed(it, activity(surface = status(
+    """{"id": "root", "component": "Checklist", "title": "Fix the stale backup", "items": [
+         {"label": "Find why the job stopped", "state": "done"},
+         {"label": "Read the restic logs", "state": "failed"},
+         {"label": "Notify on Matrix", "state": "skipped"},
+         {"label": "Remove the stale lock", "state": "active"},
+         {"label": "Run the backup and verify it", "state": "pending"}]}""",
+))) }
+
+/** A status that mixes them all: heading and detail, progress, two tiles and a long checklist (only where it stands). */
+@PartPreviews
+@Composable
+private fun ThreadStatusMixedPreview() = OverlayThread { followed(it, activity(surface = status(
+    """{"id": "root", "component": "Column", "children": ["title", "detail", "bar", "tiles", "steps"]},
+       {"id": "title", "component": "Text", "text": "Fixing the flaky upload test", "variant": "h3"},
+       {"id": "detail", "component": "Text", "text": "Bisecting the retry change on david-tp", "variant": "caption"},
+       {"id": "bar", "component": "Progress", "value": 0.4, "label": "Bisect 4 of 10"},
+       {"id": "tiles", "component": "Row", "children": ["pass", "time"]},
+       {"id": "pass", "component": "Metric", "label": "Passing", "value": "47/50", "tone": "warning"},
+       {"id": "time", "component": "Metric", "label": "Runtime", "value": 3.2, "unit": "min"},
+       {"id": "steps", "component": "Checklist", "items": [
+         {"label": "Reproduce", "state": "done"}, {"label": "Write a failing test", "state": "done"},
+         {"label": "Bisect", "state": "active"}, {"label": "Fix the race", "state": "pending"},
+         {"label": "Run 50 times", "state": "pending"}, {"label": "Open the PR", "state": "pending"}]}""",
+))) }
+
+/** A status surface of [components] (A2UI v1.0, Prism's catalog) and [data]. */
+private fun status(components: String, data: String = "{}") = Json.parseToJsonElement(
+    """{"surfaceId": "status", "catalogId": "https://prism.quickme.at/a2ui/catalog/v1", "components": [$components], "dataModel": $data}""",
+) as JsonObject
 
 /** What a thread might compose as its status: a heading, a line bound to its data model, a divider and a check. */
 private val STATUS_SURFACE = Json.parseToJsonElement(
