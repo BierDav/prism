@@ -180,6 +180,18 @@ private fun ThreadStatusMixedPreview() = OverlayThread { followed(it, activity(s
          {"label": "Run 50 times", "state": "pending"}, {"label": "Open the PR", "state": "pending"}]}""",
 ))) }
 
+/** Status text with an inline Markdown link and a URL, both displayed as plain text. */
+@PartPreviews
+@Composable
+private fun ThreadStatusLinkPreview() = OverlayThread {
+    val surface = status(
+        """{"id": "root", "component": "Column", "children": ["title", "body"]},
+           {"id": "title", "component": "Text", "text": "CI is red on main", "variant": "h4"},
+           {"id": "body", "component": "Text", "text": "See [the failing run](https://ci.example/run/9) and https://ci.example/logs. **3 tests** time out."}""",
+    )
+    followed(it, activity(surface = surface)).copy(onExpand = null)
+}
+
 /** A status surface of [components] (A2UI v1.0, Prism's catalog) and [data]. */
 private fun status(components: String, data: String = "{}") = Json.parseToJsonElement(
     """{"surfaceId": "status", "catalogId": "https://prism.quickme.at/a2ui/catalog/v1", "components": [$components], "dataModel": $data}""",
