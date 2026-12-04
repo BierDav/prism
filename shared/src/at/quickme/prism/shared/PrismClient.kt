@@ -484,6 +484,53 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
         )
     }
 
+    /** Messages for this phone to resolve or deliver, oldest first. */
+    @Throws(Exception::class)
+    suspend fun outboundMessageWork(): OutboundMessageWork =
+        decode(send("POST", "/v1/outbound-messages/sweep"), OutboundMessageWork.serializer())
+
+    /** Resolves the recipient before the owner can approve it, or reports why resolution failed. */
+    @Throws(Exception::class)
+    suspend fun resolveMessage(id: String, roomId: String = "", roomName: String = "", account: String = "", error: String? = null) {
+        send(
+            "POST",
+            "/v1/outbound-messages/${T3Links.encode(id)}/resolved",
+            buildJsonObject {
+                if (error != null) {
+                    put("error", error)
+                } else {
+                    put("roomId", roomId)
+                    put("roomName", roomName)
+                    put("account", account)
+                }
+            },
+        )
+    }
+
+    /** Takes an approved message and verifies its signature with this phone's keystore key. */
+    @Throws(Exception::class)
+    suspend fun claimMessage(id: String, publicKey: String): ApprovedMessage =
+        decode(
+            send(
+                "POST",
+                "/v1/outbound-messages/${T3Links.encode(id)}/claim",
+                buildJsonObject { put("publicKey", publicKey) },
+            ),
+            OutboundMessageClaim.serializer(),
+        ).send
+
+    /** Records the Matrix [eventId] for a claimed message or why sending failed ([error]). */
+    @Throws(Exception::class)
+    suspend fun finishMessage(id: String, eventId: String = "", error: String? = null) {
+        send(
+            "POST",
+            "/v1/outbound-messages/${T3Links.encode(id)}/done",
+            buildJsonObject {
+                if (error != null) put("error", error) else put("eventId", eventId)
+            },
+        )
+    }
+
     /** Pending outgoing call requests from a Mac. */
     @Throws(Exception::class)
     suspend fun pendingCallRequests(): List<CallRequest> =

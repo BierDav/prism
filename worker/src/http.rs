@@ -31,6 +31,10 @@ const MAX_NOTIFY_BODY_BYTES: usize = 16 << 10;
 pub struct AppState {
     pub client: Arc<PrismClient>,
     pub event_key: Option<Vec<u8>>,
+    /// On `prism host`, the host's own machine token
+    /// (`PRISM_HOST_MACHINE_TOKEN(_FILE)`): a bearer equal to it is this host
+    /// ([`Self::node`]) without the event key, which only the workers hold.
+    pub host_token: Option<Arc<str>>,
     pub now_fn: Arc<dyn Fn() -> i64 + Send + Sync>,
     pub rocky: Option<RockyRoute>,
     /// When set, Alertmanager's webhook must carry it as a bearer token.
@@ -68,6 +72,7 @@ impl AppState {
         Self {
             client,
             event_key,
+            host_token: None,
             now_fn: Arc::new(|| Utc::now().timestamp()),
             rocky: None,
             alerts_token: None,
@@ -292,6 +297,23 @@ pub fn api_routes(state: AppState) -> Router {
             get(crate::memories::get_memory)
                 .put(crate::memories::put_memory)
                 .delete(crate::memories::delete_memory),
+        )
+        .route(
+            "/v1/threads/{id}/status",
+            Permission::DevHost,
+            get(crate::agent_status::get_status)
+                .put(crate::agent_status::put_status)
+                .delete(crate::agent_status::delete_status),
+        )
+        .route(
+            "/v1/outbound-messages",
+            Permission::DevHost,
+            post(crate::agent_status::post_message),
+        )
+        .route(
+            "/v1/outbound-messages/{id}",
+            Permission::DevHost,
+            get(crate::agent_status::get_message),
         )
         .route(
             "/v1/automations",

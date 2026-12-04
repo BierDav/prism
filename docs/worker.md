@@ -1360,6 +1360,7 @@ settings are environment variables:
 | `PRISM_HOST_APK_STORE` | Where uploaded APKs are stored: `relay` (default during rollout, passes uploads to `PRISM_HOST_CLUSTER_URL` so `stored_on` names a worker pod) or `local` (stored on this host once every serving worker can relay from hosts). |
 | `PRISM_HOST_CONFIG` | The HTTP API settings file (default `/etc/prism/config.json`). Its `machines.<name>.prism_url` entries are the only addresses this host fetches other hosts' APKs from. |
 | `PRISM_EVENT_KEY(_FILE)` | The worker event key from fleet. Machine tokens and admin tokens work on both servers. |
+| `PRISM_HOST_MACHINE_TOKEN(_FILE)` | This host's own machine token (fleet's `token_file` in `/etc/prism/client.json`). Without the event key, the host accepts this exact token as itself on its machine, dev-host and memory routes. The Prism SDK on the host uses those routes, and every other token gets 401. A token issued for another machine name is ignored. A dev host never needs the event key, which can mint every machine's token. |
 | `PRISM_HOST_HEALTH_URL` | The health URL it registers for others to probe (default `http://<NetBird address>:7412/health`; the `<machine>.netbird.cloud` name is registered beside it for people to read only). |
 | `PRISM_HOST_T3_ORIGIN` | This host's T3 (default `http://127.0.0.1:3773`). |
 | `PRISM_HOST_T3_TOKEN(_FILE)` | A full-access T3 MCP session: launches, follow-ups, stops, alert fixes, questions, and local T3 scans. |

@@ -1,7 +1,9 @@
 # Prism SDK (`@prism/sdk`)
 
 The scripting-first surface of the agent platform
-(docs/proposals/agent-platform.md, "Platform primitives", items 1, 2 and 9).
+(docs/proposals/agent-platform.md, "Platform primitives", items 1, 2 and 9),
+and the way a T3 thread reports to the owner's phone and messages as the
+owner.
 Agents write normal TypeScript and run it with Bun. They don't load a large
 MCP tool catalog. The code is in `sdk/`.
 
@@ -11,6 +13,8 @@ import { prism } from "@prism/sdk";
 const hits = await prism.docs.search("credential proxy"); // compact hits
 const doc = await prism.docs.get(hits[0].topic);           // one full topic
 const res = await prism.fetch("issues", "https://git.example.com/api/v1/repos/me/app/issues");
+await prism.status.set({ title: "Triaging open issues", progress: 0.3 }); // on the owner's phone
+await prism.messages.send({ to: "Anna", text: "Triage done." });          // after the owner approves
 ```
 
 This document defines the HTTP contract between the SDK and the Prism host.
@@ -31,6 +35,21 @@ this order:
 With no URL, the client calls the loopback `prism host` at
 `http://127.0.0.1:7412`. A non-loopback URL requires a token. The client
 sends the token as `Authorization: Bearer <token>`.
+
+The calls about a thread (`status`, and `messages` for the thread it names)
+use the calling T3 thread: `new PrismClient({ threadId })`, else
+`PRISM_THREAD_ID`, else `T3CODE_THREAD_ID`, which T3 sets in the shells of
+every agent it runs (Claude, Codex, ACP and Pi providers alike). A status
+call without any of them throws `config`; a call can name another thread
+with `{ threadId }`.
+
+On the dev hosts fleet installs the SDK at `~/node_modules/@prism/sdk`, so a
+script anywhere under the owner's home imports `@prism/sdk`. Scripts elsewhere
+can import `/etc/prism/sdk/src/index.ts`. The token is the host's own
+machine token, `token_file` in `/etc/prism/client.json`, which the owner's
+agents can read; the URL is the loopback `prism host`. `prism host` gets
+the same file as `PRISM_HOST_MACHINE_TOKEN_FILE` and accepts that one token
+as itself without the cluster's event key (docs/worker.md, "prism host").
 
 The `prism` export creates its client on first use. Importing the SDK never
 throws. A missing configuration throws `PrismError` with code `config` on the
@@ -58,6 +77,11 @@ single `authorize()` gate (platform primitive 3).
 | `memory.get(key)` | `GET /v1/memories/{key}` | | `{"memory": MemoryEntry}` |
 | `memory.save(input)` | `PUT /v1/memories/{key}` | `{content, tags?, expectedVersion?, sourceAgent?}` | `{"memory": MemoryEntry}` |
 | `memory.delete(key, {expectedVersion})` | `DELETE /v1/memories/{key}[?expectedVersion=N]` | | `204 No Content` |
+| `status.set(surface \| summary, {threadId})` | `PUT /v1/threads/{thread}/status` | `{surface}` | `{"status": AgentStatus}` |
+| `status.get({threadId})` | `GET /v1/threads/{thread}/status` | | `{"status": AgentStatus}` (`404` when none) |
+| `status.clear({threadId})` | `DELETE /v1/threads/{thread}/status` | | `204 No Content` |
+| `messages.send(input)` | `POST /v1/outbound-messages` | `{to, text, network?, threadId?, requestId?}` | `202 {"message": OutboundMessage}` |
+| `messages.get(id)`, `messages.wait(id)` | `GET /v1/outbound-messages/{id}` | | `{"message": OutboundMessage}` |
 
 The SDK's own docs topics (`prism.docs.get("types.MemoryEntry")`) define the
 shapes, generated from `sdk/src/types.ts`.
@@ -119,6 +143,128 @@ session (platform primitive 9). Entries are keyed by `key` and carry `version`
 and `verifiedAt`. Writes are verify-first: omit `expectedVersion` when creating
 a new memory, or pass the `version` you read and verified when updating or
 deleting (`409 conflict` on mismatch).
+
+### Status
+
+A T3 thread shows the owner what it is doing: `prism.status.set` publishes
+its current status, which the phone draws with the thread's activity
+(`GET /v1/agents/{id}/activity` answers it as `statusSurface`,
+docs/prism-api.md). Each call replaces the status; the thread chooses the
+layout and changes it whenever its task changes. A thread Prism starts on
+a dev host (a machine in the worker's `publish.machines`) is told so in
+its first message (`SDK_PROMPT_NOTE`, worker/src/agent_status.rs); threads
+it starts elsewhere are not, since the SDK is installed only on dev hosts.
+Fleet tells other T3 threads only in its `full` agent-instructions
+profile.
+
+The status is an A2UI v1.0 surface, `createSurface`'s shape (`Surface` in
+android/…/assistant/core/A2ui.kt): `{surfaceId, catalogId, components,
+dataModel}`, with Prism's catalog
+(`https://prism.quickme.at/a2ui/catalog/v1`) and the component `root`
+drawn. `status.set` also takes a `StatusSummary` (`title`, `detail`,
+`progress`, `progressLabel`, `metrics`, `steps`) and builds the surface
+(`statusSurface()` in sdk/src/client.ts).
+
+The worker validates every surface (`validate_surface`) and refuses it with
+`400 invalid`. Invalid surfaces include details in `problems`.
+
+- At most 100 components and 16 KiB of JSON; unique component IDs, a
+  `root`, references that resolve, no cycles.
+- Only display components: `Text`, `Image`, `Icon`, `Row`, `Column`,
+  `List`, `Card`, `Tabs`, `Divider`, and the status components below. No
+  `Button`, inputs, `Modal`, the assistant's cards or `ToolResult`.
+- Only each component's own properties. No `action`, `checks` or
+  `sendDataModel`, and `@call` only for the catalog's computing functions
+  (`formatString`, `formatNumber`, …; never `openUrl`). A status never
+  makes the phone act.
+- The worker checks the count, size and nesting depth (8) before walking
+  the JSON, and cuts quoted values on character boundaries in its errors.
+
+A status is untrusted text from an agent, so an app must draw it with an
+inert renderer: no network fetch for `Image` or `Icon` (show a placeholder,
+or only an image already on the device), no clickable links or Markdown
+links, and no action on tap beyond expanding the thread.
+
+The status components, which the apps draw (the JSON contract with the
+Android and macOS renderers):
+
+| Component | Properties |
+| --- | --- |
+| `Progress` | `value`: number from 0 to 1 or a binding, none while unknown; `label`: string. |
+| `Metric` | `label`* and `value`* (string or number); `unit`, `caption`: strings; `tone`: `neutral`, `good`, `warning` or `bad`. Several in a `Row` make tiles. |
+| `Checklist` | `items`*: `[{label, state}]` or a binding, `state` one of `pending`, `active`, `done`, `failed`, `skipped`; `title`: string. |
+
+String properties take a literal or a binding (`{"@path": "/key"}`); all
+components take `weight`. Only the dev host recorded for the thread may
+publish or clear its status. Ownership is checked on every write and fails
+closed: a thread no scan has recorded yet is `not_found`, so retry after
+Prism's next scan of running T3 threads. Status updates are limited to one
+every five seconds per thread (`429 rate_limited` with `retryAfter`, which
+`status.set` waits out once); writing an unchanged status costs nothing.
+Statuses expire after seven days without an update.
+
+### Messages
+
+`prism.messages.send({to, text})` asks to send a message as the owner over
+Matrix. Prism uses the same signed approval flow as for T3 command approvals.
+
+1. The host queues the message in `resolving` and wakes the owner's phone.
+   The phone resolves `to` the same way as `matrix_send`, using a room ID,
+   room name or a contact's chat. If recipient lookup fails (no match,
+   ambiguous, or not joined), the message moves to `failed` and the SDK
+   returns the reason in `error` when reading it; transient or setup errors
+   are skipped so a later sweep or another phone can resolve it.
+2. The phone opens an approval showing the resolved room ID, Matrix account,
+   exact text, the recipient the agent asked for (`Asked for`) and asking
+   thread. Next to the room ID the phone (and the watch, which shows the
+   approval but can't approve a message) shows the phone's own name for
+   that room, from its record of what it resolved or its Matrix room list,
+   never the replica's. It warns when it has no record of resolving this
+   message to that room, account and recipient: such an approval is never
+   sent. **Send** uses the phone's device key to sign those details after
+   biometric confirmation. The leader checks the signature and records the
+   owner's decision. Requests expire after 24 hours.
+3. Before claiming, the same phone checks the approved message's room ID,
+   account and recipient (`to`) against its own record of what it resolved,
+   then asks Matrix which account it is signed in as and which rooms it is
+   in. A network or homeserver error leaves the message `approved` for the
+   next sweep; a mismatch fails it. The phone then claims the message, which
+   verifies the signature against its own key and answers with the signed
+   room ID, account, recipient and text, and compares them with what it
+   just checked, without further network calls. It writes a phone-local sent
+   record, then sends to the signed room with the signed account's Matrix
+   session. Unencrypted sends use the claim's `txnId`; encrypted sends go
+   through the Matrix SDK, which picks its own transaction ID, so the local
+   sent record is what keeps the phone from sending twice. The phone keeps
+   the outcome locally and records `sent` with the room and event, or
+   `failed` with the reason, replaying unconfirmed outcomes on later sweeps.
+   Repeating the stored outcome is accepted; `409` means the message has
+   left `sending`, and a write that lost a race answers `503` and is retried.
+
+The asking host can follow a request with `messages.get(id)` or
+`messages.wait(id)`. Each host can have up to five requests awaiting
+resolution or approval and can submit up to 20 in an hour. Reuse an explicit
+`requestId` when retrying the submission to get back the same message. If the
+phone fails to confirm a send within 15 minutes, the SDK reports `failed`
+with an uncertain delivery outcome. A late confirmation can still record
+the actual outcome.
+
+### Rollout
+
+Schema 14 adds `agent_status` and `outbound_messages`
+(rocky-prism/src/schema.rs). PR #140 keeps schema 14; PR #129 moves to
+schema 15 (the pin bot pins every merge to `main`, so two PRs cannot share
+a schema version).
+
+Deploy in this order (docs/worker.md, "Schema changes"):
+
+1. Hold the worker image pin and fleet's Prism bump.
+2. Upgrade the verified issuer first.
+3. Confirm the new tables have replicated to the workers' replicas
+   (`prism host check` on a host shows the schema version). Then release
+   the worker image, then fleet (the hosts and the SDK), then the apps.
+   A phone on the old app never resolves or claims messages, so requests
+   expire after 24 hours and nothing is sent.
 
 ## Development
 
