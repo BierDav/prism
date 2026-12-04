@@ -700,7 +700,11 @@ impl PrismClient {
     }
 
     /// How sending went, from the device that claimed it: `Ok(event_id)` or
-    /// `Err(why)`.
+    /// `Err(why)`. A repeat of the outcome already stored (the phone lost
+    /// the first answer) is `Ok`. `Conflict` means the message has left
+    /// `sending` for good, or another device is sending it; a write that
+    /// lost a race while the message is still `sending` here is
+    /// `Unavailable`, so the phone tries again.
     pub async fn finish_outbound_message(
         &self,
         message_id: &str,
@@ -713,22 +717,43 @@ impl PrismClient {
         } else {
             MESSAGE_FAILED
         };
-        self.move_outbound_message(message_id, to, now, |r| {
-            if r.delivered_by != device {
-                return Err(PrismError::Conflict(format!(
-                    "{device} is not sending message {message_id}"
-                )));
-            }
-            match outcome {
-                Ok(event) => {
-                    r.event_id = event;
-                    r.error.clear();
+        let moved = self
+            .move_outbound_message(message_id, to, now, |r| {
+                if r.delivered_by != device {
+                    return Err(PrismError::Conflict(format!(
+                        "{device} is not sending message {message_id}"
+                    )));
                 }
-                Err(why) => r.error = why,
-            }
-            Ok(())
-        })
-        .await
+                match outcome.clone() {
+                    Ok(event) => {
+                        r.event_id = event;
+                        r.error.clear();
+                    }
+                    Err(why) => r.error = why,
+                }
+                Ok(())
+            })
+            .await;
+        let Err(PrismError::Conflict(why)) = moved else {
+            return moved;
+        };
+        let Some(row) = self.get_outbound_message(message_id).await? else {
+            return Err(PrismError::NotFound);
+        };
+        if row.delivered_by != device {
+            return Err(PrismError::Conflict(why));
+        }
+        let stored = match &outcome {
+            Ok(event) => row.state == MESSAGE_SENT && row.event_id == *event,
+            Err(e) => row.state == MESSAGE_FAILED && row.error == *e,
+        };
+        if stored {
+            Ok(row)
+        } else if row.state == MESSAGE_SENDING {
+            Err(PrismError::Unavailable(why))
+        } else {
+            Err(PrismError::Conflict(why))
+        }
     }
 }
 

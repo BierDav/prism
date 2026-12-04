@@ -1508,7 +1508,8 @@ impl Api {
     /// accepting it, before it expires. The replicated `approved` state
     /// alone never sends anything: any replica may write it. Answers with
     /// what the signature covers, which is all the app sends: the room ID,
-    /// the account, the text and the Matrix transaction ID.
+    /// the account, the requested recipient (`to`), the text and the Matrix
+    /// transaction ID.
     async fn claim_message(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
         use prism_worker::agent_status::message_approval;
         use prism_worker::approvals::{APPROVAL_NAMESPACE, ApprovalView, verify_sshsig};
@@ -1555,9 +1556,13 @@ impl Api {
                 "Message {id} needs an approval of its current contents signed with this device's key."
             )));
         }
-        if row.room_id.is_empty() || row.account.is_empty() || row.text.is_empty() {
+        if row.room_id.is_empty()
+            || row.account.is_empty()
+            || row.recipient.is_empty()
+            || row.text.is_empty()
+        {
             return Err(ApiError::conflict(
-                "The signed approval names no room, account or text.",
+                "The signed approval names no room, account, recipient or text.",
             ));
         }
         let id = id.to_string();
@@ -1567,6 +1572,7 @@ impl Api {
             "send": {
                 "roomId": row.room_id,
                 "account": row.account,
+                "to": row.recipient,
                 "text": row.text,
                 "txnId": claimed.txn_id,
             },

@@ -1191,6 +1191,9 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
     .await;
     assert_eq!(work["resolve"], json!([]));
     assert_eq!(work["deliver"][0]["id"], "m-yes");
+    assert_eq!(work["deliver"][0]["to"], "Papa");
+    assert_eq!(work["deliver"][0]["roomId"], "!papa:example.org");
+    assert_eq!(work["deliver"][0]["account"], "@owner:example.org");
 
     let claim = "/v1/outbound-messages/m-yes/claim";
     let other_key = p256::ecdsa::SigningKey::from_slice(&[2; 32]).unwrap();
@@ -1209,6 +1212,7 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
     assert_eq!(b["message"]["state"], "sending");
     assert_eq!(b["send"]["roomId"], "!papa:example.org");
     assert_eq!(b["send"]["account"], "@owner:example.org");
+    assert_eq!(b["send"]["to"], "Papa");
     assert_eq!(b["send"]["text"], "Landing at 18:40");
     assert_eq!(b["send"]["txnId"], rocky_prism::message_txn_id("m-yes"));
     // Claimed once only; a declined message can't be claimed at all.
@@ -1235,6 +1239,25 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
     assert_eq!(s, 200, "{b}");
     assert_eq!(b["message"]["state"], "sent");
     assert_eq!(b["message"]["eventId"], "$e1");
+    // Replaying `/done` with the same outcome (the phone lost the first
+    // answer) is 200; a different outcome is 409, because the message has
+    // left `sending`.
+    let (s, b) = call(
+        phone,
+        "POST",
+        "/v1/outbound-messages/m-yes/done",
+        Some(json!({"eventId": "$e1"})),
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    let (s, _) = call(
+        phone,
+        "POST",
+        "/v1/outbound-messages/m-yes/done",
+        Some(json!({"eventId": "$other"})),
+    )
+    .await;
+    assert_eq!(s, 409);
 
     // The worker sees how it went once the phone's write syncs back.
     let deadline = Instant::now() + Duration::from_secs(60);

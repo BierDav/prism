@@ -207,6 +207,71 @@ async fn a_message_is_resolved_approved_claimed_once_and_sent() {
     assert_eq!(sent.event_id, "$e1");
     assert!(sent.finished_at(T0 + 10));
     assert_eq!(c.get_outbound_message("m1").await.unwrap().unwrap(), sent);
+
+    // Repeating `/done` with the same outcome from the same device is
+    // idempotent; a different outcome or another device is a conflict.
+    let same = c
+        .finish_outbound_message("m1", "david-pixel", Ok("$e1".into()), T0 + 11)
+        .await
+        .unwrap();
+    assert_eq!(same, sent);
+    assert!(matches!(
+        c.finish_outbound_message("m1", "david-pixel", Ok("$other".into()), T0 + 11)
+            .await,
+        Err(PrismError::Conflict(_))
+    ));
+    assert!(matches!(
+        c.finish_outbound_message("m1", "david-pixel", Err("late fail".into()), T0 + 11)
+            .await,
+        Err(PrismError::Conflict(_))
+    ));
+    assert!(matches!(
+        c.finish_outbound_message("m1", "other-phone", Ok("$e1".into()), T0 + 11)
+            .await,
+        Err(PrismError::Conflict(_))
+    ));
+
+    // Failure outcomes are idempotent for the exact same error text too.
+    create(&c, "m-fail").await;
+    c.resolve_outbound_message("m-fail", "david-pixel", room(), T0 + 1)
+        .await
+        .unwrap();
+    c.decide_outbound_message("m-fail", true, "david-pixel", T0 + 2)
+        .await
+        .unwrap();
+    c.claim_outbound_message("m-fail", "david-pixel", T0 + 3)
+        .await
+        .unwrap();
+    let failed = c
+        .finish_outbound_message(
+            "m-fail",
+            "david-pixel",
+            Err("homeserver 500".into()),
+            T0 + 4,
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.state, MESSAGE_FAILED);
+    let failed_again = c
+        .finish_outbound_message(
+            "m-fail",
+            "david-pixel",
+            Err("homeserver 500".into()),
+            T0 + 5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed_again, failed);
+    assert!(matches!(
+        c.finish_outbound_message(
+            "m-fail",
+            "david-pixel",
+            Err("different error".into()),
+            T0 + 5
+        )
+        .await,
+        Err(PrismError::Conflict(_))
+    ));
 }
 
 #[tokio::test]
