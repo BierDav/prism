@@ -4,7 +4,11 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 class LocalIntentTest {
     @Test
@@ -53,64 +57,66 @@ class LocalIntentTest {
     }
 
     @Test
-    fun jevRequestEncodingIncludesModelStateAndQuestions() {
+    fun jevRequestEncodingIsSystemOne() {
         val encoded = JevProtocol.encodeRequest(
             state = "Turn off the living room lights",
-            questions = JevProtocol.ROUTER_QUESTIONS,
+            questions = JevProtocol.ROUTER_QUESTIONS + JevProtocol.DEVICE_SETTING_QUESTIONS,
         )
-        assertTrue("\"model\":\"jev-1.14.0\"" in encoded)
-        assertTrue("\"state\":\"Turn off the living room lights\"" in encoded)
-        assertTrue("\"id\":\"is_smarthome\"" in encoded)
-        assertTrue("\"id\":\"needs_agent\"" in encoded)
+        val root = Json.parseToJsonElement(encoded).jsonObject
+        assertEquals("jev-latest", root["model"]!!.jsonPrimitive.content)
+        assertEquals("Turn off the living room lights", root["state"]!!.jsonPrimitive.content)
+        val questions = root["questions"]!!.jsonObject
+        val route = questions["route"]!!.jsonObject
+        assertEquals("choice", route["type"]!!.jsonPrimitive.content)
+        assertEquals(
+            listOf("call", "message", "smarthome", "weather", "open_app", "device_setting", "multi", "agent", "other"),
+            route["criteria"]!!.jsonObject.keys.toList(),
+        )
+        assertEquals("noul", questions["setting_on"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertTrue("criteria" !in questions["setting_on"]!!.jsonObject)
     }
 
     @Test
     fun jevResponseDecodingAndRoutingDecisions() {
-        // Single local capability hit
-        val singleBody = """
-            {"answers":[
-              {"id":"is_call","probability":0.05},
-              {"id":"is_message","probability":0.02},
-              {"id":"is_smarthome","probability":0.92},
-              {"id":"is_weather","probability":0.01},
-              {"id":"is_open_app","probability":0.01},
-              {"id":"is_device_setting","probability":0.02},
-              {"id":"needs_agent","probability":0.08}
-            ]}
-        """.trimIndent()
-        val single = JevProtocol.route(JevProtocol.decodeResponse(singleBody))
+        fun routeBody(choice: String, p: Double) =
+            """{"model":"d3-mini","answers":{"route":{"type":"choice","choice":"$choice","probabilities":{"$choice":$p,"other":${1 - p}},"confidence":0.8}},"usage":{"input_tokens":120,"output_tokens":0}}"""
+
+        // One local action
+        val single = JevProtocol.route(JevProtocol.decodeResponse(routeBody("smarthome", 0.97)))
         assertIs<RouteDecision.Local>(single)
         assertEquals(listOf(LocalCapability.SMARTHOME), single.capabilities)
+        assertEquals(
+            listOf(LocalCapability.DEVICE_SETTING),
+            (JevProtocol.route(JevProtocol.decodeResponse(routeBody("device_setting", 0.9))) as RouteDecision.Local).capabilities,
+        )
 
-        // Multi-capability parallel hit
+        // An unsure pick falls back
+        assertIs<RouteDecision.Fallback>(JevProtocol.route(JevProtocol.decodeResponse(routeBody("call", 0.4))))
+
+        // agent -> T3 thread, other -> Koog
+        val agent = JevProtocol.route(JevProtocol.decodeResponse(routeBody("agent", 0.8)))
+        assertIs<RouteDecision.Fallback>(agent)
+        assertTrue(agent.needsAgent)
+        val other = JevProtocol.route(JevProtocol.decodeResponse(routeBody("other", 0.8)))
+        assertIs<RouteDecision.Fallback>(other)
+        assertFalse(other.needsAgent)
+
+        // multi asks the capability questions; each above 0.7 runs
+        assertNull(JevProtocol.route(JevProtocol.decodeResponse(routeBody("multi", 0.9))))
         val multiBody = """
             {"answers":{
-              "is_smarthome":{"probability":0.88},
-              "is_weather":{"probability":0.81},
-              "needs_agent":{"probability":0.15}
+              "is_call":{"type":"noul","noul":0.12},
+              "is_smarthome":{"type":"noul","noul":0.88},
+              "is_weather":{"type":"noul","noul":0.81}
             }}
         """.trimIndent()
-        val multi = JevProtocol.route(JevProtocol.decodeResponse(multiBody))
+        val multi = JevProtocol.routeMulti(JevProtocol.decodeResponse(multiBody))
         assertIs<RouteDecision.Local>(multi)
         assertEquals(listOf(LocalCapability.SMARTHOME, LocalCapability.WEATHER), multi.capabilities)
+        assertIs<RouteDecision.Fallback>(JevProtocol.routeMulti(JevProtocol.decodeResponse("""{"answers":{"is_call":{"noul":0.55}}}""")))
 
-        // needs_agent > 0.3 forces Fallback even if a capability is > 0.7
-        val agentBody = """
-            {"answers":{
-              "is_weather":0.95,
-              "needs_agent":0.35
-            }}
-        """.trimIndent()
-        assertIs<RouteDecision.Fallback>(JevProtocol.route(JevProtocol.decodeResponse(agentBody)))
-
-        // No capability > 0.7 forces Fallback
-        val lowBody = """
-            {"answers":{
-              "is_call":0.55,
-              "needs_agent":0.10
-            }}
-        """.trimIndent()
-        assertIs<RouteDecision.Fallback>(JevProtocol.route(JevProtocol.decodeResponse(lowBody)))
+        // No answer falls back
+        assertIs<RouteDecision.Fallback>(JevProtocol.route(JevProtocol.decodeResponse("""{"answers":{}}""")))
     }
 
     @Test
