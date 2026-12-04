@@ -2999,7 +2999,11 @@ mod tests {
         for stopped in 0..=2 {
             let data = dir.path().join(format!("prism-{stopped}"));
             let data_dir = data.display().to_string();
-            replica(&data);
+            let original = PrismClient::open_or_create(data_dir.clone(), None)
+                .await
+                .expect("original replica");
+            let original_node = original.node().await.expect("node");
+            original.close().await.expect("close");
             let owner = PrismClient::open_or_create(owner_dir.clone(), Some(loopback().await))
                 .await
                 .expect("owner");
@@ -3041,9 +3045,108 @@ mod tests {
             let kept = asides(&data).expect("asides");
             assert_eq!(kept.len(), 1, "{kept:?}");
             assert_eq!(
-                std::fs::read(kept[0].join("rocky.sqlite")).expect("old replica"),
-                b"broken"
+                node_of(&kept[0]).await,
+                original_node,
+                "stopped at {stopped}"
             );
         }
+    }
+
+    async fn node_of(dir: &Path) -> String {
+        let client = PrismClient::open_or_create(dir.display().to_string(), None)
+            .await
+            .expect("a replica");
+        let node = client.node().await.expect("node");
+        client.close().await.expect("close");
+        node
+    }
+
+    /// Review 4, finding 1: a stop after the configured invitation's replica
+    /// was installed, with a recovery's staging still next to it, opens that
+    /// replica with the spent invitation and the issuer gone; the recovery
+    /// (a real replacement replica in it) moves aside intact.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leftover_recovery_does_not_keep_the_configured_replica_from_opening() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        let data_dir = data.display().to_string();
+        let owner = PrismClient::open_or_create(
+            dir.path().join("owner").display().to_string(),
+            Some(loopback().await),
+        )
+        .await
+        .expect("owner");
+        let invitation = owner.invite(Some("prism-worker-1")).await.expect("invite");
+        let installed = PrismClient::join_invited(&data_dir, &invitation, Some(loopback().await))
+            .await
+            .expect("installed replica");
+        let installed_node = installed.node().await.expect("node");
+        installed.close().await.expect("close");
+        owner.close().await.expect("close");
+        let stage = rejoin_stage(&data_dir);
+        let leftover =
+            PrismClient::open_or_create(stage.join("replica").display().to_string(), None)
+                .await
+                .expect("recovery replacement");
+        let leftover_node = leftover.node().await.expect("node");
+        leftover.close().await.expect("close");
+        write_synced(&stage.join(REJOIN_READY), b"1800000000").expect("ready");
+        std::fs::create_dir_all(invite_stage(&data_dir)).expect("emptied invite stage");
+
+        let opened = open_with_pod_0(
+            data_dir.clone(),
+            loopback().await,
+            Enrollment::Follower(Some(unreachable_pod_0().await)),
+            |key: &str| (key == "PRISM_WORKER_INVITATION").then(|| invitation.clone()),
+        )
+        .await
+        .expect("opens the installed replica");
+        assert_eq!(opened.node().await.expect("node"), installed_node);
+        opened.close().await.expect("close");
+        assert!(!stage.exists());
+        assert!(!invite_stage(&data_dir).exists());
+        let kept = asides(&data).expect("asides");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(node_of(&kept[0].join("replica")).await, leftover_node);
+    }
+
+    /// Review 4, nit: an empty data directory is removed, never set aside
+    /// (it would count against MAX_ASIDE) when the configured invitation's
+    /// replica takes its place.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_data_directory_is_not_set_aside() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        let data_dir = data.display().to_string();
+        std::fs::create_dir_all(&data).expect("empty data directory");
+        let stage = rejoin_stage(&data_dir);
+        let recovering =
+            PrismClient::open_or_create(stage.join("replica").display().to_string(), None)
+                .await
+                .expect("recovery replacement");
+        recovering.close().await.expect("close");
+        write_synced(&stage.join(REJOIN_READY), b"1800000000").expect("ready");
+        let owner = PrismClient::open_or_create(
+            dir.path().join("owner").display().to_string(),
+            Some(loopback().await),
+        )
+        .await
+        .expect("owner");
+        let invitation = owner.invite(Some("prism-worker-1")).await.expect("invite");
+        open_with_pod_0(
+            data_dir.clone(),
+            loopback().await,
+            Enrollment::Follower(None),
+            |key: &str| (key == "PRISM_WORKER_INVITATION").then(|| invitation.clone()),
+        )
+        .await
+        .expect("installed")
+        .close()
+        .await
+        .expect("close");
+        let kept = asides(&data).expect("asides");
+        assert_eq!(kept.len(), 1, "only the recovery is set aside: {kept:?}");
+        assert!(kept[0].join(REJOIN_READY).is_file());
+        owner.close().await.expect("close");
     }
 }

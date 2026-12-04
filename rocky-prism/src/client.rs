@@ -32,7 +32,7 @@ use rocky_sdk::{
     SyncMode, params,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// What opening an absent or empty directory does.
@@ -47,6 +47,123 @@ fn dir_is_empty(directory: &str) -> bool {
 enum First<'a> {
     Create,
     Join { invitation: &'a str, replace: bool },
+}
+
+/// Where [`PrismClient::open_invited`] stages a re-enrollment of
+/// `<directory>`: `<directory>-invite-stage/replica` and its `ready` marker,
+/// and `<directory>-invite-backup` for the old replica while they swap.
+/// Fixed names, so a stopped attempt is found and finished or cleared.
+struct StagedJoin {
+    directory: PathBuf,
+    stage: PathBuf,
+    backup: PathBuf,
+}
+
+impl StagedJoin {
+    fn of(directory: &Path) -> Self {
+        let name = directory.display().to_string();
+        let name = name.trim_end_matches('/');
+        Self {
+            directory: PathBuf::from(name),
+            stage: PathBuf::from(format!("{name}-invite-stage")),
+            backup: PathBuf::from(format!("{name}-invite-backup")),
+        }
+    }
+
+    fn replica(&self) -> PathBuf {
+        self.stage.join("replica")
+    }
+
+    fn ready(&self) -> PathBuf {
+        self.stage.join("ready")
+    }
+
+    fn parent(&self) -> &Path {
+        self.directory
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+    }
+
+    /// Removes an unverified staging attempt.
+    fn clear(&self) -> Result<(), PrismError> {
+        match std::fs::remove_dir_all(&self.stage) {
+            Ok(()) => sync_dir(self.parent()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(storage_err(err)),
+        }
+    }
+}
+
+fn sync_dir(path: &Path) -> Result<(), PrismError> {
+    std::fs::File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(storage_err)
+}
+
+fn rename_synced(from: &Path, to: &Path, parent: &Path) -> Result<(), PrismError> {
+    std::fs::rename(from, to).map_err(|err| {
+        PrismError::Storage(format!(
+            "could not move {} to {}: {err}",
+            from.display(),
+            to.display()
+        ))
+    })?;
+    sync_dir(parent)?;
+    if let Some(source) = from.parent().filter(|p| *p != parent) {
+        sync_dir(source)?;
+    }
+    Ok(())
+}
+
+/// Finishes or clears what a re-enrollment ([`StagedJoin`]) left. Without
+/// its `ready` marker the staged join was never verified: cleared. With it,
+/// the swap goes on from where it stopped: the old replica to the backup,
+/// the staged one into place, then the staging and the backup go. Each
+/// rename is synced; the marker goes only once the new replica is in place.
+fn finish_staged_join(directory: &Path) -> Result<(), PrismError> {
+    let staged = StagedJoin::of(directory);
+    if !staged.stage.try_exists().map_err(storage_err)? {
+        return Ok(());
+    }
+    if !staged.ready().is_file() {
+        return staged.clear();
+    }
+    let parent = staged.parent().to_path_buf();
+    let replica = staged.replica();
+    if replica.try_exists().map_err(storage_err)? {
+        if !dir_is_empty(&staged.directory.display().to_string()) {
+            if staged.backup.try_exists().map_err(storage_err)? {
+                return Err(PrismError::Storage(format!(
+                    "{} and {} both hold a replica while {} waits to replace them; keeping all three",
+                    staged.directory.display(),
+                    staged.backup.display(),
+                    replica.display()
+                )));
+            }
+            rename_synced(&staged.directory, &staged.backup, &parent)?;
+        } else if staged.directory.exists() {
+            std::fs::remove_dir(&staged.directory).map_err(storage_err)?;
+        }
+        rename_synced(&replica, &staged.directory, &parent)?;
+    } else if dir_is_empty(&staged.directory.display().to_string()) {
+        return Err(PrismError::Storage(format!(
+            "{} is marked ready but holds no replica, and {} is empty; keeping {} for a person \
+             to look at",
+            staged.stage.display(),
+            staged.directory.display(),
+            staged.backup.display()
+        )));
+    }
+    // The backup goes first: while the marker is there, a stop in between
+    // brings the next open back here to finish it.
+    match std::fs::remove_dir_all(&staged.backup) {
+        Ok(()) => sync_dir(&parent)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(storage_err(err)),
+    }
+    std::fs::remove_dir_all(&staged.stage).map_err(storage_err)?;
+    sync_dir(&parent)
 }
 
 fn missing_before_join(err: &rocky_sdk::Error, directory: &Path) -> bool {
@@ -187,6 +304,9 @@ impl PrismClient {
         replace: bool,
     ) -> Result<Self, PrismError> {
         let networked = network.is_some();
+        if replace {
+            finish_staged_join(Path::new(directory))?;
+        }
         let client = Self::open_with(
             directory,
             network,
@@ -328,60 +448,49 @@ impl PrismClient {
         Ok(Self::from_database(db))
     }
 
+    /// Re-enrolls `directory` with a different `invitation` without ever
+    /// clearing it in place: the new device joins in [`StagedJoin::replica`]
+    /// and reopens there, a synced `ready` marker records that, and only then
+    /// does [`finish_staged_join`] swap it in (the old replica goes once the
+    /// new one is in place). A stop at any point is finished, or the
+    /// unverified staging cleared, by the next [`PrismClient::open_invited`].
+    /// The volume needs room for both replicas while it runs.
     async fn replace_by_staged_join(
         directory: &str,
         invitation: &str,
         network: Option<Network>,
     ) -> Result<Self, PrismError> {
         let dir_path = Path::new(directory);
-        let parent = dir_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let name = dir_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("prism");
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id();
-        let stage = parent.join(format!("{name}-invite-stage-{pid}-{stamp}"));
-        let stage_str = stage.display().to_string();
-        let staged = async {
-            let client = Box::pin(Self::open_with(
-                &stage_str,
+        let staged = StagedJoin::of(dir_path);
+        std::fs::create_dir_all(&staged.stage).map_err(storage_err)?;
+        let replica = staged.replica();
+        let replica_dir = replica.display().to_string();
+        let verified = async {
+            Box::pin(Self::open_with(
+                &replica_dir,
                 network.clone(),
                 First::Join {
                     invitation,
                     replace: false,
                 },
             ))
+            .await?
+            .close()
             .await?;
-            client.close().await?;
-            Box::pin(Self::open_with(&stage_str, None, First::Create))
+            Box::pin(Self::open_with(&replica_dir, None, First::Create))
                 .await?
                 .close()
                 .await?;
-            Ok::<(), PrismError>(())
+            sync_dir(&replica)?;
+            crate::enroll::write_ready_marker(&staged.ready(), &crate::sha256_hex(invitation))?;
+            sync_dir(&staged.stage)
         }
         .await;
-        if let Err(err) = staged {
-            let _ = std::fs::remove_dir_all(&stage);
+        if let Err(err) = verified {
+            staged.clear()?;
             return Err(err);
         }
-        let backup = parent.join(format!("{name}-invite-backup-{pid}-{stamp}"));
-        if let Err(err) = std::fs::rename(dir_path, &backup) {
-            let _ = std::fs::remove_dir_all(&stage);
-            return Err(storage_err(err));
-        }
-        if let Err(err) = std::fs::rename(&stage, dir_path) {
-            let _ = std::fs::rename(&backup, dir_path);
-            let _ = std::fs::remove_dir_all(&stage);
-            return Err(storage_err(err));
-        }
-        let _ = std::fs::remove_dir_all(&backup);
+        finish_staged_join(dir_path)?;
         Box::pin(Self::open_with(directory, network, First::Create)).await
     }
 
