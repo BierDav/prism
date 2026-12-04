@@ -573,10 +573,15 @@ async fn open_with_pod_0(
         // opened or resumed in place. What a stop right after installing it
         // left is finished, a staged replica of another invitation and a
         // recovery it supersedes move aside intact.
-        if !holds_join_with(&staged_replica, configured)?
-            && (rocky_prism::enroll::matches_invitation(data, configured)?
-                || rocky_prism::enroll::unfinished_join_with(data, configured))
-        {
+        if !holds_join_with(&staged_replica, configured)? && holds_join_with(data, configured)? {
+            if rocky_prism::enroll::invitation_unknown(data) {
+                eprintln!(
+                    "prism-worker: replica: {} records no whole invitation digest (empty or cut \
+                     short); opening it in place with the configured invitation instead of \
+                     re-enrolling on a guess",
+                    data.display()
+                );
+            }
             if staged.try_exists()? {
                 set_aside_foreign_stage(data, &staged_replica)?;
                 remove_stage(&staged)?;
@@ -869,11 +874,15 @@ fn warn_past_max_aside(data: &Path) {
     }
 }
 
-/// Whether `replica` holds `invitation`'s join, finished or cut short.
+/// Whether `replica` holds `invitation`'s join, finished or cut short, or
+/// may hold it: a join whose invitation digest is empty or cut short
+/// ([`rocky_prism::enroll::invitation_unknown`]) is opened or resumed in
+/// place with it, never set aside or joined over on a guess.
 fn holds_join_with(replica: &Path, invitation: &str) -> Result<bool, Failure> {
     Ok(!is_empty_dir(replica)?
         && (rocky_prism::enroll::matches_invitation(replica, invitation)?
-            || rocky_prism::enroll::unfinished_join_with(replica, invitation)))
+            || rocky_prism::enroll::unfinished_join_with(replica, invitation)
+            || rocky_prism::enroll::invitation_unknown(replica)))
 }
 
 /// A join staged in [`invite_stage`] for another invitation than the
@@ -3301,5 +3310,116 @@ mod tests {
         let kept = asides(&data).expect("asides");
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(node_of(&kept[0]).await, staged_node);
+    }
+
+    /// An empty and a cut-short copy of `digest`, as a stop in the middle
+    /// of writing it in place would leave.
+    fn damaged(digest: &str) -> [(&'static str, String); 2] {
+        [
+            ("empty", String::new()),
+            ("cut short", digest[..20].to_owned()),
+        ]
+    }
+
+    /// Round 5, late finding 1: the configured invitation's replica whose
+    /// digest is empty or cut short opens in place; it is never taken for
+    /// another invitation's and re-enrolled with the spent one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_damaged_invitation_digest_opens_the_replica_in_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner = PrismClient::open_or_create(
+            dir.path().join("owner").display().to_string(),
+            Some(loopback().await),
+        )
+        .await
+        .expect("owner");
+        for case in 0..2 {
+            let data = dir.path().join(format!("prism-{case}"));
+            let data_dir = data.display().to_string();
+            let invitation = owner.invite(Some("prism-worker-1")).await.expect("invite");
+            let joined = PrismClient::join_invited(&data_dir, &invitation, Some(loopback().await))
+                .await
+                .expect("joined");
+            let node = joined.node().await.expect("node");
+            joined.close().await.expect("close");
+            let (what, contents) = damaged(&rocky_prism::sha256_hex(&invitation))[case].clone();
+            std::fs::write(data.join("prism-invitation.sha256"), contents).expect("damage");
+            for start in 0..2 {
+                let opened = open_with_pod_0(
+                    data_dir.clone(),
+                    loopback().await,
+                    Enrollment::Follower(None),
+                    |key: &str| (key == "PRISM_WORKER_INVITATION").then(|| invitation.clone()),
+                )
+                .await
+                .unwrap_or_else(|err| panic!("{what}, start {start}: {err}"));
+                assert_eq!(opened.node().await.expect("node"), node, "{what}");
+                opened.close().await.expect("close");
+            }
+            assert!(!invite_stage(&data_dir).exists(), "{what}");
+            assert!(asides(&data).expect("asides").is_empty(), "{what}");
+        }
+        owner.close().await.expect("close");
+    }
+
+    /// Round 5, late finding 1: the configured invitation's join staged in
+    /// `<data>-invite/replica` whose digest a stop left empty or cut short
+    /// (its whole join intent still there) is the configured one's: its
+    /// digest is restored from the intent and it is installed, never set
+    /// aside and joined again with the spent invitation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_staged_join_with_a_damaged_digest_is_installed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner = PrismClient::open_or_create(
+            dir.path().join("owner").display().to_string(),
+            Some(loopback().await),
+        )
+        .await
+        .expect("owner");
+        for case in 0..2 {
+            let data = dir.path().join(format!("prism-{case}"));
+            let data_dir = data.display().to_string();
+            let old = owner.invite(Some("prism-worker-1")).await.expect("invite");
+            let current = PrismClient::join_invited(&data_dir, &old, Some(loopback().await))
+                .await
+                .expect("current replica");
+            let old_node = current.node().await.expect("node");
+            current.close().await.expect("close");
+            let configured = owner.invite(Some("prism-worker-1")).await.expect("invite");
+            let staged_replica = invite_stage(&data_dir).join("replica");
+            let staged = PrismClient::join_invited(
+                &staged_replica.display().to_string(),
+                &configured,
+                Some(loopback().await),
+            )
+            .await
+            .expect("staged join spends the invitation");
+            let new_node = staged.node().await.expect("node");
+            staged.close().await.expect("close");
+            let digest = rocky_prism::sha256_hex(&configured);
+            let (what, contents) = damaged(&digest)[case].clone();
+            std::fs::write(staged_replica.join("prism-invitation.sha256"), contents)
+                .expect("damage");
+            std::fs::write(staged_replica.join("prism-joining"), &digest).expect("intent");
+
+            let opened = open_with_pod_0(
+                data_dir.clone(),
+                loopback().await,
+                Enrollment::Follower(None),
+                |key: &str| (key == "PRISM_WORKER_INVITATION").then(|| configured.clone()),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{what}: {err}"));
+            assert_eq!(opened.node().await.expect("node"), new_node, "{what}");
+            opened.close().await.expect("close");
+            assert!(
+                rocky_prism::enroll::matches_invitation(&data, &configured).expect("digest"),
+                "{what}"
+            );
+            let kept = asides(&data).expect("asides");
+            assert_eq!(kept.len(), 1, "{what}: {kept:?}");
+            assert_eq!(node_of(&kept[0]).await, old_node, "{what}");
+        }
+        owner.close().await.expect("close");
     }
 }

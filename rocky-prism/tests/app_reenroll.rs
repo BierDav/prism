@@ -277,3 +277,69 @@ async fn going_back_to_the_old_invitation_mid_swap_keeps_the_old_replica() {
     new.close().await.expect("close");
     assert_eq!(leftovers(&device), Vec::<String>::new());
 }
+
+/// Round 5, late finding 2: the swap finished (the new replica in place)
+/// and a stop cut its cleanup short, leaving the backup and part of the
+/// staging. The installed replica is checked first: it opens with its spent
+/// invitation and the issuer gone, and the leftovers go without a join.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleanup_cut_short_after_the_swap_opens_the_installed_replica() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let issuer_dir = dir.path().join("issuer").display().to_string();
+    // What the staging still holds when the stop came: `remove_dir_all`
+    // removes its entries in no set order.
+    let cases: [(&str, bool, bool, bool); 5] = [
+        ("joining only", true, false, false),
+        ("ready only", false, true, false),
+        ("both markers", true, true, false),
+        ("nothing", false, false, false),
+        ("joining and an empty replica directory", true, false, true),
+    ];
+    for (case, (what, joining, ready, empty_replica)) in cases.into_iter().enumerate() {
+        let device = dir.path().join(format!("phone-{case}"));
+        let device_dir = device.display().to_string();
+        let issuer = PrismClient::open_or_create(issuer_dir.clone(), Some(network().await))
+            .await
+            .expect("issuer");
+        let first = issuer.invite(Some("david-pixel")).await.expect("invite");
+        PrismClient::open_invited(device_dir.clone(), first, Some(network().await))
+            .await
+            .expect("first enrollment")
+            .close()
+            .await
+            .expect("close");
+        let second = issuer.invite(Some("david-pixel")).await.expect("invite");
+        let stage = sibling(&device, "-invite-stage");
+        let staged = PrismClient::join_invited(
+            &stage.join("replica").display().to_string(),
+            &second,
+            Some(network().await),
+        )
+        .await
+        .expect("staged join");
+        let new_node = staged.node().await.expect("node");
+        staged.close().await.expect("close");
+        // The swap: the old replica to the backup, the staged one in place.
+        let backup = sibling(&device, "-invite-backup");
+        std::fs::rename(&device, &backup).expect("old replica to the backup");
+        std::fs::rename(stage.join("replica"), &device).expect("staged replica in place");
+        let digest = rocky_prism::sha256_hex(&second);
+        if joining {
+            std::fs::write(stage.join("joining"), &digest).expect("joining");
+        }
+        if ready {
+            std::fs::write(stage.join("ready"), &digest).expect("ready");
+        }
+        if empty_replica {
+            std::fs::create_dir(stage.join("replica")).expect("empty replica directory");
+        }
+        issuer.close().await.expect("close");
+
+        let reopened = PrismClient::open_invited(device_dir, second, Some(network().await))
+            .await
+            .unwrap_or_else(|err| panic!("{what}: {err}"));
+        assert_eq!(reopened.node().await.expect("node"), new_node, "{what}");
+        reopened.close().await.expect("close");
+        assert_eq!(leftovers(&device), Vec::<String>::new(), "{what}");
+    }
+}
