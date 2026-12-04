@@ -3459,7 +3459,7 @@ fn usage_readings_with_anchors(
         SESSION_WINDOW_SECS,
     );
     let (weekly, weekly_anchor) = window(
-        account.and_then(|u| u.weekly.as_ref()),
+        account.and_then(|u| u.weekly_for(&m.model)),
         m.weekly.as_ref(),
         shared.and_then(|s| s.weekly.as_ref()),
         shared.and_then(|s| s.weekly_latest_reset.as_deref()),
@@ -3476,15 +3476,16 @@ fn usage_readings_with_anchors(
 }
 
 /// Whether two windows are equivalent for snapshot write suppression: same
-/// reset, same display-rounded percent, and on the same side of the 100%
-/// exhaustion threshold (so 99.5% -> 100.0% is never suppressed).
+/// reset, same display-rounded percent, and on the same side of the
+/// exhaustion threshold ([`crate::rank::is_spent`]), so a reading that
+/// crosses it is never suppressed.
 fn windows_equivalent(a: Option<&PlacementWindow>, b: Option<&PlacementWindow>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => {
             a.resets_at == b.resets_at
                 && a.used_percent.round() == b.used_percent.round()
-                && (a.used_percent >= 100.0) == (b.used_percent >= 100.0)
+                && crate::rank::is_spent(a) == crate::rank::is_spent(b)
         }
         _ => false,
     }
@@ -3515,9 +3516,7 @@ type UsageState = ([bool; 2], bool);
 
 fn usage_state(r: Option<&PlacementUsageReading>) -> UsageState {
     let full = r
-        .map(|r| {
-            [&r.session, &r.weekly].map(|w| w.as_ref().is_some_and(|w| w.used_percent >= 100.0))
-        })
+        .map(|r| [&r.session, &r.weekly].map(|w| w.as_ref().is_some_and(crate::rank::is_spent)))
         .unwrap_or_default();
     (full, r.is_some_and(|r| r.blocked.is_some()))
 }
@@ -4552,6 +4551,7 @@ mod tests {
                             .unwrap_or_default(),
                     }),
                     weekly: None,
+                    model_weekly: Default::default(),
                     observed_at,
                     provider: "claude".into(),
                     disabled: false,
@@ -5485,32 +5485,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ninety_nine_point_five_percent_does_not_falsely_exhaust_account() {
+    async fn a_window_just_below_the_spent_threshold_does_not_exhaust_the_account() {
         let (_dir, client) = open().await;
         client.set_usage_writer_generation(Some(1));
         let resets = rfc3339(NOW + 3 * 3600);
-        let w995 = PlacementWindow {
-            used_percent: 99.5,
+        let at = |used_percent: f64| PlacementWindow {
+            used_percent,
             resets_at: resets.clone(),
         };
-        let w996 = PlacementWindow {
-            used_percent: 99.6,
-            resets_at: resets.clone(),
-        };
-        let w100 = PlacementWindow {
-            used_percent: 100.0,
-            resets_at: resets.clone(),
-        };
-        // Sub-percent jitter below 100% is suppressed, but crossing 100% is not.
-        assert!(windows_equivalent(Some(&w995), Some(&w996)));
-        assert!(!windows_equivalent(Some(&w995), Some(&w100)));
+        let (w993, w994, spent) = (at(99.3), at(99.4), at(crate::rank::PLACEMENT_SPENT_PERCENT));
+        // Sub-percent jitter below the threshold is suppressed, but crossing it is not.
+        assert!(windows_equivalent(Some(&w993), Some(&w994)));
+        assert!(!windows_equivalent(Some(&w994), Some(&spent)));
+        assert!(!windows_equivalent(Some(&w994), Some(&at(100.0))));
 
         let mut host_models = BTreeMap::new();
         host_models.insert(
             model_key("agy-pooled", "agy-pro/claude-opus-5-5"),
             PlacementHostModel {
                 blocked: None,
-                session: Some(w995.clone()),
+                session: Some(w994.clone()),
                 weekly: None,
             },
         );
@@ -5520,11 +5514,16 @@ mod tests {
             .unwrap();
         let snap = client.usage_snapshot().await.unwrap().unwrap();
         let stored = snap.models[POOLED].session.as_ref().unwrap();
-        assert_eq!(stored.used_percent, 99.5);
+        // The stored reading keeps its exact percent, not one rounded up to spent.
+        assert_eq!(stored.used_percent, 99.4);
         assert_eq!(
             usage_state(Some(&snap.models[POOLED])),
             ([false, false], false)
         );
+        // At the threshold the window is spent.
+        let mut reading = snap.models[POOLED].clone();
+        reading.session = Some(spent);
+        assert_eq!(usage_state(Some(&reading)), ([true, false], false));
     }
 
     #[test]
