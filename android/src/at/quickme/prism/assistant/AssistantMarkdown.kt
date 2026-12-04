@@ -3,8 +3,9 @@
 // its README.md), in the app's Material colours and type.
 //
 // The model's text is untrusted. Only web links (http, https) are links, and
-// each names its site (its full host) after it unless its text is itself a
-// URL of exactly that host; any other link is its text alone. An image is
+// each names its site (its full host) after it unless its text is the URL
+// itself or its bare host, and always when either has user info (`a@b`);
+// any other link is its text alone. An image is
 // never loaded: it shows as a link to it, by its description. Raw HTML stays
 // text (the engine has no HTML renderer). Text the engine can't take (too
 // large or nested, MarkdownBudget, MD4CParser.hpp) is shown as plain text.
@@ -59,7 +60,7 @@ import java.net.URI
  * table row), and each update re-renders only the blocks that changed.
  *
  * Text the engine can't take is shown as plain text, at most
- * [MarkdownBudget.PLAIN_CHARS] of it: text over [MarkdownBudget.MAX_CHARS],
+ * [MarkdownBudget.MAX_CHARS] of it: text over [MarkdownBudget.MAX_CHARS],
  * text the parser rejects (nested or large beyond its budget, MD4CParser.hpp)
  * or fails on, and any text when the native library didn't load.
  */
@@ -113,21 +114,22 @@ fun AssistantMarkdown(markdown: String, modifier: Modifier = Modifier, streaming
 
 /** The text the engine is given at all; past it, [PlainMarkdown]. */
 internal object MarkdownBudget {
-    /** The longest text the engine parses: a long answer is a few thousand characters. */
+    /**
+     * The longest text the engine parses (a long answer is a few thousand
+     * characters), and the most of a text [PlainMarkdown] shows: an answer
+     * the parser rejects within it (too deep, too many nodes) shows whole.
+     */
     const val MAX_CHARS = 100_000
-
-    /** The most of a text [PlainMarkdown] shows. */
-    const val PLAIN_CHARS = 20_000
 
     /** Whether [markdown] goes to the engine: short enough, and its library loaded. */
     fun accepts(markdown: String): Boolean = markdown.length <= MAX_CHARS && Parser.isAvailable
 
-    /** What [PlainMarkdown] shows of [markdown]. */
+    /** What [PlainMarkdown] shows of [markdown]: all of it up to [MAX_CHARS]. */
     fun plain(markdown: String): String =
-        if (markdown.length <= PLAIN_CHARS) markdown else markdown.take(PLAIN_CHARS).trimEnd() + "…"
+        if (markdown.length <= MAX_CHARS) markdown else markdown.take(MAX_CHARS).trimEnd() + "…"
 }
 
-/** [markdown] as plain, selectable text, cut at [MarkdownBudget.PLAIN_CHARS]: what the engine couldn't take. */
+/** [markdown] as plain, selectable text, cut at [MarkdownBudget.MAX_CHARS]: what the engine couldn't take. */
 @Composable
 private fun PlainMarkdown(markdown: String, modifier: Modifier) {
     val shown = remember(markdown) { MarkdownBudget.plain(markdown) }
@@ -253,24 +255,22 @@ internal object AssistantLinks : MarkdownPlugin {
 
     /**
      * What a link to [target] labelled [label] names after its label: the
-     * target's full host, unless the label is itself a URL with exactly
-     * that host (an autolink, or `[https://example.org](https://example.org/a)`).
-     * A label that merely mentions a site proves nothing: "paypal.com" may
+     * target's full host, unless the label is the target itself (ignoring
+     * case and a trailing `/`) or its bare host. Always when either one has
+     * user info: `https://paypal.com@evil.example` is evil.example's. A
+     * label that merely mentions a site proves nothing: "paypal.com" may
      * link to paypal.com.evil.example.
      */
     fun site(label: String, target: String): String? {
         val host = host(target) ?: return null
-        val text = label.trim()
-        val shown = if (text.isEmpty() || text.any { it.isWhitespace() }) null
-        else host(if ("://" in text) text else "http://$text")
-        return if (shown == host && labelIsUrl(text)) null else host
+        if (hasUserInfo(target) || hasUserInfo(label)) return host
+        val shown = label.trim().removeSuffix("/").lowercase()
+        return if (shown == target.trim().removeSuffix("/").lowercase() || shown == host) null else host
     }
 
-    /** Whether [text] is a URL as a whole: a web link, or a host and path without a scheme (www.example.org/a). */
-    private fun labelIsUrl(text: String): Boolean {
-        if ("://" in text) return web(text) != null
-        return Regex("""^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?::\d+)?(?:[/?#]\S*)?$""").matches(text)
-    }
+    /** Whether [url] (or a label written like one) has user info: an `@` before its path. */
+    private fun hasUserInfo(url: String): Boolean =
+        '@' in url.trim().substringAfter("://").substringBefore('/').substringBefore('?').substringBefore('#')
 
     private class Renderer(private val image: Boolean) : NodeRenderer {
         override fun render(

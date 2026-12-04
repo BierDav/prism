@@ -77,6 +77,8 @@ Kept small, so a later version can be taken over the same way:
   waits, at most one job per view is queued); `onRenderResult` tells the host a
   render was rejected, which the app then shows as plain text; a `Throwable`
   doesn't end the render thread.
+- `MarkdownRenderDispatcher.kt`: a worker catches whatever a job throws, so a
+  render error can't end the app's process.
 - `AppCompatTextView`/`AppCompatImageButton` → the platform's `TextView`/`ImageButton`
   (`TextViewSetup.kt`, `AccessibleMarkdownTextView.kt`, `CodeBlockContainerView.kt`,
   `TableContainerView.kt`): the app has no AppCompat, and nothing here needs it.

@@ -189,8 +189,11 @@ fun AssistantTranscript(
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < 0.5f
     val entries = transcript.entries
-    // At its end from the first frame (a panel that appears at once shows
-    // no jump from its top): a list scrolled past its end stops at it.
+    // At its end from the first frame, as far as it is laid out then (a
+    // panel that appears at once shows no jump from its top): a list
+    // scrolled past its end stops at it. An answer's Markdown renders off
+    // the main thread (AssistantMarkdown.kt), so its full height can arrive
+    // a frame or more later.
     val list = rememberLazyListState(entries.size, 100_000)
     val surfaces = rememberSurfaceHost(entries, onAction, host)
     val seen = rememberSeenRows(transcript, running)
@@ -579,8 +582,9 @@ private fun ProblemLine(text: String) {
 
 /**
  * The assistant's Markdown, rendered by enriched-markdown, the engine T3's
- * app uses (AssistantMarkdown.kt); links name their site. [streaming] while
- * the answer is still arriving.
+ * app uses (AssistantMarkdown.kt); links name their site. Answers arrive
+ * whole today (Transcript.after adds an Entry.Answer once), so no caller
+ * passes [streaming]; it is for one that shows text while it still arrives.
  */
 @Composable
 fun MarkdownText(text: String, modifier: Modifier = Modifier, streaming: Boolean = false) {

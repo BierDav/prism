@@ -46,13 +46,20 @@ fun markdownChecks() {
     check(AssistantLinks.site("www.example.org", "http://www.example.org") == null, "an autolink names nothing more")
     check(AssistantLinks.site("https://Example.org/a", "https://example.org/a") == null, "nor a label that is the URL itself")
     check(AssistantLinks.site("example.org", "https://example.org/b") == null, "nor a label that is its host")
-    check(AssistantLinks.site("https://paypal.com@evil.example", "https://paypal.com@evil.example") == null, "a URL label shows its own userinfo trick")
+    check(AssistantLinks.site("https://paypal.com@evil.example", "https://paypal.com@evil.example") == "evil.example", "an autolink with user info names its real host")
+    check(AssistantLinks.site("https://paypal.com@evil.example/login", "https://evil.example/") == "evil.example", "a label with user info names the real host")
+    check(AssistantLinks.site("https://paypal.com:80@evil.example", "https://paypal.com:80@evil.example") == "evil.example", "and with a port in its user info too")
+    check(AssistantLinks.site("evil.example", "https://paypal.com@evil.example") == "evil.example", "a target with user info always names its host")
+    check(AssistantLinks.site("https://example.org/", "https://example.org") == null, "a label that is the URL but for a trailing slash names nothing more")
+    check(AssistantLinks.site("example.org/b", "https://example.org/b") == "example.org", "a label that is part of the URL names the host")
     check(AssistantLinks.site("https://example.org", "https://example.org.evil.example") == "example.org.evil.example", "a label host that is a prefix of the target's isn't it")
 
     // Plain text, for what the engine can't take.
     check(MarkdownBudget.plain("short") == "short", "short text shows whole")
-    val long = MarkdownBudget.plain("x".repeat(MarkdownBudget.PLAIN_CHARS * 3))
-    check(long.length == MarkdownBudget.PLAIN_CHARS + 1 && long.endsWith("…"), "long text is cut")
+    val rejected = "x".repeat(90_000)
+    check(MarkdownBudget.plain(rejected) == rejected, "a rejected 90,000-character answer shows whole")
+    val long = MarkdownBudget.plain("x".repeat(MarkdownBudget.MAX_CHARS * 3))
+    check(long.length == MarkdownBudget.MAX_CHARS + 1 && long.endsWith("…"), "only text over the budget is cut")
     check(!MarkdownBudget.accepts("x".repeat(MarkdownBudget.MAX_CHARS + 1)), "text over the budget never reaches the engine")
 
     // --- The engine, through JNI ---

@@ -467,8 +467,10 @@ class EnrichedMarkdown(
       priority = if (isAttachedToWindow) 1 else 0,
       isCancelled = { false },
     ) {
-      val request = pendingRender.getAndSet(null)
+      // The flag is reset first in `finally`, whatever render() or its error handling throws, so a
+      // later request always gets a job (MarkdownRenderDispatcher logs what was thrown).
       try {
+        val request = pendingRender.getAndSet(null)
         if (request != null && request.id == currentRenderId) render(request)
       } finally {
         renderQueued.set(false)
@@ -504,7 +506,7 @@ class EnrichedMarkdown(
       land(renderedSegments, rejected = false)
     } catch (e: Throwable) {
       // Errors too (a stack or memory exhausted by a document): the render thread must live on.
-      Log.e(TAG, "Render failed: ${e.message}", e)
+      runCatching { Log.e(TAG, "Render failed: ${e.message}", e) }
       land(emptyList(), rejected = true)
     }
   }

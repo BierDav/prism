@@ -196,31 +196,52 @@ private:
     return env_->PopLocalFrame(result);
   }
 
+  // Whether a lookup succeeded: non-null, and nothing pending (a failed one throws).
+  bool found(const void *made) {
+    return made && !env_->ExceptionCheck();
+  }
+
+  // On false, an exception may be pending: the constructor clears it.
   bool lookUp() {
     nodeClass_ = env_->FindClass("com/swmansion/enriched/markdown/parser/MarkdownASTNode");
-    if (!nodeClass_)
+    if (!found(nodeClass_))
       return false;
     nodeInit_ = env_->GetMethodID(nodeClass_, "<init>",
                                   "(Lcom/swmansion/enriched/markdown/parser/MarkdownASTNode$NodeType;"
                                   "Ljava/lang/String;Ljava/util/Map;Ljava/util/List;)V");
-    jclass typeClass = env_->FindClass("com/swmansion/enriched/markdown/parser/MarkdownASTNode$NodeType");
-    if (!nodeInit_ || !typeClass)
+    if (!found(nodeInit_))
       return false;
+    jclass typeClass = env_->FindClass("com/swmansion/enriched/markdown/parser/MarkdownASTNode$NodeType");
+    if (!found(typeClass)) {
+      if (typeClass)
+        env_->DeleteLocalRef(typeClass);
+      return false;
+    }
     jmethodID values =
         env_->GetStaticMethodID(typeClass, "values", "()[Lcom/swmansion/enriched/markdown/parser/MarkdownASTNode$NodeType;");
-    if (!values)
-      return false;
-    nodeTypes_ = static_cast<jobjectArray>(env_->CallStaticObjectMethod(typeClass, values));
+    if (found(values))
+      nodeTypes_ = static_cast<jobjectArray>(env_->CallStaticObjectMethod(typeClass, values));
+    // Freed whatever happened above; checked before the next call into the JVM.
     env_->DeleteLocalRef(typeClass);
+    if (!found(nodeTypes_))
+      return false;
     mapClass_ = env_->FindClass("java/util/HashMap");
+    if (!found(mapClass_))
+      return false;
     listClass_ = env_->FindClass("java/util/ArrayList");
-    if (!nodeTypes_ || !mapClass_ || !listClass_)
+    if (!found(listClass_))
       return false;
     mapInit_ = env_->GetMethodID(mapClass_, "<init>", "()V");
+    if (!found(mapInit_))
+      return false;
     mapPut_ = env_->GetMethodID(mapClass_, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    if (!found(mapPut_))
+      return false;
     listInit_ = env_->GetMethodID(listClass_, "<init>", "(I)V");
+    if (!found(listInit_))
+      return false;
     listAdd_ = env_->GetMethodID(listClass_, "add", "(Ljava/lang/Object;)Z");
-    return mapInit_ && mapPut_ && listInit_ && listAdd_;
+    return found(listAdd_);
   }
 
   JNIEnv *env_;
