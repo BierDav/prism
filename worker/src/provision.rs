@@ -572,7 +572,8 @@ async fn open_with_pod_0(
         // place and a stop cut short (Rocky may have spent the invitation):
         // opened or resumed in place. What a stop right after installing it
         // left is finished, a staged replica of another invitation and a
-        // recovery it supersedes move aside intact.
+        // recovery it supersedes move aside intact, and a staged join Rocky
+        // never finished (no replica) goes with the staging.
         if !holds_join_with(&staged_replica, configured)? && holds_join_with(data, configured)? {
             if rocky_prism::enroll::invitation_unknown(data) {
                 eprintln!(
@@ -583,7 +584,7 @@ async fn open_with_pod_0(
                 );
             }
             if staged.try_exists()? {
-                set_aside_foreign_stage(data, &staged_replica)?;
+                set_aside_foreign_stage(data, &staged_replica).await?;
                 remove_stage(&staged)?;
             }
             retire_rejoin(data)?;
@@ -885,13 +886,56 @@ fn holds_join_with(replica: &Path, invitation: &str) -> Result<bool, Failure> {
             || rocky_prism::enroll::invitation_unknown(replica)))
 }
 
+/// Whether `replica` is only a join Rocky never finished, so it holds no
+/// replica: Rocky's join intent (`identity.join.json`) is there and Rocky,
+/// asked to open it, says `JoinUnfinished` (its error kind, never its
+/// message). A join Rocky finished but whose intent a stop left behind
+/// (between saving its settings and removing the intent) opens, and is a
+/// replica; so is anything Rocky fails to open for another reason.
+async fn only_unfinished_join(replica: &Path) -> Result<bool, Failure> {
+    if !rocky_prism::enroll::rocky_join_unfinished(replica) {
+        return Ok(false);
+    }
+    match PrismClient::open_or_create(replica.display().to_string(), None).await {
+        Ok(client) => {
+            client.close().await?;
+            Ok(false)
+        }
+        Err(PrismError::JoinUnfinished(_)) => Ok(true),
+        Err(err) => {
+            eprintln!(
+                "prism-worker: replica: {} holds Rocky's join intent but won't open ({err}); \
+                 keeping it as a replica",
+                replica.display()
+            );
+            Ok(false)
+        }
+    }
+}
+
 /// A join staged in [`invite_stage`] for another invitation than the
-/// configured one moves aside intact instead of blocking it. A join Rocky
-/// never finished is no replica and is resumed in place instead.
-fn set_aside_foreign_stage(data: &Path, staged_replica: &Path) -> Result<(), Failure> {
+/// configured one, once the configured invitation's replica is in place:
+/// a replica moves aside intact. A join Rocky never finished
+/// ([`only_unfinished_join`]) is no replica; it stays for the caller to
+/// remove with the staging.
+async fn set_aside_foreign_stage(data: &Path, staged_replica: &Path) -> Result<(), Failure> {
     if is_empty_dir(staged_replica)? {
         return Ok(());
     }
+    if only_unfinished_join(staged_replica).await? {
+        eprintln!(
+            "prism-worker: replica: {} holds only a join with another invitation that Rocky \
+             never finished, no replica; removing it with the staging",
+            staged_replica.display()
+        );
+        return Ok(());
+    }
+    move_stage_aside(data, staged_replica)
+}
+
+/// Moves a staged replica of another invitation to a free
+/// `<data_dir>-old-<unix seconds>`, intact.
+fn move_stage_aside(data: &Path, staged_replica: &Path) -> Result<(), Failure> {
     let aside = free_aside_path(data)?;
     rename_synced(staged_replica, &aside)?;
     eprintln!(
@@ -906,11 +950,15 @@ fn set_aside_foreign_stage(data: &Path, staged_replica: &Path) -> Result<(), Fai
 
 /// Stages and verifies a configured invitation in a separate directory
 /// ([`invite_stage`]) while the active replica and any recovery in progress
-/// stay where they are. Only once the staged join has reopened do the
-/// recovery (journal and replacement included) and the active replica move
-/// aside, never deleted and within [`MAX_ASIDE`], and the staged replica
-/// into place. A failed join keeps its staging so the next start resumes
-/// it, and a stop at any point resumes from the staged replica.
+/// stay where they are. A staged replica of another invitation moves aside
+/// first; one that only looked unfinished (Rocky's intent left behind) is
+/// found when the join opens it, moved aside, and the join runs again. Only
+/// once the staged join has reopened do the recovery (journal and
+/// replacement included) and the active replica move aside, never deleted,
+/// and the staged replica into place. Everything this sets aside is counted
+/// against [`MAX_ASIDE`] before anything moves. A failed join keeps its
+/// staging so the next start resumes it, and a stop at any point resumes
+/// from the staged replica.
 async fn install_configured_invitation(
     data_dir: &str,
     invitation: &str,
@@ -921,66 +969,92 @@ async fn install_configured_invitation(
     let stage = invite_stage(data_dir);
     let replacement = stage.join("replica");
     let replacement_dir = replacement.display().to_string();
-    let recovering = rejoin_stage(data_dir).try_exists()?;
-    let moving = usize::from(!is_empty_dir(data)?) + usize::from(recovering);
-    let earlier = asides(data)?;
-    if earlier.len() + moving > MAX_ASIDE {
-        let names: Vec<String> = earlier.iter().map(|a| a.display().to_string()).collect();
-        let why = format!(
-            "{} replicas are set aside already and installing the configured invitation's \
-             replica would set {moving} more aside (at most {MAX_ASIDE}); keeping every replica \
-             in place: delete the ones nobody needs by hand ({})",
-            earlier.len(),
-            names.join(", ")
-        );
-        eprintln!("prism-worker: replica: {why}");
-        return Err(why.into());
-    }
-    // A join Rocky never finished holds no replica; the configured join
-    // resumes over it in place, as Rocky replaces another invitation's
-    // unfinished join itself.
-    if !holds_join_with(&replacement, invitation)?
-        && !rocky_prism::enroll::rocky_join_unfinished(&replacement)
-    {
-        set_aside_foreign_stage(data, &replacement)?;
-    }
-    std::fs::create_dir_all(&stage)?;
-    sync_directory(parent_dir(&stage))?;
-    eprintln!(
-        "prism-worker: replica: joining with the configured invitation in {}; {} stays in \
-         place until that join is verified",
-        replacement.display(),
-        data.display()
-    );
-    let prepared = async {
-        PrismClient::join_invited(&replacement_dir, invitation, Some(network.clone()))
-            .await?
-            .close()
-            .await?;
-        sync_directory(&stage)?;
-        if !rocky_prism::enroll::matches_invitation(&replacement, invitation)? {
-            return Err(format!(
-                "{} holds a join with another invitation; keeping every replica directory",
-                replacement.display()
-            )
-            .into());
+    // A staged join that Rocky finished for another invitation looks like an
+    // unfinished one while Rocky's join intent is still there (a stop
+    // between saving its settings and removing the intent). Opening it there
+    // records its invitation; it then moves aside and the configured join
+    // runs again, in the same start.
+    let mut retried = false;
+    loop {
+        // A join Rocky never finished holds no replica; the configured join
+        // resumes over it in place, as Rocky replaces another invitation's
+        // unfinished join itself. Any other staged join of another invitation
+        // is a replica that moves aside, and counts against the limit.
+        let foreign = !is_empty_dir(&replacement)?
+            && !holds_join_with(&replacement, invitation)?
+            && !rocky_prism::enroll::rocky_join_unfinished(&replacement);
+        let recovering = rejoin_stage(data_dir).try_exists()?;
+        let moving =
+            usize::from(!is_empty_dir(data)?) + usize::from(recovering) + usize::from(foreign);
+        let earlier = asides(data)?;
+        if earlier.len() + moving > MAX_ASIDE {
+            let names: Vec<String> = earlier.iter().map(|a| a.display().to_string()).collect();
+            let why = format!(
+                "{} replicas are set aside already and installing the configured invitation's \
+                 replica would set {moving} more aside (at most {MAX_ASIDE}); keeping every \
+                 replica in place: delete the ones nobody needs by hand ({})",
+                earlier.len(),
+                names.join(", ")
+            );
+            eprintln!("prism-worker: replica: {why}");
+            return Err(why.into());
         }
-        PrismClient::open_or_create(replacement_dir.clone(), None)
-            .await?
-            .close()
-            .await?;
-        sync_directory(&replacement)?;
-        sync_directory(&stage)?;
-        Ok::<(), Failure>(())
-    }
-    .await;
-    if let Err(err) = prepared {
+        if foreign {
+            move_stage_aside(data, &replacement)?;
+        }
+        std::fs::create_dir_all(&stage)?;
+        sync_directory(parent_dir(&stage))?;
         eprintln!(
-            "prism-worker: replica: keeping every replica in place, the configured invitation's \
-             join in {} isn't verified; the next start resumes it: {err}",
-            replacement.display()
+            "prism-worker: replica: joining with the configured invitation in {}; {} stays in \
+             place until that join is verified",
+            replacement.display(),
+            data.display()
         );
-        return Err(err);
+        let prepared = async {
+            PrismClient::join_invited(&replacement_dir, invitation, Some(network.clone()))
+                .await?
+                .close()
+                .await?;
+            sync_directory(&stage)?;
+            match rocky_prism::enroll::invitation_recorded(&replacement) {
+                recorded if recorded.is(invitation) => {}
+                rocky_prism::enroll::Recorded::Digest(_) if !retried => return Ok(false),
+                _ => {
+                    return Err(format!(
+                        "{} holds a join with another invitation; keeping every replica directory",
+                        replacement.display()
+                    )
+                    .into());
+                }
+            }
+            PrismClient::open_or_create(replacement_dir.clone(), None)
+                .await?
+                .close()
+                .await?;
+            sync_directory(&replacement)?;
+            sync_directory(&stage)?;
+            Ok::<bool, Failure>(true)
+        }
+        .await;
+        match prepared {
+            Ok(true) => break,
+            Ok(false) => {
+                eprintln!(
+                    "prism-worker: replica: {} holds a finished join with another invitation; \
+                     moving it aside and joining with the configured invitation again",
+                    replacement.display()
+                );
+                retried = true;
+            }
+            Err(err) => {
+                eprintln!(
+                    "prism-worker: replica: keeping every replica in place, the configured \
+                     invitation's join in {} isn't verified; the next start resumes it: {err}",
+                    replacement.display()
+                );
+                return Err(err);
+            }
+        }
     }
     retire_rejoin(data)?;
     if data.try_exists()? {
@@ -3420,6 +3494,162 @@ mod tests {
             assert_eq!(kept.len(), 1, "{what}: {kept:?}");
             assert_eq!(node_of(&kept[0]).await, old_node, "{what}");
         }
+        owner.close().await.expect("close");
+    }
+
+    /// Review 7, finding 2: a join staged for another invitation that Rocky
+    /// finished, but whose join intent a stop left behind (between Rocky
+    /// saving its settings and removing `identity.join.json`, before Prism's
+    /// digest). It looks unfinished until opened; the configured invitation
+    /// still installs in the same start, and that replica moves aside intact.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_finished_foreign_join_with_rockys_intent_left_installs_in_one_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        let data_dir = data.display().to_string();
+        let owner = PrismClient::open_or_create(
+            dir.path().join("owner").display().to_string(),
+            Some(loopback().await),
+        )
+        .await
+        .expect("owner");
+        let other = owner.invite(Some("prism-worker-1")).await.expect("invite");
+        let staged_replica = invite_stage(&data_dir).join("replica");
+        let staged = PrismClient::join_invited(
+            &staged_replica.display().to_string(),
+            &other,
+            Some(loopback().await),
+        )
+        .await
+        .expect("staged for another invitation");
+        let staged_node = staged.node().await.expect("node");
+        staged.close().await.expect("close");
+        std::fs::remove_file(staged_replica.join("prism-invitation.sha256")).expect("no digest");
+        std::fs::write(
+            staged_replica.join("prism-joining"),
+            rocky_prism::sha256_hex(&other),
+        )
+        .expect("intent");
+        std::fs::write(staged_replica.join("identity.join.json"), "{}").expect("Rocky's intent");
+        assert!(rocky_prism::enroll::rocky_join_unfinished(&staged_replica));
+        let configured = owner.invite(Some("prism-worker-1")).await.expect("invite");
+
+        let opened = open_with_pod_0(
+            data_dir.clone(),
+            loopback().await,
+            Enrollment::Follower(None),
+            |key: &str| (key == "PRISM_WORKER_INVITATION").then(|| configured.clone()),
+        )
+        .await
+        .expect("installs the configured invitation in one start");
+        opened.close().await.expect("close");
+        assert!(rocky_prism::enroll::matches_invitation(&data, &configured).expect("digest"));
+        assert!(!invite_stage(&data_dir).exists());
+        let kept = asides(&data).expect("asides");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(node_of(&kept[0]).await, staged_node);
+        owner.close().await.expect("close");
+    }
+
+    /// Review 7, finding 3: with the configured invitation's replica in
+    /// place, a join staged for another invitation that Rocky never finished
+    /// is no replica: it goes with the staging and takes no aside slot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unfinished_foreign_stage_is_removed_without_an_aside() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        let data_dir = data.display().to_string();
+        let owner = PrismClient::open_or_create(
+            dir.path().join("owner").display().to_string(),
+            Some(loopback().await),
+        )
+        .await
+        .expect("owner");
+        let configured = owner.invite(Some("prism-worker-1")).await.expect("invite");
+        let current = PrismClient::join_invited(&data_dir, &configured, Some(loopback().await))
+            .await
+            .expect("configured replica");
+        let current_node = current.node().await.expect("node");
+        current.close().await.expect("close");
+        let other = owner.invite(Some("prism-worker-1")).await.expect("invite");
+        owner.close().await.expect("close");
+        // The issuer is gone, so this join stops unfinished.
+        let staged_replica = invite_stage(&data_dir).join("replica");
+        PrismClient::join_invited(
+            &staged_replica.display().to_string(),
+            &other,
+            Some(loopback().await),
+        )
+        .await
+        .err()
+        .expect("the issuer is unreachable");
+        assert!(rocky_prism::enroll::rocky_join_unfinished(&staged_replica));
+
+        let opened = open_with_pod_0(
+            data_dir.clone(),
+            loopback().await,
+            Enrollment::Follower(None),
+            |key: &str| (key == "PRISM_WORKER_INVITATION").then(|| configured.clone()),
+        )
+        .await
+        .expect("opens the configured replica");
+        assert_eq!(opened.node().await.expect("node"), current_node);
+        opened.close().await.expect("close");
+        assert!(!invite_stage(&data_dir).exists());
+        assert!(asides(&data).expect("asides").is_empty());
+    }
+
+    /// Review 7, finding 4: a staged replica of another invitation counts
+    /// against the limit before anything moves, so installing the configured
+    /// invitation never sets more than three replicas aside.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_foreign_stage_counts_against_the_aside_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("prism");
+        let data_dir = data.display().to_string();
+        let owner = PrismClient::open_or_create(
+            dir.path().join("owner").display().to_string(),
+            Some(loopback().await),
+        )
+        .await
+        .expect("owner");
+        let old = owner.invite(Some("prism-worker-1")).await.expect("invite");
+        PrismClient::join_invited(&data_dir, &old, Some(loopback().await))
+            .await
+            .expect("current replica")
+            .close()
+            .await
+            .expect("close");
+        let other = owner.invite(Some("prism-worker-1")).await.expect("invite");
+        let staged_replica = invite_stage(&data_dir).join("replica");
+        PrismClient::join_invited(
+            &staged_replica.display().to_string(),
+            &other,
+            Some(loopback().await),
+        )
+        .await
+        .expect("staged for another invitation")
+        .close()
+        .await
+        .expect("close");
+        for since in 1..=2 {
+            std::fs::create_dir(aside_path(&data, since)).expect("earlier aside");
+        }
+        let configured = owner.invite(Some("prism-worker-1")).await.expect("invite");
+
+        let err = open_with_pod_0(
+            data_dir.clone(),
+            loopback().await,
+            Enrollment::Follower(None),
+            |key: &str| (key == "PRISM_WORKER_INVITATION").then(|| configured.clone()),
+        )
+        .await
+        .err()
+        .expect("two more would pass the limit");
+        assert!(err.to_string().contains("would set 2 more aside"), "{err}");
+        assert_eq!(asides(&data).expect("asides").len(), 2);
+        assert!(rocky_prism::enroll::matches_invitation(&staged_replica, &other).expect("digest"));
+        assert!(rocky_prism::enroll::matches_invitation(&data, &old).expect("digest"));
         owner.close().await.expect("close");
     }
 }

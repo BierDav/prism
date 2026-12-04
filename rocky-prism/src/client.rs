@@ -51,6 +51,18 @@ enum First<'a> {
     Join { invitation: &'a str, replace: bool },
 }
 
+/// What [`PrismClient::probe_installed`] finds in a directory that records
+/// neither an invitation digest nor a join intent.
+enum Probe {
+    /// Rocky opened an installed replica: its invitation is unknown.
+    Installed(Database),
+    /// Rocky's own join intent is there: resumed in place.
+    JoinUnfinished,
+    /// No installed replica (`NoDatabase`), or one from an older Rocky
+    /// (`UnsupportedGeneration`): re-enrolled through a staged join.
+    NotInstalled,
+}
+
 /// Where [`PrismClient::open_invited`] stages a re-enrollment of
 /// `<directory>`: `<directory>-invite-stage/replica`, its `joining` marker
 /// (the digest of the invitation it joins with, written before Rocky is
@@ -393,7 +405,29 @@ impl PrismClient {
                     let _: InvitationCode = invitation.parse().map_err(|e| {
                         PrismError::InvalidInput(format!("invalid invitation code: {e}"))
                     })?;
-                    return Self::replace_by_staged_join(directory, invitation, network).await;
+                    // No digest and no join intent: an older Prism may have
+                    // stopped between Rocky's join and writing the digest.
+                    // Rocky decides by its error kind whether a replica is
+                    // installed here; one is opened in place, its invitation
+                    // unknown, like an empty digest.
+                    if invitation_recorded(dir_path) != Recorded::Absent {
+                        return Self::replace_by_staged_join(directory, invitation, network).await;
+                    }
+                    match Self::probe_installed(directory, network.clone()).await? {
+                        Probe::Installed(db) => {
+                            eprintln!(
+                                "prism: replica: {directory} records no invitation digest; \
+                                 opening it in place instead of re-enrolling on a guess"
+                            );
+                            return Ok(Self::from_database(db));
+                        }
+                        // Rocky's own join intent: resumed in place below.
+                        Probe::JoinUnfinished => {}
+                        Probe::NotInstalled => {
+                            return Self::replace_by_staged_join(directory, invitation, network)
+                                .await;
+                        }
+                    }
                 }
                 Some(hash)
             }
@@ -474,6 +508,34 @@ impl PrismClient {
             }
         };
         Ok(Self::from_database(db))
+    }
+
+    /// Whether Rocky has an installed replica in `directory`, which records
+    /// no invitation digest and no join intent: opened as it is (with its
+    /// person key, minting nothing). Decided by Rocky's error kind alone.
+    /// Any other failure is returned, so nothing is re-enrolled on a guess.
+    async fn probe_installed(
+        directory: &str,
+        network: Option<Network>,
+    ) -> Result<Probe, PrismError> {
+        let schema = prism_schema()?;
+        let mut config = Configuration::new(directory, &schema).map_err(storage_err)?;
+        if let Some(net) = network {
+            config = config.network(net);
+        }
+        if let Some(identity) = load_identity(Path::new(directory))? {
+            config = config.identity(identity);
+        }
+        match config.open().await {
+            Ok(db) => Ok(Probe::Installed(db)),
+            Err(err) => match err.kind() {
+                rocky_sdk::ErrorKind::JoinUnfinished => Ok(Probe::JoinUnfinished),
+                rocky_sdk::ErrorKind::NoDatabase | rocky_sdk::ErrorKind::UnsupportedGeneration => {
+                    Ok(Probe::NotInstalled)
+                }
+                _ => Err(storage_err(err)),
+            },
+        }
     }
 
     /// Re-enrolls `directory` with a different `invitation` without ever
