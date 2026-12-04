@@ -832,9 +832,9 @@ impl PrismClient {
             .map(|r| Self::row_to_approval(&r)))
     }
 
-    /// Atomically transitions an approval from `from_state` to `to_state`.
-    /// Returns `true` if the transition succeeded, `false` if the row does not
-    /// exist or is no longer in `from_state`.
+    /// Atomically transitions an approval from `from_state` to `to_state`
+    /// inside a single `db.write` transaction, returning `true` only if a row
+    /// actually changed.
     pub async fn transition_approval_state(
         &self,
         approval_id: &str,
@@ -842,29 +842,21 @@ impl PrismClient {
         to_state: &str,
         now: i64,
     ) -> Result<bool, PrismError> {
-        let _guard = self.alerts_lock.lock().await;
-        let mut rows = self
+        let approval_id = approval_id.to_owned();
+        let from_state = from_state.to_owned();
+        let to_state = to_state.to_owned();
+        let changed = self
             .db
-            .query(
-                "SELECT state FROM approvals WHERE approval_id = ? LIMIT 1",
-                params![approval_id],
-            )
+            .write(async move |tx| {
+                tx.execute(
+                    "UPDATE approvals SET state = ?, updated_at = ? WHERE approval_id = ? AND state = ?",
+                    params![to_state, now, approval_id, from_state],
+                )
+                .await
+            })
             .await
             .map_err(storage_err)?;
-        let Some(row) = rows.next().await.map_err(storage_err)? else {
-            return Ok(false);
-        };
-        let current = col_str(&row, "state");
-        drop(rows);
-        if current != from_state {
-            return Ok(false);
-        }
-        self.exec_one(
-            "UPDATE approvals SET state = ?, updated_at = ? WHERE approval_id = ? AND state = ?",
-            params![to_state, now, approval_id, from_state],
-        )
-        .await?;
-        Ok(true)
+        Ok(changed > 0)
     }
 
     pub async fn close_approval(

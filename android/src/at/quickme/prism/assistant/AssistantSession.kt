@@ -264,9 +264,24 @@ class AssistantSession(
                     val target = byName[toolName]
                         ?: throw at.quickme.prism.assistant.core.ToolArgumentException("Unknown or unavailable call: $toolName")
                     val out = target.run(Args(stepArgs))
-                    out.card?.let(cards::add)
-                    out.image?.let(images::add)
-                    out.ui?.let(uis::add)
+                    if (out.card != null) {
+                        if (cards.isNotEmpty()) {
+                            throw at.quickme.prism.assistant.core.ToolArgumentException("prism_run: at most one step per batch may produce a card")
+                        }
+                        cards.add(out.card)
+                    }
+                    if (out.image != null) {
+                        if (images.isNotEmpty()) {
+                            throw at.quickme.prism.assistant.core.ToolArgumentException("prism_run: at most one step per batch may produce an image")
+                        }
+                        images.add(out.image)
+                    }
+                    if (out.ui != null) {
+                        if (uis.isNotEmpty()) {
+                            throw at.quickme.prism.assistant.core.ToolArgumentException("prism_run: at most one step per batch may produce a UI change")
+                        }
+                        uis.add(out.ui)
+                    }
                     out.text
                 }
                 val formatted = PrismScriptRunner.format(results)

@@ -18,7 +18,7 @@ Three options were weighed for giving Koog the same scripting-first, low-tool-ca
 Adopt **Option 3**: Koog agents call a single `prism_run` tool with `@prism/sdk`-aligned namespace/method names and batched steps.
 
 - **Foreground quick-answer mode** collapses from **13 tools → 3 tools** (`prism_run`, `take_screenshot` when screen capture is available, and `escalate_to_t3`).
-- **Background/full mode** collapses from **56 tools → 12 tools** (`prism_run`, `show_ui` for interactive A2UI surfaces, and the 10 `browser_*` tools that require per-step page-state round-trips).
+- **Background/full mode** collapses from **56 tools → 13 tools** (`prism_run`, `uiTools` (`show_ui`, `update_ui`, `remove_ui`) for interactive A2UI surfaces, and the `browser_*` tools that require per-step page-state round-trips).
 - **L1/L2/L3 routing** (`AssistantSession.runTurn` / `core/AssistantRouting.kt`) remains unchanged.
 
 ## Consequences

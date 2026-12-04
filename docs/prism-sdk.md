@@ -296,9 +296,13 @@ inspection (`mail.get`), and owner-approved sending/replying (`mail.send`,
   card body text/HTML at 8,192 characters (larger bodies are refused rather than
   silently truncated). `mail.get` caps IMAP fetches at 4 MiB and MIME nesting
   at 16 levels.
-- **Bcc handling:** `bcc` recipients are shown on the owner's approval card and
-  delivered via the SMTP/JMAP submission envelope, but are never written into
-  MIME headers or stored JMAP Email objects.
+- **Bcc handling:** `bcc` recipients are shown on the owner's approval card
+  (including an explicit `Delivers to` envelope list) and delivered via the
+  SMTP/JMAP submission envelope, but are never written into MIME headers or
+  stored JMAP Email objects.
+- **Send outcome:** failed sends record `failed` (not `sent`) on the approval.
+  A network timeout after SMTP `DATA` may still have delivered the mail; do not
+  blindly re-send without checking the Sent folder or asking the owner.
 
 ## Development
 

@@ -1042,6 +1042,7 @@ pub fn message_approval(m: &OutboundMessageRow) -> ApprovalView {
         label: label.into(),
         value: value.into(),
         code,
+        lines: false,
     };
     ApprovalView {
         id: m.approval_id.clone(),

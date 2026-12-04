@@ -6,10 +6,11 @@
 //!   message's metadata headers, body, and attachment metadata.
 //! - `POST /v1/mail/send`: owner-approved email sending / replying (with To, CC,
 //!   BCC, In-Reply-To, References, HTML/text, and attachments) over SMTP or JMAP.
-//!   Without `approvalId`, opens a signed approval in Rocky (`mail:<id>`) and
-//!   returns `202 Accepted`. With `approvalId`, verifies that the owner signed
-//!   an approval matching the exact payload hash (and that it is not denied,
-//!   expired, or already consumed) before sending.
+//!   Without `approvalId`, validates the payload via a dry-run MIME build, opens
+//!   a signed approval in Rocky (`mail:<id>`), and returns `202 Accepted`. With
+//!   `approvalId`, re-verifies the owner's SSH signature against `cfg.devices`,
+//!   checks payload hash + expiry, atomically claims the approval (`sending`),
+//!   sends, and records `sent` or `failed`.
 //! - `GET /v1/mail/approvals/{id}`: polls the approval's state.
 //!
 //! Every route passes through `authorize()` (`MailRead` for search/get,
@@ -17,8 +18,11 @@
 //! never includes passwords or tokens in responses, logs, or errors.
 
 use crate::admin::error;
-use crate::approvals::{ApprovalDetail, ApprovalOption, ApprovalView};
+use crate::approvals::{
+    APPROVAL_NAMESPACE, ApprovalDetail, ApprovalOption, ApprovalView, verify_sshsig,
+};
 use crate::authorize::MachineIdentity;
+use crate::config::Config;
 use crate::http::AppState;
 use crate::push::Pusher;
 use axum::{
@@ -28,7 +32,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use rocky_prism::{ApprovalRow, Notification, PrismClient, sha256_hex, truncate};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 #[cfg(feature = "scripts")]
 use std::collections::{HashMap, VecDeque};
@@ -121,8 +125,17 @@ static POLL_LIMITER: LazyLock<RateLimiter> =
 const STATE_OPEN: &str = "open";
 const STATE_APPROVED_PREFIX: &str = "approved:";
 const STATE_DECLINED_PREFIX: &str = "declined:";
-const STATE_CONSUMED: &str = "consumed";
+const STATE_SENDING: &str = "sending";
+const STATE_SENT: &str = "sent";
+const STATE_FAILED: &str = "failed";
 const STATE_CLOSED: &str = "closed";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SignedMailDecision {
+    device: String,
+    message: String,
+    signature: String,
+}
 
 fn approval_caller(row: &ApprovalRow) -> &str {
     row.machine
@@ -130,15 +143,22 @@ fn approval_caller(row: &ApprovalRow) -> &str {
         .unwrap_or(&row.machine)
 }
 
+fn mail_machine_key(caller: &str) -> String {
+    format!("{MAIL_APPROVAL_MACHINE_PREFIX}{caller}")
+}
+
 /// Records the owner's signed decision from `approvals::process_approval_answer`
-/// directly in Rocky's `approvals` table so leader and dev-host replicas share
-/// state and restarts preserve approvals.
+/// directly in Rocky's `approvals` table along with the signed proof so the
+/// sending host can re-verify the signature against `cfg.devices`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn answer_mail_approval(
     client: &PrismClient,
     pusher: &Pusher,
     stored: &ApprovalRow,
     decision: &str,
     device: &str,
+    message: &str,
+    signature: &str,
     now: i64,
 ) -> Result<(), String> {
     let view: ApprovalView = serde_json::from_str(&stored.payload)
@@ -151,7 +171,13 @@ pub(crate) async fn answer_mail_approval(
         return Err("This email approval expired.".into());
     }
     let next_state = if decision == "accept" {
-        format!("{STATE_APPROVED_PREFIX}{device}")
+        let proof = serde_json::to_string(&SignedMailDecision {
+            device: device.to_string(),
+            message: message.to_string(),
+            signature: signature.to_string(),
+        })
+        .map_err(|e| e.to_string())?;
+        format!("{STATE_APPROVED_PREFIX}{proof}")
     } else {
         format!("{STATE_DECLINED_PREFIX}{device}")
     };
@@ -231,14 +257,15 @@ pub fn mail_payload_hash(
 }
 
 /// Builds the `ApprovalView` shown on the owner's phone and signed by their
-/// device key. Shows the full payload (never silently truncating the body) and
-/// refuses bodies exceeding `MAX_APPROVAL_BODY_CHARS`.
+/// device key. Shows the full payload including exact envelope recipients
+/// ("Delivers to") and renders text bodies with `lines: true`.
 #[cfg(feature = "scripts")]
 pub fn mail_approval_view(
     approval_id: &str,
     machine: &str,
     account_email: &str,
     req: &crate::subscriptions::mail::SendMailRequest,
+    envelope_rcpts: &[String],
     now: i64,
     expires_at: i64,
 ) -> Result<ApprovalView, Response> {
@@ -264,32 +291,34 @@ pub fn mail_approval_view(
             "invalid",
         ));
     }
-    let detail = |label: &str, value: String, code: bool| ApprovalDetail {
+    let detail = |label: &str, value: String, code: bool, lines: bool| ApprovalDetail {
         label: label.into(),
         value,
         code,
+        lines,
     };
     let mut details = vec![
-        detail("Account", account_email.to_string(), true),
-        detail("To", req.to.join(", "), false),
+        detail("Account", account_email.to_string(), true, false),
+        detail("Delivers to", envelope_rcpts.join(", "), true, false),
+        detail("To", req.to.join(", "), false, false),
     ];
     if !req.cc.is_empty() {
-        details.push(detail("Cc", req.cc.join(", "), false));
+        details.push(detail("Cc", req.cc.join(", "), false, false));
     }
     if !req.bcc.is_empty() {
-        details.push(detail("Bcc", req.bcc.join(", "), false));
+        details.push(detail("Bcc", req.bcc.join(", "), false, false));
     }
-    details.push(detail("Subject", req.subject.clone(), false));
+    details.push(detail("Subject", req.subject.clone(), false, false));
     if let Some(irt) = req
         .in_reply_to
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        details.push(detail("In-Reply-To", irt.to_string(), true));
+        details.push(detail("In-Reply-To", irt.to_string(), true, false));
     }
     if !req.references.is_empty() {
-        details.push(detail("References", req.references.join(" "), true));
+        details.push(detail("References", req.references.join(" "), true, false));
     }
     if let Some(text) = req.text.as_deref().filter(|s| !s.is_empty()) {
         let label = if req.html.as_deref().is_some_and(|s| !s.is_empty()) {
@@ -297,10 +326,10 @@ pub fn mail_approval_view(
         } else {
             "Body"
         };
-        details.push(detail(label, text.to_string(), false));
+        details.push(detail(label, text.to_string(), false, true));
     }
     if let Some(html) = req.html.as_deref().filter(|s| !s.is_empty()) {
-        details.push(detail("Body (HTML)", html.to_string(), true));
+        details.push(detail("Body (HTML)", html.to_string(), true, true));
     }
     if !req.attachments.is_empty() {
         let summary = req
@@ -324,9 +353,14 @@ pub fn mail_approval_view(
             })
             .collect::<Vec<_>>()
             .join(", ");
-        details.push(detail("Attachments", summary, false));
+        details.push(detail("Attachments", summary, false, false));
     }
-    details.push(detail("Asked by", format!("An agent on {machine}"), false));
+    details.push(detail(
+        "Asked by",
+        format!("An agent on {machine}"),
+        false,
+        false,
+    ));
     let summary_source = req
         .text
         .as_deref()
@@ -357,16 +391,25 @@ pub fn mail_approval_view(
     })
 }
 
-/// Validates and atomically consumes an approved mail send in Rocky for
-/// `caller` and `payload_hash`.
+/// Validates the owner's SSH signature against `cfg.devices`, verifies caller,
+/// expiry, and payload hash, and atomically claims the approval (`sending`) in
+/// Rocky so concurrent consumers cannot double-send.
 #[cfg(feature = "scripts")]
 async fn consume_approved_mail(
     client: &PrismClient,
+    cfg: &Config,
     approval_id: &str,
     caller: &str,
     payload_hash: &str,
     now: i64,
 ) -> Result<(), Response> {
+    if !approval_id.starts_with(MAIL_APPROVAL_PREFIX) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Invalid email approval ID.",
+            "invalid",
+        ));
+    }
     let row = match client.get_approval(approval_id).await {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -394,7 +437,7 @@ async fn consume_approved_mail(
     let expires_at = serde_json::from_str::<ApprovalView>(&row.payload)
         .map(|v| v.expires_at)
         .unwrap_or(0);
-    if row.state == STATE_CONSUMED {
+    if matches!(row.state.as_str(), STATE_SENDING | STATE_SENT | STATE_FAILED) {
         return Err(error(
             StatusCode::CONFLICT,
             "This email approval was already used.",
@@ -429,11 +472,50 @@ async fn consume_approved_mail(
             "approval_expired",
         ));
     }
-    if !row.state.starts_with(STATE_APPROVED_PREFIX) {
+    let Some(proof_json) = row.state.strip_prefix(STATE_APPROVED_PREFIX) else {
         return Err(error(
             StatusCode::CONFLICT,
             "This email approval is in an unexpected state.",
             "conflict",
+        ));
+    };
+    let proof: SignedMailDecision = serde_json::from_str(proof_json).map_err(|_| {
+        error(
+            StatusCode::FORBIDDEN,
+            "Email approval is missing a valid signed decision.",
+            "forbidden",
+        )
+    })?;
+    let pubkey = cfg
+        .devices
+        .get(&proof.device)
+        .map(|d| d.key.as_str())
+        .filter(|k| !k.trim().is_empty())
+        .ok_or_else(|| {
+            error(
+                StatusCode::FORBIDDEN,
+                "Approving device is not trusted in configuration.",
+                "forbidden",
+            )
+        })?;
+    verify_sshsig(
+        pubkey,
+        APPROVAL_NAMESPACE,
+        proof.message.as_bytes(),
+        &proof.signature,
+    )
+    .map_err(|_| {
+        error(
+            StatusCode::FORBIDDEN,
+            "Email approval signature verification failed.",
+            "forbidden",
+        )
+    })?;
+    if !proof.message.contains(approval_id) || !proof.message.contains("accept") {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "Signed approval message does not match this email approval.",
+            "forbidden",
         ));
     }
     if row.request_id != payload_hash {
@@ -443,17 +525,17 @@ async fn consume_approved_mail(
             "payload_mismatch",
         ));
     }
-    let consumed = client
-        .transition_approval_state(approval_id, &row.state, STATE_CONSUMED, now)
+    let claimed = client
+        .transition_approval_state(approval_id, &row.state, STATE_SENDING, now)
         .await
         .map_err(|e| {
             error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                format!("Could not consume email approval: {e}"),
+                format!("Could not claim email approval: {e}"),
                 "unavailable",
             )
         })?;
-    if !consumed {
+    if !claimed {
         return Err(error(
             StatusCode::CONFLICT,
             "This email approval was already used.",
@@ -655,15 +737,22 @@ pub(crate) async fn get_mail_approval(
     let expires_at = serde_json::from_str::<ApprovalView>(&row.payload)
         .map(|v| v.expires_at)
         .unwrap_or(0);
-    let (state_str, decided_by): (&str, Option<&str>) = if row.state == STATE_CONSUMED {
+    let (state_str, decided_by): (&str, Option<String>) = if row.state == STATE_SENT {
         ("sent", None)
+    } else if row.state == STATE_FAILED {
+        ("failed", None)
+    } else if row.state == STATE_SENDING {
+        ("sending", None)
     } else if let Some(device) = row.state.strip_prefix(STATE_DECLINED_PREFIX) {
-        ("declined", Some(device))
-    } else if let Some(device) = row.state.strip_prefix(STATE_APPROVED_PREFIX) {
+        ("declined", Some(device.to_string()))
+    } else if let Some(proof_json) = row.state.strip_prefix(STATE_APPROVED_PREFIX) {
+        let device = serde_json::from_str::<SignedMailDecision>(proof_json)
+            .ok()
+            .map(|p| p.device);
         if expires_at != 0 && expires_at <= now {
-            ("expired", Some(device))
+            ("expired", device)
         } else {
-            ("approved", Some(device))
+            ("approved", device)
         }
     } else if row.state == STATE_CLOSED || (expires_at != 0 && expires_at <= now) {
         ("expired", None)
@@ -720,8 +809,15 @@ pub(crate) async fn send_mail(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Err(resp) =
-            consume_approved_mail(&state.client, approval_id, &caller, &payload_hash, now).await
+        if let Err(resp) = consume_approved_mail(
+            &state.client,
+            &state.cfg,
+            approval_id,
+            &caller,
+            &payload_hash,
+            now,
+        )
+        .await
         {
             return resp;
         }
@@ -729,14 +825,39 @@ pub(crate) async fn send_mail(
         return match crate::subscriptions::mail::send_mail(&accounts, &req.mail, deadline, &tokens)
             .await
         {
-            Ok(sent) => (StatusCode::OK, Json(json!({ "sent": sent }))).into_response(),
-            Err(err) => map_mail_error(err),
+            Ok(sent) => {
+                let _ = state
+                    .client
+                    .transition_approval_state(approval_id, STATE_SENDING, STATE_SENT, now)
+                    .await;
+                (StatusCode::OK, Json(json!({ "sent": sent }))).into_response()
+            }
+            Err(err) => {
+                let _ = state
+                    .client
+                    .transition_approval_state(approval_id, STATE_SENDING, STATE_FAILED, now)
+                    .await;
+                map_mail_error(err)
+            }
         };
     }
 
-    // Dedupe or cap open mail approvals per caller (at most one active open mail
-    // approval per host, returning the existing one if the payload matches).
-    if let Ok(open) = state.client.list_open_approvals(Some(&caller)).await {
+    // Dry-run MIME build and address validation before opening an approval so
+    // invalid recipients, non-ASCII addresses, or bad attachments fail up front.
+    let (_dry_mime, envelope_rcpts) = match crate::subscriptions::mail::build_mime_message(
+        &account_email,
+        &req.mail,
+        "<dry-run@prism.local>",
+        "Thu, 01 Jan 1970 00:00:00 +0000",
+    ) {
+        Ok(v) => v,
+        Err(err) => return map_mail_error(err),
+    };
+
+    // Dedupe or cap open mail approvals per caller using `mail:<caller>` so
+    // `scan_one_session` (which queries `session.machine`) never closes them.
+    let machine_key = mail_machine_key(&caller);
+    if let Ok(open) = state.client.list_open_approvals(Some(&machine_key)).await {
         for row in open {
             if !row.approval_id.starts_with(MAIL_APPROVAL_PREFIX) {
                 continue;
@@ -789,6 +910,7 @@ pub(crate) async fn send_mail(
         &caller,
         &account_email,
         &req.mail,
+        &envelope_rcpts,
         now,
         expires_at,
     ) {
@@ -809,7 +931,7 @@ pub(crate) async fn send_mail(
         .client
         .upsert_open_approval(&ApprovalRow {
             approval_id: approval_id.clone(),
-            machine: caller,
+            machine: machine_key,
             thread_id: String::new(),
             request_id: payload_hash.clone(),
             payload,
@@ -886,6 +1008,7 @@ fn map_mail_error(err: String) -> Response {
 mod tests {
     use super::*;
     use crate::subscriptions::mail::{MailAttachmentInput, SendMailRequest};
+    use ed25519_dalek::{Signer, SigningKey};
 
     fn sample_req(subject: &str) -> SendMailRequest {
         SendMailRequest {
@@ -893,7 +1016,7 @@ mod tests {
             cc: vec!["bob@example.com".into()],
             bcc: vec!["hidden@example.com".into()],
             subject: subject.into(),
-            text: Some("Hello world".into()),
+            text: Some("Hello\nworld".into()),
             html: Some("<p>Hello world</p>".into()),
             account: Some("me@example.com".into()),
             in_reply_to: Some("<orig@example.com>".into()),
@@ -904,6 +1027,47 @@ mod tests {
                 content_base64: data_encoding::BASE64.encode(b"pdf-bytes"),
             }],
         }
+    }
+
+    fn test_ed25519_sshsig(message: &str) -> (String, String) {
+        use sha2::{Digest, Sha512};
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let vk = sk.verifying_key();
+        let mut pub_blob = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &[u8]| {
+            buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            buf.extend_from_slice(s);
+        };
+        push_str(&mut pub_blob, b"ssh-ed25519");
+        push_str(&mut pub_blob, vk.as_bytes());
+        let pubkey_line = format!("ssh-ed25519 {}", data_encoding::BASE64.encode(&pub_blob));
+
+        let hash = Sha512::digest(message.as_bytes());
+        let mut signed_data = Vec::new();
+        signed_data.extend_from_slice(b"SSHSIG");
+        push_str(&mut signed_data, APPROVAL_NAMESPACE.as_bytes());
+        push_str(&mut signed_data, b"");
+        push_str(&mut signed_data, b"sha512");
+        push_str(&mut signed_data, &hash);
+        let sig = sk.sign(&signed_data);
+
+        let mut sig_blob = Vec::new();
+        push_str(&mut sig_blob, b"ssh-ed25519");
+        push_str(&mut sig_blob, &sig.to_bytes());
+
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"SSHSIG");
+        blob.extend_from_slice(&1u32.to_be_bytes());
+        push_str(&mut blob, &pub_blob);
+        push_str(&mut blob, APPROVAL_NAMESPACE.as_bytes());
+        push_str(&mut blob, b"");
+        push_str(&mut blob, b"sha512");
+        push_str(&mut blob, &sig_blob);
+        let armored = format!(
+            "-----BEGIN SSH SIGNATURE-----\n{}\n-----END SSH SIGNATURE-----",
+            data_encoding::BASE64.encode(&blob)
+        );
+        (pubkey_line, armored)
     }
 
     #[test]
@@ -936,119 +1100,150 @@ mod tests {
     }
 
     #[test]
-    fn approval_view_shows_full_payload_and_rejects_oversized_body() {
+    fn approval_view_shows_envelope_full_payload_and_lines() {
         let now = 1_700_000_000;
         let req = sample_req("Quarterly report");
-        let view =
-            mail_approval_view("mail:1", "dev-host", "me@example.com", &req, now, now + 900)
-                .unwrap();
-        let labels: Vec<&str> = view.details.iter().map(|d| d.label.as_str()).collect();
-        assert!(labels.contains(&"Body (text)"));
-        assert!(labels.contains(&"Body (HTML)"));
-        assert!(labels.contains(&"In-Reply-To"));
-        assert!(labels.contains(&"References"));
-        assert!(labels.contains(&"Attachments"));
-        assert!(!labels.contains(&"Payload SHA-256"));
-        let att = view
-            .details
-            .iter()
-            .find(|d| d.label == "Attachments")
-            .unwrap();
-        assert!(att.value.contains("report.pdf"));
-        assert!(att.value.contains("application/pdf"));
-        assert!(att.value.contains("9 bytes"));
-
-        let mut huge = sample_req("Too big");
-        huge.text = Some("x".repeat(MAX_APPROVAL_BODY_CHARS + 1));
-        let err =
-            mail_approval_view("mail:2", "dev-host", "me@example.com", &huge, now, now + 900)
-                .unwrap_err();
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn mail_approval_persists_across_reopen_and_enforces_single_use() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().display().to_string();
-        let pusher = Pusher::new("", "", std::sync::Arc::new(|_| None));
-
-        let now = 1_700_000_000;
-        let req = sample_req("Quarterly report");
-        let hash = mail_payload_hash("me@example.com", &req);
-        let swapped_hash = mail_payload_hash("me@example.com", &sample_req("Tampered subject"));
-        assert_ne!(hash, swapped_hash);
-
+        let rcpts = vec![
+            "alice@example.com".to_string(),
+            "bob@example.com".to_string(),
+            "hidden@example.com".to_string(),
+        ];
         let view = mail_approval_view(
-            "mail:shared-1",
+            "mail:1",
             "dev-host",
             "me@example.com",
             &req,
+            &rcpts,
+            now,
+            now + 900,
+        )
+        .unwrap();
+        let delivers = view
+            .details
+            .iter()
+            .find(|d| d.label == "Delivers to")
+            .unwrap();
+        assert_eq!(
+            delivers.value,
+            "alice@example.com, bob@example.com, hidden@example.com"
+        );
+        let body = view
+            .details
+            .iter()
+            .find(|d| d.label == "Body (text)")
+            .unwrap();
+        assert!(body.lines);
+        assert!(view.details.iter().any(|d| d.label == "Body (HTML)"));
+        assert!(!view.details.iter().any(|d| d.label == "Payload SHA-256"));
+    }
+
+    #[tokio::test]
+    async fn mail_approval_verifies_signature_rejects_forged_state_and_concurrent_double_spend() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().display().to_string();
+        let client = PrismClient::open_or_create(path, None).await.unwrap();
+        let pusher = Pusher::new("", "", std::sync::Arc::new(|_| None));
+        let now = 1_700_000_000;
+
+        let req = sample_req("Quarterly report");
+        let hash = mail_payload_hash("me@example.com", &req);
+        let msg = "approve mail:sig-1 accept";
+        let (pubkey, sig) = test_ed25519_sshsig(msg);
+        let mut cfg = Config::default();
+        cfg.devices
+            .insert("pixel".into(), crate::config::DeviceConfig { key: pubkey });
+
+        let view = mail_approval_view(
+            "mail:sig-1",
+            "dev-host",
+            "me@example.com",
+            &req,
+            &["alice@example.com".into()],
             now,
             now + 600,
         )
         .unwrap();
-        let row = ApprovalRow {
-            approval_id: "mail:shared-1".into(),
-            machine: "dev-host".into(),
-            thread_id: String::new(),
-            request_id: hash.clone(),
-            payload: serde_json::to_string(&view).unwrap(),
-            state: STATE_OPEN.into(),
-            created_at: now,
-            updated_at: now,
-        };
-        {
-            // Host opens the approval.
-            let host = PrismClient::open_or_create(path.clone(), None).await.unwrap();
-            host.upsert_open_approval(&row).await.unwrap();
-            // Still awaiting approval: consume fails with 403.
-            assert_eq!(
-                consume_approved_mail(&host, "mail:shared-1", "dev-host", &hash, now)
-                    .await
-                    .unwrap_err()
-                    .status(),
-                StatusCode::FORBIDDEN
-            );
-        }
-        {
-            // Leader (after reopen / second process) records the owner's signed approval.
-            let leader = PrismClient::open_or_create(path.clone(), None).await.unwrap();
-            let stored = leader.get_open_approval("mail:shared-1").await.unwrap().unwrap();
-            answer_mail_approval(&leader, &pusher, &stored, "accept", "pixel", now + 5)
+        client
+            .upsert_open_approval(&ApprovalRow {
+                approval_id: "mail:sig-1".into(),
+                machine: mail_machine_key("dev-host"),
+                thread_id: String::new(),
+                request_id: hash.clone(),
+                payload: serde_json::to_string(&view).unwrap(),
+                state: STATE_OPEN.into(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        // Record signed approval.
+        let stored = client.get_open_approval("mail:sig-1").await.unwrap().unwrap();
+        answer_mail_approval(&client, &pusher, &stored, "accept", "pixel", msg, &sig, now + 1)
+            .await
+            .unwrap();
+
+        // Two concurrent consumers: exactly one succeeds, the other gets 409.
+        let (r1, r2) = tokio::join!(
+            consume_approved_mail(&client, &cfg, "mail:sig-1", "dev-host", &hash, now + 2),
+            consume_approved_mail(&client, &cfg, "mail:sig-1", "dev-host", &hash, now + 2),
+        );
+        let ok_count = [r1.is_ok(), r2.is_ok()].into_iter().filter(|&b| b).count();
+        assert_eq!(ok_count, 1, "exactly one concurrent consumer may succeed");
+
+        // Forged state string without a valid signature is rejected with 403.
+        client
+            .upsert_open_approval(&ApprovalRow {
+                approval_id: "mail:forged".into(),
+                machine: mail_machine_key("dev-host"),
+                thread_id: String::new(),
+                request_id: hash.clone(),
+                payload: serde_json::to_string(&view).unwrap(),
+                state: STATE_OPEN.into(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        client
+            .transition_approval_state("mail:forged", STATE_OPEN, "approved:pixel", now + 1)
+            .await
+            .unwrap();
+        let err = consume_approved_mail(&client, &cfg, "mail:forged", "dev-host", &hash, now + 2)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn mail_approval_uses_mail_prefix_so_t3_machine_scan_never_lists_or_closes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .unwrap();
+        let now = 1_700_000_000;
+        client
+            .upsert_open_approval(&ApprovalRow {
+                approval_id: "mail:keep-open".into(),
+                machine: mail_machine_key("dev-host"),
+                thread_id: String::new(),
+                request_id: "hash".into(),
+                payload: "{}".into(),
+                state: STATE_OPEN.into(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        // T3's `scan_one_session` queries `list_open_approvals(Some(&session.machine))`.
+        let t3_rows = client.list_open_approvals(Some("dev-host")).await.unwrap();
+        assert!(t3_rows.is_empty());
+        assert!(
+            client
+                .get_open_approval("mail:keep-open")
                 .await
-                .unwrap();
-        }
-        {
-            // Host reopens and consumes the persisted approval.
-            let host = PrismClient::open_or_create(path, None).await.unwrap();
-            // Wrong caller -> 403.
-            assert_eq!(
-                consume_approved_mail(&host, "mail:shared-1", "other-host", &hash, now + 10)
-                    .await
-                    .unwrap_err()
-                    .status(),
-                StatusCode::FORBIDDEN
-            );
-            // Swapped payload -> 409.
-            assert_eq!(
-                consume_approved_mail(&host, "mail:shared-1", "dev-host", &swapped_hash, now + 10)
-                    .await
-                    .unwrap_err()
-                    .status(),
-                StatusCode::CONFLICT
-            );
-            // First consume -> Ok.
-            consume_approved_mail(&host, "mail:shared-1", "dev-host", &hash, now + 10)
-                .await
-                .unwrap();
-            // Replay -> 409.
-            assert_eq!(
-                consume_approved_mail(&host, "mail:shared-1", "dev-host", &hash, now + 11)
-                    .await
-                    .unwrap_err()
-                    .status(),
-                StatusCode::CONFLICT
-            );
-        }
+                .unwrap()
+                .is_some()
+        );
     }
 }

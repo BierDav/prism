@@ -1,6 +1,6 @@
 // Batched Prism SDK surface for Koog agents (ADR 0003): collapses many
 // individual assistant tools into a single `prism_run` tool whose call names
-// match `@prism/sdk` (`mail.search`, `mail.get`, `mail.send`, `messages.send`,
+// match `@prism/sdk` (`mail.search`, `mail.get`, `mail.send`, `matrix.send`,
 // `web.search`, `contacts.find`, …). One model turn can run multiple calls in
 // sequence and receive all results together.
 
@@ -131,8 +131,8 @@ object PrismScriptRunner {
      * Failure rule (ADR 0003): stops the batch immediately at the first failed
      * step so no subsequent side-effecting call (message send, phone call,
      * smart-home control, etc.) ever runs after an earlier error.
-     * [CancellationException] is always rethrown so stopping a turn halts the
-     * batch at once.
+     * On [CancellationException] (stopped turn), records `"stopped at step i"`
+     * and returns all completed steps so the model never re-sends.
      */
     suspend fun run(
         calls: List<PrismCall>,

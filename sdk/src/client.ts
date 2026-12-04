@@ -559,6 +559,13 @@ function splitAddressList(raw: string): string[] {
   return out;
 }
 
+function bareEmail(addr: string): string {
+  const s = addr.trim();
+  const open = s.lastIndexOf("<");
+  const close = open >= 0 ? s.indexOf(">", open + 1) : -1;
+  return (open >= 0 && close > open ? s.slice(open + 1, close) : s).trim().toLowerCase();
+}
+
 function isRfcMessageId(id: string): boolean {
   const s = id.trim();
   return s.startsWith("<") && s.endsWith(">") && s.length >= 3;
@@ -673,11 +680,23 @@ export class MailApi {
       throw new PrismError("POST /v1/mail/send: missing approvalId", "invalid", 202);
     }
     const deadline = Date.now() + (input.approvalTimeoutMs ?? 900_000);
-    const interval = Math.max(10, input.approvalIntervalMs ?? 2_000);
+    const interval = Math.max(50, input.approvalIntervalMs ?? 2_000);
     for (;;) {
-      const status = await this.#client.call<{
-        approval: { approvalId: string; state: string };
-      }>("GET", `/v1/mail/approvals/${seg(approvalId)}`);
+      let status: { approval: { approvalId: string; state: string } };
+      try {
+        status = await this.#client.call<{
+          approval: { approvalId: string; state: string };
+        }>("GET", `/v1/mail/approvals/${seg(approvalId)}`);
+      } catch (err) {
+        if (err instanceof PrismError && err.status === 429) {
+          if (Date.now() + interval > deadline) {
+            throw new PrismError("Timed out waiting for the owner to approve sending this email.", "approval_timeout", 408);
+          }
+          await new Promise((resolve) => setTimeout(resolve, interval));
+          continue;
+        }
+        throw err;
+      }
       const state = status.approval?.state;
       if (state === "approved") {
         const final = await this.#client.call<{ sent: SentMail }>("POST", "/v1/mail/send", {
@@ -723,11 +742,15 @@ export class MailApi {
     }
     let cc = normalizeAddresses(input.cc, "cc", false);
     if (input.replyAll) {
-      const self = original.account.toLowerCase();
+      const self = bareEmail(original.account);
+      const toSet = new Set(to.map(bareEmail));
       const extra = [
         ...splitAddressList(original.to),
         ...original.cc.flatMap(splitAddressList),
-      ].filter((a) => !a.toLowerCase().includes(self) && !to.includes(a));
+      ].filter((a) => {
+        const b = bareEmail(a);
+        return b !== self && !toSet.has(b);
+      });
       cc = Array.from(new Set([...cc, ...extra]));
     }
     const baseSubject = original.subject.trim();
@@ -746,6 +769,9 @@ export class MailApi {
       inReplyTo: isRfcMessageId(original.id) ? original.id : undefined,
       references,
       attachments: input.attachments,
+      approvalId: input.approvalId,
+      approvalTimeoutMs: input.approvalTimeoutMs,
+      approvalIntervalMs: input.approvalIntervalMs,
     });
   }
 }

@@ -380,11 +380,41 @@ const SAFE_HEADERS: &[&str] = &[
 ];
 
 fn split_addresses(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            cur.push(ch);
+            continue;
+        }
+        if ch == ',' && !in_quotes {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            cur.clear();
+            continue;
+        }
+        cur.push(ch);
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    out
 }
 
 fn split_references(raw: &str) -> Vec<String> {
@@ -962,7 +992,7 @@ fn sanitize_header(val: &str, field: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-/// Extracts the bare email address from `"Name <a@b.com>"` or `"a@b.com"`.
+/// Extracts the bare ASCII email address from `"Name <a@b.com>"` or `"a@b.com"`.
 fn bare_email(addr: &str) -> Result<String, String> {
     let s = sanitize_header(addr, "address")?;
     let email = if let Some(open) = s.rfind('<')
@@ -972,7 +1002,11 @@ fn bare_email(addr: &str) -> Result<String, String> {
     } else {
         s.as_str()
     };
-    if !email.contains('@') || email.contains([' ', '\t', '<', '>']) {
+    if !email.is_ascii()
+        || !email.contains('@')
+        || email.contains([' ', '\t', '<', '>'])
+        || email.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
         return Err(format!("invalid email address: {addr:?}"));
     }
     Ok(email.to_string())
@@ -991,27 +1025,58 @@ fn base64_wrap_76(bytes: &[u8]) -> String {
     out
 }
 
-/// RFC 2047 UTF-8 Base64 encodes a header value when it contains non-ASCII characters.
+/// RFC 2047 UTF-8 Base64 encodes a header value when it contains non-ASCII
+/// characters, folding encoded words to at most 75 characters each.
 fn encode_rfc2047(val: &str) -> String {
     if val.is_ascii() {
         return val.to_string();
     }
-    format!("=?UTF-8?B?{}?=", data_encoding::BASE64.encode(val.as_bytes()))
+    // `=?UTF-8?B?` (10) + `?=` (2) = 12 chars overhead -> <= 63 base64 chars -> <= 45 raw bytes per chunk.
+    let mut words = Vec::new();
+    let mut chunk = String::new();
+    for ch in val.chars() {
+        if chunk.len() + ch.len_utf8() > 45 && !chunk.is_empty() {
+            words.push(format!(
+                "=?UTF-8?B?{}?=",
+                data_encoding::BASE64.encode(chunk.as_bytes())
+            ));
+            chunk.clear();
+        }
+        chunk.push(ch);
+    }
+    if !chunk.is_empty() {
+        words.push(format!(
+            "=?UTF-8?B?{}?=",
+            data_encoding::BASE64.encode(chunk.as_bytes())
+        ));
+    }
+    words.join("\r\n ")
 }
 
-/// RFC 2047 encodes the display-name portion of `"Display Name <a@b.com>"` when non-ASCII.
+/// RFC 2047 encodes non-ASCII display names and quotes ASCII display names
+/// containing RFC 5322 specials (commas, quotes, etc.).
 fn encode_address_header(addr: &str) -> String {
-    if addr.is_ascii() {
-        return addr.to_string();
-    }
     if let Some(open) = addr.rfind('<') {
         let name = addr[..open].trim().trim_matches('"');
         let rest = addr[open..].trim();
         if !name.is_empty() {
-            return format!("{} {rest}", encode_rfc2047(name));
+            if !name.is_ascii() {
+                return format!("{} {rest}", encode_rfc2047(name));
+            }
+            if name
+                .chars()
+                .any(|c| matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | ':' | ';' | '@' | '\\' | ',' | '.' | '"'))
+            {
+                let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+                return format!("\"{escaped}\" {rest}");
+            }
         }
     }
-    encode_rfc2047(addr)
+    if addr.is_ascii() {
+        addr.to_string()
+    } else {
+        encode_rfc2047(addr)
+    }
 }
 
 /// Formats `filename` for Content-Disposition / Content-Type, adding RFC 2231
@@ -1221,7 +1286,8 @@ pub async fn send_mail(
         .map(|(_, d)| d)
         .unwrap_or("prism.local");
     let mut rand = [0u8; 8];
-    let _ = getrandom::getrandom(&mut rand);
+    getrandom::getrandom(&mut rand)
+        .map_err(|e| format!("could not generate Message-ID: {e}"))?;
     let message_id = format!("<prism-{}.{}@{}>", Utc::now().timestamp(), hex::encode(rand), domain);
     let date_rfc2822 = Utc::now().to_rfc2822();
     let (raw_mime, rcpt_to) = build_mime_message(&account.email, req, &message_id, &date_rfc2822)?;
@@ -1641,8 +1707,15 @@ impl<S: Stream> Imap<S> {
 
     async fn unit(&mut self) -> Result<Unit, String> {
         let mut unit = Unit::default();
+        let mut total_bytes = 0usize;
         loop {
             let line = self.line().await?;
+            total_bytes = total_bytes.saturating_add(line.len());
+            if total_bytes > MAX_IMAP_LITERAL_BYTES {
+                return Err(format!(
+                    "IMAP response too large (exceeded {MAX_IMAP_LITERAL_BYTES} bytes)"
+                ));
+            }
             let text = String::from_utf8_lossy(&line);
             let trimmed = text.trim_end_matches(['\r', '\n']);
             // A literal: `{123}` at the end of the line, then 123 bytes.
@@ -1652,7 +1725,8 @@ impl<S: Stream> Imap<S> {
                     .trim_end_matches('+')
                     .parse::<usize>()
             {
-                if n > MAX_IMAP_LITERAL_BYTES {
+                total_bytes = total_bytes.saturating_add(n);
+                if n > MAX_IMAP_LITERAL_BYTES || total_bytes > MAX_IMAP_LITERAL_BYTES {
                     return Err(format!(
                         "IMAP literal too large ({n} bytes; max {MAX_IMAP_LITERAL_BYTES})"
                     ));

@@ -30,6 +30,8 @@ pub struct ApprovalDetail {
     pub value: String,
     #[serde(default)]
     pub code: bool,
+    #[serde(default)]
+    pub lines: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -160,12 +162,14 @@ impl T3ApprovalProjection {
                     label: "Command or permission".into(),
                     value: item.prompt.clone(),
                     code: true,
+                    lines: false,
                 }];
                 if item.full_access_override == "ask_rule" {
                     details.push(ApprovalDetail {
                         label: "Why approval is required".into(),
                         value: "A configured ask rule requires your approval, including in Full access.".into(),
                         code: false,
+                        lines: false,
                     });
                 } else if item.full_access_override == "provider_check" {
                     details.push(ApprovalDetail {
@@ -173,6 +177,7 @@ impl T3ApprovalProjection {
                         value: "The provider requires your approval, including in Full access."
                             .into(),
                         code: false,
+                        lines: false,
                     });
                 }
                 let id = sha256_hex(&format!(
@@ -736,6 +741,8 @@ pub async fn process_approval_answer(
             &stored_row,
             &decision,
             &req.requested_by,
+            &req.message,
+            &req.signature,
             now,
         )
         .await;
