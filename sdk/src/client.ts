@@ -676,6 +676,7 @@ export class MailApi {
       ...(input.inReplyTo ? { inReplyTo: input.inReplyTo } : {}),
       ...(input.references?.length ? { references: input.references } : {}),
       ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+      requestId: input.requestId ?? crypto.randomUUID(),
     };
     const answer = await this.#client.call<{ sent: SentMail }>("POST", "/v1/mail/send", payload);
     return answer.sent;
@@ -737,6 +738,7 @@ export class MailApi {
       inReplyTo: isRfcMessageId(original.id) ? original.id : undefined,
       references,
       attachments: input.attachments,
+      requestId: input.requestId,
     });
   }
 }

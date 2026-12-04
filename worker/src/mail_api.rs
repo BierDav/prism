@@ -274,9 +274,30 @@ pub(crate) async fn send_mail(
     ) {
         return map_mail_error(err);
     }
+    // Dedupe retries by (caller, requestId) in the replica so a retry on
+    // another pod returns the first outcome without sending twice.
+    let dedupe_key = req
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|rid| format!("mail.sent:{caller}:{}", rocky_prism::sha256_hex(rid)));
+    if let Some(ref key) = dedupe_key
+        && let Ok(Some(cached)) = state.client.get_setting(key).await
+        && let Ok(sent) = serde_json::from_str::<crate::subscriptions::mail::SentMail>(&cached)
+    {
+        return (StatusCode::OK, Json(json!({ "sent": sent }))).into_response();
+    }
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     match crate::subscriptions::mail::send_mail(&accounts, &req, deadline, &tokens).await {
-        Ok(sent) => (StatusCode::OK, Json(json!({ "sent": sent }))).into_response(),
+        Ok(sent) => {
+            if let Some(ref key) = dedupe_key
+                && let Ok(json_str) = serde_json::to_string(&sent)
+            {
+                let _ = state.client.set_setting(key, &json_str, now).await;
+            }
+            (StatusCode::OK, Json(json!({ "sent": sent }))).into_response()
+        }
         Err(err) => map_send_error(err),
     }
 }
@@ -310,13 +331,14 @@ fn map_mail_error(err: String) -> Response {
     }
 }
 
-/// Maps post-SMTP/JMAP send errors: timeouts become `504 outcome_uncertain`
-/// (do not blindly retry without checking Sent); other transport/server errors
-/// become `502 send_failed` (never turning SMTP "not found" text into 404).
+/// Maps post-SMTP/JMAP send errors: any failure after SMTP DATA was sent or
+/// any timeout becomes `504 outcome_uncertain` (do not blindly retry without
+/// checking Sent); pre-DATA transport/server errors become `502 send_failed`
+/// (never turning SMTP "not found" text into 404).
 #[cfg(feature = "scripts")]
 fn map_send_error(err: String) -> Response {
     let lower = err.to_lowercase();
-    if lower.contains("timed out") || lower.contains("timeout") {
+    if err.starts_with("post-DATA:") || lower.contains("timed out") || lower.contains("timeout") {
         error(
             StatusCode::GATEWAY_TIMEOUT,
             format!(

@@ -313,10 +313,12 @@ pub struct SendMailRequest {
     pub references: Vec<String>,
     #[serde(default)]
     pub attachments: Vec<MailAttachmentInput>,
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 /// Result of `POST /v1/mail/send`.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SentMail {
     pub message_id: String,
@@ -1308,10 +1310,28 @@ pub async fn send_mail(
         .split_once('@')
         .map(|(_, d)| d)
         .unwrap_or("prism.local");
-    let mut rand = [0u8; 8];
-    getrandom::getrandom(&mut rand)
-        .map_err(|e| format!("could not generate Message-ID: {e}"))?;
-    let message_id = format!("<prism-{}.{}@{}>", Utc::now().timestamp(), hex::encode(rand), domain);
+    let message_id = if let Some(req_id) = req
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!(
+            "<prism-req-{}@{}>",
+            &rocky_prism::sha256_hex(req_id)[..24],
+            domain
+        )
+    } else {
+        let mut rand = [0u8; 8];
+        getrandom::getrandom(&mut rand)
+            .map_err(|e| format!("could not generate Message-ID: {e}"))?;
+        format!(
+            "<prism-{}.{}@{}>",
+            Utc::now().timestamp(),
+            hex::encode(rand),
+            domain
+        )
+    };
     let date_rfc2822 = Utc::now().to_rfc2822();
     let (raw_mime, rcpt_to) = build_mime_message(&account.email, req, &message_id, &date_rfc2822)?;
 
@@ -1476,14 +1496,58 @@ async fn smtp_send(
     io.get_mut()
         .write_all(&stuffed)
         .await
-        .map_err(|e| e.to_string())?;
-    io.get_mut().flush().await.map_err(|e| e.to_string())?;
-    let (code, line) = smtp_read_reply(&mut io).await?;
+        .map_err(|e| format!("post-DATA: {e}"))?;
+    io.get_mut()
+        .flush()
+        .await
+        .map_err(|e| format!("post-DATA: {e}"))?;
+    let (code, line) = smtp_read_reply(&mut io)
+        .await
+        .map_err(|e| format!("post-DATA: {e}"))?;
     if code / 100 != 2 {
         return Err(format!("SMTP DATA refused: {line}"));
     }
     let _ = smtp_cmd(&mut io, "QUIT", 2, "QUIT").await;
     Ok(())
+}
+
+fn build_jmap_submission_body(
+    account_id: &str,
+    identity_id: &str,
+    email_obj: Value,
+    mail_from: String,
+    rcpt_to: Vec<Value>,
+    on_success_patch: Value,
+) -> Value {
+    json!({
+        "using": [
+            "urn:ietf:params:jmap:core",
+            "urn:ietf:params:jmap:mail",
+            "urn:ietf:params:jmap:submission"
+        ],
+        "methodCalls": [
+            ["Email/set", {
+                "accountId": account_id,
+                "create": { "draft": email_obj }
+            }, "e"],
+            ["EmailSubmission/set", {
+                "accountId": account_id,
+                "create": {
+                    "sub": {
+                        "emailId": "#draft",
+                        "identityId": identity_id,
+                        "envelope": {
+                            "mailFrom": { "email": mail_from },
+                            "rcptTo": rcpt_to
+                        }
+                    }
+                },
+                "onSuccessUpdateEmail": {
+                    "#sub": on_success_patch
+                }
+            }, "s"]
+        ]
+    })
 }
 
 async fn jmap_send(
@@ -1519,13 +1583,19 @@ async fn jmap_send(
         .as_str()
         .ok_or("JMAP session has no mail account")?;
 
-    // Look up Drafts and Sent mailbox IDs so Email/set has a valid mailboxIds
-    // and EmailSubmission/set can move the sent message out of Drafts.
+    // Look up Drafts and Sent mailbox IDs and the sending identity so
+    // Email/set has valid mailboxIds and EmailSubmission/set has a plain
+    // string identityId (RFC 8620 §3.7 forbids nested result references).
     let mb_body = json!({
-        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+        "using": [
+            "urn:ietf:params:jmap:core",
+            "urn:ietf:params:jmap:mail",
+            "urn:ietf:params:jmap:submission"
+        ],
         "methodCalls": [
             ["Mailbox/query", { "accountId": account_id, "filter": { "role": "drafts" }, "limit": 1 }, "d"],
-            ["Mailbox/query", { "accountId": account_id, "filter": { "role": "sent" }, "limit": 1 }, "s"]
+            ["Mailbox/query", { "accountId": account_id, "filter": { "role": "sent" }, "limit": 1 }, "s"],
+            ["Identity/get", { "accountId": account_id }, "i"]
         ]
     });
     let mb_resp: Value = client
@@ -1553,6 +1623,27 @@ async fn jmap_send(
     };
     let drafts_id = mailbox_id("d").ok_or("JMAP account has no Drafts mailbox")?;
     let sent_id = mailbox_id("s");
+    let identity_id = mb_resp["methodResponses"]
+        .as_array()
+        .and_then(|resps| {
+            resps
+                .iter()
+                .find(|r| r[2] == "i" && r[0] == "Identity/get")
+                .and_then(|r| r.get(1))
+                .and_then(|v| v["list"].as_array())
+        })
+        .and_then(|list| {
+            list.iter()
+                .find(|id| {
+                    id["email"]
+                        .as_str()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(&account.email))
+                })
+                .or_else(|| list.first())
+                .and_then(|id| id["id"].as_str())
+                .map(ToOwned::to_owned)
+        })
+        .ok_or("JMAP account has no sending identity")?;
 
     let to_jmap_addrs = |list: &[String]| -> Result<Vec<Value>, String> {
         list.iter()
@@ -1602,36 +1693,14 @@ async fn jmap_send(
         on_success_patch.insert(format!("mailboxIds/{drafts_id}"), Value::Null);
         on_success_patch.insert(format!("mailboxIds/{sent}"), json!(true));
     }
-    let body = json!({
-        "using": [
-            "urn:ietf:params:jmap:core",
-            "urn:ietf:params:jmap:mail",
-            "urn:ietf:params:jmap:submission"
-        ],
-        "methodCalls": [
-            ["Identity/get", { "accountId": account_id }, "i"],
-            ["Email/set", {
-                "accountId": account_id,
-                "create": { "draft": email_obj }
-            }, "e"],
-            ["EmailSubmission/set", {
-                "accountId": account_id,
-                "create": {
-                    "sub": {
-                        "emailId": "#draft",
-                        "#identityId": { "resultOf": "i", "name": "Identity/get", "path": "/list/0/id" },
-                        "envelope": {
-                            "mailFrom": { "email": bare_email(&account.email)? },
-                            "rcptTo": rcpt_to
-                        }
-                    }
-                },
-                "onSuccessUpdateEmail": {
-                    "#sub": Value::Object(on_success_patch)
-                }
-            }, "s"]
-        ]
-    });
+    let body = build_jmap_submission_body(
+        account_id,
+        &identity_id,
+        email_obj,
+        bare_email(&account.email)?,
+        rcpt_to,
+        Value::Object(on_success_patch),
+    );
     let resp: Value = client
         .post(api_url)
         .bearer_auth(&account.password)
@@ -2464,6 +2533,7 @@ mod tests {
                 content_type: Some("text/plain".into()),
                 content_base64: data_encoding::BASE64.encode(b"attached bytes"),
             }],
+            request_id: None,
         };
         let (raw, rcpts) = build_mime_message(
             "me@example.com",
@@ -2509,6 +2579,7 @@ mod tests {
             in_reply_to: None,
             references: vec![],
             attachments: vec![],
+            request_id: None,
         };
         let err = build_mime_message("me@example.com", &req, "<id@x>", "date").unwrap_err();
         assert!(err.contains("line breaks"));
@@ -2544,6 +2615,7 @@ mod tests {
                 content_type: Some("text/plain".into()),
                 content_base64: data_encoding::BASE64.encode(b"hello"),
             }],
+            request_id: None,
         };
         let (raw, _) = build_mime_message("me@example.com", &req, "<1@x>", "date").unwrap();
         let text = String::from_utf8(raw).unwrap();
@@ -2555,5 +2627,25 @@ mod tests {
                 assert!(line.len() <= 76, "base64 line too long: {}", line.len());
             }
         }
+    }
+
+    #[test]
+    fn jmap_submission_uses_plain_identity_id_not_nested_result_reference() {
+        let body = build_jmap_submission_body(
+            "acc-1",
+            "id-42",
+            json!({ "subject": "Hi" }),
+            "me@example.com".into(),
+            vec![json!({ "email": "alice@example.com" })],
+            json!({ "keywords/$draft": null }),
+        );
+        let calls = body["methodCalls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0][0], "Email/set");
+        assert_eq!(calls[1][0], "EmailSubmission/set");
+        let sub = &calls[1][1]["create"]["sub"];
+        assert_eq!(sub["identityId"], "id-42");
+        assert!(sub.get("#identityId").is_none());
+        assert_eq!(sub["emailId"], "#draft");
     }
 }

@@ -122,7 +122,13 @@ async fn a_message_is_resolved_approved_claimed_once_and_sent() {
             .await,
         Err(PrismError::Conflict(_))
     ));
-    assert_eq!(c.resolvable_outbound_messages(T0).await.unwrap().len(), 1);
+    assert_eq!(
+        c.resolvable_outbound_messages("david-pixel", T0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
     // Resolving moves directly to approved for that phone.
     let resolved = c
@@ -277,7 +283,7 @@ async fn every_message_ends() {
         assert!(m.finished_at(end));
     }
     assert!(
-        c.resolvable_outbound_messages(end)
+        c.resolvable_outbound_messages("david-pixel", end)
             .await
             .unwrap()
             .is_empty()
@@ -290,11 +296,6 @@ async fn every_message_ends() {
     );
     assert!(
         c.resolve_outbound_message("m-quiet", "david-pixel", room(), end)
-            .await
-            .is_err()
-    );
-    assert!(
-        c.decide_outbound_message("m-unanswered", true, "david-pixel", end)
             .await
             .is_err()
     );

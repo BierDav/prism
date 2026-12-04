@@ -43,8 +43,9 @@ pub const SDK_PROMPT_NOTE: &str = "The owner follows you on their phone. If `@pr
 (`import { prism } from \"@prism/sdk\"` in a Bun script), check what this Prism version supports first: \
 if `prism.docs.get(\"status.set\")` succeeds, call `prism.status.set(surface)` with an A2UI surface \
 (progress, metrics, a checklist, text) when you start, and again whenever your task or progress changes; \
-if `prism.docs.get(\"messages.send\")` succeeds, `prism.messages.send({ to, text })` sends a Matrix message as the owner (always confirm exact recipient and text with the owner first unless they already asked for that exact send). \
-Use `prism.docs.search(\"status\")` and `prism.docs.search(\"messages\")` for examples.";
+if `prism.docs.get(\"messages.send\")` or `prism.docs.get(\"mail.send\")` succeeds, you can send Matrix messages (`prism.messages.send`) and emails (`prism.mail.send`) as the owner — \
+before sending an email or Matrix message on the owner's behalf, ask the owner with a T3 question showing recipients and text, unless the owner asked for that exact send. \
+Use `prism.docs.search(\"status\")`, `prism.docs.search(\"messages\")`, and `prism.docs.search(\"mail\")` for examples.";
 
 /// Prism's A2UI catalog (android/…/assistant/core/PrismCatalog.kt).
 pub const PRISM_CATALOG_ID: &str = "https://prism.quickme.at/a2ui/catalog/v1";
@@ -1093,6 +1094,16 @@ pub(crate) async fn post_message(
         format!("{machine}\0{request_id}")
     };
     let message_id = format!("msg-{}", &sha256_hex(&seed)[..24]);
+    // Pick one designated sender phone deterministically so two phones never
+    // race to resolve and send the same message.
+    let sender_device = match state.client.get_setting("outbound.sender_device").await {
+        Ok(Some(v)) if !v.trim().is_empty() => v.trim().to_owned(),
+        _ => {
+            let mut devices: Vec<&String> = state.cfg.devices.keys().collect();
+            devices.sort();
+            devices.first().map(|s| (*s).clone()).unwrap_or_default()
+        }
+    };
     let row = OutboundMessageRow {
         message_id: message_id.clone(),
         machine: machine.clone(),
@@ -1103,6 +1114,7 @@ pub(crate) async fn post_message(
         recipient: to.to_owned(),
         text: text.to_owned(),
         approval_id: String::new(),
+        resolved_by: sender_device,
         created_at: now,
         updated_at: now,
         expires_at: now + MESSAGE_APPROVAL_SECS,

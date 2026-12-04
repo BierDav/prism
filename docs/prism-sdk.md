@@ -286,19 +286,24 @@ inspection (`mail.get`), and direct sending/replying (`mail.send`,
 - **Bcc handling:** `bcc` recipients are delivered via the
   SMTP/JMAP submission envelope, but are never written into MIME headers or
   stored JMAP Email objects.
-- **Send outcome:** failed sends (including transient SMTP errors) transition
-  the approval to `failed` and use up the approval; request a new approval to
-  retry. A network timeout after SMTP `DATA` may still have delivered the mail;
-  do not blindly re-send without checking the Sent folder or asking the owner.
-- **Trust boundary:** `POST /v1/mail/send` with an `approvalId` is executed only
-  by the cluster leader (non-leader pods return a retryable `503 not_leader`;
-  `prism host` forwards to the cluster ingress), using the leader's own
-  `cfg.devices` to verify the owner's SSH signature and atomically claim the
-  single-use approval. Note that `mail.accounts` credentials still replicate to
-  every Rocky replica today, so a compromised dev host with direct replica
-  access can read those credentials; leader-only execution enforces the approval
-  boundary for SDK callers on dev hosts until per-role credential isolation is
-  added.
+- **Idempotency & retries:** `POST /v1/mail/send` accepts an optional
+  `requestId` (the SDK generates one per `mail.send` call and reuses it on
+  retry), derives a deterministic `Message-ID` from it, and dedupes successful
+  sends by `(caller, requestId)` in Rocky so cross-pod retries return the first
+  outcome without sending twice.
+- **Send outcome:** transport or server errors before SMTP `DATA` return
+  `502 send_failed`. Any failure or timeout after SMTP `DATA` was transmitted
+  returns `504 outcome_uncertain` — do not blindly re-send without checking the
+  Sent folder or asking the owner.
+- **Trust boundary:** `POST /v1/mail/send` requires `Permission::MailWrite`
+  (host/machine bearer token from `publish.machines`). `POST /v1/outbound-messages`
+  requires `Permission::DevHost`, assigns one designated sender phone
+  deterministically (`outbound.sender_device` setting, else the lexicographically
+  first device in `cfg.devices`), and keys the row deterministically by
+  `(machine, requestId)` so cross-pod retries merge into one row. On the phone,
+  `rocky-prism-ffi` only resolves and claims rows whose `machine` is a registered
+  Prism host in `hosts` (fail-closed) and whose assigned sender matches that
+  phone.
 
 ## Development
 

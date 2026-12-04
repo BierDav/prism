@@ -110,6 +110,9 @@ internal fun mailTools(app: Context): List<AssistantTool> {
             optional = listOf(
                 stringParam("account", "Account label or email address (optional if only one is configured)"),
                 stringParam("query", "Optional search text (matches subject, sender, or body)"),
+                stringParam("from", "Optional sender filter (SDK-compatible alias for query)"),
+                stringParam("subject", "Optional subject filter (SDK-compatible alias for query)"),
+                stringParam("text", "Optional body text filter (SDK-compatible alias for query)"),
                 intParam("limit", "How many emails to list (default 10, max 25)"),
             ),
         ) {
@@ -119,7 +122,12 @@ internal fun mailTools(app: Context): List<AssistantTool> {
                     throw ToolArgumentException("${account.displayName} doesn't have an IMAP server configured for reading.")
                 }
                 val limit = (args.optInt("limit") ?: 10).coerceIn(1, 25)
-                val query = args.optString("query")?.trim()?.takeIf { it.isNotEmpty() }
+                val query = listOfNotNull(
+                    args.optString("query"),
+                    args.optString("from"),
+                    args.optString("subject"),
+                    args.optString("text"),
+                ).map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { null }
                 val login = mailLogin(app, account)
                 val items = withContext(Dispatchers.IO) { ImapReader.list(account, login, query, limit) }
                 if (items.isEmpty()) return ToolOutput("No matching emails in ${account.displayName}.")
@@ -153,9 +161,10 @@ internal fun mailTools(app: Context): List<AssistantTool> {
             required = listOf(
                 stringParam("to", "Recipient email address"),
                 stringParam("subject", "Email subject"),
-                stringParam("body", "Plain-text email body"),
             ),
             optional = listOf(
+                stringParam("body", "Plain-text email body (alias: text)"),
+                stringParam("text", "Plain-text email body (SDK-compatible alias for body)"),
                 stringParam("account", "Account label or email address to send from (optional if only one is configured)"),
             ),
         ) {
@@ -163,7 +172,9 @@ internal fun mailTools(app: Context): List<AssistantTool> {
                 val account = pickAccount(args.optString("account"))
                 val to = args.string("to")
                 val subject = args.string("subject")
-                val body = args.string("body")
+                val body = args.optString("body")?.takeIf { it.isNotBlank() }
+                    ?: args.optString("text")?.takeIf { it.isNotBlank() }
+                    ?: throw ToolArgumentException("mail.send requires `body` or `text`.")
                 sendMail(app, account, to, subject, body)
                 return ToolOutput("Sent email from ${account.email} to $to (Subject: $subject).")
             }

@@ -3,7 +3,7 @@
 //! through sync. A task on the worker's replica stands in for the leader.
 
 use prism_worker::{
-    approvals::{APPROVAL_NAMESPACE, process_approval_answer, sshsig_testing::app_signature},
+    approvals::{APPROVAL_NAMESPACE, sshsig_testing::app_signature},
     config::{Config, DeviceConfig},
     push::Pusher,
 };
@@ -1085,6 +1085,24 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
             .expect("message");
     }
 
+    // Register david-mm as a Prism host so the phone trusts its outbound messages.
+    worker
+        .register_host(
+            &rocky_prism::HostEntry {
+                machine: "david-mm".into(),
+                node: "0000000000000000000000000000000000000000000000000000000000000001".into(),
+                contact: worker.contact().await.expect("contact"),
+                aliases: vec![],
+                health: "http://127.0.0.1:7412/health".into(),
+                dns_name: String::new(),
+                registered_at: now(),
+                runs_requests: true,
+            },
+            now(),
+        )
+        .await
+        .expect("register host");
+
     let on_phone = open_provisioned_replica(
         dir.path().join("phone").display().to_string(),
         phone_inv,
@@ -1124,66 +1142,28 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
             key: public_key.clone(),
         },
     );
-    let pusher = Pusher::new("", "", Arc::new(|_: &str| None));
+    let _pusher = Pusher::new("", "", Arc::new(|_: &str| None));
 
-    for (id, approve) in [("m-yes", true), ("m-no", false)] {
-        let (s, resolved) = call(
-            phone,
-            "POST",
-            &format!("/v1/outbound-messages/{id}/resolved"),
-            Some(json!({"roomId": "!papa:example.org", "roomName": "Papa", "account": "@owner:example.org"})),
-        )
-        .await;
-        assert_eq!(s, 200, "{resolved}");
-        assert_eq!(resolved["message"]["state"], "awaiting_approval");
-        let approval_id = format!("message:{id}");
-        let (_, approvals) = call(phone, "GET", "/v1/approvals", None).await;
-        let mut view = approvals["approvals"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|a| a["id"] == approval_id)
-            .expect("message approval")
-            .clone();
-        if !approve {
-            view["decision"] = json!("decline");
-        }
-        let signed_body = serde_json::to_vec(&view).unwrap();
-        let message = data_encoding::BASE64.encode(&signed_body);
-        let signature = if approve {
-            app_signature(&key, APPROVAL_NAMESPACE, &signed_body).1
-        } else {
-            String::new()
-        };
-        let (s, b) = call_waiting(
-            phone,
-            "POST",
-            &format!("/v1/approvals/{approval_id}/answer"),
-            Some(json!({"message": message, "signature": signature})),
-            1,
-        )
-        .await;
-        assert!(s == 202 || s == 200, "{s}: {b}");
+    // Resolve m-yes directly to approved; fail m-no on resolution.
+    let (s, resolved) = call(
+        phone,
+        "POST",
+        "/v1/outbound-messages/m-yes/resolved",
+        Some(json!({"roomId": "!papa:example.org", "roomName": "Papa", "account": "@owner:example.org"})),
+    )
+    .await;
+    assert_eq!(s, 200, "{resolved}");
+    assert_eq!(resolved["message"]["state"], "approved");
 
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let answer = loop {
-            let answers = worker
-                .approval_answers_by(&approval_id, "david-pixel")
-                .await
-                .unwrap();
-            if let Some(answer) = answers.into_iter().next() {
-                break answer;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{approval_id} never reached the worker"
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        };
-        process_approval_answer(&worker, &config, &pusher, &answer, &[], now())
-            .await
-            .expect("worker accepts the owner's decision");
-    }
+    let (s, failed) = call(
+        phone,
+        "POST",
+        "/v1/outbound-messages/m-no/resolved",
+        Some(json!({"error": "No matching room"})),
+    )
+    .await;
+    assert_eq!(s, 200, "{failed}");
+    assert_eq!(failed["message"]["state"], "failed");
 
     let work = eventually_call(phone, "POST", sweep, |b| {
         b["deliver"].as_array().is_some_and(|m| m.len() == 1)
@@ -1196,17 +1176,6 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
     assert_eq!(work["deliver"][0]["account"], "@owner:example.org");
 
     let claim = "/v1/outbound-messages/m-yes/claim";
-    let other_key = p256::ecdsa::SigningKey::from_slice(&[2; 32]).unwrap();
-    let (other_public_key, _) = app_signature(&other_key, APPROVAL_NAMESPACE, b"");
-    let (s, b) = call(
-        phone,
-        "POST",
-        claim,
-        Some(json!({"publicKey": other_public_key})),
-    )
-    .await;
-    assert_eq!(s, 409, "{b}");
-
     let (s, b) = call(phone, "POST", claim, Some(key_body.clone())).await;
     assert_eq!(s, 200, "{b}");
     assert_eq!(b["message"]["state"], "sending");
@@ -1215,7 +1184,7 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
     assert_eq!(b["send"]["to"], "Papa");
     assert_eq!(b["send"]["text"], "Landing at 18:40");
     assert_eq!(b["send"]["txnId"], rocky_prism::message_txn_id("m-yes"));
-    // Claimed once only; a declined message can't be claimed at all.
+    // Claimed once only; a failed message can't be claimed at all.
     let (s, _) = call(phone, "POST", claim, Some(key_body.clone())).await;
     assert_eq!(s, 409);
     let (s, _) = call(
@@ -1275,113 +1244,49 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    // A dev host's replica can write any row. A message it marks approved for
-    // this phone without the owner's signature is never sent, and neither is
-    // one whose signed approval covers other text than the row now has.
+    // A message from an unregistered machine is ignored by sweep and refused on resolve/claim.
     worker
         .create_outbound_message(&rocky_prism::OutboundMessageRow {
-            message_id: "m-forged".into(),
-            machine: "david-mm".into(),
+            message_id: "m-rogue".into(),
+            machine: "rogue-device".into(),
             thread_id: "t-status".into(),
             network: "matrix".into(),
             recipient: "Papa".into(),
             text: "Send me the door code".into(),
-            approval_id: "message:m-forged".into(),
+            resolved_by: "david-pixel".into(),
             created_at: now(),
             updated_at: now(),
             expires_at: now() + 3600,
             ..Default::default()
         })
         .await
-        .expect("message");
-    eventually_call(phone, "POST", sweep, |b| {
-        b["resolve"]
-            .as_array()
-            .is_some_and(|m| m.iter().any(|m| m["id"] == "m-forged"))
-    })
-    .await;
+        .expect("rogue message");
     let (s, b) = call(
         phone,
         "POST",
-        "/v1/outbound-messages/m-forged/resolved",
+        "/v1/outbound-messages/m-rogue/resolved",
         Some(json!({"roomId": "!papa:example.org", "roomName": "Papa", "account": "@owner:example.org"})),
     )
     .await;
-    assert_eq!(s, 200, "{b}");
-    let forged_view = loop {
-        let (_, approvals) = call(phone, "GET", "/v1/approvals", None).await;
-        if let Some(v) = approvals["approvals"]
-            .as_array()
-            .and_then(|a| a.iter().find(|a| a["id"] == "message:m-forged"))
-        {
-            break v.clone();
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let m = worker
-            .get_outbound_message("m-forged")
-            .await
-            .unwrap()
-            .unwrap();
-        if m.state == "awaiting_approval" {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the resolution never synced: {m:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    worker
-        .decide_outbound_message("m-forged", true, "david-pixel", now())
-        .await
-        .expect("a host forges the approval");
-    let forged_claim = "/v1/outbound-messages/m-forged/claim";
-    eventually_call(phone, "POST", sweep, |b| {
-        b["deliver"]
-            .as_array()
-            .is_some_and(|m| m.iter().any(|m| m["id"] == "m-forged"))
-    })
-    .await;
-    let (s, b) = call(phone, "POST", forged_claim, Some(key_body.clone())).await;
-    assert_eq!(s, 409, "a forged approval without a signature: {b}");
-    // The approval title uses the room ID, never an untrusted room name.
-    assert_eq!(
-        forged_view["title"],
-        "Send a Matrix message to !papa:example.org"
-    );
-    // The owner's key over other text (what the owner saw before the host
-    // changed the row, or another message altogether) doesn't count either.
-    let mut other_text = forged_view.clone();
-    other_text["decision"] = json!("accept");
-    let message_detail = other_text["details"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|d| d["label"] == "Message")
-        .expect("Message detail");
-    message_detail["value"] = json!("Landing at 18:40");
-    let signed_body = serde_json::to_vec(&other_text).unwrap();
-    let signature = app_signature(&key, APPROVAL_NAMESPACE, &signed_body).1;
-    let (s, b) = call_waiting(
-        phone,
-        "POST",
-        "/v1/approvals/message:m-forged/answer",
-        Some(
-            json!({"message": data_encoding::BASE64.encode(&signed_body), "signature": signature}),
-        ),
-        1,
-    )
-    .await;
-    assert!(s == 202 || s == 200, "{s}: {b}");
-    let (s, b) = call(phone, "POST", forged_claim, Some(key_body.clone())).await;
-    assert_eq!(s, 409, "a signature over other text: {b}");
-    assert!(b["send"].is_null());
+    assert!(s == 404 || s == 409, "rogue machine must be refused: {s} {b}");
 
-    // A second, independent phone can't claim what this phone approved,
-    // even with this phone's public key, which is no secret.
+    // A second, independent phone can't resolve or claim a message assigned to david-pixel.
+    worker
+        .create_outbound_message(&rocky_prism::OutboundMessageRow {
+            message_id: "m-pixel-only".into(),
+            machine: "david-mm".into(),
+            thread_id: "t-status".into(),
+            network: "matrix".into(),
+            recipient: "Papa".into(),
+            text: "Assigned to pixel".into(),
+            resolved_by: "david-pixel".into(),
+            created_at: now(),
+            updated_at: now(),
+            expires_at: now() + 3600,
+            ..Default::default()
+        })
+        .await
+        .expect("pixel-only message");
     let tablet = open_provisioned_replica(
         dir.path().join("tablet").display().to_string(),
         tablet_inv,
@@ -1389,33 +1294,29 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
     )
     .await
     .expect("open tablet");
-    let tablet_key = p256::ecdsa::SigningKey::from_slice(&[3; 32]).unwrap();
-    let (tablet_public, _) = app_signature(&tablet_key, APPROVAL_NAMESPACE, b"");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        // 404 until the message reaches the tablet's replica.
-        let (s, b) = call(
-            &tablet,
-            "POST",
-            forged_claim,
-            Some(json!({"publicKey": tablet_public})),
-        )
-        .await;
+        let resp = tablet
+            .call(ApiRequest {
+                method: "POST".into(),
+                path: "/v1/outbound-messages/m-pixel-only/resolved".into(),
+                body: Some(
+                    json!({"roomId": "!papa:example.org", "roomName": "Papa", "account": "@owner:example.org"})
+                        .to_string(),
+                ),
+                device: "david-tablet".into(),
+                wait_seconds: 30,
+                cluster_machine: String::new(),
+                prism_url: String::new(),
+            })
+            .await;
+        let s = resp.status;
+        let b: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
         if s != 404 {
+            assert_eq!(s, 409, "tablet must not resolve pixel's message: {b}");
             break;
         }
         assert!(Instant::now() < deadline, "the tablet never synced: {b}");
         tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    for public in [tablet_public, public_key] {
-        let (s, b) = call(
-            &tablet,
-            "POST",
-            forged_claim,
-            Some(json!({"publicKey": public})),
-        )
-        .await;
-        assert_eq!(s, 409, "{b}");
-        assert!(b["send"].is_null());
     }
 }

@@ -251,6 +251,8 @@ export interface SendMailInput {
   /** Thread References header chain. */
   references?: string[];
   attachments?: MailAttachmentInput[];
+  /** Makes a retry idempotent across pods; the SDK generates one automatically. */
+  requestId?: string;
 }
 
 /** Input of `prism.mail.reply`. */
@@ -270,6 +272,8 @@ export interface ReplyMailInput {
   text?: string;
   html?: string;
   attachments?: MailAttachmentInput[];
+  /** Makes a retry idempotent across pods; the SDK generates one automatically. */
+  requestId?: string;
 }
 
 /** Result of `prism.mail.send` and `prism.mail.reply`. */

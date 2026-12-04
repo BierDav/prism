@@ -1461,6 +1461,10 @@ impl Api {
         let now = now_unix();
         let mut out: Vec<(i64, Value)> = Vec::new();
         for a in self.client.list_open_approvals(None).await? {
+            if a.approval_id.starts_with("message:") || a.approval_id.starts_with("mail:") {
+                let _ = self.client.close_approval(&a.approval_id, "closed", now).await;
+                continue;
+            }
             let v = parse(&a.payload);
             let expires = v["expiresAt"].as_i64().unwrap_or(0);
             if !v.is_object() || (expires != 0 && expires <= now) {
@@ -1519,14 +1523,42 @@ impl Api {
 
     // --- Outbound messages --------------------------------------------------
 
-    /// This device's work on the agents' outbound messages: it reopens the
-    /// approvals of messages it resolved (a pass cut short between
-    /// resolving and opening one), then lists the messages to resolve and
-    /// those whose approval it signed, to send.
+    /// Verifies that `machine` is a registered Prism host (fail-closed) so
+    /// arbitrary paired devices cannot inject outbound Matrix messages.
+    async fn is_allowed_outbound_machine(&self, machine: &str) -> Result<bool, ApiError> {
+        if machine.trim().is_empty() {
+            return Ok(false);
+        }
+        let hosts = self.client.hosts().await?;
+        Ok(hosts
+            .iter()
+            .any(|h| h.machine == machine || h.aliases.iter().any(|a| a == machine)))
+    }
+
+    /// This device's work on the agents' outbound messages: lists messages
+    /// assigned to this device to resolve and messages it resolved to deliver,
+    /// filtering out any row whose `machine` is not a registered Prism host.
     async fn sweep_messages(&self) -> Result<Reply, ApiError> {
         let (c, device, now) = (&self.client, self.sender()?, now_unix());
-        let resolve = c.resolvable_outbound_messages(now).await?;
-        let deliver = c.deliverable_outbound_messages(&device, now).await?;
+        let hosts = c.hosts().await?;
+        let allowed = |machine: &str| {
+            !machine.trim().is_empty()
+                && hosts
+                    .iter()
+                    .any(|h| h.machine == machine || h.aliases.iter().any(|a| a == machine))
+        };
+        let resolve: Vec<_> = c
+            .resolvable_outbound_messages(&device, now)
+            .await?
+            .into_iter()
+            .filter(|m| allowed(&m.machine))
+            .collect();
+        let deliver: Vec<_> = c
+            .deliverable_outbound_messages(&device, now)
+            .await?
+            .into_iter()
+            .filter(|m| allowed(&m.machine))
+            .collect();
         let list = |rows: &[rocky_prism::OutboundMessageRow]| {
             rows.iter()
                 .map(|m| message_json(m, now))
@@ -1540,6 +1572,21 @@ impl Api {
     /// resolved message is ready for immediate delivery without approval.
     async fn resolved_message(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
         let (c, id, device) = (&self.client, id.to_string(), self.sender()?);
+        let Some(existing) = c.get_outbound_message(&id).await? else {
+            return Err(ApiError::not_found());
+        };
+        if !self.is_allowed_outbound_machine(&existing.machine).await? {
+            return Err(ApiError::conflict(format!(
+                "Machine {} is not a registered Prism host.",
+                existing.machine
+            )));
+        }
+        if !existing.resolved_by.is_empty() && existing.resolved_by != device {
+            return Err(ApiError::conflict(format!(
+                "Message {id} is assigned to {}: this device doesn't resolve it.",
+                existing.resolved_by
+            )));
+        }
         let error = str_field(body, "error").trim().to_string();
         let outcome = if error.is_empty() {
             Ok((
@@ -1563,6 +1610,12 @@ impl Api {
         let Some(row) = c.get_outbound_message(id).await? else {
             return Err(ApiError::not_found());
         };
+        if !self.is_allowed_outbound_machine(&row.machine).await? {
+            return Err(ApiError::conflict(format!(
+                "Machine {} is not a registered Prism host.",
+                row.machine
+            )));
+        }
         let state = row.state_at(now);
         if state != rocky_prism::MESSAGE_APPROVED
             || row.resolved_by != device
