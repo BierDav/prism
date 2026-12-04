@@ -180,9 +180,10 @@ impl From<PrismError> for ApiError {
             PrismError::InvalidInput(m) => Self::invalid(m),
             PrismError::Conflict(m) => Self::conflict(m),
             PrismError::NotFound => Self::not_found(),
-            PrismError::Storage(m) | PrismError::SchemaMismatch(m) | PrismError::OldReplica(m) => {
-                Self::unavailable(format!("The replica failed: {m}"))
-            }
+            PrismError::Storage(m)
+            | PrismError::SchemaMismatch(m)
+            | PrismError::OldReplica(m)
+            | PrismError::BrokenReplica(m) => Self::unavailable(format!("The replica failed: {m}")),
             PrismError::Unavailable(m) => Self {
                 status: 503,
                 code: BUSY,
