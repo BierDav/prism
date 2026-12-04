@@ -223,26 +223,60 @@ class ScreenPrivacyTest {
         )
     }
 
+    private val own = "at.quickme.prism"
+
+    @Test
+    fun aSingleAllowedAppMakesTheFullScreenshotUsable() {
+        val guard = FullScreenGuard()
+        assertFalse(guard.allowsFullScreenshot, "nothing reported yet: fail closed")
+        guard.onWindow(0, 1, "org.mozilla.firefox", assistBlocked = false, ScreenExclusions.DEFAULT_PACKAGES, own)
+        assertTrue(guard.allowsFullScreenshot)
+        guard.reset()
+        assertFalse(guard.allowsFullScreenshot, "a new invocation starts closed")
+    }
+
     @Test
     fun splitScreenWithABankAppDropsTheFullScreenshot() {
-        val excluded = ScreenExclusions.DEFAULT_PACKAGES
         val guard = FullScreenGuard()
-        // Prism's own overlay and an ordinary app beside the focused one keep it.
-        assertFalse(guard.onWindow("at.quickme.prism", assistBlocked = false, excluded, "at.quickme.prism"))
-        assertFalse(guard.onWindow("org.mozilla.firefox", assistBlocked = false, excluded, "at.quickme.prism"))
-        // A denylisted bank app in the other half drops it, for the rest of the invocation.
-        assertTrue(guard.onWindow("com.erstegroup.george", assistBlocked = false, excluded, "at.quickme.prism"))
-        assertTrue(guard.onWindow("org.mozilla.firefox", assistBlocked = false, excluded, "at.quickme.prism"))
-        assertTrue(guard.blocked)
-        // A new invocation starts clean.
-        guard.reset()
-        assertFalse(guard.blocked)
+        guard.onWindow(0, 2, "org.mozilla.firefox", assistBlocked = false, ScreenExclusions.DEFAULT_PACKAGES, own)
+        guard.onWindow(1, 2, "com.erstegroup.george", assistBlocked = false, ScreenExclusions.DEFAULT_PACKAGES, own)
+        assertFalse(guard.allowsFullScreenshot)
+    }
+
+    @Test
+    fun aLateCallbackKeepsTheFullScreenshotUnusableUntilItArrives() {
+        val guard = FullScreenGuard()
+        // The focused app reports first; the one beside it hasn't yet.
+        guard.onWindow(0, 2, "org.mozilla.firefox", assistBlocked = false, emptySet(), own)
+        assertFalse(guard.allowsFullScreenshot, "usable before every app reported")
+        guard.onWindow(1, 2, "com.example.notes", assistBlocked = false, emptySet(), own)
+        assertTrue(guard.allowsFullScreenshot)
+        // Arriving out of order changes nothing.
+        val reversed = FullScreenGuard()
+        reversed.onWindow(1, 2, own, assistBlocked = false, emptySet(), own)
+        assertFalse(reversed.allowsFullScreenshot)
+        reversed.onWindow(0, 2, "org.mozilla.firefox", assistBlocked = false, emptySet(), own)
+        assertTrue(reversed.allowsFullScreenshot)
+    }
+
+    @Test
+    fun aMissingCallbackKeepsTheFullScreenshotUnusable() {
+        val guard = FullScreenGuard()
+        // Android asked three activities; the request to one failed and never reported.
+        guard.onWindow(0, 3, "org.mozilla.firefox", assistBlocked = false, emptySet(), own)
+        guard.onWindow(2, 3, "com.example.notes", assistBlocked = false, emptySet(), own)
+        assertFalse(guard.allowsFullScreenshot)
     }
 
     @Test
     fun splitScreenWithASecureOrSilentWindowDropsTheFullScreenshot() {
-        val excluded = emptySet<String>()
-        assertTrue(FullScreenGuard().onWindow("com.example.notes", assistBlocked = true, excluded, "at.quickme.prism"))
-        assertTrue(FullScreenGuard().onWindow(null, assistBlocked = true, excluded, "at.quickme.prism"))
+        val secure = FullScreenGuard()
+        secure.onWindow(0, 2, "org.mozilla.firefox", assistBlocked = false, emptySet(), own)
+        secure.onWindow(1, 2, "com.example.notes", assistBlocked = true, emptySet(), own)
+        assertFalse(secure.allowsFullScreenshot)
+        val silent = FullScreenGuard()
+        silent.onWindow(0, 2, "org.mozilla.firefox", assistBlocked = false, emptySet(), own)
+        silent.onWindow(1, 2, null, assistBlocked = true, emptySet(), own)
+        assertFalse(silent.allowsFullScreenshot)
     }
 }

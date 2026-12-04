@@ -373,9 +373,13 @@ class Turns(
         false
     }
 
-    /** Level 1 hands it to a T3 thread: it starts a turn of its own rather than steer Koog's. */
-    private fun Sent.forThread() =
-        (message.level1 as? LocalRouteResult.Fallback)?.let { !it.useKoog(koogConfigured()) } == true
+    /** It goes to a T3 thread as assistantRoute decides: it starts a turn of its own rather than steer Koog's. */
+    private fun Sent.forThread() = when (val verdict = message.level1) {
+        is LocalRouteResult.Handled -> false
+        is LocalRouteResult.Fallback -> !verdict.useKoog(koogConfigured())
+        // Level 1 didn't look (attachments, say): Koog's, or a thread's without Koog.
+        null -> !koogConfigured()
+    }
 
     /**
      * Main thread: the messages at the head of the queue Level 1 answered

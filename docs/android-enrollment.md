@@ -31,7 +31,9 @@ assistant follow-up pictures on the workers, give the phone a per-device
 telemetry password). It reaches the phone through the replicated
 `android.settings.david-pixel` row, so anyone who can read Rocky's `settings`
 can read it, and the workers accept it only while `david-pixel` is in their
-config's `devices`: removing the device revokes it. Screen capture exclusions for password managers and
+config's `devices`: removing the device revokes it once the workers and
+`prism host`s restart or roll out with the new config (they read it once at
+start). A worker or host with an empty `devices` refuses all device uploads. Screen capture exclusions for password managers and
 banking apps default on the phone and can be edited in Phone › Screen privacy.
 
 ## Enrolling a phone

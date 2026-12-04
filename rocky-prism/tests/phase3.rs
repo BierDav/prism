@@ -696,7 +696,7 @@ async fn forgotten_message_attachments_are_pruned() {
         .set_setting("android.settings.david-pixel", "{}", now - 10_000)
         .await
         .unwrap();
-    // Stale unfinished message (older than cutoff): pruned.
+    // Stale unsent message (older than cutoff): its refs expire, the row stays a marker.
     client
         .request_agent_message_with(
             "stale",
@@ -743,8 +743,23 @@ async fn forgotten_message_attachments_are_pruned() {
         .await
         .unwrap();
 
-    let pruned = client.prune_message_attachments(now - 1_000).await.unwrap();
+    let pruned = client
+        .prune_message_attachments(now - 1_000, now)
+        .await
+        .unwrap();
     assert_eq!(pruned, 2);
+    assert!(
+        client
+            .agent_message_attachments_expired("stale")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !client
+            .agent_message_attachments_expired("fresh")
+            .await
+            .unwrap()
+    );
     assert!(
         client
             .agent_message_attachments("stale")
@@ -771,9 +786,36 @@ async fn forgotten_message_attachments_are_pruned() {
             .as_deref(),
         Some("{}")
     );
-    // Second prune is a no-op.
+    // Second prune is a no-op: the marker stays while its message is unsent.
     assert_eq!(
-        client.prune_message_attachments(now - 1_000).await.unwrap(),
+        client
+            .prune_message_attachments(now - 1_000, now)
+            .await
+            .unwrap(),
         0
+    );
+    // Once it was sent, the marker goes.
+    assert!(
+        client
+            .claim_agent_message("stale", "w0", now, 0)
+            .await
+            .unwrap()
+    );
+    client
+        .finish_agent_message("stale", "w0", now, "")
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .prune_message_attachments(now - 1_000, now)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        !client
+            .agent_message_attachments_expired("stale")
+            .await
+            .unwrap()
     );
 }
