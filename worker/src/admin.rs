@@ -11,6 +11,9 @@
 //! - `GET /v1/rocky/members` → `{members}`, every Rocky member's devices
 //! - `GET /v1/rocky/sync` → `{pass, peers}`: one sync pass now, what it
 //!   moved with each peer, and when each peer last exchanged with this one
+//! - `GET /v1/rocky/status[?sync=1]` → `{status, sync?}`: Rocky's own
+//!   status of this replica (blockers, generation, imports, peers) and, with
+//!   `sync=1`, one sync pass's full report, for Rocky's maintainers
 //! - `POST /v1/rocky/unlink` `{nodes}` → `{unlinked, unknown}`, ends the
 //!   devices of replaced or deleted pods
 //! - `GET /v1/rocky/admins` → this device's standing, the members who
@@ -315,6 +318,40 @@ pub async fn get_rocky_sync(State(state): State<AppState>) -> Response {
         Json(json!({ "pass": pass, "peers": peers })),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct StatusQuery {
+    #[serde(default)]
+    sync: Option<String>,
+}
+
+/// How long `GET /v1/rocky/status?sync=1` waits for the sync pass.
+const STATUS_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// `GET /v1/rocky/status[?sync=1]`: Rocky's status of this replica as Rocky
+/// serializes it, and with `sync=1` one sync pass's report (or the error, or
+/// a timeout after 90 s). Read-only diagnostics: blocker kinds, scope and
+/// node ids, counts and timestamps, never row contents.
+pub async fn get_rocky_status(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<StatusQuery>,
+) -> Response {
+    let status = match state.client.rocky_status().await {
+        Ok(status) => status,
+        Err(err) => return unavailable("rocky status", err),
+    };
+    let mut body = json!({ "status": status });
+    if matches!(query.sync.as_deref(), Some("1" | "true")) {
+        body["sync"] =
+            match tokio::time::timeout(STATUS_SYNC_TIMEOUT, state.client.rocky_sync_report()).await
+            {
+                Ok(Ok(report)) => json!({ "report": report }),
+                Ok(Err(err)) => json!({ "error": err.to_string() }),
+                Err(_) => json!({ "error": "timed out after 90 s" }),
+            };
+    }
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 /// `GET /v1/rocky/link-requests` → `{requests: [{device, code, received,
