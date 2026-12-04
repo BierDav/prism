@@ -1108,19 +1108,16 @@ Prism classifies open failures by Rocky's typed `ErrorKind`.
 `is_broken_replica` identifies divergence (`BrokenReplica`). A replica that
 Rocky repairs during open continues normally.
 
-`is_broken_replica` is false for every kind Rocky v0.1.0-beta.27 has. The
-two failures that kept pods 1 and 2 from opening on 2026-12-04, `identity
-ledger or summary differs from its history` (`ErrorKind::Storage`, which
-real I/O and SQLite failures share) and `checkpoint is behind this
-replica's pruned_prefix` (`ErrorKind::Rejected`, which a peer's rejected
-message shares), still stop the pod. Rocky's next release adds
-`ErrorKind::ReplicaDiverged` (`replica_diverged`, never retryable), raised
-only when open-time verification finds a replica contradicting its own
-history. That includes replicas broken by Rocky's own upgrade bugs, like
-pod 1's, which a later Rocky release may open again. The TODO in
-`is_broken_replica` marks where to enable recovery for that kind once Prism
-upgrades Rocky. The classifier keys on that kind alone, never on the
-generic `Storage` kind or on error message text.
+`is_broken_replica` is true only for `ErrorKind::ReplicaDiverged` (Rocky
+v0.1.0-beta.28, code `replica_diverged`, never retryable), raised only when
+open-time verification finds a replica contradicting its own history. That
+includes replicas broken by Rocky's own upgrade bugs, which a later Rocky
+release may open again, so the directory is set aside and never deleted.
+The classifier keys on that kind alone, never on the generic `Storage` kind
+(which real I/O and SQLite failures share), on `Rejected` (which a peer's
+rejected message shares) or on error message text. beta.28 also repairs
+identity ledgers that beta.25 and beta.26 left below their history while
+opening, so those replicas open normally instead.
 
 Rejoining makes the pod a new Rocky device. Writes the old replica had not
 synced to another peer are not carried over: they stay only in the
