@@ -323,6 +323,11 @@ pub async fn still_current(
     let id = n.key.split_once(':').map(|(_, id)| id).unwrap_or_default();
     Ok(match n.kind.as_str() {
         "approval.pending" => client.get_open_approval(id).await?.is_some(),
+        // A new outbound message wakes the phone while it waits to be resolved.
+        crate::agent_status::MESSAGE_PENDING_PUSH => client
+            .get_outbound_message(id)
+            .await?
+            .is_some_and(|m| m.state_at(now) == rocky_prism::MESSAGE_RESOLVING),
         "agent.question" => client.get_open_question(&n.question_id).await?.is_some(),
         "agent.started" => client
             .get_agent(&n.agent_id)

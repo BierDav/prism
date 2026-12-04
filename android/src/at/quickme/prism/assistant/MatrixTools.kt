@@ -133,6 +133,13 @@ class MatrixClient(
         }
     }
 
+    /**
+     * The one joined room an SDK message goes to ([Matrix.recipient]), read
+     * fresh from the homeserver: ambiguity is an error, never a guess.
+     */
+    suspend fun recipient(query: String): Matrix.Room =
+        Matrix.recipient(rooms(fresh = true, limit = ALL), query, chatsOf(query.trim()))
+
     /** A room may turn on encryption after its entry in the local room list was read. */
     private suspend fun encrypted(roomId: String): Boolean = try {
         get(Matrix.encryptionPath(roomId))
@@ -155,16 +162,20 @@ class MatrixClient(
     }
 
     /** Sends [text] to [roomId]; the new event's ID. */
-    suspend fun send(roomId: String, text: String): String = sendContent(roomId, Matrix.text(text))
+    suspend fun send(roomId: String, text: String, transactionId: String? = null): String =
+        sendContent(roomId, Matrix.text(text), transactionId)
 
     /** Replaces the text of [eventId] (one of the owner's) in [roomId] with [text]. */
     suspend fun edit(roomId: String, eventId: String, text: String): String = sendContent(roomId, Matrix.edit(eventId, text))
 
-    private suspend fun sendContent(roomId: String, content: JsonObject): String {
+    private suspend fun sendContent(roomId: String, content: JsonObject, transactionId: String? = null): String {
         requireSetUp()
+        // Matrix SDK's Room.sendRaw does not accept a caller transaction ID (it generates its own);
+        // at-most-once delivery for encrypted SDK messages relies on OutboundMessages's local sent record.
         if (encrypted(roomId)) return crypto().send(roomId, content)
+        val txn = transactionId ?: "prism-" + UUID.randomUUID()
         return Matrix.eventId(
-            request("PUT", Matrix.base(homeserver) + Matrix.sendPath(roomId, "prism-" + UUID.randomUUID()), content.toString()),
+            request("PUT", Matrix.base(homeserver) + Matrix.sendPath(roomId, txn), content.toString()),
         )
     }
 
