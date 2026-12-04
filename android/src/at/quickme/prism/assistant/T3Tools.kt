@@ -3,8 +3,8 @@
 // (PrismApi, docs/prism-api.md), on the machine Prism picks ("auto"), with
 // the placement profile the owner set for the assistant's agents (Phone ›
 // Profiles › Actions › Assistant's agents, AgentProfile) or the one they
-// named, and the project the model chose. Follow-ups go into an existing thread. The overlay
-// then follows the agent (AgentConversation) as it does a direct start.
+// named, and the project the model chose. Follow-ups go into an existing thread. The chat
+// then follows the agent (ThreadView.kt) as it does a direct start.
 
 package at.quickme.prism.assistant
 

@@ -154,7 +154,7 @@ private fun AssistantReadingPreview() = Transcript(
     ),
 )
 
-/** A hand-off to T3 Code: the agent's live activity in the transcript. */
+/** A hand-off to T3 Code by the model (start_t3_agent): in the overlay, the thread's status after the turn's answer. */
 @PartPreviews
 @Composable
 private fun AssistantHandoffPreview() {
@@ -172,7 +172,7 @@ private fun AssistantHandoffPreview() {
             *ran("h", Tools.START_T3, HandoffCard("The Paperless backup on david-server hasn't run since Friday; find out why and fix it.", "r1", "a7", "paperless", agent.title)),
             Event.Answer("A T3 agent is on it in the Paperless project."),
         ),
-        agent = FollowedAgent("a7", agent.title, activity, emptyList(), null, onOpen = {}, onStop = {}),
+        agent = FollowedAgent("a7", agent.title, activity, emptyList(), null, onOpen = {}, onStop = {}, entryId = Transcript.TOOL_SURFACE + "h"),
     )
 }
 

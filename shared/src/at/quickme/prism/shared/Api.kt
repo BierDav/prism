@@ -128,6 +128,14 @@ data class AgentActivity(
     val status: String = "",
     /** Oldest first, at most 40, without reasoning. */
     val items: List<ActivityItem> = emptyList(),
+    /**
+     * The thread's current status as it composes it: an A2UI v1.0 surface
+     * (`{surfaceId, catalogId, components, dataModel}`), replaced whenever
+     * the thread likes; null when it has none. Untrusted and display-only:
+     * the phone decodes and checks it (ThreadStatus.surface) and runs no
+     * action from it.
+     */
+    val statusSurface: kotlinx.serialization.json.JsonObject? = null,
 )
 
 /** One step of an agent's thread: a message, a command, a file change, a tool call… */

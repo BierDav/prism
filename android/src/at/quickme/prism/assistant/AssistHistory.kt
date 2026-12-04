@@ -146,7 +146,11 @@ object AssistHistory {
         c.startActivity(Intent(c, AssistHistoryActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
-    /** The history screen with conversation [id] open (a follow-up's notification, Waiter). */
+    /**
+     * The history screen with conversation [id] open: a follow-up's
+     * notification (Waiter), and the question or approval of the thread the
+     * chat was handed to (ThreadChats), which it shows inline.
+     */
     fun intent(c: Context, id: String): Intent =
         Intent(c, AssistHistoryActivity::class.java)
             .putExtra(EXTRA_CONVERSATION, id)
@@ -261,6 +265,11 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
     } else {
         BackHandler { leave() }
         val shown = session
+        // The thread the chat was handed to, followed live (its rows, its question and approval inline).
+        val followed = rememberFollowedAgent(
+            shown,
+            onOpen = { agent -> at.quickme.prism.T3Activity.intent(context, agent)?.let { context.startActivity(it) } },
+        )
         HistoryChat(
             transcript = shown?.transcript ?: Transcript(),
             running = shown?.running == true,
@@ -275,6 +284,7 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
                 val request = text.trim()
                 if (shown != null && request.isNotEmpty()) {
                     text = ""
+                    shown.agentId?.let { id -> ThreadSends.sent(id, request, followed?.activity?.items.orEmpty()) }
                     scope.launch { shown.send(request) }
                 }
             },
@@ -283,6 +293,7 @@ private fun HistoryScreen(open: String? = null, onClose: () -> Unit) {
             host = shown?.surfaces,
             onNew = { openConversation(null) },
             onBack = ::leave,
+            agent = followed,
         )
     }
 }
@@ -537,9 +548,8 @@ internal fun HistoryChat(
     onCollapse: (() -> Unit)? = null,
     /** Whether Back collapses the chat now (not while the overlay's + menu is open, which Back closes first). */
     collapseOnBack: Boolean = true,
-    /** The agent the overlay follows, shown live in the card of hand-off [handoff]. */
+    /** The thread the chat was handed to: its rows go on from its hand-off; Open in T3 and Stop are the title bar's. */
     agent: FollowedAgent? = null,
-    handoff: String? = null,
     /** In place of the plain field: the overlay's card. */
     composer: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -561,7 +571,7 @@ internal fun HistoryChat(
     val entries = transcript.entries
     val surfaces = rememberSurfaceHost(entries, onAction, host)
     val seen = rememberSeenRows(transcript, running)
-    LaunchedEffect(entries.size, (entries.lastOrNull() as? Entry.Answer)?.text?.length, running) {
+    LaunchedEffect(entries.size, (entries.lastOrNull() as? Entry.Answer)?.text?.length, running, agent?.progress) {
         if (entries.isNotEmpty()) list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
     }
     val drawer = rememberDrawerState(DrawerValue.Closed)
@@ -721,6 +731,14 @@ internal fun HistoryChat(
                                 }
                             },
                             actions = {
+                                // The thread the chat was handed to: Stop while it runs, and Open in T3.
+                                val stop = agent?.onStop
+                                if (stop != null && agent.active) {
+                                    IconButton(onClick = stop) { Icon(PrismIcons.Stop, "Stop the thread") }
+                                }
+                                agent?.onOpen?.let { open ->
+                                    IconButton(onClick = open) { Icon(PrismIcons.OpenInNew, "Open in T3") }
+                                }
                                 IconButton(onClick = onNew, enabled = !running) { Icon(Icons.Rounded.Add, "New chat") }
                             },
                             windowInsets = if (onCollapse != null) WindowInsets(0) else TopAppBarDefaults.windowInsets,
