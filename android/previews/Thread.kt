@@ -73,9 +73,10 @@ private fun followed(
     pending: List<String> = emptyList(),
     question: Question? = null,
     approval: Approval? = null,
+    onExpand: (() -> Unit)? = {},
 ) = FollowedAgent(
     "a7", "Paperless backup", activity, pending, null, onOpen = {}, onStop = {},
-    entryId = entry, launch = REQUEST, question = question, approval = approval, asks = noAsks, onExpand = {},
+    entryId = entry, launch = REQUEST, question = question, approval = approval, asks = noAsks, onExpand = onExpand,
 )
 
 /** Full screen: the thread's rows after the hand-off, a follow-up sending, Stop and Open in T3 in the title bar. */
@@ -189,7 +190,7 @@ private fun ThreadStatusLinkPreview() = OverlayThread {
            {"id": "title", "component": "Text", "text": "CI is red on main", "variant": "h4"},
            {"id": "body", "component": "Text", "text": "See [the failing run](https://ci.example/run/9) and https://ci.example/logs. **3 tests** time out."}""",
     )
-    followed(it, activity(surface = surface)).copy(onExpand = null)
+    followed(it, activity(surface = surface), onExpand = null)
 }
 
 /** A status surface of [components] (A2UI v1.0, Prism's catalog) and [data]. */
