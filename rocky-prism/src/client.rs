@@ -1,6 +1,7 @@
 use crate::enroll::{
     clear_join_intent, contact_node, has_join_intent, has_only_join_identity, load_identity,
-    load_invitation_hash, save_identity, save_invitation_hash, save_join_intent, save_root,
+    load_invitation_hash, promote_join_intent, read_marker, save_identity, save_invitation_hash,
+    save_join_intent, save_root, sync_directory, write_marker,
 };
 use crate::rank::{
     PLACEMENT_BURN_WINDOW_SECS, PROFILE_ENTRY_INSTANCE, compute_burn_rate,
@@ -50,9 +51,11 @@ enum First<'a> {
 }
 
 /// Where [`PrismClient::open_invited`] stages a re-enrollment of
-/// `<directory>`: `<directory>-invite-stage/replica` and its `ready` marker,
+/// `<directory>`: `<directory>-invite-stage/replica`, its `joining` marker
+/// (the digest of the invitation it joins with, written before Rocky is
+/// called) and its `ready` marker (the same digest, once the join reopened),
 /// and `<directory>-invite-backup` for the old replica while they swap.
-/// Fixed names, so a stopped attempt is found and finished or cleared.
+/// Fixed names, so a stopped attempt is found and resumed or finished.
 struct StagedJoin {
     directory: PathBuf,
     stage: PathBuf,
@@ -78,6 +81,10 @@ impl StagedJoin {
         self.stage.join("ready")
     }
 
+    fn joining(&self) -> PathBuf {
+        self.stage.join("joining")
+    }
+
     fn parent(&self) -> &Path {
         self.directory
             .parent()
@@ -85,7 +92,7 @@ impl StagedJoin {
             .unwrap_or(Path::new("."))
     }
 
-    /// Removes an unverified staging attempt.
+    /// Removes a staging attempt for another invitation.
     fn clear(&self) -> Result<(), PrismError> {
         match std::fs::remove_dir_all(&self.stage) {
             Ok(()) => sync_dir(self.parent()),
@@ -96,9 +103,7 @@ impl StagedJoin {
 }
 
 fn sync_dir(path: &Path) -> Result<(), PrismError> {
-    std::fs::File::open(path)
-        .and_then(|dir| dir.sync_all())
-        .map_err(storage_err)
+    sync_directory(path)
 }
 
 fn rename_synced(from: &Path, to: &Path, parent: &Path) -> Result<(), PrismError> {
@@ -116,19 +121,27 @@ fn rename_synced(from: &Path, to: &Path, parent: &Path) -> Result<(), PrismError
     Ok(())
 }
 
-/// Finishes or clears what a re-enrollment ([`StagedJoin`]) left. Without
-/// its `ready` marker the staged join was never verified: cleared. With it,
-/// the swap goes on from where it stopped: the old replica to the backup,
-/// the staged one into place, then the staging and the backup go. Each
-/// rename is synced; the marker goes only once the new replica is in place.
-fn finish_staged_join(directory: &Path) -> Result<(), PrismError> {
-    let staged = StagedJoin::of(directory);
-    if !staged.stage.try_exists().map_err(storage_err)? {
-        return Ok(());
+/// Puts the old replica back from [`StagedJoin::backup`] when a swap for
+/// another invitation stopped with the data directory empty and the backup
+/// is the replica of the invitation presented now (`digest`): an operator
+/// went back to the old invitation. Nothing is deleted.
+fn restore_backup(staged: &StagedJoin, digest: &str) -> Result<(), PrismError> {
+    if dir_is_empty(&staged.directory.display().to_string())
+        && load_invitation_hash(&staged.backup)?.as_deref() == Some(digest)
+    {
+        if staged.directory.exists() {
+            std::fs::remove_dir(&staged.directory).map_err(storage_err)?;
+        }
+        rename_synced(&staged.backup, &staged.directory, staged.parent())?;
     }
-    if !staged.ready().is_file() {
-        return staged.clear();
-    }
+    Ok(())
+}
+
+/// Swaps a staged replica marked `ready` in, from where a stop left it: the
+/// old replica to the backup, the staged one into place, then the backup and
+/// the staging go. Each rename is synced; the marker goes only once the new
+/// replica is in place.
+fn finish_staged_swap(staged: &StagedJoin) -> Result<(), PrismError> {
     let parent = staged.parent().to_path_buf();
     let replica = staged.replica();
     if replica.try_exists().map_err(storage_err)? {
@@ -305,7 +318,8 @@ impl PrismClient {
     ) -> Result<Self, PrismError> {
         let networked = network.is_some();
         if replace {
-            finish_staged_join(Path::new(directory))?;
+            Self::resume_staged_join(Path::new(directory), invitation.trim(), network.clone())
+                .await?;
         }
         let client = Self::open_with(
             directory,
@@ -380,7 +394,7 @@ impl PrismClient {
             // Rocky's join signs with the joiner's own person key: mint it and
             // keep its phrase first, so a join that has to resume uses it again.
             (None, First::Join { .. }) => {
-                save_join_intent(dir_path)?;
+                save_join_intent(dir_path, invitation_hash.as_deref().unwrap_or_default())?;
                 let identity = IdentityKey::generate();
                 save_identity(dir_path, &identity)?;
                 Some(Arc::new(identity))
@@ -393,7 +407,7 @@ impl PrismClient {
         let db = match (is_empty, first) {
             (false, First::Join { invitation, .. }) => match config.open().await {
                 Ok(db) => {
-                    clear_join_intent(dir_path)?;
+                    promote_join_intent(dir_path)?;
                     db
                 }
                 Err(err)
@@ -403,7 +417,7 @@ impl PrismClient {
                     let code: InvitationCode = invitation.parse().map_err(|e| {
                         PrismError::InvalidInput(format!("invalid invitation code: {e}"))
                     })?;
-                    save_join_intent(dir_path)?;
+                    save_join_intent(dir_path, invitation_hash.as_deref().unwrap_or_default())?;
                     let database = config.join(&code).await.map_err(storage_err)?;
                     if let Some(hash) = &invitation_hash {
                         save_invitation_hash(dir_path, hash)?;
@@ -415,7 +429,7 @@ impl PrismClient {
             },
             (false, First::Create) => match config.open().await {
                 Ok(db) => {
-                    clear_join_intent(dir_path)?;
+                    promote_join_intent(dir_path)?;
                     db
                 }
                 Err(err) => {
@@ -436,7 +450,7 @@ impl PrismClient {
                 let code: InvitationCode = invitation.parse().map_err(|e| {
                     PrismError::InvalidInput(format!("invalid invitation code: {e}"))
                 })?;
-                save_join_intent(dir_path)?;
+                save_join_intent(dir_path, invitation_hash.as_deref().unwrap_or_default())?;
                 let database = config.join(&code).await.map_err(storage_err)?;
                 if let Some(hash) = &invitation_hash {
                     save_invitation_hash(dir_path, hash)?;
@@ -449,49 +463,93 @@ impl PrismClient {
     }
 
     /// Re-enrolls `directory` with a different `invitation` without ever
-    /// clearing it in place: the new device joins in [`StagedJoin::replica`]
-    /// and reopens there, a synced `ready` marker records that, and only then
-    /// does [`finish_staged_join`] swap it in (the old replica goes once the
-    /// new one is in place). A stop at any point is finished, or the
-    /// unverified staging cleared, by the next [`PrismClient::open_invited`].
-    /// The volume needs room for both replicas while it runs.
+    /// clearing it in place. The staging ([`StagedJoin`]) records the
+    /// invitation (`joining`, synced) before Rocky is called. The new device
+    /// joins in [`StagedJoin::replica`] and reopens there, a synced `ready`
+    /// marker records that, and only then is it swapped in
+    /// ([`finish_staged_swap`]; the old replica goes once the new one is in
+    /// place). A failure keeps the staging: Rocky may have spent the
+    /// invitation already, and the next open with it resumes the staged join
+    /// ([`PrismClient::resume_staged_join`]). The volume needs room for both
+    /// replicas while it runs.
     async fn replace_by_staged_join(
         directory: &str,
         invitation: &str,
         network: Option<Network>,
     ) -> Result<Self, PrismError> {
-        let dir_path = Path::new(directory);
-        let staged = StagedJoin::of(dir_path);
+        let staged = StagedJoin::of(Path::new(directory));
+        if staged.stage.try_exists().map_err(storage_err)? {
+            return Err(PrismError::Storage(format!(
+                "{} holds a verified re-enrollment for another invitation; keeping it and {}",
+                staged.stage.display(),
+                staged.backup.display()
+            )));
+        }
         std::fs::create_dir_all(&staged.stage).map_err(storage_err)?;
+        sync_dir(staged.parent())?;
+        write_marker(&staged.joining(), &crate::sha256_hex(invitation))?;
+        Self::complete_staged_join(&staged, invitation, network.clone()).await?;
+        finish_staged_swap(&staged)?;
+        Box::pin(Self::open_with(directory, network, First::Create)).await
+    }
+
+    /// Joins (or resumes joining, or opens a finished join) in the staged
+    /// replica, reopens it, and marks it `ready`, each step synced.
+    async fn complete_staged_join(
+        staged: &StagedJoin,
+        invitation: &str,
+        network: Option<Network>,
+    ) -> Result<(), PrismError> {
         let replica = staged.replica();
         let replica_dir = replica.display().to_string();
-        let verified = async {
-            Box::pin(Self::open_with(
-                &replica_dir,
-                network.clone(),
-                First::Join {
-                    invitation,
-                    replace: false,
-                },
-            ))
+        Box::pin(Self::open_with(
+            &replica_dir,
+            network,
+            First::Join {
+                invitation,
+                replace: false,
+            },
+        ))
+        .await?
+        .close()
+        .await?;
+        sync_dir(&staged.stage)?;
+        Box::pin(Self::open_with(&replica_dir, None, First::Create))
             .await?
             .close()
             .await?;
-            Box::pin(Self::open_with(&replica_dir, None, First::Create))
-                .await?
-                .close()
-                .await?;
-            sync_dir(&replica)?;
-            crate::enroll::write_ready_marker(&staged.ready(), &crate::sha256_hex(invitation))?;
-            sync_dir(&staged.stage)
+        sync_dir(&replica)?;
+        write_marker(&staged.ready(), &crate::sha256_hex(invitation))
+    }
+
+    /// What a re-enrollment of `directory` left, for the invitation presented
+    /// now. Ready for it: the swap is finished. Ready for another invitation:
+    /// nothing is deleted, and the old replica comes back from the backup if
+    /// the swap stopped halfway and the backup is this invitation's
+    /// ([`restore_backup`]). Joining with it but not ready: the staged join
+    /// is resumed (Rocky may have spent the invitation already) and the swap
+    /// finished. Staging for another invitation, or one that never recorded
+    /// its invitation, spent nothing of this one: cleared.
+    async fn resume_staged_join(
+        directory: &Path,
+        invitation: &str,
+        network: Option<Network>,
+    ) -> Result<(), PrismError> {
+        let staged = StagedJoin::of(directory);
+        if !staged.stage.try_exists().map_err(storage_err)? {
+            return Ok(());
         }
-        .await;
-        if let Err(err) = verified {
-            staged.clear()?;
-            return Err(err);
+        let digest = crate::sha256_hex(invitation);
+        match read_marker(&staged.ready()) {
+            Some(ready) if ready == digest => return finish_staged_swap(&staged),
+            Some(_) => return restore_backup(&staged, &digest),
+            None => {}
         }
-        finish_staged_join(dir_path)?;
-        Box::pin(Self::open_with(directory, network, First::Create)).await
+        if read_marker(&staged.joining()).as_deref() == Some(digest.as_str()) {
+            Self::complete_staged_join(&staged, invitation, network).await?;
+            return finish_staged_swap(&staged);
+        }
+        staged.clear()
     }
 
     fn from_database(db: Database) -> Self {

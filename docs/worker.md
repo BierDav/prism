@@ -991,20 +991,36 @@ opens the replica (or finishes an unfinished join). It turns on Rocky's live
 sync when a network is attached. A different invitation re-enrolls the
 device without clearing its directory in place:
 
-1. It joins in `<dir>-invite-stage/replica`, reopens it there, and writes a
-   synced `ready` marker.
-2. The old replica moves to `<dir>-invite-backup`, and the staged replica
+1. It records the invitation's digest in `<dir>-invite-stage/joining`
+   (synced) before Rocky is called.
+2. It joins in `<dir>-invite-stage/replica`, reopens it there, and writes a
+   synced `ready` marker holding the same digest.
+3. The old replica moves to `<dir>-invite-backup`, and the staged replica
    moves into place. Each rename is synced.
-3. The backup goes, then the staging.
+4. The backup goes, then the staging.
 
-The next open finishes a stop at any step from the staged replica, since by
-then the invitation is spent. It clears staging that never got its
-`ready` marker. The names are fixed, so nothing leaks. The volume needs
-room for two replicas while this runs.
+The next open with the same invitation picks up a stop at any step, since
+Rocky may have spent the invitation by then. Before `ready`, it resumes the
+staged join. After `ready`, it finishes the swap. A failed attempt keeps its
+staging for the same reason.
+
+The next open with another invitation clears staging that is still joining.
+It deletes nothing that is `ready`: if a swap to that invitation stopped
+halfway and the backup belongs to the invitation presented now, as when an
+operator goes back to the old one, the backup moves back into place.
+
+The names are fixed, so nothing leaks. The volume needs room for two
+replicas while this runs.
 
 A worker with a configured invitation (`PRISM_WORKER_INVITATION(_FILE)`)
-opens in place the replica that invitation joined, or joins into an empty
-data directory. Otherwise (another replica, or a recovery in progress in
+opens in place the replica that invitation joined, resumes in place a join
+with it that a stop cut short (its `prism-joining` record names that
+invitation, or only the person key is there), or joins into an empty data
+directory. A join staged in `/data/prism-invite/replica` for another
+invitation then moves to `/data/prism-old-<unix seconds>` intact instead of
+blocking it, unless Rocky never finished it (its `identity.join.json` is
+still there): the configured join resumes over that in place, as Rocky
+replaces another invitation's unfinished join itself. Otherwise (another replica, or a recovery in progress in
 `/data/prism-rejoin`), `install_configured_invitation` joins in
 `/data/prism-invite/replica` and verifies the join while every existing
 replica stays where it is. Only then do the recovery (journal and
@@ -1015,12 +1031,21 @@ rather than set aside, so it never counts against that limit. A failed
 join keeps its staging for the next start, and a stop at any point resumes
 from the verified staged replica without asking the issuer again.
 
+One exception to the limit: once the configured invitation's replica is in
+place, a recovery it supersedes, or a replica staged for another
+invitation, still moves aside. That is a rename of what is already on the
+volume and adds no disk. The start logs when more than three replicas are
+set aside, and an operator deletes the ones nobody needs by hand.
+
 Before calling Rocky, a first join records Prism's intent in the directory
-(`prism-joining`). Rocky writes its bootstrap SQLite files before its own
-join intent, so a join cut short in between leaves a directory Rocky reports
-as `NoDatabase`. With that record, Prism treats such a directory as an
-unfinished join and retries it in place. The record goes once the join
-finished.
+(`prism-joining`, holding the invitation's digest). Rocky writes its
+bootstrap SQLite files before its own join intent, so a join cut short in
+between leaves a directory Rocky reports as `NoDatabase`. With that record,
+Prism treats such a directory as an unfinished join and retries it in
+place. Once Rocky opens the replica, the record's digest becomes the
+invitation digest (`prism-invitation.sha256`, synced) if a stop came
+between Rocky's join and Prism writing it. Then the record goes, so the
+spent invitation keeps opening the replica.
 
 Without an invitation the worker opens or creates a database of its own
 (pod 0, local runs and tests). A `prism host` never does: without an
@@ -1042,8 +1067,15 @@ replica's pruned_prefix` (`ErrorKind::Rejected`, which a peer's rejected
 message shares), still stop the pod. Rocky's next release adds
 `ErrorKind::ReplicaDiverged` (`replica_diverged`, never retryable), raised
 only when open-time verification finds a replica contradicting its own
-history. The TODO in `is_broken_replica` marks where to enable recovery for
-that kind once Prism upgrades Rocky.
+history. That includes replicas broken by Rocky's own upgrade bugs, like
+pod 1's, which a later Rocky release may open again. The TODO in
+`is_broken_replica` marks where to enable recovery for that kind once Prism
+upgrades Rocky. The classifier keys on that kind alone, never on the
+generic `Storage` kind or on error message text.
+
+Rejoining makes the pod a new Rocky device. Writes the old replica had not
+synced to another peer are not carried over: they stay only in the
+set-aside directory.
 
 Pod 0 can install the owner device prepared by `prism-worker link-owner`.
 Otherwise it stops with the open error. When `PRISM_WORKER_INVITATION` or
@@ -1080,7 +1112,9 @@ Other pods recover as follows:
    when an earlier start already moved the original back. After the swap, startup persists its
    timestamp before retiring the journal and restores Android releases.
 
-Keep the set-aside replicas for diagnostics until an operator removes them.
+Nothing deletes a set-aside replica. Keep them for diagnostics, and because
+a later Rocky release may open a replica broken by a Rocky upgrade bug
+again, with its unsynced writes. Only an operator removes them.
 After a follower rejoins, use `prism-worker make-admins` to restore its admin
 role if needed (see [Admin promotion](#admin-promotion)).
 
