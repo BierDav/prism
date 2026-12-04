@@ -77,6 +77,13 @@ const CONVERSATION_LIMIT: usize = 500;
 const CLUSTER_TARGET: &str = "cluster";
 const AGENT_TASKS: [&str; 5] = ["alert", "fix", "deploy", "retire", "do"];
 const MAX_TEXT_CHARS: usize = 10_000;
+/// The most images one follow-up carries, the largest of them, and their
+/// size together: they are replicated with the `agent_messages` row.
+const MAX_MESSAGE_ATTACHMENTS: usize = 4;
+const MAX_ATTACHMENT_BYTES: usize = 1024 * 1024;
+const MAX_ATTACHMENTS_BYTES: usize = 2 * 1024 * 1024;
+/// The images T3 takes as attachments.
+const ATTACHMENT_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/webp", "image/gif"];
 const MAX_REQUEST_ID_BYTES: usize = 200;
 const POLL: Duration = Duration::from_millis(200);
 /// How long a health check's answer holds: reachable, and unreachable.
@@ -313,6 +320,63 @@ fn str_field(body: &Value, key: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string()
+}
+
+/// A follow-up's `attachments`: `[{name, mimeType, data}]`, `data` base64,
+/// images only, at most [`MAX_MESSAGE_ATTACHMENTS`] of at most
+/// [`MAX_ATTACHMENT_BYTES`] each and [`MAX_ATTACHMENTS_BYTES`] together.
+fn message_attachments(body: &Value) -> Result<Vec<rocky_prism::MessageAttachment>, ApiError> {
+    let Some(items) = body.get("attachments").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = items.as_array() else {
+        return Err(ApiError::invalid("Attachments must be a list."));
+    };
+    if items.len() > MAX_MESSAGE_ATTACHMENTS {
+        return Err(ApiError::invalid(format!(
+            "Send at most {MAX_MESSAGE_ATTACHMENTS} pictures with a message."
+        )));
+    }
+    let mut total = 0;
+    items
+        .iter()
+        .map(|item| {
+            let mime = str_field(item, "mimeType");
+            if !ATTACHMENT_TYPES.contains(&mime.as_str()) {
+                return Err(ApiError::invalid(
+                    "Only JPEG, PNG, WebP or GIF pictures can be sent to an agent.",
+                ));
+            }
+            let data = str_field(item, "data");
+            let size = data_encoding::BASE64
+                .decode(data.as_bytes())
+                .map_err(|_| ApiError::invalid("A picture isn't valid base64."))?
+                .len();
+            if size == 0 || size > MAX_ATTACHMENT_BYTES {
+                return Err(ApiError::invalid("A picture is empty or larger than 1 MB."));
+            }
+            total += size;
+            if total > MAX_ATTACHMENTS_BYTES {
+                return Err(ApiError::invalid(
+                    "The pictures are larger than 2 MB together.",
+                ));
+            }
+            let name: String = str_field(item, "name")
+                .chars()
+                .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+                .take(100)
+                .collect();
+            Ok(rocky_prism::MessageAttachment {
+                name: if name.trim().is_empty() {
+                    "image".into()
+                } else {
+                    name
+                },
+                mime_type: mime,
+                data,
+            })
+        })
+        .collect()
 }
 
 fn parse(json: &str) -> Value {
@@ -1020,11 +1084,19 @@ impl Api {
                 "Please keep the message under 10,000 characters.",
             ));
         }
+        let attachments = message_attachments(body)?;
         let request_id = self.request_id(body, &format!("message:{id}:{text}"))?;
         let c = &self.client;
         probe_host_for(c, agent_machine(&agent)).await;
         retrying(|| {
-            c.request_agent_message(&request_id, id, text.trim(), &self.device, now_unix())
+            c.request_agent_message_with(
+                &request_id,
+                id,
+                text.trim(),
+                &attachments,
+                &self.device,
+                now_unix(),
+            )
         })
         .await?;
         let unreachable = self
@@ -2211,6 +2283,47 @@ mod tests {
         assert_eq!(query(&q, "state"), Some("recent"));
         assert_eq!(query(&q, "x"), Some("a b"));
         assert_eq!(decode("100%"), "100%");
+    }
+
+    #[test]
+    fn a_follow_ups_pictures_are_checked() {
+        let jpeg = data_encoding::BASE64.encode(b"jpeg");
+        let one = |name: &str, mime: &str, data: &str| json!({"name": name, "mimeType": mime, "data": data});
+        assert!(
+            message_attachments(&json!({"text": "hi"}))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            message_attachments(&json!({"attachments": null}))
+                .unwrap()
+                .is_empty()
+        );
+        let got = message_attachments(
+            &json!({"attachments": [one("a/b\nscreen.jpg", "image/jpeg", &jpeg)]}),
+        )
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, "abscreen.jpg");
+        assert_eq!(got[0].mime_type, "image/jpeg");
+        assert_eq!(got[0].data, jpeg);
+        assert_eq!(
+            message_attachments(&json!({"attachments": [one("", "image/png", &jpeg)]})).unwrap()[0]
+                .name,
+            "image"
+        );
+        let large = data_encoding::BASE64.encode(&vec![0u8; MAX_ATTACHMENT_BYTES + 1]);
+        for bad in [
+            json!({"attachments": "x"}),
+            json!({"attachments": [one("x.pdf", "application/pdf", &jpeg)]}),
+            json!({"attachments": [one("x.jpg", "image/jpeg", "not base64!")]}),
+            json!({"attachments": [one("x.jpg", "image/jpeg", "")]}),
+            json!({"attachments": [one("x.jpg", "image/jpeg", &large)]}),
+            json!({"attachments": vec![one("x.jpg", "image/jpeg", &jpeg); MAX_MESSAGE_ATTACHMENTS + 1]}),
+            json!({"attachments": vec![one("x.jpg", "image/jpeg", &data_encoding::BASE64.encode(&vec![0u8; MAX_ATTACHMENT_BYTES])); 3]}),
+        ] {
+            assert_eq!(message_attachments(&bad).unwrap_err().status, 400, "{bad}");
+        }
     }
 
     #[test]

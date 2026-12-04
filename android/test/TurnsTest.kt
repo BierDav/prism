@@ -202,11 +202,14 @@ class TurnsTest {
         }
         val sends = listOf(launch(Dispatchers.Default) { t.send(Steering("one")) })
         while (!onMain { t.running }) Thread.yield()
-        val more = listOf(launch(Dispatchers.Default) { t.send(Steering("two")) }, launch(Dispatchers.Default) { t.send(Steering("three")) })
+        // Sent in this order (two coroutines sending at once would race for it).
+        val more = listOf("two", "three").map { text -> onMain { t.post(Steering(text)) } }
         while (synchronized(log) { log.turns.size } < 1) Thread.yield()
-        Thread.sleep(50) // both queued
         onMain { t.stop() }
-        withTimeout(5_000) { (sends + more).forEach { it.join() } }
+        withTimeout(5_000) {
+            sends.forEach { it.join() }
+            more.forEach { it.join() }
+        }
         assertEquals(listOf("a:one", "a:two"), log.turns)
         assertEquals(listOf("three"), log.drained)
         assertFalse(onMain { t.running })

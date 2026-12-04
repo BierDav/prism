@@ -185,6 +185,19 @@ pub struct AgentMessageRow {
     pub claimed_at: Option<i64>,
     pub done_at: Option<i64>,
     pub error: String,
+    /// The images sent with the message (the phone's screen when the owner
+    /// sent it, pictures they attached).
+    pub attachments: Vec<MessageAttachment>,
+}
+
+/// An image sent with a follow-up (`agent_messages.attachments`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageAttachment {
+    pub name: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+    /// The file, base64.
+    pub data: String,
 }
 
 /// An `agent_messages` row that sends its text to the agent.
@@ -1440,8 +1453,30 @@ impl PrismClient {
         requested_by: &str,
         now: i64,
     ) -> Result<(), PrismError> {
-        self.write_agent_message(request_id, agent_id, AGENT_MESSAGE, text, requested_by, now)
+        self.request_agent_message_with(request_id, agent_id, text, &[], requested_by, now)
             .await
+    }
+
+    /// A follow-up with images ([`MessageAttachment`]).
+    pub async fn request_agent_message_with(
+        &self,
+        request_id: &str,
+        agent_id: &str,
+        text: &str,
+        attachments: &[MessageAttachment],
+        requested_by: &str,
+        now: i64,
+    ) -> Result<(), PrismError> {
+        self.write_agent_message(
+            request_id,
+            agent_id,
+            AGENT_MESSAGE,
+            text,
+            attachments,
+            requested_by,
+            now,
+        )
+        .await
     }
 
     /// Asks the leader to stop the agent's run (Go's `StopAgent`).
@@ -1452,16 +1487,18 @@ impl PrismClient {
         requested_by: &str,
         now: i64,
     ) -> Result<(), PrismError> {
-        self.write_agent_message(request_id, agent_id, AGENT_STOP, "", requested_by, now)
+        self.write_agent_message(request_id, agent_id, AGENT_STOP, "", &[], requested_by, now)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_agent_message(
         &self,
         request_id: &str,
         agent_id: &str,
         kind: &str,
         text: &str,
+        attachments: &[MessageAttachment],
         requested_by: &str,
         now: i64,
     ) -> Result<(), PrismError> {
@@ -1474,15 +1511,21 @@ impl PrismClient {
             return Ok(());
         }
         let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
+        let attachments = if attachments.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(attachments).map_err(|e| PrismError::Storage(e.to_string()))?
+        };
         self.insert_one(
             "agent_messages",
-            "INSERT INTO agent_messages (id, request_id, agent_id, kind, text, requested_by, requested_at, claimed_by, claimed_at, done_at, error)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
+            "INSERT INTO agent_messages (id, request_id, agent_id, kind, text, attachments, requested_by, requested_at, claimed_by, claimed_at, done_at, error)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
             params![
                 request_id,
                 agent_id,
                 kind,
                 text,
+                attachments,
                 requested_by,
                 now,
                 claimed_by,
@@ -1534,7 +1577,7 @@ impl PrismClient {
             .db
             .query(
                 &format!(
-                    "SELECT request_id, agent_id, kind, text, requested_by, requested_at, claimed_by, claimed_at, done_at, error
+                    "SELECT request_id, agent_id, kind, text, attachments, requested_by, requested_at, claimed_by, claimed_at, done_at, error
                      FROM agent_messages WHERE {filter} ORDER BY requested_at ASC"
                 ),
                 args,
@@ -1552,6 +1595,11 @@ impl PrismClient {
                 agent_id: col_str(&r, "agent_id"),
                 kind: col_opt_str(&r, "kind").unwrap_or_else(|| AGENT_MESSAGE.into()),
                 text: col_str(&r, "text"),
+                // A row this version can't read sends its text alone.
+                attachments: col_opt_str(&r, "attachments")
+                    .filter(|a| !a.is_empty())
+                    .and_then(|a| serde_json::from_str(&a).ok())
+                    .unwrap_or_default(),
                 requested_by: col_str(&r, "requested_by"),
                 requested_at: col_i64(&r, "requested_at"),
                 claimed_by: col_opt_str(&r, "claimed_by"),

@@ -105,9 +105,12 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   device requests to start a new agent. When `machine` or `project_id` is empty
   and `text_generation` is configured, the leader picks them automatically
   (magic picks).
-- `agent_messages(request_id, agent_id, kind, text, requested_by, requested_at, claimed_by, claimed_at, done_at, error)`:
+- `agent_messages(request_id, agent_id, kind, text, attachments, requested_by, requested_at, claimed_by, claimed_at, done_at, error)`:
   `kind` `message` (the default): a follow-up sent into an existing agent
-  thread via `t3_thread_send`; `kind` `stop`: the agent's run is stopped with
+  thread via `t3_thread_send`, or, with `attachments` (schema 14: a JSON
+  array of `{name, mimeType, data}`, base64 images), uploaded to the
+  thread's T3 (`t3_attachment_prepare_upload`) and sent with the text via
+  `t3_thread_send_attachments`; `kind` `stop`: the agent's run is stopped with
   `t3_thread_interrupt` (`stop: true`), as Go's `StopAgent` did. An agent
   that is not `active` is left alone.
 - `presence(device, present, reason, last_input_at, changed_at, updated_at)`:
