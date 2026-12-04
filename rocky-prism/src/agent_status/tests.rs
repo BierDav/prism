@@ -79,6 +79,7 @@ fn message(id: &str, machine: &str, text: &str, at: i64) -> OutboundMessageRow {
         recipient: "Papa".into(),
         text: text.into(),
         approval_id: format!("message:{id}"),
+        resolved_by: "david-pixel".into(),
         created_at: at,
         updated_at: at,
         expires_at: at + MESSAGE_APPROVAL_SECS,
@@ -405,4 +406,70 @@ async fn a_devices_answers_are_found_by_approval() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn duplicate_message_id_rows_transition_cleanly() {
+    let (_dir, c) = open().await;
+    // Simulate two pods inserting the same (machine, requestId) -> message_id
+    // concurrently before replication converges.
+    c.db.write(async move |tx| {
+        for _ in 0..2 {
+            let row_id = tx.next_id("outbound_messages").await?;
+            tx.execute(
+                &format!(
+                    "INSERT INTO outbound_messages (id, {MESSAGE_COLUMNS})
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                rocky_sdk::params![
+                    row_id,
+                    "m-dup",
+                    "david-mm",
+                    "t-1",
+                    "",
+                    "",
+                    "matrix",
+                    "Papa",
+                    "Hi",
+                    MESSAGE_RESOLVING,
+                    "",
+                    "",
+                    "",
+                    "",
+                    "david-pixel",
+                    "",
+                    "",
+                    0_i64,
+                    "",
+                    "",
+                    "",
+                    T0,
+                    T0,
+                    T0 + MESSAGE_APPROVAL_SECS,
+                ],
+            )
+            .await?;
+        }
+        Ok::<(), rocky_sdk::Error>(())
+    })
+    .await
+    .unwrap();
+
+    let resolved = c
+        .resolve_outbound_message("m-dup", "david-pixel", room(), T0 + 1)
+        .await
+        .expect("resolve duplicate rows");
+    assert_eq!(resolved.state, MESSAGE_APPROVED);
+
+    let claimed = c
+        .claim_outbound_message("m-dup", "david-pixel", T0 + 2)
+        .await
+        .expect("claim duplicate rows");
+    assert_eq!(claimed.state, MESSAGE_SENDING);
+
+    let sent = c
+        .finish_outbound_message("m-dup", "david-pixel", Ok("$ev-dup".into()), T0 + 3)
+        .await
+        .expect("finish duplicate rows");
+    assert_eq!(sent.state, MESSAGE_SENT);
 }

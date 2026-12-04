@@ -1076,6 +1076,7 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
                 recipient: "Papa".into(),
                 text: "Landing at 18:40".into(),
                 approval_id: format!("message:{id}"),
+                resolved_by: "david-pixel".into(),
                 created_at: t,
                 updated_at: t,
                 expires_at: t + 3600,

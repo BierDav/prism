@@ -275,30 +275,73 @@ pub(crate) async fn send_mail(
         return map_mail_error(err);
     }
     // Dedupe retries by (caller, requestId) in the replica so a retry on
-    // another pod returns the first outcome without sending twice.
+    // another pod returns the first outcome without sending twice, and an
+    // in-flight or uncertain attempt is never blindly submitted a second time.
     let dedupe_key = req
         .request_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|rid| format!("mail.sent:{caller}:{}", rocky_prism::sha256_hex(rid)));
-    if let Some(ref key) = dedupe_key
-        && let Ok(Some(cached)) = state.client.get_setting(key).await
-        && let Ok(sent) = serde_json::from_str::<crate::subscriptions::mail::SentMail>(&cached)
-    {
-        return (StatusCode::OK, Json(json!({ "sent": sent }))).into_response();
+    if let Some(ref key) = dedupe_key {
+        if let Ok(Some(cached)) = state.client.get_setting(key).await
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&cached)
+        {
+            match v.get("status").and_then(serde_json::Value::as_str) {
+                Some("sent") => {
+                    if let Some(sent) = v.get("sent") {
+                        return (StatusCode::OK, Json(json!({ "sent": sent }))).into_response();
+                    }
+                }
+                Some("pending") => {
+                    return error(
+                        StatusCode::CONFLICT,
+                        "A mail send with this requestId is already in progress.",
+                        "in_progress",
+                    );
+                }
+                Some("uncertain") => {
+                    return error(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "A previous attempt with this requestId had an uncertain delivery outcome; check Sent before retrying with a new requestId.",
+                        "outcome_uncertain",
+                    );
+                }
+                _ => {
+                    // Legacy cached SentMail JSON shape.
+                    if let Ok(sent) =
+                        serde_json::from_value::<crate::subscriptions::mail::SentMail>(v)
+                    {
+                        return (StatusCode::OK, Json(json!({ "sent": sent }))).into_response();
+                    }
+                }
+            }
+        }
+        let pending = json!({ "status": "pending", "startedAt": now }).to_string();
+        let _ = state.client.set_setting(key, &pending, now).await;
     }
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     match crate::subscriptions::mail::send_mail(&accounts, &req, deadline, &tokens).await {
         Ok(sent) => {
-            if let Some(ref key) = dedupe_key
-                && let Ok(json_str) = serde_json::to_string(&sent)
-            {
-                let _ = state.client.set_setting(key, &json_str, now).await;
+            if let Some(ref key) = dedupe_key {
+                let record = json!({ "status": "sent", "sent": &sent }).to_string();
+                let _ = state.client.set_setting(key, &record, now).await;
             }
             (StatusCode::OK, Json(json!({ "sent": sent }))).into_response()
         }
-        Err(err) => map_send_error(err),
+        Err(err) => {
+            if let Some(ref key) = dedupe_key {
+                if is_uncertain_send_error(&err) {
+                    let record = json!({ "status": "uncertain", "error": &err }).to_string();
+                    let _ = state.client.set_setting(key, &record, now).await;
+                } else {
+                    // Pre-DATA failure: clear the pending marker so the caller
+                    // can safely retry with the same requestId.
+                    let _ = state.client.set_setting(key, "", now).await;
+                }
+            }
+            map_send_error(err)
+        }
     }
 }
 
@@ -331,14 +374,19 @@ fn map_mail_error(err: String) -> Response {
     }
 }
 
+#[cfg(feature = "scripts")]
+fn is_uncertain_send_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    err.starts_with("post-DATA:") || lower.contains("timed out") || lower.contains("timeout")
+}
+
 /// Maps post-SMTP/JMAP send errors: any failure after SMTP DATA was sent or
 /// any timeout becomes `504 outcome_uncertain` (do not blindly retry without
 /// checking Sent); pre-DATA transport/server errors become `502 send_failed`
 /// (never turning SMTP "not found" text into 404).
 #[cfg(feature = "scripts")]
 fn map_send_error(err: String) -> Response {
-    let lower = err.to_lowercase();
-    if err.starts_with("post-DATA:") || lower.contains("timed out") || lower.contains("timeout") {
+    if is_uncertain_send_error(&err) {
         error(
             StatusCode::GATEWAY_TIMEOUT,
             format!(

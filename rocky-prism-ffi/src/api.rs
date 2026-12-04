@@ -1581,10 +1581,14 @@ impl Api {
                 existing.machine
             )));
         }
-        if !existing.resolved_by.is_empty() && existing.resolved_by != device {
+        if existing.resolved_by.is_empty() || existing.resolved_by != device {
             return Err(ApiError::conflict(format!(
                 "Message {id} is assigned to {}: this device doesn't resolve it.",
-                existing.resolved_by
+                if existing.resolved_by.is_empty() {
+                    "(unassigned)"
+                } else {
+                    &existing.resolved_by
+                }
             )));
         }
         let error = str_field(body, "error").trim().to_string();

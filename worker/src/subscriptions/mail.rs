@@ -1504,6 +1504,9 @@ async fn smtp_send(
     let (code, line) = smtp_read_reply(&mut io)
         .await
         .map_err(|e| format!("post-DATA: {e}"))?;
+    if !(100..=599).contains(&code) {
+        return Err(format!("post-DATA: unparseable SMTP reply: {line}"));
+    }
     if code / 100 != 2 {
         return Err(format!("SMTP DATA refused: {line}"));
     }

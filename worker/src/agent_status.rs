@@ -1095,13 +1095,23 @@ pub(crate) async fn post_message(
     };
     let message_id = format!("msg-{}", &sha256_hex(&seed)[..24]);
     // Pick one designated sender phone deterministically so two phones never
-    // race to resolve and send the same message.
+    // race to resolve and send the same message. Fail closed if no delivery
+    // device is configured instead of leaving `resolved_by` empty.
     let sender_device = match state.client.get_setting("outbound.sender_device").await {
         Ok(Some(v)) if !v.trim().is_empty() => v.trim().to_owned(),
         _ => {
             let mut devices: Vec<&String> = state.cfg.devices.keys().collect();
             devices.sort();
-            devices.first().map(|s| (*s).clone()).unwrap_or_default()
+            match devices.first() {
+                Some(d) => (*d).clone(),
+                None => {
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "No phone is configured to deliver Matrix messages.",
+                        "unavailable",
+                    );
+                }
+            }
         }
     };
     let row = OutboundMessageRow {

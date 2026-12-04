@@ -542,24 +542,24 @@ impl PrismClient {
             })
             .await
             .map_err(storage_err)?;
-        if changed != 1 {
+        if changed == 0 {
             return Err(PrismError::Conflict(format!(
-                "message {message_id} changed meanwhile ({changed} rows matched)"
+                "message {message_id} changed meanwhile (0 rows matched)"
             )));
         }
         Ok(row)
     }
 
     /// Messages waiting for `device` to resolve their recipient, oldest
-    /// first, without expired ones. Only messages assigned to `device` (or
-    /// unassigned, when no sender device was configured) are returned.
+    /// first, without expired ones. Only messages explicitly assigned to
+    /// `device` are returned (empty `resolved_by` is rejected fail-closed).
     pub async fn resolvable_outbound_messages(
         &self,
         device: &str,
         now: i64,
     ) -> Result<Vec<OutboundMessageRow>, PrismError> {
         self.outbound_messages_where(
-            "state = 'resolving' AND (resolved_by = '' OR resolved_by = ?) AND expires_at > ?",
+            "state = 'resolving' AND resolved_by = ? AND expires_at > ?",
             params![device.to_owned(), now],
         )
         .await

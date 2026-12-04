@@ -192,7 +192,7 @@ async fn app() -> App {
             .expect("open"),
     );
     let cfg = Config::parse(
-        r#"{"publish": {"machines": {"david-mm": "100.123.145.13", "david-server": "100.123.145.14"}}}"#,
+        r#"{"devices": {"david-pixel": {}}, "publish": {"machines": {"david-mm": "100.123.145.13", "david-server": "100.123.145.14"}}}"#,
     )
     .expect("config");
     let now = Arc::new(AtomicI64::new(NOW));
