@@ -2460,7 +2460,10 @@ mod tests {
         // Refs that expired unsent (pruned after a day) leave the note too.
         send("m7", "t-direct", shot.clone()).await;
         assert_eq!(
-            client.prune_message_attachments(now + 1, now).await.unwrap(),
+            client
+                .prune_message_attachments(now + 1, now)
+                .await
+                .unwrap(),
             1
         );
         run_agent_messages(&client, &hub, "w0", now, 300, Some(event_key))
