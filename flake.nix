@@ -43,7 +43,7 @@
         # needs no git: the NixOS hosts' deploy service evaluates fleet, and
         # this CLI with it, without git on its PATH. A new Rocky rev in
         # Cargo.toml needs a new hash here and in rocky-prism-ffi/default.nix.
-        outputHashes."rocky-core-0.1.0" = "sha256-Svn5q8PvYDz+stI7JpJi2MXYdrsMYIyn4WTOzrXcAsE=";
+        outputHashes."rocky-core-0.1.0" = "sha256-pWh4269At+kcKyRfm/CKDnxH0w74j4QHdK1eLHFnNp0=";
       };
 
       # The `prism` CLI (cli/): machines report check results with it
