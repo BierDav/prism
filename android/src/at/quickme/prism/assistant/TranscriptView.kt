@@ -61,6 +61,7 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -108,7 +109,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import at.quickme.prism.assistant.a2ui.A2uiSurface
 import at.quickme.prism.assistant.a2ui.CardView
 import at.quickme.prism.assistant.a2ui.LocalCardsAct
-import at.quickme.prism.assistant.a2ui.LocalFollowedAgent
 import at.quickme.prism.assistant.a2ui.LocalNow
 import at.quickme.prism.assistant.a2ui.SurfaceHost
 import at.quickme.prism.assistant.a2ui.rememberSurfaceHost
@@ -137,23 +137,11 @@ import at.quickme.prism.assistant.core.Weather
 import at.quickme.prism.assistant.core.WeatherCard
 import at.quickme.prism.geminiChip
 import at.quickme.prism.geminiPalette
-import at.quickme.prism.shared.AgentActivity
 import at.quickme.prism.ui.PrismIcons
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-
-/** The agent the overlay follows, for the hand-off card that started it. */
-class FollowedAgent(
-    val agentId: String,
-    val title: String,
-    val activity: AgentActivity?,
-    val pending: List<String>,
-    val error: String?,
-    val onOpen: (() -> Unit)?,
-    val onStop: (() -> Unit)?,
-)
 
 /**
  * The conversation above the overlay's card, as Gemini's floaty answer page
@@ -164,7 +152,8 @@ class FollowedAgent(
  * with 28 dp corners, 24 dp above the first line and 16 dp at its sides, its
  * edges fading over 48 dp where it scrolls, as tall as the screen allows and
  * growing as the answer does. [transcript] grows while [running]; [agent] is
- * what the newest hand-off's agent does now. [onAction] handles what the
+ * the thread the chat was handed to, shown at its hand-off as [thread] says
+ * (the overlay: its status only). [onAction] handles what the
  * owner did on a surface (entry, A2UI action) and says why it couldn't;
  * without it the cards only show.
  */
@@ -194,6 +183,8 @@ fun AssistantTranscript(
     host: SurfaceHost? = null,
     /** In place of the last chat's chip and New chat: the overlay's recent-chats strip. */
     controls: (@Composable () -> Unit)? = null,
+    /** How the thread the chat was handed to shows: the overlay shows its status only. */
+    thread: ThreadShown = ThreadShown.STATUS,
 ) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < 0.5f
@@ -203,7 +194,7 @@ fun AssistantTranscript(
     val list = rememberLazyListState(entries.size, 100_000)
     val surfaces = rememberSurfaceHost(entries, onAction, host)
     val seen = rememberSeenRows(transcript, running)
-    LaunchedEffect(entries.size, (entries.lastOrNull() as? Entry.Answer)?.text?.length, running) {
+    LaunchedEffect(entries.size, (entries.lastOrNull() as? Entry.Answer)?.text?.length, running, agent?.progress) {
         if (entries.isEmpty()) return@LaunchedEffect
         // To the end of the last item, also once the panel has grown to fit
         // what was added (animateContentSize): a list scrolled past its end
@@ -252,7 +243,7 @@ fun AssistantTranscript(
                     },
                 ),
             ) {
-                transcriptItems(transcript, running, surfaces, agent, now, seen)
+                transcriptItems(transcript, running, surfaces, agent, now, seen, thread)
             }
         }
     }
@@ -392,8 +383,9 @@ class Morph(val container: Modifier = Modifier, val background: Modifier = Modif
 /**
  * [transcript] as the overlay and the history screen show it
  * (TranscriptRows): each entry, and a turn's tools folded into one row,
- * live while [running]. Surfaces are drawn by [host]; [agent] is the
- * followed hand-off's agent, live in its card wherever that shows.
+ * live while [running]. Surfaces are drawn by [host]. [agent] is the thread
+ * the chat was handed to: its hand-off's card gives way to the thread as
+ * [thread] says (ThreadView.kt), its rows going on with the transcript's.
  */
 fun androidx.compose.foundation.lazy.LazyListScope.transcriptItems(
     transcript: Transcript,
@@ -403,20 +395,41 @@ fun androidx.compose.foundation.lazy.LazyListScope.transcriptItems(
     now: (() -> Long)? = null,
     /** The rows already shown ([rememberSeenRows]): those not in it yet arrive animated (Entrances.kt). */
     seen: MutableSet<String>? = null,
+    thread: ThreadShown = ThreadShown.ROWS,
 ) {
     val rows = TranscriptRows.of(transcript.entries, running)
     // The speaker under each turn's last answer, once the turn is done.
     val spoken = transcript.spokenAnswers(running)
-    items(rows, key = { it.key }) { row ->
+    fun rowItems(part: List<TranscriptRows.Row>) = items(part, key = { it.key }) { row ->
         val fresh = remember(row.key) { seen?.add(row.key) == true }
         val arrives = Modifier.animateItem().entrance(fresh, entranceOf(row))
         when (row) {
             is TranscriptRows.One -> Column(arrives) {
-                TranscriptEntry(row.entry, host, agent, now)
+                TranscriptEntry(row.entry, host, now)
                 spoken[row.entry.id]?.let { AnswerSpeaker(row.entry.id, it) }
             }
             is TranscriptRows.Work -> WorkRow(row, arrives)
         }
+    }
+    // The hand-off's row: its card (one of its own) gives way to the thread;
+    // a turn whose model started it (its tools folded) has the thread after
+    // the rest of that turn (its answer), before the owner's next words.
+    val at = agent?.entryId?.let { id ->
+        rows.indexOfFirst { r -> r is TranscriptRows.One && r.entry.id == id || r is TranscriptRows.Work && r.lines.any { it.id == id } }
+    } ?: -1
+    if (agent == null || at < 0) {
+        rowItems(rows)
+        return
+    }
+    if (rows[at] is TranscriptRows.One) {
+        rowItems(rows.subList(0, at))
+        threadItems(agent, thread, now, seen)
+        rowItems(rows.subList(at + 1, rows.size))
+    } else {
+        val end = (at + 1 until rows.size).firstOrNull { val r = rows[it]; r is TranscriptRows.One && r.entry is Entry.User } ?: rows.size
+        rowItems(rows.subList(0, end))
+        threadItems(agent, thread, now, seen)
+        rowItems(rows.subList(end, rows.size))
     }
 }
 
@@ -438,14 +451,13 @@ private fun entranceOf(row: TranscriptRows.Row): Entrance = when (row) {
 
 /**
  * One entry of a transcript, as the overlay and the history screen show it,
- * its surface drawn by [host]; [agent] for the hand-off whose agent is
- * followed. A tool's hidden card shows only where the model put it.
+ * its surface drawn by [host]. A tool's hidden card shows only where the
+ * model put it.
  */
 @Composable
 fun TranscriptEntry(
     e: Entry,
     host: SurfaceHost,
-    agent: FollowedAgent?,
     now: (() -> Long)? = null,
 ) {
     when (e) {
@@ -462,12 +474,12 @@ fun TranscriptEntry(
                     modifier = Modifier.align(Alignment.CenterHorizontally),
                 )
             }
-            CompositionLocalProvider(LocalFollowedAgent provides agent, LocalNow provides now) {
+            CompositionLocalProvider(LocalNow provides now) {
                 A2uiSurface(host, e.surface.surfaceId)
             }
         }
         // Transcripts are migrated when read (Transcript.migrated); a stray old card still shows.
-        is Entry.Shown -> CompositionLocalProvider(LocalFollowedAgent provides agent, LocalNow provides now, LocalCardsAct provides false) {
+        is Entry.Shown -> CompositionLocalProvider(LocalNow provides now, LocalCardsAct provides false) {
             CardView(e.card) { _, _ -> }
         }
     }
@@ -505,7 +517,7 @@ fun AnswerSpeaker(key: String, text: String) {
  * least 42 dp from the start.
  */
 @Composable
-private fun UserLine(e: Entry.User) {
+internal fun UserLine(e: Entry.User) {
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().padding(start = 42.dp, top = 4.dp, bottom = 4.dp), horizontalAlignment = Alignment.End) {
         if (e.attachments.isNotEmpty()) {
@@ -529,7 +541,7 @@ private fun UserLine(e: Entry.User) {
 }
 
 @Composable
-private fun StepLine(e: Entry.Step) {
+internal fun StepLine(e: Entry.Step) {
     val colors = MaterialTheme.colorScheme
     val tint = if (e.failed) colors.error else colors.onSurfaceVariant
     Column(Modifier.fillMaxWidth().semantics { contentDescription = e.label }) {
@@ -624,6 +636,14 @@ private fun toolIcon(tool: String): ImageVector = when (tool) {
     Tools.CALENDAR -> Icons.Rounded.DateRange
     Tools.MEDIA -> Icons.Rounded.PlayArrow
     Tools.START_T3, Tools.LIST_T3, Tools.SEND_T3, Tools.T3_PROJECTS, Tools.T3_PROFILES -> Icons.Rounded.Build
-    else -> Icons.Rounded.Settings
+    // A T3 thread's steps (ThreadLines.entries), by T3's item type.
+    "command_execution" -> PrismIcons.Terminal
+    "file_change" -> Icons.Rounded.Edit
+    "t3", "plan", "todo_list" -> PrismIcons.Sparkle
+    else -> when {
+        tool.contains("search") -> Icons.Rounded.Search
+        tool.endsWith("tool_call") -> Icons.Rounded.Build
+        else -> Icons.Rounded.Settings
+    }
 }
 

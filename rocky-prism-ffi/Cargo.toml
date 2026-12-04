@@ -19,6 +19,8 @@ rocky-prism = { path = "../rocky-prism" }
 prism-worker = { path = "../worker", default-features = false }
 # The QR codes of the publications' links (`qr_modules`), which the apps draw.
 qrcode = { version = "0.14", default-features = false }
+# Decodes the approval answers a device signed (`claim`).
+data-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rocky-sdk.workspace = true
 rocky-tcp.workspace = true
@@ -29,8 +31,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 uniffi = "=0.29.4"
 
 [dev-dependencies]
+prism-worker = { path = "../worker", default-features = false, features = ["testing"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 axum = { version = "0.8", features = ["ws"] }
-data-encoding = "2"
 serde_json.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["time"] }

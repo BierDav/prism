@@ -1,3 +1,4 @@
+pub mod agent_status;
 pub mod alerts;
 pub mod assistant;
 pub mod automations;
@@ -21,6 +22,7 @@ pub mod subscriptions;
 pub mod types;
 pub mod weekly;
 
+pub use agent_status::*;
 pub use alerts::*;
 pub use assistant::*;
 pub use automations::*;

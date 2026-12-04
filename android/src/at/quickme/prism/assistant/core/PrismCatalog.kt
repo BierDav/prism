@@ -43,6 +43,12 @@ object PrismCatalog {
         OPTIONS,
         TABS,
         ICON,
+
+        /** A string or a number literal, or a binding (a Metric's value). */
+        DYN_SCALAR,
+
+        /** A Checklist's items: a list of {label, state}, or a binding. */
+        CHECKLIST,
     }
 
     data class Prop(val name: String, val kind: Kind, val required: Boolean = false, val values: List<String> = emptyList())
@@ -117,6 +123,28 @@ object PrismCatalog {
         )),
     )
 
+    /** How a checklist item stands (Checklist's items[].state). */
+    val CHECKLIST_STATES = listOf("pending", "active", "done", "failed", "skipped")
+
+    /** How a metric reads (Metric's tone). */
+    val METRIC_TONES = listOf("neutral", "good", "warning", "bad")
+
+    /**
+     * What a T3 thread's status shows (docs/prism-sdk.md, the worker's
+     * validate_surface): display only, none of them acts. Also the model's
+     * to use with show_ui.
+     */
+    val status: List<Spec> = listOf(
+        Spec("Progress", "How far along: value from 0 to 1, or none while unknown (it then moves on its own); a label.", listOf(
+            p("value", Kind.DYN_NUMBER), p("label", Kind.DYN_STRING),
+        )),
+        Spec("Metric", "One figure as a tile (\"Tests 412/415\"); several in a Row make tiles.", listOf(
+            p("label", Kind.DYN_STRING, true), p("value", Kind.DYN_SCALAR, true), p("unit", Kind.DYN_STRING), p("caption", Kind.DYN_STRING),
+            Prop("tone", Kind.ENUM, false, METRIC_TONES),
+        )),
+        Spec("Checklist", "Steps with where each stands; the active one spins.", listOf(p("title", Kind.DYN_STRING), p("items", Kind.CHECKLIST, true))),
+    )
+
     /** The assistant's cards as components: their properties are the cards' fields. */
     val cards: List<Spec> = listOf(
         card("Weather", "The weather card (get_weather).", WeatherCard.serializer()),
@@ -153,7 +181,7 @@ object PrismCatalog {
         listOf(p("call", Kind.STRING, true)),
     )
 
-    val all: Map<String, Spec> = (basic + cards + toolResult).associateBy { it.name }
+    val all: Map<String, Spec> = (basic + status + cards + toolResult).associateBy { it.name }
 
     /** The component that shows [card]. */
     fun specOf(card: Card): Spec = cards.first { it.card!!.descriptor.serialName == cardSerializer(card).descriptor.serialName }
@@ -179,7 +207,7 @@ object PrismCatalog {
     /** The catalog in a few lines, for the model (show_ui's description). */
     fun describe(): String = buildString {
         append("Basic: ")
-        append(basic.joinToString("; ") { s -> s.name + "(" + s.props.filter { it.name != "weight" && !it.name.startsWith("@") }.joinToString(", ") { pr -> describe(pr) } + ")" })
+        append((basic + status).joinToString("; ") { s -> s.name + "(" + s.props.filter { it.name != "weight" && !it.name.startsWith("@") }.joinToString(", ") { pr -> describe(pr) } + ")" })
         append(". Prism cards (properties are the card's fields): ")
         append(cards.joinToString("; ") { s -> s.name + "(" + s.props.filter { it.name != "weight" && !it.name.startsWith("@") }.joinToString(", ") { pr -> pr.name + if (pr.required) "*" else "" } + ")" })
         append(". ToolResult(call*): a tool's own card from this chat, by the name its result gave (\"c…\"); its buttons act on the phone (prefer it to a card component of your own for what a tool did).")
@@ -193,6 +221,7 @@ object PrismCatalog {
         Kind.ACTION -> ": {event:{name, context, userMessage}}"
         Kind.OPTIONS -> ": [{label, value}]"
         Kind.TABS -> ": [{title, child}]"
+        Kind.CHECKLIST -> ": [{label, state: ${CHECKLIST_STATES.joinToString("|")}}]"
         else -> ""
     }
 
@@ -242,6 +271,10 @@ object PrismCatalog {
             edges[id] = refs
             if (spec.card != null) cardError(s, c, spec)?.let { errors += "\"$id\" ($type): $it" }
             if (type == "Slider") range(c)?.let { errors += "\"$id\" (Slider): $it" }
+            if (type == "Progress") {
+                val v = (c["value"] as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toDoubleOrNull()
+                if (v != null && v !in 0.0..1.0) errors += "\"$id\" (Progress): value must be from 0 to 1"
+            }
         }
         cycle(edges)?.let { errors += "components refer to each other in a circle: ${it.joinToString(" → ")}" }
         return errors.distinct()
@@ -254,6 +287,27 @@ object PrismCatalog {
             Kind.DYN_STRING -> if (!(prim != null && !isNull(v)) && !binding(v, at, errors)) bad("a string or a binding {\"@path\": \"/…\"}")
             Kind.DYN_NUMBER -> if (!(prim != null && !prim.isString && prim.content.toDoubleOrNull() != null) && !binding(v, at, errors)) bad("a number or a binding")
             Kind.DYN_BOOLEAN -> if (!(prim != null && !prim.isString && (prim.content == "true" || prim.content == "false")) && !binding(v, at, errors)) bad("true, false or a binding")
+            Kind.DYN_SCALAR -> if (!(prim != null && !isNull(v) && (prim.isString || prim.content.toDoubleOrNull() != null)) && !binding(v, at, errors)) bad("a string, a number or a binding")
+            Kind.CHECKLIST -> when (v) {
+                is JsonArray -> v.forEachIndexed { i, item ->
+                    val o = item as? JsonObject
+                    if (o == null) {
+                        errors += "$at[$i] must be {\"label\": …, \"state\": \"done\"}"
+                        return@forEachIndexed
+                    }
+                    for (key in o.keys - setOf("label", "state")) errors += "$at[$i] has no \"$key\"; an item is {label, state}"
+                    val label = o["label"]
+                    if (label == null) errors += "$at[$i] needs a \"label\""
+                    else check(Prop("label", Kind.DYN_STRING), label, "$at[$i].label", ids, refs, errors)
+                    val state = o["state"]
+                    when {
+                        state == null -> errors += "$at[$i] needs a \"state\": ${CHECKLIST_STATES.joinToString(", ")}"
+                        binding(state, "$at[$i].state", errors) -> Unit
+                        else -> check(Prop("state", Kind.ENUM, values = CHECKLIST_STATES), state, "$at[$i].state", ids, refs, errors)
+                    }
+                }
+                else -> if (!binding(v, at, errors)) bad("a list of {label, state} or a binding")
+            }
             Kind.DYN_STRINGS -> if (!(v is JsonArray && v.all { it is JsonPrimitive && it.isString }) && !binding(v, at, errors)) bad("a list of strings or a binding")
             Kind.DYN_ANY -> if (v is JsonObject) binding(v, at, errors)
             Kind.STRING -> if (prim == null || !prim.isString) bad("a string")

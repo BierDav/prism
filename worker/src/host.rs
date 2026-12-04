@@ -2502,10 +2502,12 @@ pub async fn main() -> Result<(), Failure> {
     eprintln!(
         "prism-worker: host API on {:?} (admin routes on loopback only), {source}{}{}; {}; {}",
         settings.health_binds,
-        if state.event_key.is_none() {
-            "; no PRISM_EVENT_KEY(_FILE): machine-token routes answer 503"
-        } else {
-            ""
+        match (&state.event_key, &state.host_token) {
+            (None, None) => {
+                "; no PRISM_EVENT_KEY(_FILE) or PRISM_HOST_MACHINE_TOKEN(_FILE): machine-token routes answer 503"
+            }
+            (None, Some(_)) => "; machine-token routes take this host's own token only",
+            _ => "",
         },
         if settings
             .health_binds
