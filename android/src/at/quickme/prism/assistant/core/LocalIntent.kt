@@ -1,6 +1,6 @@
-// Typed intent/router contract, Jev (jev-1.14.0, Typesafe AI) request/response
-// models, routing threshold logic, weather day parsing, and structured
-// messaging JSON parsing. Pure JVM (tested in android/test/LocalIntentTest.kt).
+// Typed intent/router contract, System One (TypeSafe's decision API, served by
+// the cluster's decision proxy) request/response models, routing logic,
+// weather day parsing, and structured messaging JSON parsing. Pure JVM (tested in android/test/LocalIntentTest.kt).
 
 package at.quickme.prism.assistant.core
 
@@ -60,7 +60,7 @@ sealed class RouteDecision {
     data class Fallback(val reason: String, val needsAgent: Boolean = false) : RouteDecision()
 }
 
-/** A question sent to Jev (`jev-1.14.0`). */
+/** A System One question: `noul` (yes/no) or `choice` with described options. */
 sealed class JevQuestion {
     abstract val id: String
     abstract val question: String
@@ -73,7 +73,8 @@ sealed class JevQuestion {
     data class Choice(
         override val id: String,
         override val question: String,
-        val choices: List<String>,
+        /** Option name to its description, in order. */
+        val criteria: Map<String, String>,
     ) : JevQuestion()
 }
 
@@ -98,52 +99,96 @@ data class JevResponse(
 data class PlannedMessage(val roomId: String, val body: String)
 
 object JevProtocol {
-    const val MODEL = "jev-1.14.0"
-    const val NEEDS_AGENT_ID = "needs_agent"
-    const val NEEDS_AGENT_THRESHOLD = 0.3
+    /** TypeSafe serves it, and the decision proxy's local model answers any model name. */
+    const val MODEL = "jev-latest"
+    const val ROUTE_ID = "route"
+    const val ROUTE_MULTI = "multi"
+    const val ROUTE_AGENT = "agent"
+    const val ROUTE_OTHER = "other"
+
+    /** Below this the router's pick of one local action falls back instead. */
+    const val CHOICE_THRESHOLD = 0.5
+    /** A capability of a `multi` request runs locally above this. */
     const val CAPABILITY_THRESHOLD = 0.7
 
-    /** Call 1: minimal-token capability router questions (7 compact Nouls). */
+    /** The router's option name for [cap] (`call`, `smarthome`, ...). */
+    fun routeOption(cap: LocalCapability): String = cap.id.removePrefix("is_")
+
+    private val CAPABILITY_OPTIONS: Map<LocalCapability, String> = linkedMapOf(
+        LocalCapability.CALL to "Single action: place a phone call to someone",
+        LocalCapability.MESSAGE to "Single action: send a text, SMS, WhatsApp or chat message to someone",
+        LocalCapability.SMARTHOME to "Single action: control smart home devices in the house (lights, lamps, plugs, heating, blinds, TV, speakers; not the phone's own flashlight or volume)",
+        LocalCapability.WEATHER to "Single action: ask about the weather, temperature, rain, snow or forecast",
+        LocalCapability.OPEN_APP to "Single action: open or launch an app on the phone",
+        LocalCapability.DEVICE_SETTING to "Single action: change a phone setting (flashlight, do not disturb, volume up or down, mute or unmute)",
+    )
+
+    /**
+     * Call 1: one choice question, so the model weighs the options against
+     * each other in one pass. On the owner's labelled utterances this routed
+     * 115/115 with d3-mini; seven separate yes/no questions routed 64-90%.
+     */
     val ROUTER_QUESTIONS: List<JevQuestion> = listOf(
+        JevQuestion.Choice(
+            ROUTE_ID,
+            "How should the assistant handle the user's request?",
+            CAPABILITY_OPTIONS.mapKeys { (cap, _) -> routeOption(cap) } + linkedMapOf(
+                ROUTE_MULTI to "Two or more of these simple actions combined in one request (e.g. a light AND a call, or the weather AND a message)",
+                ROUTE_AGENT to "Needs a full T3 agent: coding, work in a Space or repository, or substantial multi-step work",
+                ROUTE_OTHER to "Anything else: questions, quick lookups (web, phone, mail, chat), reminders, timers, chit-chat, or nothing to do",
+            ),
+        ),
+    )
+
+    /** Call 1b, only for `multi`: which of the local actions the request asks for. */
+    val MULTI_QUESTIONS: List<JevQuestion> = listOf(
         JevQuestion.Bool(LocalCapability.CALL.id, "Does the user want to place a phone call?"),
         JevQuestion.Bool(LocalCapability.MESSAGE.id, "Does the user want to send a chat or text message?"),
-        JevQuestion.Bool(LocalCapability.SMARTHOME.id, "Does the user want to control smart home devices or lights?"),
+        JevQuestion.Bool(LocalCapability.SMARTHOME.id, "Does the user want to control smart home devices in the house, such as lights, plugs, heating, blinds or the TV (not the phone's own flashlight or volume)?"),
         JevQuestion.Bool(LocalCapability.WEATHER.id, "Is the user asking about the weather?"),
-        JevQuestion.Bool(LocalCapability.OPEN_APP.id, "Does the user want to open an app on the phone?"),
+        JevQuestion.Bool(LocalCapability.OPEN_APP.id, "Does the user want to open or launch an app on the phone?"),
         JevQuestion.Bool(LocalCapability.DEVICE_SETTING.id, "Does the user want to change a phone setting like flashlight, volume, or do not disturb?"),
-        JevQuestion.Bool(NEEDS_AGENT_ID, "Does this need a full T3 agent for coding, work in a Space or repository, or substantial multi-step work? Simple questions, quick read-only lookups (including web, phone, mail, or chat), and local actions do not."),
     )
 
     /** Call 2 (Smart Home): action, kind, whole-home, plus optional device/room choice. */
     fun smartHomeQuestions(candidates: List<String> = emptyList()): List<JevQuestion> = buildList {
-        add(JevQuestion.Choice("home_action", "What smart home action?", listOf("on", "off", "dim", "brighten", "other")))
-        add(JevQuestion.Choice("home_kind", "What kind of smart home device?", listOf("light", "plug", "switch", "thermostat", "speaker", "tv", "blinds", "all")))
+        add(JevQuestion.Choice("home_action", "What smart home action?", linkedMapOf(
+            "on" to "Turn on", "off" to "Turn off", "dim" to "Make dimmer", "brighten" to "Make brighter", "other" to "Anything else",
+        )))
+        add(JevQuestion.Choice("home_kind", "What kind of smart home device?", linkedMapOf(
+            "light" to "A light or lamp", "plug" to "A smart plug or socket", "switch" to "A wall switch",
+            "thermostat" to "Heating or a thermostat", "speaker" to "A speaker", "tv" to "A TV",
+            "blinds" to "Blinds or shutters", "all" to "Every kind of device",
+        )))
         add(JevQuestion.Bool("home_whole_home", "Does this apply to the whole home or all rooms?"))
         if (candidates.isNotEmpty()) {
-            add(JevQuestion.Choice("home_target", "Which device or room?", candidates))
+            add(JevQuestion.Choice("home_target", "Which device or room?", candidates.distinct().associateWith { it }))
         }
     }
 
     /** Call 2 (Device Setting): setting kind and on/off. */
     val DEVICE_SETTING_QUESTIONS: List<JevQuestion> = listOf(
-        JevQuestion.Choice("setting_kind", "Which phone setting?", listOf("flashlight", "dnd", "volume_up", "volume_down", "mute", "unmute")),
+        JevQuestion.Choice("setting_kind", "Which phone setting?", linkedMapOf(
+            "flashlight" to "The flashlight", "dnd" to "Do not disturb", "volume_up" to "Volume up",
+            "volume_down" to "Volume down", "mute" to "Mute the phone", "unmute" to "Unmute the phone",
+        )),
         JevQuestion.Bool("setting_on", "Should the setting be turned on?"),
     )
 
+    /** A System One request: `questions` maps each id to a `noul` or a `choice` with `criteria`. */
     fun encodeRequest(state: String, questions: List<JevQuestion>, model: String = MODEL): String =
         buildJsonObject {
             put("model", model)
             put("state", state)
-            put("questions", buildJsonArray {
+            put("questions", buildJsonObject {
                 for (q in questions) {
-                    add(buildJsonObject {
-                        put("id", q.id)
-                        put("question", q.question)
+                    put(q.id, buildJsonObject {
+                        put("instructions", q.question)
                         when (q) {
-                            is JevQuestion.Bool -> put("type", "boolean")
+                            is JevQuestion.Bool -> put("type", "noul")
                             is JevQuestion.Choice -> {
                                 put("type", "choice")
-                                put("choices", buildJsonArray { q.choices.forEach { add(JsonPrimitive(it)) } })
+                                put("criteria", buildJsonObject { q.criteria.forEach { (k, v) -> put(k, v) } })
                             }
                         }
                     })
@@ -152,7 +197,8 @@ object JevProtocol {
         }.toString()
 
     /**
-     * Decodes a Jev response body. Supports:
+     * Decodes a decision response body. Supports:
+     * - System One: `{"answers": {"is_call": {"noul": 0.9}, "route": {"choice": "call", "probabilities": {...}}}}`
      * - `{"answers": [{"id": "...", "probability": 0.9, "value": true, "choice": "..."}]}`
      * - `{"results": [...]}`
      * - `{"answers": {"is_call": {"probability": 0.9}}}` or `{"answers": {"is_call": 0.9}}`
@@ -194,7 +240,10 @@ object JevProtocol {
     }
 
     private fun parseAnswerObject(id: String, obj: JsonObject): JevAnswer {
-        val prob = (obj["probability"] as? JsonPrimitive)?.doubleOrNull
+        val chosen = (obj["choice"] as? JsonPrimitive)?.contentOrNull
+        val prob = (obj["noul"] as? JsonPrimitive)?.doubleOrNull
+            ?: chosen?.let { ((obj["probabilities"] as? JsonObject)?.get(it) as? JsonPrimitive)?.doubleOrNull }
+            ?: (obj["probability"] as? JsonPrimitive)?.doubleOrNull
             ?: (obj["prob"] as? JsonPrimitive)?.doubleOrNull
             ?: (obj["score"] as? JsonPrimitive)?.doubleOrNull
             ?: (obj["confidence"] as? JsonPrimitive)?.doubleOrNull
@@ -209,24 +258,34 @@ object JevProtocol {
     }
 
     /**
-     * Pure routing decision for Call 1:
-     * - If `needs_agent > 0.3` -> [RouteDecision.Fallback]
-     * - Else collect all local capabilities with probability `> 0.7`
-     * - If at least one matches -> [RouteDecision.Local]
-     * - Otherwise -> [RouteDecision.Fallback]
+     * Pure routing decision for Call 1 (the `route` choice):
+     * - one local action with probability `>= 0.5` -> [RouteDecision.Local]
+     * - `agent` -> [RouteDecision.Fallback] with `needsAgent` (a T3 thread)
+     * - `other`, an unsure pick or no answer -> [RouteDecision.Fallback]
+     * - `multi` -> `null`: ask [MULTI_QUESTIONS] and decide with [routeMulti]
      */
-    fun route(response: JevResponse): RouteDecision {
-        val needsAgent = response.probability(NEEDS_AGENT_ID) ?: 0.0
-        if (needsAgent > NEEDS_AGENT_THRESHOLD) {
-            return RouteDecision.Fallback("needs_agent=$needsAgent", needsAgent = true)
+    fun route(response: JevResponse): RouteDecision? {
+        val choice = response.choice(ROUTE_ID) ?: return RouteDecision.Fallback("no_route_answer")
+        val p = response.probability(ROUTE_ID) ?: 0.0
+        return when (choice) {
+            ROUTE_MULTI -> null
+            ROUTE_AGENT -> RouteDecision.Fallback("route=agent", needsAgent = true)
+            ROUTE_OTHER -> RouteDecision.Fallback("route=other")
+            else -> {
+                val cap = LocalCapability.entries.firstOrNull { routeOption(it) == choice }
+                    ?: return RouteDecision.Fallback("unknown_route=$choice")
+                if (p < CHOICE_THRESHOLD) RouteDecision.Fallback("low_confidence:$choice=$p")
+                else RouteDecision.Local(listOf(cap))
+            }
         }
+    }
+
+    /** Call 1b for `multi`: every local capability with probability `> 0.7`. */
+    fun routeMulti(response: JevResponse): RouteDecision {
         val matched = LocalCapability.entries.filter { cap ->
             (response.probability(cap.id) ?: 0.0) > CAPABILITY_THRESHOLD
         }
-        if (matched.isEmpty()) {
-            return RouteDecision.Fallback("no_capability_above_threshold")
-        }
-        return RouteDecision.Local(matched)
+        return if (matched.isEmpty()) RouteDecision.Fallback("multi_no_capability") else RouteDecision.Local(matched)
     }
 
     /** Parses the requested weather horizon locally without an LLM call. */
