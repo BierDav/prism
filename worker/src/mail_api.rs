@@ -534,22 +534,18 @@ async fn consume_approved_mail(
     let signed_decision = signed_view.decision.clone();
     signed_view.decision = stored_view.decision.clone();
     let expected_suffix = format!(".{payload_hash}");
-    if signed_view.id != approval_id
-        || signed_decision != "accept"
-        || !signed_view.id.ends_with(&expected_suffix)
-        || signed_view != stored_view
-    {
-        return Err(error(
-            StatusCode::FORBIDDEN,
-            "Signed approval message does not match this email approval or payload.",
-            "forbidden",
-        ));
-    }
-    if row.request_id != payload_hash {
+    if row.request_id != payload_hash || !signed_view.id.ends_with(&expected_suffix) {
         return Err(error(
             StatusCode::CONFLICT,
             "The email payload changed after approval; request a new approval.",
             "payload_mismatch",
+        ));
+    }
+    if signed_view.id != approval_id || signed_decision != "accept" || signed_view != stored_view {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "Signed approval message does not match this email approval.",
+            "forbidden",
         ));
     }
     let claimed = client
@@ -860,7 +856,7 @@ pub(crate) async fn send_mail(
             };
             let url = format!("{}/v1/mail/send", cluster_url.trim_end_matches('/'));
             let http = reqwest::Client::builder()
-                .timeout(REQUEST_TIMEOUT)
+                .timeout(REQUEST_TIMEOUT + Duration::from_secs(15))
                 .build()
                 .unwrap_or_default();
             return match http
@@ -881,12 +877,29 @@ pub(crate) async fn send_mail(
                     )
                         .into_response()
                 }
+                Err(e) if e.is_timeout() => error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "Timed out waiting for cluster leader to send email; delivery outcome is uncertain (do not blindly retry without checking Sent).",
+                    "outcome_uncertain",
+                ),
                 Err(e) => error(
                     StatusCode::BAD_GATEWAY,
                     format!("Could not forward approved email send to cluster leader: {e}"),
                     "unavailable",
                 ),
             };
+        }
+        // Only the cluster leader may claim and send an approved email so two
+        // pods behind ingress cannot both pass a local compare-and-set.
+        if let Ok(Some(mark)) = state.client.leader_mark().await
+            && !mark.worker.is_empty()
+            && mark.worker != state.node
+        {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Approved email sends must run on the cluster leader; retry shortly.",
+                "not_leader",
+            );
         }
         if let Err(resp) = consume_approved_mail(
             &state.client,
@@ -1285,12 +1298,12 @@ mod tests {
         .await
         .expect("real phone approval answer must succeed");
 
-        // Payload mismatch is rejected before consuming.
+        // Payload mismatch is rejected with 409 before consuming.
         let wrong_hash = mail_payload_hash("me@example.com", &sample_req("Tampered subject"));
         let err = consume_approved_mail(&client, &cfg, &approval_id, "dev-host", &wrong_hash, now + 2)
             .await
             .unwrap_err();
-        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        assert_eq!(err.status(), StatusCode::CONFLICT);
 
         // Two concurrent consumers: exactly one succeeds, the other gets 409.
         let (r1, r2) = tokio::join!(
@@ -1355,13 +1368,32 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        // `approval_answer_host` strips `MAIL_APPROVAL_PREFIX` from `row.machine`.
-        assert!(
-            client
-                .approval_answer_host("mail:keep-open", now)
-                .await
-                .unwrap()
-                .is_none()
+        // `approval_answer_host` strips `MAIL_APPROVAL_PREFIX` from `row.machine`
+        // and routes to the registered live dev host.
+        let contact = format!(
+            "rocky://peer/{}",
+            data_encoding::BASE64URL_NOPAD.encode(
+                br#"{"node":"0000000000000000000000000000000000000000000000000000000000000001"}"#
+            )
         );
+        let entry = rocky_prism::HostEntry {
+            machine: "dev-host".into(),
+            node: "0000000000000000000000000000000000000000000000000000000000000001".into(),
+            contact,
+            aliases: vec![],
+            health: "http://127.0.0.1:7412/health".into(),
+            dns_name: String::new(),
+            registered_at: now,
+            runs_requests: true,
+        };
+        client.register_host(&entry, now).await.unwrap();
+        client.note_host_probe("dev-host", rocky_prism::Probe::Answered, now);
+        client.note_host_scans("dev-host", &[rocky_prism::SCAN_APPROVALS.into()]);
+        let routed = client
+            .approval_answer_host("mail:keep-open", now)
+            .await
+            .unwrap()
+            .expect("mail approval should route to live dev-host");
+        assert_eq!(routed.machine, "dev-host");
     }
 }

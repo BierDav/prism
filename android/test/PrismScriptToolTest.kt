@@ -156,4 +156,16 @@ class PrismScriptToolTest {
         }
         assertEquals(0, calls, "no delegate should run when batch is refused up front")
     }
+
+    @Test
+    fun prismRunClassifiesEveryAliasedDelegate() {
+        for ((toolName, sdkName) in PrismSdkAliases.toolToSdk) {
+            val expectedProducer = toolName !in at.quickme.prism.assistant.PRISM_RUN_TEXT_ONLY_TOOLS
+            assertEquals(expectedProducer, at.quickme.prism.assistant.isPrismRunProducer(sdkName), "classification mismatch for $sdkName")
+            assertEquals(expectedProducer, at.quickme.prism.assistant.isPrismRunProducer(toolName), "classification mismatch for $toolName")
+        }
+        assertFalse(at.quickme.prism.assistant.isPrismRunProducer("mail.search"))
+        assertTrue(at.quickme.prism.assistant.isPrismRunProducer("matrix.send"))
+        assertTrue(at.quickme.prism.assistant.isPrismRunProducer("phone.call"))
+    }
 }

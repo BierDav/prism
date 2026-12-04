@@ -924,15 +924,35 @@ internal class AssistantMemory(context: Context) {
     }
 }
 
-/** Tools known to produce a transcript card, image, or UI change. */
-private val PRISM_RUN_CARD_PRODUCERS = setOf(
-    Tools.MATRIX_SEND,
-    Tools.WEATHER,
-    Tools.START_T3,
-    Tools.CREATE_SUBSCRIPTION,
-    Tools.DELETE_SUBSCRIPTION,
-    Tools.SHOW_UI,
+/**
+ * Allowlist of `prism_run` delegates that only return text (never a transcript
+ * card, image, or UI change). Every other delegate is conservatively treated as
+ * a card/image/UI producer so batches with >1 producer are refused up front
+ * before any side effect runs.
+ */
+internal val PRISM_RUN_TEXT_ONLY_TOOLS = setOf(
+    Tools.MAIL_ACCOUNTS,
+    Tools.MAIL_LIST,
+    Tools.MAIL_READ,
+    Tools.CALL_HISTORY,
+    Tools.LIST_SUBSCRIPTIONS,
+    Tools.TEST_SUBSCRIPTION,
+    Tools.T3_PROJECTS,
+    Tools.T3_PROFILES,
+    Tools.WEB_SEARCH,
+    Tools.WEB_FETCH,
+    Tools.WAIT_FOR,
+    Tools.LIST_WAITS,
+    Tools.CANCEL_WAIT,
+    Tools.MOODLE_UPCOMING,
+    Tools.MOODLE_COURSES,
+    Tools.MOODLE_COURSE_CONTENTS,
+    Tools.MOODLE_GRADES,
+    Tools.MOODLE_CALL,
 )
+
+internal fun isPrismRunProducer(callName: String): Boolean =
+    PrismSdkAliases.resolveToolName(callName) !in PRISM_RUN_TEXT_ONLY_TOOLS
 
 internal fun buildPrismRunTool(delegates: List<AssistantTool>): AssistantTool {
     val byName = delegates.associateBy { it.name }
@@ -948,12 +968,10 @@ internal fun buildPrismRunTool(delegates: List<AssistantTool>): AssistantTool {
     ) {
         override suspend fun run(args: Args): ToolOutput {
             val steps = PrismScriptRunner.parse(args.string("calls"))
-            val cardSteps = steps.count { step ->
-                PrismSdkAliases.resolveToolName(step.call) in PRISM_RUN_CARD_PRODUCERS
-            }
-            if (cardSteps > 1) {
+            val producerSteps = steps.count { step -> isPrismRunProducer(step.call) }
+            if (producerSteps > 1) {
                 throw at.quickme.prism.assistant.core.ToolArgumentException(
-                    "prism_run: at most one step per batch may produce a card, image, or UI change (found $cardSteps); split them into separate calls"
+                    "prism_run: at most one step per batch may produce a card, image, or UI change (found $producerSteps); split them into separate calls"
                 )
             }
             var card: at.quickme.prism.assistant.core.Card? = null

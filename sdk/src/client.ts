@@ -699,11 +699,30 @@ export class MailApi {
       }
       const state = status.approval?.state;
       if (state === "approved") {
-        const final = await this.#client.call<{ sent: SentMail }>("POST", "/v1/mail/send", {
-          ...payload,
-          approvalId,
-        });
-        return final.sent;
+        // The owner's answer may land on the dev host's replica slightly before
+        // it replicates to the leader pod. Retry transient replication-lag and
+        // non-leader responses until the deadline instead of failing and
+        // forcing a duplicate approval.
+        for (;;) {
+          try {
+            const final = await this.#client.call<{ sent: SentMail }>("POST", "/v1/mail/send", {
+              ...payload,
+              approvalId,
+            });
+            return final.sent;
+          } catch (err) {
+            const retryable =
+              err instanceof PrismError &&
+              ((err.status === 403 && err.code === "approval_required") ||
+                err.status === 404 ||
+                err.status === 503);
+            if (retryable && Date.now() + interval <= deadline) {
+              await new Promise((resolve) => setTimeout(resolve, interval));
+              continue;
+            }
+            throw err;
+          }
+        }
       }
       if (state === "declined") {
         throw new PrismError("The owner declined sending this email.", "approval_denied", 403);

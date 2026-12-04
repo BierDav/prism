@@ -89,11 +89,11 @@ pub const HOST_SETTING_PREFIX: &str = "prism.host.";
 /// The `settings` key prefix of the leader's marks for hosts that have been
 /// down a while ([`PrismClient::mark_host_down`]).
 pub const HOST_DOWN_PREFIX: &str = "prism.down.";
+/// Prefix for mail approval IDs and machine keys in Rocky's `approvals` table.
+pub const MAIL_APPROVAL_PREFIX: &str = "mail:";
 /// The `settings` key prefix of hosts the leader forgot whose Rocky identity
 /// still waits to be demoted by the root holder
 /// ([`PrismClient::retire_host`]): the value is the node key, hex.
-/// Prefix for mail approval IDs and machine keys in Rocky's `approvals` table.
-pub const MAIL_APPROVAL_PREFIX: &str = "mail:";
 pub const HOST_RETIRED_PREFIX: &str = "prism.retired.";
 /// How often the workers and the hosts probe each registered host's
 /// `/health`.
