@@ -362,6 +362,13 @@ pub fn api_routes(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(crate::telemetry::MAX_BODY + 1)),
         )
         .route(
+            "/v1/agents/{id}/attachments",
+            Permission::DeviceUpload,
+            post(crate::agent_attachments::upload).layer(DefaultBodyLimit::max(
+                crate::agent_attachments::MAX_BYTES + 1,
+            )),
+        )
+        .route(
             "/v1/telemetry/assistant-routes",
             Permission::TelemetryWrite,
             post(crate::assistant_routes::post_routes)

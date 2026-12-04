@@ -17,8 +17,6 @@ rocky-prism = { path = "../rocky-prism" }
 # The leader's request handling, which a device runs with its own T3
 # sessions while it can't reach the workers (worker/src/direct.rs).
 prism-worker = { path = "../worker", default-features = false }
-# A follow-up's pictures, checked before they are queued (`message_attachments`).
-data-encoding = "2"
 # The QR codes of the publications' links (`qr_modules`), which the apps draw.
 qrcode = { version = "0.14", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
@@ -32,6 +30,7 @@ uniffi = "=0.29.4"
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
+data-encoding = "2"
 serde_json.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["time"] }

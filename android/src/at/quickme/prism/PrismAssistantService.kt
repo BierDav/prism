@@ -95,7 +95,7 @@ class PrismAssistantSessionService : VoiceInteractionSessionService() {
 
 internal class PrismAssistantSession(private val context: Context) : VoiceInteractionSession(context) {
     companion object {
-        var current: PrismAssistantSession? = null
+        @Volatile var current: PrismAssistantSession? = null
             private set
     }
 
@@ -120,9 +120,10 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     /**
      * The window under the overlay is secure (FLAG_SECURE: Android blocks its
      * assist structure): the assistant neither captures nor describes the
-     * screen while this overlay shows (assistant/ScreenPrivacy.kt).
+     * screen while this overlay shows (assistant/ScreenPrivacy.kt). Null
+     * until Android sends the focused window's assist data.
      */
-    @Volatile var secure = false
+    @Volatile var secure: Boolean? = null
         private set
 
     private fun locked() = context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
@@ -133,7 +134,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         screenshot = null
         screenshotAt = 0L
         under = null
-        secure = false
+        secure = null
     }
 
     override fun onHandleAssist(state: AssistState) {
@@ -143,10 +144,11 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         val structure = state.assistStructure ?: return
         val pkg = structure.activityComponent?.packageName ?: return
         if (pkg == context.packageName) return
-        if ((0 until structure.windowNodeCount).any { w ->
+        if (structure.windowNodeCount == 0 || (0 until structure.windowNodeCount).any { w ->
                 structure.getWindowNodeAt(w).rootViewNode?.isAssistBlocked != false
             }) {
             secure = true
+            under = null
             screenshot = null
             screenshotAt = 0L
             return
@@ -157,6 +159,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
             context.packageManager.getApplicationLabel(context.packageManager.getApplicationInfo(pkg, 0)).toString()
         }.getOrDefault(pkg)
         under = ScreenContext.read(app, pkg, state.assistContent?.webUri?.toString(), nodes)
+        secure = false
     }
 
     /** The structure's views, depth first, at most 3000 (an app's whole screen is far fewer). */
@@ -172,7 +175,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
-        if (screenshot != null && (secure || locked())) return
+        if (screenshot != null && (secure == true || locked())) return
         this.screenshot = screenshot
         screenshotAt = if (screenshot != null) android.os.SystemClock.elapsedRealtime() else 0L
     }
@@ -240,7 +243,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         screenshot = null
         screenshotAt = 0L
         under = null
-        secure = false
+        secure = null
         if (current === this) current = null
         val activity = overlay
         overlay = null

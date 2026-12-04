@@ -9,8 +9,8 @@ use crate::magic::{AUTO_CHOICE, host_project, pick_machine, pick_project};
 use crate::push::Pusher;
 use crate::t3::{Launch, LaunchError, Secrets, T3Hub};
 use rocky_prism::{
-    AGENT_STOP, AgentActivityRow, AgentRow, LaunchRecord, LaunchState, MachineRow, Notification,
-    PrismClient, ProjectRow, RequestTable, sha256_hex, truncate,
+    AGENT_MESSAGE, AGENT_STOP, AgentActivityRow, AgentRow, LaunchRecord, LaunchState, MachineRow,
+    Notification, PrismClient, ProjectRow, RequestTable, sha256_hex, truncate,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -623,7 +623,18 @@ pub async fn process_agent_message(
     client
         .finish_agent_message(&req.request_id, worker, now, &err_msg)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if req.kind == AGENT_MESSAGE
+        && let Err(err) = client
+            .forget_agent_message_attachments(&req.request_id)
+            .await
+    {
+        eprintln!(
+            "prism-worker: clearing picture references for {}: {err}",
+            req.request_id
+        );
+    }
+    Ok(())
 }
 
 async fn send_one_message(
@@ -651,32 +662,51 @@ async fn send_one_message(
         sha256_hex(&format!("{}:{}", req.requested_by, req.request_id))
     );
     let (source, via) = t3.thread_route(&agent.host, &agent.client, &agent.environment_id);
-    // Pictures go as T3 attachments. T3 takes an upload on the machine the
-    // worker calls, so a thread reached through another T3's link, or a
-    // failed upload, gets the text alone, with a note that they are missing.
+    // Pictures were staged on the thread's T3 ahead of the message
+    // (`agent_attachments.rs`); only their references are in `settings`. A
+    // thread behind another T3's link, or T3 refusing the references (gone
+    // stale, say), gets the text alone with a note that they are missing.
+    let attachments = client
+        .agent_message_attachments(&req.request_id)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut note = "";
-    if !req.attachments.is_empty() {
+    if !attachments.is_empty() {
         if via.is_empty() {
-            match upload_attachments(t3, source, &req.attachments).await {
-                Ok(uploaded) => {
-                    // Sent once, as T3 takes no retry key for it: a failure
-                    // here fails the follow-up rather than send its text twice.
-                    t3.call(
-                        source,
-                        "",
-                        "t3_thread_send_attachments",
-                        json!({"threadId": agent.thread_id, "message": text, "attachments": uploaded}),
-                    )
-                    .await
-                    .map_err(|_| "T3 could not send this to the agent. Try again later.".to_string())?;
-                    return finish_message(client, agent, now).await;
-                }
-                Err(err) => {
+            let refs: Vec<Value> = attachments
+                .iter()
+                .map(|a| {
+                    json!({
+                        "type": "image",
+                        "id": a.id,
+                        "name": a.name,
+                        "mimeType": a.mime_type,
+                        "sizeBytes": a.size_bytes,
+                    })
+                })
+                .collect();
+            match t3
+                .call(
+                    source,
+                    "",
+                    "t3_thread_send_attachments",
+                    json!({"threadId": agent.thread_id, "message": text, "attachments": refs}),
+                )
+                .await
+            {
+                Ok(_) => return finish_message(client, agent, now).await,
+                // T3 answered and refused: nothing was sent.
+                Err(err @ crate::t3::T3Error::Tool { .. }) => {
                     eprintln!(
-                        "prism-worker: uploading pictures for agent {} to T3 failed: {err}",
+                        "prism-worker: T3 refused the pictures for agent {}: {err}",
                         agent.thread_id
                     );
                     note = ATTACHMENTS_MISSING;
+                }
+                // Whether it arrived is unknown, and T3 takes no retry key
+                // for it: the follow-up fails rather than its text go twice.
+                Err(_) => {
+                    return Err("T3 could not send this to the agent. Try again later.".into());
                 }
             }
         } else {
@@ -702,52 +732,6 @@ async fn send_one_message(
 /// Appended to a follow-up whose pictures could not be attached.
 const ATTACHMENTS_MISSING: &str =
     "\n\n(The owner's phone sent pictures with this message, but they could not be attached.)";
-
-/// Uploads each picture of a follow-up to `machine`'s T3, for
-/// `t3_thread_send_attachments`.
-async fn upload_attachments(
-    t3: &T3Hub,
-    machine: &str,
-    attachments: &[rocky_prism::MessageAttachment],
-) -> Result<Vec<Value>, String> {
-    let mut sent = Vec::new();
-    for a in attachments {
-        let bytes = data_encoding::BASE64
-            .decode(a.data.as_bytes())
-            .map_err(|e| e.to_string())?;
-        let upload = t3
-            .call(
-                machine,
-                "",
-                "t3_attachment_prepare_upload",
-                json!({"upload": {
-                    "type": "image",
-                    "name": a.name,
-                    "mimeType": a.mime_type,
-                    "sizeBytes": bytes.len(),
-                }}),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        let id = upload["attachmentId"].as_str().unwrap_or_default();
-        let path = upload["relativeUrl"].as_str().unwrap_or_default();
-        if id.is_empty() || path.is_empty() {
-            return Err("T3 handed out no upload".into());
-        }
-        let size = bytes.len();
-        t3.upload(machine, path, bytes, &a.mime_type)
-            .await
-            .map_err(|e| e.to_string())?;
-        sent.push(json!({
-            "type": "image",
-            "id": id,
-            "name": a.name,
-            "mimeType": a.mime_type,
-            "sizeBytes": size,
-        }));
-    }
-    Ok(sent)
-}
 
 /// The agent got a follow-up: it is active and checked at once.
 async fn finish_message(client: &PrismClient, mut agent: AgentRow, now: i64) -> Result<(), String> {
@@ -2230,15 +2214,15 @@ mod tests {
         assert!(launch.get("modelSelection").is_none(), "{launch}");
     }
 
-    /// A follow-up's pictures (the phone's screen as the owner sent it) go
-    /// to T3 as real attachments, in one message with the text. An upload T3
-    /// refuses, or a thread reached through another T3's link, sends the
-    /// text alone, saying the pictures are missing.
+    /// A follow-up's pictures, staged on the thread's T3 ahead of it, go
+    /// with its text as one T3 message (`t3_thread_send_attachments`), and
+    /// their references leave `settings`. T3 refusing them, or a thread
+    /// behind another T3's link, sends the text alone, saying they are
+    /// missing.
     #[tokio::test]
     async fn a_follow_up_sends_its_pictures_as_t3_attachments() {
         use crate::testutil::{FakeT3, serve};
         use rocky_prism::MessageAttachment;
-        use std::sync::atomic::Ordering::SeqCst;
         let dir = tempfile::tempdir().unwrap();
         let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
             .await
@@ -2271,9 +2255,10 @@ mod tests {
                 .unwrap();
         }
         let shot = MessageAttachment {
+            id: "pending-7".into(),
             name: "screen.jpg".into(),
             mime_type: "image/jpeg".into(),
-            data: data_encoding::BASE64.encode(b"jpeg bytes"),
+            size_bytes: 10,
         };
         let send = |request: &'static str, thread: &'static str| {
             let (client, shot) = (&client, shot.clone());
@@ -2292,14 +2277,31 @@ mod tests {
             }
         };
         send("m1", "t-direct").await;
+        assert_eq!(
+            client.agent_message_attachments("m1").await.unwrap(),
+            vec![shot.clone()]
+        );
+        client
+            .request_agent_message_with(
+                "m1",
+                "t-direct",
+                "what is this?",
+                &[MessageAttachment {
+                    id: "retry".into(),
+                    ..shot.clone()
+                }],
+                "david-pixel",
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            client.agent_message_attachments("m1").await.unwrap(),
+            vec![shot.clone()]
+        );
         run_agent_messages(&client, &hub, "w0", now, 300)
             .await
             .unwrap();
-        let uploads = t3.uploads.lock().unwrap().clone();
-        assert_eq!(uploads.len(), 1);
-        assert_eq!(uploads[0].0, "pending-1");
-        assert_eq!(uploads[0].1, "image/jpeg");
-        assert_eq!(uploads[0].2, b"jpeg bytes");
         let sends = std::mem::take(&mut *t3.sends.lock().unwrap());
         assert_eq!(sends.len(), 1, "{sends:?}");
         assert_eq!(sends[0].0, "t3_thread_send_attachments");
@@ -2307,14 +2309,35 @@ mod tests {
         assert_eq!(sends[0].1["message"], "what is this?");
         assert_eq!(
             sends[0].1["attachments"],
-            json!([{"type": "image", "id": "pending-1", "name": "screen.jpg",
+            json!([{"type": "image", "id": "pending-7", "name": "screen.jpg",
                     "mimeType": "image/jpeg", "sizeBytes": 10}])
         );
+        assert!(
+            client
+                .agent_message_attachments("m1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        send("m1", "t-direct").await;
+        assert!(
+            client
+                .agent_message_attachments("m1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
-        // T3 refuses the upload: the text goes, the pictures are said missing.
-        t3.upload_status.store(500, SeqCst);
+        // T3 refuses the references: the text goes, the pictures are said missing.
+        t3.failing_tools.lock().unwrap().insert(
+            "t3_thread_send_attachments".into(),
+            (
+                "attachment_not_found".into(),
+                "Attachment not found.".into(),
+            ),
+        );
         send("m2", "t-direct").await;
-        // Linked through another T3: no upload is tried.
+        // Linked through another T3: the references aren't offered to it.
         send("m3", "t-linked").await;
         run_agent_messages(&client, &hub, "w0", now, 300)
             .await
@@ -2333,7 +2356,6 @@ mod tests {
             .collect();
         assert_eq!(linked.len(), 1);
         assert_eq!(linked[0].1["environmentId"], "env-other");
-        assert_eq!(t3.uploads.lock().unwrap().len(), 1);
         for id in ["m1", "m2", "m3"] {
             let outcome = client
                 .request_outcome(rocky_prism::RequestTable::AgentMessages, id)
@@ -2341,6 +2363,14 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(outcome.error, "", "{id}");
+            assert!(
+                client
+                    .agent_message_attachments(id)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "{id}"
+            );
         }
     }
 

@@ -128,19 +128,21 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
         sendToAgent(id, text, requestId, emptyList())
 
     /**
-     * A follow-up with [images] (at most 4 JPEG, PNG, WebP or GIF pictures of
-     * at most 1 MB each), which the thread gets as T3 attachments.
+     * A follow-up with [attachments]: at most 4 images the workers already
+     * staged on the thread's T3 (`POST /v1/agents/{id}/attachments`), which
+     * the thread gets with the text as T3 attachments.
      */
     @Throws(Exception::class)
-    suspend fun sendToAgent(id: String, text: String, requestId: String, images: List<AgentImage>): Agent {
+    suspend fun sendToAgent(id: String, text: String, requestId: String, attachments: List<AgentAttachment>): Agent {
         val body = buildJsonObject {
             put("text", text.trim())
             put("requestId", requestId)
-            if (images.isNotEmpty()) put("attachments", JsonArray(images.map { image ->
+            if (attachments.isNotEmpty()) put("attachments", JsonArray(attachments.map { a ->
                 buildJsonObject {
-                    put("name", image.name)
-                    put("mimeType", image.mimeType)
-                    put("data", Base64.encode(image.bytes))
+                    put("id", a.id)
+                    put("name", a.name)
+                    put("mimeType", a.mimeType)
+                    put("sizeBytes", a.sizeBytes)
                 }
             }))
         }
@@ -658,8 +660,9 @@ private class PublicationList(val publications: List<Publication> = emptyList())
 @Serializable
 private class AgentAnswer(val agent: Agent)
 
-/** A picture sent with a follow-up to an agent ([PrismClient.sendToAgent]). */
-class AgentImage(val name: String, val mimeType: String, val bytes: ByteArray)
+/** An image staged on an agent's T3 for a follow-up ([PrismClient.sendToAgent]): T3's attachment ID. */
+@Serializable
+data class AgentAttachment(val id: String, val name: String, val mimeType: String, val sizeBytes: Long)
 
 @Serializable
 private class QuestionList(val questions: List<Question> = emptyList())

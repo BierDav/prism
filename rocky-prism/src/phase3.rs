@@ -185,19 +185,26 @@ pub struct AgentMessageRow {
     pub claimed_at: Option<i64>,
     pub done_at: Option<i64>,
     pub error: String,
-    /// The images sent with the message (the phone's screen when the owner
-    /// sent it, pictures they attached).
-    pub attachments: Vec<MessageAttachment>,
 }
 
-/// An image sent with a follow-up (`agent_messages.attachments`).
+/// An image a follow-up sends with its text: uploaded to the thread's T3
+/// ahead of the message (the workers' `POST /v1/agents/{id}/attachments`),
+/// so only this reference is kept, in the `settings` row
+/// [`message_attachments_key`], never the image.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageAttachment {
+    /// T3's attachment ID (`t3_attachment_prepare_upload`).
+    pub id: String,
     pub name: String,
     #[serde(rename = "mimeType")]
     pub mime_type: String,
-    /// The file, base64.
-    pub data: String,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: u64,
+}
+
+/// The `settings` key of follow-up `request_id`'s attachments.
+pub fn message_attachments_key(request_id: &str) -> String {
+    format!("agent.message.attachments.{request_id}")
 }
 
 /// An `agent_messages` row that sends its text to the agent.
@@ -1457,7 +1464,9 @@ impl PrismClient {
             .await
     }
 
-    /// A follow-up with images ([`MessageAttachment`]).
+    /// A follow-up with images already uploaded to the thread's T3: their
+    /// references go into `settings` ([`message_attachments_key`]) in the
+    /// same transaction as the message row.
     pub async fn request_agent_message_with(
         &self,
         request_id: &str,
@@ -1477,6 +1486,28 @@ impl PrismClient {
             now,
         )
         .await
+    }
+
+    /// The images follow-up `request_id` sends ([`Self::request_agent_message_with`]).
+    pub async fn agent_message_attachments(
+        &self,
+        request_id: &str,
+    ) -> Result<Vec<MessageAttachment>, PrismError> {
+        Ok(self
+            .get_setting(&message_attachments_key(request_id))
+            .await?
+            .and_then(|refs| serde_json::from_str(&refs).ok())
+            .unwrap_or_default())
+    }
+
+    /// Drops follow-up `request_id`'s image references once it was sent.
+    pub async fn forget_agent_message_attachments(
+        &self,
+        request_id: &str,
+    ) -> Result<(), PrismError> {
+        self.delete_setting(&message_attachments_key(request_id))
+            .await
+            .map(drop)
     }
 
     /// Asks the leader to stop the agent's run (Go's `StopAgent`).
@@ -1511,29 +1542,47 @@ impl PrismClient {
             return Ok(());
         }
         let (claimed_by, claimed_at) = crate::hosts::claim_columns(claim, now);
-        let attachments = if attachments.is_empty() {
-            String::new()
+        let args = params![
+            request_id,
+            agent_id,
+            kind,
+            text,
+            requested_by,
+            now,
+            claimed_by,
+            claimed_at,
+            SqlValue::Null,
+        ];
+        let refs = if attachments.is_empty() {
+            None
         } else {
-            serde_json::to_string(attachments).map_err(|e| PrismError::Storage(e.to_string()))?
+            let value = serde_json::to_string(attachments)
+                .map_err(|e| PrismError::Storage(e.to_string()))?;
+            Some((message_attachments_key(request_id), value))
         };
-        self.insert_one(
-            "agent_messages",
-            "INSERT INTO agent_messages (id, request_id, agent_id, kind, text, attachments, requested_by, requested_at, claimed_by, claimed_at, done_at, error)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
-            params![
-                request_id,
-                agent_id,
-                kind,
-                text,
-                attachments,
-                requested_by,
-                now,
-                claimed_by,
-                claimed_at,
-                SqlValue::Null,
-            ],
-        )
+        self.db
+            .write(async move |tx| {
+                if let Some((key, value)) = refs {
+                    let id = tx.next_id("settings").await?;
+                    tx.execute(
+                        "INSERT INTO settings (id, key, value, updated_at) VALUES (?, ?, ?, ?)",
+                        params![id, key, value, now],
+                    )
+                    .await?;
+                }
+                let id = tx.next_id("agent_messages").await?;
+                let mut args = args;
+                args.insert(0, id.into());
+                tx.execute(
+                    "INSERT INTO agent_messages (id, request_id, agent_id, kind, text, requested_by, requested_at, claimed_by, claimed_at, done_at, error)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
+                    args,
+                )
+                .await
+            })
         .await
+        .map(drop)
+        .map_err(storage_err)
     }
 
     pub async fn claimable_agent_messages(
@@ -1577,7 +1626,7 @@ impl PrismClient {
             .db
             .query(
                 &format!(
-                    "SELECT request_id, agent_id, kind, text, attachments, requested_by, requested_at, claimed_by, claimed_at, done_at, error
+                    "SELECT request_id, agent_id, kind, text, requested_by, requested_at, claimed_by, claimed_at, done_at, error
                      FROM agent_messages WHERE {filter} ORDER BY requested_at ASC"
                 ),
                 args,
@@ -1595,11 +1644,6 @@ impl PrismClient {
                 agent_id: col_str(&r, "agent_id"),
                 kind: col_opt_str(&r, "kind").unwrap_or_else(|| AGENT_MESSAGE.into()),
                 text: col_str(&r, "text"),
-                // A row this version can't read sends its text alone.
-                attachments: col_opt_str(&r, "attachments")
-                    .filter(|a| !a.is_empty())
-                    .and_then(|a| serde_json::from_str(&a).ok())
-                    .unwrap_or_default(),
                 requested_by: col_str(&r, "requested_by"),
                 requested_at: col_i64(&r, "requested_at"),
                 claimed_by: col_opt_str(&r, "claimed_by"),

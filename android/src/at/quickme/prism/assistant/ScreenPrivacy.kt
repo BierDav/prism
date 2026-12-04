@@ -16,7 +16,7 @@ import at.quickme.prism.PrismAssistantSession
 internal object ScreenPrivacy {
     fun allowed(c: Context): Boolean {
         if (c.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true) return false
-        if (PrismAssistantSession.current?.secure == true) return false
+        if (PrismAssistantSession.current?.let { it.secure != false } == true) return false
         return runCatching { c.getSystemService(DevicePolicyManager::class.java)?.getScreenCaptureDisabled(null) != true }
             .getOrDefault(false)
     }
@@ -26,7 +26,10 @@ internal object ScreenPrivacy {
         if (capture == ScreenCapture.None) capture else Guarded(c.applicationContext, capture)
 
     private class Guarded(private val app: Context, private val capture: ScreenCapture) : ScreenCapture {
-        override suspend fun capture(): AssistAttachment? = if (allowed(app)) capture.capture() else null
+        override suspend fun capture(): AssistAttachment? {
+            if (!allowed(app)) return null
+            return capture.capture()?.takeIf { allowed(app) }
+        }
         override fun withoutScreen(): ScreenCapture = guard(app, capture.withoutScreen())
     }
 }

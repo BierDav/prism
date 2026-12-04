@@ -29,6 +29,11 @@ pub(crate) enum SurfacePermission {
     MemoryWrite,
     ClusterAlerts,
     TelemetryWrite,
+    /// Staging an image for an agent's thread (`agent_attachments.rs`): a
+    /// machine's token, or the phone's worker login (the telemetry
+    /// `telemetry_user` and password, the only worker credential the phone
+    /// holds). It attaches nothing by itself.
+    DeviceUpload,
     EdgeConfig,
 }
 
@@ -206,6 +211,23 @@ pub(crate) fn authorize(
                 "unauthorized",
             ))
         }
+        Permission::DeviceUpload => {
+            if let Some(name) = key
+                .zip(bearer)
+                .and_then(|(key, token)| verify_machine_token(key, token))
+            {
+                return Ok(Grant::Machine(MachineIdentity(name)));
+            }
+            let password = (state.secrets)(PASSWORD_SECRET).filter(|p| !p.is_empty());
+            if password.is_some_and(|password| phone_login(state, headers, &password)) {
+                return Ok(Grant::Allowed);
+            }
+            Err(error(
+                StatusCode::UNAUTHORIZED,
+                "Uploading a picture needs a machine token or the phone's worker login.",
+                "unauthorized",
+            ))
+        }
         Permission::EdgeConfig => {
             let denied = || {
                 error(
@@ -234,6 +256,21 @@ fn require_bearer(
 }
 
 /// Compare digests of the same length even when the supplied credential is shorter.
+/// `headers` carry the phone's basic login: `telemetry_user` and `password`.
+fn phone_login(state: &AppState, headers: &HeaderMap, password: &str) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Basic "))
+        .and_then(|value| BASE64.decode(value.trim().as_bytes()).ok())
+        .and_then(|value| String::from_utf8(value).ok())
+        .as_deref()
+        .and_then(|value| value.split_once(':'))
+        .is_some_and(|(user, given)| {
+            user == state.cfg.telemetry_user && same_secret(given, password)
+        })
+}
+
 fn same_secret(given: &str, expected: &str) -> bool {
     let (a, b) = (Sha256::digest(given), Sha256::digest(expected));
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0

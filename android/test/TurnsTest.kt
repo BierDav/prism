@@ -274,6 +274,7 @@ class TurnsTest {
         var seenAfterSteer: AssistAttachment? = null
         var seenAgain: AssistAttachment? = shot1
         var seenAfterSteerAgain: AssistAttachment? = shot1
+        var latestAfterSteer: Steering? = null
         val t = turns({ "a" }, log) { turn ->
             // Screen changes after send: the turn must still see shot1, once.
             currentScreen = shot2
@@ -283,6 +284,7 @@ class TurnsTest {
             turn.drain()
             seenAfterSteer = turn.takeScreenshot()
             seenAfterSteerAgain = turn.takeScreenshot()
+            latestAfterSteer = turn.latestMessage
         }
         val first = launch(Dispatchers.Default) {
             t.send(Steering("one"), capture = { captures++; currentScreen })
@@ -300,6 +302,8 @@ class TurnsTest {
         assertNull(seenAgain)
         assertEquals(shot2, seenAfterSteer)
         assertNull(seenAfterSteerAgain)
+        assertEquals("two", latestAfterSteer?.text)
+        assertEquals(shot2, latestAfterSteer?.screenshot)
     }
 
     @Test

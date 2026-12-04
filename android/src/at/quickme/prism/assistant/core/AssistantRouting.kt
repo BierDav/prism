@@ -1,6 +1,6 @@
 package at.quickme.prism.assistant.core
 
-internal sealed interface LocalRouteResult {
+sealed interface LocalRouteResult {
     data class Handled(val text: String) : LocalRouteResult
     data class Fallback(val reason: String, val needsAgent: Boolean = false) : LocalRouteResult {
         fun useKoog(configured: Boolean): Boolean = configured && !needsAgent
@@ -15,32 +15,23 @@ internal sealed interface AssistantRoute {
 }
 
 /**
- * Whether a message opens its conversation, so Level 1 (System One:
- * LocalRouter) may take it: it is the first turn the session started in
- * the conversation ([openingTurn]), and nothing was said in it before (a
- * resumed or reopened conversation has). Every later message, a follow-up
- * sent while Level 1 or Koog still decides included, goes to the level the
- * conversation is on.
+ * The level a turn goes to. A hand-off to a T3 thread (queued or bound)
+ * wins: once there, no message goes anywhere else, Level 1 included (it
+ * doesn't look: [level1] is null). Before it, Level 1 has looked at every
+ * message as it was prepared (Turns.decide), and [level1] is what it said:
+ * Koog, or a new thread when it asks for an agent or Koog isn't configured.
+ * A message Level 1 answered never starts a turn (Turns.onLocal); should
+ * one reach here, it is answered as it said.
  */
-internal fun opensConversation(openingTurn: Boolean, transcript: Transcript): Boolean =
-    openingTurn && transcript.entries.none { it is Entry.User }
-
-/**
- * A queued or completed transfer wins before any classifier or model is
- * called. Level 1 ([local]) runs only for the message that [opens] the
- * conversation; a later one goes to Koog (or a new thread without it).
- */
-internal suspend fun assistantRoute(
+internal fun assistantRoute(
     transcript: Transcript,
     koogConfigured: Boolean,
-    opens: Boolean,
-    local: suspend () -> LocalRouteResult? = { null },
+    level1: LocalRouteResult?,
 ): AssistantRoute {
     transcript.t3Handoff()?.let { (id, card) -> return AssistantRoute.Thread(id, card) }
-    val result = if (opens) local() else null
-    return when (result) {
-        is LocalRouteResult.Handled -> AssistantRoute.Local(result.text)
-        is LocalRouteResult.Fallback -> if (result.useKoog(koogConfigured)) AssistantRoute.Koog else AssistantRoute.StartThread
+    return when (level1) {
+        is LocalRouteResult.Handled -> AssistantRoute.Local(level1.text)
+        is LocalRouteResult.Fallback -> if (level1.useKoog(koogConfigured)) AssistantRoute.Koog else AssistantRoute.StartThread
         null -> if (koogConfigured) AssistantRoute.Koog else AssistantRoute.StartThread
     }
 }
