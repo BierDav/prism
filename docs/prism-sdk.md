@@ -150,10 +150,12 @@ A T3 thread shows the owner what it is doing: `prism.status.set` publishes
 its current status, which the phone draws with the thread's activity
 (`GET /v1/agents/{id}/activity` answers it as `statusSurface`,
 docs/prism-api.md). Each call replaces the status; the thread chooses the
-layout and changes it whenever its task changes. Every thread Prism starts
-is told so in its first message (`SDK_PROMPT_NOTE`,
-worker/src/agent_status.rs), and fleet's shared agent instructions say it
-for every other T3 thread.
+layout and changes it whenever its task changes. A thread Prism starts on
+a dev host (a machine in the worker's `publish.machines`) is told so in
+its first message (`SDK_PROMPT_NOTE`, worker/src/agent_status.rs); threads
+it starts elsewhere are not, since the SDK is installed only on dev hosts.
+Fleet tells other T3 threads only in its `full` agent-instructions
+profile.
 
 The status is an A2UI v1.0 surface, `createSurface`'s shape (`Surface` in
 android/…/assistant/core/A2ui.kt): `{surfaceId, catalogId, components,
@@ -213,15 +215,31 @@ Matrix. Prism uses the same signed approval flow as for T3 command approvals.
    returns the reason in `error` when reading it; transient or setup errors
    are skipped so a later sweep or another phone can resolve it.
 2. The phone opens an approval showing the resolved room ID, Matrix account,
-   exact text and asking thread. **Send** uses the phone's device key to
-   sign those details after biometric confirmation. The leader checks the
-   signature and records the owner's decision. Requests expire after 24 hours.
-3. The same phone verifies the signature against its own key, confirms the
-   signed room ID matches the joined room it resolved locally, and claims
-   the approved message. It sends to the signed room using the signed
-   account's Matrix session and end-to-end keys. It persists the outcome
-   locally and records `sent` with the room and event, or `failed` with the
-   reason, replaying unconfirmed outcomes on subsequent sweeps.
+   exact text, the recipient the agent asked for (`Asked for`) and asking
+   thread. Next to the room ID the phone (and the watch, which shows the
+   approval but can't approve a message) shows the phone's own name for
+   that room, from its record of what it resolved or its Matrix room list,
+   never the replica's. It warns when it has no record of resolving this
+   message to that room, account and recipient: such an approval is never
+   sent. **Send** uses the phone's device key to sign those details after
+   biometric confirmation. The leader checks the signature and records the
+   owner's decision. Requests expire after 24 hours.
+3. Before claiming, the same phone checks the approved message's room ID,
+   account and recipient (`to`) against its own record of what it resolved,
+   then asks Matrix which account it is signed in as and which rooms it is
+   in. A network or homeserver error leaves the message `approved` for the
+   next sweep; a mismatch fails it. The phone then claims the message, which
+   verifies the signature against its own key and answers with the signed
+   room ID, account, recipient and text, and compares them with what it
+   just checked, without further network calls. It writes a phone-local sent
+   record, then sends to the signed room with the signed account's Matrix
+   session. Unencrypted sends use the claim's `txnId`; encrypted sends go
+   through the Matrix SDK, which picks its own transaction ID, so the local
+   sent record is what keeps the phone from sending twice. The phone keeps
+   the outcome locally and records `sent` with the room and event, or
+   `failed` with the reason, replaying unconfirmed outcomes on later sweeps.
+   Repeating the stored outcome is accepted; `409` means the message has
+   left `sending`, and a write that lost a race answers `503` and is retried.
 
 The asking host can follow a request with `messages.get(id)` or
 `messages.wait(id)`. Each host can have up to five requests awaiting

@@ -8,6 +8,7 @@ import at.quickme.prism.PrismApi
 import at.quickme.prism.Sample
 import at.quickme.prism.assistant.core.Outbound
 import at.quickme.prism.assistant.core.OutboundKeyValueStore
+import at.quickme.prism.shared.Approval
 import at.quickme.prism.shared.OutboundMessage
 import at.quickme.prism.shared.PrismError
 import at.quickme.prism.watch.Watch
@@ -51,6 +52,28 @@ object OutboundMessages {
         }
     }
 
+    /**
+     * Phone-local room display name and mismatch warning for a `message:`
+     * approval, looked up from this phone's local [Resolved] store and Matrix
+     * room list (never the replica). Returns null for non-message approvals.
+     */
+    fun localApprovalRoom(c: Context, approval: Approval): Outbound.LocalApprovalRoom? {
+        if (!approval.id.startsWith(Outbound.MESSAGE_APPROVAL_PREFIX)) return null
+        val app = c.applicationContext
+        val messageId = approval.id.removePrefix(Outbound.MESSAGE_APPROVAL_PREFIX)
+        val roomId = approval.details.firstOrNull { it.label == Outbound.ROOM_ID_LABEL }?.value.orEmpty()
+        val account = approval.details.firstOrNull { it.label == Outbound.ACCOUNT_LABEL }?.value.orEmpty()
+        val askedFor = approval.details.firstOrNull { it.label == Outbound.ASKED_FOR_LABEL }?.value.orEmpty()
+        return Outbound.localApprovalRoom(
+            approvalId = approval.id,
+            roomId = roomId,
+            account = account,
+            askedFor = askedFor,
+            resolved = Resolved.get(app, messageId),
+            cachedRooms = PhoneIndex.rooms(app).orEmpty(),
+        )
+    }
+
     private suspend fun resolve(c: Context, matrix: MatrixClient, m: OutboundMessage) {
         // Leave unsupported networks or unconfigured Matrix untouched so another
         // phone or a later sweep can resolve the message.
@@ -63,12 +86,13 @@ object OutboundMessages {
         try {
             destination.fold(
                 onSuccess = { (room, account) ->
+                    val roomName = room.name.ifBlank { room.id }
                     // Persist the resolved destination locally before opening approval
-                    // so `send` refuses any replica-forged room ID.
+                    // so `send` refuses any replica-forged room ID or rewritten `to`.
                     if (!Sent.has(c, m.id)) {
-                        Resolved.record(c, m.id, room.id, account)
+                        Resolved.record(c, m.id, room.id, roomName, account, m.to)
                     }
-                    PrismApi.call(c) { resolveMessage(m.id, room.id, room.name.ifBlank { room.id }, account) }
+                    PrismApi.call(c) { resolveMessage(m.id, room.id, roomName, account) }
                 },
                 onFailure = { e ->
                     if (e is CancellationException) throw e
@@ -87,60 +111,32 @@ object OutboundMessages {
     }
 
     private suspend fun send(c: Context, matrix: MatrixClient, m: OutboundMessage, key: String) {
-        val approved = try {
-            PrismApi.call(c) { claimMessage(m.id, key) }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.i(TAG, "Message ${m.id} could not be claimed: ${e.message}")
-            return
-        }
-        // Check that the signed room ID matches a joined room this phone itself
-        // resolved for this message (and the same Matrix account) before marking sent.
-        val verified = runCatching {
-            val currentAccount = matrix.me()
-            val joined = matrix.rooms(fresh = true, limit = MatrixClient.ALL).map { it.id }.toSet()
-            Outbound.verifyDeliveryTarget(
-                resolved = Resolved.get(c, m.id),
-                approvedRoomId = approved.roomId,
-                approvedAccount = approved.account,
-                currentAccount = currentAccount,
-                joinedRoomIds = joined,
-            )
-        }
-        verified.exceptionOrNull()?.let { e ->
-            if (e is CancellationException) throw e
-            val reason = errorText(e)
-            if (Sent.recordOutcome(c, m.id, error = reason)) {
-                confirm(c, m.id)
-            } else {
-                reportDirect(c, m.id, error = reason)
-            }
-            return
-        }
-        // At most once per message from this phone, even if a replica later shows
-        // the message as approved again: written synchronously before sending.
-        if (!Sent.markSending(c, m.id)) {
-            val existing = Sent.get(c, m.id)
-            if (existing != null && !existing.confirmed && (existing.status == "sent" || existing.status == "failed")) {
-                confirm(c, m.id)
-            } else {
-                reportDirect(c, m.id, error = "This phone already sent or tried to send message ${m.id}.")
-            }
-            return
-        }
-        val outcome = runCatching {
-            matrix.send(approved.roomId, approved.text, approved.txnId)
-        }
-        outcome.fold(
-            onSuccess = { event ->
-                Sent.recordOutcome(c, m.id, eventId = event)
-                confirm(c, m.id)
+        if (m.network != "matrix" || !matrix.configured) return
+        Outbound.deliverOne(
+            messageId = m.id,
+            expectedRoomId = m.roomId,
+            expectedAccount = m.account,
+            expectedTo = m.to,
+            resolved = Resolved.get(c, m.id),
+            deliveryStore = Sent.store(c),
+            now = { System.currentTimeMillis() },
+            fetchAccount = { matrix.me() },
+            fetchJoinedRooms = { matrix.rooms(fresh = true, limit = MatrixClient.ALL).map { it.id }.toSet() },
+            claim = {
+                val approved = PrismApi.call(c) { claimMessage(m.id, key) }
+                Outbound.ApprovedTarget(
+                    roomId = approved.roomId,
+                    account = approved.account,
+                    to = approved.to,
+                    text = approved.text,
+                    txnId = approved.txnId,
+                )
             },
-            onFailure = { e ->
-                if (e is CancellationException) throw e
-                Sent.recordOutcome(c, m.id, error = errorText(e))
-                confirm(c, m.id)
+            sendMatrix = { roomId, text, txnId -> matrix.send(roomId, text, txnId) },
+            confirm = { id -> confirm(c, id) },
+            reportDirect = { id, error -> reportDirect(c, id, error) },
+            onSkip = { msg, e ->
+                if (e != null) Log.w(TAG, msg, e) else Log.i(TAG, msg)
             },
         )
     }
@@ -152,25 +148,19 @@ object OutboundMessages {
     }
 
     private suspend fun confirm(c: Context, id: String) {
-        val rec = Sent.get(c, id) ?: return
-        if (rec.confirmed || (rec.status != "sent" && rec.status != "failed")) return
-        try {
-            PrismApi.call(c) {
-                if (rec.status == "sent") finishMessage(id, eventId = rec.eventId)
-                else finishMessage(id, error = rec.error)
-            }
-            Sent.markConfirmed(c, id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: PrismError) {
-            if (Outbound.isTerminalConfirmationStatus(e.status)) {
-                Sent.markConfirmed(c, id)
-            } else {
-                Log.w(TAG, "Recording the outcome of $id failed (HTTP ${e.status}); will retry", e)
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Recording the outcome of $id failed; will retry", e)
-        }
+        Outbound.confirmOne(
+            id = id,
+            deliveryStore = Sent.store(c),
+            now = { System.currentTimeMillis() },
+            finish = { rec ->
+                PrismApi.call(c) {
+                    if (rec.status == "sent") finishMessage(id, eventId = rec.eventId)
+                    else finishMessage(id, error = rec.error)
+                }
+            },
+            statusOf = { (it as? PrismError)?.status },
+            onRetryableError = { msg, e -> Log.w(TAG, msg, e) },
+        )
     }
 
     private suspend fun reportDirect(c: Context, id: String, error: String) {
@@ -203,8 +193,15 @@ object OutboundMessages {
         )
 
         @Synchronized
-        fun record(c: Context, id: String, roomId: String, account: String, now: Long = System.currentTimeMillis()): Boolean =
-            store(c).record(id, roomId, account, now)
+        fun record(
+            c: Context,
+            id: String,
+            roomId: String,
+            roomName: String,
+            account: String,
+            to: String,
+            now: Long = System.currentTimeMillis(),
+        ): Boolean = store(c).record(id, roomId, roomName, account, to, now)
 
         @Synchronized
         fun get(c: Context, id: String): Outbound.Resolution? = store(c).get(id)
@@ -217,7 +214,7 @@ object OutboundMessages {
     internal object Sent {
         private const val PREFS = "prism-outbound-sent"
 
-        private fun store(c: Context) = Outbound.DeliveryStore(
+        internal fun store(c: Context) = Outbound.DeliveryStore(
             PrefsStore(c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)),
         )
 
@@ -225,28 +222,8 @@ object OutboundMessages {
         fun has(c: Context, id: String): Boolean = store(c).has(id)
 
         @Synchronized
-        fun get(c: Context, id: String): Outbound.DeliveryRecord? = store(c).get(id)
-
-        @Synchronized
-        fun markSending(c: Context, id: String, now: Long = System.currentTimeMillis()): Boolean =
-            store(c).markSending(id, now)
-
-        @Synchronized
-        fun recordOutcome(
-            c: Context,
-            id: String,
-            eventId: String = "",
-            error: String? = null,
-            now: Long = System.currentTimeMillis(),
-        ): Boolean = store(c).recordOutcome(id, eventId, error, now)
-
-        @Synchronized
         fun pendingConfirmations(c: Context, now: Long = System.currentTimeMillis()): List<Pair<String, Outbound.DeliveryRecord>> =
             store(c).pendingConfirmations(now)
-
-        @Synchronized
-        fun markConfirmed(c: Context, id: String, now: Long = System.currentTimeMillis()) =
-            store(c).markConfirmed(id, now)
     }
 
     private fun errorText(e: Throwable): String =

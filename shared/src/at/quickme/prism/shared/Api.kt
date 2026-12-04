@@ -646,6 +646,10 @@ data class OutboundMessage(
     val network: String = "matrix",
     /** A room's or contact's name, or a room ID, as the owner would say it. */
     val to: String = "",
+    /** The resolved Matrix room ID, once resolved. */
+    val roomId: String = "",
+    /** The owner's Matrix account that will send it, once resolved. */
+    val account: String = "",
 )
 
 @Serializable
@@ -659,6 +663,7 @@ data class OutboundMessageWork(
 data class ApprovedMessage(
     val roomId: String,
     val account: String,
+    val to: String,
     val text: String,
     val txnId: String,
 )
