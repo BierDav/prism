@@ -46,7 +46,12 @@ fn dir_is_empty(directory: &str) -> bool {
 
 enum First<'a> {
     Create,
-    Join(&'a str),
+    Join { invitation: &'a str, replace: bool },
+}
+
+fn missing_before_join(err: &rocky_sdk::Error, directory: &Path) -> bool {
+    matches!(err.kind(), rocky_sdk::ErrorKind::NoDatabase)
+        && crate::enroll::has_only_join_identity(directory)
 }
 
 /// How long a report with running threads counts: its host refreshes it
@@ -161,8 +166,36 @@ impl PrismClient {
         invitation: String,
         network: Option<Network>,
     ) -> Result<Self, PrismError> {
+        Self::open_with_invitation(&directory, &invitation, network, true).await
+    }
+
+    /// Joins or resumes enrollment without clearing the directory when the
+    /// invitation changes. Automatic enrollment uses this after checking
+    /// that it is provisioning a new or unfinished replica.
+    pub async fn join_invited(
+        directory: &str,
+        invitation: &str,
+        network: Option<Network>,
+    ) -> Result<Self, PrismError> {
+        Self::open_with_invitation(directory, invitation, network, false).await
+    }
+
+    async fn open_with_invitation(
+        directory: &str,
+        invitation: &str,
+        network: Option<Network>,
+        replace: bool,
+    ) -> Result<Self, PrismError> {
         let networked = network.is_some();
-        let client = Self::open_with(&directory, network, First::Join(invitation.trim())).await?;
+        let client = Self::open_with(
+            directory,
+            network,
+            First::Join {
+                invitation: invitation.trim(),
+                replace,
+            },
+        )
+        .await?;
         if networked {
             client
                 .db
@@ -198,9 +231,15 @@ impl PrismClient {
         // Rocky storage format that has no invitation hash marker), validate
         // the new invitation first and then clear the stale replica directory.
         let invitation_hash = match first {
-            First::Join(invitation) => {
+            First::Join {
+                invitation,
+                replace,
+            } => {
                 let hash = crate::sha256_hex(invitation);
-                if !is_empty && load_invitation_hash(dir_path)?.as_deref() != Some(hash.as_str()) {
+                if replace
+                    && !is_empty
+                    && load_invitation_hash(dir_path)?.as_deref() != Some(hash.as_str())
+                {
                     let _: InvitationCode = invitation.parse().map_err(|e| {
                         PrismError::InvalidInput(format!("invalid invitation code: {e}"))
                     })?;
@@ -219,7 +258,7 @@ impl PrismClient {
             (Some(identity), _) => Some(identity),
             // Rocky's join signs with the joiner's own person key: mint it and
             // keep its phrase first, so a join that has to resume uses it again.
-            (None, First::Join(_)) => {
+            (None, First::Join { .. }) => {
                 let identity = IdentityKey::generate();
                 save_identity(dir_path, &identity)?;
                 Some(Arc::new(identity))
@@ -230,9 +269,12 @@ impl PrismClient {
             config = config.identity(identity);
         }
         let db = match (is_empty, first) {
-            (false, First::Join(invitation)) => match config.open().await {
+            (false, First::Join { invitation, .. }) => match config.open().await {
                 Ok(db) => db,
-                Err(err) if matches!(err.kind(), rocky_sdk::ErrorKind::JoinUnfinished) => {
+                Err(err)
+                    if matches!(err.kind(), rocky_sdk::ErrorKind::JoinUnfinished)
+                        || missing_before_join(&err, dir_path) =>
+                {
                     let code: InvitationCode = invitation.parse().map_err(|e| {
                         PrismError::InvalidInput(format!("invalid invitation code: {e}"))
                     })?;
@@ -244,14 +286,20 @@ impl PrismClient {
                 }
                 Err(err) => return Err(storage_err(err)),
             },
-            (false, First::Create) => config.open().await.map_err(storage_err)?,
+            (false, First::Create) => config.open().await.map_err(|err| {
+                if missing_before_join(&err, dir_path) {
+                    PrismError::JoinUnfinished(err.to_string())
+                } else {
+                    storage_err(err)
+                }
+            })?,
             (true, First::Create) => {
                 let created = config.create().await.map_err(storage_err)?;
                 save_identity(dir_path, &created.owner)?;
                 save_root(dir_path, &created.root)?;
                 created.database
             }
-            (true, First::Join(invitation)) => {
+            (true, First::Join { invitation, .. }) => {
                 let code: InvitationCode = invitation.parse().map_err(|e| {
                     PrismError::InvalidInput(format!("invalid invitation code: {e}"))
                 })?;

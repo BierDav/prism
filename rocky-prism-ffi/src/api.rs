@@ -183,6 +183,7 @@ impl From<PrismError> for ApiError {
             PrismError::Storage(m)
             | PrismError::SchemaMismatch(m)
             | PrismError::OldReplica(m)
+            | PrismError::JoinUnfinished(m)
             | PrismError::BrokenReplica(m) => Self::unavailable(format!("The replica failed: {m}")),
             PrismError::Unavailable(m) => Self {
                 status: 503,

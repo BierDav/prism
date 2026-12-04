@@ -80,6 +80,7 @@ impl From<PrismError> for ReplicaError {
             | PrismError::SchemaMismatch(m)
             | PrismError::Unavailable(m)
             | PrismError::OldReplica(m)
+            | PrismError::JoinUnfinished(m)
             | PrismError::BrokenReplica(m) => Self::Storage(m),
         }
     }
