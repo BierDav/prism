@@ -44,8 +44,8 @@ call without any of them throws `config`; a call can name another thread
 with `{ threadId }`.
 
 On the dev hosts fleet installs the SDK at `~/node_modules/@prism/sdk`, so a
-script anywhere under the owner's home imports `@prism/sdk`; elsewhere,
-import `$PRISM_SDK` (its absolute entry point). The token is the host's own
+script anywhere under the owner's home imports `@prism/sdk`. Scripts elsewhere
+can import `/etc/prism/sdk/src/index.ts`. The token is the host's own
 machine token, `token_file` in `/etc/prism/client.json`, which the owner's
 agents can read; the URL is the loopback `prism host`.
 
