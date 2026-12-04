@@ -257,19 +257,22 @@ class AssistantSession(
         ) {
             override suspend fun run(args: Args): ToolOutput {
                 val steps = PrismScriptRunner.parse(args.string("calls"))
-                var lastCard: at.quickme.prism.assistant.core.Card? = null
-                var lastImage: AssistAttachment? = null
-                var lastUi: at.quickme.prism.assistant.core.UiChange? = null
+                val cards = mutableListOf<at.quickme.prism.assistant.core.Card>()
+                val images = mutableListOf<AssistAttachment>()
+                val uis = mutableListOf<at.quickme.prism.assistant.core.UiChange>()
                 val results = PrismScriptRunner.run(steps) { toolName, stepArgs ->
                     val target = byName[toolName]
                         ?: throw at.quickme.prism.assistant.core.ToolArgumentException("Unknown or unavailable call: $toolName")
                     val out = target.run(Args(stepArgs))
-                    if (out.card != null) lastCard = out.card
-                    if (out.image != null) lastImage = out.image
-                    if (out.ui != null) lastUi = out.ui
+                    out.card?.let(cards::add)
+                    out.image?.let(images::add)
+                    out.ui?.let(uis::add)
                     out.text
                 }
-                return ToolOutput(PrismScriptRunner.format(results), card = lastCard, image = lastImage, ui = lastUi)
+                val formatted = PrismScriptRunner.format(results)
+                val anyFailed = results.any { !it.ok }
+                val text = if (anyFailed) "ERROR: batch stopped after step failure\n$formatted" else formatted
+                return ToolOutput(text, card = cards.lastOrNull(), image = images.lastOrNull(), ui = uis.lastOrNull())
             }
         }
     }

@@ -59,9 +59,11 @@ first call.
 
 Every failure is a `PrismError` with `status` (`0` when no answer arrived) and
 `code`. Codes follow docs/prism-api.md, "Conventions": `invalid`,
-`unauthorized`, `forbidden`, `not_found`, `conflict` and `unavailable`. The SDK
-adds `network` and `config`. Host refusals use `{"error", "code"}`. The SDK
-keeps the `error` text, which is safe to show the owner.
+`unauthorized`, `forbidden`, `not_found`, `conflict`, `rate_limited`,
+`approval_required`, `approval_denied`, `approval_expired` (HTTP `410`),
+`approval_replayed`, `payload_mismatch`, `approval_timeout`, and `unavailable`.
+The SDK adds `network` and `config`. Host refusals use `{"error", "code"}`. The
+SDK keeps the `error` text, which is safe to show the owner.
 
 ## Routes
 
@@ -269,6 +271,34 @@ Deploy in this order (docs/worker.md, "Schema changes"):
    the worker image, then fleet (the hosts and the SDK), then the apps.
    A phone on the old app never resolves or claims messages, so requests
    expire after 24 hours and nothing is sent.
+
+### Mail
+
+`prism.mail` gives agents read-only search (`mail.search`), read-only message
+inspection (`mail.get`), and owner-approved sending/replying (`mail.send`,
+`mail.reply`) across the owner's configured mail accounts (`mail.accounts`).
+
+- **Authorization:** `MailRead` (`GET /v1/mail/search`, `GET /v1/mail/messages/{id}`)
+  admits host/machine tokens and `automation:*` tokens. `MailWrite`
+  (`POST /v1/mail/send`, `GET /v1/mail/approvals/{id}`) admits only host/machine
+  tokens.
+- **Approval model:** `POST /v1/mail/send` without `approvalId` opens a signed
+  owner approval in Rocky (`mail:<id>`), pushes an `approval.pending`
+  notification to the owner's phone, and returns `202 Accepted`. Approvals
+  expire after **15 minutes** (`410 approval_expired`), are bound to the exact
+  canonical payload SHA-256 (`409 payload_mismatch` if anything changes), and
+  are **single-use** (`409 approval_replayed` on reuse). At most one open mail
+  approval is allowed per host (`429 rate_limited`; retrying with the exact
+  same payload returns the existing approval).
+- **Rate limits & size limits:** reads and sends are rate-limited to 10/min per
+  caller, and approval polls to 60/min (`429 rate_limited`). `POST /v1/mail/send`
+  caps JSON bodies at 16 MiB, total decoded attachments at 10 MiB, and approval
+  card body text/HTML at 8,192 characters (larger bodies are refused rather than
+  silently truncated). `mail.get` caps IMAP fetches at 4 MiB and MIME nesting
+  at 16 levels.
+- **Bcc handling:** `bcc` recipients are shown on the owner's approval card and
+  delivered via the SMTP/JMAP submission envelope, but are never written into
+  MIME headers or stored JMAP Email objects.
 
 ## Development
 

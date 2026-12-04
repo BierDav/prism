@@ -525,6 +525,45 @@ export class MessagesApi {
   }
 }
 
+function splitAddressList(raw: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+  let escaped = false;
+  for (const ch of raw) {
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inQuotes) {
+      cur += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      cur += ch;
+      continue;
+    }
+    if (ch === "," && !inQuotes) {
+      const trimmed = cur.trim();
+      if (trimmed) out.push(trimmed);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  const trimmed = cur.trim();
+  if (trimmed) out.push(trimmed);
+  return out;
+}
+
+function isRfcMessageId(id: string): boolean {
+  const s = id.trim();
+  return s.startsWith("<") && s.endsWith(">") && s.length >= 3;
+}
+
 function normalizeAddresses(value: string | string[] | undefined, what: string, required: boolean): string[] {
   if (value === undefined) {
     if (required) throw new PrismError(`${what} is required`, "invalid");
@@ -678,7 +717,7 @@ export class MailApi {
     const original = await this.get(messageId, { account: input.account });
     const to = input.to
       ? normalizeAddresses(input.to, "to", true)
-      : [original.replyTo || original.from].filter(Boolean);
+      : splitAddressList(original.replyTo || original.from);
     if (to.length === 0) {
       throw new PrismError("mail.reply could not determine a recipient from the original message", "invalid");
     }
@@ -686,14 +725,16 @@ export class MailApi {
     if (input.replyAll) {
       const self = original.account.toLowerCase();
       const extra = [
-        ...original.to.split(",").map((s) => s.trim()).filter(Boolean),
-        ...original.cc,
+        ...splitAddressList(original.to),
+        ...original.cc.flatMap(splitAddressList),
       ].filter((a) => !a.toLowerCase().includes(self) && !to.includes(a));
       cc = Array.from(new Set([...cc, ...extra]));
     }
     const baseSubject = original.subject.trim();
     const subject = input.subject?.trim() || (/^re:/i.test(baseSubject) ? baseSubject : `Re: ${baseSubject}`);
-    const references = Array.from(new Set([...original.references, original.id]));
+    const refIds = original.references.filter(isRfcMessageId);
+    if (isRfcMessageId(original.id)) refIds.push(original.id);
+    const references = Array.from(new Set(refIds));
     return this.send({
       to,
       cc,
@@ -702,7 +743,7 @@ export class MailApi {
       text: input.text,
       html: input.html,
       account: input.account ?? original.account,
-      inReplyTo: original.id,
+      inReplyTo: isRfcMessageId(original.id) ? original.id : undefined,
       references,
       attachments: input.attachments,
     });

@@ -43,7 +43,6 @@ primitives:
       - docs/direct-fix.md
     adrs:
       - docs/decisions/0002-inbox-and-garden.md
-      - docs/decisions/0003-koog-prism-sdk.md
 
   - id: shared-kmp
     group: clients
@@ -54,7 +53,6 @@ primitives:
     docs: []
     adrs:
       - docs/decisions/0002-inbox-and-garden.md
-      - docs/decisions/0003-koog-prism-sdk.md
 
   - id: prism-cli-and-host
     group: runtime
@@ -171,7 +169,6 @@ primitives:
       - docs/proposals/lobby-and-scheduler.md
     adrs:
       - docs/decisions/0002-inbox-and-garden.md
-      - docs/decisions/0003-koog-prism-sdk.md
 
   - id: running-threads
     group: runtime
@@ -221,7 +218,6 @@ primitives:
     docs: []
     adrs:
       - docs/decisions/0002-inbox-and-garden.md
-      - docs/decisions/0003-koog-prism-sdk.md
 
   - id: cluster-deploy
     group: infra
@@ -244,4 +240,3 @@ primitives:
       - docs/automations.md
     adrs:
       - docs/decisions/0002-inbox-and-garden.md
-      - docs/decisions/0003-koog-prism-sdk.md

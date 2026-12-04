@@ -330,6 +330,37 @@ pub struct SentMail {
 
 const MAX_BODY_CHARS: usize = 64 * 1024;
 const MAX_TOTAL_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_MIME_DEPTH: usize = 16;
+const MAX_IMAP_LITERAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IMAP_FETCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Validates a message `id` passed to `get_message`: must be printable ASCII
+/// with no control characters, shaped as either `<message-id>` or `<account>:<digits>`.
+pub fn validate_message_id(id: &str) -> Result<&str, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("invalid message id: must not be empty".into());
+    }
+    if !trimmed.is_ascii() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("invalid message id: must contain only printable ASCII characters".into());
+    }
+    if trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.len() >= 3 {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if inner.chars().any(|c| c.is_ascii_whitespace() || c == '<' || c == '>') {
+            return Err("invalid message id: malformed angle-bracket Message-ID".into());
+        }
+        return Ok(trimmed);
+    }
+    if let Some((acct, uid)) = trimmed.rsplit_once(':')
+        && !acct.is_empty()
+        && !uid.is_empty()
+        && uid.chars().all(|c| c.is_ascii_digit())
+        && !acct.chars().any(|c| c.is_ascii_whitespace())
+    {
+        return Ok(trimmed);
+    }
+    Err("invalid message id: expected <message-id> or <account>:<uid>".into())
+}
 
 /// Safe metadata header names surfaced by `get_message`.
 const SAFE_HEADERS: &[&str] = &[
@@ -417,6 +448,7 @@ pub fn parse_raw_message(
         &content_type,
         &header("Content-Transfer-Encoding"),
         body_bytes,
+        0,
         &mut text,
         &mut html,
         &mut attachments,
@@ -514,10 +546,14 @@ fn extract_mime_parts(
     content_type: &str,
     transfer_encoding: &str,
     body: &[u8],
+    depth: usize,
     text_out: &mut String,
     html_out: &mut Option<String>,
     attachments: &mut Vec<MailAttachmentMeta>,
 ) {
+    if depth >= MAX_MIME_DEPTH {
+        return;
+    }
     let ct_lower = content_type.to_ascii_lowercase();
     if ct_lower.starts_with("multipart/")
         && let Some(boundary) = param_value(content_type, "boundary")
@@ -574,7 +610,7 @@ fn extract_mime_parts(
                     size: decoded.len(),
                 });
             } else {
-                extract_mime_parts(&pct, &penc, pb, text_out, html_out, attachments);
+                extract_mime_parts(&pct, &penc, pb, depth + 1, text_out, html_out, attachments);
             }
         }
         return;
@@ -598,6 +634,7 @@ pub async fn get_message(
     deadline: Instant,
     tokens: &MailTokens,
 ) -> Result<MailMessage, String> {
+    let id = validate_message_id(id)?;
     let wanted = account_filter.map(str::trim).filter(|s| !s.is_empty());
     let chosen: Vec<&MailAccount> = accounts
         .iter()
@@ -661,39 +698,37 @@ async fn imap_get_message(
     .await
     .map_err(|_| "IMAP connection timed out".to_string())?
     .map_err(|e| format!("could not connect to IMAP: {e}"))?;
-    let mut conn: Imap<Box<dyn Stream>> = match account.imap_tls.as_str() {
-        "none" => Imap {
-            io: BufReader::new(Box::new(stream)),
+    let mut conn: Imap<Box<dyn Stream>> = if account.imap_tls == "starttls" {
+        let mut plain = Imap {
+            io: BufReader::new(stream),
             tag: 0,
-        },
-        "starttls" => {
-            let mut plain = Imap {
-                io: BufReader::new(Box::new(stream) as Box<dyn Stream>),
-                tag: 0,
-            };
-            let _ = plain.unit().await?;
-            plain.cmd("STARTTLS").await?;
-            let _ = plain;
-            return Err("STARTTLS get_message is not supported; use implicit TLS".into());
+        };
+        let _ = plain.unit().await?;
+        plain.cmd("STARTTLS").await?;
+        let tag = plain.tag;
+        Imap {
+            io: BufReader::new(tls(plain.io.into_inner(), &account.imap_host).await?),
+            tag,
         }
-        _ => {
-            let mut c = Imap {
-                io: BufReader::new(tls(stream, &account.imap_host).await?),
-                tag: 0,
-            };
-            let _ = c.unit().await?;
-            c
-        }
+    } else {
+        let boxed: Box<dyn Stream> = if account.imap_tls == "none" {
+            Box::new(stream)
+        } else {
+            tls(stream, &account.imap_host).await?
+        };
+        let mut c = Imap {
+            io: BufReader::new(boxed),
+            tag: 0,
+        };
+        let _ = c.unit().await?;
+        c
     };
-    if account.imap_tls == "none" {
-        let _ = conn.unit().await?;
-    }
     match login {
         Login::Password => {
             conn.cmd(&format!(
                 "LOGIN {} {}",
-                quote(account.user()),
-                quote(&account.password)
+                quote(account.user())?,
+                quote(&account.password)?
             ))
             .await?;
         }
@@ -709,7 +744,7 @@ async fn imap_get_message(
         Some(rest.to_string())
     } else {
         let units = conn
-            .cmd(&format!("UID SEARCH HEADER Message-ID {}", quote(id)))
+            .cmd(&format!("UID SEARCH HEADER Message-ID {}", quote(id)?))
             .await?;
         units
             .iter()
@@ -723,7 +758,9 @@ async fn imap_get_message(
         return Ok(None);
     };
     let units = conn
-        .cmd(&format!("UID FETCH {uid} (FLAGS BODY.PEEK[])"))
+        .cmd(&format!(
+            "UID FETCH {uid} (FLAGS BODY.PEEK[]<0.{MAX_IMAP_FETCH_BYTES}>)"
+        ))
         .await?;
     let _ = conn.cmd("LOGOUT").await;
     for unit in units {
@@ -759,12 +796,12 @@ async fn jmap_get_message(account: &MailAccount, id: &str) -> Result<Option<Mail
         .bearer_auth(&account.password)
         .send()
         .await
-        .map_err(|e| format!("JMAP session failed: {e}"))?
+        .map_err(|e| format!("JMAP session failed: {}", e.without_url()))?
         .error_for_status()
         .map_err(|e| format!("JMAP session refused: {}", e.status().unwrap_or_default()))?
         .json()
         .await
-        .map_err(|e| format!("JMAP session invalid JSON: {e}"))?;
+        .map_err(|e| format!("JMAP session invalid JSON: {}", e.without_url()))?;
     let api_url = session["apiUrl"]
         .as_str()
         .ok_or("JMAP session has no apiUrl")?;
@@ -798,12 +835,12 @@ async fn jmap_get_message(account: &MailAccount, id: &str) -> Result<Option<Mail
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("JMAP request failed: {e}"))?
+        .map_err(|e| format!("JMAP request failed: {}", e.without_url()))?
         .error_for_status()
         .map_err(|e| format!("JMAP request refused: {}", e.status().unwrap_or_default()))?
         .json()
         .await
-        .map_err(|e| format!("JMAP response invalid JSON: {e}"))?;
+        .map_err(|e| format!("JMAP response invalid JSON: {}", e.without_url()))?;
     let list = resp["methodResponses"]
         .as_array()
         .and_then(|arr| arr.iter().find(|r| r[0] == "Email/get"))
@@ -941,6 +978,69 @@ fn bare_email(addr: &str) -> Result<String, String> {
     Ok(email.to_string())
 }
 
+/// Base64-encodes `bytes` and wraps lines at 76 characters with CRLF (RFC 2045).
+fn base64_wrap_76(bytes: &[u8]) -> String {
+    let encoded = data_encoding::BASE64.encode(bytes);
+    let mut out = String::with_capacity(encoded.len() + encoded.len() / 38 + 2);
+    for (i, chunk) in encoded.as_bytes().chunks(76).enumerate() {
+        if i > 0 {
+            out.push_str("\r\n");
+        }
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+    }
+    out
+}
+
+/// RFC 2047 UTF-8 Base64 encodes a header value when it contains non-ASCII characters.
+fn encode_rfc2047(val: &str) -> String {
+    if val.is_ascii() {
+        return val.to_string();
+    }
+    format!("=?UTF-8?B?{}?=", data_encoding::BASE64.encode(val.as_bytes()))
+}
+
+/// RFC 2047 encodes the display-name portion of `"Display Name <a@b.com>"` when non-ASCII.
+fn encode_address_header(addr: &str) -> String {
+    if addr.is_ascii() {
+        return addr.to_string();
+    }
+    if let Some(open) = addr.rfind('<') {
+        let name = addr[..open].trim().trim_matches('"');
+        let rest = addr[open..].trim();
+        if !name.is_empty() {
+            return format!("{} {rest}", encode_rfc2047(name));
+        }
+    }
+    encode_rfc2047(addr)
+}
+
+/// Formats `filename` for Content-Disposition / Content-Type, adding RFC 2231
+/// `filename*=UTF-8''...` when non-ASCII.
+fn format_attachment_filename(filename: &str) -> (String, String) {
+    if filename.is_ascii() {
+        return (
+            format!("name=\"{filename}\""),
+            format!("filename=\"{filename}\""),
+        );
+    }
+    let fallback: String = filename
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let mut pct = String::with_capacity(filename.len() * 3);
+    for b in filename.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
+            pct.push(*b as char);
+        } else {
+            pct.push_str(&format!("%{:02X}", b));
+        }
+    }
+    (
+        format!("name=\"{fallback}\"; name*=UTF-8''{pct}"),
+        format!("filename=\"{fallback}\"; filename*=UTF-8''{pct}"),
+    )
+}
+
 /// Builds an RFC 5322 / MIME message. `bcc` is intentionally excluded from headers.
 pub fn build_mime_message(
     from: &str,
@@ -956,19 +1056,19 @@ pub fn build_mime_message(
     if !has_text && !has_html {
         return Err("at least one of text or html is required".into());
     }
-    let subject = sanitize_header(&req.subject, "subject")?;
+    let subject = encode_rfc2047(&sanitize_header(&req.subject, "subject")?);
     let mut rcpt_to = Vec::new();
     let mut to_hdr = Vec::new();
     for a in &req.to {
         let clean = sanitize_header(a, "to")?;
         rcpt_to.push(bare_email(&clean)?);
-        to_hdr.push(clean);
+        to_hdr.push(encode_address_header(&clean));
     }
     let mut cc_hdr = Vec::new();
     for a in &req.cc {
         let clean = sanitize_header(a, "cc")?;
         rcpt_to.push(bare_email(&clean)?);
-        cc_hdr.push(clean);
+        cc_hdr.push(encode_address_header(&clean));
     }
     for a in &req.bcc {
         let clean = sanitize_header(a, "bcc")?;
@@ -1004,7 +1104,10 @@ pub fn build_mime_message(
     }
 
     let mut msg = String::new();
-    msg.push_str(&format!("From: {}\r\n", sanitize_header(from, "from")?));
+    msg.push_str(&format!(
+        "From: {}\r\n",
+        encode_address_header(&sanitize_header(from, "from")?)
+    ));
     msg.push_str(&format!("To: {}\r\n", to_hdr.join(", ")));
     if !cc_hdr.is_empty() {
         msg.push_str(&format!("Cc: {}\r\n", cc_hdr.join(", ")));
@@ -1034,17 +1137,17 @@ pub fn build_mime_message(
             let alt = "prism-alt-boundary-9f3a2c";
             out.push_str(&format!("Content-Type: multipart/alternative; boundary=\"{alt}\"\r\n\r\n"));
             out.push_str(&format!("--{alt}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"));
-            out.push_str(&data_encoding::BASE64.encode(req.text.as_deref().unwrap_or_default().as_bytes()));
+            out.push_str(&base64_wrap_76(req.text.as_deref().unwrap_or_default().as_bytes()));
             out.push_str(&format!("\r\n--{alt}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"));
-            out.push_str(&data_encoding::BASE64.encode(req.html.as_deref().unwrap_or_default().as_bytes()));
+            out.push_str(&base64_wrap_76(req.html.as_deref().unwrap_or_default().as_bytes()));
             out.push_str(&format!("\r\n--{alt}--\r\n"));
         } else if has_html {
             out.push_str("Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
-            out.push_str(&data_encoding::BASE64.encode(req.html.as_deref().unwrap_or_default().as_bytes()));
+            out.push_str(&base64_wrap_76(req.html.as_deref().unwrap_or_default().as_bytes()));
             out.push_str("\r\n");
         } else {
             out.push_str("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
-            out.push_str(&data_encoding::BASE64.encode(req.text.as_deref().unwrap_or_default().as_bytes()));
+            out.push_str(&base64_wrap_76(req.text.as_deref().unwrap_or_default().as_bytes()));
             out.push_str("\r\n");
         }
     };
@@ -1057,10 +1160,11 @@ pub fn build_mime_message(
         msg.push_str(&format!("--{mixed}\r\n"));
         build_body(&mut msg);
         for (filename, ct, bytes) in decoded_attachments {
+            let (name_param, file_param) = format_attachment_filename(&filename);
             msg.push_str(&format!(
-                "--{mixed}\r\nContent-Type: {ct}; name=\"{filename}\"\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+                "--{mixed}\r\nContent-Type: {ct}; {name_param}\r\nContent-Disposition: attachment; {file_param}\r\nContent-Transfer-Encoding: base64\r\n\r\n"
             ));
-            msg.push_str(&data_encoding::BASE64.encode(&bytes));
+            msg.push_str(&base64_wrap_76(&bytes));
             msg.push_str("\r\n");
         }
         msg.push_str(&format!("--{mixed}--\r\n"));
@@ -1298,6 +1402,9 @@ async fn jmap_send(
     req: &SendMailRequest,
     message_id: &str,
 ) -> Result<(), String> {
+    if !req.attachments.is_empty() {
+        return Err("attachments are not supported over JMAP; use an SMTP account".into());
+    }
     if account.jmap_url.trim().is_empty() {
         return Err(format!("{} has no JMAP URL configured", account.name()));
     }
@@ -1310,24 +1417,68 @@ async fn jmap_send(
         .bearer_auth(&account.password)
         .send()
         .await
-        .map_err(|e| format!("JMAP session failed: {e}"))?
+        .map_err(|e| format!("JMAP session failed: {}", e.without_url()))?
         .error_for_status()
         .map_err(|e| format!("JMAP session refused: {}", e.status().unwrap_or_default()))?
         .json()
         .await
-        .map_err(|e| format!("JMAP session invalid JSON: {e}"))?;
+        .map_err(|e| format!("JMAP session invalid JSON: {}", e.without_url()))?;
     let api_url = session["apiUrl"]
         .as_str()
         .ok_or("JMAP session has no apiUrl")?;
     let account_id = session["primaryAccounts"]["urn:ietf:params:jmap:mail"]
         .as_str()
         .ok_or("JMAP session has no mail account")?;
+
+    // Look up Drafts and Sent mailbox IDs so Email/set has a valid mailboxIds
+    // and EmailSubmission/set can move the sent message out of Drafts.
+    let mb_body = json!({
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+        "methodCalls": [
+            ["Mailbox/query", { "accountId": account_id, "filter": { "role": "drafts" }, "limit": 1 }, "d"],
+            ["Mailbox/query", { "accountId": account_id, "filter": { "role": "sent" }, "limit": 1 }, "s"]
+        ]
+    });
+    let mb_resp: Value = client
+        .post(api_url)
+        .bearer_auth(&account.password)
+        .json(&mb_body)
+        .send()
+        .await
+        .map_err(|e| format!("JMAP mailbox query failed: {}", e.without_url()))?
+        .error_for_status()
+        .map_err(|e| format!("JMAP mailbox query refused: {}", e.status().unwrap_or_default()))?
+        .json()
+        .await
+        .map_err(|e| format!("JMAP mailbox response invalid JSON: {}", e.without_url()))?;
+    let mailbox_id = |call_id: &str| -> Option<String> {
+        mb_resp["methodResponses"]
+            .as_array()?
+            .iter()
+            .find(|r| r[2] == call_id && r[0] == "Mailbox/query")?
+            .get(1)?["ids"]
+            .as_array()?
+            .first()?
+            .as_str()
+            .map(ToOwned::to_owned)
+    };
+    let drafts_id = mailbox_id("d").ok_or("JMAP account has no Drafts mailbox")?;
+    let sent_id = mailbox_id("s");
+
     let to_jmap_addrs = |list: &[String]| -> Result<Vec<Value>, String> {
         list.iter()
             .map(|a| Ok(json!({ "email": bare_email(a)? })))
             .collect()
     };
+    let mut rcpt_to = Vec::new();
+    for a in req.to.iter().chain(req.cc.iter()).chain(req.bcc.iter()) {
+        rcpt_to.push(json!({ "email": bare_email(a)? }));
+    }
+    // Intentionally omit `bcc` from the stored Email object; deliver to BCC
+    // recipients via the submission envelope only.
     let mut email_obj = json!({
+        "mailboxIds": { drafts_id.clone(): true },
+        "keywords": { "$draft": true },
         "from": [{ "email": account.email }],
         "to": to_jmap_addrs(&req.to)?,
         "subject": sanitize_header(&req.subject, "subject")?,
@@ -1336,9 +1487,6 @@ async fn jmap_send(
     });
     if !req.cc.is_empty() {
         email_obj["cc"] = Value::Array(to_jmap_addrs(&req.cc)?);
-    }
-    if !req.bcc.is_empty() {
-        email_obj["bcc"] = Value::Array(to_jmap_addrs(&req.bcc)?);
     }
     if let Some(irt) = &req.in_reply_to {
         email_obj["inReplyTo"] = json!([irt.trim_matches(['<', '>'])]);
@@ -1359,6 +1507,12 @@ async fn jmap_send(
         email_obj["htmlBody"] = json!([{ "partId": "html", "type": "text/html" }]);
         email_obj["bodyValues"]["html"] = json!({ "value": html });
     }
+    let mut on_success_patch = serde_json::Map::new();
+    on_success_patch.insert("keywords/$draft".into(), Value::Null);
+    if let Some(sent) = sent_id {
+        on_success_patch.insert(format!("mailboxIds/{drafts_id}"), Value::Null);
+        on_success_patch.insert(format!("mailboxIds/{sent}"), json!(true));
+    }
     let body = json!({
         "using": [
             "urn:ietf:params:jmap:core",
@@ -1376,21 +1530,52 @@ async fn jmap_send(
                 "create": {
                     "sub": {
                         "emailId": "#draft",
-                        "#identityId": { "resultOf": "i", "name": "Identity/get", "path": "/list/0/id" }
+                        "#identityId": { "resultOf": "i", "name": "Identity/get", "path": "/list/0/id" },
+                        "envelope": {
+                            "mailFrom": { "email": bare_email(&account.email)? },
+                            "rcptTo": rcpt_to
+                        }
                     }
+                },
+                "onSuccessUpdateEmail": {
+                    "#sub": Value::Object(on_success_patch)
                 }
             }, "s"]
         ]
     });
-    client
+    let resp: Value = client
         .post(api_url)
         .bearer_auth(&account.password)
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("JMAP send failed: {e}"))?
+        .map_err(|e| format!("JMAP send failed: {}", e.without_url()))?
         .error_for_status()
-        .map_err(|e| format!("JMAP send refused: {}", e.status().unwrap_or_default()))?;
+        .map_err(|e| format!("JMAP send refused: {}", e.status().unwrap_or_default()))?
+        .json()
+        .await
+        .map_err(|e| format!("JMAP send invalid JSON: {}", e.without_url()))?;
+    let responses = resp["methodResponses"]
+        .as_array()
+        .ok_or("JMAP send response missing methodResponses")?;
+    for r in responses {
+        let method = r[0].as_str().unwrap_or("");
+        if method == "error" {
+            let kind = r[1]["type"].as_str().unwrap_or("error");
+            let desc = r[1]["description"].as_str().unwrap_or("");
+            return Err(format!("JMAP send error ({kind}): {desc}"));
+        }
+        if let Some(not_created) = r[1]["notCreated"].as_object()
+            && !not_created.is_empty()
+        {
+            return Err(format!("JMAP {method} notCreated: {not_created:?}"));
+        }
+        if let Some(not_submitted) = r[1]["notSubmitted"].as_object()
+            && !not_submitted.is_empty()
+        {
+            return Err(format!("JMAP {method} notSubmitted: {not_submitted:?}"));
+        }
+    }
     Ok(())
 }
 
@@ -1467,6 +1652,11 @@ impl<S: Stream> Imap<S> {
                     .trim_end_matches('+')
                     .parse::<usize>()
             {
+                if n > MAX_IMAP_LITERAL_BYTES {
+                    return Err(format!(
+                        "IMAP literal too large ({n} bytes; max {MAX_IMAP_LITERAL_BYTES})"
+                    ));
+                }
                 unit.text.push_str(&trimmed[..open]);
                 unit.text.push_str("{}");
                 let mut bytes = vec![0; n];
@@ -1570,8 +1760,14 @@ fn xoauth2_challenge(b64: &str) -> String {
     out.join(", ")
 }
 
-fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+fn quote(s: &str) -> Result<String, String> {
+    if s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err("invalid IMAP string: contains control characters".into());
+    }
+    Ok(format!(
+        "\"{}\"",
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
 }
 
 const MONTHS: [&str; 12] = [
@@ -1608,8 +1804,8 @@ fn imap_criteria(s: &Search) -> Result<(String, bool), String> {
         ("TEXT", &s.text),
     ] {
         if let Some(v) = value {
-            if v.is_ascii() && !v.contains(['\r', '\n']) {
-                c.push(format!("{key} {}", quote(v)));
+            if v.is_ascii() && !v.contains(['\r', '\n', '\0']) {
+                c.push(format!("{key} {}", quote(v)?));
             } else {
                 local = true;
             }
@@ -1669,8 +1865,8 @@ async fn imap(
         Login::Password => conn
             .cmd(&format!(
                 "LOGIN {} {}",
-                quote(account.user()),
-                quote(&account.password)
+                quote(account.user())?,
+                quote(&account.password)?
             ))
             .await
             .map(drop)
@@ -2219,5 +2415,48 @@ mod tests {
         };
         let err = build_mime_message("me@example.com", &req, "<id@x>", "date").unwrap_err();
         assert!(err.contains("line breaks"));
+    }
+
+    #[test]
+    fn imap_injection_and_control_chars_are_rejected() {
+        assert!(validate_message_id("<abc@example.com>").is_ok());
+        assert!(validate_message_id("me@example.com:42").is_ok());
+        assert!(validate_message_id("<a@b>\r\nA2 LOGOUT").is_err());
+        assert!(validate_message_id("<a@b>\0").is_err());
+        assert!(validate_message_id("not-a-valid-id").is_err());
+        assert!(validate_message_id("<ü@example.com>").is_err());
+        assert!(quote("safe").is_ok());
+        assert!(quote("bad\r\nLOGOUT").is_err());
+        assert!(quote("bad\0null").is_err());
+    }
+
+    #[test]
+    fn mime_formatting_wraps_base64_and_encodes_non_ascii_headers_and_filenames() {
+        let req = SendMailRequest {
+            to: vec!["Jürgen Müller <j@example.com>".into()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Grüße aus Wien".into(),
+            text: Some("A".repeat(200)),
+            html: None,
+            account: None,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![MailAttachmentInput {
+                filename: "übersicht.txt".into(),
+                content_type: Some("text/plain".into()),
+                content_base64: data_encoding::BASE64.encode(b"hello"),
+            }],
+        };
+        let (raw, _) = build_mime_message("me@example.com", &req, "<1@x>", "date").unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        assert!(text.contains("Subject: =?UTF-8?B?"));
+        assert!(text.contains("To: =?UTF-8?B?"));
+        assert!(text.contains("filename*=UTF-8''%C3%BCbersicht.txt"));
+        for line in text.split("\r\n") {
+            if !line.contains(':') && !line.starts_with("--") {
+                assert!(line.len() <= 76, "base64 line too long: {}", line.len());
+            }
+        }
     }
 }

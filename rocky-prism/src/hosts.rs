@@ -884,8 +884,9 @@ impl PrismClient {
         let Some(row) = self.get_open_approval(id).await? else {
             return Ok(None);
         };
+        let target = row.machine.strip_prefix("mail:").unwrap_or(&row.machine);
         Ok(self
-            .host_for_target(&row.machine)
+            .host_for_target(target)
             .await?
             .filter(|h| self.host_serves(h, SCAN_APPROVALS, now)))
     }

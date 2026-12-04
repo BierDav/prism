@@ -18,7 +18,7 @@ class PrismScriptToolTest {
             [
               {"call": "mail.search", "args": {"query": "invoice", "limit": 5}},
               {"call": "contacts.find", "args": {"query": "Anna"}},
-              {"call": "messages.send", "args": {"room": "!abc:example.com", "text": "Found it"}}
+              {"call": "matrix.send", "args": {"room": "!abc:example.com", "text": "Found it"}}
             ]
             """.trimIndent(),
         )
@@ -35,7 +35,7 @@ class PrismScriptToolTest {
         assertTrue(results.all { it.ok })
         val formatted = PrismScriptRunner.format(results)
         assertTrue(formatted.contains("[0] mail.search (OK):"))
-        assertTrue(formatted.contains("[2] messages.send (OK):"))
+        assertTrue(formatted.contains("[2] matrix.send (OK):"))
     }
 
     @Test
@@ -63,15 +63,18 @@ class PrismScriptToolTest {
     }
 
     @Test
-    fun rethrowsCancellationExceptionWithoutSwallowing() {
-        val calls = PrismScriptRunner.parse("""[{"call": "mail.search", "args": {}}]""")
-        assertFailsWith<CancellationException> {
-            runBlocking {
-                PrismScriptRunner.run(calls) { _, _ ->
-                    throw CancellationException("turn stopped")
-                }
-            }
+    fun returnsCompletedStepsAndStoppedMarkerOnCancellation() = runBlocking {
+        val calls = PrismScriptRunner.parse(
+            """[{"call": "mail.search", "args": {}}, {"call": "matrix.send", "args": {}}]""",
+        )
+        val results = PrismScriptRunner.run(calls) { toolName, _ ->
+            if (toolName == Tools.MATRIX_SEND) throw CancellationException("turn stopped")
+            "found 2"
         }
+        assertEquals(2, results.size)
+        assertTrue(results[0].ok)
+        assertFalse(results[1].ok)
+        assertEquals("stopped at step 1", results[1].text)
     }
 
     @Test
@@ -128,6 +131,6 @@ class PrismScriptToolTest {
     fun aliasesResolveBothSdkAndLegacyNames() {
         assertEquals(Tools.MAIL_LIST, PrismSdkAliases.resolveToolName("mail.search"))
         assertEquals(Tools.MAIL_LIST, PrismSdkAliases.resolveToolName("mail_list"))
-        assertEquals(Tools.MATRIX_SEND, PrismSdkAliases.resolveToolName("messages.send"))
+        assertEquals(Tools.MATRIX_SEND, PrismSdkAliases.resolveToolName("matrix.send"))
     }
 }

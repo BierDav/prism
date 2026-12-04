@@ -40,11 +40,11 @@ object PrismSdkAliases {
         "mail.search" to Tools.MAIL_LIST,
         "mail.get" to Tools.MAIL_READ,
         "mail.send" to Tools.MAIL_SEND,
-        // Messages / Matrix (@prism/sdk prism.messages.*)
-        "messages.rooms" to Tools.MATRIX_ROOMS,
-        "messages.read" to Tools.MATRIX_READ,
-        "messages.send" to Tools.MATRIX_SEND,
-        "messages.edit" to Tools.MATRIX_EDIT,
+        // Messages / Matrix (on-device Matrix session; sends immediately unlike SDK prism.messages.send)
+        "matrix.rooms" to Tools.MATRIX_ROOMS,
+        "matrix.read" to Tools.MATRIX_READ,
+        "matrix.send" to Tools.MATRIX_SEND,
+        "matrix.edit" to Tools.MATRIX_EDIT,
         // Web
         "web.search" to Tools.WEB_SEARCH,
         "web.fetch" to Tools.WEB_FETCH,
@@ -144,7 +144,8 @@ object PrismScriptRunner {
             val result = try {
                 PrismStepResult(idx, step.call, ok = true, text = dispatch(resolved, step.args))
             } catch (e: CancellationException) {
-                throw e
+                results.add(PrismStepResult(idx, step.call, ok = false, text = "stopped at step $idx"))
+                break
             } catch (e: Exception) {
                 PrismStepResult(idx, step.call, ok = false, text = e.message ?: e.javaClass.simpleName)
             }
