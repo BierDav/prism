@@ -393,6 +393,12 @@ impl PrismClient {
         peer_syncs(&report)
     }
 
+    /// Runs one sync pass with known peers and returns Rocky's whole report,
+    /// for diagnostics (`GET /v1/rocky/status?sync=1`).
+    pub async fn rocky_sync_report(&self) -> Result<rocky_sdk::SyncReport, PrismError> {
+        self.db.sync_now().await.map_err(storage_err)
+    }
+
     /// Adds one peer from its contact and returns its node key (hex), as
     /// [`PeerSync::node`] names it. Adding a known peer again changes nothing.
     pub async fn add_peer(&self, contact: &str) -> Result<String, PrismError> {
