@@ -8,8 +8,10 @@
 #   or, when no Rust it links changed, the one an earlier run built (cache).
 # - build: the unsigned release APK with the Kotlin Toolchain (`./kotlin`,
 #   android/build.py). It holds a stand-in for Rocky's library, so it never
-#   waits for cargo: the bindings come from a host library with the same
-#   FFI (rocky-prism-ffi, uniffi-bindgen), however old its other Rust is.
+#   waits for Rocky's cargo build: the bindings come from a host library with
+#   the same FFI (rocky-prism-ffi, uniffi-bindgen), however old its other
+#   Rust is. The Markdown engine's small library (vendor/enriched-markdown)
+#   it builds itself.
 # - publish (needs both): cuts the phone's, the TV's, the watch's and the
 #   universal APK from it with the real library (android/variants.py --lib),
 #   signs each and uploads it to https://prism.quickme.at (publish.py --dist),
@@ -61,6 +63,8 @@ on:
       - worker/**
       - shared/**
       - android/**
+      # The assistant's Markdown engine (vendor/enriched-markdown).
+      - vendor/**
       - .github/gradle/**
       - .github/workflows/android.yaml
   workflow_dispatch:
@@ -187,9 +191,10 @@ jobs:
           key: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'uniffi-bindgen/**', 'build-plugins/uniffi/**', 'build-plugins/support/**') }}
           restore-keys: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-
 
-      # The FFI changed: the build plugin builds the host library itself.
+      # The Markdown engine's library (vendor/enriched-markdown: C and C++
+      # through a small crate, about a minute for both ABIs) is built here,
+      # and when the FFI changed, the host library too.
       - name: Rust toolchain
-        if: steps.uniffi.outputs.cache-matched-key == ''
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
@@ -390,8 +395,9 @@ jobs:
           path: ${{ env.PRISM_UNIFFI_CACHE }}
           key: android-uniffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.ffi.outputs.key }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rocky-prism/**', 'rocky-prism-ffi/**', 'worker/**', 'uniffi-bindgen/**', 'build-plugins/uniffi/**', 'build-plugins/support/**') }}
 
+      # Always: the Markdown engine's Android library and its host build
+      # (android/test/MarkdownTest.kt) need it too.
       - name: Rust toolchain
-        if: steps.uniffi.outputs.cache-hit != 'true'
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"

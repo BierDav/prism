@@ -1,8 +1,9 @@
-// The little Markdown the assistant writes, parsed for the transcript:
-// paragraphs, headings, bullet and numbered lists, fenced code, and inside
-// lines **bold**, *italic*, `code` and [links](https://…). Anything else
-// stays as it was written. The model's text is untrusted: this only styles
-// it, and links show their target (assistant/Transcript UI).
+// The little Markdown the assistant writes, parsed for what is read aloud
+// (core/Speech.kt) and its plain text: paragraphs, headings, bullet and
+// numbered lists, fenced code, and inside lines **bold**, *italic*, `code`
+// and [links](https://…). Anything else stays as it was written. The
+// transcript renders the Markdown with enriched-markdown instead
+// (assistant/AssistantMarkdown.kt).
 
 package at.quickme.prism.assistant.core
 

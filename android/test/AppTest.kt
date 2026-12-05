@@ -34,6 +34,7 @@ class AppTest {
     @Test fun screenContext() = screenContextChecks()
     @Test fun smartHome() = smartHomeChecks()
     @Test fun googlePeople() = googlePeopleChecks()
+    @Test fun markdown() = markdownChecks()
 
     /** The remote-write body, decoded by the reference snappy too (remote_write_decode.py) where python3 has it. */
     @Test

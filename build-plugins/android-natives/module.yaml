@@ -3,12 +3,13 @@
 #
 # - A Rust crate's cdylib for every ABI the app packages, cross-compiled by
 #   cargo with the NDK's clang (../support/Android.kt finds the NDK;
-#   sdkmanager installs it when it is missing).
+#   sdkmanager installs it when it is missing), and more crates' (`crates`).
 # - Prebuilt archives (NetBird's client library, the shell starter),
 #   downloaded by hash: their lib/<abi>/*.so, and their java/ sources, which
 #   compile with the module.
 #
-# android/ enables it for rocky-prism-ffi and android/prebuilts.
+# android/ enables it for rocky-prism-ffi, the Markdown engine
+# (vendor/enriched-markdown) and android/prebuilts.
 product: jvm/amper-plugin
 
 description: Builds a Rust cdylib for Android and unpacks prebuilt native libraries into the module's jniLibs

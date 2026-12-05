@@ -1,0 +1,38 @@
+# Software Mansion's enriched-markdown (README.md here): the Markdown engine
+# T3 Code's mobile app renders chat with, vendored without React Native.
+# The app's assistant renders its answers with it (android/src/at/quickme/
+# prism/assistant/AssistantMarkdown.kt). Its parser is native: libprism_markdown.so,
+# this directory's Rust crate (Cargo.toml) around the C/C++ core, which
+# android/'s ../../build-plugins/android-natives builds for every ABI the APK
+# packages (the toolchain packages only an app module's jniLibs/).
+product:
+  type: kmp/lib
+  platforms: [android]
+
+apply:
+  - ../../kotlin.module-template.yaml
+
+dependencies:
+  - $libs.androidx.core: exported
+  - $libs.androidx.customview
+  - $libs.coroutines.android
+  - $libs.compose.runtime
+  - $libs.compose.ui
+  - $libs.compose.foundation
+  - $libs.material3
+  # Upstream's image loader (utils/text/ImageDownloader.kt). Prism's
+  # assistant never loads an image from the model's text (README.md), but the
+  # renderer compiles against it; the app has OkHttp anyway (Ktor's engine).
+  - $libs.okhttp
+
+settings:
+  android:
+    namespace: com.swmansion.enriched.markdown
+    compileSdk:
+      apiLevel: 37
+      minorApiLevel: 1
+    minSdk: 31
+  compose: enabled
+  kotlin:
+    # Upstream's code, kept as it is: its warnings are not Prism's to fix.
+    allWarningsAsErrors: false

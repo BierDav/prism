@@ -8,6 +8,7 @@ modules:
   - build-plugins/support
   - build-plugins/uniffi
   - shared
+  - vendor/enriched-markdown
 plugins:
   - ./build-plugins/uniffi
   - ./build-plugins/android-natives
