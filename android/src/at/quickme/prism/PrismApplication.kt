@@ -17,8 +17,10 @@ class PrismApplication : Application() {
             options.environment = if (isDebug) "debug" else "production"
             options.tracesSampleRate = if (isDebug) 1.0 else 0.1
             options.logs.isEnabled = true
+            // Disabled until embedded AndroidView WebViews (BrowserActivity, T3Activity)
+            // are explicitly masked and verified on-device.
             options.sessionReplay.sessionSampleRate = 0.0
-            options.sessionReplay.onErrorSampleRate = 1.0
+            options.sessionReplay.onErrorSampleRate = 0.0
         }
     }
 
