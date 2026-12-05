@@ -21,14 +21,12 @@ import at.quickme.prism.assistant.core.Transcript
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -274,16 +272,16 @@ class SteeringTest {
                 prepareTimeoutMs = 2_000L,
             )
 
-            val first = launch(Dispatchers.Default) { turns.send(Steering("one")) }
+            val first = withContext(main) { turns.post(Steering("one")) }
             requestStarted.await()
 
-            // Two steers arrive while the original request is in flight: steer1 is ready, steer2 is preparing.
-            val steer1 = launch(Dispatchers.Default) { turns.send(Steering("two")) }
-            val steer2 = launch(Dispatchers.Default) {
-                turns.send(Steering("three"), capture = { steer2Capturing.complete(Unit); steer2Shot.await() })
+            // Two steers arrive in order while the original request is in flight: steer1 is ready, steer2 is preparing.
+            val (steer1, steer2) = withContext(main) {
+                val s1 = turns.post(Steering("two"))
+                val s2 = turns.post(Steering("three"), capture = { steer2Capturing.complete(Unit); steer2Shot.await() })
+                s1 to s2
             }
             steer2Capturing.await()
-            delay(30) // steer1 is ready in queue behind/ahead while steer2 prepares
 
             // Original request fails; failure exit must await and drain both steers instead of spawning extra turns.
             failRequest.complete(Unit)
@@ -368,16 +366,16 @@ class SteeringTest {
                 prepareTimeoutMs = 2_000L,
             )
 
-            val first = launch(Dispatchers.Default) { turns.send(Steering("one")) }
+            val first = withContext(main) { turns.post(Steering("one")) }
             followUpStarted.await()
 
-            // Two late steers arrive while the steered follow-up request is in flight.
-            val steer2 = launch(Dispatchers.Default) { turns.send(Steering("three")) }
-            val steer3 = launch(Dispatchers.Default) {
-                turns.send(Steering("four"), capture = { steer3Capturing.complete(Unit); steer3Shot.await() })
+            // Two late steers arrive in order while the steered follow-up request is in flight.
+            val (steer2, steer3) = withContext(main) {
+                val s2 = turns.post(Steering("three"))
+                val s3 = turns.post(Steering("four"), capture = { steer3Capturing.complete(Unit); steer3Shot.await() })
+                s2 to s3
             }
             steer3Capturing.await()
-            delay(30)
 
             // Follow-up request fails; failure exit must await and drain both late steers into this turn.
             failFollowUp.complete(Unit)

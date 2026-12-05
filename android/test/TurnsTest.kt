@@ -10,6 +10,9 @@ import at.quickme.prism.assistant.Steering
 import at.quickme.prism.assistant.Turns
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -23,6 +26,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -460,13 +464,13 @@ class TurnsTest {
         )
         val first = launch(Dispatchers.Default) { t.send(Steering("one")) }
         while (!onMain { t.running }) Thread.yield()
-        // Two steers arrive while the first turn runs: steer1 is ready, steer2 is still preparing.
-        val steer1 = launch(Dispatchers.Default) { t.send(Steering("two")) }
-        val steer2 = launch(Dispatchers.Default) {
-            t.send(Steering("three"), capture = { secondCapturing.complete(Unit); secondShot.await() })
+        // Two steers arrive in order while the first turn runs: steer1 is ready, steer2 is still preparing.
+        val (steer1, steer2) = onMain {
+            val s1 = t.post(Steering("two"))
+            val s2 = t.post(Steering("three"), capture = { secondCapturing.complete(Unit); secondShot.await() })
+            s1 to s2
         }
         secondCapturing.await()
-        Thread.sleep(30) // steer1 is ready, steer2 is preparing
         gate.complete(Unit)
         // Let steer2 finish preparing shortly after turn one reaches awaitDrain.
         Thread.sleep(50)
@@ -679,5 +683,247 @@ class TurnsTest {
         ticketShot.complete(null)
         withTimeout(5_000) { steer.join() }
         assertEquals(listOf("a:one", "a:two"), log.turns)
+    }
+
+    @Test
+    fun resolveOrLoadReturnsNullWhenConversationDeletedWhileLoading() = runBlocking {
+        val registry = SessionRegistry<Any>()
+        val mainThread = onMain { Thread.currentThread() }
+        var deleted = false
+        val isDeletedThreads = mutableListOf<Thread>()
+        val loadingStarted = CompletableDeferred<Unit>()
+        val snapshotReady = CompletableDeferred<String>()
+        var openCalls = 0
+
+        val resolving = async(Dispatchers.Default) {
+            registry.resolveOrLoad(
+                id = "conv-del",
+                main = main,
+                isDeleted = {
+                    synchronized(isDeletedThreads) { isDeletedThreads += Thread.currentThread() }
+                    deleted
+                },
+                load = {
+                    withContext(Dispatchers.IO) {
+                        loadingStarted.complete(Unit)
+                        snapshotReady.await()
+                    }
+                },
+                open = {
+                    openCalls++
+                    Any().also { registry.register("conv-del", it) }
+                },
+            )
+        }
+
+        loadingStarted.await()
+        // Delete happens on Main while load() is suspended off Main.
+        onMain { deleted = true }
+        snapshotReady.complete("stale-snapshot")
+
+        val session = withTimeout(5_000) { resolving.await() }
+        assertNull(session, "conversation deleted during load() must not be reopened")
+        assertEquals(0, openCalls, "deleted conversation must never construct or open a session")
+        assertNull(registry.get("conv-del"), "deleted conversation must never be registered")
+        assertEquals(listOf(mainThread, mainThread), synchronized(isDeletedThreads) { isDeletedThreads.toList() })
+    }
+
+    @Test
+    fun resolveOrLoadReturnsNullWithoutLoadingWhenAlreadyDeleted() = runBlocking {
+        val registry = SessionRegistry<Any>()
+        var loadCalls = 0
+        var openCalls = 0
+
+        val session = registry.resolveOrLoad(
+            id = "conv-gone",
+            main = main,
+            isDeleted = { true },
+            load = {
+                loadCalls++
+                "snapshot"
+            },
+            open = {
+                openCalls++
+                Any().also { registry.register("conv-gone", it) }
+            },
+        )
+
+        assertNull(session)
+        assertEquals(0, loadCalls)
+        assertEquals(0, openCalls)
+        assertNull(registry.get("conv-gone"))
+    }
+
+    @Test
+    fun resolveOrLoadSharesSingleLiveSessionAcrossConcurrentOpens() = runBlocking {
+        val registry = SessionRegistry<Any>()
+        val firstLoading = CompletableDeferred<Unit>()
+        val secondLoading = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var openCalls = 0
+
+        val first = async(Dispatchers.Default) {
+            registry.resolveOrLoad(
+                id = "conv-shared",
+                main = main,
+                isDeleted = { false },
+                load = {
+                    withContext(Dispatchers.IO) {
+                        firstLoading.complete(Unit)
+                        release.await()
+                        "snap-1"
+                    }
+                },
+                open = {
+                    openCalls++
+                    Any().also { registry.register("conv-shared", it) }
+                },
+            )
+        }
+        val second = async(Dispatchers.Default) {
+            registry.resolveOrLoad(
+                id = "conv-shared",
+                main = main,
+                isDeleted = { false },
+                load = {
+                    withContext(Dispatchers.IO) {
+                        secondLoading.complete(Unit)
+                        release.await()
+                        "snap-2"
+                    }
+                },
+                open = {
+                    openCalls++
+                    Any().also { registry.register("conv-shared", it) }
+                },
+            )
+        }
+
+        firstLoading.await()
+        secondLoading.await()
+        release.complete(Unit)
+
+        val (s1, s2) = withTimeout(5_000) { first.await() to second.await() }
+        assertEquals(1, openCalls, "concurrent opens must share one registered session")
+        assertSame(s1, s2)
+        assertSame(s1, registry.get("conv-shared"))
+    }
+
+    @Test
+    fun stopMarksTurnStoppedUnderQueueLockBeforeWakingOffMainAwaitDrain() = runBlocking {
+        val log = Log()
+        val enterAwaitDrain = CompletableDeferred<Unit>()
+        val awaiting = CompletableDeferred<Unit>()
+        val capturing = CompletableDeferred<Unit>()
+        val shot = CompletableDeferred<AssistAttachment?>()
+        val awaitDrainDone = CountDownLatch(1)
+        val stopping = AtomicBoolean(false)
+        val wokeBeforeCancel = AtomicBoolean(false)
+        val drainedByOne = AtomicReference<List<String>?>(null)
+
+        val t = Turns(
+            scope,
+            main,
+            { "a" },
+            {},
+            { turn ->
+                synchronized(log) { log.turns += "${turn.conversation}:${turn.message.text}" }
+                if (turn.message.text == "one") {
+                    enterAwaitDrain.await()
+                    withContext(Dispatchers.Default + NonCancellable) {
+                        awaiting.complete(Unit)
+                        drainedByOne.set(turn.awaitDrain().map { it.text })
+                        awaitDrainDone.countDown()
+                    }
+                }
+            },
+            prepareTimeoutMs = 5_000L,
+            onPreparing = { preparing ->
+                // Runs on Main inside stop() right after prepDone.complete() and before stopping.cancel().
+                // Waiting here forces the off-Main awaitDrain to wake in that gap and proves it sees
+                // the stop state under the queue lock without consuming the ready steer.
+                if (!preparing && stopping.get()) {
+                    wokeBeforeCancel.set(awaitDrainDone.await(2, TimeUnit.SECONDS))
+                }
+            },
+        )
+
+        val first = onMain { t.post(Steering("one")) }
+        while (!onMain { t.running }) Thread.yield()
+        val (ready, prep) = onMain {
+            val s1 = t.post(Steering("two"))
+            val s2 = t.post(Steering("three"), capture = { capturing.complete(Unit); shot.await() })
+            s1 to s2
+        }
+        capturing.await()
+        enterAwaitDrain.complete(Unit)
+        awaiting.await()
+        delay(30) // turn one is now suspended inside awaitDrain off Main
+
+        onMain {
+            stopping.set(true)
+            t.stop()
+        }
+
+        withTimeout(5_000) {
+            first.join()
+            ready.join()
+            prep.join()
+        }
+        assertTrue(wokeBeforeCancel.get(), "off-Main awaitDrain should wake before stopping.cancel() runs")
+        assertEquals(emptyList(), drainedByOne.get(), "stopped turn must not consume the ready steer")
+        assertEquals(listOf("a:one", "a:two"), synchronized(log) { log.turns.toList() })
+        assertTrue(onMain { t.idle })
+    }
+
+    @Test
+    fun stopNeverLetsOffMainDrainConsumeReadySteer() = runBlocking {
+        repeat(25) {
+            val log = Log()
+            val enterAwaitDrain = CompletableDeferred<Unit>()
+            val awaiting = CompletableDeferred<Unit>()
+            val capturing = CompletableDeferred<Unit>()
+            val shot = CompletableDeferred<AssistAttachment?>()
+            val drainedByOne = AtomicReference<List<String>>(emptyList())
+
+            val t = Turns(
+                scope,
+                main,
+                { "a" },
+                {},
+                { turn ->
+                    synchronized(log) { log.turns += "${turn.conversation}:${turn.message.text}" }
+                    if (turn.message.text == "one") {
+                        enterAwaitDrain.await()
+                        withContext(Dispatchers.Default + NonCancellable) {
+                            awaiting.complete(Unit)
+                            drainedByOne.set(turn.awaitDrain().map { it.text })
+                        }
+                    }
+                },
+                prepareTimeoutMs = 5_000L,
+            )
+
+            val first = onMain { t.post(Steering("one")) }
+            while (!onMain { t.running }) Thread.yield()
+            val (ready, prep) = onMain {
+                val s1 = t.post(Steering("two"))
+                val s2 = t.post(Steering("three"), capture = { capturing.complete(Unit); shot.await() })
+                s1 to s2
+            }
+            capturing.await()
+            enterAwaitDrain.complete(Unit)
+            awaiting.await()
+            onMain { t.stop() }
+
+            withTimeout(5_000) {
+                first.join()
+                ready.join()
+                prep.join()
+            }
+            assertEquals(emptyList(), drainedByOne.get(), "stopped turn must never consume ready steer")
+            assertEquals(listOf("a:one", "a:two"), synchronized(log) { log.turns.toList() })
+            assertTrue(onMain { t.idle })
+        }
     }
 }

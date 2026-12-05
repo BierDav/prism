@@ -123,10 +123,14 @@ class Turns(
     ) {
         internal lateinit var job: Job
         internal val cancelled: CompletableJob = Job()
+        /** Set under [queue] before waking any waiter or cancelling [job]. */
+        @Volatile
+        internal var stopped = false
 
         internal fun cancel() {
-            job.cancel()
+            synchronized(queue) { stopped = true }
             cancelled.complete()
+            job.cancel()
         }
 
         /** The latest message Koog has seen, including its context if Koog hands off. */
@@ -176,7 +180,7 @@ class Turns(
             val budgetNs = prepareTimeoutMs.coerceIn(0L, Long.MAX_VALUE / 1_000_000L) * 1_000_000L
             val deadlineNs = System.nanoTime() + budgetNs
             while (true) {
-                if (job.isCancelled) return emptyList()
+                if (stopped || job.isCancelled) return emptyList()
                 val remainingNs = deadlineNs - System.nanoTime()
                 val remainingMs = if (remainingNs > 0L) (remainingNs + 999_999L) / 1_000_000L else 0L
                 val (pending, drained) = takeOrPending(this, waitForPreparing = remainingMs > 0L)
@@ -187,7 +191,11 @@ class Turns(
                         cancelled.onJoin { false }
                     }
                 }
-                if (completed != true) return drain()
+                when (completed) {
+                    true -> continue
+                    false -> return emptyList()
+                    null -> return drain()
+                }
             }
         }
     }
@@ -224,15 +232,27 @@ class Turns(
          * one still runs (what else is queued starts the next, as with [stop]).
          */
         fun cancel() {
-            val (queued, by) = synchronized(queue) { queue.remove(this) to takenBy }
+            var stopTurn: Turn? = null
+            val queued = synchronized(queue) {
+                if (queue.remove(this)) {
+                    true
+                } else {
+                    val by = takenBy
+                    if (by != null && current === by) {
+                        by.stopped = true
+                        stopTurn = by
+                    }
+                    false
+                }
+            }
             if (queued) {
                 preparation?.cancel()
                 prepDone.complete()
                 done.complete()
                 updatePreparing()
                 pump()
-            } else if (by != null && current === by) {
-                by.cancel()
+            } else {
+                stopTurn?.cancel()
             }
         }
     }
@@ -480,11 +500,11 @@ class Turns(
      * otherwise atomically drains every ready ticket in that prefix.
      */
     private fun takeOrPending(t: Turn, waitForPreparing: Boolean): Pair<Job?, List<Steering>> {
-        // Stopped: what is queued starts the next turn rather than vanish into this one.
-        if (t.job.isCancelled) return null to emptyList()
         val local = ArrayList<Sent>()
         var pending: Job? = null
         val taken = synchronized(queue) {
+            // Stopped: what is queued starts the next turn rather than vanish into this one.
+            if (t.stopped || t.job.isCancelled) return@synchronized emptyList<Sent>()
             if (waitForPreparing) {
                 for (item in queue) {
                     if (item.conversation != t.conversation) break
@@ -535,16 +555,19 @@ class Turns(
     /** Stops the running turn and cancels any preparing tickets of the current conversation; what is ready starts the next. Main thread. */
     fun stop() {
         val conv = conversation()
+        val stopping = current
         val gone = synchronized(queue) {
+            stopping?.stopped = true
             queue.filter { it.preparing && it.conversation == conv }.also { queue.removeAll(it.toSet()) }
         }
+        stopping?.cancelled?.complete()
         gone.forEach {
             it.preparation?.cancel()
             it.prepDone.complete()
             it.done.complete()
         }
         updatePreparing()
-        current?.cancel()
+        stopping?.cancel()
         if (gone.isNotEmpty()) pump()
     }
 
@@ -585,6 +608,29 @@ internal class SessionRegistry<T : Any> {
     /** Returns the live session for [id] if one exists, otherwise invokes [create]. */
     fun resolve(id: String?, create: () -> T): T = synchronized(live) {
         id?.let { live[it] } ?: create()
+    }
+
+    /**
+     * Returns the live session for [id] if one exists, otherwise loads it via
+     * [load] and opens it via [open] on [main]. Checks [isDeleted] before
+     * loading and again on [main] after loading, returning null if deleted (or
+     * if [load] returns null) so a conversation deleted while [load] was
+     * suspended is never reopened or registered. Re-checks the registry on
+     * [main] after loading so concurrent opens share a single live session.
+     */
+    suspend fun <S : Any> resolveOrLoad(
+        id: String,
+        main: CoroutineContext,
+        isDeleted: () -> Boolean,
+        load: suspend () -> S?,
+        open: (S) -> T,
+    ): T? = withContext(main) {
+        if (isDeleted()) return@withContext null
+        get(id) ?: run {
+            val loaded = load() ?: return@withContext null
+            if (isDeleted()) return@withContext null
+            get(id) ?: open(loaded)
+        }
     }
 
     /**

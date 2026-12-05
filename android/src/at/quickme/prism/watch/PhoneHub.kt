@@ -398,7 +398,7 @@ object PhoneHub {
             AssistantSession(app, resume = false)
         } else {
             try {
-                AssistantSession.resolve(app, conversationId)
+                AssistantSession.resolve(app, conversationId) ?: AssistantSession(app, resume = false)
             } catch (e: PrismError) {
                 if (e.status != 404 && e.status != 410) throw e
                 AssistantSession(app, resume = false)

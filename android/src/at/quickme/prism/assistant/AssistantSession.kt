@@ -824,16 +824,25 @@ class AssistantSession(
 
         /**
          * Returns the live session for conversation [id], loading it from storage if
-         * evicted or not yet open. Checks the registry again on the main thread
-         * after loading so concurrent opens share a single live session.
+         * evicted or not yet open, or null if the conversation was deleted. Checks
+         * deletion and the registry again on the main thread after loading so a
+         * conversation deleted while loading is never reopened and concurrent opens
+         * share a single live session.
          */
-        internal suspend fun resolve(c: Context, id: String, capture: ScreenCapture = ScreenCapture.None): AssistantSession =
-            withContext(Dispatchers.Main.immediate) {
-                live(id) ?: run {
-                    val stored = ConversationStore.load(c, id)
-                    live(id) ?: AssistantSession(c, capture, resume = false).also { it.open(stored) }
-                }
-            }
+        internal suspend fun resolve(c: Context, id: String, capture: ScreenCapture = ScreenCapture.None): AssistantSession? =
+            live.resolveOrLoad(
+                id = id,
+                main = Dispatchers.Main.immediate,
+                isDeleted = { ConversationStore.isDeleted(c, id) },
+                load = {
+                    try {
+                        ConversationStore.load(c, id)
+                    } catch (e: PrismError) {
+                        if (e.status == 410) null else throw e
+                    }
+                },
+                open = { stored -> AssistantSession(c, capture, resume = false).also { it.open(stored) } },
+            )
 
         /** Changes when a session takes or leaves a conversation (Compose state: the strip reads [all]). */
         private val liveChanged = androidx.compose.runtime.mutableIntStateOf(0)

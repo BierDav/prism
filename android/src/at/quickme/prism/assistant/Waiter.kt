@@ -245,12 +245,13 @@ object Waiter {
             ) {
                 delay(2000)
             }
-            session = AssistantSession.resolve(app, w.conversationId)
+            session = AssistantSession.resolve(app, w.conversationId) ?: return
             if (!session.configured) return notify(app, w, "${Waits.what(w).replaceFirstChar { it.uppercase() }} came; the assistant isn't set up on this phone.")
             if (!session.running || android.os.SystemClock.elapsedRealtime() >= deadline) break
         }
         // No screen: in the foreground, so Android lets its audio calls through.
         PushService.inForeground(app) { session.send(Waits.prompt(w, event), shown = Waits.shown(w), background = true) }
+        if (ConversationStore.isDeleted(app, w.conversationId)) return
         val current = AssistantSession.live(w.conversationId) ?: session
         val said = current.transcript.entries.lastOrNull { it is Entry.Answer || it is Entry.Problem }
         val text = when (said) {
