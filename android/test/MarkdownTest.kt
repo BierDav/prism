@@ -570,7 +570,7 @@ private fun renderGuardChecks() {
     )
     val measureOk = guard.runMeasureOrLayout(
         phase = "measure",
-        currentRenderId = 3L,
+        currentRenderId = { 3L },
         clearOnFailure = {
             cleared++
             throw RuntimeException("cleanup error should not block fallback")
@@ -595,7 +595,7 @@ private fun renderGuardChecks() {
     // A follow-up onLayout error on the same failed render does not double-invoke onRenderResult(true).
     val followUpLayoutOk = guard.runMeasureOrLayout(
         phase = "layout",
-        currentRenderId = 3L,
+        currentRenderId = { 3L },
         clearOnFailure = { cleared++ },
         onRenderFailed = { rejectedMarkdowns += it },
     ) {
@@ -610,7 +610,7 @@ private fun renderGuardChecks() {
     val deferredForLayout = guard.runApply(renderId = 4L, markdown = "deferred-layout", hasWidth = false, hasSegments = true, clearOnFailure = { cleared++ }) {}
     val measureSucceeded = guard.runMeasureOrLayout(
         phase = "measure",
-        currentRenderId = 4L,
+        currentRenderId = { 4L },
         clearOnFailure = { cleared++ },
         onRenderFailed = { rejectedMarkdowns += it },
     ) {}
@@ -620,7 +620,7 @@ private fun renderGuardChecks() {
     )
     val layoutFailed = guard.runMeasureOrLayout(
         phase = "layout",
-        currentRenderId = 4L,
+        currentRenderId = { 4L },
         clearOnFailure = { cleared++ },
         onRenderFailed = { rejectedMarkdowns += it },
     ) {
@@ -636,8 +636,8 @@ private fun renderGuardChecks() {
 
     // Successful deferred measure + layout clears deferred flag without reporting failure.
     guard.runApply(renderId = 5L, markdown = "healthy-deferred", hasWidth = false, hasSegments = true, clearOnFailure = { cleared++ }) {}
-    guard.runMeasureOrLayout(phase = "measure", currentRenderId = 5L, clearOnFailure = { cleared++ }, onRenderFailed = { rejectedMarkdowns += it }) {}
-    val layoutSucceeded = guard.runMeasureOrLayout(phase = "layout", currentRenderId = 5L, clearOnFailure = { cleared++ }, onRenderFailed = { rejectedMarkdowns += it }) {}
+    guard.runMeasureOrLayout(phase = "measure", currentRenderId = { 5L }, clearOnFailure = { cleared++ }, onRenderFailed = { rejectedMarkdowns += it }) {}
+    val layoutSucceeded = guard.runMeasureOrLayout(phase = "layout", currentRenderId = { 5L }, clearOnFailure = { cleared++ }, onRenderFailed = { rejectedMarkdowns += it }) {}
     check(
         layoutSucceeded &&
             !guard.hasDeferredMeasurement &&
@@ -656,7 +656,7 @@ private fun renderGuardChecks() {
     // Render B is now queued (currentRenderId advances to 11L), while render A's segments are still displayed.
     val staleMeasureOk = guard.runMeasureOrLayout(
         phase = "measure",
-        currentRenderId = 11L,
+        currentRenderId = { 11L },
         clearOnFailure = { staleCleared++ },
         onFailureFallback = { staleFallback++ },
         onRenderFailed = { staleFailures += it },
@@ -676,8 +676,8 @@ private fun renderGuardChecks() {
     )
     // Render B then lands, measures, and lays out cleanly without being rejected.
     val appliedB = guard.runApply(renderId = 11L, markdown = "render B", hasWidth = false, hasSegments = true, clearOnFailure = { staleCleared++ }) {}
-    val measuredB = guard.runMeasureOrLayout(phase = "measure", currentRenderId = 11L, clearOnFailure = { staleCleared++ }, onRenderFailed = { staleFailures += it }) {}
-    val laidOutB = guard.runMeasureOrLayout(phase = "layout", currentRenderId = 11L, clearOnFailure = { staleCleared++ }, onRenderFailed = { staleFailures += it }) {}
+    val measuredB = guard.runMeasureOrLayout(phase = "measure", currentRenderId = { 11L }, clearOnFailure = { staleCleared++ }, onRenderFailed = { staleFailures += it }) {}
+    val laidOutB = guard.runMeasureOrLayout(phase = "layout", currentRenderId = { 11L }, clearOnFailure = { staleCleared++ }, onRenderFailed = { staleFailures += it }) {}
     check(
         appliedB &&
             measuredB &&
@@ -691,11 +691,11 @@ private fun renderGuardChecks() {
 
     // Stale deferred layout failure from streaming render A while continuation B is queued must NOT reject B.
     val appliedStreamA = guard.runApply(renderId = 12L, markdown = "stream prefix", hasWidth = false, hasSegments = true, clearOnFailure = { staleCleared++ }) {}
-    val measuredStreamA = guard.runMeasureOrLayout(phase = "measure", currentRenderId = 12L, clearOnFailure = { staleCleared++ }, onRenderFailed = { staleFailures += it }) {}
+    val measuredStreamA = guard.runMeasureOrLayout(phase = "measure", currentRenderId = { 12L }, clearOnFailure = { staleCleared++ }, onRenderFailed = { staleFailures += it }) {}
     // Streaming continuation B ("stream prefix + more") is queued (currentRenderId = 13L) before A lays out.
     val staleLayoutOk = guard.runMeasureOrLayout(
         phase = "layout",
-        currentRenderId = 13L,
+        currentRenderId = { 13L },
         clearOnFailure = { staleCleared++ },
         onRenderFailed = { staleFailures += it },
     ) {
@@ -709,7 +709,7 @@ private fun renderGuardChecks() {
     guard.runApply(renderId = 13L, markdown = "stream prefix + more", hasWidth = false, hasSegments = true, clearOnFailure = { staleCleared++ }) {}
     val failedStreamB = guard.runMeasureOrLayout(
         phase = "measure",
-        currentRenderId = 13L,
+        currentRenderId = { 13L },
         clearOnFailure = { staleCleared++ },
         onRenderFailed = { staleFailures += it },
     ) {
@@ -724,7 +724,7 @@ private fun renderGuardChecks() {
     guard.runApply(renderId = 14L, markdown = "same text", hasWidth = false, hasSegments = true, clearOnFailure = { staleCleared++ }) {}
     val staleSameTextOk = guard.runMeasureOrLayout(
         phase = "measure",
-        currentRenderId = 15L,
+        currentRenderId = { 15L },
         clearOnFailure = { staleCleared++ },
         onRenderFailed = { staleFailures += it },
     ) {
@@ -733,6 +733,86 @@ private fun renderGuardChecks() {
     check(
         !staleSameTextOk && staleFailures == listOf("stream prefix + more"),
         "deferred failure from an older render generation with the same markdown does not reject the newer queued render",
+    )
+
+    // Child callback queues a newer render during measure/layout and then throws: re-reading live currentRenderId prevents rejecting the new render.
+    var liveRenderId = 16L
+    var midPassCleared = 0
+    var midPassFallback = 0
+    val midPassFailures = mutableListOf<String>()
+    guard.runApply(renderId = 16L, markdown = "same text", hasWidth = false, hasSegments = true, clearOnFailure = { midPassCleared++ }) {}
+    val midMeasureOk = guard.runMeasureOrLayout(
+        phase = "measure",
+        currentRenderId = { liveRenderId },
+        clearOnFailure = { midPassCleared++ },
+        onFailureFallback = { midPassFallback++ },
+        onRenderFailed = { midPassFailures += it },
+    ) {
+        liveRenderId = 17L
+        throw IllegalStateException("child callback queued render 17 during measure and threw")
+    }
+    check(
+        !midMeasureOk &&
+            midPassCleared == 1 &&
+            midPassFallback == 1 &&
+            midPassFailures.isEmpty() &&
+            !guard.failedCurrentRender &&
+            guard.installedRenderId == null &&
+            guard.installedMarkdown == null,
+        "child callback bumping currentRenderId during measure before throwing does not report failure for the newly queued render",
+    )
+
+    guard.runApply(renderId = 17L, markdown = "same text", hasWidth = false, hasSegments = true, clearOnFailure = { midPassCleared++ }) {}
+    val measured17 = guard.runMeasureOrLayout(
+        phase = "measure",
+        currentRenderId = { liveRenderId },
+        clearOnFailure = { midPassCleared++ },
+        onRenderFailed = { midPassFailures += it },
+    ) {}
+    val midLayoutOk = guard.runMeasureOrLayout(
+        phase = "layout",
+        currentRenderId = { liveRenderId },
+        clearOnFailure = { midPassCleared++ },
+        onRenderFailed = { midPassFailures += it },
+    ) {
+        liveRenderId = 18L
+        throw RuntimeException("child callback queued render 18 during layout and threw")
+    }
+    check(
+        measured17 &&
+            !midLayoutOk &&
+            midPassCleared == 2 &&
+            midPassFailures.isEmpty() &&
+            !guard.failedCurrentRender &&
+            guard.installedRenderId == null &&
+            guard.installedMarkdown == null,
+        "child callback bumping currentRenderId during layout before throwing does not report failure for the newly queued render",
+    )
+
+    // Render 18 (same markdown) then lands, measures, and lays out cleanly.
+    val applied18 = guard.runApply(renderId = 18L, markdown = "same text", hasWidth = false, hasSegments = true, clearOnFailure = { midPassCleared++ }) {}
+    val measured18 = guard.runMeasureOrLayout(phase = "measure", currentRenderId = { liveRenderId }, clearOnFailure = { midPassCleared++ }, onRenderFailed = { midPassFailures += it }) {}
+    val laidOut18 = guard.runMeasureOrLayout(phase = "layout", currentRenderId = { liveRenderId }, clearOnFailure = { midPassCleared++ }, onRenderFailed = { midPassFailures += it }) {}
+    check(
+        applied18 && measured18 && laidOut18 && midPassFailures.isEmpty() && !guard.failedCurrentRender && guard.installedRenderId == 18L,
+        "render queued during a throwing measure/layout pass installs and completes cleanly",
+    )
+
+    // Cleanup callback bumping currentRenderId during failure recovery also suppresses stale failure reporting.
+    var cleanupRenderId = 19L
+    val cleanupFailures = mutableListOf<String>()
+    guard.runApply(renderId = 19L, markdown = "same text", hasWidth = false, hasSegments = true, clearOnFailure = {}) {}
+    val cleanupBumpedOk = guard.runMeasureOrLayout(
+        phase = "measure",
+        currentRenderId = { cleanupRenderId },
+        clearOnFailure = { cleanupRenderId = 20L },
+        onRenderFailed = { cleanupFailures += it },
+    ) {
+        throw IllegalStateException("measure failed; cleanup queued render 20")
+    }
+    check(
+        !cleanupBumpedOk && cleanupFailures.isEmpty() && !guard.failedCurrentRender && guard.installedRenderId == null,
+        "cleanup callback bumping currentRenderId during failure recovery does not report failure for the newly queued render",
     )
 
     guard.reset()

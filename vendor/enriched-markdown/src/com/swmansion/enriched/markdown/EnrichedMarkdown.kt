@@ -497,7 +497,9 @@ class EnrichedMarkdown(
     ) = mainHandler.post {
       if (renderId == currentRenderId) {
         val applied = landRenderedSegments(segments, renderId, request.markdown)
-        onRenderResult?.invoke(rejected || !applied, request.markdown)
+        if (renderId == currentRenderId) {
+          onRenderResult?.invoke(rejected || !applied, request.markdown)
+        }
       }
     }
     try {
@@ -605,7 +607,7 @@ class EnrichedMarkdown(
     val installedRenderId = renderGuard.installedRenderId
     renderGuard.runMeasureOrLayout(
       phase = "measure",
-      currentRenderId = currentRenderId,
+      currentRenderId = { currentRenderId },
       clearOnFailure = { clearSegmentsAfterFailure(installedRenderId) },
       onFailureFallback = {
         setMeasuredDimension(
@@ -653,7 +655,7 @@ class EnrichedMarkdown(
     val installedRenderId = renderGuard.installedRenderId
     renderGuard.runMeasureOrLayout(
       phase = "layout",
-      currentRenderId = currentRenderId,
+      currentRenderId = { currentRenderId },
       clearOnFailure = { clearSegmentsAfterFailure(installedRenderId) },
       onRenderFailed = { failedMarkdown -> onRenderResult?.invoke(true, failedMarkdown) },
     ) {
@@ -803,7 +805,7 @@ class SegmentRenderGuard(
 
   fun runMeasureOrLayout(
     phase: String,
-    currentRenderId: Long,
+    currentRenderId: () -> Long,
     clearOnFailure: () -> Unit,
     onFailureFallback: () -> Unit = {},
     onRenderFailed: (String) -> Unit,
@@ -818,18 +820,22 @@ class SegmentRenderGuard(
     } catch (e: Throwable) {
       val failedRenderId = installedRenderId
       val failedMarkdown = installedMarkdown
-      val isCurrentRender = failedRenderId != null && failedRenderId == currentRenderId
-      val notify = !failedCurrentRender && isCurrentRender && failedMarkdown != null
+      val wasAlreadyFailed = failedCurrentRender
+      val isCurrentBeforeClear = failedRenderId != null && failedRenderId == currentRenderId()
       installedRenderId = null
       installedMarkdown = null
       hasDeferredMeasurement = false
-      if (isCurrentRender) {
+      if (isCurrentBeforeClear) {
         failedCurrentRender = true
       }
       runCatching { onError("Segment $phase failed: ${e.message}", e) }
       runCatching { clearOnFailure() }
       runCatching { onFailureFallback() }
-      if (notify) {
+      val isCurrentRender = failedRenderId != null && failedRenderId == currentRenderId()
+      if (isCurrentBeforeClear && !isCurrentRender && installedRenderId == null) {
+        failedCurrentRender = false
+      }
+      if (!wasAlreadyFailed && isCurrentRender && failedMarkdown != null) {
         onRenderFailed(failedMarkdown)
       }
       false
