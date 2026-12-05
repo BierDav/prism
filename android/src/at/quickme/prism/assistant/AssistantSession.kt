@@ -118,7 +118,7 @@ class AssistantSession(
     internal val agentId: String? get() = handoff?.second?.agentId?.takeIf { it.isNotBlank() }
 
     /** The conversation's ID in Rocky (Conversations.newId). */
-    var conversationId: String = (if (resume) memory.conversation() else null) ?: Conversations.newId()
+    var conversationId: String by mutableStateOf((if (resume) memory.conversation() else null) ?: Conversations.newId())
         private set
     private var createdAt: Long = (if (resume) memory.createdAt() else 0L).takeIf { it > 0 } ?: nowSeconds()
     /** When the conversation began, Unix s. */

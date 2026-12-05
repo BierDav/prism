@@ -12,6 +12,7 @@ tasks:
       library: ${pluginSettings.library}
       abis: ${pluginSettings.abis}
       rustAbis: ${pluginSettings.rustAbis}
+      crates: ${pluginSettings.crates}
       minSdk: ${pluginSettings.minSdk}
       ndkVersion: ${pluginSettings.ndkVersion}
       prebuilts: ${pluginSettings.prebuilts}

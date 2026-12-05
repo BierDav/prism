@@ -85,3 +85,11 @@
 -dontwarn com.google.j2objc.annotations.**
 -dontwarn javax.annotation.**
 -dontwarn org.checkerframework.**
+
+# The assistant's Markdown engine (vendor/enriched-markdown): its JNI adapter
+# (jni/PrismMarkdownJni.cpp) builds MarkdownASTNode through its constructor,
+# reads Md4cFlags' fields and registers the native methods by name.
+-keep class com.swmansion.enriched.markdown.parser.MarkdownASTNode { <init>(...); }
+-keep class com.swmansion.enriched.markdown.parser.MarkdownASTNode$NodeType { *; }
+-keep class com.swmansion.enriched.markdown.parser.Md4cFlags { <fields>; }
+-keepclasseswithmembers class com.swmansion.enriched.markdown.parser.** { native <methods>; }

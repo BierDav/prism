@@ -19,6 +19,13 @@ interface Settings {
      */
     val rustAbis: List<String> get() = listOf("arm64-v8a", "armeabi-v7a")
 
+    /**
+     * More crates' cdylibs, each as `<directory> <library>`: a crate with a cargo workspace of its own in that
+     * directory (relative to the project's root), and its library's name without `lib` and extension. Built like
+     * [crate], but for every one of [abis] (libraries every device loads), and never from PRISM_ANDROID_NATIVES_CACHE.
+     */
+    val crates: List<String> get() = emptyList()
+
     /** The API level the NDK's clang targets: the app's minSdk. */
     val minSdk: Int get() = 31
 

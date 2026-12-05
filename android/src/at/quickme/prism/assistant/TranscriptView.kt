@@ -189,8 +189,11 @@ fun AssistantTranscript(
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < 0.5f
     val entries = transcript.entries
-    // At its end from the first frame (a panel that appears at once shows
-    // no jump from its top): a list scrolled past its end stops at it.
+    // At its end from the first frame, as far as it is laid out then (a
+    // panel that appears at once shows no jump from its top): a list
+    // scrolled past its end stops at it. An answer's Markdown renders off
+    // the main thread (AssistantMarkdown.kt), so its full height can arrive
+    // a frame or more later.
     val list = rememberLazyListState(entries.size, 100_000)
     val surfaces = rememberSurfaceHost(entries, onAction, host)
     val seen = rememberSeenRows(transcript, running)
@@ -577,52 +580,16 @@ private fun ProblemLine(text: String) {
 
 // --- Markdown ---
 
-/** The assistant's Markdown (Markdown.kt), styled; links name their site. */
+/**
+ * The assistant's Markdown, rendered by enriched-markdown, the engine T3's
+ * app uses (AssistantMarkdown.kt); links name their site. [streaming] while
+ * the text still arrives: a T3 thread's answer T3 still runs
+ * (ThreadView.kt). The assistant's own answers arrive whole
+ * (Transcript.after adds an Entry.Answer once).
+ */
 @Composable
-fun MarkdownText(text: String, modifier: Modifier = Modifier) {
-    val colors = MaterialTheme.colorScheme
-    val blocks = remember(text) { Markdown.parse(text) }
-    SelectionContainer(modifier) {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            for (b in blocks) when (b) {
-                is Markdown.Block.Paragraph -> Text(spans(b.spans, colors.primary, colors.surfaceContainerHigh), style = MaterialTheme.typography.bodyLarge, color = colors.onSurface)
-                is Markdown.Block.Heading -> Text(
-                    spans(b.spans, colors.primary, colors.surfaceContainerHigh),
-                    style = if (b.level <= 2) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
-                    color = colors.onSurface,
-                )
-                is Markdown.Block.Item -> Row(Modifier.padding(start = (b.depth * 16).dp)) {
-                    Text(b.marker, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant, modifier = Modifier.width(22.dp))
-                    Text(spans(b.spans, colors.primary, colors.surfaceContainerHigh), style = MaterialTheme.typography.bodyLarge, color = colors.onSurface)
-                }
-                is Markdown.Block.Code -> Text(
-                    b.text,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    color = colors.onSurface,
-                    modifier = Modifier.fillMaxWidth().background(colors.surfaceContainerHigh, RoundedCornerShape(12.dp)).padding(12.dp),
-                )
-            }
-        }
-    }
-}
-
-private fun spans(spans: List<Markdown.Span>, link: Color, codeBackground: Color): AnnotatedString = buildAnnotatedString {
-    for (s in spans) {
-        val style = SpanStyle(
-            fontWeight = if (s.bold) FontWeight.SemiBold else null,
-            fontStyle = if (s.italic) FontStyle.Italic else null,
-            fontFamily = if (s.code) FontFamily.Monospace else null,
-            background = if (s.code) codeBackground else Color.Unspecified,
-        )
-        val target = s.link
-        if (target != null) {
-            withLink(LinkAnnotation.Url(target, TextLinkStyles(SpanStyle(color = link, textDecoration = TextDecoration.Underline)))) {
-                withStyle(style) { append(s.text) }
-            }
-            val host = runCatching { java.net.URI(target).host }.getOrNull()
-            if (host != null && !s.text.contains(host)) withStyle(SpanStyle(color = link.copy(alpha = 0.7f))) { append(" ($host)") }
-        } else withStyle(style) { append(s.text) }
-    }
+fun MarkdownText(text: String, modifier: Modifier = Modifier, streaming: Boolean = false) {
+    AssistantMarkdown(text, modifier, streaming)
 }
 
 private fun toolIcon(tool: String): ImageVector = when (tool) {
