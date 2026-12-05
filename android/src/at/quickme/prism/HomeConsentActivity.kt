@@ -25,6 +25,11 @@ class HomeConsentActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestId = intent.getLongExtra(EXTRA_REQUEST_ID, NO_REQUEST_ID)
+        if (requestId == NO_REQUEST_ID || !GoogleHome.consentStarted(requestId)) {
+            answered = true
+            finish()
+            return
+        }
         val forced = intent.getBooleanExtra(EXTRA_FORCE, false)
         val home = try {
             GoogleHome.client(this).also { it.registerActivityResultCallerForPermissions(this) }

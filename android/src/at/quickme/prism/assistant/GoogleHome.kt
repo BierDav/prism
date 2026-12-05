@@ -106,6 +106,17 @@ internal object GoogleHome {
     ).also { client = it }
 
     /**
+     * Acknowledges that HomeConsentActivity for [requestId] has started
+     * (`onCreate`), cancelling the unacknowledged-start expiry so the consent
+     * slot stays held until [consentDone]. Returns false when [requestId] has
+     * already expired or been superseded so the activity finishes without
+     * prompting.
+     */
+    fun consentStarted(requestId: Long): Boolean = consentFlow.markStarted(requestId).also { accepted ->
+        if (!accepted) Log.i(TAG, "consent: ignoring stale/expired activity start ($requestId)")
+    }
+
+    /**
      * HomeConsentActivity's answer for [requestId]: Google's [result], or null
      * when the owner left the screen. Late answers for superseded requests are
      * ignored.

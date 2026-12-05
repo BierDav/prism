@@ -393,6 +393,154 @@ class HomeSecurityAndConsentTest {
         assertEquals(HomeConsent.Outcome.Answered(null), job.await())
     }
 
+    @Test
+    fun unacknowledgedLaunchExpiresAfterStartTimeoutReleasesSlotAndAllowsSubsequentRequest() = runBlocking {
+        val flow = HomeConsentFlow<String>(startTimeoutMs = 60L)
+        val launches = CopyOnWriteArrayList<Pair<Long, Boolean>>()
+        val firstLaunched = CompletableDeferred<Long>()
+        val forcedLaunched = CompletableDeferred<Long>()
+
+        // Simulate Android BAL silently suppressing startActivity(): launch returns normally
+        // without throwing, and HomeConsentActivity.onCreate (markStarted) never runs.
+        val launcher = async {
+            flow.request(force = false, timeoutMs = 5_000) { id, force ->
+                launches.add(id to force)
+                firstLaunched.complete(id)
+            }
+        }
+        val firstId = firstLaunched.await()
+
+        val coalesced = async {
+            flow.request(force = false, timeoutMs = 5_000) { id, force ->
+                launches.add(id to force)
+            }
+        }
+        val queuedForced = async {
+            flow.request(force = true, timeoutMs = 5_000) { id, force ->
+                launches.add(id to force)
+                forcedLaunched.complete(id)
+            }
+        }
+
+        // Unacknowledged launch expires well before the 5s request timeout and releases the slot.
+        assertEquals(HomeConsent.Outcome.TimedOut, withTimeout(2_000) { launcher.await() })
+        assertEquals(HomeConsent.Outcome.TimedOut, withTimeout(2_000) { coalesced.await() })
+
+        // Queued forced caller unblocks automatically and launches a fresh consent request.
+        val forcedId = withTimeout(2_000) { forcedLaunched.await() }
+        assertTrue(forcedId > firstId)
+        assertEquals(listOf(firstId to false, forcedId to true), launches)
+        assertTrue(flow.markStarted(forcedId))
+        assertTrue(flow.complete(forcedId, "SUCCESS"))
+        assertEquals(HomeConsent.Outcome.Answered("SUCCESS"), queuedForced.await())
+
+        // Follow-up request after an unacknowledged launch with no queued waiter also succeeds.
+        var suppressedId = -1L
+        val suppressedOutcome = withTimeout(2_000) {
+            flow.request(force = false, timeoutMs = 5_000) { id, _ -> suppressedId = id }
+        }
+        assertEquals(HomeConsent.Outcome.TimedOut, suppressedOutcome)
+        assertTrue(suppressedId > forcedId)
+
+        val retryLaunched = CompletableDeferred<Long>()
+        val retry = async {
+            flow.request(force = false, timeoutMs = 5_000) { id, _ -> retryLaunched.complete(id) }
+        }
+        val retryId = withTimeout(2_000) { retryLaunched.await() }
+        assertTrue(retryId > suppressedId)
+        assertTrue(flow.markStarted(retryId))
+        assertTrue(flow.complete(retryId, "SUCCESS"))
+        assertEquals(HomeConsent.Outcome.Answered("SUCCESS"), retry.await())
+    }
+
+    @Test
+    fun acknowledgedLaunchHoldsSlotPastStartTimeoutUntilComplete() = runBlocking {
+        val flow = HomeConsentFlow<String>(startTimeoutMs = 50L)
+        val launches = CopyOnWriteArrayList<Pair<Long, Boolean>>()
+        val firstLaunched = CompletableDeferred<Long>()
+        val secondLaunched = CompletableDeferred<Long>()
+
+        val first = async {
+            flow.request(force = false, timeoutMs = 5_000) { id, force ->
+                launches.add(id to force)
+                firstLaunched.complete(id)
+            }
+        }
+        val id1 = firstLaunched.await()
+        assertTrue(flow.markStarted(id1))
+        assertTrue(flow.markStarted(id1), "re-acknowledging active requestId (e.g. recreation) must stay valid")
+
+        val forced = async {
+            flow.request(force = true, timeoutMs = 5_000) { id, force ->
+                launches.add(id to force)
+                secondLaunched.complete(id)
+            }
+        }
+
+        // Wait well past startTimeoutMs: slot must stay held while the activity is open.
+        delay(120)
+        assertFalse(first.isCompleted, "acknowledged consent must not expire on startTimeoutMs")
+        assertFalse(secondLaunched.isCompleted, "forced request must stay queued while acknowledged activity is open")
+        assertEquals(listOf(id1 to false), launches)
+
+        // Even if the original waiter cancels after startTimeoutMs, the slot stays held until complete().
+        first.cancelAndJoin()
+        val coalesced = async {
+            flow.request(force = false, timeoutMs = 5_000) { id, force ->
+                launches.add(id to force)
+            }
+        }
+        delay(80)
+        assertFalse(secondLaunched.isCompleted)
+        assertEquals(listOf(id1 to false), launches)
+
+        assertTrue(flow.complete(id1, "CANCELLED"))
+        assertEquals(HomeConsent.Outcome.Answered("CANCELLED"), coalesced.await())
+
+        val id2 = withTimeout(2_000) { secondLaunched.await() }
+        assertTrue(id2 > id1)
+        assertTrue(flow.markStarted(id2))
+        assertTrue(flow.complete(id2, "SUCCESS"))
+        assertEquals(HomeConsent.Outcome.Answered("SUCCESS"), forced.await())
+    }
+
+    @Test
+    fun lateMarkStartedOnExpiredRequestReturnsFalseWithoutDisturbingActiveRequest() = runBlocking {
+        val flow = HomeConsentFlow<String>(startTimeoutMs = 50L)
+
+        // Case 1: launch expired while its caller was waiting.
+        var expiredId1 = -1L
+        val outcome1 = withTimeout(2_000) {
+            flow.request(force = false, timeoutMs = 5_000) { id, _ -> expiredId1 = id }
+        }
+        assertEquals(HomeConsent.Outcome.TimedOut, outcome1)
+        assertFalse(flow.markStarted(expiredId1), "late markStarted on expired requestId must return false")
+        assertFalse(flow.complete(expiredId1, "SUCCESS"), "late complete on expired requestId must return false")
+
+        // Case 2: launcher cancelled before startTimeoutMs so no waiter remained, then startTimeoutMs elapsed.
+        val launched2 = CompletableDeferred<Long>()
+        val job2 = async {
+            flow.request(force = false, timeoutMs = 5_000) { id, _ -> launched2.complete(id) }
+        }
+        val expiredId2 = launched2.await()
+        job2.cancelAndJoin()
+        delay(80)
+        assertFalse(flow.markStarted(expiredId2), "late markStarted after unwaited expiry must return false")
+
+        // Case 3: a newer request is active; late markStarted for an expired ID must fail and not mark the newer ID.
+        val launched3 = CompletableDeferred<Long>()
+        val job3 = async {
+            flow.request(force = false, timeoutMs = 5_000) { id, _ -> launched3.complete(id) }
+        }
+        val activeId3 = launched3.await()
+        assertTrue(activeId3 > expiredId2)
+        assertFalse(flow.markStarted(expiredId1))
+        assertFalse(flow.markStarted(expiredId2))
+        assertTrue(flow.markStarted(activeId3))
+        assertTrue(flow.complete(activeId3, "SUCCESS"))
+        assertEquals(HomeConsent.Outcome.Answered("SUCCESS"), job3.await())
+    }
+
     // -------------------------------------------------------------------------
     // 2. Terminal consent denial (HomeConsent, LocalExecution, Coordinator)
     // -------------------------------------------------------------------------
