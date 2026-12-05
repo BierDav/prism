@@ -50,6 +50,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -121,6 +122,12 @@ class Turns(
         val tap: OwnerTap?,
     ) {
         internal lateinit var job: Job
+        internal val cancelled: CompletableJob = Job()
+
+        internal fun cancel() {
+            job.cancel()
+            cancelled.complete()
+        }
 
         /** The latest message Koog has seen, including its context if Koog hands off. */
         @Volatile
@@ -141,6 +148,13 @@ class Turns(
             return latest.screenshot ?: latest.screen?.screenshot()
         }
 
+        private fun recordDrained(steered: List<Steering>): List<Steering> = steered.also {
+            if (it.isNotEmpty()) synchronized(this) {
+                latestMessage = it.last()
+                if (!background) pending = latestMessage
+            }
+        }
+
         /**
          * What was sent for this turn since it last looked, taken from the
          * queue: the caller appends it to the conversation at once (the
@@ -149,30 +163,32 @@ class Turns(
          * message has none (an older screen would show a moment the owner
          * has moved on from). A background turn never takes one.
          */
-        fun drain(): List<Steering> = take(this).also { steered ->
-            if (steered.isNotEmpty()) synchronized(this) {
-                latestMessage = steered.last()
-                if (!background) pending = latestMessage
-            }
-        }
+        fun drain(): List<Steering> = recordDrained(take(this))
 
         /**
-         * Before a turn ends: waits (bounded by [prepareTimeoutMs]) for any
-         * tickets registered for this conversation while the turn ran to
-         * finish preparing, then drains them into this turn so they don't
-         * start extra follow-up turns.
+         * Before a turn ends: waits (bounded overall by [prepareTimeoutMs])
+         * until no ticket registered for this conversation ahead of a turn
+         * boundary is still preparing, looping as tickets finish, arrive, or
+         * are cancelled, then drains them into this turn so they don't start
+         * extra follow-up turns.
          */
         suspend fun awaitDrain(): List<Steering> {
-            if (job.isCancelled) return emptyList()
-            val pendingJobs = synchronized(queue) {
-                queue.filter { it.conversation == conversation && it.preparing }.mapNotNull { it.preparation }
-            }
-            if (pendingJobs.isNotEmpty()) {
-                withTimeoutOrNull(prepareTimeoutMs) {
-                    for (p in pendingJobs) p.join()
+            val budgetNs = prepareTimeoutMs.coerceIn(0L, Long.MAX_VALUE / 1_000_000L) * 1_000_000L
+            val deadlineNs = System.nanoTime() + budgetNs
+            while (true) {
+                if (job.isCancelled) return emptyList()
+                val remainingNs = deadlineNs - System.nanoTime()
+                val remainingMs = if (remainingNs > 0L) (remainingNs + 999_999L) / 1_000_000L else 0L
+                val (pending, drained) = takeOrPending(this, waitForPreparing = remainingMs > 0L)
+                if (pending == null) return recordDrained(drained)
+                val completed = withTimeoutOrNull(remainingMs) {
+                    select<Boolean> {
+                        pending.onJoin { true }
+                        cancelled.onJoin { false }
+                    }
                 }
+                if (completed != true) return drain()
             }
-            return drain()
         }
     }
 
@@ -193,6 +209,8 @@ class Turns(
         /** The turn that took it (started or steered by it). Guarded by the queue. */
         internal var takenBy: Turn? = null
         internal var preparation: Job? = null
+        /** Completes once preparation finishes or the ticket leaves the queue. */
+        internal val prepDone: CompletableJob = Job()
 
         /** Done once the turn that took it ended, or it was dropped or cancelled. */
         internal val done: CompletableJob = Job()
@@ -209,11 +227,12 @@ class Turns(
             val (queued, by) = synchronized(queue) { queue.remove(this) to takenBy }
             if (queued) {
                 preparation?.cancel()
+                prepDone.complete()
                 done.complete()
                 updatePreparing()
                 pump()
             } else if (by != null && current === by) {
-                by.job.cancel()
+                by.cancel()
             }
         }
     }
@@ -329,6 +348,7 @@ class Turns(
             } finally {
                 shotDeferred?.cancel()
                 foundDeferred?.cancel()
+                s.prepDone.complete()
             }
         }
         s.preparation = job
@@ -351,13 +371,21 @@ class Turns(
 
     /** Main thread: [s] is ready to go, unless it went meanwhile. */
     private fun prepared(s: Sent, message: Steering) {
-        synchronized(queue) {
-            if (s !in queue) return
-            s.message = message
-            s.preparing = false
+        val stillQueued = synchronized(queue) {
+            if (s !in queue) false
+            else {
+                s.message = message
+                s.preparing = false
+                true
+            }
+        }
+        if (!stillQueued) {
+            s.prepDone.complete()
+            return
         }
         updatePreparing()
         answerLocal()
+        s.prepDone.complete()
         pump()
     }
 
@@ -444,11 +472,32 @@ class Turns(
         }.invokeOnCompletion { s.done.complete() }
     }
 
-    private fun take(t: Turn): List<Steering> {
+    private fun take(t: Turn): List<Steering> = takeOrPending(t, waitForPreparing = false).second
+
+    /**
+     * When [waitForPreparing] is true and a ticket in [t]'s drainable prefix is
+     * still preparing, returns its completion job without modifying the queue;
+     * otherwise atomically drains every ready ticket in that prefix.
+     */
+    private fun takeOrPending(t: Turn, waitForPreparing: Boolean): Pair<Job?, List<Steering>> {
         // Stopped: what is queued starts the next turn rather than vanish into this one.
-        if (t.job.isCancelled) return emptyList()
+        if (t.job.isCancelled) return null to emptyList()
         val local = ArrayList<Sent>()
+        var pending: Job? = null
         val taken = synchronized(queue) {
+            if (waitForPreparing) {
+                for (item in queue) {
+                    if (item.conversation != t.conversation) break
+                    if (item.preparing) {
+                        if (item.prepDone.isActive) {
+                            pending = item.prepDone
+                            return@synchronized emptyList<Sent>()
+                        }
+                        break
+                    }
+                    if (item.forThread()) break
+                }
+            }
             val out = ArrayList<Sent>()
             // In send order: one still preparing, or of another conversation,
             // holds back what came after it; so does one Level 1 hands to a
@@ -467,10 +516,11 @@ class Turns(
             }
             out
         }
+        if (pending != null) return pending to emptyList()
         // The harness drains from its own thread: the answers go on the main one.
         if (local.isNotEmpty()) scope.launch(main) { local.forEach { answered(it) } }
         for (s in taken) t.job.invokeOnCompletion { s.done.complete() }
-        return taken.map { it.message }
+        return null to taken.map { it.message }
     }
 
     /** A turn ended, however it did (main thread): what is queued next starts the next one. */
@@ -490,10 +540,11 @@ class Turns(
         }
         gone.forEach {
             it.preparation?.cancel()
+            it.prepDone.complete()
             it.done.complete()
         }
         updatePreparing()
-        current?.job?.cancel()
+        current?.cancel()
         if (gone.isNotEmpty()) pump()
     }
 
@@ -506,6 +557,7 @@ class Turns(
         val gone = synchronized(queue) { queue.filter { it.conversation == conversation }.also { queue.removeAll(it.toSet()) } }
         gone.forEach {
             it.preparation?.cancel()
+            it.prepDone.complete()
             it.done.complete()
         }
         updatePreparing()
@@ -533,6 +585,35 @@ internal class SessionRegistry<T : Any> {
     /** Returns the live session for [id] if one exists, otherwise invokes [create]. */
     fun resolve(id: String?, create: () -> T): T = synchronized(live) {
         id?.let { live[it] } ?: create()
+    }
+
+    /**
+     * Resolves the live session for [id] before submitting work:
+     * - If a session is live for [id] (either [candidate] or a newer session
+     *   opened after [candidate] was evicted), returns that live session.
+     * - If none is live for [id], re-registers [candidate] (evicting excess
+     *   idle sessions) so no second session can be created while it runs, and
+     *   invokes [onRegistered].
+     */
+    fun resolveForSubmit(
+        id: String,
+        candidate: T,
+        maxLive: Int = Int.MAX_VALUE,
+        isIdle: (T) -> Boolean = { false },
+        onRegistered: () -> Unit = {},
+    ): T {
+        var registered = false
+        val resolved = synchronized(live) {
+            val existing = live[id]
+            if (existing != null) return@synchronized existing
+            live[id] = candidate
+            registered = true
+            val idle = live.entries.filter { (_, s) -> s !== candidate && isIdle(s) }
+            idle.take((live.size - maxLive).coerceAtLeast(0)).forEach { live.remove(it.key) }
+            candidate
+        }
+        if (registered) onRegistered()
+        return resolved
     }
 
     /** Takes [id] in the registry, leaving [old], and evicts excess idle sessions. */

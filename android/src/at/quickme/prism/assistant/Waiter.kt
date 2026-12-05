@@ -234,16 +234,25 @@ object Waiter {
     }
 
     private suspend fun resume(app: Context, w: Wait, event: String) {
-        val session = AssistantSession.live(w.conversationId) ?: run {
-            val stored = ConversationStore.load(app, w.conversationId)
-            AssistantSession.live(w.conversationId) ?: AssistantSession(app, resume = false).also { it.open(stored) }
-        }
-        if (!session.configured) return notify(app, w, "${Waits.what(w).replaceFirstChar { it.uppercase() }} came; the assistant isn't set up on this phone.")
         // The owner may be in a turn of it right now: after that one.
-        withTimeoutOrNull(BUSY_MS) { while (session.running) delay(2000) }
+        // Check the registry on each tick and resolve the live session right
+        // before submitting so an evicted session isn't kept across the delay.
+        val deadline = android.os.SystemClock.elapsedRealtime() + BUSY_MS
+        var session: AssistantSession
+        while (true) {
+            while (AssistantSession.live(w.conversationId)?.running == true &&
+                android.os.SystemClock.elapsedRealtime() < deadline
+            ) {
+                delay(2000)
+            }
+            session = AssistantSession.resolve(app, w.conversationId)
+            if (!session.configured) return notify(app, w, "${Waits.what(w).replaceFirstChar { it.uppercase() }} came; the assistant isn't set up on this phone.")
+            if (!session.running || android.os.SystemClock.elapsedRealtime() >= deadline) break
+        }
         // No screen: in the foreground, so Android lets its audio calls through.
         PushService.inForeground(app) { session.send(Waits.prompt(w, event), shown = Waits.shown(w), background = true) }
-        val said = session.transcript.entries.lastOrNull { it is Entry.Answer || it is Entry.Problem }
+        val current = AssistantSession.live(w.conversationId) ?: session
+        val said = current.transcript.entries.lastOrNull { it is Entry.Answer || it is Entry.Problem }
         val text = when (said) {
             is Entry.Answer -> said.text
             is Entry.Problem -> said.text

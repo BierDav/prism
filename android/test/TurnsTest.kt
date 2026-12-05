@@ -20,9 +20,11 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -473,5 +475,209 @@ class TurnsTest {
         // Both late steers were drained into turn one: zero extra follow-up turns (at most one).
         assertEquals(listOf("a:one"), log.turns)
         assertEquals(listOf("two", "three"), log.drained)
+    }
+
+    @Test
+    fun evictedWatchConversationResolvesByIdAndStaleSubmitRoutesToLiveSession() = runBlocking {
+        val log = Log()
+        val registry = SessionRegistry<Turns>()
+        val watchOld = turns({ "watch-1" }, log) { }
+        registry.register("watch-1", watchOld, maxLive = 8, isIdle = { onMain { it.idle } })
+        val watchConversationId = "watch-1"
+
+        // Eight other idle chats fill the cache and evict the idle watch chat,
+        // leaving the phone overlay's last chat live.
+        repeat(8) { i ->
+            val id = if (i == 7) "overlay-last" else "other-$i"
+            val other = turns({ id }, log) { }
+            registry.register(id, other, maxLive = 8, isIdle = { onMain { it.idle } })
+        }
+        assertNull(registry.get(watchConversationId), "idle watch session should be evicted once 8 other chats fill the cache")
+
+        // Keeping only the conversation ID (not a stale session), the watch reloads
+        // its own conversation into the registry instead of falling back to overlay-last.
+        val watchLive = registry.resolve(watchConversationId) {
+            turns({ watchConversationId }, log) { }.also { reopened ->
+                registry.register(watchConversationId, reopened, maxLive = 8, isIdle = { onMain { it.idle } })
+            }
+        }
+        assertSame(watchLive, registry.get(watchConversationId))
+
+        // A stale holder (such as Waiter across its busy delay) still holding the
+        // evicted session submits through the registry and lands on the live queue,
+        // never reviving the old evicted queue.
+        val submittedFromStale = mutableListOf<String>()
+        val targetForStale = registry.resolveForSubmit(
+            watchConversationId,
+            watchOld,
+            maxLive = 8,
+            isIdle = { onMain { it.idle } },
+        )
+        assertSame(watchLive, targetForStale, "stale submit must route to the live session")
+        withTimeout(5_000) {
+            targetForStale.send(Steering("from-waiter"))
+            watchLive.send(Steering("from-watch"))
+        }
+        synchronized(log) { submittedFromStale += log.turns }
+        assertEquals(listOf("watch-1:from-waiter", "watch-1:from-watch"), submittedFromStale)
+        assertTrue(onMain { watchOld.idle }, "evicted session's queue must never be revived")
+    }
+
+    @Test
+    fun evictedSessionWithoutReopenReRegistersOnSubmit() {
+        val registry = SessionRegistry<Any>()
+        val first = Any()
+        registry.register("c1", first, maxLive = 8, isIdle = { true })
+        repeat(8) { i -> registry.register("other-$i", Any(), maxLive = 8, isIdle = { true }) }
+        assertNull(registry.get("c1"))
+
+        var registrations = 0
+        val resolved = registry.resolveForSubmit("c1", first, maxLive = 8, isIdle = { true }) { registrations++ }
+        assertSame(first, resolved)
+        assertEquals(1, registrations)
+        assertSame(first, registry.get("c1"))
+        // A concurrent open now reuses the re-registered live session.
+        assertSame(first, registry.resolve("c1") { Any() })
+        // Submitting again while already live does not re-register.
+        assertSame(first, registry.resolveForSubmit("c1", first, maxLive = 8, isIdle = { true }) { registrations++ })
+        assertEquals(1, registrations)
+    }
+
+    @Test
+    fun awaitDrainLoopsWhenAwaitedTicketIsCancelledAndNewSteerArrives() = runBlocking {
+        val log = Log()
+        val enterAwaitDrain = CompletableDeferred<Unit>()
+        val awaiting = CompletableDeferred<Unit>()
+        val ticketACapturing = CompletableDeferred<Unit>()
+        val ticketAShot = CompletableDeferred<AssistAttachment?>()
+        val ticketBCapturing = CompletableDeferred<Unit>()
+        val ticketBShot = CompletableDeferred<AssistAttachment?>()
+        val t = Turns(
+            scope, main, { "a" }, {},
+            { turn ->
+                synchronized(log) { log.turns += "${turn.conversation}:${turn.message.text}" }
+                if (turn.message.text == "one") {
+                    enterAwaitDrain.await()
+                    awaiting.complete(Unit)
+                    val late = turn.awaitDrain()
+                    synchronized(log) { late.forEach { log.drained += it.text } }
+                }
+            },
+            prepareTimeoutMs = 2_000L,
+        )
+        val first = launch(Dispatchers.Default) { t.send(Steering("one")) }
+        while (!onMain { t.running }) Thread.yield()
+
+        // Ticket A is preparing when turn one enters awaitDrain.
+        val ticketA = onMain {
+            t.post(Steering("two"), capture = { ticketACapturing.complete(Unit); ticketAShot.await() })
+        }
+        ticketACapturing.await()
+        enterAwaitDrain.complete(Unit)
+        awaiting.await()
+        delay(30) // turn one is now suspended inside awaitDrain waiting on ticket A
+
+        // While awaiting ticket A: ticket B arrives (preparing) and watch Stop cancels ticket A.
+        val ticketB = onMain {
+            t.post(Steering("three"), capture = { ticketBCapturing.complete(Unit); ticketBShot.await() })
+        }
+        ticketBCapturing.await()
+        onMain { ticketA.cancel() }
+        delay(50) // ticket B finishes preparing shortly after ticket A was cancelled
+        ticketBShot.complete(null)
+
+        withTimeout(5_000) { first.join(); ticketA.join(); ticketB.join() }
+        // awaitDrain must have looped to wait for ticket B and drained it into turn one.
+        assertEquals(listOf("a:one"), log.turns)
+        assertEquals(listOf("three"), log.drained)
+    }
+
+    @Test
+    fun awaitDrainRespectsOverallBoundAcrossRepeatedArrivals() = runBlocking {
+        val log = Log()
+        val enterAwaitDrain = CompletableDeferred<Unit>()
+        val ticketACapturing = CompletableDeferred<Unit>()
+        val ticketAShot = CompletableDeferred<AssistAttachment?>()
+        val ticketBCapturing = CompletableDeferred<Unit>()
+        val ticketBShot = CompletableDeferred<AssistAttachment?>()
+        var awaitElapsedMs = -1L
+        val t = Turns(
+            scope, main, { "a" }, {},
+            { turn ->
+                synchronized(log) { log.turns += "${turn.conversation}:${turn.message.text}" }
+                if (turn.message.text == "one") {
+                    enterAwaitDrain.await()
+                    val startNs = System.nanoTime()
+                    val late = turn.awaitDrain()
+                    awaitElapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                    synchronized(log) { late.forEach { log.drained += it.text } }
+                }
+            },
+            prepareTimeoutMs = 400L,
+        )
+        val first = launch(Dispatchers.Default) { t.send(Steering("one")) }
+        while (!onMain { t.running }) Thread.yield()
+
+        val ticketA = onMain {
+            t.post(Steering("two"), capture = { ticketACapturing.complete(Unit); ticketAShot.await() })
+        }
+        ticketACapturing.await()
+        enterAwaitDrain.complete(Unit)
+        delay(40)
+        // Before ticket A finishes, ticket B arrives and stays slow past the overall bound.
+        val ticketB = onMain {
+            t.post(Steering("three"), capture = { ticketBCapturing.complete(Unit); ticketBShot.await() })
+        }
+        ticketBCapturing.await()
+        ticketAShot.complete(null)
+
+        withTimeout(5_000) { first.join(); ticketA.join() }
+        assertTrue(awaitElapsedMs in 300L..700L, "awaitDrain should stay within one overall bound, took ${awaitElapsedMs}ms")
+        assertEquals(listOf("two"), synchronized(log) { log.drained.toList() })
+        // Release ticket B (its own preparation also times out at 400ms) and let it finish cleanly.
+        ticketBShot.complete(null)
+        withTimeout(5_000) { ticketB.join() }
+        assertEquals(listOf("a:one", "a:three"), log.turns)
+    }
+
+    @Test
+    fun awaitDrainWakesImmediatelyOnTurnCancelEvenInsideNonCancellable() = runBlocking {
+        val log = Log()
+        val awaiting = CompletableDeferred<Unit>()
+        val ticketCapturing = CompletableDeferred<Unit>()
+        val ticketShot = CompletableDeferred<AssistAttachment?>()
+        var awaitElapsedMs = -1L
+        val t = Turns(
+            scope, main, { "a" }, {},
+            { turn ->
+                synchronized(log) { log.turns += "${turn.conversation}:${turn.message.text}" }
+                if (turn.message.text == "one") {
+                    ticketCapturing.await()
+                    awaiting.complete(Unit)
+                    val startNs = System.nanoTime()
+                    val late = withContext(NonCancellable) { turn.awaitDrain() }
+                    awaitElapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                    synchronized(log) { late.forEach { log.drained += it.text } }
+                }
+            },
+            prepareTimeoutMs = 5_000L,
+        )
+        val first = onMain { t.post(Steering("one")) }
+        while (!onMain { t.running }) Thread.yield()
+        val steer = onMain {
+            t.post(Steering("two"), capture = { ticketCapturing.complete(Unit); ticketShot.await() })
+        }
+        awaiting.await()
+        delay(30)
+        // Cancelling the running turn's ticket (like watch Stop) must wake awaitDrain
+        // immediately without swallowing the preparing steer.
+        onMain { first.cancel() }
+        withTimeout(2_000) { first.join() }
+        assertTrue(awaitElapsedMs in 0L..1_000L, "awaitDrain should wake immediately on cancel, took ${awaitElapsedMs}ms")
+        assertEquals(emptyList<String>(), synchronized(log) { log.drained.toList() })
+
+        ticketShot.complete(null)
+        withTimeout(5_000) { steer.join() }
+        assertEquals(listOf("a:one", "a:two"), log.turns)
     }
 }
