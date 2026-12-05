@@ -18,9 +18,12 @@ import kotlinx.coroutines.launch
 
 class HomeConsentActivity : ComponentActivity() {
     private var answered = false
+    private var requestId = NO_REQUEST_ID
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestId = intent.getLongExtra(EXTRA_REQUEST_ID, NO_REQUEST_ID)
+        val forced = intent.getBooleanExtra(EXTRA_FORCE, false)
         val home = try {
             GoogleHome.client(this)
         } catch (e: Exception) {
@@ -28,7 +31,7 @@ class HomeConsentActivity : ComponentActivity() {
             return
         }
         home.registerActivityResultCallerForPermissions(this)
-        val flow = if (GoogleHome.forced()) ForcePermissionFlow.FORCE_LAUNCH else ForcePermissionFlow.DO_NOT_FORCE_LAUNCH
+        val flow = if (forced) ForcePermissionFlow.FORCE_LAUNCH else ForcePermissionFlow.DO_NOT_FORCE_LAUNCH
         lifecycleScope.launch {
             val result = try {
                 home.requestPermissions(forcePermissionFlow = flow)
@@ -40,14 +43,24 @@ class HomeConsentActivity : ComponentActivity() {
     }
 
     private fun answer(result: PermissionsResult?) {
+        if (answered) return
         answered = true
-        GoogleHome.consentDone(result)
+        if (requestId != NO_REQUEST_ID) GoogleHome.consentDone(requestId, result)
         finish()
     }
 
     override fun onDestroy() {
         // Left without an answer (Back, or the system closed it): the tool stops waiting.
-        if (isFinishing && !answered) GoogleHome.consentDone(null)
+        if (isFinishing && !answered && requestId != NO_REQUEST_ID) {
+            answered = true
+            GoogleHome.consentDone(requestId, null)
+        }
         super.onDestroy()
+    }
+
+    companion object {
+        const val EXTRA_REQUEST_ID = "request_id"
+        const val EXTRA_FORCE = "force"
+        private const val NO_REQUEST_ID = -1L
     }
 }

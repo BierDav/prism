@@ -35,6 +35,7 @@ import at.quickme.prism.PrismPush
 import at.quickme.prism.Settings
 import at.quickme.prism.T3Activity
 import at.quickme.prism.assistant.a2ui.SurfaceHost
+import at.quickme.prism.assistant.core.HomeGuard
 import at.quickme.prism.assistant.core.OwnerTap
 import at.quickme.prism.assistant.core.PrismScriptRunner
 import at.quickme.prism.assistant.core.PrismSdkAliases
@@ -206,11 +207,13 @@ class AssistantSession(
         turnCapture: ScreenCapture,
     ): Harness {
         val m = matrix.also { matrixClient = it }
-        val phone = phoneTools(context, turnCapture, TurnGuard.turn(turn.tap))
+        val guard = TurnGuard.turn(turn.tap)
+        val phone = phoneTools(context, turnCapture, guard)
+        val home = homeTools(app, guard) { context }
         val mail = mailTools(app)
         val chat = matrixTools(m)
         val tools = if (turn.background) {
-            val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + homeTools(app) { context } + chat + mail + t3Tools(app) + webTools(app) +
+            val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + mail + t3Tools(app) + webTools(app) +
                 waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app)
             listOf(prismRunTool(delegates)) +
                 browserTools(app) { context } +
@@ -220,7 +223,9 @@ class AssistantSession(
                 // The smart home is the quick tier's too: a request the local
                 // router hands over ("no_smarthome_devices", a target it can't
                 // place) would otherwise get "I can't control devices".
-                homeTools(app) { context } + webTools(app)
+                // home.devices stays read-only; home.control and home.command
+                // require explicit owner tap confirmation via HomeGuard.
+                home + webTools(app)
             listOfNotNull(
                 prismRunTool(delegates),
                 phone.firstOrNull { it.name == Tools.SCREENSHOT && turnCapture != ScreenCapture.None },
@@ -502,7 +507,7 @@ class AssistantSession(
         if (card.on == on) return null
         val (name, args) = Toggles.call(card, on) ?: return "This switch can't be changed from here."
         // The owner's own hand: nothing to confirm.
-        val tool = (phoneTools(context, capture, TurnGuard.BY_HAND) + homeTools(app) { context }).firstOrNull { it.name == name } ?: return "This switch can't be changed from here."
+        val tool = (phoneTools(context, capture, TurnGuard.BY_HAND) + homeTools(app, TurnGuard.BY_HAND) { context }).firstOrNull { it.name == name } ?: return "This switch can't be changed from here."
         val mine = conversationId
         return try {
             val output = tool.run(Args(args))
@@ -530,6 +535,9 @@ class AssistantSession(
      */
     suspend fun act(entryId: String, action: UiAction): String? {
         val entry = transcript.entries.firstOrNull { it.id == entryId } as? Entry.Ui ?: return "That card is gone."
+        if (entry.trusted && action.name in setOf(HomeGuard.CONFIRM, HomeGuard.CANCEL) && entry.surface.component(action.sourceComponentId) == null) {
+            return "Already handled."
+        }
         action.dataModel?.takeIf { it != entry.surface.dataModel }?.let { data ->
             transcript = transcript.withSurface(entryId, entry.surface.copy(dataModel = data))
             save()
@@ -538,7 +546,13 @@ class AssistantSession(
             is UiActions.Route.Turn -> {
                 if (running) return "Prism is still answering; try again in a moment."
                 if (!configured && handoff == null) return "The assistant isn't set up on this phone."
-                actionScope.launch { send(r.prompt, emptyList(), r.shown, background = false, tap = OwnerTap.of(action)) }
+                val homeConfirm = entry.trusted && action.name == HomeGuard.CONFIRM
+                if (homeConfirm && handoff != null) return "This chat moved to a T3 thread."
+                if (homeConfirm) {
+                    transcript = transcript.withSurface(entryId, HomeGuard.resolvedSurface(entry.surface, confirmed = true))
+                    save()
+                }
+                actionScope.launch { send(r.prompt, emptyList(), r.shown, background = false, tap = OwnerTap.of(action, trusted = entry.trusted)) }
                 null
             }
             is UiActions.Route.Local -> local(entryId, r)
@@ -610,6 +624,14 @@ class AssistantSession(
                 UiActions.OPEN_SUBSCRIPTIONS -> {
                     context.launch(at.quickme.prism.MainActivity.intent(app, at.quickme.prism.MainActivity.TAB_SUBSCRIPTIONS))
                     did(Tools.CREATE_SUBSCRIPTION, "Opened ${text("title") ?: "the subscription"} in Prism")
+                    null
+                }
+                HomeGuard.CANCEL -> {
+                    val current = transcript.entries.firstOrNull { it.id == entryId } as? Entry.Ui
+                    if (current != null && current.trusted) {
+                        transcript = transcript.withSurface(entryId, HomeGuard.resolvedSurface(current.surface, confirmed = false))
+                    }
+                    did(text("tool") ?: Tools.HOME_CONTROL, "Cancelled Google Home action")
                     null
                 }
                 else -> "This button does nothing here."
@@ -981,6 +1003,7 @@ internal fun buildPrismRunTool(delegates: List<AssistantTool>): AssistantTool {
             var card: at.quickme.prism.assistant.core.Card? = null
             var image: AssistAttachment? = null
             var ui: at.quickme.prism.assistant.core.UiChange? = null
+            var stoppedForConfirmation = false
             val results = PrismScriptRunner.run(steps) { toolName, stepArgs ->
                 val target = byName[toolName]
                     ?: throw at.quickme.prism.assistant.core.ToolArgumentException("Unknown or unavailable call: $toolName")
@@ -988,12 +1011,22 @@ internal fun buildPrismRunTool(delegates: List<AssistantTool>): AssistantTool {
                 if (out.card != null && card == null) card = out.card
                 if (out.image != null && image == null) image = out.image
                 if (out.ui != null && ui == null) ui = out.ui
+                if (out.stopBatch) {
+                    stoppedForConfirmation = true
+                    throw BatchStoppedException(out.text)
+                }
                 out.text
             }
             val formatted = PrismScriptRunner.format(results)
             val anyFailed = results.any { !it.ok }
-            val text = if (anyFailed) "ERROR: batch stopped after step failure\n$formatted" else formatted
+            val text = when {
+                stoppedForConfirmation -> "CONFIRMATION REQUIRED: batch paused before executing this action\n$formatted"
+                anyFailed -> "ERROR: batch stopped after step failure\n$formatted"
+                else -> formatted
+            }
             return ToolOutput(text, card = card, image = image, ui = ui)
         }
     }
 }
+
+private class BatchStoppedException(message: String) : Exception(message)

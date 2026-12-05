@@ -54,6 +54,8 @@ import at.quickme.prism.assistant.core.ContactsCard
 import at.quickme.prism.assistant.core.EventEntry
 import at.quickme.prism.assistant.core.EventsCard
 import at.quickme.prism.assistant.core.GooglePeople
+import at.quickme.prism.assistant.core.HomeGuard
+import at.quickme.prism.assistant.core.HomeWrite
 import at.quickme.prism.assistant.core.Lookup
 import at.quickme.prism.assistant.core.MediaPick
 import at.quickme.prism.assistant.core.MessageCard
@@ -63,6 +65,7 @@ import at.quickme.prism.assistant.core.ScreenshotCard
 import at.quickme.prism.assistant.core.SettingCard
 import at.quickme.prism.assistant.core.TimerCard
 import at.quickme.prism.assistant.core.ToolArgumentException
+import at.quickme.prism.assistant.core.UiChange
 import at.quickme.prism.assistant.core.Volume
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.Weather
@@ -109,7 +112,9 @@ internal object Grants {
  * Who has a tool act: the model in a turn, with the owner's tap on a surface
  * that started the turn if one did ([turn]), or the owner by hand on a card
  * ([BY_HAND]). During a call the model's call_phone and media_control's play,
- * next and previous need that tap (CallGuard); one tap confirms one action.
+ * next and previous need that tap (CallGuard); smart-home writes (home_control
+ * and home_command) always require a trusted owner tap (HomeGuard). One tap
+ * confirms one action.
  */
 internal class TurnGuard private constructor(private var tap: OwnerTap?, private val byHand: Boolean) {
     /** Goes ahead, or throws what the model must do first. */
@@ -120,6 +125,28 @@ internal class TurnGuard private constructor(private var tap: OwnerTap?, private
             CallGuard.Verdict.Free -> Unit
             CallGuard.Verdict.Confirmed -> tap = null
             is CallGuard.Verdict.Ask -> throw ToolArgumentException(v.why)
+        }
+    }
+
+    /**
+     * Checks whether a smart-home write may run. Returns null when authorized
+     * (consuming [tap] so one tap confirms at most one write), or a [ToolOutput]
+     * carrying a trusted A2UI confirmation card and `stopBatch = true`.
+     */
+    @Synchronized
+    fun allowHome(write: HomeWrite): ToolOutput? {
+        if (byHand) return null
+        return when (val v = HomeGuard.check(write, tap)) {
+            HomeGuard.Verdict.Free -> null
+            HomeGuard.Verdict.Confirmed -> {
+                tap = null
+                null
+            }
+            is HomeGuard.Verdict.Ask -> ToolOutput(
+                text = v.why,
+                ui = UiChange(created = v.surface, trusted = true),
+                stopBatch = true,
+            )
         }
     }
 

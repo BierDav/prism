@@ -21,12 +21,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.util.Log
 import at.quickme.prism.HomeConsentActivity
+import at.quickme.prism.assistant.core.HomeConsent
+import at.quickme.prism.assistant.core.HomeConsentFlow
 import at.quickme.prism.assistant.core.SmartHome
 import at.quickme.prism.assistant.core.ToolArgumentException
 import com.google.home.ConnectivityState
 import com.google.home.DeviceType
 import com.google.home.FactoryRegistry
-import com.google.home.ForcePermissionFlow
 import com.google.home.Home
 import com.google.home.HomeClient
 import com.google.home.HomeConfig
@@ -63,7 +64,6 @@ import com.google.home.matter.standard.TemperatureMeasurement
 import com.google.home.matter.standard.Thermostat
 import com.google.home.matter.standard.ThermostatTrait
 import java.security.MessageDigest
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -82,8 +82,7 @@ internal object GoogleHome {
     private const val CONSENT_MS = 5 * 60_000L
 
     private var client: HomeClient? = null
-    private var consent: CompletableDeferred<PermissionsResult?>? = null
-    private var forceConsent = false
+    private val consentFlow = HomeConsentFlow<PermissionsResult>()
 
     /** Deletes the automations [okGoogle] started once they surely ran. */
     private val cleanup = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -106,19 +105,21 @@ internal object GoogleHome {
         ),
     ).also { client = it }
 
-    /** HomeConsentActivity asks Google again even when Prism has access (another account or home). */
-    fun forced(): Boolean = forceConsent
-
-    /** HomeConsentActivity's answer: Google's [result], or null when the owner left the screen. */
-    fun consentDone(result: PermissionsResult?) {
-        consent?.complete(result)
+    /**
+     * HomeConsentActivity's answer for [requestId]: Google's [result], or null
+     * when the owner left the screen. Late answers for superseded requests are
+     * ignored.
+     */
+    fun consentDone(requestId: Long, result: PermissionsResult?) {
+        consentFlow.complete(requestId, result)
     }
 
     /**
      * The client once Prism may reach the owner's home; when it may not yet
      * (or [again]: to pick another account or home), Google's screen asks the
      * owner first (HomeConsentActivity, started from [from]: the overlay when
-     * it is up, so it stays underneath).
+     * it is up, so it stays underneath). Concurrent callers share the same
+     * in-flight consent prompt; declining throws [at.quickme.prism.assistant.core.HomeConsentDeniedException].
      */
     suspend fun ready(c: Context, from: Context, again: Boolean = false): HomeClient {
         val home = try {
@@ -127,30 +128,33 @@ internal object GoogleHome {
             throw IllegalStateException("Google Home can't be reached on this device: ${e.message ?: e.javaClass.simpleName}")
         }
         if (!again && granted(home)) return home
-        val asked = CompletableDeferred<PermissionsResult?>()
-        consent = asked
-        forceConsent = again
-        try {
+        val outcome = consentFlow.request(force = again, timeoutMs = CONSENT_MS) { requestId, force ->
             val intent = Intent(from, HomeConsentActivity::class.java)
+                .putExtra(HomeConsentActivity.EXTRA_REQUEST_ID, requestId)
+                .putExtra(HomeConsentActivity.EXTRA_FORCE, force)
             if (from !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             from.startActivity(intent)
-            val result = withTimeoutOrNull(CONSENT_MS) { asked.await() }
-            Log.i(TAG, "consent: ${result?.status ?: if (asked.isCompleted) "closed" else "timed out"}" + (result?.errorMessage?.let { " ($it)" } ?: ""))
-            return when (result?.status) {
-                PermissionsResultStatus.SUCCESS -> home
-                PermissionsResultStatus.ERROR -> throw IllegalStateException(setupHelp(c, result.errorMessage))
-                else -> throw IllegalStateException(
-                    if (!asked.isCompleted) {
-                        "Google's screen to let Prism into the owner's Google Home got no answer within 5 minutes (or didn't show). Ask again when the owner is ready."
-                    } else {
-                        "The owner didn't let Prism into their Google Home (Google's screen was closed). It only has to be done once; ask again when they want it."
-                    },
-                )
-            }
-        } finally {
-            if (consent === asked) consent = null
-            forceConsent = false
         }
+        when (outcome) {
+            HomeConsent.Outcome.TimedOut -> Log.i(TAG, "consent: timed out")
+            is HomeConsent.Outcome.Answered -> {
+                val result = outcome.result
+                Log.i(TAG, "consent: ${result?.status ?: "closed"}" + (result?.errorMessage?.let { " ($it)" } ?: ""))
+            }
+        }
+        HomeConsent.requireGranted(
+            outcome = outcome,
+            statusOf = { result ->
+                when (result.status) {
+                    PermissionsResultStatus.SUCCESS -> HomeConsent.Status.SUCCESS
+                    PermissionsResultStatus.CANCELLED -> HomeConsent.Status.CANCELLED
+                    PermissionsResultStatus.ERROR -> HomeConsent.Status.ERROR
+                }
+            },
+            errorOf = { it.errorMessage },
+            setupError = { setupHelp(c, it) },
+        )
+        return home
     }
 
     private suspend fun granted(home: HomeClient): Boolean {
