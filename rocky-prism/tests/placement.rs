@@ -1,14 +1,15 @@
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use chrono_tz::Tz;
 use rocky_prism::{
+    ALERT_OPEN, ALERT_RESOLVED, AlertFilter, DELEGATE_RESTART_ALERT_NAME, INSTRUCTION_KIND_RESTART,
     PlacementAccountLimit, PlacementActiveHours, PlacementEntryInput, PlacementEntryRow,
     PlacementHostModel, PlacementLoad, PlacementMoveAck, PlacementPolicy, PlacementProfileRow,
-    PlacementSample, PlacementSelection, PlacementSyncModel, PlacementSyncReasoning,
-    PlacementSyncRequest, PlacementSyncThread, PlacementWindow, PrismClient, PrismError,
-    PutPlacementEntryInput, PutPlacementProfileRequest, SetPlacementActionsRequest,
-    compute_burn_rate, decide_entry, expand_profile_references, model_key, placement_drain_target,
-    placement_move_target, placement_waits_for_reset, rank_placement_profile, same_placement_entry,
-    usable_hours,
+    PlacementSample, PlacementSelection, PlacementSyncCapabilities, PlacementSyncModel,
+    PlacementSyncReasoning, PlacementSyncRequest, PlacementSyncThread, PlacementWindow,
+    PrismClient, PrismError, PutPlacementEntryInput, PutPlacementProfileRequest,
+    SetPlacementActionsRequest, compute_burn_rate, decide_entry, expand_profile_references,
+    model_key, placement_drain_target, placement_move_target, placement_waits_for_reset,
+    rank_placement_profile, restart_instruction_id, same_placement_entry, usable_hours,
 };
 use std::collections::BTreeMap;
 
@@ -1217,6 +1218,7 @@ async fn test_placement_sync_and_moves() {
             profile: "default".into(),
             selection: sel("claudeAgent", "claude-david/claude-opus-5-5"),
             running: true,
+            ..PlacementSyncThread::default()
         }],
         moves: Vec::new(),
     };
@@ -1240,6 +1242,7 @@ async fn test_placement_sync_and_moves() {
             profile: "default".into(),
             selection: sel("claudeAgent", "claude-david/claude-opus-5-5"),
             running: true,
+            ..PlacementSyncThread::default()
         }],
         moves: Vec::new(),
     };
@@ -1359,6 +1362,7 @@ async fn test_placement_compacts_in_place_before_a_limit_it_runs_into() {
             profile: "drain".into(),
             selection: sel("claudeAgent", "claude-david/claude-opus-5-5"),
             running,
+            ..PlacementSyncThread::default()
         }],
         moves: Vec::new(),
     };
@@ -2029,6 +2033,7 @@ async fn test_placement_sync_takes_hundreds_of_acknowledgements() {
             profile: "default".into(),
             selection: sel("claudeAgent", "claude-david/claude-opus-5-5"),
             running: false,
+            ..PlacementSyncThread::default()
         })
         .collect();
     let mut req = PlacementSyncRequest {
@@ -2091,6 +2096,839 @@ async fn test_placement_sync_takes_hundreds_of_acknowledgements() {
         .sync_placement("david-mb".into(), req, now + 60)
         .await
         .expect("a repeated acknowledgement goes through");
+
+    client.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn test_delegate_restart_backoff_cap_alert_and_auto_resolve() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+        .await
+        .expect("open_or_create");
+    let now = utc_dt(2026, 12, 1, 10, 0, 0).timestamp();
+    let iso = |ts: i64| {
+        DateTime::from_timestamp(ts, 0)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+
+    client
+        .put_placement_profile(
+            "coding".into(),
+            PutPlacementProfileRequest {
+                label: "Coding".into(),
+                entries: vec![
+                    PutPlacementEntryInput {
+                        instance_id: "claudeAgent".into(),
+                        model: "claude-david/claude-opus-5-5".into(),
+                        reasoning: String::new(),
+                        enabled: true,
+                        session_share_of_weekly: None,
+                    },
+                    PutPlacementEntryInput {
+                        instance_id: "claudeAgent".into(),
+                        model: "claude-1/claude-opus-5-5".into(),
+                        reasoning: String::new(),
+                        enabled: true,
+                        session_share_of_weekly: None,
+                    },
+                ],
+            },
+            now,
+        )
+        .await
+        .expect("profile");
+
+    let models = vec![
+        PlacementSyncModel {
+            instance_id: "claudeAgent".into(),
+            model: "claude-david/claude-opus-5-5".into(),
+            label: "Opus · david".into(),
+            driver: "claudeAgent".into(),
+            provider: "Claude".into(),
+            hidden: false,
+            reasoning: None,
+            blocked: None,
+            session: Some(PlacementWindow {
+                used_percent: 20.0,
+                resets_at: iso(now + 4 * 3600),
+            }),
+            weekly: None,
+        },
+        PlacementSyncModel {
+            instance_id: "claudeAgent".into(),
+            model: "claude-1/claude-opus-5-5".into(),
+            label: "Opus · 1".into(),
+            driver: "claudeAgent".into(),
+            provider: "Claude".into(),
+            hidden: false,
+            reasoning: None,
+            blocked: None,
+            session: Some(PlacementWindow {
+                used_percent: 10.0,
+                resets_at: iso(now + 4 * 3600),
+            }),
+            weekly: None,
+        },
+    ];
+
+    let make_req =
+        |thread: PlacementSyncThread, moves: Vec<PlacementMoveAck>| PlacementSyncRequest {
+            v: 1,
+            environment_id: "env-mb".into(),
+            models: models.clone(),
+            threads: vec![thread],
+            moves,
+        };
+
+    let failed_delegate = |run_id: &str, completed_at: i64| PlacementSyncThread {
+        thread_id: "thr:child-1".into(),
+        title: "Implement feature".into(),
+        profile: "coding".into(),
+        selection: sel("claudeAgent", "claude-david/claude-opus-5-5"),
+        running: false,
+        delegate: true,
+        status: "failed".into(),
+        latest_run_id: run_id.into(),
+        latest_run_completed_at: iso(completed_at),
+        last_error_class: "provider_error".into(),
+        last_error: "upstream 503 service unavailable".into(),
+        ..PlacementSyncThread::default()
+    };
+
+    // 1. Just failed at `now`: inside 60s backoff -> no restart yet.
+    let resp = client
+        .sync_placement(
+            "david-mb".into(),
+            make_req(failed_delegate("run-1", now), vec![]),
+            now + 30,
+        )
+        .await
+        .expect("backoff sync");
+    assert!(resp.moves.is_empty());
+
+    // 2. At +60s: 1st restart issued on healthy same entry with prompt and expectedRunId.
+    let resp = client
+        .sync_placement(
+            "david-mb".into(),
+            make_req(failed_delegate("run-1", now), vec![]),
+            now + 60,
+        )
+        .await
+        .expect("attempt 1");
+    assert_eq!(
+        resp.capabilities,
+        Some(PlacementSyncCapabilities {
+            delegate_restart: true
+        })
+    );
+    assert_eq!(resp.moves.len(), 1);
+    let r1 = &resp.moves[0];
+    assert_eq!(
+        r1.id,
+        restart_instruction_id("david-mb", "thr:child-1", "run-1", 1)
+    );
+    assert_eq!(r1.kind.as_deref(), Some(INSTRUCTION_KIND_RESTART));
+    assert_eq!(r1.expected_run_id.as_deref(), Some("run-1"));
+    assert_eq!(r1.to.model, "claude-david/claude-opus-5-5");
+    assert!(
+        r1.prompt
+            .as_deref()
+            .unwrap_or("")
+            .contains("continue where you left off")
+    );
+
+    // Re-syncing before ack re-emits the same open restart, never a second one.
+    let dup = client
+        .sync_placement(
+            "david-mb".into(),
+            make_req(failed_delegate("run-1", now), vec![]),
+            now + 75,
+        )
+        .await
+        .expect("re-emit");
+    assert_eq!(dup.moves.len(), 1);
+    assert_eq!(dup.moves[0].id, r1.id);
+    assert_eq!(dup.moves[0].expected_run_id.as_deref(), Some("run-1"));
+
+    // Ack attempt 1 as continued; while still reporting run-1, never double-restart.
+    let acked = client
+        .sync_placement(
+            "david-mb".into(),
+            make_req(
+                failed_delegate("run-1", now),
+                vec![PlacementMoveAck {
+                    id: r1.id.clone(),
+                    state: "continued".into(),
+                    detail: String::new(),
+                }],
+            ),
+            now + 80,
+        )
+        .await
+        .expect("ack 1");
+    assert!(acked.moves.is_empty());
+
+    // 3. New run-2 fails at now+90 -> 2nd restart waits 5m (until now+390).
+    let wait2 = client
+        .sync_placement(
+            "david-mb".into(),
+            make_req(failed_delegate("run-2", now + 90), vec![]),
+            now + 380,
+        )
+        .await
+        .expect("backoff 2");
+    assert!(wait2.moves.is_empty());
+
+    let resp2 = client
+        .sync_placement(
+            "david-mb".into(),
+            make_req(failed_delegate("run-2", now + 90), vec![]),
+            now + 390,
+        )
+        .await
+        .expect("attempt 2");
+    assert_eq!(resp2.moves.len(), 1);
+    let r2_id = resp2.moves[0].id.clone();
+
+    // Even if ack is lost, reporting the thread running auto-marks the open restart continued.
+    let running_thread = PlacementSyncThread {
+        running: true,
+        status: "running".into(),
+        latest_run_id: "run-3".into(),
+        ..failed_delegate("run-2", now + 90)
+    };
+    let running_resp = client
+        .sync_placement(
+            "david-mb".into(),
+            make_req(running_thread, vec![]),
+            now + 400,
+        )
+        .await
+        .expect("auto continued");
+    assert!(running_resp.moves.is_empty());
+    let rows = client
+        .machine_placement_moves("david-mb".into(), 0)
+        .await
+        .expect("rows");
+    assert_eq!(
+        rows.iter()
+            .find(|m| m.id == r2_id)
+            .map(|m| m.state.as_str()),
+        Some("continued")
+    );
+
+    // 4. run-3 fails at now+420 -> 3rd restart waits 15m (until now+1320).
+    let resp3 = client
+        .sync_placement(
+            "david-mb".into(),
+            make_req(failed_delegate("run-3", now + 420), vec![]),
+            now + 1320,
+        )
+        .await
+        .expect("attempt 3");
+    assert_eq!(resp3.moves.len(), 1);
+    let r3_id = resp3.moves[0].id.clone();
+
+    // Ack attempt 3 and report run-4 failed at now+1350 -> cap (3/hour) exhausted!
+    // Fire two concurrent syncs at once: only the sync whose conditional insert actually
+    // recorded the `gave_up` row may emit `restart_gave_up`, preventing duplicate ClickHouse
+    // events from racing syncs on the same replica.
+    let (res_a, res_b) = tokio::join!(
+        client.sync_placement(
+            "david-mb".into(),
+            make_req(
+                failed_delegate("run-4", now + 1350),
+                vec![PlacementMoveAck {
+                    id: r3_id.clone(),
+                    state: "continued".into(),
+                    detail: String::new(),
+                }],
+            ),
+            now + 1360,
+        ),
+        client.sync_placement(
+            "david-mb".into(),
+            make_req(
+                failed_delegate("run-4", now + 1350),
+                vec![PlacementMoveAck {
+                    id: r3_id,
+                    state: "continued".into(),
+                    detail: String::new(),
+                }],
+            ),
+            now + 1360,
+        ),
+    );
+    let gave_up_a = res_a.expect("give up a");
+    let gave_up_b = res_b.expect("give up b");
+    assert!(gave_up_a.moves.is_empty());
+    assert!(gave_up_b.moves.is_empty());
+    assert_eq!(
+        gave_up_a.restart_gave_up.len() + gave_up_b.restart_gave_up.len(),
+        1,
+        "concurrent gave_up syncs must emit restart_gave_up exactly once: a={:?}, b={:?}",
+        gave_up_a.restart_gave_up,
+        gave_up_b.restart_gave_up
+    );
+    let gave_up = if !gave_up_a.restart_gave_up.is_empty() {
+        gave_up_a
+    } else {
+        gave_up_b
+    };
+    assert_eq!(gave_up.restart_gave_up[0].thread_id, "thr:child-1");
+
+    // Appears in GET /v1/placement moves AND as an open DelegateRestartGaveUp alert.
+    let view = client
+        .placement_view("david-mb".into(), now + 1360)
+        .await
+        .expect("view");
+    assert!(
+        view.moves.iter().any(|m| {
+            m.thread_id == "thr:child-1"
+                && m.kind.as_deref() == Some(INSTRUCTION_KIND_RESTART)
+                && m.state == "gave_up"
+        }),
+        "expected gave_up row in placement view: {:?}",
+        view.moves
+    );
+    let open_alerts = client.list_alerts(AlertFilter::Open).await.expect("alerts");
+    assert_eq!(open_alerts.len(), 1);
+    assert_eq!(open_alerts[0].name, DELEGATE_RESTART_ALERT_NAME);
+    assert_eq!(open_alerts[0].state, ALERT_OPEN);
+    assert_eq!(open_alerts[0].host, "david-mb");
+
+    // Syncing again later (even >1h later) never restarts run-4, does not re-emit
+    // `restart_gave_up` (so ClickHouse cannot get duplicate rows across worker restarts),
+    // and does not duplicate open alerts.
+    let still_dead = client
+        .sync_placement(
+            "david-mb".into(),
+            make_req(failed_delegate("run-4", now + 1350), vec![]),
+            now + 1350 + 4000,
+        )
+        .await
+        .expect("still dead");
+    assert!(still_dead.moves.is_empty());
+    assert!(still_dead.restart_gave_up.is_empty());
+    assert_eq!(
+        client
+            .list_alerts(AlertFilter::Open)
+            .await
+            .expect("open")
+            .len(),
+        1
+    );
+
+    // When the owner manually restarts or completes the delegate, the alert auto-resolves.
+    let recovered = PlacementSyncThread {
+        running: false,
+        status: "completed".into(),
+        latest_run_id: "run-5".into(),
+        last_error_class: String::new(),
+        last_error: String::new(),
+        ..failed_delegate("run-4", now + 1350)
+    };
+    client
+        .sync_placement("david-mb".into(), make_req(recovered, vec![]), now + 6000)
+        .await
+        .expect("recovered");
+    assert!(
+        client
+            .list_alerts(AlertFilter::Open)
+            .await
+            .expect("open")
+            .is_empty()
+    );
+    let all_alerts = client.list_alerts(AlertFilter::All).await.expect("all");
+    assert_eq!(all_alerts.len(), 1);
+    assert_eq!(all_alerts[0].state, ALERT_RESOLVED);
+
+    // A stale sync re-reporting the old gave_up run-4 must NOT resurrect the resolved episode.
+    let stale_after_resolve = client
+        .sync_placement(
+            "david-mb".into(),
+            make_req(failed_delegate("run-4", now + 1350), vec![]),
+            now + 6100,
+        )
+        .await
+        .expect("stale after resolve");
+    assert!(stale_after_resolve.moves.is_empty());
+    assert!(
+        client
+            .list_alerts(AlertFilter::Open)
+            .await
+            .expect("still resolved")
+            .is_empty()
+    );
+
+    client.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn test_delegate_restart_drops_stale_open_restart_and_never_falls_back_to_idle_move() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+        .await
+        .expect("open_or_create");
+    let now = utc_dt(2026, 12, 1, 12, 0, 0).timestamp();
+    let iso = |ts: i64| {
+        DateTime::from_timestamp(ts, 0)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+
+    client
+        .put_placement_profile(
+            "coding".into(),
+            PutPlacementProfileRequest {
+                label: "Coding".into(),
+                entries: vec![
+                    PutPlacementEntryInput {
+                        instance_id: "claudeAgent".into(),
+                        model: "claude-david/claude-opus-5-5".into(),
+                        reasoning: String::new(),
+                        enabled: true,
+                        session_share_of_weekly: None,
+                    },
+                    PutPlacementEntryInput {
+                        instance_id: "claudeAgent".into(),
+                        model: "claude-1/claude-opus-5-5".into(),
+                        reasoning: String::new(),
+                        enabled: true,
+                        session_share_of_weekly: None,
+                    },
+                ],
+            },
+            now,
+        )
+        .await
+        .expect("profile");
+
+    let exhausted_models = vec![
+        PlacementSyncModel {
+            instance_id: "claudeAgent".into(),
+            model: "claude-david/claude-opus-5-5".into(),
+            label: "Opus · david".into(),
+            driver: "claudeAgent".into(),
+            provider: "Claude".into(),
+            hidden: false,
+            reasoning: None,
+            blocked: None,
+            session: Some(PlacementWindow {
+                used_percent: 100.0,
+                resets_at: iso(now + 3 * 3600),
+            }),
+            weekly: None,
+        },
+        PlacementSyncModel {
+            instance_id: "claudeAgent".into(),
+            model: "claude-1/claude-opus-5-5".into(),
+            label: "Opus · 1".into(),
+            driver: "claudeAgent".into(),
+            provider: "Claude".into(),
+            hidden: false,
+            reasoning: None,
+            blocked: None,
+            session: Some(PlacementWindow {
+                used_percent: 10.0,
+                resets_at: iso(now + 3 * 3600),
+            }),
+            weekly: None,
+        },
+    ];
+
+    // 1. A NotEligible stopped delegate (e.g. user-stopped or bare cancelled) on an exhausted
+    //    account must NEVER fall through to an ordinary idle move/continuation.
+    let stopped_delegate = PlacementSyncThread {
+        thread_id: "thr:stopped-del".into(),
+        title: "Stopped delegate".into(),
+        profile: "coding".into(),
+        selection: sel("claudeAgent", "claude-david/claude-opus-5-5"),
+        running: false,
+        delegate: true,
+        status: "failed".into(),
+        latest_run_id: "run-stop".into(),
+        latest_run_completed_at: iso(now),
+        stop_requested: true,
+        last_error_class: "usage_limit".into(),
+        last_error: "5-hour usage limit reached".into(),
+        ..PlacementSyncThread::default()
+    };
+    let bare_cancelled = PlacementSyncThread {
+        thread_id: "thr:bare-cancel".into(),
+        title: "Cancelled delegate".into(),
+        profile: "coding".into(),
+        selection: sel("claudeAgent", "claude-david/claude-opus-5-5"),
+        running: false,
+        delegate: true,
+        status: "cancelled".into(),
+        latest_run_id: "run-cancel".into(),
+        latest_run_completed_at: iso(now),
+        ..PlacementSyncThread::default()
+    };
+    let resp = client
+        .sync_placement(
+            "david-mb".into(),
+            PlacementSyncRequest {
+                v: 1,
+                environment_id: "env-mb".into(),
+                models: exhausted_models.clone(),
+                threads: vec![stopped_delegate, bare_cancelled],
+                moves: Vec::new(),
+            },
+            now + 120,
+        )
+        .await
+        .expect("not eligible sync");
+    assert!(
+        resp.moves.is_empty(),
+        "NotEligible stopped delegates must never receive idle moves: {:?}",
+        resp.moves
+    );
+
+    // 2. An open `asked` restart is dropped on replay when the thread becomes ineligible
+    //    (e.g. non-retryable billing error or source model changed) instead of re-emitted.
+    let retryable = PlacementSyncThread {
+        thread_id: "thr:replay".into(),
+        title: "Replay check".into(),
+        profile: "coding".into(),
+        selection: sel("claudeAgent", "claude-david/claude-opus-5-5"),
+        running: false,
+        delegate: true,
+        status: "failed".into(),
+        latest_run_id: "run-r1".into(),
+        latest_run_completed_at: iso(now),
+        last_error_class: "provider_error".into(),
+        last_error: "HTTP 503".into(),
+        ..PlacementSyncThread::default()
+    };
+    let asked = client
+        .sync_placement(
+            "david-mb".into(),
+            PlacementSyncRequest {
+                v: 1,
+                environment_id: "env-mb".into(),
+                models: exhausted_models.clone(),
+                threads: vec![retryable.clone()],
+                moves: Vec::new(),
+            },
+            now + 60,
+        )
+        .await
+        .expect("ask restart");
+    assert_eq!(asked.moves.len(), 1);
+    let asked_id = asked.moves[0].id.clone();
+
+    let now_billing_error = PlacementSyncThread {
+        last_error: "HTTP 402 Payment Required".into(),
+        ..retryable
+    };
+    let dropped_resp = client
+        .sync_placement(
+            "david-mb".into(),
+            PlacementSyncRequest {
+                v: 1,
+                environment_id: "env-mb".into(),
+                models: exhausted_models,
+                threads: vec![now_billing_error],
+                moves: Vec::new(),
+            },
+            now + 75,
+        )
+        .await
+        .expect("drop ineligible replay");
+    assert!(dropped_resp.moves.is_empty());
+    let rows = client
+        .machine_placement_moves("david-mb".into(), 0)
+        .await
+        .expect("rows");
+    assert_eq!(
+        rows.iter()
+            .find(|m| m.id == asked_id)
+            .map(|m| m.state.as_str()),
+        Some("dropped")
+    );
+
+    // 3. When an open restart is dropped because its target turns exhausted, recovering
+    //    capacity issues a fresh instruction ID (`|2`) rather than reusing the dropped ID
+    //    (which `move_acks` would keep shadowed as `dropped`) and keeps it open on replay.
+    let thr_recover = PlacementSyncThread {
+        thread_id: "thr:recover".into(),
+        title: "Recover after drop".into(),
+        profile: "coding".into(),
+        selection: sel("claudeAgent", "claude-david/claude-opus-5-5"),
+        running: false,
+        delegate: true,
+        status: "failed".into(),
+        latest_run_id: "run-rec-1".into(),
+        latest_run_completed_at: iso(now),
+        last_error_class: "provider_error".into(),
+        last_error: "HTTP 503".into(),
+        ..PlacementSyncThread::default()
+    };
+    let models_with_pct = |david_pct: f64, one_pct: f64| {
+        vec![
+            PlacementSyncModel {
+                instance_id: "claudeAgent".into(),
+                model: "claude-david/claude-opus-5-5".into(),
+                label: "Opus · david".into(),
+                driver: "claudeAgent".into(),
+                provider: "Claude".into(),
+                hidden: false,
+                reasoning: None,
+                blocked: None,
+                session: Some(PlacementWindow {
+                    used_percent: david_pct,
+                    resets_at: iso(now + 4 * 3600),
+                }),
+                weekly: None,
+            },
+            PlacementSyncModel {
+                instance_id: "claudeAgent".into(),
+                model: "claude-1/claude-opus-5-5".into(),
+                label: "Opus · 1".into(),
+                driver: "claudeAgent".into(),
+                provider: "Claude".into(),
+                hidden: false,
+                reasoning: None,
+                blocked: None,
+                session: Some(PlacementWindow {
+                    used_percent: one_pct,
+                    resets_at: iso(now + 4 * 3600),
+                }),
+                weekly: None,
+            },
+        ]
+    };
+    let first_ask = client
+        .sync_placement(
+            "david-mb".into(),
+            PlacementSyncRequest {
+                v: 1,
+                environment_id: "env-mb".into(),
+                models: models_with_pct(100.0, 20.0),
+                threads: vec![thr_recover.clone()],
+                moves: Vec::new(),
+            },
+            now + 60,
+        )
+        .await
+        .expect("first ask");
+    assert_eq!(first_ask.moves.len(), 1);
+    let first_id = first_ask.moves[0].id.clone();
+    assert!(first_id.ends_with("|run-rec-1|1"), "{first_id}");
+
+    // Target turns exhausted before T3 acks -> first instruction is dropped.
+    let dropped_capacity = client
+        .sync_placement(
+            "david-mb".into(),
+            PlacementSyncRequest {
+                v: 1,
+                environment_id: "env-mb".into(),
+                models: models_with_pct(100.0, 100.0),
+                threads: vec![thr_recover.clone()],
+                moves: Vec::new(),
+            },
+            now + 75,
+        )
+        .await
+        .expect("drop on exhausted target");
+    assert!(dropped_capacity.moves.is_empty());
+
+    // Capacity recovers within 60s -> Prism emits a NEW seq=2 ID, not shadowed by dropped seq=1.
+    let recovered_ask = client
+        .sync_placement(
+            "david-mb".into(),
+            PlacementSyncRequest {
+                v: 1,
+                environment_id: "env-mb".into(),
+                models: models_with_pct(100.0, 10.0),
+                threads: vec![thr_recover.clone()],
+                moves: Vec::new(),
+            },
+            now + 90,
+        )
+        .await
+        .expect("recovered ask");
+    assert_eq!(recovered_ask.moves.len(), 1);
+    let second_id = recovered_ask.moves[0].id.clone();
+    assert_ne!(second_id, first_id);
+    assert!(second_id.ends_with("|run-rec-1|2"), "{second_id}");
+    assert!(
+        recovered_ask.moves[0].reason.contains("attempt 1 of 3"),
+        "dropped instruction must not consume retry budget: {}",
+        recovered_ask.moves[0].reason
+    );
+
+    // Replaying on the next sync keeps seq=2 open (not dropped as a lost race against seq=1).
+    let replay_second = client
+        .sync_placement(
+            "david-mb".into(),
+            PlacementSyncRequest {
+                v: 1,
+                environment_id: "env-mb".into(),
+                models: models_with_pct(100.0, 10.0),
+                threads: vec![thr_recover],
+                moves: Vec::new(),
+            },
+            now + 100,
+        )
+        .await
+        .expect("replay seq=2");
+    assert_eq!(replay_second.moves.len(), 1);
+    assert_eq!(replay_second.moves[0].id, second_id);
+
+    client.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn test_delegate_restart_usage_limit_failover_and_old_client_compat() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+        .await
+        .expect("open_or_create");
+    let now = utc_dt(2026, 12, 1, 12, 0, 0).timestamp();
+    let iso = |ts: i64| {
+        DateTime::from_timestamp(ts, 0)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+
+    client
+        .put_placement_profile(
+            "coding".into(),
+            PutPlacementProfileRequest {
+                label: "Coding".into(),
+                entries: vec![
+                    PutPlacementEntryInput {
+                        instance_id: "claudeAgent".into(),
+                        model: "claude-david/claude-opus-5-5".into(),
+                        reasoning: String::new(),
+                        enabled: true,
+                        session_share_of_weekly: None,
+                    },
+                    PutPlacementEntryInput {
+                        instance_id: "claudeAgent".into(),
+                        model: "claude-1/claude-opus-5-5".into(),
+                        reasoning: String::new(),
+                        enabled: true,
+                        session_share_of_weekly: None,
+                    },
+                ],
+            },
+            now,
+        )
+        .await
+        .expect("profile");
+
+    // Old T3 payload omitting all new optional fields still deserializes and produces no restarts.
+    let legacy_json = serde_json::json!({
+        "v": 1,
+        "environmentId": "env-legacy",
+        "models": [{
+            "instanceId": "claudeAgent",
+            "model": "claude-david/claude-opus-5-5",
+            "label": "Opus · david",
+            "blocked": null,
+            "session": {"usedPercent": 10.0}
+        }],
+        "threads": [{
+            "threadId": "thr-legacy",
+            "title": "Legacy",
+            "profile": "coding",
+            "selection": {"instanceId": "claudeAgent", "model": "claude-david/claude-opus-5-5"},
+            "running": false
+        }]
+    });
+    let legacy_req: PlacementSyncRequest = serde_json::from_value(legacy_json).expect("legacy req");
+    let legacy_resp = client
+        .sync_placement("legacy-host".into(), legacy_req, now)
+        .await
+        .expect("legacy sync");
+    assert!(legacy_resp.moves.is_empty());
+
+    // Usage-limited delegate with far reset fails over to claude-1 and does not get stolen by idle move.
+    let req = PlacementSyncRequest {
+        v: 1,
+        environment_id: "env-mb".into(),
+        models: vec![
+            PlacementSyncModel {
+                instance_id: "claudeAgent".into(),
+                model: "claude-david/claude-opus-5-5".into(),
+                label: "Opus · david".into(),
+                driver: "claudeAgent".into(),
+                provider: "Claude".into(),
+                hidden: false,
+                reasoning: None,
+                blocked: None,
+                session: Some(PlacementWindow {
+                    used_percent: 100.0,
+                    resets_at: iso(now + 3 * 3600),
+                }),
+                weekly: None,
+            },
+            PlacementSyncModel {
+                instance_id: "claudeAgent".into(),
+                model: "claude-1/claude-opus-5-5".into(),
+                label: "Opus · 1".into(),
+                driver: "claudeAgent".into(),
+                provider: "Claude".into(),
+                hidden: false,
+                reasoning: None,
+                blocked: None,
+                session: Some(PlacementWindow {
+                    used_percent: 15.0,
+                    resets_at: iso(now + 3 * 3600),
+                }),
+                weekly: None,
+            },
+        ],
+        threads: vec![PlacementSyncThread {
+            thread_id: "thr:limited-del".into(),
+            title: "Limited delegate".into(),
+            profile: "coding".into(),
+            selection: sel("claudeAgent", "claude-david/claude-opus-5-5"),
+            running: false,
+            delegate: true,
+            status: "failed".into(),
+            latest_run_id: "run-lim".into(),
+            latest_run_completed_at: iso(now),
+            last_error_class: "usage_limit".into(),
+            last_error: "5-hour usage limit reached".into(),
+            usage_limit_reset_at: iso(now + 3 * 3600),
+            ..PlacementSyncThread::default()
+        }],
+        moves: Vec::new(),
+    };
+
+    // During backoff (+10s), idle move must NOT emit a normal move on this stopped delegate.
+    let early = client
+        .sync_placement("david-mb".into(), req.clone(), now + 10)
+        .await
+        .expect("early");
+    assert!(early.moves.is_empty());
+
+    // At +60s, Prism emits a `kind: "restart"` moving to claude-1.
+    let restart = client
+        .sync_placement("david-mb".into(), req, now + 60)
+        .await
+        .expect("restart");
+    assert_eq!(restart.moves.len(), 1);
+    assert_eq!(
+        restart.moves[0].kind.as_deref(),
+        Some(INSTRUCTION_KIND_RESTART)
+    );
+    assert_eq!(restart.moves[0].from.model, "claude-david/claude-opus-5-5");
+    assert_eq!(restart.moves[0].to.model, "claude-1/claude-opus-5-5");
+    assert!(
+        restart.moves[0]
+            .prompt
+            .as_deref()
+            .unwrap_or("")
+            .contains("claude-1/claude-opus-5-5")
+    );
 
     client.close().await.expect("close");
 }

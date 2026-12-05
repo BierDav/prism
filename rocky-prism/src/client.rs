@@ -5,12 +5,17 @@ use crate::enroll::{
     save_root, sync_directory, unfinished_join_with, write_marker,
 };
 use crate::rank::{
-    PLACEMENT_BURN_WINDOW_SECS, PROFILE_ENTRY_INSTANCE, compute_burn_rate,
+    PLACEMENT_BURN_WINDOW_SECS, PROFILE_ENTRY_INSTANCE, accepts_new_work, compute_burn_rate,
     expand_profile_references, guess_driver, is_profile_entry, live_used, model_key,
     parse_placement_time, placement_compact_target, placement_compact_window_start,
     placement_drain_target, placement_move_target, placement_waits_for_reset,
     rank_placement_profile, referenced_profiles, same_placement_entry, selection_for_entry,
     vienna_tz,
+};
+use crate::restart::{
+    DelegateRestartOutcome, INSTRUCTION_KIND_MOVE, INSTRUCTION_KIND_RESTART, RESTART_BACKOFF_SECS,
+    RESTART_MAX_AGE_SECS, classify_restart_cause, evaluate_delegate_restart,
+    extract_restart_run_id, restart_gave_up_id, restart_instruction_id, restart_prompt,
 };
 use crate::schema::prism_schema;
 use crate::types::{
@@ -18,11 +23,12 @@ use crate::types::{
     PlacementEntryDecision, PlacementEntryInput, PlacementEntryRow, PlacementEntryView,
     PlacementHostModel, PlacementLoad, PlacementModelReasoningView, PlacementModelView,
     PlacementMoveRow, PlacementMoveView, PlacementPolicy, PlacementProfileRow,
-    PlacementProfileView, PlacementSample, PlacementSelection, PlacementSyncActions,
-    PlacementSyncEntryResp, PlacementSyncModel, PlacementSyncMoveResp, PlacementSyncProfileResp,
-    PlacementSyncRequest, PlacementSyncResponse, PlacementSyncThread, PlacementUsageReading,
-    PlacementUsageSnapshot, PlacementView, PlacementWindow, PrismError, PutPlacementEntryInput,
-    PutPlacementProfileRequest, SetPlacementActionsRequest, UsageByAccount,
+    PlacementProfileView, PlacementRestartGaveUp, PlacementSample, PlacementSelection,
+    PlacementSyncActions, PlacementSyncCapabilities, PlacementSyncEntryResp, PlacementSyncModel,
+    PlacementSyncMoveResp, PlacementSyncProfileResp, PlacementSyncRequest, PlacementSyncResponse,
+    PlacementSyncThread, PlacementUsageReading, PlacementUsageSnapshot, PlacementView,
+    PlacementWindow, PrismError, PutPlacementEntryInput, PutPlacementProfileRequest,
+    SetPlacementActionsRequest, UsageByAccount,
 };
 use crate::weekly::{
     ANTIGRAVITY, WeeklyActivation, WeeklyActivationState, WeeklyActivationStep, account_of,
@@ -1696,32 +1702,45 @@ impl PrismClient {
                 .collect::<BTreeMap<_, _>>()
         };
 
-        // 6. Compute moves for this host's reported threads.
+        // 6. Compute moves and delegate restarts for this host's reported threads.
         let cooldown_since = now_unix - PLACEMENT_MOVE_COOLDOWN_SECS;
         let existing_moves = self.machine_placement_moves(machine.clone(), 0).await?;
 
-        // Moves come sorted by (created_at, id). Several workers may have asked for
-        // the same thread at once: the earliest move wins, and any other move created
-        // within the cooldown after it lost the race and is dropped, whatever the
-        // winner's state. Winners that are still open are asked and closed together.
+        // Instructions come sorted by (created_at, id). Several workers may have
+        // asked for the same thread at once: the earliest instruction of each kind
+        // wins, and any duplicate created within its race window lost the race and
+        // is dropped, whatever the winner's state. Winners that are still open are
+        // asked and closed together.
         let mut asked_by_thread: BTreeMap<String, PlacementMoveRow> = BTreeMap::new();
         let mut open_by_thread: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut recent_move_by_thread: BTreeSet<String> = BTreeSet::new();
-        let mut winner_at: BTreeMap<String, i64> = BTreeMap::new();
+        let mut winner_at: BTreeMap<(String, String), i64> = BTreeMap::new();
         let mut lost_races: Vec<String> = Vec::new();
+        let mut lost_race_ids: BTreeSet<String> = BTreeSet::new();
         for m in &existing_moves {
-            if m.at >= cooldown_since {
+            if m.kind == INSTRUCTION_KIND_MOVE && m.at >= cooldown_since {
                 recent_move_by_thread.insert(m.thread_id.clone());
             }
-            match winner_at.get(&m.thread_id) {
-                Some(&at) if m.at < at + PLACEMENT_MOVE_COOLDOWN_SECS => {
+            if m.state == "gave_up" || (m.kind == INSTRUCTION_KIND_RESTART && m.state == "dropped")
+            {
+                continue;
+            }
+            let race_window = if m.kind == INSTRUCTION_KIND_RESTART {
+                RESTART_BACKOFF_SECS[0]
+            } else {
+                PLACEMENT_MOVE_COOLDOWN_SECS
+            };
+            let race_key = (m.thread_id.clone(), m.kind.clone());
+            match winner_at.get(&race_key) {
+                Some(&at) if m.at < at + race_window => {
                     if m.state == "asked" {
                         lost_races.push(m.id.clone());
+                        lost_race_ids.insert(m.id.clone());
                     }
                     continue;
                 }
                 _ => {
-                    winner_at.insert(m.thread_id.clone(), m.at);
+                    winner_at.insert(race_key, m.at);
                 }
             }
             if m.state == "asked" {
@@ -1734,6 +1753,11 @@ impl PrismClient {
                     .or_insert_with(|| m.clone());
             }
         }
+        let effective_restarts: Vec<PlacementMoveRow> = existing_moves
+            .iter()
+            .filter(|m| m.kind == INSTRUCTION_KIND_RESTART && !lost_race_ids.contains(&m.id))
+            .cloned()
+            .collect();
 
         let reported_threads: BTreeMap<&str, &PlacementSyncThread> = req
             .threads
@@ -1751,10 +1775,84 @@ impl PrismClient {
         let mut moves_to_continue: Vec<String> = Vec::new();
         let mut moves_to_insert: Vec<PlacementMoveRow> = Vec::new();
         let mut resp_moves: Vec<PlacementSyncMoveResp> = Vec::new();
+        struct GaveUpAlert {
+            required_insert_id: Option<String>,
+            thread_id: String,
+            title: String,
+            profile: String,
+            run_id: String,
+            description: String,
+            episode_at: i64,
+        }
+        let mut restart_gave_up: Vec<PlacementRestartGaveUp> = Vec::new();
+        let mut gave_up_alerts: Vec<GaveUpAlert> = Vec::new();
+        let mut newly_gave_up_threads: BTreeSet<String> = BTreeSet::new();
         let mut drained_this_sync = std::collections::BTreeSet::new();
+
+        let gave_up_description = |t: &PlacementSyncThread, reason: &str| {
+            if t.last_error.trim().is_empty() {
+                format!(
+                    "{reason} Thread: {} on profile {} ({}).",
+                    t.thread_id, t.profile, t.selection.model
+                )
+            } else {
+                format!(
+                    "{reason} Last error: {} Thread: {} on profile {} ({}).",
+                    t.last_error.trim(),
+                    t.thread_id,
+                    t.profile,
+                    t.selection.model
+                )
+            }
+        };
 
         for t in &req.threads {
             if let Some(asked) = asked_by_thread.get(&t.thread_id) {
+                if asked.kind == INSTRUCTION_KIND_RESTART {
+                    let asked_run_id = extract_restart_run_id(&asked.id, &machine, &t.thread_id);
+                    let run_advanced = !t.latest_run_id.is_empty()
+                        && asked_run_id.is_some_and(|r| r != t.latest_run_id);
+                    if t.running || run_advanced {
+                        if let Some(open) = open_by_thread.get(&t.thread_id) {
+                            moves_to_continue.extend(open.iter().cloned());
+                        }
+                        continue;
+                    }
+                    let failed_at_ts = parse_placement_time(&t.latest_run_completed_at)
+                        .unwrap_or(now_time)
+                        .timestamp()
+                        .min(now_unix);
+                    let target_accepts = decisions_by_id
+                        .get(&t.profile)
+                        .and_then(|dec| {
+                            dec.ranked
+                                .iter()
+                                .find(|e| same_placement_entry(&e.selection, &asked.to))
+                        })
+                        .is_some_and(accepts_new_work);
+                    let stale_or_ineligible = classify_restart_cause(t).is_none()
+                        || now_unix - failed_at_ts > RESTART_MAX_AGE_SECS
+                        || !same_placement_entry(&t.selection, &asked.from)
+                        || !target_accepts;
+                    if stale_or_ineligible {
+                        if let Some(open) = open_by_thread.get(&t.thread_id) {
+                            moves_to_drop.extend(open.iter().cloned());
+                        }
+                        continue;
+                    }
+                    let prompt = restart_prompt(&asked.from, &asked.to, &asked.reason);
+                    resp_moves.push(PlacementSyncMoveResp {
+                        id: asked.id.clone(),
+                        thread_id: asked.thread_id.clone(),
+                        kind: Some(INSTRUCTION_KIND_RESTART.into()),
+                        from: asked.from.clone(),
+                        to: asked.to.clone(),
+                        reason: asked.reason.clone(),
+                        prompt: Some(prompt),
+                        expected_run_id: asked_run_id.filter(|r| !r.is_empty()).map(str::to_string),
+                    });
+                    continue;
+                }
                 if !same_placement_entry(&asked.from, &asked.to)
                     && same_placement_entry(&t.selection, &asked.to)
                 {
@@ -1766,18 +1864,136 @@ impl PrismClient {
                 resp_moves.push(PlacementSyncMoveResp {
                     id: asked.id.clone(),
                     thread_id: asked.thread_id.clone(),
+                    kind: None,
                     from: asked.from.clone(),
                     to: asked.to.clone(),
                     reason: asked.reason.clone(),
+                    prompt: None,
+                    expected_run_id: None,
                 });
-                continue;
-            }
-            if recent_move_by_thread.contains(&t.thread_id) {
                 continue;
             }
             let Some(dec) = decisions_by_id.get(&t.profile) else {
                 continue;
             };
+            if t.delegate && !t.running {
+                match evaluate_delegate_restart(
+                    &machine,
+                    t,
+                    dec,
+                    &policy,
+                    &effective_restarts,
+                    now_unix,
+                    now_time,
+                ) {
+                    // Never fall through to ordinary idle moves/continuations for stopped delegates.
+                    DelegateRestartOutcome::NotEligible
+                    | DelegateRestartOutcome::AlreadyContinued
+                    | DelegateRestartOutcome::WaitingForReset
+                    | DelegateRestartOutcome::Backoff { .. }
+                    | DelegateRestartOutcome::WaitingForCapacity => {
+                        continue;
+                    }
+                    DelegateRestartOutcome::AlreadyGaveUp { id: _, at, reason } => {
+                        // Do not re-emit `restart_gave_up` to ClickHouse on subsequent syncs:
+                        // `observability.placement_decisions` has no server-side dedupe, so
+                        // re-emitting across worker restarts or multiple workers would duplicate
+                        // rows. Alerts are deduplicated by `(fingerprint, episode_at)` and still
+                        // retry idempotently here.
+                        let description = gave_up_description(t, &reason);
+                        newly_gave_up_threads.insert(t.thread_id.clone());
+                        gave_up_alerts.push(GaveUpAlert {
+                            required_insert_id: None,
+                            thread_id: t.thread_id.clone(),
+                            title: t.title.clone(),
+                            profile: t.profile.clone(),
+                            run_id: t.latest_run_id.clone(),
+                            description,
+                            episode_at: at,
+                        });
+                        continue;
+                    }
+                    DelegateRestartOutcome::Restart {
+                        to,
+                        instruction_seq,
+                        reason,
+                        prompt,
+                        ..
+                    } => {
+                        loads.entry(to.model.clone()).or_default().running += 1;
+                        decisions_by_id = rerank(&loads);
+                        let move_id = restart_instruction_id(
+                            &machine,
+                            &t.thread_id,
+                            &t.latest_run_id,
+                            instruction_seq,
+                        );
+                        let move_row = PlacementMoveRow {
+                            id: move_id.clone(),
+                            machine: machine.clone(),
+                            thread_id: t.thread_id.clone(),
+                            kind: INSTRUCTION_KIND_RESTART.into(),
+                            from: t.selection.clone(),
+                            to: to.clone(),
+                            reason: reason.clone(),
+                            at: now_unix,
+                            state: "asked".into(),
+                            done_at: None,
+                        };
+                        resp_moves.push(PlacementSyncMoveResp {
+                            id: move_id,
+                            thread_id: t.thread_id.clone(),
+                            kind: Some(INSTRUCTION_KIND_RESTART.into()),
+                            from: t.selection.clone(),
+                            to,
+                            reason,
+                            prompt: Some(prompt),
+                            expected_run_id: (!t.latest_run_id.is_empty())
+                                .then(|| t.latest_run_id.clone()),
+                        });
+                        moves_to_insert.push(move_row);
+                        continue;
+                    }
+                    DelegateRestartOutcome::GaveUp { reason, .. } => {
+                        let gave_up_id =
+                            restart_gave_up_id(&machine, &t.thread_id, &t.latest_run_id);
+                        let description = gave_up_description(t, &reason);
+                        moves_to_insert.push(PlacementMoveRow {
+                            id: gave_up_id.clone(),
+                            machine: machine.clone(),
+                            thread_id: t.thread_id.clone(),
+                            kind: INSTRUCTION_KIND_RESTART.into(),
+                            from: t.selection.clone(),
+                            to: t.selection.clone(),
+                            reason: reason.clone(),
+                            at: now_unix,
+                            state: "gave_up".into(),
+                            done_at: Some(now_unix),
+                        });
+                        restart_gave_up.push(PlacementRestartGaveUp {
+                            id: gave_up_id.clone(),
+                            profile: t.profile.clone(),
+                            thread_id: t.thread_id.clone(),
+                            from_model: t.selection.model.clone(),
+                            reason,
+                        });
+                        newly_gave_up_threads.insert(t.thread_id.clone());
+                        gave_up_alerts.push(GaveUpAlert {
+                            required_insert_id: Some(gave_up_id),
+                            thread_id: t.thread_id.clone(),
+                            title: t.title.clone(),
+                            profile: t.profile.clone(),
+                            run_id: t.latest_run_id.clone(),
+                            description,
+                            episode_at: now_unix,
+                        });
+                        continue;
+                    }
+                }
+            }
+            if recent_move_by_thread.contains(&t.thread_id) {
+                continue;
+            }
             // One running thread per drained entry per sync: the next report
             // counts it there, so the entry turns full before it overfills.
             if placement_waits_for_reset(dec, &t.selection, &policy, now_time) {
@@ -1798,7 +2014,8 @@ impl PrismClient {
                 let target = placement_compact_target(dec, &t.selection)?;
                 let since = placement_compact_window_start(dec, &t.selection, now_time);
                 let compacted = existing_moves.iter().any(|m| {
-                    m.thread_id == t.thread_id
+                    m.kind == INSTRUCTION_KIND_MOVE
+                        && m.thread_id == t.thread_id
                         && m.at >= since
                         && same_placement_entry(&m.from, &m.to)
                         && same_placement_entry(&m.from, &t.selection)
@@ -1823,22 +2040,28 @@ impl PrismClient {
                 id: move_id.clone(),
                 machine: machine.clone(),
                 thread_id: t.thread_id.clone(),
+                kind: INSTRUCTION_KIND_MOVE.into(),
                 from: t.selection.clone(),
                 to: target.to.clone(),
                 reason: target.reason.clone(),
                 at: now_unix,
                 state: "asked".into(),
+                done_at: None,
             };
             resp_moves.push(PlacementSyncMoveResp {
                 id: move_id,
                 thread_id: t.thread_id.clone(),
+                kind: None,
                 from: t.selection.clone(),
                 to: target.to,
                 reason: target.reason,
+                prompt: None,
+                expected_run_id: None,
             });
             moves_to_insert.push(move_row);
         }
 
+        let mut inserted_gave_up_ids: BTreeSet<String> = BTreeSet::new();
         if !moves_to_drop.is_empty() || !moves_to_continue.is_empty() || !moves_to_insert.is_empty()
         {
             // Rocky limits a single write transaction to 256 SQL statements;
@@ -1855,11 +2078,44 @@ impl PrismClient {
             self.write_move_acks(&machine, &closed, now_unix).await?;
             for chunk in moves_to_insert.chunks(64) {
                 let chunk = chunk.to_vec();
-                self.db
+                let chunk_inserted = self
+                    .db
                     .write(async move |tx| {
+                        let mut inserted_ids = Vec::new();
                         for m in chunk {
                             let from_json = serde_json::to_string(&m.from).map_err(storage_err)?;
                             let to_json = serde_json::to_string(&m.to).map_err(storage_err)?;
+                            if m.state == "gave_up" {
+                                // Only the first concurrent sync to record a terminal `gave_up`
+                                // row may emit `PlacementRestartGaveUp`, preventing duplicate
+                                // ClickHouse events from simultaneous syncs on the same replica.
+                                let iid = tx.next_id("instructions").await?;
+                                let rows = tx
+                                    .execute(
+                                        "INSERT INTO instructions (id, instruction_id, host, thread_id, kind, from_selection_json, selection_json, reason, state, created_at, done_at) \
+                                         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                                         WHERE NOT EXISTS (SELECT 1 FROM instructions WHERE instruction_id = ?)",
+                                        params![
+                                            iid,
+                                            m.id.clone(),
+                                            m.machine,
+                                            m.thread_id,
+                                            m.kind,
+                                            from_json,
+                                            to_json,
+                                            m.reason,
+                                            m.state,
+                                            m.at,
+                                            m.done_at,
+                                            m.id.clone(),
+                                        ],
+                                    )
+                                    .await?;
+                                if rows == 1 {
+                                    inserted_ids.push(m.id);
+                                }
+                                continue;
+                            }
                             tx.execute(
                                 "DELETE FROM instructions WHERE instruction_id = ?",
                                 params![m.id.clone()],
@@ -1867,36 +2123,93 @@ impl PrismClient {
                             .await?;
                             let iid = tx.next_id("instructions").await?;
                             tx.execute(
-                                "INSERT INTO instructions (id, instruction_id, host, thread_id, kind, from_selection_json, selection_json, reason, state, created_at, done_at) VALUES (?, ?, ?, ?, 'move', ?, ?, ?, ?, ?, NULL)",
+                                "INSERT INTO instructions (id, instruction_id, host, thread_id, kind, from_selection_json, selection_json, reason, state, created_at, done_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                                 params![
                                     iid,
                                     m.id,
                                     m.machine,
                                     m.thread_id,
+                                    m.kind,
                                     from_json,
                                     to_json,
                                     m.reason,
                                     m.state,
                                     m.at,
+                                    m.done_at,
                                 ],
                             )
                             .await?;
                         }
-                        Ok::<_, PrismError>(())
+                        Ok::<_, PrismError>(inserted_ids)
                     })
                     .await?;
+                inserted_gave_up_ids.extend(chunk_inserted);
+            }
+        }
+        restart_gave_up.retain(|g| inserted_gave_up_ids.contains(&g.id));
+
+        // Best-effort alert lifecycle for exhausted delegate restarts so a busy
+        // alerts write never blocks a placement sync.
+        for alert in &gave_up_alerts {
+            if let Some(id) = &alert.required_insert_id
+                && !inserted_gave_up_ids.contains(id)
+            {
+                continue;
+            }
+            let _ = self
+                .record_delegate_restart_gave_up(
+                    &machine,
+                    &alert.thread_id,
+                    Some((
+                        &alert.title,
+                        &alert.profile,
+                        &alert.run_id,
+                        &alert.description,
+                        alert.episode_at,
+                    )),
+                    now_unix,
+                )
+                .await;
+        }
+        if fresh_report && let Ok(open_alerts) = self.open_delegate_restart_alerts(&machine).await {
+            for (thread_id, alert_run_id) in open_alerts {
+                if newly_gave_up_threads.contains(&thread_id) {
+                    continue;
+                }
+                let recovered = match reported_threads.get(thread_id.as_str()) {
+                    None => true,
+                    Some(t) => {
+                        t.running
+                            || !t.delegate
+                            || t.settled
+                            || t.stop_requested
+                            || matches!(t.status.as_str(), "completed" | "idle" | "rolled_back")
+                            || (!alert_run_id.is_empty()
+                                && !t.latest_run_id.is_empty()
+                                && t.latest_run_id != alert_run_id)
+                    }
+                };
+                if recovered {
+                    let _ = self
+                        .record_delegate_restart_gave_up(&machine, &thread_id, None, now_unix)
+                        .await;
+                }
             }
         }
 
         Ok(PlacementSyncResponse {
             v: 1,
             checked_at: now_time.to_rfc3339_opts(SecondsFormat::Secs, true),
+            capabilities: Some(PlacementSyncCapabilities {
+                delegate_restart: true,
+            }),
             policy,
             profiles: resp_profiles,
             actions: PlacementSyncActions {
                 text_generation: text_gen,
             },
             moves: resp_moves,
+            restart_gave_up,
         })
     }
 
@@ -2189,6 +2502,7 @@ impl PrismClient {
             .map(|m| PlacementMoveView {
                 machine: m.machine,
                 thread_id: m.thread_id,
+                kind: (m.kind != INSTRUCTION_KIND_MOVE).then_some(m.kind),
                 from: m.from.model,
                 to: m.to.model,
                 reason: m.reason,
@@ -2951,8 +3265,8 @@ impl PrismClient {
         Ok(due)
     }
 
-    /// Returns the moves for `machine` that are still asked or were created at or
-    /// after `since`, sorted by (created_at, instruction_id).
+    /// Returns the moves and delegate restarts for `machine` that are still
+    /// asked or were created at or after `since`, sorted by (created_at, instruction_id).
     pub async fn machine_placement_moves(
         &self,
         machine: String,
@@ -2960,8 +3274,8 @@ impl PrismClient {
     ) -> Result<Vec<PlacementMoveRow>, PrismError> {
         let mut moves = self
             .placement_moves(
-                "SELECT id, instruction_id, host, thread_id, from_selection_json, selection_json, reason, created_at, state \
-                 FROM instructions WHERE host = ? AND kind = 'move'",
+                "SELECT id, instruction_id, host, thread_id, kind, from_selection_json, selection_json, reason, created_at, state, done_at \
+                 FROM instructions WHERE host = ? AND kind IN ('move', 'restart')",
                 params![machine],
             )
             .await?;
@@ -2975,8 +3289,8 @@ impl PrismClient {
     ) -> Result<Vec<PlacementMoveRow>, PrismError> {
         let mut moves = self
             .placement_moves(
-                "SELECT id, instruction_id, host, thread_id, from_selection_json, selection_json, reason, created_at, state \
-                 FROM instructions WHERE kind = 'move'",
+                "SELECT id, instruction_id, host, thread_id, kind, from_selection_json, selection_json, reason, created_at, state, done_at \
+                 FROM instructions WHERE kind IN ('move', 'restart')",
                 params![],
             )
             .await?;
@@ -2985,7 +3299,7 @@ impl PrismClient {
         Ok(moves)
     }
 
-    /// Reads move rows, keeps one row per instruction id (the smallest Rocky id),
+    /// Reads move and restart rows, keeps one row per instruction id (the smallest Rocky id),
     /// resolves each state from its acknowledgements and sorts by (created_at, id).
     async fn placement_moves(
         &self,
@@ -3004,11 +3318,13 @@ impl PrismClient {
                 id: row.get("instruction_id").map_err(storage_err)?,
                 machine: row.get("host").map_err(storage_err)?,
                 thread_id: row.get("thread_id").map_err(storage_err)?,
+                kind: row.get("kind").map_err(storage_err)?,
                 from,
                 to,
                 reason: row.get("reason").map_err(storage_err)?,
                 at: row.get("created_at").map_err(storage_err)?,
                 state: row.get("state").map_err(storage_err)?,
+                done_at: row.get("done_at").map_err(storage_err)?,
             };
             match by_id.get(&m.id) {
                 Some((kept, _)) if *kept <= row_id => {}
@@ -3171,7 +3487,7 @@ impl PrismClient {
         let mut rows = self
             .db
             .query(
-                "SELECT instruction_id, host FROM instructions WHERE kind = 'move' AND done_at IS NULL",
+                "SELECT instruction_id, host FROM instructions WHERE kind IN ('move', 'restart') AND done_at IS NULL",
                 params![],
             )
             .await
@@ -4540,6 +4856,7 @@ mod tests {
             profile: profile.into(),
             selection: sel(model),
             running: true,
+            ..PlacementSyncThread::default()
         }
     }
 
