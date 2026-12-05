@@ -1238,25 +1238,23 @@ private fun Assist(
                 onOpen = { id -> if (id == session.conversationId && !session.transcript.isEmpty) newChat() else openChat(id) },
             )
         }
-        val selectors: @Composable () -> Unit = {
-            // The recent chats stay where they are while the panel below
-            // changes: a chat that opens rises out of the composer and sinks
-            // back into it when it closes (its chip tapped again), and from
-            // one chat to another the panel stays, takes the next one's size
-            // and the chats cross-fade in it.
+        val selectors: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit = {
+            // The recent chats sit between the panel and the card, where they
+            // stay while the panel above changes: a chat that opens rises out
+            // of the composer and sinks back into it when it closes (its chip
+            // tapped again), and from one chat to another the panel stays,
+            // takes the next one's size and the chats cross-fade in it.
             val stripShown = above.chat != null || stripChats.isNotEmpty()
-            // What is above the card is laid out at the margin it is going to;
-            // the chips follow the card's margin as it moves instead, so they
-            // slide to the new one (wider with a chat, back in Gemini's
-            // margins without).
-            if (stripShown) Box(Modifier.fillMaxWidth().atMargin(targetMargin - margin).chipEnter(0)) { strip() }
             val chatSwitch = androidx.compose.animation.core.updateTransition(above, label = "chat")
             // From one chat to another, one panel: its background is drawn here,
             // under the chats, as it takes the next one's size, and the chats
             // cross-fade in it (their own backgrounds hidden meanwhile).
             val switching = !reducedMotion && chatSwitch.currentState.chat != null &&
                 chatSwitch.targetState.chat != null && chatSwitch.currentState.chat?.id != chatSwitch.targetState.chat?.id
-            SharedTransitionLayout(Modifier.fillMaxWidth()) { Box(Modifier.fillMaxWidth()) {
+            // Weighted (fill = false) so the recent-chat strip below is measured
+            // first and always stays visible even when a long transcript fills
+            // the available height above the keyboard.
+            SharedTransitionLayout(Modifier.fillMaxWidth().weight(1f, fill = false)) { Box(Modifier.fillMaxWidth()) {
                 if (switching) Box(
                     Modifier.matchParentSize().padding(bottom = 8.dp)
                         .geminiChip(if (dark) Color.Black else Color.White, geminiPalette(), dark, SwitchPanelRadius),
@@ -1271,9 +1269,8 @@ private fun Assist(
                         val sideways = !reducedMotion && from != null && from != to
                         val opens = !reducedMotion && from == null && to != null
                         if (opens) {
-                            // Out of the composer (the panel's [risen], below), the
-                            // room above opening ahead of it, so the chips above are
-                            // already out of its way as it rises.
+                            // Out of the composer (the panel's [risen], below), past
+                            // the chips, the room above the chips opening ahead of it.
                             (EnterTransition.None togetherWith ExitTransition.None) using
                                 androidx.compose.animation.SizeTransform(clip = false) { _, _ -> spring(0.9f, 700f) }
                         } else if (!sideways) {
@@ -1285,9 +1282,9 @@ private fun Assist(
                         } else if (to == null) {
                             // Closed: the opening backwards (the panel's [risen]
                             // back to 0). The room above closes in step with the
-                            // margin (same time and curve), so the chips go down
-                            // and out to Gemini's margins together, not one then
-                            // the other.
+                            // margin (same time and curve), so the panel goes down
+                            // and the chips out to Gemini's margins together, not
+                            // one then the other.
                             (EnterTransition.None togetherWith ExitTransition.KeepUntilTransitionsFinished) using
                                 androidx.compose.animation.SizeTransform(clip = false) { _, _ -> tween(CLOSE_MS, easing = MarginEasing) }
                         } else {
@@ -1350,6 +1347,11 @@ private fun Assist(
                     }
                 }
             } }
+            // What is above the card is laid out at the margin it is going to;
+            // the chips follow the card's margin as it moves instead, so they
+            // slide to the new one (wider with a chat, back in Gemini's
+            // margins without).
+            if (stripShown) Box(Modifier.fillMaxWidth().atMargin(targetMargin - margin).chipEnter(0)) { strip() }
         }
         val transition: FiniteAnimationSpec<androidx.compose.ui.geometry.Rect> =
             if (reducedMotion) snap() else tween(FULL_MS, easing = EmphasizedEasing)
