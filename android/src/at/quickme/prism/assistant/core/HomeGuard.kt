@@ -62,7 +62,7 @@ sealed interface HomeWrite {
 
         override fun canonical(): Map<String, String> = buildMap {
             put("tool", Tools.HOME_CONTROL)
-            put("target", HomeGuard.norm(target))
+            put("target", target)
             kind?.let { put("kind", it) }
             on?.let { put("on", it.toString()) }
             brightness?.let { put("brightness", it.toString()) }
@@ -102,8 +102,8 @@ sealed interface HomeWrite {
 
         override fun canonical(): Map<String, String> = buildMap {
             put("tool", Tools.HOME_COMMAND)
-            put("command", HomeGuard.norm(command))
-            speaker?.let { put("speaker", HomeGuard.norm(it)) }
+            put("command", command)
+            speaker?.let { put("speaker", it) }
         }
 
         override fun actionContext(): JsonObject = JsonObject(buildMap {
@@ -131,8 +131,11 @@ object HomeGuard {
         /** Read-only or unguarded tool: go ahead. */
         data object Free : Verdict
 
-        /** A matching trusted owner tap confirmed this write: go ahead, and spend the tap. */
-        data object Confirmed : Verdict
+        /**
+         * A matching trusted owner tap confirmed this write: execute [write]
+         * (the exact validated arguments authorized by the tap), and spend the tap.
+         */
+        data class Confirmed(val write: HomeWrite) : Verdict
 
         /** Not yet authorized: show trusted [surface] and stop with [why]. */
         data class Ask(val why: String, val surface: Surface) : Verdict
@@ -166,7 +169,7 @@ object HomeGuard {
         }
         val temperature = args.optDouble("temperature")?.also {
             if (it !in 4.0..35.0) throw ToolArgumentException("temperature is in °C, 4 to 35")
-        }
+        }?.let { SmartHome.celsius(SmartHome.centi(it)) }
         val mode = args.optChoice("mode", SmartHome.MODES)
         val volume = args.optInt("volume")?.also {
             if (it !in 0..100) throw ToolArgumentException("volume is 0 to 100")
@@ -218,7 +221,8 @@ object HomeGuard {
         tap: OwnerTap?,
         newSurfaceId: () -> String = ::defaultSurfaceId,
     ): Verdict {
-        if (tap != null && confirms(tap, write)) return Verdict.Confirmed
+        val authorizedWrite = if (tap != null) authorized(tap, write) else null
+        if (authorizedWrite != null) return Verdict.Confirmed(authorizedWrite)
         val surface = confirmationSurface(write, newSurfaceId())
         val why = "Owner confirmation is required before running ${write.sdkName} (${write.describe()}). " +
             "A confirmation card has been shown to the owner; nothing was changed. " +
@@ -227,23 +231,31 @@ object HomeGuard {
     }
 
     /**
-     * True only when [tap] came from a trusted tool surface, carries [CONFIRM],
-     * names the same tool, contains only expected keys, and canonicalizes to
-     * the exact same [write].
+     * Returns the exact [HomeWrite] authorized by [tap] only when [tap] came from
+     * a trusted tool surface, carries [CONFIRM], names the same tool, contains
+     * only expected keys, and matches [write] with exact trimmed target/command/speaker
+     * and identical canonical parameters; otherwise returns null.
      */
-    fun confirms(tap: OwnerTap, write: HomeWrite): Boolean {
-        if (!tap.trusted || tap.name != CONFIRM) return false
-        val tapTool = tap.context["tool"] ?: return false
-        if (tapTool != write.tool) return false
+    fun authorized(tap: OwnerTap, write: HomeWrite): HomeWrite? {
+        if (!tap.trusted || tap.name != CONFIRM) return null
+        val tapTool = tap.context["tool"] ?: return null
+        if (tapTool != write.tool) return null
         val allowed = when (write) {
             is HomeWrite.Control -> CONTROL_KEYS
             is HomeWrite.Command -> COMMAND_KEYS
         }
-        if (!tap.context.keys.all { it in allowed }) return false
+        if (!tap.context.keys.all { it in allowed }) return null
         val tapArgs = Args(JsonObject((tap.context - "tool").mapValues { JsonPrimitive(it.value) }))
-        val parsedTap = runCatching { parse(tapTool, tapArgs) }.getOrNull() ?: return false
-        return parsedTap.canonical() == write.canonical()
+        val parsedTap = runCatching { parse(tapTool, tapArgs) }.getOrNull() ?: return null
+        return parsedTap.takeIf { it.canonical() == write.canonical() }
     }
+
+    /**
+     * True only when [tap] came from a trusted tool surface, carries [CONFIRM],
+     * names the same tool, contains only expected keys, and matches [write]
+     * without lossy folding on executed target/command/speaker strings.
+     */
+    fun confirms(tap: OwnerTap, write: HomeWrite): Boolean = authorized(tap, write) != null
 
     /** Builds a tool-owned A2UI confirmation surface describing the exact [write]. */
     fun confirmationSurface(write: HomeWrite, surfaceId: String = defaultSurfaceId()): Surface {
@@ -322,8 +334,6 @@ object HomeGuard {
         }
         return surface.copy(components = components)
     }
-
-    internal fun norm(s: String): String = s.trim().replace(Regex("\\s+"), " ").lowercase()
 
     private fun defaultSurfaceId(): String = Transcript.TOOL_SURFACE + "home-confirm-" + UUID.randomUUID()
 

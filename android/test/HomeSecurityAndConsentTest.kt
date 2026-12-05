@@ -22,6 +22,7 @@ import at.quickme.prism.assistant.core.OwnerTap
 import at.quickme.prism.assistant.core.PrismCatalog
 import at.quickme.prism.assistant.core.Renderer
 import at.quickme.prism.assistant.core.RouteDecision
+import at.quickme.prism.assistant.core.SmartHome
 import at.quickme.prism.assistant.core.ShowUi
 import at.quickme.prism.assistant.core.Surface
 import at.quickme.prism.assistant.core.SystemPrompt
@@ -162,10 +163,13 @@ class HomeSecurityAndConsentTest {
         val flow = HomeConsentFlow<String>()
         val ids = CopyOnWriteArrayList<Long>()
 
-        // First request times out before its activity answers.
+        // First request times out before its activity finishes.
         val firstOutcome = flow.request(force = false, timeoutMs = 30) { id, _ -> ids.add(id) }
         assertEquals(HomeConsent.Outcome.TimedOut, firstOutcome)
         val staleId = ids.single()
+
+        // Once the first activity actually finishes (e.g. onDestroy / consentDone), the slot opens.
+        assertTrue(flow.complete(staleId, null))
 
         // Second request launches with a fresh requestId.
         val secondLaunched = CompletableDeferred<Long>()
@@ -178,7 +182,7 @@ class HomeSecurityAndConsentTest {
         val freshId = secondLaunched.await()
         assertTrue(freshId > staleId)
 
-        // Late result from the abandoned first activity must be ignored.
+        // Any duplicate/late result from the first activity must be ignored.
         assertFalse(flow.complete(staleId, "CANCELLED"), "stale requestId must not complete active flow")
         assertFalse(second.isCompleted)
 
@@ -188,7 +192,7 @@ class HomeSecurityAndConsentTest {
     }
 
     @Test
-    fun cancellingOneSharedWaiterKeepsConsentAliveForOtherAndClearsWhenLastLeaves() = runBlocking {
+    fun cancellingOneSharedWaiterKeepsConsentAliveForOther() = runBlocking {
         val flow = HomeConsentFlow<String>()
         val launched = CompletableDeferred<Long>()
 
@@ -204,15 +208,133 @@ class HomeSecurityAndConsentTest {
         first.cancelAndJoin()
         assertTrue(flow.complete(id1, "SUCCESS"), "flow must stay active while second waiter remains")
         assertEquals(HomeConsent.Outcome.Answered("SUCCESS"), second.await())
+    }
 
-        // Sole waiter cancels -> slot is freed and late answer is ignored.
-        val launched2 = CompletableDeferred<Long>()
-        val sole = async {
-            flow.request(force = false, timeoutMs = 5_000) { id, _ -> launched2.complete(id) }
+    @Test
+    fun cancellingLastWaiterHoldsSlotUntilActivityFinishesSoForcedRequestDoesNotOverlap() = runBlocking {
+        val flow = HomeConsentFlow<String>()
+        val launches = CopyOnWriteArrayList<Pair<Long, Boolean>>()
+        val firstLaunched = CompletableDeferred<Long>()
+        val secondLaunched = CompletableDeferred<Long>()
+
+        val normal = async {
+            flow.request(force = false, timeoutMs = 5_000) { id, force ->
+                launches.add(id to force)
+                firstLaunched.complete(id)
+            }
         }
-        val id2 = launched2.await()
-        sole.cancelAndJoin()
-        assertFalse(flow.complete(id2, "SUCCESS"), "abandoned flow must not accept late results")
+        val id1 = firstLaunched.await()
+
+        val forced = async {
+            flow.request(force = true, timeoutMs = 5_000) { id, force ->
+                launches.add(id to force)
+                secondLaunched.complete(id)
+            }
+        }
+        delay(25)
+        assertEquals(listOf(id1 to false), launches)
+
+        // The sole waiter on the first flow cancels while HomeConsentActivity is still open.
+        normal.cancelAndJoin()
+        delay(40)
+        assertEquals(
+            listOf(id1 to false),
+            launches,
+            "forced request must not launch an overlapping consent screen before the original activity finishes",
+        )
+        assertFalse(secondLaunched.isCompleted)
+
+        // Original activity finally finishes (e.g. Back / onDestroy -> consentDone(id1, null)).
+        assertTrue(flow.complete(id1, null), "active slot must remain bound to original activity until it finishes")
+
+        val id2 = withTimeout(2_000) { secondLaunched.await() }
+        assertTrue(id2 > id1)
+        assertEquals(listOf(id1 to false, id2 to true), launches)
+
+        assertTrue(flow.complete(id2, "SUCCESS"))
+        assertEquals(HomeConsent.Outcome.Answered("SUCCESS"), forced.await())
+    }
+
+    @Test
+    fun waiterTimeoutHoldsSlotUntilActivityFinishesPreventingOverlappingScreens() = runBlocking {
+        val flow = HomeConsentFlow<String>()
+        val launches = CopyOnWriteArrayList<Pair<Long, Boolean>>()
+        val secondLaunched = CompletableDeferred<Long>()
+
+        // First caller times out while HomeConsentActivity is still open awaiting Google's result.
+        val firstOutcome = flow.request(force = false, timeoutMs = 30) { id, force ->
+            launches.add(id to force)
+        }
+        assertEquals(HomeConsent.Outcome.TimedOut, firstOutcome)
+        val id1 = launches.single().first
+
+        // Queued forced request must wait until activity 1 finishes rather than overlapping it.
+        val forced = async {
+            flow.request(force = true, timeoutMs = 5_000) { id, force ->
+                launches.add(id to force)
+                secondLaunched.complete(id)
+            }
+        }
+        // A non-forced caller arriving while activity 1 is still open joins it instead of launching another.
+        val coalesced = async {
+            flow.request(force = false, timeoutMs = 5_000) { id, force ->
+                launches.add(id to force)
+            }
+        }
+        delay(40)
+        assertEquals(
+            listOf(id1 to false),
+            launches,
+            "neither forced nor non-forced callers may launch a second consent screen while activity 1 is open",
+        )
+
+        // Activity 1 finishes -> coalesced caller gets its result, forced caller launches activity 2.
+        assertTrue(flow.complete(id1, "CANCELLED"))
+        assertEquals(HomeConsent.Outcome.Answered("CANCELLED"), coalesced.await())
+
+        val id2 = withTimeout(2_000) { secondLaunched.await() }
+        assertTrue(id2 > id1)
+        assertEquals(listOf(id1 to false, id2 to true), launches)
+
+        assertTrue(flow.complete(id2, "SUCCESS"))
+        assertEquals(HomeConsent.Outcome.Answered("SUCCESS"), forced.await())
+    }
+
+    @Test
+    fun queuedForcedCallerTimesOutCleanlyWhenEarlierActivityStaysOpen() = runBlocking {
+        val flow = HomeConsentFlow<String>()
+        val launches = CopyOnWriteArrayList<Pair<Long, Boolean>>()
+        val firstLaunched = CompletableDeferred<Long>()
+
+        val first = async {
+            flow.request(force = false, timeoutMs = 5_000) { id, force ->
+                launches.add(id to force)
+                firstLaunched.complete(id)
+            }
+        }
+        val id1 = firstLaunched.await()
+        first.cancelAndJoin()
+
+        // Forced caller waits up to its own timeout without launching an overlapping activity.
+        val forcedOutcome = flow.request(force = true, timeoutMs = 40) { id, force ->
+            launches.add(id to force)
+        }
+        assertEquals(HomeConsent.Outcome.TimedOut, forcedOutcome)
+        assertEquals(listOf(id1 to false), launches)
+
+        // Once activity 1 closes, a subsequent forced request launches cleanly.
+        assertTrue(flow.complete(id1, null))
+        val secondLaunched = CompletableDeferred<Long>()
+        val retry = async {
+            flow.request(force = true, timeoutMs = 5_000) { id, force ->
+                launches.add(id to force)
+                secondLaunched.complete(id)
+            }
+        }
+        val id2 = withTimeout(2_000) { secondLaunched.await() }
+        assertTrue(id2 > id1)
+        assertTrue(flow.complete(id2, "SUCCESS"))
+        assertEquals(HomeConsent.Outcome.Answered("SUCCESS"), retry.await())
     }
 
     @Test
@@ -500,28 +622,93 @@ class HomeSecurityAndConsentTest {
         assertTrue(controlRoute.shown.startsWith("Confirm:"))
 
         val trustedControlTap = OwnerTap.of(controlAction, trusted = true)
-        assertEquals(HomeGuard.Verdict.Confirmed, HomeGuard.check(controlWrite, trustedControlTap))
+        val confirmedControl = assertIs<HomeGuard.Verdict.Confirmed>(HomeGuard.check(controlWrite, trustedControlTap))
+        val authorizedControl = assertIs<HomeWrite.Control>(confirmedControl.write)
+        assertEquals("Kitchen", authorizedControl.target)
+        assertNull(authorizedControl.kind)
+        assertEquals(false, authorizedControl.on)
+        assertNull(authorizedControl.brightness)
+        assertEquals(SmartHome.Rgb(255, 0, 0), authorizedControl.color)
+        assertEquals(21.0, authorizedControl.temperature)
 
-        // Canonical equivalence: lowercase target, omitted kind="all", on=false (same as brightness=0), hex color, integer temperature.
+        // Lossless canonical equivalence: trimmed target, omitted kind="all", on=false (same as brightness=0),
+        // hex color, integer/centi-equivalent temperature.
         val equivalentControl = HomeGuard.parseControl(
             argsOf(
-                "target" to "  kitchen ",
+                "target" to "  Kitchen ",
                 "on" to false,
                 "color" to "#ff0000",
                 "temperature" to 21,
             ),
         )
-        assertEquals(HomeGuard.Verdict.Confirmed, HomeGuard.check(equivalentControl, trustedControlTap))
+        val confirmedEquiv = assertIs<HomeGuard.Verdict.Confirmed>(HomeGuard.check(equivalentControl, trustedControlTap))
+        assertEquals(authorizedControl, confirmedEquiv.write)
 
-        // Command round-trip.
-        val commandWrite = HomeGuard.parseCommand(argsOf("command" to "Good   night", "speaker" to "Bedroom"))
+        // Command round-trip with exact command and speaker (after outer trim).
+        val commandWrite = HomeGuard.parseCommand(argsOf("command" to "Good night", "speaker" to "Bedroom"))
         val commandSurface = HomeGuard.confirmationSurface(commandWrite, "tool:home-confirm-2")
         val commandAction = simulateButtonTap(commandSurface, "confirm")
         val trustedCommandTap = OwnerTap.of(commandAction, trusted = true)
-        assertEquals(
-            HomeGuard.Verdict.Confirmed,
-            HomeGuard.check(HomeGuard.parseCommand(argsOf("command" to "good night", "speaker" to "bedroom")), trustedCommandTap),
+        val confirmedCommand = assertIs<HomeGuard.Verdict.Confirmed>(
+            HomeGuard.check(HomeGuard.parseCommand(argsOf("command" to "  Good night ", "speaker" to " Bedroom  ")), trustedCommandTap),
         )
+        assertEquals(HomeWrite.Command(command = "Good night", speaker = "Bedroom"), confirmedCommand.write)
+    }
+
+    @Test
+    fun confirmationTapRejectsCaseAndInternalWhitespaceDriftInTargetCommandAndSpeaker() {
+        // Control: extra internal space (which can change an exact room match into a device match)
+        // and case changes (which can change case-sensitive device ID matching) must be rejected.
+        val roomWrite = HomeGuard.parseControl(argsOf("target" to "Living room", "on" to false))
+        val roomSurface = HomeGuard.confirmationSurface(roomWrite, "tool:home-confirm-room")
+        val roomTap = OwnerTap.of(simulateButtonTap(roomSurface, "confirm"), trusted = true)
+
+        assertIs<HomeGuard.Verdict.Ask>(
+            HomeGuard.check(HomeGuard.parseControl(argsOf("target" to "Living  room", "on" to false)), roomTap),
+            "adding an internal space to target must not match the confirmation tap",
+        )
+        assertIs<HomeGuard.Verdict.Ask>(
+            HomeGuard.check(HomeGuard.parseControl(argsOf("target" to "living room", "on" to false)), roomTap),
+            "changing target case must not match the confirmation tap",
+        )
+        val confirmedRoom = assertIs<HomeGuard.Verdict.Confirmed>(
+            HomeGuard.check(HomeGuard.parseControl(argsOf("target" to "  Living room  ", "on" to false)), roomTap),
+        )
+        assertEquals("Living room", assertIs<HomeWrite.Control>(confirmedRoom.write).target)
+
+        // Case-sensitive device ID target preserves exact casing.
+        val idWrite = HomeGuard.parseControl(argsOf("target" to "DevId1", "on" to true))
+        val idTap = OwnerTap.of(simulateButtonTap(HomeGuard.confirmationSurface(idWrite, "tool:home-confirm-id"), "confirm"), trusted = true)
+        assertIs<HomeGuard.Verdict.Ask>(
+            HomeGuard.check(HomeGuard.parseControl(argsOf("target" to "devid1", "on" to true)), idTap),
+        )
+        val confirmedId = assertIs<HomeGuard.Verdict.Confirmed>(HomeGuard.check(idWrite, idTap))
+        assertEquals("DevId1", assertIs<HomeWrite.Control>(confirmedId.write).target)
+
+        // Command: case or internal whitespace drift in command or speaker must be rejected so
+        // home.command never forwards text that differs from what the owner confirmed.
+        val cmdWrite = HomeGuard.parseCommand(argsOf("command" to "Good night", "speaker" to "Living room"))
+        val cmdSurface = HomeGuard.confirmationSurface(cmdWrite, "tool:home-confirm-cmd")
+        val cmdTap = OwnerTap.of(simulateButtonTap(cmdSurface, "confirm"), trusted = true)
+
+        assertIs<HomeGuard.Verdict.Ask>(
+            HomeGuard.check(HomeGuard.parseCommand(argsOf("command" to "good night", "speaker" to "Living room")), cmdTap),
+            "command case drift must not match the confirmation tap",
+        )
+        assertIs<HomeGuard.Verdict.Ask>(
+            HomeGuard.check(HomeGuard.parseCommand(argsOf("command" to "Good   night", "speaker" to "Living room")), cmdTap),
+            "command whitespace drift must not match the confirmation tap",
+        )
+        assertIs<HomeGuard.Verdict.Ask>(
+            HomeGuard.check(HomeGuard.parseCommand(argsOf("command" to "Good night", "speaker" to "Living  room")), cmdTap),
+            "speaker internal whitespace drift must not match the confirmation tap",
+        )
+        assertIs<HomeGuard.Verdict.Ask>(
+            HomeGuard.check(HomeGuard.parseCommand(argsOf("command" to "Good night", "speaker" to "living room")), cmdTap),
+            "speaker case drift must not match the confirmation tap",
+        )
+        val confirmedCmd = assertIs<HomeGuard.Verdict.Confirmed>(HomeGuard.check(cmdWrite, cmdTap))
+        assertEquals(HomeWrite.Command(command = "Good night", speaker = "Living room"), confirmedCmd.write)
     }
 
     @Test
@@ -587,15 +774,25 @@ class HomeSecurityAndConsentTest {
         val tap = OwnerTap.of(simulateButtonTap(surface, "confirm"), trusted = true)
 
         val guard = TurnGuard.turn(tap)
-        assertNull(guard.allowHome(write), "first matching write consumes tap and proceeds")
-        val second = guard.allowHome(write)
-        assertNotNull(second, "second write in the same turn must require a fresh confirmation")
-        assertTrue(second.stopBatch)
-        assertTrue(second.ui?.trusted == true)
+        // A drifted write (extra internal space) is blocked and does not execute.
+        val drifted = assertIs<HomeAuthorization.Blocked>(
+            guard.authorizeHome(HomeGuard.parseControl(argsOf("target" to "Desk  lamp", "on" to false))),
+        )
+        assertTrue(drifted.output.stopBatch)
+        assertTrue(drifted.output.ui?.trusted == true)
+
+        // Exact matching write consumes tap and returns the authorized write.
+        val first = assertIs<HomeAuthorization.Allowed<HomeWrite.Control>>(guard.authorizeHome(write))
+        assertEquals("Desk lamp", first.write.target)
+        assertEquals(false, first.write.on)
+
+        val second = assertIs<HomeAuthorization.Blocked>(guard.authorizeHome(write))
+        assertTrue(second.output.stopBatch)
+        assertTrue(second.output.ui?.trusted == true)
 
         // Direct owner toggle on a device card bypasses model confirmation.
-        assertNull(TurnGuard.BY_HAND.allowHome(write))
-        assertNull(TurnGuard.BY_HAND.allowHome(write))
+        assertEquals(write, assertIs<HomeAuthorization.Allowed<HomeWrite.Control>>(TurnGuard.BY_HAND.authorizeHome(write)).write)
+        assertEquals(write, assertIs<HomeAuthorization.Allowed<HomeWrite.Control>>(TurnGuard.BY_HAND.authorizeHome(write)).write)
     }
 
     @Test
@@ -634,8 +831,10 @@ class HomeSecurityAndConsentTest {
             },
             object : AssistantTool(Tools.HOME_CONTROL, "Control Google Home") {
                 override suspend fun run(args: Args): ToolOutput {
-                    val write = HomeGuard.parseControl(args)
-                    guard.allowHome(write)?.let { return it }
+                    val write = when (val auth = guard.authorizeHome(HomeGuard.parseControl(args))) {
+                        is HomeAuthorization.Blocked -> return auth.output
+                        is HomeAuthorization.Allowed -> auth.write
+                    }
                     homeWritesExecuted++
                     executed.add("home.control")
                     return ToolOutput("Turned off ${write.target}.")

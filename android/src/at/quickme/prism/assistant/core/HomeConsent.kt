@@ -5,6 +5,8 @@
 package at.quickme.prism.assistant.core
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -67,8 +69,10 @@ object HomeConsent {
  *   so two consent activities never overlap or clobber each other.
  * - Binds every activity result to its own monotonic `requestId`, so a late or
  *   abandoned activity result can never complete a newer request.
- * - Cancelling or timing out one waiter leaves the in-flight flow alive for any
- *   other waiter sharing it, and clears it once the last waiter leaves.
+ * - Holds the active slot until the launched consent activity actually finishes
+ *   ([complete]) or fails to launch, even if waiters cancel or time out, so a
+ *   follow-up or queued forced request cannot launch a second overlapping
+ *   consent screen while the original activity is still open.
  */
 class HomeConsentFlow<R> {
     private class Active<R>(
@@ -77,7 +81,6 @@ class HomeConsentFlow<R> {
     ) {
         val result = CompletableDeferred<R?>()
         val done = CompletableDeferred<Unit>()
-        var waiters = 0
     }
 
     private val lock = Any()
@@ -93,7 +96,13 @@ class HomeConsentFlow<R> {
         timeoutMs: Long,
         launch: (requestId: Long, force: Boolean) -> Unit,
     ): HomeConsent.Outcome<R> {
+        val startNs = System.nanoTime()
+        fun remainingMs(): Long {
+            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+            return (timeoutMs - elapsedMs).coerceAtLeast(0L)
+        }
         while (true) {
+            currentCoroutineContext().ensureActive()
             val waitFor: Active<R>?
             val mine: Active<R>?
             val isLauncher: Boolean
@@ -101,16 +110,12 @@ class HomeConsentFlow<R> {
                 val current = active
                 when {
                     current == null -> {
-                        val created = Active<R>(++nextId, force).also {
-                            it.waiters = 1
-                            active = it
-                        }
+                        val created = Active<R>(++nextId, force).also { active = it }
                         waitFor = null
                         mine = created
                         isLauncher = true
                     }
                     !force || current.force -> {
-                        current.waiters++
                         waitFor = null
                         mine = current
                         isLauncher = false
@@ -123,39 +128,35 @@ class HomeConsentFlow<R> {
                 }
             }
             if (waitFor != null) {
-                waitFor.done.await()
+                if (!waitFor.done.isCompleted) {
+                    val left = remainingMs()
+                    if (left <= 0L) return HomeConsent.Outcome.TimedOut
+                    withTimeoutOrNull(left) { waitFor.done.await() } ?: return HomeConsent.Outcome.TimedOut
+                }
+                if (remainingMs() <= 0L) return HomeConsent.Outcome.TimedOut
                 continue
             }
             val flow = mine!!
-            try {
-                if (isLauncher) {
-                    try {
-                        launch(flow.id, flow.force)
-                    } catch (e: Throwable) {
-                        synchronized(lock) {
-                            if (active === flow) active = null
-                        }
-                        flow.result.completeExceptionally(e)
-                        flow.done.complete(Unit)
-                        throw e
+            if (isLauncher) {
+                try {
+                    launch(flow.id, flow.force)
+                } catch (e: Throwable) {
+                    synchronized(lock) {
+                        if (active === flow) active = null
                     }
-                }
-                return awaitOutcome(flow.result, timeoutMs)
-            } finally {
-                synchronized(lock) {
-                    flow.waiters--
-                    if (flow.waiters == 0 && active === flow) {
-                        active = null
-                        flow.done.complete(Unit)
-                    }
+                    flow.result.completeExceptionally(e)
+                    flow.done.complete(Unit)
+                    throw e
                 }
             }
+            return awaitOutcome(flow.result, remainingMs())
         }
     }
 
     /**
-     * Delivers the activity's [result] for [requestId]. Returns true when it
-     * matched the active request, or false when [requestId] is stale/unknown.
+     * Delivers the activity's [result] for [requestId] and releases the active
+     * slot once the activity has finished. Returns true when it matched the
+     * active request, or false when [requestId] is stale/unknown.
      */
     fun complete(requestId: Long, result: R?): Boolean {
         val target = synchronized(lock) {
@@ -172,6 +173,8 @@ class HomeConsentFlow<R> {
         deferred: CompletableDeferred<R?>,
         timeoutMs: Long,
     ): HomeConsent.Outcome<R> {
+        if (deferred.isCompleted) return HomeConsent.Outcome.Answered(deferred.await())
+        if (timeoutMs <= 0L) return HomeConsent.Outcome.TimedOut
         var answered = false
         var value: R? = null
         val completed = withTimeoutOrNull(timeoutMs) {

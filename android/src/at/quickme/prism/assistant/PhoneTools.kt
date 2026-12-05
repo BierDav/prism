@@ -108,6 +108,15 @@ internal object Grants {
     }
 }
 
+/** Result of [TurnGuard.authorizeHome]: either the exact authorized write or a confirmation-card block. */
+internal sealed interface HomeAuthorization<out W : HomeWrite> {
+    /** Authorized to execute [write] (the exact validated write bound to the owner's tap, or a [TurnGuard.BY_HAND] write). */
+    data class Allowed<W : HomeWrite>(val write: W) : HomeAuthorization<W>
+
+    /** Not yet authorized: return [output] carrying a trusted A2UI confirmation card and `stopBatch = true`. */
+    data class Blocked(val output: ToolOutput) : HomeAuthorization<Nothing>
+}
+
 /**
  * Who has a tool act: the model in a turn, with the owner's tap on a surface
  * that started the turn if one did ([turn]), or the owner by hand on a card
@@ -129,23 +138,30 @@ internal class TurnGuard private constructor(private var tap: OwnerTap?, private
     }
 
     /**
-     * Checks whether a smart-home write may run. Returns null when authorized
-     * (consuming [tap] so one tap confirms at most one write), or a [ToolOutput]
-     * carrying a trusted A2UI confirmation card and `stopBatch = true`.
+     * Checks whether a smart-home write may run. Returns [HomeAuthorization.Allowed]
+     * with the exact authorized write (consuming [tap] so one tap confirms at most
+     * one write), or [HomeAuthorization.Blocked] carrying a trusted A2UI
+     * confirmation card and `stopBatch = true`.
      */
     @Synchronized
-    fun allowHome(write: HomeWrite): ToolOutput? {
-        if (byHand) return null
+    fun <W : HomeWrite> authorizeHome(write: W): HomeAuthorization<W> {
+        if (byHand) return HomeAuthorization.Allowed(write)
         return when (val v = HomeGuard.check(write, tap)) {
-            HomeGuard.Verdict.Free -> null
-            HomeGuard.Verdict.Confirmed -> {
+            HomeGuard.Verdict.Free -> HomeAuthorization.Allowed(write)
+            is HomeGuard.Verdict.Confirmed -> {
+                check(write::class.java.isInstance(v.write)) {
+                    "HomeGuard returned ${v.write::class.simpleName} for ${write::class.simpleName}"
+                }
                 tap = null
-                null
+                @Suppress("UNCHECKED_CAST")
+                HomeAuthorization.Allowed(v.write as W)
             }
-            is HomeGuard.Verdict.Ask -> ToolOutput(
-                text = v.why,
-                ui = UiChange(created = v.surface, trusted = true),
-                stopBatch = true,
+            is HomeGuard.Verdict.Ask -> HomeAuthorization.Blocked(
+                ToolOutput(
+                    text = v.why,
+                    ui = UiChange(created = v.surface, trusted = true),
+                    stopBatch = true,
+                ),
             )
         }
     }

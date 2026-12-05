@@ -125,8 +125,10 @@ internal fun homeTools(app: Context, guard: TurnGuard, from: () -> Context): Lis
             ),
         ) {
             override suspend fun run(args: Args): ToolOutput = home {
-                val write = HomeGuard.parseControl(args)
-                guard.allowHome(write)?.let { return@home it }
+                val write = when (val auth = guard.authorizeHome(HomeGuard.parseControl(args))) {
+                    is HomeAuthorization.Blocked -> return@home auth.output
+                    is HomeAuthorization.Allowed -> auth.write
+                }
                 val change = GoogleHome.Change(
                     on = write.on,
                     brightness = write.brightness,
@@ -171,8 +173,10 @@ internal fun homeTools(app: Context, guard: TurnGuard, from: () -> Context): Lis
             optional = listOf(stringParam("speaker", "The Google speaker or display to carry it out (its name or room); left out: the first one")),
         ) {
             override suspend fun run(args: Args): ToolOutput = home {
-                val write = HomeGuard.parseCommand(args)
-                guard.allowHome(write)?.let { return@home it }
+                val write = when (val auth = guard.authorizeHome(HomeGuard.parseCommand(args))) {
+                    is HomeAuthorization.Blocked -> return@home auth.output
+                    is HomeAuthorization.Allowed -> auth.write
+                }
                 val client = readyHome()
                 val speakers = GoogleHome.things(client).filter { GoogleHome.assistant(it) }
                 val speaker = write.speaker?.let { wanted ->
