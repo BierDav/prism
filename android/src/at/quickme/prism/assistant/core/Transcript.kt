@@ -116,11 +116,12 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
             val changed = ui?.let { changed(it) } ?: this
             val started = entries.firstOrNull { it.id == id } as? Entry.Step
             val done: Entry = when {
+                ui?.created != null && ui.trusted -> Entry.Ui(id, event.tool, ui.created, trusted = true)
                 event.card != null && !event.failed -> Entry.Ui(
                     id, event.tool, CardSurfaces.surface(event.card, id), trusted = true, hidden = event.tool != Tools.ESCALATE_T3,
                     label = started?.label ?: Tools.label(event.tool),
                 )
-                ui?.created != null -> Entry.Ui(id, event.tool, ui.created)
+                ui?.created != null -> Entry.Ui(id, event.tool, ui.created, trusted = ui.trusted)
                 ui != null -> Entry.Step(id, event.tool, ui.summary().substringBefore(';').trimEnd('.'), running = false)
                 else -> {
                     Entry.Step(

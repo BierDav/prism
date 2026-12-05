@@ -21,12 +21,18 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
 /** The owner's tap on a surface that started this turn: its event's name and context, as the renderer sent it. */
-data class OwnerTap(val name: String, val context: Map<String, String> = emptyMap()) {
+data class OwnerTap(
+    val name: String,
+    val context: Map<String, String> = emptyMap(),
+    /** True only when the tap came from a tool-owned trusted surface (never from model-composed show_ui). */
+    val trusted: Boolean = false,
+) {
     companion object {
         /** [a], an action the owner took on a surface, as a tap; the context's plain values only. */
-        fun of(a: UiAction): OwnerTap = OwnerTap(
+        fun of(a: UiAction, trusted: Boolean = false): OwnerTap = OwnerTap(
             a.name,
             a.context.mapNotNull { (k, v) -> (v as? JsonPrimitive)?.contentOrNull?.let { k to it } }.toMap(),
+            trusted = trusted,
         )
     }
 }

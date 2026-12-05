@@ -55,7 +55,7 @@ object UiActions {
     fun route(s: Surface, a: UiAction, trusted: Boolean): Route {
         val type = s.type(a.sourceComponentId)
         val fromCard = type != null && PrismCatalog.all[type]?.card != null
-        if (trusted && fromCard && a.name in LOCAL) {
+        if (trusted && ((fromCard && a.name in LOCAL) || a.name == HomeGuard.CANCEL)) {
             val card = if (a.sourceComponentId == Surface.ROOT) CardSurfaces.card(s) else null
             return Route.Local(a.name, a.context, card)
         }
@@ -102,6 +102,7 @@ object UiActions {
             OPEN_EVENT -> "opened the calendar event${c.text("title")?.let { " \"$it\"" } ?: ""}"
             OPEN_T3 -> "opened the T3 agent${c.text("agentId")?.let { " $it" } ?: ""} in T3"
             OPEN_SUBSCRIPTIONS -> "opened the subscription${c.text("title")?.let { " \"$it\"" } ?: ""} in Prism's Subscriptions tab"
+            HomeGuard.CANCEL -> "cancelled the pending Google Home action"
             else -> words(r.name).lowercase() + " on a card"
         }
         return "The owner $what by hand" + (said.trim().takeIf { it.isNotEmpty() }?.let { "; the phone says: \"$it\"" } ?: "") + "."
@@ -112,11 +113,13 @@ object UiActions {
     private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
 }
 
-/** What one show_ui call does: the surface it creates, the ones it changes, those it deletes. */
+/** What one show_ui call (or a tool-built confirmation surface) does: created, updated, deleted. */
 data class UiChange(
     val created: Surface? = null,
     val updated: List<Surface> = emptyList(),
     val deleted: List<String> = emptyList(),
+    /** True only when a tool itself built [created] (never show_ui). */
+    val trusted: Boolean = false,
 ) {
     /** What the model is told it did. */
     fun summary(): String = listOfNotNull(
