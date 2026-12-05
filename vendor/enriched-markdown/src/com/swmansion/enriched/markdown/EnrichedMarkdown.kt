@@ -107,7 +107,13 @@ class EnrichedMarkdown(
 
   private val pluginEventSink = PluginEventSink { event -> onMainThread { deliverPluginEvent(event) } }
 
-  private var pendingSegments: List<RenderedSegment>? = null
+  private class PendingSegments(
+    val renderId: Long,
+    val markdown: String,
+    val segments: List<RenderedSegment>,
+  )
+
+  private var pendingSegments: PendingSegments? = null
   private var needsSegmentReset = false
   private val renderGuard = SegmentRenderGuard { message, error -> Log.e(TAG, message, error) }
 
@@ -438,10 +444,11 @@ class EnrichedMarkdown(
   private val renderQueued = AtomicBoolean(false)
 
   /**
-   * Prism: told on the main thread after each render lands, with whether the engine rejected the
-   * markdown (over the parser's budget, or it could not be parsed or rendered) and showed nothing.
+   * Prism: told on the main thread after each render lands (or fails a deferred measure/layout),
+   * with whether the engine rejected the markdown (over the parser's budget, or it could not be
+   * parsed, rendered, measured, or laid out) and the exact markdown string of that render.
    */
-  var onRenderResult: ((rejected: Boolean) -> Unit)? = null
+  var onRenderResult: ((rejected: Boolean, markdown: String) -> Unit)? = null
 
   private fun scheduleRender() {
     val markdown = currentMarkdown
@@ -455,7 +462,7 @@ class EnrichedMarkdown(
 
     if (markdown.isEmpty()) {
       pendingRender.set(null)
-      landRenderedSegments(emptyList())
+      landRenderedSegments(emptyList(), renderId, markdown)
       return
     }
 
@@ -489,8 +496,8 @@ class EnrichedMarkdown(
       rejected: Boolean,
     ) = mainHandler.post {
       if (renderId == currentRenderId) {
-        val applied = landRenderedSegments(segments)
-        onRenderResult?.invoke(rejected || !applied)
+        val applied = landRenderedSegments(segments, renderId, request.markdown)
+        onRenderResult?.invoke(rejected || !applied, request.markdown)
       }
     }
     try {
@@ -513,11 +520,15 @@ class EnrichedMarkdown(
     }
   }
 
-  private fun landRenderedSegments(renderedSegments: List<RenderedSegment>): Boolean =
+  private fun landRenderedSegments(
+    renderedSegments: List<RenderedSegment>,
+    renderId: Long,
+    markdown: String,
+  ): Boolean =
     if (isAttachedToWindow) {
-      tryApplyRenderedSegments(renderedSegments)
+      tryApplyRenderedSegments(renderedSegments, renderId, markdown)
     } else {
-      pendingSegments = renderedSegments
+      pendingSegments = PendingSegments(renderId, markdown, renderedSegments)
       true
     }
 
@@ -525,18 +536,26 @@ class EnrichedMarkdown(
    * Prism: main-thread view creation/layout (tables, text spans, custom segments) can fail on
    * pathological inputs; catch and clear cleanly so the caller can fall back to plain text.
    */
-  private fun tryApplyRenderedSegments(renderedSegments: List<RenderedSegment>): Boolean =
+  private fun tryApplyRenderedSegments(
+    renderedSegments: List<RenderedSegment>,
+    renderId: Long,
+    markdown: String,
+  ): Boolean =
     renderGuard.runApply(
+      renderId = renderId,
+      markdown = markdown,
       hasWidth = width > 0,
       hasSegments = renderedSegments.isNotEmpty(),
-      clearOnFailure = ::clearSegmentsAfterFailure,
+      clearOnFailure = { clearSegmentsAfterFailure(renderId) },
     ) {
       applyRenderedSegments(renderedSegments)
     }
 
-  private fun clearSegmentsAfterFailure() {
+  private fun clearSegmentsAfterFailure(failedRenderId: Long? = null) {
     needsSegmentReset = true
-    pendingSegments = null
+    if (failedRenderId != null && pendingSegments?.renderId == failedRenderId) {
+      pendingSegments = null
+    }
     runCatching { applySegments(emptyList(), reset = true) }
     segmentViews.clear()
     segmentSignatures.clear()
@@ -568,10 +587,13 @@ class EnrichedMarkdown(
 
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
-    pendingSegments?.let {
+    pendingSegments?.let { pending ->
       pendingSegments = null
-      if (!tryApplyRenderedSegments(it)) {
-        onRenderResult?.invoke(true)
+      if (pending.renderId == currentRenderId &&
+        !tryApplyRenderedSegments(pending.segments, pending.renderId, pending.markdown) &&
+        pending.renderId == currentRenderId
+      ) {
+        onRenderResult?.invoke(true, pending.markdown)
       }
     }
   }
@@ -580,16 +602,18 @@ class EnrichedMarkdown(
     widthMeasureSpec: Int,
     heightMeasureSpec: Int,
   ) {
+    val installedRenderId = renderGuard.installedRenderId
     renderGuard.runMeasureOrLayout(
       phase = "measure",
-      clearOnFailure = ::clearSegmentsAfterFailure,
+      currentRenderId = currentRenderId,
+      clearOnFailure = { clearSegmentsAfterFailure(installedRenderId) },
       onFailureFallback = {
         setMeasuredDimension(
           resolveSize(paddingLeft + paddingRight, widthMeasureSpec),
           resolveSize(paddingTop + paddingBottom, heightMeasureSpec),
         )
       },
-      onRenderFailed = { onRenderResult?.invoke(true) },
+      onRenderFailed = { failedMarkdown -> onRenderResult?.invoke(true, failedMarkdown) },
     ) {
       val widthMode = MeasureSpec.getMode(widthMeasureSpec)
       val availableWidth = MeasureSpec.getSize(widthMeasureSpec)
@@ -626,10 +650,12 @@ class EnrichedMarkdown(
     r: Int,
     b: Int,
   ) {
+    val installedRenderId = renderGuard.installedRenderId
     renderGuard.runMeasureOrLayout(
       phase = "layout",
-      clearOnFailure = ::clearSegmentsAfterFailure,
-      onRenderFailed = { onRenderResult?.invoke(true) },
+      currentRenderId = currentRenderId,
+      clearOnFailure = { clearSegmentsAfterFailure(installedRenderId) },
+      onRenderFailed = { failedMarkdown -> onRenderResult?.invoke(true, failedMarkdown) },
     ) {
       layoutSegments()
     }
@@ -722,7 +748,9 @@ class EnrichedMarkdown(
 /**
  * Prism: guards main-thread segment application and subsequent deferred measurement/layout passes
  * so any exception from view creation, text layout, spans, or tables clears the view cleanly and
- * notifies the host to fall back to plain text instead of crashing.
+ * notifies the host to fall back to plain text instead of crashing. Tracks which render installed
+ * the displayed segments so a stale deferred failure from render A can never reject a newer
+ * queued render B.
  */
 class SegmentRenderGuard(
   private val onError: (String, Throwable) -> Unit = { _, _ -> },
@@ -733,12 +761,22 @@ class SegmentRenderGuard(
   var failedCurrentRender: Boolean = false
     private set
 
+  var installedRenderId: Long? = null
+    private set
+
+  var installedMarkdown: String? = null
+    private set
+
   fun reset() {
     hasDeferredMeasurement = false
     failedCurrentRender = false
+    installedRenderId = null
+    installedMarkdown = null
   }
 
   fun runApply(
+    renderId: Long,
+    markdown: String,
     hasWidth: Boolean,
     hasSegments: Boolean = true,
     clearOnFailure: () -> Unit,
@@ -748,9 +786,13 @@ class SegmentRenderGuard(
     hasDeferredMeasurement = false
     return try {
       block()
+      installedRenderId = if (hasSegments) renderId else null
+      installedMarkdown = if (hasSegments) markdown else null
       hasDeferredMeasurement = hasSegments && !hasWidth
       true
     } catch (e: Throwable) {
+      installedRenderId = null
+      installedMarkdown = null
       hasDeferredMeasurement = false
       failedCurrentRender = true
       runCatching { onError("Applying rendered segments failed: ${e.message}", e) }
@@ -761,9 +803,10 @@ class SegmentRenderGuard(
 
   fun runMeasureOrLayout(
     phase: String,
+    currentRenderId: Long,
     clearOnFailure: () -> Unit,
     onFailureFallback: () -> Unit = {},
-    onRenderFailed: () -> Unit,
+    onRenderFailed: (String) -> Unit,
     block: () -> Unit,
   ): Boolean =
     try {
@@ -773,14 +816,21 @@ class SegmentRenderGuard(
       }
       true
     } catch (e: Throwable) {
-      val notify = !failedCurrentRender
+      val failedRenderId = installedRenderId
+      val failedMarkdown = installedMarkdown
+      val isCurrentRender = failedRenderId != null && failedRenderId == currentRenderId
+      val notify = !failedCurrentRender && isCurrentRender && failedMarkdown != null
+      installedRenderId = null
+      installedMarkdown = null
       hasDeferredMeasurement = false
-      failedCurrentRender = true
+      if (isCurrentRender) {
+        failedCurrentRender = true
+      }
       runCatching { onError("Segment $phase failed: ${e.message}", e) }
       runCatching { clearOnFailure() }
       runCatching { onFailureFallback() }
       if (notify) {
-        onRenderFailed()
+        onRenderFailed(failedMarkdown)
       }
       false
     }

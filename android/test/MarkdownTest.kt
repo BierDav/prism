@@ -530,37 +530,53 @@ private fun renderGuardChecks() {
 
     // Immediate apply when view already has a width.
     var cleared = 0
-    val appliedNow = guard.runApply(hasWidth = true, hasSegments = true, clearOnFailure = { cleared++ }) {}
+    val appliedNow = guard.runApply(renderId = 1L, markdown = "immediate", hasWidth = true, hasSegments = true, clearOnFailure = { cleared++ }) {}
     check(
-        appliedNow && !guard.hasDeferredMeasurement && !guard.failedCurrentRender && cleared == 0,
-        "SegmentRenderGuard marks immediate apply with width as non-deferred",
+        appliedNow &&
+            !guard.hasDeferredMeasurement &&
+            !guard.failedCurrentRender &&
+            guard.installedRenderId == 1L &&
+            guard.installedMarkdown == "immediate" &&
+            cleared == 0,
+        "SegmentRenderGuard marks immediate apply with width as non-deferred and records installed render",
     )
 
     // Immediate apply throwing clears cleanly and reports failure.
-    val failedApply = guard.runApply(hasWidth = true, hasSegments = true, clearOnFailure = { cleared++ }) {
+    val failedApply = guard.runApply(renderId = 2L, markdown = "bad-apply", hasWidth = true, hasSegments = true, clearOnFailure = { cleared++ }) {
         throw IllegalStateException("bad span")
     }
     check(
-        !failedApply && !guard.hasDeferredMeasurement && guard.failedCurrentRender && cleared == 1 && errors.size == 1,
+        !failedApply &&
+            !guard.hasDeferredMeasurement &&
+            guard.failedCurrentRender &&
+            guard.installedRenderId == null &&
+            guard.installedMarkdown == null &&
+            cleared == 1 &&
+            errors.size == 1,
         "SegmentRenderGuard catches immediate apply failure and clears segments",
     )
 
     // Deferred first measurement: segments land while width == 0, then onMeasure throws.
     var fallbackMeasured = 0
-    var failedCallbacks = 0
-    val deferredApply = guard.runApply(hasWidth = false, hasSegments = true, clearOnFailure = { cleared++ }) {}
+    val rejectedMarkdowns = mutableListOf<String>()
+    val deferredApply = guard.runApply(renderId = 3L, markdown = "deferred-measure", hasWidth = false, hasSegments = true, clearOnFailure = { cleared++ }) {}
     check(
-        deferredApply && guard.hasDeferredMeasurement && !guard.failedCurrentRender,
+        deferredApply &&
+            guard.hasDeferredMeasurement &&
+            !guard.failedCurrentRender &&
+            guard.installedRenderId == 3L &&
+            guard.installedMarkdown == "deferred-measure",
         "SegmentRenderGuard tracks deferred measurement when segments land before the view has a width",
     )
     val measureOk = guard.runMeasureOrLayout(
         phase = "measure",
+        currentRenderId = 3L,
         clearOnFailure = {
             cleared++
             throw RuntimeException("cleanup error should not block fallback")
         },
         onFailureFallback = { fallbackMeasured++ },
-        onRenderFailed = { failedCallbacks++ },
+        onRenderFailed = { rejectedMarkdowns += it },
     ) {
         throw IllegalArgumentException("deferred StaticLayout failure")
     }
@@ -568,59 +584,165 @@ private fun renderGuardChecks() {
         !measureOk &&
             !guard.hasDeferredMeasurement &&
             guard.failedCurrentRender &&
+            guard.installedRenderId == null &&
+            guard.installedMarkdown == null &&
             cleared == 2 &&
             fallbackMeasured == 1 &&
-            failedCallbacks == 1,
-        "deferred first onMeasure exception clears segments, sets fallback dimension, and triggers onRenderResult(true)",
+            rejectedMarkdowns == listOf("deferred-measure"),
+        "deferred first onMeasure exception clears segments, sets fallback dimension, and reports the installed markdown",
     )
 
     // A follow-up onLayout error on the same failed render does not double-invoke onRenderResult(true).
     val followUpLayoutOk = guard.runMeasureOrLayout(
         phase = "layout",
+        currentRenderId = 3L,
         clearOnFailure = { cleared++ },
-        onRenderFailed = { failedCallbacks++ },
+        onRenderFailed = { rejectedMarkdowns += it },
     ) {
         throw IllegalStateException("post-measure layout failure")
     }
     check(
-        !followUpLayoutOk && failedCallbacks == 1,
+        !followUpLayoutOk && rejectedMarkdowns.size == 1,
         "a subsequent layout error on an already-failed render does not duplicate onRenderResult(true)",
     )
 
     // Deferred apply where onMeasure succeeds and deferred onLayout throws.
-    val deferredForLayout = guard.runApply(hasWidth = false, hasSegments = true, clearOnFailure = { cleared++ }) {}
+    val deferredForLayout = guard.runApply(renderId = 4L, markdown = "deferred-layout", hasWidth = false, hasSegments = true, clearOnFailure = { cleared++ }) {}
     val measureSucceeded = guard.runMeasureOrLayout(
         phase = "measure",
+        currentRenderId = 4L,
         clearOnFailure = { cleared++ },
-        onRenderFailed = { failedCallbacks++ },
+        onRenderFailed = { rejectedMarkdowns += it },
     ) {}
     check(
-        deferredForLayout && measureSucceeded && guard.hasDeferredMeasurement && failedCallbacks == 1,
+        deferredForLayout && measureSucceeded && guard.hasDeferredMeasurement && rejectedMarkdowns.size == 1,
         "successful deferred onMeasure keeps guard armed through deferred onLayout",
     )
     val layoutFailed = guard.runMeasureOrLayout(
         phase = "layout",
+        currentRenderId = 4L,
         clearOnFailure = { cleared++ },
-        onRenderFailed = { failedCallbacks++ },
+        onRenderFailed = { rejectedMarkdowns += it },
     ) {
         throw RuntimeException("deferred layoutSegments failure")
     }
     check(
-        !layoutFailed && !guard.hasDeferredMeasurement && guard.failedCurrentRender && failedCallbacks == 2,
-        "deferred first onLayout exception clears segments and triggers onRenderResult(true)",
+        !layoutFailed &&
+            !guard.hasDeferredMeasurement &&
+            guard.failedCurrentRender &&
+            rejectedMarkdowns == listOf("deferred-measure", "deferred-layout"),
+        "deferred first onLayout exception clears segments and reports the installed markdown",
     )
 
     // Successful deferred measure + layout clears deferred flag without reporting failure.
-    guard.runApply(hasWidth = false, hasSegments = true, clearOnFailure = { cleared++ }) {}
-    guard.runMeasureOrLayout(phase = "measure", clearOnFailure = { cleared++ }, onRenderFailed = { failedCallbacks++ }) {}
-    val layoutSucceeded = guard.runMeasureOrLayout(phase = "layout", clearOnFailure = { cleared++ }, onRenderFailed = { failedCallbacks++ }) {}
+    guard.runApply(renderId = 5L, markdown = "healthy-deferred", hasWidth = false, hasSegments = true, clearOnFailure = { cleared++ }) {}
+    guard.runMeasureOrLayout(phase = "measure", currentRenderId = 5L, clearOnFailure = { cleared++ }, onRenderFailed = { rejectedMarkdowns += it }) {}
+    val layoutSucceeded = guard.runMeasureOrLayout(phase = "layout", currentRenderId = 5L, clearOnFailure = { cleared++ }, onRenderFailed = { rejectedMarkdowns += it }) {}
     check(
-        layoutSucceeded && !guard.hasDeferredMeasurement && !guard.failedCurrentRender && failedCallbacks == 2,
+        layoutSucceeded &&
+            !guard.hasDeferredMeasurement &&
+            !guard.failedCurrentRender &&
+            guard.installedRenderId == 5L &&
+            guard.installedMarkdown == "healthy-deferred" &&
+            rejectedMarkdowns.size == 2,
         "successful deferred measure and layout complete without triggering plain-text fallback",
     )
 
+    // Stale deferred measure failure from render A while render B is queued must NOT reject render B.
+    val staleFailures = mutableListOf<String>()
+    var staleCleared = 0
+    var staleFallback = 0
+    val appliedA = guard.runApply(renderId = 10L, markdown = "render A", hasWidth = false, hasSegments = true, clearOnFailure = { staleCleared++ }) {}
+    // Render B is now queued (currentRenderId advances to 11L), while render A's segments are still displayed.
+    val staleMeasureOk = guard.runMeasureOrLayout(
+        phase = "measure",
+        currentRenderId = 11L,
+        clearOnFailure = { staleCleared++ },
+        onFailureFallback = { staleFallback++ },
+        onRenderFailed = { staleFailures += it },
+    ) {
+        throw IllegalStateException("deferred measure failure in stale render A")
+    }
+    check(
+        appliedA &&
+            !staleMeasureOk &&
+            staleCleared == 1 &&
+            staleFallback == 1 &&
+            staleFailures.isEmpty() &&
+            !guard.failedCurrentRender &&
+            guard.installedRenderId == null &&
+            guard.installedMarkdown == null,
+        "deferred onMeasure failure from render A while render B is queued clears A without rejecting render B",
+    )
+    // Render B then lands, measures, and lays out cleanly without being rejected.
+    val appliedB = guard.runApply(renderId = 11L, markdown = "render B", hasWidth = false, hasSegments = true, clearOnFailure = { staleCleared++ }) {}
+    val measuredB = guard.runMeasureOrLayout(phase = "measure", currentRenderId = 11L, clearOnFailure = { staleCleared++ }, onRenderFailed = { staleFailures += it }) {}
+    val laidOutB = guard.runMeasureOrLayout(phase = "layout", currentRenderId = 11L, clearOnFailure = { staleCleared++ }, onRenderFailed = { staleFailures += it }) {}
+    check(
+        appliedB &&
+            measuredB &&
+            laidOutB &&
+            staleFailures.isEmpty() &&
+            !guard.failedCurrentRender &&
+            guard.installedRenderId == 11L &&
+            guard.installedMarkdown == "render B",
+        "render B installs and completes cleanly after a stale deferred failure in render A",
+    )
+
+    // Stale deferred layout failure from streaming render A while continuation B is queued must NOT reject B.
+    val appliedStreamA = guard.runApply(renderId = 12L, markdown = "stream prefix", hasWidth = false, hasSegments = true, clearOnFailure = { staleCleared++ }) {}
+    val measuredStreamA = guard.runMeasureOrLayout(phase = "measure", currentRenderId = 12L, clearOnFailure = { staleCleared++ }, onRenderFailed = { staleFailures += it }) {}
+    // Streaming continuation B ("stream prefix + more") is queued (currentRenderId = 13L) before A lays out.
+    val staleLayoutOk = guard.runMeasureOrLayout(
+        phase = "layout",
+        currentRenderId = 13L,
+        clearOnFailure = { staleCleared++ },
+        onRenderFailed = { staleFailures += it },
+    ) {
+        throw RuntimeException("deferred layout failure in stale streaming render A")
+    }
+    check(
+        appliedStreamA && measuredStreamA && !staleLayoutOk && staleCleared == 2 && staleFailures.isEmpty() && !guard.failedCurrentRender,
+        "deferred onLayout failure from render A while streaming continuation B is queued does not reject B",
+    )
+    // If render B itself subsequently fails once installed, render B IS rejected with its own markdown.
+    guard.runApply(renderId = 13L, markdown = "stream prefix + more", hasWidth = false, hasSegments = true, clearOnFailure = { staleCleared++ }) {}
+    val failedStreamB = guard.runMeasureOrLayout(
+        phase = "measure",
+        currentRenderId = 13L,
+        clearOnFailure = { staleCleared++ },
+        onRenderFailed = { staleFailures += it },
+    ) {
+        throw RuntimeException("genuine measure failure in render B")
+    }
+    check(
+        !failedStreamB && guard.failedCurrentRender && staleFailures == listOf("stream prefix + more"),
+        "once render B is installed, a deferred failure in render B itself rejects render B",
+    )
+
+    // Stale deferred failure on the same markdown string after a re-render (e.g. style/streaming toggle) is queued.
+    guard.runApply(renderId = 14L, markdown = "same text", hasWidth = false, hasSegments = true, clearOnFailure = { staleCleared++ }) {}
+    val staleSameTextOk = guard.runMeasureOrLayout(
+        phase = "measure",
+        currentRenderId = 15L,
+        clearOnFailure = { staleCleared++ },
+        onRenderFailed = { staleFailures += it },
+    ) {
+        throw RuntimeException("stale failure before re-render lands")
+    }
+    check(
+        !staleSameTextOk && staleFailures == listOf("stream prefix + more"),
+        "deferred failure from an older render generation with the same markdown does not reject the newer queued render",
+    )
+
     guard.reset()
-    check(!guard.hasDeferredMeasurement && !guard.failedCurrentRender, "SegmentRenderGuard.reset clears transient state")
+    check(
+        !guard.hasDeferredMeasurement &&
+            !guard.failedCurrentRender &&
+            guard.installedRenderId == null &&
+            guard.installedMarkdown == null,
+        "SegmentRenderGuard.reset clears transient state",
+    )
 }
 
 private fun autoFollowChecks() {

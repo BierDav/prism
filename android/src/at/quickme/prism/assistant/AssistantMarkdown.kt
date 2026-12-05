@@ -80,7 +80,7 @@ fun AssistantMarkdown(markdown: String, modifier: Modifier = Modifier, streaming
     val fonts = LocalFontFamilyResolver.current
     val uriHandler = LocalUriHandler.current
     val open by rememberUpdatedState { url: String -> AssistantLinks.web(url)?.let { runCatching { uriHandler.openUri(it) } } }
-    val reject by rememberUpdatedState { text: String -> if (text.isNotEmpty()) rejected = text }
+    val reject by rememberUpdatedState { text: String -> if (text.isNotEmpty() && text == markdown) rejected = text }
     val style = remember(colors, typography) { assistantMarkdownStyle(colors, typography) }
     AndroidView(
         modifier = modifier,
@@ -96,7 +96,7 @@ fun AssistantMarkdown(markdown: String, modifier: Modifier = Modifier, streaming
         },
         update = { view ->
             view.setOnLinkPressCallback { url -> open(url) }
-            view.onRenderResult = { failed -> if (failed) reject(view.currentMarkdown) }
+            view.onRenderResult = { failed, renderedMarkdown -> if (failed) reject(renderedMarkdown) }
             view.setPlugins(PLUGINS)
             view.setOptions(OPTIONS)
             view.setEnableTaskListItemToggle(false)
