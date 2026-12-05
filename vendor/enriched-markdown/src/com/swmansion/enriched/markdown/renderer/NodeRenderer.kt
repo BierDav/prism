@@ -10,6 +10,7 @@ import com.swmansion.enriched.markdown.parser.MarkdownASTNode
 import com.swmansion.enriched.markdown.plugin.InternalPluginApi
 import com.swmansion.enriched.markdown.plugin.PluginEventSink
 import com.swmansion.enriched.markdown.plugin.PluginSnapshot
+import com.swmansion.enriched.markdown.segments.TableBudget
 import com.swmansion.enriched.markdown.spans.ImageSpan
 import com.swmansion.enriched.markdown.styles.StyleConfig
 
@@ -85,6 +86,7 @@ class RendererFactory internal constructor(
   private val softBreakRenderer = SoftBreakRenderer()
 
   private val builtInRenderers: Map<MarkdownASTNode.NodeType, NodeRenderer> by lazy {
+    val codeBlockRenderer = CodeBlockRenderer(config, plugins.codeBlockDecorators)
     buildMap {
       put(MarkdownASTNode.NodeType.Document, DocumentRenderer())
       put(MarkdownASTNode.NodeType.Paragraph, ParagraphRenderer(config))
@@ -93,7 +95,10 @@ class RendererFactory internal constructor(
       // An admonition is a themed blockquote: same renderer, which reads the node type to decide
       // whether to reserve and paint a header.
       put(MarkdownASTNode.NodeType.Admonition, BlockquoteRenderer(config))
-      put(MarkdownASTNode.NodeType.CodeBlock, CodeBlockRenderer(config, plugins.codeBlockDecorators))
+      put(MarkdownASTNode.NodeType.CodeBlock, codeBlockRenderer)
+      // Prism: any Table that reaches the text renderer (nested in a blockquote/list or declined
+      // by a plugin segment) falls back to a monospace code block instead of disappearing.
+      put(MarkdownASTNode.NodeType.Table, TableFallbackRenderer(codeBlockRenderer))
       put(MarkdownASTNode.NodeType.UnorderedList, ListRenderer(config, isOrdered = false))
       put(MarkdownASTNode.NodeType.OrderedList, ListRenderer(config, isOrdered = true))
       put(MarkdownASTNode.NodeType.ListItem, ListItemRenderer(config))
@@ -172,5 +177,25 @@ class RendererFactory internal constructor(
       val blockStyle = blockStyleContext.requireBlockStyle()
       applySpan(start, end, blockStyle)
     }
+  }
+}
+
+private class TableFallbackRenderer(
+  private val codeBlockRenderer: CodeBlockRenderer,
+) : NodeRenderer {
+  override fun render(
+    node: MarkdownASTNode,
+    builder: SpannableStringBuilder,
+    onLinkPress: ((String) -> Unit)?,
+    onLinkLongPress: ((String) -> Unit)?,
+    factory: RendererFactory,
+  ) {
+    codeBlockRenderer.render(
+      TableBudget.asFallbackCodeBlock(node),
+      builder,
+      onLinkPress,
+      onLinkLongPress,
+      factory,
+    )
   }
 }

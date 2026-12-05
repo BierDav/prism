@@ -362,6 +362,7 @@ private fun HistoryScreen(open: String? = null, ask: AssistHistory.AskFallback? 
         )
         HistoryChat(
             transcript = shown?.transcript ?: Transcript(),
+            conversationId = shown?.conversationId,
             running = shown?.running == true,
             loading = opening,
             error = openError,
@@ -630,6 +631,8 @@ internal fun HistoryChat(
     onAction: (suspend (String, UiAction) -> String?)?,
     onNew: () -> Unit,
     onBack: () -> Unit,
+    /** Stable conversation ID; keys scroll state and auto-follow reset when switching chats. */
+    conversationId: String? = null,
     /** The clock timers count from; fixed in previews. */
     now: (() -> Long)? = null,
     /** The drawer's chats ([close] closes the drawer); with them a hamburger in place of Back. */
@@ -656,29 +659,29 @@ internal fun HistoryChat(
 ) {
     val colors = MaterialTheme.colorScheme
     val peekNow by androidx.compose.runtime.rememberUpdatedState(onPeek)
-    val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val entries = transcript.entries
+    val chatKey = TranscriptAutoFollow.conversationKey(conversationId, entries.firstOrNull()?.id)
+    val list = androidx.compose.runtime.key(chatKey) { rememberLazyListState() }
     val surfaces = rememberSurfaceHost(entries, onAction, host)
-    val seen = rememberSeenRows(transcript, running)
-    var autoFollow by remember { mutableStateOf(true) }
+    val seen = androidx.compose.runtime.key(chatKey) { rememberSeenRows(transcript, running) }
+    var autoFollow by remember(chatKey) { mutableStateOf(true) }
     val userDragging by list.interactionSource.collectIsDraggedAsState()
-    // Re-engage auto-follow when opening another chat or when the owner sends a new message.
-    val firstEntryId = entries.firstOrNull()?.id
-    val lastUserEntryId = entries.lastOrNull { it is Entry.User }?.id
-    val pendingCount = agent?.pending?.size ?: 0
-    LaunchedEffect(firstEntryId) { autoFollow = true }
-    var seenLastUser by remember(firstEntryId) { mutableStateOf(lastUserEntryId) }
-    var seenPending by remember(firstEntryId) { mutableIntStateOf(pendingCount) }
-    LaunchedEffect(lastUserEntryId, pendingCount) {
-        if (lastUserEntryId != seenLastUser || pendingCount > seenPending) {
+    // Re-engage auto-follow when switching conversations or when the owner sends a new message.
+    val conversationState = TranscriptConversationState(
+        conversationKey = chatKey,
+        lastUserEntryId = entries.lastOrNull { it is Entry.User }?.id,
+        pendingCount = agent?.pending?.size ?: 0,
+    )
+    var seenConversation by remember(chatKey) { mutableStateOf(conversationState) }
+    LaunchedEffect(conversationState) {
+        if (TranscriptAutoFollow.shouldResetOnChange(seenConversation, conversationState)) {
             autoFollow = true
         }
-        seenLastUser = lastUserEntryId
-        seenPending = pendingCount
+        seenConversation = conversationState
     }
     // Follow both newly added rows and asynchronous Markdown height growth while auto-following.
-    LaunchedEffect(list) {
+    LaunchedEffect(list, chatKey) {
         androidx.compose.runtime.snapshotFlow {
             val info = list.layoutInfo
             val lastVisible = info.visibleItemsInfo.lastOrNull()
@@ -822,7 +825,7 @@ internal fun HistoryChat(
     )
     // The list's overscroll at its top goes into the pull, and a pull
     // started so is taken back first when the finger goes up again.
-    val overscrollPull = remember {
+    val overscrollPull = remember(chatKey, list) {
         object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: androidx.compose.ui.input.nestedscroll.NestedScrollSource): Offset {
                 val userInput = source == androidx.compose.ui.input.nestedscroll.NestedScrollSource.UserInput
@@ -924,13 +927,15 @@ internal fun HistoryChat(
                         else "The assistant isn't set up on this phone (assistant_api_key).",
                         Modifier.fillMaxSize().then(pullDown).padding(padding).padding(bottom = cardSpace),
                     )
-                    else -> LazyColumn(
-                        state = list,
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = padding.calculateTopPadding() + 8.dp, bottom = padding.calculateBottomPadding() + cardSpace + 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.fillMaxSize().nestedScroll(overscrollPull).fadeUnderBar(list, padding.calculateTopPadding()),
-                    ) {
-                        transcriptItems(transcript, running, surfaces, agent, now, seen)
+                    else -> androidx.compose.runtime.key(chatKey) {
+                        LazyColumn(
+                            state = list,
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = padding.calculateTopPadding() + 8.dp, bottom = padding.calculateBottomPadding() + cardSpace + 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxSize().nestedScroll(overscrollPull).fadeUnderBar(list, padding.calculateTopPadding()),
+                        ) {
+                            transcriptItems(transcript, running, surfaces, agent, now, seen)
+                        }
                     }
                 }
             }
@@ -1164,6 +1169,13 @@ internal sealed interface TranscriptScrollTarget {
     data class ToItem(val index: Int) : TranscriptScrollTarget
 }
 
+/** Conversation identity and message-send markers tracked for auto-follow resets in [HistoryChat]. */
+internal data class TranscriptConversationState(
+    val conversationKey: String?,
+    val lastUserEntryId: String?,
+    val pendingCount: Int,
+)
+
 /**
  * Pure auto-follow decisions for [HistoryChat]: keeps the viewport pinned to
  * the bottom as streamed Markdown views grow asynchronously, pauses when the
@@ -1171,6 +1183,19 @@ internal sealed interface TranscriptScrollTarget {
  * the bottom.
  */
 internal object TranscriptAutoFollow {
+    /** Stable key for scroll state and auto-follow: prefers [conversationId] over transcript-local entry IDs. */
+    fun conversationKey(conversationId: String?, firstEntryId: String?): String? =
+        conversationId?.takeIf { it.isNotEmpty() } ?: firstEntryId
+
+    /** Re-engage auto-follow when switching conversations or when the owner sends a new message. */
+    fun shouldResetOnChange(
+        previous: TranscriptConversationState,
+        current: TranscriptConversationState,
+    ): Boolean =
+        current.conversationKey != previous.conversationKey ||
+            current.lastUserEntryId != previous.lastUserEntryId ||
+            current.pendingCount > previous.pendingCount
+
     fun overflowPx(
         lastVisibleOffset: Int,
         lastVisibleSize: Int,

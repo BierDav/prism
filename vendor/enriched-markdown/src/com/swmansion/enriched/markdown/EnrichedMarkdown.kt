@@ -109,6 +109,7 @@ class EnrichedMarkdown(
 
   private var pendingSegments: List<RenderedSegment>? = null
   private var needsSegmentReset = false
+  private val renderGuard = SegmentRenderGuard { message, error -> Log.e(TAG, message, error) }
 
   init {
     segmentViewFactory = RootFactory()
@@ -378,6 +379,7 @@ class EnrichedMarkdown(
     taskListToggles.clear()
     forgetReportedPluginEvents()
     pendingSegments = null
+    renderGuard.reset()
     applySegments(emptyList(), reset = true)
   }
 
@@ -524,18 +526,29 @@ class EnrichedMarkdown(
    * pathological inputs; catch and clear cleanly so the caller can fall back to plain text.
    */
   private fun tryApplyRenderedSegments(renderedSegments: List<RenderedSegment>): Boolean =
-    try {
+    renderGuard.runApply(
+      hasWidth = width > 0,
+      hasSegments = renderedSegments.isNotEmpty(),
+      clearOnFailure = ::clearSegmentsAfterFailure,
+    ) {
       applyRenderedSegments(renderedSegments)
-      true
-    } catch (e: Throwable) {
-      runCatching { Log.e(TAG, "Applying rendered segments failed: ${e.message}", e) }
-      needsSegmentReset = true
-      runCatching {
-        applySegments(emptyList(), reset = true)
+    }
+
+  private fun clearSegmentsAfterFailure() {
+    needsSegmentReset = true
+    pendingSegments = null
+    runCatching { applySegments(emptyList(), reset = true) }
+    segmentViews.clear()
+    segmentSignatures.clear()
+    runCatching { if (childCount > 0) removeAllViews() }
+    runCatching {
+      if (isInLayout) {
+        mainHandler.post { requestLayout() }
+      } else {
         requestLayout()
       }
-      false
     }
+  }
 
   @VisibleForTesting
   internal fun applyRenderedSegments(renderedSegments: List<RenderedSegment>) {
@@ -567,31 +580,43 @@ class EnrichedMarkdown(
     widthMeasureSpec: Int,
     heightMeasureSpec: Int,
   ) {
-    val widthMode = MeasureSpec.getMode(widthMeasureSpec)
-    val availableWidth = MeasureSpec.getSize(widthMeasureSpec)
-    val width =
-      if (widthMode == MeasureSpec.EXACTLY) {
-        availableWidth
-      } else {
-        // wrap_content: children decide the width, capped by the parent's bound when it has one.
-        // An UNSPECIFIED parent carries no bound - its size is 0 - so children measure unbounded.
-        val childWidthSpec =
-          if (widthMode == MeasureSpec.UNSPECIFIED) {
-            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
-          } else {
-            MeasureSpec.makeMeasureSpec(availableWidth, MeasureSpec.AT_MOST)
+    renderGuard.runMeasureOrLayout(
+      phase = "measure",
+      clearOnFailure = ::clearSegmentsAfterFailure,
+      onFailureFallback = {
+        setMeasuredDimension(
+          resolveSize(paddingLeft + paddingRight, widthMeasureSpec),
+          resolveSize(paddingTop + paddingBottom, heightMeasureSpec),
+        )
+      },
+      onRenderFailed = { onRenderResult?.invoke(true) },
+    ) {
+      val widthMode = MeasureSpec.getMode(widthMeasureSpec)
+      val availableWidth = MeasureSpec.getSize(widthMeasureSpec)
+      val width =
+        if (widthMode == MeasureSpec.EXACTLY) {
+          availableWidth
+        } else {
+          // wrap_content: children decide the width, capped by the parent's bound when it has one.
+          // An UNSPECIFIED parent carries no bound - its size is 0 - so children measure unbounded.
+          val childWidthSpec =
+            if (widthMode == MeasureSpec.UNSPECIFIED) {
+              MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+            } else {
+              MeasureSpec.makeMeasureSpec(availableWidth, MeasureSpec.AT_MOST)
+            }
+          val childHeightSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+          var desired = 0
+          segmentViews.forEach { child ->
+            child.measure(childWidthSpec, childHeightSpec)
+            desired = max(desired, child.measuredWidth)
           }
-        val childHeightSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
-        var desired = 0
-        segmentViews.forEach { child ->
-          child.measure(childWidthSpec, childHeightSpec)
-          desired = max(desired, child.measuredWidth)
+          if (widthMode == MeasureSpec.AT_MOST) min(desired, availableWidth) else desired
         }
-        if (widthMode == MeasureSpec.AT_MOST) min(desired, availableWidth) else desired
-      }
 
-    measureSegmentChildren(width)
-    setMeasuredDimension(width, resolveSize(computeSegmentsTotalHeight(), heightMeasureSpec))
+      measureSegmentChildren(width)
+      setMeasuredDimension(width, resolveSize(computeSegmentsTotalHeight(), heightMeasureSpec))
+    }
   }
 
   override fun onLayout(
@@ -601,7 +626,13 @@ class EnrichedMarkdown(
     r: Int,
     b: Int,
   ) {
-    layoutSegments()
+    renderGuard.runMeasureOrLayout(
+      phase = "layout",
+      clearOnFailure = ::clearSegmentsAfterFailure,
+      onRenderFailed = { onRenderResult?.invoke(true) },
+    ) {
+      layoutSegments()
+    }
   }
 
   /**
@@ -686,4 +717,71 @@ class EnrichedMarkdown(
     private const val TAG = "EnrichedMarkdown"
     private const val MAX_REPORTED_PLUGIN_EVENTS = 256
   }
+}
+
+/**
+ * Prism: guards main-thread segment application and subsequent deferred measurement/layout passes
+ * so any exception from view creation, text layout, spans, or tables clears the view cleanly and
+ * notifies the host to fall back to plain text instead of crashing.
+ */
+class SegmentRenderGuard(
+  private val onError: (String, Throwable) -> Unit = { _, _ -> },
+) {
+  var hasDeferredMeasurement: Boolean = false
+    private set
+
+  var failedCurrentRender: Boolean = false
+    private set
+
+  fun reset() {
+    hasDeferredMeasurement = false
+    failedCurrentRender = false
+  }
+
+  fun runApply(
+    hasWidth: Boolean,
+    hasSegments: Boolean = true,
+    clearOnFailure: () -> Unit,
+    block: () -> Unit,
+  ): Boolean {
+    failedCurrentRender = false
+    hasDeferredMeasurement = false
+    return try {
+      block()
+      hasDeferredMeasurement = hasSegments && !hasWidth
+      true
+    } catch (e: Throwable) {
+      hasDeferredMeasurement = false
+      failedCurrentRender = true
+      runCatching { onError("Applying rendered segments failed: ${e.message}", e) }
+      runCatching { clearOnFailure() }
+      false
+    }
+  }
+
+  fun runMeasureOrLayout(
+    phase: String,
+    clearOnFailure: () -> Unit,
+    onFailureFallback: () -> Unit = {},
+    onRenderFailed: () -> Unit,
+    block: () -> Unit,
+  ): Boolean =
+    try {
+      block()
+      if (phase == "layout") {
+        hasDeferredMeasurement = false
+      }
+      true
+    } catch (e: Throwable) {
+      val notify = !failedCurrentRender
+      hasDeferredMeasurement = false
+      failedCurrentRender = true
+      runCatching { onError("Segment $phase failed: ${e.message}", e) }
+      runCatching { clearOnFailure() }
+      runCatching { onFailureFallback() }
+      if (notify) {
+        onRenderFailed()
+      }
+      false
+    }
 }

@@ -72,22 +72,25 @@ Kept small, so a later version can be taken over the same way:
   over 512 KB, over 48 levels deep or over 50,000 nodes is rejected (`parse()`
   returns null): every md4c callback stops the parse once the tree being built
   goes over it, so no deeper tree, and no deeper recursion over one, exists.
-  Raw HTML blocks that are not promoted (such as `<details>`) are preserved as
-  literal paragraph text instead of dropped.
+  Raw HTML blocks that are not promoted to an Android-renderable node type
+  (such as `<details>` or `<video>`) are preserved as literal paragraph text
+  instead of dropped.
 - `styles/StyleConfig.kt` and `segments/TableContainerView.kt`: `StyleConfig`
   is immutable (`withParagraphStyle` returns a copy instead of mutating a
   shared override field), so rendering table cells never leaks styles into
   concurrent background renders.
-- `segments/TableBudget.kt`, `segments/RenderedSegment.kt` and
-  `segments/TableContainerView.kt`: tables over 60 rows, 16 columns or 300
-  grid cells fall back to a monospace code block / single text view instead of
+- `segments/TableBudget.kt`, `segments/MarkdownSegment.kt`,
+  `segments/RenderedSegment.kt`, `segments/TableContainerView.kt`, and
+  `renderer/NodeRenderer.kt`: tables over 60 rows, 16 columns or 300 grid
+  cells — and any table nested inside a blockquote, admonition, or list — fall
+  back to a monospace code block / single text view instead of disappearing or
   building thousands of cell views on the main thread.
 - `EnrichedMarkdown.kt`: `setStreaming`, which renders the streaming snapshot
   of the markdown while it arrives; renders coalesce (only the newest request
   waits, at most one job per view is queued); `onRenderResult` tells the host a
-  render was rejected (including main-thread segment application failures),
-  which the app then shows as plain text; a `Throwable` doesn't end the render
-  thread.
+  render was rejected (including main-thread segment application and deferred
+  measurement/layout failures via `SegmentRenderGuard`), which the app then
+  shows as plain text; a `Throwable` doesn't end the render thread.
 - `MarkdownRenderDispatcher.kt`: a worker catches whatever a job throws, so a
   render error can't end the app's process.
 - `AppCompatTextView`/`AppCompatImageButton` → the platform's `TextView`/`ImageButton`

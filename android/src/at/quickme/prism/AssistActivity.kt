@@ -1475,6 +1475,7 @@ private fun Assist(
                     if (peeking && full) card(ghost = true)
                     HistoryChat(
                         transcript = session.transcript,
+                        conversationId = session.conversationId,
                         running = session.running,
                         loading = false,
                         error = null,

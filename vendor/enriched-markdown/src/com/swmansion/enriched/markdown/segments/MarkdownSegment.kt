@@ -54,8 +54,13 @@ fun splitASTIntoSegments(
       }
 
       child.type == MarkdownASTNode.NodeType.Table -> {
-        flushTextNodes()
-        segments.add(MarkdownSegment.Table(child))
+        if (TableBudget.accepts(child)) {
+          flushTextNodes()
+          segments.add(MarkdownSegment.Table(child))
+        } else {
+          // Prism: oversized top-level tables fall back to a monospace code block in a text segment.
+          currentTextNodes.add(TableBudget.asFallbackCodeBlock(child))
+        }
       }
 
       // A plugin's own code block renderer only runs in a text segment.
@@ -67,7 +72,16 @@ fun splitASTIntoSegments(
       }
 
       else -> {
-        currentTextNodes.add(child)
+        // Prism: nested tables (e.g. inside blockquotes, admonitions, or lists) cannot become
+        // top-level Table segments; render them via the plain monospace table fallback unless a
+        // plugin explicitly registered a Table node renderer.
+        val normalized =
+          if (MarkdownASTNode.NodeType.Table in plugins.nodeRenderers) {
+            child
+          } else {
+            TableBudget.replaceNestedTables(child)
+          }
+        currentTextNodes.add(normalized)
       }
     }
   }

@@ -121,6 +121,28 @@ struct HtmlTag {
 };
 HtmlTag parseHtmlOpenTag(const std::string &html);
 std::shared_ptr<MarkdownASTNode> tryPromoteHtmlBlock(const std::string &html);
+
+// Prism: only promote HTML blocks to AST node types the Android renderer supports.
+// Unsupported promoted types (such as Video, which has no Kotlin NodeType or renderer)
+// fall back to literal HTML paragraph text instead of disappearing.
+bool isRenderablePromotedHtmlNode(NodeType type) {
+  switch (type) {
+    case NodeType::Paragraph:
+    case NodeType::Heading:
+    case NodeType::Blockquote:
+    case NodeType::Admonition:
+    case NodeType::UnorderedList:
+    case NodeType::OrderedList:
+    case NodeType::CodeBlock:
+    case NodeType::ThematicBreak:
+    case NodeType::BlankLine:
+    case NodeType::Table:
+    case NodeType::LatexMathDisplay:
+      return true;
+    default:
+      return false;
+  }
+}
 } // namespace
 
 class MD4CParser::Impl {
@@ -460,6 +482,9 @@ public:
     if (type == ENRMRKD_BLOCK_HTML) {
       impl->inHtmlBlock = false;
       auto node = tryPromoteHtmlBlock(impl->htmlBlockContent);
+      if (node && !isRenderablePromotedHtmlNode(node->type)) {
+        node.reset();
+      }
       std::string rawHtml = std::move(impl->htmlBlockContent);
       impl->htmlBlockContent.clear();
       if (node) {
@@ -467,7 +492,7 @@ public:
           impl->nodeStack.back()->addChild(std::move(node));
         }
       } else if (!impl->nodeStack.empty()) {
-        // Prism: preserve raw HTML blocks (e.g. <details>) as literal text when not promoted.
+        // Prism: preserve raw HTML blocks (e.g. <details>, <video>) as literal text when not promoted.
         while (!rawHtml.empty() && (rawHtml.back() == '\n' || rawHtml.back() == '\r')) {
           rawHtml.pop_back();
         }

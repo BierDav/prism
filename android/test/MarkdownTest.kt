@@ -13,13 +13,18 @@
 import at.quickme.prism.assistant.AssistantLinks
 import at.quickme.prism.assistant.MarkdownBudget
 import at.quickme.prism.assistant.TranscriptAutoFollow
+import at.quickme.prism.assistant.TranscriptConversationState
 import at.quickme.prism.assistant.TranscriptScrollTarget
 import at.quickme.prism.assistant.TranscriptTail
+import com.swmansion.enriched.markdown.SegmentRenderGuard
 import com.swmansion.enriched.markdown.parser.MarkdownASTNode
 import com.swmansion.enriched.markdown.parser.MarkdownASTNode.NodeType
 import com.swmansion.enriched.markdown.parser.Md4cFlags
 import com.swmansion.enriched.markdown.parser.Parser
+import com.swmansion.enriched.markdown.plugin.PluginSnapshot
+import com.swmansion.enriched.markdown.segments.MarkdownSegment
 import com.swmansion.enriched.markdown.segments.TableBudget
+import com.swmansion.enriched.markdown.segments.splitASTIntoSegments
 import com.swmansion.enriched.markdown.styles.BlockquoteStyle
 import com.swmansion.enriched.markdown.styles.CodeBlockStyle
 import com.swmansion.enriched.markdown.styles.CodeStyle
@@ -87,6 +92,7 @@ fun markdownChecks() {
 
     tableBudgetChecks()
     styleConfigChecks()
+    renderGuardChecks()
     autoFollowChecks()
 
     // --- The engine, through JNI ---
@@ -205,20 +211,167 @@ private fun jniChecks() {
     val inlineHtmlText = Parser.shared.parseMarkdown(inlineHtml)?.text().orEmpty()
     check(inlineHtmlText == inlineHtml, "inline HTML stays in place as text: \"$inlineHtmlText\"")
 
+    // Unrendered promoted HTML blocks (e.g. <video src="...">) preserve literal HTML instead of disappearing.
+    val videoHtml = """<video src="https://example.com/a.mp4">fallback text</video>"""
+    val videoDoc = Parser.shared.parseMarkdown(videoHtml)
+    val videoText = videoDoc?.text().orEmpty()
+    check(
+        videoDoc != null &&
+            videoDoc.find(NodeType.Paragraph) != null &&
+            videoText == videoHtml,
+        "a <video src=\"...\"> HTML block preserves literal HTML and fallback text: \"$videoText\"",
+    )
+
+    val multilineVideo = """
+        <video src="https://example.com/b.mp4" controls>
+          fallback line
+        </video>
+    """.trimIndent()
+    val multilineVideoText = Parser.shared.parseMarkdown(multilineVideo)?.text().orEmpty()
+    check(
+        "<video src=\"https://example.com/b.mp4\" controls>" in multilineVideoText &&
+            "fallback line" in multilineVideoText &&
+            "</video>" in multilineVideoText,
+        "a multiline <video> HTML block preserves its tags and body: \"$multilineVideoText\"",
+    )
+
+    val quotedVideo = """
+        > <video src="https://example.com/c.mp4">quoted fallback</video>
+    """.trimIndent()
+    val quotedVideoDoc = Parser.shared.parseMarkdown(quotedVideo)
+    check(
+        quotedVideoDoc?.find(NodeType.Blockquote)?.text()?.contains("quoted fallback") == true &&
+            quotedVideoDoc.find(NodeType.Blockquote)?.text()?.contains("<video src=\"https://example.com/c.mp4\">") == true,
+        "a <video> HTML block inside a blockquote stays inside it as literal text",
+    )
+
+    val listVideo = "- clip\n  <video src=\"https://example.com/d.mp4\">list fallback</video>"
+    val listVideoText = Parser.shared.parseMarkdown(listVideo)?.text().orEmpty()
+    check(
+        listVideoText.indexOf("clip") >= 0 &&
+            listVideoText.indexOf("list fallback") > listVideoText.indexOf("clip"),
+        "a <video> HTML block inside a list item keeps its order after inline text: \"$listVideoText\"",
+    )
+
     // Oversized GFM tables parsed via JNI fall outside TableBudget and serialize into a code block fallback.
     val hugeTableMd = buildString {
         appendLine("| k | v |")
         appendLine("|---|---|")
         repeat(TableBudget.MAX_ROWS + 2) { i -> appendLine("| r$i | v$i |") }
     }
-    val hugeTableNode = Parser.shared.parseMarkdown(hugeTableMd)?.find(NodeType.Table)
+    val hugeTableDoc = Parser.shared.parseMarkdown(hugeTableMd)
+    val hugeTableNode = hugeTableDoc?.find(NodeType.Table)
     check(hugeTableNode != null && !TableBudget.accepts(hugeTableNode), "a parsed table with ${TableBudget.MAX_ROWS + 3} rows exceeds TableBudget")
-    if (hugeTableNode != null) {
+    if (hugeTableDoc != null && hugeTableNode != null) {
         val fallback = TableBudget.asFallbackCodeBlock(hugeTableNode)
         val fallbackText = fallback.text()
         check(
             fallback.type == NodeType.CodeBlock && "| k | v |" in fallbackText && "| r${TableBudget.MAX_ROWS + 1} | v${TableBudget.MAX_ROWS + 1} |" in fallbackText,
             "oversized parsed table falls back to a monospace CodeBlock with its rows",
+        )
+        val hugeSegments = splitASTIntoSegments(hugeTableDoc, PluginSnapshot.EMPTY)
+        check(
+            hugeSegments.size == 1 &&
+                hugeSegments[0] is MarkdownSegment.Text &&
+                (hugeSegments[0] as MarkdownSegment.Text).nodes.singleOrNull()?.type == NodeType.CodeBlock,
+            "splitASTIntoSegments turns an oversized top-level table into a CodeBlock text segment",
+        )
+    }
+
+    // Small top-level GFM table remains a Table segment.
+    val topTableDoc = Parser.shared.parseMarkdown("| a | b |\n|---|---|\n| 1 | 2 |")
+    check(
+        topTableDoc != null && splitASTIntoSegments(topTableDoc, PluginSnapshot.EMPTY).singleOrNull() is MarkdownSegment.Table,
+        "a top-level small table stays a MarkdownSegment.Table",
+    )
+
+    // Nested GFM tables inside blockquotes, admonitions, and lists use the plain-table CodeBlock fallback instead of disappearing.
+    val quotedTableMd = """
+        > | a | b |
+        > |---|---|
+        > | 1 | 2 |
+    """.trimIndent()
+    val quotedTableDoc = Parser.shared.parseMarkdown(quotedTableMd)
+    check(quotedTableDoc?.find(NodeType.Blockquote)?.find(NodeType.Table) != null, "md4c parses a GFM table nested inside a blockquote")
+    if (quotedTableDoc != null) {
+        val segments = splitASTIntoSegments(quotedTableDoc, PluginSnapshot.EMPTY)
+        val textSeg = segments.singleOrNull() as? MarkdownSegment.Text
+        val quote = textSeg?.nodes?.singleOrNull()?.takeIf { it.type == NodeType.Blockquote }
+        val fallbackCode = quote?.find(NodeType.CodeBlock)
+        val fallbackText = fallbackCode?.text().orEmpty()
+        check(
+            quote != null &&
+                quote.find(NodeType.Table) == null &&
+                fallbackCode != null &&
+                "| a | b |" in fallbackText &&
+                "| 1 | 2 |" in fallbackText,
+            "a GFM table inside a blockquote is rewritten to a CodeBlock fallback inside the text segment: \"$fallbackText\"",
+        )
+    }
+
+    val admonitionTableMd = """
+        > [!NOTE]
+        > | h1 | h2 |
+        > |---|---|
+        > | x | y |
+    """.trimIndent()
+    val admonitionTableDoc = Parser.shared.parseMarkdown(admonitionTableMd, Md4cFlags(admonitions = true))
+    if (admonitionTableDoc != null) {
+        val segments = splitASTIntoSegments(admonitionTableDoc, PluginSnapshot.EMPTY)
+        val textSeg = segments.singleOrNull() as? MarkdownSegment.Text
+        val admonition = textSeg?.nodes?.singleOrNull()?.takeIf { it.type == NodeType.Admonition }
+        val code = admonition?.find(NodeType.CodeBlock)
+        check(
+            admonition != null &&
+                admonition.find(NodeType.Table) == null &&
+                code != null &&
+                "| h1 | h2 |" in code.text() &&
+                "| x | y |" in code.text(),
+            "a GFM table inside an admonition is rewritten to a CodeBlock fallback",
+        )
+    }
+
+    val listTableMd = """
+        - intro
+
+          | k | v |
+          |---|---|
+          | 1 | 2 |
+    """.trimIndent()
+    val listTableDoc = Parser.shared.parseMarkdown(listTableMd)
+    if (listTableDoc != null) {
+        val segments = splitASTIntoSegments(listTableDoc, PluginSnapshot.EMPTY)
+        val textSeg = segments.singleOrNull() as? MarkdownSegment.Text
+        val list = textSeg?.nodes?.singleOrNull()?.takeIf { it.type == NodeType.UnorderedList }
+        val code = list?.find(NodeType.CodeBlock)
+        check(
+            list != null &&
+                list.find(NodeType.Table) == null &&
+                code != null &&
+                "| k | v |" in code.text() &&
+                "| 1 | 2 |" in code.text(),
+            "a GFM table inside a list item is rewritten to a CodeBlock fallback",
+        )
+    }
+
+    val oversizedQuotedTableMd = buildString {
+        appendLine("> | c0 | c1 |")
+        appendLine("> |---|---|")
+        repeat(TableBudget.MAX_ROWS + 2) { i -> appendLine("> | r$i | v$i |") }
+    }
+    val oversizedQuotedTableDoc = Parser.shared.parseMarkdown(oversizedQuotedTableMd)
+    if (oversizedQuotedTableDoc != null) {
+        val segments = splitASTIntoSegments(oversizedQuotedTableDoc, PluginSnapshot.EMPTY)
+        val textSeg = segments.singleOrNull() as? MarkdownSegment.Text
+        val quote = textSeg?.nodes?.singleOrNull()?.takeIf { it.type == NodeType.Blockquote }
+        val code = quote?.find(NodeType.CodeBlock)
+        check(
+            segments.none { it is MarkdownSegment.Table } &&
+                quote != null &&
+                quote.find(NodeType.Table) == null &&
+                code != null &&
+                "| r${TableBudget.MAX_ROWS + 1} | v${TableBudget.MAX_ROWS + 1} |" in code.text(),
+            "an oversized GFM table inside a blockquote respects TableBudget via CodeBlock fallback",
         )
     }
 }
@@ -252,6 +405,24 @@ private fun tableBudgetChecks() {
     check(
         fallback.type == NodeType.CodeBlock && !fallback.text().endsWith('\n') && "| c0 | c1 | c2 |" in fallback.text(),
         "TableBudget.asFallbackCodeBlock produces a trimmed CodeBlock containing serialized rows",
+    )
+
+    val plainParagraph = MarkdownASTNode(
+        type = NodeType.Paragraph,
+        children = listOf(MarkdownASTNode(type = NodeType.Text, content = "plain")),
+    )
+    check(
+        TableBudget.replaceNestedTables(plainParagraph) === plainParagraph,
+        "TableBudget.replaceNestedTables returns nodes without nested tables unchanged",
+    )
+
+    val nestedQuote = MarkdownASTNode(type = NodeType.Blockquote, children = listOf(small))
+    val rewrittenQuote = TableBudget.replaceNestedTables(nestedQuote)
+    check(
+        rewrittenQuote.type == NodeType.Blockquote &&
+            rewrittenQuote.find(NodeType.Table) == null &&
+            rewrittenQuote.find(NodeType.CodeBlock)?.text()?.contains("| c0 | c1 | c2 |") == true,
+        "TableBudget.replaceNestedTables converts nested Table inside Blockquote to CodeBlock",
     )
 }
 
@@ -353,6 +524,105 @@ private fun styleConfigChecks() {
     check(withExt[extKey] == "v" && withExt.highlightStyle == customHighlight && base[extKey] == null, "withExtension preserves highlightStyle and keeps base immutable")
 }
 
+private fun renderGuardChecks() {
+    val errors = mutableListOf<String>()
+    val guard = SegmentRenderGuard { message, _ -> errors += message }
+
+    // Immediate apply when view already has a width.
+    var cleared = 0
+    val appliedNow = guard.runApply(hasWidth = true, hasSegments = true, clearOnFailure = { cleared++ }) {}
+    check(
+        appliedNow && !guard.hasDeferredMeasurement && !guard.failedCurrentRender && cleared == 0,
+        "SegmentRenderGuard marks immediate apply with width as non-deferred",
+    )
+
+    // Immediate apply throwing clears cleanly and reports failure.
+    val failedApply = guard.runApply(hasWidth = true, hasSegments = true, clearOnFailure = { cleared++ }) {
+        throw IllegalStateException("bad span")
+    }
+    check(
+        !failedApply && !guard.hasDeferredMeasurement && guard.failedCurrentRender && cleared == 1 && errors.size == 1,
+        "SegmentRenderGuard catches immediate apply failure and clears segments",
+    )
+
+    // Deferred first measurement: segments land while width == 0, then onMeasure throws.
+    var fallbackMeasured = 0
+    var failedCallbacks = 0
+    val deferredApply = guard.runApply(hasWidth = false, hasSegments = true, clearOnFailure = { cleared++ }) {}
+    check(
+        deferredApply && guard.hasDeferredMeasurement && !guard.failedCurrentRender,
+        "SegmentRenderGuard tracks deferred measurement when segments land before the view has a width",
+    )
+    val measureOk = guard.runMeasureOrLayout(
+        phase = "measure",
+        clearOnFailure = {
+            cleared++
+            throw RuntimeException("cleanup error should not block fallback")
+        },
+        onFailureFallback = { fallbackMeasured++ },
+        onRenderFailed = { failedCallbacks++ },
+    ) {
+        throw IllegalArgumentException("deferred StaticLayout failure")
+    }
+    check(
+        !measureOk &&
+            !guard.hasDeferredMeasurement &&
+            guard.failedCurrentRender &&
+            cleared == 2 &&
+            fallbackMeasured == 1 &&
+            failedCallbacks == 1,
+        "deferred first onMeasure exception clears segments, sets fallback dimension, and triggers onRenderResult(true)",
+    )
+
+    // A follow-up onLayout error on the same failed render does not double-invoke onRenderResult(true).
+    val followUpLayoutOk = guard.runMeasureOrLayout(
+        phase = "layout",
+        clearOnFailure = { cleared++ },
+        onRenderFailed = { failedCallbacks++ },
+    ) {
+        throw IllegalStateException("post-measure layout failure")
+    }
+    check(
+        !followUpLayoutOk && failedCallbacks == 1,
+        "a subsequent layout error on an already-failed render does not duplicate onRenderResult(true)",
+    )
+
+    // Deferred apply where onMeasure succeeds and deferred onLayout throws.
+    val deferredForLayout = guard.runApply(hasWidth = false, hasSegments = true, clearOnFailure = { cleared++ }) {}
+    val measureSucceeded = guard.runMeasureOrLayout(
+        phase = "measure",
+        clearOnFailure = { cleared++ },
+        onRenderFailed = { failedCallbacks++ },
+    ) {}
+    check(
+        deferredForLayout && measureSucceeded && guard.hasDeferredMeasurement && failedCallbacks == 1,
+        "successful deferred onMeasure keeps guard armed through deferred onLayout",
+    )
+    val layoutFailed = guard.runMeasureOrLayout(
+        phase = "layout",
+        clearOnFailure = { cleared++ },
+        onRenderFailed = { failedCallbacks++ },
+    ) {
+        throw RuntimeException("deferred layoutSegments failure")
+    }
+    check(
+        !layoutFailed && !guard.hasDeferredMeasurement && guard.failedCurrentRender && failedCallbacks == 2,
+        "deferred first onLayout exception clears segments and triggers onRenderResult(true)",
+    )
+
+    // Successful deferred measure + layout clears deferred flag without reporting failure.
+    guard.runApply(hasWidth = false, hasSegments = true, clearOnFailure = { cleared++ }) {}
+    guard.runMeasureOrLayout(phase = "measure", clearOnFailure = { cleared++ }, onRenderFailed = { failedCallbacks++ }) {}
+    val layoutSucceeded = guard.runMeasureOrLayout(phase = "layout", clearOnFailure = { cleared++ }, onRenderFailed = { failedCallbacks++ }) {}
+    check(
+        layoutSucceeded && !guard.hasDeferredMeasurement && !guard.failedCurrentRender && failedCallbacks == 2,
+        "successful deferred measure and layout complete without triggering plain-text fallback",
+    )
+
+    guard.reset()
+    check(!guard.hasDeferredMeasurement && !guard.failedCurrentRender, "SegmentRenderGuard.reset clears transient state")
+}
+
 private fun autoFollowChecks() {
     val empty = TranscriptTail(0, -1, 0, 0, 1000, 32, false)
     check(TranscriptAutoFollow.scrollTarget(empty) == TranscriptScrollTarget.None, "empty transcript needs no scroll")
@@ -434,6 +704,47 @@ private fun autoFollowChecks() {
     check(
         !TranscriptAutoFollow.shouldReenable(autoFollow = false, userDragging = false, isScrollInProgress = false, tail = empty),
         "auto-follow does not re-enable on an empty list",
+    )
+
+    // Conversation-ID keying prevents paused auto-follow from leaking across chats with identical local entry IDs.
+    check(
+        TranscriptAutoFollow.conversationKey("chat-a", "1") == "chat-a",
+        "conversationKey prefers conversationId over transcript-local entry ID",
+    )
+    check(
+        TranscriptAutoFollow.conversationKey(null, "1") == "1" &&
+            TranscriptAutoFollow.conversationKey("", "1") == "1",
+        "conversationKey falls back to firstEntryId when conversationId is absent",
+    )
+    val chatA = TranscriptConversationState(
+        conversationKey = TranscriptAutoFollow.conversationKey("chat-a", "1"),
+        lastUserEntryId = "3",
+        pendingCount = 0,
+    )
+    val chatBSameLocalIds = TranscriptConversationState(
+        conversationKey = TranscriptAutoFollow.conversationKey("chat-b", "1"),
+        lastUserEntryId = "3",
+        pendingCount = 0,
+    )
+    check(
+        TranscriptAutoFollow.shouldResetOnChange(chatA, chatBSameLocalIds),
+        "switching chats with identical local first and last user entry IDs resets auto-follow",
+    )
+    check(
+        !TranscriptAutoFollow.shouldResetOnChange(chatA, chatA.copy()),
+        "staying in the same conversation with unchanged user markers keeps paused auto-follow",
+    )
+    check(
+        TranscriptAutoFollow.shouldResetOnChange(chatA, chatA.copy(lastUserEntryId = "5")),
+        "sending a new user message in the same conversation re-engages auto-follow",
+    )
+    check(
+        TranscriptAutoFollow.shouldResetOnChange(chatA, chatA.copy(pendingCount = 1)),
+        "sending a new pending thread message re-engages auto-follow",
+    )
+    check(
+        !TranscriptAutoFollow.shouldResetOnChange(chatA.copy(pendingCount = 1), chatA.copy(pendingCount = 0)),
+        "clearing delivered pending messages does not override paused auto-follow",
     )
 }
 
