@@ -106,6 +106,7 @@ dependencies:
   # local Maven repository (below).
   - $libs.play.services.home
   - $libs.play.services.home.types
+  - $libs.sentry.android
 
 # Google's Home APIs SDK isn't on a Maven server; home_sdk.py (which build.py
 # runs) puts it into the local Maven repository, ~/.m2/repository.

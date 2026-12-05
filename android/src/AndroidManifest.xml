@@ -103,6 +103,7 @@
     </queries>
 
     <application
+        android:name=".PrismApplication"
         android:label="Prism"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
@@ -118,6 +119,8 @@
         <meta-data android:name="com.google.android.wearable.standalone" android:value="true" />
         <!-- Managed configuration, if an MDM sets it (Settings.kt). -->
         <meta-data android:name="android.content.APP_RESTRICTIONS" android:resource="@xml/app_restrictions" />
+        <!-- Sentry is initialized programmatically in PrismApplication.kt. -->
+        <meta-data android:name="io.sentry.auto-init" android:value="false" />
 
         <!-- The keyboard is an inset the app handles: no pan, no resize. -->
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop"

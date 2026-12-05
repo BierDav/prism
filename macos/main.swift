@@ -160,6 +160,7 @@ case nil, "--config":
     } catch {
         fail("cannot read the configuration: \(error.localizedDescription)")
     }
+    SentrySupport.start()
     MainActor.assumeIsolated {
         AppDelegate.approver = Approver(config: config)
         AppDelegate.store = PrismStore(

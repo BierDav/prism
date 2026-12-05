@@ -56,7 +56,14 @@ if [[ ! -x "$MEDIA_CONTROL/bin/media-control" ]]; then
 fi
 MEDIA_CONTROL="$(cd -P -- "$MEDIA_CONTROL" && pwd)"
 
-SOURCE_HASH="$({ cat "${SOURCES[@]}" "$0"; echo "shared:$SHARED_FRAMEWORK"; echo "media-control:$MEDIA_CONTROL"; echo "signer:${CODESIGN:+fleet}"; } | shasum -a 256 | cut -d' ' -f1)"
+SENTRY_FRAMEWORK="${PRISM_SENTRY_FRAMEWORK:-$SCRIPT_DIR/Sentry.framework}"
+if [[ ! -d "$SENTRY_FRAMEWORK" ]]; then
+  SENTRY_FRAMEWORK="$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths \
+    "path:$SCRIPT_DIR/..#macos-sentry")/Sentry.framework"
+fi
+SENTRY_FRAMEWORK="$(cd -P -- "$SENTRY_FRAMEWORK" && pwd)"
+
+SOURCE_HASH="$({ cat "${SOURCES[@]}" "$0"; echo "shared:$SHARED_FRAMEWORK"; echo "sentry:$SENTRY_FRAMEWORK"; echo "media-control:$MEDIA_CONTROL"; echo "signer:${CODESIGN:+fleet}"; } | shasum -a 256 | cut -d' ' -f1)"
 if [[ -d "$APP" ]] && [[ "$(/usr/libexec/PlistBuddy -c 'Print :FleetSourceHash' "$APP/Contents/Info.plist" 2>/dev/null)" == "$SOURCE_HASH" ]]; then
   echo "$APP is up to date."
   exit 0
@@ -74,7 +81,8 @@ export CLANG_MODULE_CACHE_PATH="$BUILD_DIR/module-cache"
   -sdk "$SDK" -target "$(uname -m)-apple-macos26.0" \
   -module-cache-path "$BUILD_DIR/module-cache" \
   -module-name Prism \
-  -F "$(dirname "$SHARED_FRAMEWORK")" -framework PrismShared -lc++ \
+  -F "$(dirname "$SHARED_FRAMEWORK")" -framework PrismShared \
+  -F "$(dirname "$SENTRY_FRAMEWORK")" -framework Sentry -lc++ \
   -Xlinker -dead_strip \
   -o "$BUILT/Contents/MacOS/Prism" \
   "${SOURCES[@]}"
