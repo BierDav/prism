@@ -2332,8 +2332,23 @@ async fn test_delegate_restart_backoff_cap_alert_and_auto_resolve() {
     let r3_id = resp3.moves[0].id.clone();
 
     // Ack attempt 3 and report run-4 failed at now+1350 -> cap (3/hour) exhausted!
-    let gave_up = client
-        .sync_placement(
+    // Fire two concurrent syncs at once: only the sync whose conditional insert actually
+    // recorded the `gave_up` row may emit `restart_gave_up`, preventing duplicate ClickHouse
+    // events from racing syncs on the same replica.
+    let (res_a, res_b) = tokio::join!(
+        client.sync_placement(
+            "david-mb".into(),
+            make_req(
+                failed_delegate("run-4", now + 1350),
+                vec![PlacementMoveAck {
+                    id: r3_id.clone(),
+                    state: "continued".into(),
+                    detail: String::new(),
+                }],
+            ),
+            now + 1360,
+        ),
+        client.sync_placement(
             "david-mb".into(),
             make_req(
                 failed_delegate("run-4", now + 1350),
@@ -2344,11 +2359,24 @@ async fn test_delegate_restart_backoff_cap_alert_and_auto_resolve() {
                 }],
             ),
             now + 1360,
-        )
-        .await
-        .expect("give up");
-    assert!(gave_up.moves.is_empty());
-    assert_eq!(gave_up.restart_gave_up.len(), 1);
+        ),
+    );
+    let gave_up_a = res_a.expect("give up a");
+    let gave_up_b = res_b.expect("give up b");
+    assert!(gave_up_a.moves.is_empty());
+    assert!(gave_up_b.moves.is_empty());
+    assert_eq!(
+        gave_up_a.restart_gave_up.len() + gave_up_b.restart_gave_up.len(),
+        1,
+        "concurrent gave_up syncs must emit restart_gave_up exactly once: a={:?}, b={:?}",
+        gave_up_a.restart_gave_up,
+        gave_up_b.restart_gave_up
+    );
+    let gave_up = if !gave_up_a.restart_gave_up.is_empty() {
+        gave_up_a
+    } else {
+        gave_up_b
+    };
     assert_eq!(gave_up.restart_gave_up[0].thread_id, "thr:child-1");
 
     // Appears in GET /v1/placement moves AND as an open DelegateRestartGaveUp alert.

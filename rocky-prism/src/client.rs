@@ -1775,8 +1775,17 @@ impl PrismClient {
         let mut moves_to_continue: Vec<String> = Vec::new();
         let mut moves_to_insert: Vec<PlacementMoveRow> = Vec::new();
         let mut resp_moves: Vec<PlacementSyncMoveResp> = Vec::new();
+        struct GaveUpAlert {
+            required_insert_id: Option<String>,
+            thread_id: String,
+            title: String,
+            profile: String,
+            run_id: String,
+            description: String,
+            episode_at: i64,
+        }
         let mut restart_gave_up: Vec<PlacementRestartGaveUp> = Vec::new();
-        let mut gave_up_alerts: Vec<(String, String, String, String, String, i64)> = Vec::new();
+        let mut gave_up_alerts: Vec<GaveUpAlert> = Vec::new();
         let mut newly_gave_up_threads: BTreeSet<String> = BTreeSet::new();
         let mut drained_this_sync = std::collections::BTreeSet::new();
 
@@ -1893,14 +1902,15 @@ impl PrismClient {
                         // retry idempotently here.
                         let description = gave_up_description(t, &reason);
                         newly_gave_up_threads.insert(t.thread_id.clone());
-                        gave_up_alerts.push((
-                            t.thread_id.clone(),
-                            t.title.clone(),
-                            t.profile.clone(),
-                            t.latest_run_id.clone(),
+                        gave_up_alerts.push(GaveUpAlert {
+                            required_insert_id: None,
+                            thread_id: t.thread_id.clone(),
+                            title: t.title.clone(),
+                            profile: t.profile.clone(),
+                            run_id: t.latest_run_id.clone(),
                             description,
-                            at,
-                        ));
+                            episode_at: at,
+                        });
                         continue;
                     }
                     DelegateRestartOutcome::Restart {
@@ -1961,21 +1971,22 @@ impl PrismClient {
                             done_at: Some(now_unix),
                         });
                         restart_gave_up.push(PlacementRestartGaveUp {
-                            id: gave_up_id,
+                            id: gave_up_id.clone(),
                             profile: t.profile.clone(),
                             thread_id: t.thread_id.clone(),
                             from_model: t.selection.model.clone(),
                             reason,
                         });
                         newly_gave_up_threads.insert(t.thread_id.clone());
-                        gave_up_alerts.push((
-                            t.thread_id.clone(),
-                            t.title.clone(),
-                            t.profile.clone(),
-                            t.latest_run_id.clone(),
+                        gave_up_alerts.push(GaveUpAlert {
+                            required_insert_id: Some(gave_up_id),
+                            thread_id: t.thread_id.clone(),
+                            title: t.title.clone(),
+                            profile: t.profile.clone(),
+                            run_id: t.latest_run_id.clone(),
                             description,
-                            now_unix,
-                        ));
+                            episode_at: now_unix,
+                        });
                         continue;
                     }
                 }
@@ -2050,6 +2061,7 @@ impl PrismClient {
             moves_to_insert.push(move_row);
         }
 
+        let mut inserted_gave_up_ids: BTreeSet<String> = BTreeSet::new();
         if !moves_to_drop.is_empty() || !moves_to_continue.is_empty() || !moves_to_insert.is_empty()
         {
             // Rocky limits a single write transaction to 256 SQL statements;
@@ -2066,11 +2078,44 @@ impl PrismClient {
             self.write_move_acks(&machine, &closed, now_unix).await?;
             for chunk in moves_to_insert.chunks(64) {
                 let chunk = chunk.to_vec();
-                self.db
+                let chunk_inserted = self
+                    .db
                     .write(async move |tx| {
+                        let mut inserted_ids = Vec::new();
                         for m in chunk {
                             let from_json = serde_json::to_string(&m.from).map_err(storage_err)?;
                             let to_json = serde_json::to_string(&m.to).map_err(storage_err)?;
+                            if m.state == "gave_up" {
+                                // Only the first concurrent sync to record a terminal `gave_up`
+                                // row may emit `PlacementRestartGaveUp`, preventing duplicate
+                                // ClickHouse events from simultaneous syncs on the same replica.
+                                let iid = tx.next_id("instructions").await?;
+                                let rows = tx
+                                    .execute(
+                                        "INSERT INTO instructions (id, instruction_id, host, thread_id, kind, from_selection_json, selection_json, reason, state, created_at, done_at) \
+                                         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                                         WHERE NOT EXISTS (SELECT 1 FROM instructions WHERE instruction_id = ?)",
+                                        params![
+                                            iid,
+                                            m.id.clone(),
+                                            m.machine,
+                                            m.thread_id,
+                                            m.kind,
+                                            from_json,
+                                            to_json,
+                                            m.reason,
+                                            m.state,
+                                            m.at,
+                                            m.done_at,
+                                            m.id.clone(),
+                                        ],
+                                    )
+                                    .await?;
+                                if rows == 1 {
+                                    inserted_ids.push(m.id);
+                                }
+                                continue;
+                            }
                             tx.execute(
                                 "DELETE FROM instructions WHERE instruction_id = ?",
                                 params![m.id.clone()],
@@ -2095,20 +2140,33 @@ impl PrismClient {
                             )
                             .await?;
                         }
-                        Ok::<_, PrismError>(())
+                        Ok::<_, PrismError>(inserted_ids)
                     })
                     .await?;
+                inserted_gave_up_ids.extend(chunk_inserted);
             }
         }
+        restart_gave_up.retain(|g| inserted_gave_up_ids.contains(&g.id));
 
         // Best-effort alert lifecycle for exhausted delegate restarts so a busy
         // alerts write never blocks a placement sync.
-        for (thread_id, title, profile, run_id, description, episode_at) in &gave_up_alerts {
+        for alert in &gave_up_alerts {
+            if let Some(id) = &alert.required_insert_id
+                && !inserted_gave_up_ids.contains(id)
+            {
+                continue;
+            }
             let _ = self
                 .record_delegate_restart_gave_up(
                     &machine,
-                    thread_id,
-                    Some((title, profile, run_id, description, *episode_at)),
+                    &alert.thread_id,
+                    Some((
+                        &alert.title,
+                        &alert.profile,
+                        &alert.run_id,
+                        &alert.description,
+                        alert.episode_at,
+                    )),
                     now_unix,
                 )
                 .await;
