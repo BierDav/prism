@@ -1,5 +1,17 @@
 # Proposal: Prism around T3 — moving threads, scheduling, auto project
 
+> **2026-12-05 Scope-Cut Update (Superseding Sections Below for v1):**
+> Upstream `pingdotgg/t3code` now ships cross-environment thread moves (`#44774`/`#44775`) and Load Balancing (with per-machine **Manual only** toggles) natively. To keep Prism lean and ship v1 fast:
+> 1. **All T3 scheduling, moves, profiles, and auto-project routing live inside `BierDav/t3code`:**
+>    - **Thread moves & load balancing:** Use upstream `pingdotgg/t3code` natively (no custom Rocky-backed move protocol, no learned scheduler for v1).
+>    - **Manual-only migration (`BierDav/t3code#37`):** Turning off a machine's Auto switch sets **Manual only** and automatically migrates server-tracked `autoPlaced` threads off that machine while leaving manually pinned threads put (no separate drain button).
+>    - **T3-native Placement Profiles:** Stored in each T3 server's local config file, editable across all machines via T3's "All environments" Settings, with local delegate auto-restart and `PeerLinks`-based cross-server cooldown/usage sharing — **Prism's placement WebSocket sync and Prism placement-profile UI/worker code are removed** once native profiles merge.
+>    - **Auto-project routing (`decide.quickme.at`):** Lives directly inside `BierDav/t3code`, so `prism-worker` has zero T3 scheduling/routing code.
+> 2. **Removed from v1 scope:**
+>    - Understudy / AgentJev-0.6B wiring.
+>    - Separate Rocky `thread_reports` / `thread_answers` tables (`PR #129` closed — T3's native transcript/API is sufficient).
+>    - Spaces, micro-apps, and PR previews (removed in the Scope-cut PR).
+
 Owner decisions of 2026-12-04. This replaces the earlier lobby-and-Spaces
 proposal (2026-12-03) and narrows Prism's role around T3 Code.
 
