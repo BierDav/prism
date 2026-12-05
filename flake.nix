@@ -164,11 +164,13 @@
         # Prism.app.
         // nixpkgs.lib.optionalAttrs (system == "aarch64-darwin") {
           macos-media-control = nixpkgs.legacyPackages.${system}.callPackage ./macos/media-control.nix { };
+          macos-sentry = nixpkgs.legacyPackages.${system}.callPackage ./macos/sentry.nix { };
           prism-shared-framework = (shared system).framework;
           prism-macos-app = nixpkgs.legacyPackages.${system}.runCommand "prism-macos-app" { } ''
             cp -r ${./macos} $out
             chmod u+w $out
             ln -s ${(shared system).framework}/PrismShared.framework $out/PrismShared.framework
+            ln -s ${self.packages.${system}.macos-sentry}/Sentry.framework $out/Sentry.framework
             ln -s ${self.packages.${system}.macos-media-control} $out/media-control
           '';
         }
