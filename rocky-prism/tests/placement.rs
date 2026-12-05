@@ -2371,8 +2371,9 @@ async fn test_delegate_restart_backoff_cap_alert_and_auto_resolve() {
     assert_eq!(open_alerts[0].state, ALERT_OPEN);
     assert_eq!(open_alerts[0].host, "david-mb");
 
-    // Syncing again later (even >1h later) never restarts run-4, keeps the deterministic
-    // gave_up ID for idempotent ClickHouse retry, and does not duplicate open alerts.
+    // Syncing again later (even >1h later) never restarts run-4, does not re-emit
+    // `restart_gave_up` (so ClickHouse cannot get duplicate rows across worker restarts),
+    // and does not duplicate open alerts.
     let still_dead = client
         .sync_placement(
             "david-mb".into(),
@@ -2382,11 +2383,7 @@ async fn test_delegate_restart_backoff_cap_alert_and_auto_resolve() {
         .await
         .expect("still dead");
     assert!(still_dead.moves.is_empty());
-    assert_eq!(still_dead.restart_gave_up.len(), 1);
-    assert_eq!(
-        still_dead.restart_gave_up[0].id,
-        gave_up.restart_gave_up[0].id
-    );
+    assert!(still_dead.restart_gave_up.is_empty());
     assert_eq!(
         client
             .list_alerts(AlertFilter::Open)
@@ -2625,6 +2622,135 @@ async fn test_delegate_restart_drops_stale_open_restart_and_never_falls_back_to_
             .map(|m| m.state.as_str()),
         Some("dropped")
     );
+
+    // 3. When an open restart is dropped because its target turns exhausted, recovering
+    //    capacity issues a fresh instruction ID (`|2`) rather than reusing the dropped ID
+    //    (which `move_acks` would keep shadowed as `dropped`) and keeps it open on replay.
+    let thr_recover = PlacementSyncThread {
+        thread_id: "thr:recover".into(),
+        title: "Recover after drop".into(),
+        profile: "coding".into(),
+        selection: sel("claudeAgent", "claude-david/claude-opus-5-5"),
+        running: false,
+        delegate: true,
+        status: "failed".into(),
+        latest_run_id: "run-rec-1".into(),
+        latest_run_completed_at: iso(now),
+        last_error_class: "provider_error".into(),
+        last_error: "HTTP 503".into(),
+        ..PlacementSyncThread::default()
+    };
+    let models_with_pct = |david_pct: f64, one_pct: f64| {
+        vec![
+            PlacementSyncModel {
+                instance_id: "claudeAgent".into(),
+                model: "claude-david/claude-opus-5-5".into(),
+                label: "Opus · david".into(),
+                driver: "claudeAgent".into(),
+                provider: "Claude".into(),
+                hidden: false,
+                reasoning: None,
+                blocked: None,
+                session: Some(PlacementWindow {
+                    used_percent: david_pct,
+                    resets_at: iso(now + 4 * 3600),
+                }),
+                weekly: None,
+            },
+            PlacementSyncModel {
+                instance_id: "claudeAgent".into(),
+                model: "claude-1/claude-opus-5-5".into(),
+                label: "Opus · 1".into(),
+                driver: "claudeAgent".into(),
+                provider: "Claude".into(),
+                hidden: false,
+                reasoning: None,
+                blocked: None,
+                session: Some(PlacementWindow {
+                    used_percent: one_pct,
+                    resets_at: iso(now + 4 * 3600),
+                }),
+                weekly: None,
+            },
+        ]
+    };
+    let first_ask = client
+        .sync_placement(
+            "david-mb".into(),
+            PlacementSyncRequest {
+                v: 1,
+                environment_id: "env-mb".into(),
+                models: models_with_pct(100.0, 20.0),
+                threads: vec![thr_recover.clone()],
+                moves: Vec::new(),
+            },
+            now + 60,
+        )
+        .await
+        .expect("first ask");
+    assert_eq!(first_ask.moves.len(), 1);
+    let first_id = first_ask.moves[0].id.clone();
+    assert!(first_id.ends_with("|run-rec-1|1"), "{first_id}");
+
+    // Target turns exhausted before T3 acks -> first instruction is dropped.
+    let dropped_capacity = client
+        .sync_placement(
+            "david-mb".into(),
+            PlacementSyncRequest {
+                v: 1,
+                environment_id: "env-mb".into(),
+                models: models_with_pct(100.0, 100.0),
+                threads: vec![thr_recover.clone()],
+                moves: Vec::new(),
+            },
+            now + 75,
+        )
+        .await
+        .expect("drop on exhausted target");
+    assert!(dropped_capacity.moves.is_empty());
+
+    // Capacity recovers within 60s -> Prism emits a NEW seq=2 ID, not shadowed by dropped seq=1.
+    let recovered_ask = client
+        .sync_placement(
+            "david-mb".into(),
+            PlacementSyncRequest {
+                v: 1,
+                environment_id: "env-mb".into(),
+                models: models_with_pct(100.0, 10.0),
+                threads: vec![thr_recover.clone()],
+                moves: Vec::new(),
+            },
+            now + 90,
+        )
+        .await
+        .expect("recovered ask");
+    assert_eq!(recovered_ask.moves.len(), 1);
+    let second_id = recovered_ask.moves[0].id.clone();
+    assert_ne!(second_id, first_id);
+    assert!(second_id.ends_with("|run-rec-1|2"), "{second_id}");
+    assert!(
+        recovered_ask.moves[0].reason.contains("attempt 1 of 3"),
+        "dropped instruction must not consume retry budget: {}",
+        recovered_ask.moves[0].reason
+    );
+
+    // Replaying on the next sync keeps seq=2 open (not dropped as a lost race against seq=1).
+    let replay_second = client
+        .sync_placement(
+            "david-mb".into(),
+            PlacementSyncRequest {
+                v: 1,
+                environment_id: "env-mb".into(),
+                models: models_with_pct(100.0, 10.0),
+                threads: vec![thr_recover],
+                moves: Vec::new(),
+            },
+            now + 100,
+        )
+        .await
+        .expect("replay seq=2");
+    assert_eq!(replay_second.moves.len(), 1);
+    assert_eq!(replay_second.moves[0].id, second_id);
 
     client.close().await.expect("close");
 }

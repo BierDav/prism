@@ -1721,7 +1721,8 @@ impl PrismClient {
             if m.kind == INSTRUCTION_KIND_MOVE && m.at >= cooldown_since {
                 recent_move_by_thread.insert(m.thread_id.clone());
             }
-            if m.state == "gave_up" {
+            if m.state == "gave_up" || (m.kind == INSTRUCTION_KIND_RESTART && m.state == "dropped")
+            {
                 continue;
             }
             let race_window = if m.kind == INSTRUCTION_KIND_RESTART {
@@ -1884,17 +1885,13 @@ impl PrismClient {
                     | DelegateRestartOutcome::WaitingForCapacity => {
                         continue;
                     }
-                    DelegateRestartOutcome::AlreadyGaveUp { id, at, reason } => {
-                        // Re-emit the deterministic gave_up event and alert episode so a
-                        // previous failed ClickHouse or alert write retries idempotently.
+                    DelegateRestartOutcome::AlreadyGaveUp { id: _, at, reason } => {
+                        // Do not re-emit `restart_gave_up` to ClickHouse on subsequent syncs:
+                        // `observability.placement_decisions` has no server-side dedupe, so
+                        // re-emitting across worker restarts or multiple workers would duplicate
+                        // rows. Alerts are deduplicated by `(fingerprint, episode_at)` and still
+                        // retry idempotently here.
                         let description = gave_up_description(t, &reason);
-                        restart_gave_up.push(PlacementRestartGaveUp {
-                            id,
-                            profile: t.profile.clone(),
-                            thread_id: t.thread_id.clone(),
-                            from_model: t.selection.model.clone(),
-                            reason,
-                        });
                         newly_gave_up_threads.insert(t.thread_id.clone());
                         gave_up_alerts.push((
                             t.thread_id.clone(),

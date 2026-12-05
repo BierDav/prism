@@ -121,6 +121,9 @@ pub fn is_non_retryable_error(error: &str) -> bool {
         "insufficient_credits",
         "insufficient balance",
         "insufficient_balance",
+        "insufficient account funds",
+        "insufficient funds",
+        "insufficient_funds",
         "credit balance",
         "out of credits",
         "purchase credits",
@@ -161,6 +164,7 @@ fn is_host_restart_error(lower: &str) -> bool {
 pub fn classify_restart_cause(thread: &PlacementSyncThread) -> Option<RestartCause> {
     if !thread.delegate
         || thread.running
+        || thread.latest_run_id.is_empty()
         || thread.settled
         || thread.snoozed
         || thread.waiting_for_owner
@@ -479,11 +483,15 @@ pub fn evaluate_delegate_restart(
         return DelegateRestartOutcome::WaitingForCapacity;
     };
 
-    let run_attempts = thread_restarts
+    // Include dropped rows when numbering instructions for the same failed run so a
+    // recovery restart after a drop gets a fresh instruction ID (existing `move_acks`
+    // overlay `"dropped"` by `(machine, instruction_id)` and T3 deduplicates handled IDs).
+    // Dropped instructions stay excluded from `recent_attempts` so they do not burn the
+    // hourly retry cap or backoff.
+    let prior_run_instructions = thread_restarts
         .iter()
         .filter(|m| {
-            m.state != "dropped"
-                && m.state != "gave_up"
+            m.state != "gave_up"
                 && if !thread.latest_run_id.is_empty() {
                     extract_restart_run_id(&m.id, machine, &thread.thread_id)
                         == Some(thread.latest_run_id.as_str())
@@ -493,7 +501,17 @@ pub fn evaluate_delegate_restart(
         })
         .count();
     let attempt_number = recent_attempts.len() + 1;
-    let instruction_seq = run_attempts + 1;
+    let mut instruction_seq = prior_run_instructions + 1;
+    while thread_restarts.iter().any(|m| {
+        m.id == restart_instruction_id(
+            machine,
+            &thread.thread_id,
+            &thread.latest_run_id,
+            instruction_seq,
+        )
+    }) {
+        instruction_seq += 1;
+    }
     let reason = restart_reason(cause, &thread.selection, &to, attempt_number);
     let prompt = restart_prompt(&thread.selection, &to, &reason);
     DelegateRestartOutcome::Restart {
@@ -674,11 +692,20 @@ mod tests {
                 ..delegate("claude-a/opus", "failed", base)
             },
             PlacementSyncThread {
+                last_error: "Upstream request failed: Insufficient account funds".into(),
+                ..delegate("claude-a/opus", "failed", base)
+            },
+            PlacementSyncThread {
                 last_error: "Your credit balance is too low to access the API.".into(),
                 ..delegate("claude-a/opus", "failed", base)
             },
             PlacementSyncThread {
                 last_error: "Billing hard limit reached: insufficient_credits".into(),
+                ..delegate("claude-a/opus", "failed", base)
+            },
+            // Missing latest_run_id cannot be safely matched to a failed run
+            PlacementSyncThread {
+                latest_run_id: String::new(),
                 ..delegate("claude-a/opus", "failed", base)
             },
             // Model config error text
@@ -1099,5 +1126,40 @@ mod tests {
             ),
             Some("run:xyz:9")
         );
+    }
+
+    #[test]
+    fn dropped_restart_advances_instruction_seq_without_consuming_retry_cap() {
+        let base = 1_760_000_000;
+        let dec = decision_with(vec![entry("claude-a/opus", "ok")]);
+        let policy = PlacementPolicy::default();
+        let t = delegate("claude-a/opus", "failed", base);
+        let dropped = restart_row(
+            &restart_instruction_id("david-mb", "thr:delegate-1", "run:1", 1),
+            "thr:delegate-1",
+            base + 60,
+            "dropped",
+        );
+
+        let outcome = evaluate_delegate_restart(
+            "david-mb",
+            &t,
+            &dec,
+            &policy,
+            std::slice::from_ref(&dropped),
+            base + 90,
+            Utc.timestamp_opt(base + 90, 0).unwrap(),
+        );
+        match outcome {
+            DelegateRestartOutcome::Restart {
+                attempt_number,
+                instruction_seq,
+                ..
+            } => {
+                assert_eq!(attempt_number, 1);
+                assert_eq!(instruction_seq, 2);
+            }
+            other => panic!("expected fresh seq=2 restart after drop, got {other:?}"),
+        }
     }
 }

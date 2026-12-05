@@ -519,8 +519,9 @@ only reports the delegate's state on sync and executes the resulting
   Prism records a terminal `kind = 'restart'`, `state = 'gave_up'` row with a
   deterministic ID keyed by `(machine, threadId, latestRunId)` (never
   restarting that same failed `latestRunId` again, even after the 1-hour
-  window passes), logs `restart_gave_up` to ClickHouse (retrying on HTTP
-  failure), and raises a `DelegateRestartGaveUp` warning alert
+  window passes), emits `restart_gave_up` once to ClickHouse (with bounded
+  in-process retry on transient HTTP failures), and raises a
+  `DelegateRestartGaveUp` warning alert
   (`source: "prism-placement"`) keyed to the `gave_up` timestamp so retries
   recover from transient alert-write failures without resurrecting an
   owner-dismissed episode. Both the apps' Alerts view (and push notifications)

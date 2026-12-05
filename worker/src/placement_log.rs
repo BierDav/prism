@@ -30,6 +30,8 @@ const TABLE: &str = "observability.placement_decisions";
 const FAILURE_EVERY_SECS: i64 = 10 * 60;
 /// Moves remembered as written; the set starts over beyond this.
 const MAX_REMEMBERED_MOVES: usize = 10_000;
+const INSERT_MAX_ATTEMPTS: usize = 3;
+const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 pub struct PlacementLog {
     url: String,
@@ -37,6 +39,7 @@ pub struct PlacementLog {
     password: String,
     worker: String,
     http: reqwest::Client,
+    retry_delay: Duration,
     seen: Mutex<Seen>,
 }
 
@@ -67,8 +70,22 @@ impl PlacementLog {
             password: secrets(crate::telemetry::PASSWORD_SECRET).unwrap_or_default(),
             worker: worker.to_string(),
             http,
+            retry_delay: DEFAULT_RETRY_DELAY,
             seen: Mutex::default(),
         }))
+    }
+
+    #[cfg(test)]
+    fn with_retry_delay(self: Arc<Self>, retry_delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            url: self.url.clone(),
+            user: self.user.clone(),
+            password: self.password.clone(),
+            worker: self.worker.clone(),
+            http: self.http.clone(),
+            retry_delay,
+            seen: Mutex::default(),
+        })
     }
 
     /// Writes what a sync answered that this worker has not written yet.
@@ -104,30 +121,49 @@ impl PlacementLog {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             let body: String = rows.iter().map(|r| format!("{r}\n")).collect();
-            let result = this
-                .http
-                .post(&this.url)
-                .query(&[("query", format!("INSERT INTO {TABLE} FORMAT JSONEachRow"))])
-                .basic_auth(&this.user, Some(&this.password))
-                .body(body)
-                .send()
-                .await;
-            let failed = match result {
-                Ok(resp) if resp.status().is_success() => false,
-                Ok(resp) => {
-                    let status = resp.status();
-                    let text = resp.text().await.unwrap_or_default();
-                    eprintln!(
-                        "prism-worker: writing placement decisions failed: {status}: {}",
-                        text.chars().take(200).collect::<String>()
-                    );
-                    true
+            let mut failed = true;
+            for attempt in 0..INSERT_MAX_ATTEMPTS {
+                let result = this
+                    .http
+                    .post(&this.url)
+                    .query(&[("query", format!("INSERT INTO {TABLE} FORMAT JSONEachRow"))])
+                    .basic_auth(&this.user, Some(&this.password))
+                    .body(body.clone())
+                    .send()
+                    .await;
+                let retryable = match result {
+                    Ok(resp) if resp.status().is_success() => {
+                        failed = false;
+                        break;
+                    }
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let text = resp.text().await.unwrap_or_default();
+                        eprintln!(
+                            "prism-worker: writing placement decisions failed (attempt {}/{}): {status}: {}",
+                            attempt + 1,
+                            INSERT_MAX_ATTEMPTS,
+                            text.chars().take(200).collect::<String>()
+                        );
+                        status.is_server_error()
+                            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                            || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "prism-worker: writing placement decisions failed (attempt {}/{}): {err}",
+                            attempt + 1,
+                            INSERT_MAX_ATTEMPTS
+                        );
+                        true
+                    }
+                };
+                if !retryable || attempt + 1 >= INSERT_MAX_ATTEMPTS {
+                    break;
                 }
-                Err(err) => {
-                    eprintln!("prism-worker: writing placement decisions failed: {err}");
-                    true
-                }
-            };
+                let backoff = this.retry_delay.saturating_mul(1u32 << attempt);
+                tokio::time::sleep(backoff).await;
+            }
             if failed && !move_ids.is_empty() {
                 let mut seen = this.seen.lock().unwrap_or_else(|e| e.into_inner());
                 for id in move_ids {
@@ -386,7 +422,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_clickhouse_insert_retries_gave_up_event_on_next_sync() {
+    async fn failed_clickhouse_insert_retries_gave_up_event_in_process() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let attempts = Arc::new(AtomicUsize::new(0));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -415,7 +451,9 @@ mod tests {
         let mut cfg = Config::parse("{}").expect("cfg");
         cfg.placement_log_url = format!("http://{addr}/");
         let secrets: Secrets = Arc::new(|_| Some("pw".into()));
-        let log = PlacementLog::from_config(&cfg, &secrets, "w0").expect("configured");
+        let log = PlacementLog::from_config(&cfg, &secrets, "w0")
+            .expect("configured")
+            .with_retry_delay(Duration::from_millis(10));
 
         let mut r = resp("ok", Vec::new());
         r.restart_gave_up.push(PlacementRestartGaveUp {
@@ -426,27 +464,11 @@ mod tests {
             reason: "Stopped restarting delegate after 3 attempts.".into(),
         });
 
-        // First sync fails with HTTP 500 -> seen.moves is rolled back.
+        // A single one-shot gave_up sync retries automatically after HTTP 500 and succeeds.
         log.record_sync("david-mb", 100, &r);
         let first = rx.recv().await.expect("first attempt");
         assert!(first.contains("restart_gave_up"), "{first}");
-        // Wait briefly for the spawned task to roll back `seen.moves`.
-        for _ in 0..50 {
-            if !log
-                .seen
-                .lock()
-                .unwrap()
-                .moves
-                .contains("david-mb|restart-gave-up|thr-stuck|run-3")
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        // Next sync retries and succeeds.
-        log.record_sync("david-mb", 130, &r);
-        let second = rx.recv().await.expect("retry attempt");
+        let second = rx.recv().await.expect("in-process retry");
         assert!(second.contains("restart_gave_up"), "{second}");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
