@@ -12,10 +12,33 @@
 
 import at.quickme.prism.assistant.AssistantLinks
 import at.quickme.prism.assistant.MarkdownBudget
+import at.quickme.prism.assistant.TranscriptAutoFollow
+import at.quickme.prism.assistant.TranscriptScrollTarget
+import at.quickme.prism.assistant.TranscriptTail
 import com.swmansion.enriched.markdown.parser.MarkdownASTNode
 import com.swmansion.enriched.markdown.parser.MarkdownASTNode.NodeType
 import com.swmansion.enriched.markdown.parser.Md4cFlags
 import com.swmansion.enriched.markdown.parser.Parser
+import com.swmansion.enriched.markdown.segments.TableBudget
+import com.swmansion.enriched.markdown.styles.BlockquoteStyle
+import com.swmansion.enriched.markdown.styles.CodeBlockStyle
+import com.swmansion.enriched.markdown.styles.CodeStyle
+import com.swmansion.enriched.markdown.styles.EmphasisStyle
+import com.swmansion.enriched.markdown.styles.HeadingStyle
+import com.swmansion.enriched.markdown.styles.HighlightStyle
+import com.swmansion.enriched.markdown.styles.ImageStyle
+import com.swmansion.enriched.markdown.styles.InlineImageStyle
+import com.swmansion.enriched.markdown.styles.LinkStyle
+import com.swmansion.enriched.markdown.styles.ListStyle
+import com.swmansion.enriched.markdown.styles.ParagraphStyle
+import com.swmansion.enriched.markdown.styles.StrongStyle
+import com.swmansion.enriched.markdown.styles.StyleConfig
+import com.swmansion.enriched.markdown.styles.StyleExtensionKey
+import com.swmansion.enriched.markdown.styles.TableAlignment
+import com.swmansion.enriched.markdown.styles.TableStyle
+import com.swmansion.enriched.markdown.styles.TaskListStyle
+import com.swmansion.enriched.markdown.styles.TextAlignment
+import com.swmansion.enriched.markdown.styles.ThematicBreakStyle
 import java.io.File
 
 private var failed = 0
@@ -61,6 +84,10 @@ fun markdownChecks() {
     val long = MarkdownBudget.plain("x".repeat(MarkdownBudget.MAX_CHARS * 3))
     check(long.length == MarkdownBudget.MAX_CHARS + 1 && long.endsWith("…"), "only text over the budget is cut")
     check(!MarkdownBudget.accepts("x".repeat(MarkdownBudget.MAX_CHARS + 1)), "text over the budget never reaches the engine")
+
+    tableBudgetChecks()
+    styleConfigChecks()
+    autoFollowChecks()
 
     // --- The engine, through JNI ---
     val library = hostLibrary()
@@ -125,6 +152,289 @@ private fun jniChecks() {
     check(!halfLink.contains("](https://exa"), "a half-written link target is held back: \"$halfLink\"")
     val finished = "Done.\n\nAll **good**.\n"
     check(Parser.shared.renderableForStreaming(finished).trimEnd() == finished.trimEnd(), "finished text streams as it is")
+
+    // Raw HTML blocks and inline HTML stay visible as text instead of disappearing.
+    val details = """
+        <details>
+        <summary>Show logs</summary>
+        Important detail
+        </details>
+    """.trimIndent()
+    val detailsDoc = Parser.shared.parseMarkdown(details)
+    val detailsText = detailsDoc?.text().orEmpty()
+    check(
+        detailsDoc != null && "<details>" in detailsText && "Show logs" in detailsText && "Important detail" in detailsText && "</details>" in detailsText,
+        "a <details> HTML block keeps its tags and body text: \"$detailsText\"",
+    )
+
+    val detailsWithMarkdown = """
+        <details>
+        <summary>More</summary>
+
+        Body with **bold**
+        </details>
+    """.trimIndent()
+    val detailsMdDoc = Parser.shared.parseMarkdown(detailsWithMarkdown)
+    val detailsMdText = detailsMdDoc?.text().orEmpty()
+    check(
+        detailsMdDoc != null &&
+            "More" in detailsMdText &&
+            detailsMdDoc.find(NodeType.Strong)?.text() == "bold" &&
+            "</details>" in detailsMdText,
+        "a <details> block around a Markdown paragraph keeps both the tags and formatted body",
+    )
+
+    val htmlDiv = "<div>\nbox text\n</div>"
+    val htmlDivText = Parser.shared.parseMarkdown(htmlDiv)?.text().orEmpty()
+    check("<div>" in htmlDivText && "box text" in htmlDivText && "</div>" in htmlDivText, "a <div> HTML block stays text: \"$htmlDivText\"")
+
+    val quotedHtml = "> <details>\n> inside quote\n> </details>"
+    val quotedHtmlDoc = Parser.shared.parseMarkdown(quotedHtml)
+    check(
+        quotedHtmlDoc?.find(NodeType.Blockquote)?.text()?.contains("inside quote") == true,
+        "an HTML block inside a blockquote stays inside it",
+    )
+
+    val listHtml = "- intro\n  <div>box</div>"
+    val listHtmlText = Parser.shared.parseMarkdown(listHtml)?.text().orEmpty()
+    val introPos = listHtmlText.indexOf("intro")
+    val boxPos = listHtmlText.indexOf("<div>box</div>")
+    check(introPos >= 0 && boxPos > introPos, "an HTML block inside a tight list item keeps its order after inline text: \"$listHtmlText\"")
+
+    val inlineHtml = "hello <span>world</span>!"
+    val inlineHtmlText = Parser.shared.parseMarkdown(inlineHtml)?.text().orEmpty()
+    check(inlineHtmlText == inlineHtml, "inline HTML stays in place as text: \"$inlineHtmlText\"")
+
+    // Oversized GFM tables parsed via JNI fall outside TableBudget and serialize into a code block fallback.
+    val hugeTableMd = buildString {
+        appendLine("| k | v |")
+        appendLine("|---|---|")
+        repeat(TableBudget.MAX_ROWS + 2) { i -> appendLine("| r$i | v$i |") }
+    }
+    val hugeTableNode = Parser.shared.parseMarkdown(hugeTableMd)?.find(NodeType.Table)
+    check(hugeTableNode != null && !TableBudget.accepts(hugeTableNode), "a parsed table with ${TableBudget.MAX_ROWS + 3} rows exceeds TableBudget")
+    if (hugeTableNode != null) {
+        val fallback = TableBudget.asFallbackCodeBlock(hugeTableNode)
+        val fallbackText = fallback.text()
+        check(
+            fallback.type == NodeType.CodeBlock && "| k | v |" in fallbackText && "| r${TableBudget.MAX_ROWS + 1} | v${TableBudget.MAX_ROWS + 1} |" in fallbackText,
+            "oversized parsed table falls back to a monospace CodeBlock with its rows",
+        )
+    }
+}
+
+private fun tableBudgetChecks() {
+    fun table(vararg rowWidths: Int): MarkdownASTNode {
+        fun row(width: Int, header: Boolean) = MarkdownASTNode(
+            type = NodeType.TableRow,
+            children = List(width) { col ->
+                MarkdownASTNode(
+                    type = if (header) NodeType.TableHeaderCell else NodeType.TableCell,
+                    children = listOf(MarkdownASTNode(type = NodeType.Text, content = "c$col")),
+                )
+            },
+        )
+        val head = if (rowWidths.isNotEmpty()) listOf(MarkdownASTNode(NodeType.TableHead, children = listOf(row(rowWidths[0], header = true)))) else emptyList()
+        val bodyRows = rowWidths.drop(1).map { row(it, header = false) }
+        val body = if (bodyRows.isNotEmpty()) listOf(MarkdownASTNode(NodeType.TableBody, children = bodyRows)) else emptyList()
+        return MarkdownASTNode(type = NodeType.Table, children = head + body)
+    }
+
+    val small = table(3, 3, 3)
+    check(TableBudget.accepts(small), "a small 3x3 table fits TableBudget")
+    check(TableBudget.accepts(table(*IntArray(TableBudget.MAX_ROWS) { 2 })), "a table at MAX_ROWS x 2 fits TableBudget")
+    check(!TableBudget.accepts(table(*IntArray(TableBudget.MAX_ROWS + 1) { 1 })), "a table over MAX_ROWS exceeds TableBudget")
+    check(!TableBudget.accepts(table(TableBudget.MAX_COLUMNS + 1)), "a table over MAX_COLUMNS exceeds TableBudget")
+    check(!TableBudget.accepts(table(*IntArray(25) { 13 })), "a 25x13 table exceeds MAX_CELLS")
+    val ragged = IntArray(21) { if (it == 0) 16 else 1 } // 36 actual cells, 21*16 = 336 dense grid views
+    check(!TableBudget.accepts(table(*ragged)), "a ragged table whose dense rows*cols grid exceeds MAX_CELLS is rejected")
+    val fallback = TableBudget.asFallbackCodeBlock(small)
+    check(
+        fallback.type == NodeType.CodeBlock && !fallback.text().endsWith('\n') && "| c0 | c1 | c2 |" in fallback.text(),
+        "TableBudget.asFallbackCodeBlock produces a trimmed CodeBlock containing serialized rows",
+    )
+}
+
+private fun styleConfigChecks() {
+    val paragraph = ParagraphStyle(
+        fontSize = 16f,
+        fontFamily = "sans-serif",
+        fontWeight = "",
+        color = 0xFF111111.toInt(),
+        marginTop = 2f,
+        marginBottom = 8f,
+        lineHeight = 24f,
+        textAlign = TextAlignment.LEFT,
+    )
+    val table = TableStyle(
+        fontSize = 12f,
+        fontFamily = "sans-serif",
+        fontWeight = "400",
+        color = 0xFF222222.toInt(),
+        marginTop = 4f,
+        marginBottom = 8f,
+        lineHeight = 18f,
+        headerFontFamily = "sans-serif-medium",
+        headerBackgroundColor = 0xFFEEEEEE.toInt(),
+        headerTextColor = 0xFF333333.toInt(),
+        rowEvenBackgroundColor = 0xFFFFFFFF.toInt(),
+        rowOddBackgroundColor = 0xFFF9F9F9.toInt(),
+        borderColor = 0xFFDDDDDD.toInt(),
+        borderWidth = 1f,
+        borderRadius = 4f,
+        cellPaddingHorizontal = 8f,
+        cellPaddingVertical = 6f,
+        horizontalOverflow = 0f,
+        align = TableAlignment.AUTO,
+    )
+    val customHighlight = HighlightStyle(color = 0xFF000000.toInt(), backgroundColor = 0xFFABCDEF.toInt())
+    val base = StyleConfig(
+        paragraphStyleDefault = paragraph,
+        headingStyles = arrayOfNulls<HeadingStyle>(7),
+        headingTypefaces = arrayOfNulls(7),
+        linkStyle = LinkStyle(fontFamily = "", color = 0xFF0000FF.toInt(), underline = true, backgroundColor = 0),
+        strongStyle = StrongStyle(fontFamily = "", fontWeight = "bold", color = null),
+        emphasisStyle = EmphasisStyle(fontFamily = "", fontStyle = "italic", color = null),
+        highlightStyle = customHighlight,
+        codeStyle = CodeStyle(fontFamily = "monospace", fontSize = 14f, color = 0xFF111111.toInt(), backgroundColor = 0, borderColor = 0),
+        imageStyle = ImageStyle(height = 200f, borderRadius = 8f, marginTop = 0f, marginBottom = 8f),
+        inlineImageStyle = InlineImageStyle(size = 20f),
+        blockquoteStyle = BlockquoteStyle(
+            fontSize = 16f, fontFamily = "sans-serif", fontWeight = "", color = 0xFF444444.toInt(),
+            marginTop = 0f, marginBottom = 8f, lineHeight = 24f, borderColor = 0xFFCCCCCC.toInt(),
+            borderWidth = 3f, gapWidth = 12f, backgroundColor = 0, borderRadius = 0f, padding = 0f,
+        ),
+        listStyle = ListStyle(
+            fontSize = 16f, fontFamily = "sans-serif", fontWeight = "", color = 0xFF111111.toInt(),
+            marginTop = 0f, marginBottom = 8f, lineHeight = 24f, bulletColor = 0xFF666666.toInt(),
+            bulletSize = 6f, markerMinWidth = 0f, markerColor = 0xFF666666.toInt(),
+            markerFontWeight = "500", gapWidth = 12f, marginLeft = 24f,
+        ),
+        taskListStyle = TaskListStyle(
+            checkedColor = 0xFF0000FF.toInt(), borderColor = 0xFF888888.toInt(),
+            checkboxSize = 14f, checkboxBorderRadius = 3f, checkmarkColor = 0xFFFFFFFF.toInt(),
+            checkedTextColor = 0, checkedStrikethrough = false,
+        ),
+        codeBlockStyle = CodeBlockStyle(
+            fontSize = 14f, fontFamily = "monospace", fontWeight = "", color = 0xFF111111.toInt(),
+            marginTop = 0f, marginBottom = 8f, lineHeight = 20f, backgroundColor = 0xFFEEEEEE.toInt(),
+            borderColor = 0xFFDDDDDD.toInt(), borderRadius = 8f, borderWidth = 1f, padding = 12f,
+        ),
+        thematicBreakStyle = ThematicBreakStyle(color = 0xFFCCCCCC.toInt(), height = 1f, marginTop = 16f, marginBottom = 16f),
+        tableStyle = table,
+    )
+
+    val headerConfig = base.withParagraphStyle(base.tableCellParagraphStyle(isHeader = true))
+    val bodyConfig = base.withParagraphStyle(base.tableCellParagraphStyle(isHeader = false))
+
+    check(base.paragraphStyle == paragraph, "deriving table cell styles does not mutate shared StyleConfig.paragraphStyle")
+    check(
+        headerConfig.paragraphStyle.fontSize == 12f &&
+            headerConfig.paragraphStyle.color == 0xFF333333.toInt() &&
+            headerConfig.paragraphStyle.fontWeight == "bold" &&
+            headerConfig.paragraphStyle.fontFamily == "sans-serif-medium" &&
+            headerConfig.paragraphStyle.marginTop == 0f &&
+            headerConfig.paragraphStyle.marginBottom == 0f &&
+            headerConfig.paragraphStyle.textAlign == TextAlignment.AUTO,
+        "header cell StyleConfig applies table header styling without margins",
+    )
+    check(
+        bodyConfig.paragraphStyle.fontSize == 12f &&
+            bodyConfig.paragraphStyle.color == 0xFF222222.toInt() &&
+            bodyConfig.paragraphStyle.fontWeight == "400" &&
+            bodyConfig.paragraphStyle.fontFamily == "sans-serif" &&
+            bodyConfig.paragraphStyle.marginTop == 0f &&
+            bodyConfig.paragraphStyle.marginBottom == 0f,
+        "body cell StyleConfig applies table body styling without margins",
+    )
+    check(headerConfig != base && bodyConfig != base && headerConfig != bodyConfig, "cell StyleConfig copies compare distinct from base")
+    val extKey = StyleExtensionKey<String>("test")
+    val withExt = base.withExtension(extKey, "v")
+    check(withExt[extKey] == "v" && withExt.highlightStyle == customHighlight && base[extKey] == null, "withExtension preserves highlightStyle and keeps base immutable")
+}
+
+private fun autoFollowChecks() {
+    val empty = TranscriptTail(0, -1, 0, 0, 1000, 32, false)
+    check(TranscriptAutoFollow.scrollTarget(empty) == TranscriptScrollTarget.None, "empty transcript needs no scroll")
+
+    val fits = TranscriptTail(3, 2, 200, 180, 1000, 32, false)
+    check(TranscriptAutoFollow.scrollTarget(fits) == TranscriptScrollTarget.None, "transcript fitting inside viewport needs no scroll")
+
+    val grownAsync = TranscriptTail(
+        totalItems = 4,
+        lastVisibleIndex = 3,
+        lastVisibleOffset = 500,
+        lastVisibleSize = 620,
+        viewportEndOffset = 900,
+        afterContentPadding = 40,
+        canScrollForward = true,
+    )
+    check(
+        TranscriptAutoFollow.scrollTarget(grownAsync) == TranscriptScrollTarget.ByPixels(260),
+        "async growth of the last Markdown item past the viewport scrolls by the exact pixel overflow",
+    )
+
+    val tallStreamed = TranscriptTail(
+        totalItems = 2,
+        lastVisibleIndex = 1,
+        lastVisibleOffset = -120,
+        lastVisibleSize = 1250,
+        viewportEndOffset = 900,
+        afterContentPadding = 50,
+        canScrollForward = true,
+    )
+    check(
+        TranscriptAutoFollow.scrollTarget(tallStreamed) == TranscriptScrollTarget.ByPixels(280),
+        "a tall last item growing further while scrolled mid-item scrolls down to its new bottom",
+    )
+
+    val pushedOffscreen = TranscriptTail(
+        totalItems = 6,
+        lastVisibleIndex = 4,
+        lastVisibleOffset = 700,
+        lastVisibleSize = 250,
+        viewportEndOffset = 900,
+        afterContentPadding = 32,
+        canScrollForward = true,
+    )
+    check(
+        TranscriptAutoFollow.scrollTarget(pushedOffscreen) == TranscriptScrollTarget.ToItem(5),
+        "when the last item is below the viewport, auto-follow scrolls to its index",
+    )
+
+    check(TranscriptAutoFollow.disablesOnPreScroll(userInput = true, availableY = 12f, canScrollBackward = true), "user scroll upward pauses auto-follow")
+    check(!TranscriptAutoFollow.disablesOnPreScroll(userInput = false, availableY = 12f, canScrollBackward = true), "programmatic scroll does not pause auto-follow")
+    check(!TranscriptAutoFollow.disablesOnPreScroll(userInput = true, availableY = -12f, canScrollBackward = true), "user scroll downward toward latest does not pause auto-follow")
+    check(!TranscriptAutoFollow.disablesOnPreScroll(userInput = true, availableY = 12f, canScrollBackward = false), "pull-down overscroll at top of a short chat does not pause auto-follow")
+    check(TranscriptAutoFollow.disablesOnPostScroll(userInput = true, consumedY = 4f), "consumed upward user scroll pauses auto-follow")
+    check(!TranscriptAutoFollow.disablesOnPostScroll(userInput = true, consumedY = -4f), "consumed downward user scroll does not pause auto-follow")
+    check(!TranscriptAutoFollow.disablesOnPostScroll(userInput = false, consumedY = 4f), "non-user consumed scroll does not pause auto-follow")
+
+    val atBottom = TranscriptTail(4, 3, 500, 360, 900, 40, canScrollForward = false)
+    check(
+        TranscriptAutoFollow.shouldReenable(autoFollow = false, userDragging = false, isScrollInProgress = false, tail = atBottom),
+        "auto-follow resumes once settled at the bottom",
+    )
+    check(
+        !TranscriptAutoFollow.shouldReenable(autoFollow = false, userDragging = true, isScrollInProgress = true, tail = atBottom),
+        "auto-follow waits until the user finishes dragging",
+    )
+    check(
+        !TranscriptAutoFollow.shouldReenable(autoFollow = false, userDragging = false, isScrollInProgress = true, tail = atBottom),
+        "auto-follow waits until fling settles",
+    )
+    check(
+        !TranscriptAutoFollow.shouldReenable(autoFollow = false, userDragging = false, isScrollInProgress = false, tail = grownAsync),
+        "auto-follow stays paused while scrolled away from the bottom",
+    )
+    check(
+        !TranscriptAutoFollow.shouldReenable(autoFollow = true, userDragging = false, isScrollInProgress = false, tail = atBottom),
+        "auto-follow does not re-trigger when already active",
+    )
+    check(
+        !TranscriptAutoFollow.shouldReenable(autoFollow = false, userDragging = false, isScrollInProgress = false, tail = empty),
+        "auto-follow does not re-enable on an empty list",
+    )
 }
 
 /** Untrusted text over the parser's budget (MD4CParser.hpp) is rejected, not parsed: no exhausted stack. */

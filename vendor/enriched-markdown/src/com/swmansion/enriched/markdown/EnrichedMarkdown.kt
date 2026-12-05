@@ -487,8 +487,8 @@ class EnrichedMarkdown(
       rejected: Boolean,
     ) = mainHandler.post {
       if (renderId == currentRenderId) {
-        landRenderedSegments(segments)
-        onRenderResult?.invoke(rejected)
+        val applied = landRenderedSegments(segments)
+        onRenderResult?.invoke(rejected || !applied)
       }
     }
     try {
@@ -511,13 +511,31 @@ class EnrichedMarkdown(
     }
   }
 
-  private fun landRenderedSegments(renderedSegments: List<RenderedSegment>) {
+  private fun landRenderedSegments(renderedSegments: List<RenderedSegment>): Boolean =
     if (isAttachedToWindow) {
-      applyRenderedSegments(renderedSegments)
+      tryApplyRenderedSegments(renderedSegments)
     } else {
       pendingSegments = renderedSegments
+      true
     }
-  }
+
+  /**
+   * Prism: main-thread view creation/layout (tables, text spans, custom segments) can fail on
+   * pathological inputs; catch and clear cleanly so the caller can fall back to plain text.
+   */
+  private fun tryApplyRenderedSegments(renderedSegments: List<RenderedSegment>): Boolean =
+    try {
+      applyRenderedSegments(renderedSegments)
+      true
+    } catch (e: Throwable) {
+      runCatching { Log.e(TAG, "Applying rendered segments failed: ${e.message}", e) }
+      needsSegmentReset = true
+      runCatching {
+        applySegments(emptyList(), reset = true)
+        requestLayout()
+      }
+      false
+    }
 
   @VisibleForTesting
   internal fun applyRenderedSegments(renderedSegments: List<RenderedSegment>) {
@@ -539,7 +557,9 @@ class EnrichedMarkdown(
     super.onAttachedToWindow()
     pendingSegments?.let {
       pendingSegments = null
-      applyRenderedSegments(it)
+      if (!tryApplyRenderedSegments(it)) {
+        onRenderResult?.invoke(true)
+      }
     }
   }
 

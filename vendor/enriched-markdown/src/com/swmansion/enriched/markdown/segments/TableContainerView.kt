@@ -14,6 +14,7 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.style.AlignmentSpan
 import android.text.style.MetricAffectingSpan
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
@@ -45,6 +46,9 @@ class TableContainerView(
 ) : FrameLayout(context),
   BlockSegmentView {
   internal val tableStyle: TableStyle = styleConfig.tableStyle
+  // Prism: immutable per-role style copies so table cell rendering never mutates a shared StyleConfig.
+  private val headerCellStyleConfig: StyleConfig = styleConfig.withParagraphStyle(styleConfig.tableCellParagraphStyle(isHeader = true))
+  private val bodyCellStyleConfig: StyleConfig = styleConfig.withParagraphStyle(styleConfig.tableCellParagraphStyle(isHeader = false))
 
   override val segmentMarginTop: Int get() = tableStyle.marginTop.toInt()
   override val segmentMarginBottom: Int get() = tableStyle.marginBottom.toInt()
@@ -87,6 +91,25 @@ class TableContainerView(
     plugins: PluginSnapshot,
     onPluginEvent: PluginEventSink? = null,
   ) {
+    // AST-based, not row-based (RN's buildMarkdownFromRows): a right-aligned column resolves to a
+    // start-aligned Layout.Alignment in RTL, so reconstructing from rows would emit the wrong marker.
+    tableMarkdown = MarkdownASTSerializer.serializeTable(tableNode)
+
+    // Prism: guard direct callers against building thousands of cell views on the main thread.
+    if (!TableBudget.accepts(tableNode)) {
+      renderFallbackText(tableMarkdown.trimEnd('\n'))
+      return
+    }
+
+    val headerRenderer =
+      Renderer().apply {
+        configure(headerCellStyleConfig, context, imageRequestHeaders, onPluginEvent, plugins)
+      }
+    val bodyRenderer =
+      Renderer().apply {
+        configure(bodyCellStyleConfig, context, imageRequestHeaders, onPluginEvent, plugins)
+      }
+
     rows =
       tableNode.children.flatMap { section ->
         val isSectionHead = section.type == NodeType.TableHead
@@ -96,7 +119,7 @@ class TableContainerView(
             val sourceAlignment = cell.getAttribute("align")
             val align = textAlignmentFromString(sourceAlignment)
             TableCellData(
-              attributedText = renderCellNode(cell, isHeader, align, imageRequestHeaders, plugins, onPluginEvent),
+              attributedText = renderCellNode(cell, isHeader, align, if (isHeader) headerRenderer else bodyRenderer),
               plainText = extractPlainText(cell),
               isHeader = isHeader,
               alignment = align,
@@ -107,9 +130,6 @@ class TableContainerView(
       }
 
     columnCount = rows.maxOfOrNull { it.size } ?: 0
-    // AST-based, not row-based (RN's buildMarkdownFromRows): a right-aligned column resolves to a
-    // start-aligned Layout.Alignment in RTL, so reconstructing from rows would emit the wrong marker.
-    tableMarkdown = MarkdownASTSerializer.serializeTable(tableNode)
 
     val (widths, heights) = computeTableDimensions(rows.map { row -> row.map { it.attributedText } }, styleConfig, context)
     columnWidths = widths
@@ -120,23 +140,43 @@ class TableContainerView(
     renderGrid()
   }
 
+  private fun renderFallbackText(fallbackText: String) {
+    rows = emptyList()
+    columnCount = 0
+    columnWidths = emptyList()
+    rowHeights = emptyList()
+    gridContainer.removeAllViews()
+    gridContainer.configure(tableStyle)
+    val padH = ceil(tableStyle.cellPaddingHorizontal).toInt()
+    val padV = ceil(tableStyle.cellPaddingVertical).toInt()
+    val fallbackView =
+      TextView(context).apply {
+        text = fallbackText
+        typeface = Typeface.MONOSPACE
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, tableStyle.fontSize)
+        setTextColor(tableStyle.color)
+        setPadding(padH, padV, padH, padV)
+        setOnLongClickListener { view -> showContextMenu(view) }
+      }
+    val unspecified = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+    fallbackView.measure(unspecified, unspecified)
+    totalTableWidth = fallbackView.measuredWidth.toFloat() + tableStyle.borderWidth
+    totalTableHeight = fallbackView.measuredHeight.toFloat() + tableStyle.borderWidth
+    gridContainer.addView(fallbackView, LayoutParams(fallbackView.measuredWidth, fallbackView.measuredHeight))
+    gridContainer.layoutParams = LayoutParams(ceil(totalTableWidth).toInt(), ceil(totalTableHeight).toInt())
+  }
+
   private fun renderCellNode(
     node: MarkdownASTNode,
     isHeader: Boolean,
     alignment: Layout.Alignment,
-    imageRequestHeaders: Map<String, String>,
-    plugins: PluginSnapshot,
-    onPluginEvent: PluginEventSink?,
+    renderer: Renderer,
   ): Spannable {
     val paragraph = MarkdownASTNode(NodeType.Paragraph, children = node.children)
-    val cellParagraphStyle = styleConfig.tableCellParagraphStyle(isHeader)
-    return styleConfig
-      .withParagraphOverride(cellParagraphStyle) {
-        // LinkSpan captures its callbacks; resolve ours at tap time so later setOnLinkPress* calls still apply.
-        Renderer()
-          .apply { configure(styleConfig, context, imageRequestHeaders, onPluginEvent, plugins) }
-          .renderContent(listOf(paragraph), { url -> onLinkPress?.invoke(url) }, { url -> onLinkLongPress?.invoke(url) })
-      }.apply {
+    // LinkSpan captures its callbacks; resolve ours at tap time so later setOnLinkPress* calls still apply.
+    return renderer
+      .renderContent(listOf(paragraph), { url -> onLinkPress?.invoke(url) }, { url -> onLinkLongPress?.invoke(url) })
+      .apply {
         if (isNotEmpty()) {
           if (isHeader) setSpan(HeaderTypefaceSpan(styleConfig.tableHeaderTypeface ?: Typeface.DEFAULT_BOLD), 0, length, 33)
           if (alignment != Layout.Alignment.ALIGN_NORMAL) setSpan(AlignmentSpan.Standard(alignment), 0, length, 33)
@@ -346,15 +386,19 @@ class TableContainerView(
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     ContextMenuPopup.show(anchor, this) {
       item(ContextMenuPopup.Icon.COPY, context.getString(android.R.string.copy)) {
-        val plainText = rows.joinToString("\n") { row -> row.joinToString("\t") { it.plainText } }
-        if (plainText.isNotEmpty()) {
-          val displayMetrics = context.resources.displayMetrics
-          val tableRows =
-            rows.map { row ->
-              row.map { cell -> Triple(cell.attributedText as CharSequence, cell.isHeader, cell.sourceAlignment) }
-            }
-          val html = HTMLGenerator.generateTableHTML(tableRows, styleConfig, displayMetrics.scaledDensity, displayMetrics.density)
-          clipboard.setPrimaryClip(ClipData.newHtmlText("Table", plainText, html))
+        if (rows.isEmpty()) {
+          if (tableMarkdown.isNotEmpty()) clipboard.setPrimaryClip(ClipData.newPlainText("Table", tableMarkdown))
+        } else {
+          val plainText = rows.joinToString("\n") { row -> row.joinToString("\t") { it.plainText } }
+          if (plainText.isNotEmpty()) {
+            val displayMetrics = context.resources.displayMetrics
+            val tableRows =
+              rows.map { row ->
+                row.map { cell -> Triple(cell.attributedText as CharSequence, cell.isHeader, cell.sourceAlignment) }
+              }
+            val html = HTMLGenerator.generateTableHTML(tableRows, styleConfig, displayMetrics.scaledDensity, displayMetrics.density)
+            clipboard.setPrimaryClip(ClipData.newHtmlText("Table", plainText, html))
+          }
         }
       }
       if (selectionMenuConfig.copyAsMarkdown) {

@@ -30,22 +30,15 @@ class StyleConfig(
   val extensions: Map<StyleExtensionKey<*>, Any> = emptyMap(),
 ) {
   private val paragraphStyleDefault: ParagraphStyle = paragraphStyleDefault
-  private var paragraphStyleOverride: ParagraphStyle? = null
 
+  // Prism: StyleConfig is shared across views and background render workers, so paragraphStyle
+  // is never mutated in place; table cells derive an immutable copy via withParagraphStyle.
   val paragraphStyle: ParagraphStyle
-    get() = paragraphStyleOverride ?: paragraphStyleDefault
+    get() = paragraphStyleDefault
 
-  fun <T> withParagraphOverride(
-    override: ParagraphStyle,
-    block: () -> T,
-  ): T {
-    paragraphStyleOverride = override
-    try {
-      return block()
-    } finally {
-      paragraphStyleOverride = null
-    }
-  }
+  /** A copy carrying [paragraphStyle] in place of the default; never mutates this instance. */
+  fun withParagraphStyle(paragraphStyle: ParagraphStyle): StyleConfig =
+    copyWith(paragraphStyleDefault = paragraphStyle)
 
   fun tableCellParagraphStyle(isHeader: Boolean): ParagraphStyle =
     paragraphStyleDefault.copy(
@@ -77,6 +70,11 @@ class StyleConfig(
   fun <T : Any> withExtension(
     key: StyleExtensionKey<T>,
     value: T,
+  ): StyleConfig = copyWith(extensions = extensions + (key to value))
+
+  private fun copyWith(
+    paragraphStyleDefault: ParagraphStyle = this.paragraphStyleDefault,
+    extensions: Map<StyleExtensionKey<*>, Any> = this.extensions,
   ): StyleConfig =
     StyleConfig(
       paragraphStyleDefault = paragraphStyleDefault,
@@ -87,6 +85,7 @@ class StyleConfig(
       emphasisStyle = emphasisStyle,
       strikethroughStyle = strikethroughStyle,
       underlineStyle = underlineStyle,
+      highlightStyle = highlightStyle,
       superscriptStyle = superscriptStyle,
       subscriptStyle = subscriptStyle,
       codeStyle = codeStyle,
@@ -101,7 +100,7 @@ class StyleConfig(
       tableTypeface = tableTypeface,
       tableHeaderTypeface = tableHeaderTypeface,
       spoilerStyle = spoilerStyle,
-      extensions = extensions + (key to value),
+      extensions = extensions,
     )
 
   val needsJustify: Boolean

@@ -111,8 +111,14 @@ object MarkdownSegmentRenderer {
         }
 
         is MarkdownSegment.Table -> {
-          val signature = SegmentSignature.signatureForNode(segment.node) xor SegmentSignature.TABLE_KIND_SALT
-          RenderedSegment.Table(segment.node, signature, imageRequestHeaders, plugins)
+          // Prism: oversized tables fall back to a monospace code block rendered off the main thread
+          // instead of building thousands of cell views in TableContainerView.
+          if (TableBudget.accepts(segment.node)) {
+            val signature = SegmentSignature.signatureForNode(segment.node) xor SegmentSignature.TABLE_KIND_SALT
+            RenderedSegment.Table(segment.node, signature, imageRequestHeaders, plugins)
+          } else {
+            renderAsText(listOf(TableBudget.asFallbackCodeBlock(segment.node)))
+          }
         }
 
         is MarkdownSegment.CodeBlock -> {

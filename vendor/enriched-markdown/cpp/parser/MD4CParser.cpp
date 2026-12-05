@@ -435,6 +435,9 @@ public:
       }
 
       case ENRMRKD_BLOCK_HTML: {
+        // Prism: flush any preceding inline text (e.g. in a tight list item) before capturing HTML.
+        impl->flushText();
+        impl->resetWindowsPath();
         impl->inHtmlBlock = true;
         impl->htmlBlockContent.clear();
         break;
@@ -457,9 +460,28 @@ public:
     if (type == ENRMRKD_BLOCK_HTML) {
       impl->inHtmlBlock = false;
       auto node = tryPromoteHtmlBlock(impl->htmlBlockContent);
+      std::string rawHtml = std::move(impl->htmlBlockContent);
       impl->htmlBlockContent.clear();
-      if (node && !impl->nodeStack.empty() && impl->admit()) {
-        impl->nodeStack.back()->addChild(std::move(node));
+      if (node) {
+        if (!impl->nodeStack.empty() && impl->admit()) {
+          impl->nodeStack.back()->addChild(std::move(node));
+        }
+      } else if (!impl->nodeStack.empty()) {
+        // Prism: preserve raw HTML blocks (e.g. <details>) as literal text when not promoted.
+        while (!rawHtml.empty() && (rawHtml.back() == '\n' || rawHtml.back() == '\r')) {
+          rawHtml.pop_back();
+        }
+        if (rawHtml.find_first_not_of(" \t\r\n") != std::string::npos) {
+          if (impl->nodeStack.size() > kMaxTreeDepth) {
+            impl->overBudget = true;
+          } else if (impl->admit() && impl->admit()) {
+            auto paragraph = std::make_shared<MarkdownASTNode>(NodeType::Paragraph);
+            auto textNode = std::make_shared<MarkdownASTNode>(NodeType::Text);
+            textNode->content = std::move(rawHtml);
+            paragraph->addChild(std::move(textNode));
+            impl->nodeStack.back()->addChild(std::move(paragraph));
+          }
+        }
       }
       return impl->overBudget ? 1 : 0;
     }
@@ -627,6 +649,8 @@ public:
     if (type == ENRMRKD_TEXT_HTML) {
       if (impl->inHtmlBlock) {
         impl->htmlBlockContent.append(text, size);
+      } else {
+        impl->currentText.append(text, size);
       }
       return 0;
     }

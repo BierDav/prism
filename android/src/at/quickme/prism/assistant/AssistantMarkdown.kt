@@ -69,7 +69,7 @@ import java.net.URI
 fun AssistantMarkdown(markdown: String, modifier: Modifier = Modifier, streaming: Boolean = false) {
     // The text the engine last rejected: its continuations (a stream) stay plain too.
     var rejected by remember { mutableStateOf<String?>(null) }
-    val plain = !MarkdownBudget.accepts(markdown) || rejected?.let { markdown.startsWith(it) } == true
+    val plain = !MarkdownBudget.accepts(markdown) || rejected?.takeIf { it.isNotEmpty() }?.let { markdown.startsWith(it) } == true
     if (plain) {
         PlainMarkdown(markdown, modifier)
         return
@@ -80,7 +80,7 @@ fun AssistantMarkdown(markdown: String, modifier: Modifier = Modifier, streaming
     val fonts = LocalFontFamilyResolver.current
     val uriHandler = LocalUriHandler.current
     val open by rememberUpdatedState { url: String -> AssistantLinks.web(url)?.let { runCatching { uriHandler.openUri(it) } } }
-    val reject by rememberUpdatedState { text: String -> rejected = text }
+    val reject by rememberUpdatedState { text: String -> if (text.isNotEmpty()) rejected = text }
     val style = remember(colors, typography) { assistantMarkdownStyle(colors, typography) }
     AndroidView(
         modifier = modifier,
@@ -148,7 +148,8 @@ private val PLUGINS: List<MarkdownPlugin> = listOf(AssistantLinks)
 
 /**
  * The Material style, resolved once per scheme, type and density: every
- * answer on screen shares one (the engine compares styles by value, so an
+ * answer on screen shares one (immutable, so background render workers and
+ * table cells never interfere; the engine compares styles by value, so an
  * equal one re-renders nothing).
  */
 @OptIn(InternalPluginApi::class)

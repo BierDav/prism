@@ -19,8 +19,10 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
@@ -136,6 +138,10 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
@@ -655,8 +661,78 @@ internal fun HistoryChat(
     val entries = transcript.entries
     val surfaces = rememberSurfaceHost(entries, onAction, host)
     val seen = rememberSeenRows(transcript, running)
-    LaunchedEffect(entries.size, (entries.lastOrNull() as? Entry.Answer)?.text?.length, running, agent?.progress) {
-        if (entries.isNotEmpty()) list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
+    var autoFollow by remember { mutableStateOf(true) }
+    val userDragging by list.interactionSource.collectIsDraggedAsState()
+    // Re-engage auto-follow when opening another chat or when the owner sends a new message.
+    val firstEntryId = entries.firstOrNull()?.id
+    val lastUserEntryId = entries.lastOrNull { it is Entry.User }?.id
+    val pendingCount = agent?.pending?.size ?: 0
+    LaunchedEffect(firstEntryId) { autoFollow = true }
+    var seenLastUser by remember(firstEntryId) { mutableStateOf(lastUserEntryId) }
+    var seenPending by remember(firstEntryId) { mutableIntStateOf(pendingCount) }
+    LaunchedEffect(lastUserEntryId, pendingCount) {
+        if (lastUserEntryId != seenLastUser || pendingCount > seenPending) {
+            autoFollow = true
+        }
+        seenLastUser = lastUserEntryId
+        seenPending = pendingCount
+    }
+    // Follow both newly added rows and asynchronous Markdown height growth while auto-following.
+    LaunchedEffect(list) {
+        androidx.compose.runtime.snapshotFlow {
+            val info = list.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()
+            var sizeHash = 0
+            for (item in info.visibleItemsInfo) {
+                sizeHash = 31 * sizeHash + item.index
+                sizeHash = 31 * sizeHash + item.size
+            }
+            TranscriptLayoutState(
+                tail = TranscriptTail(
+                    totalItems = info.totalItemsCount,
+                    lastVisibleIndex = lastVisible?.index ?: -1,
+                    lastVisibleOffset = lastVisible?.offset ?: 0,
+                    lastVisibleSize = lastVisible?.size ?: 0,
+                    viewportEndOffset = info.viewportEndOffset,
+                    afterContentPadding = info.afterContentPadding,
+                    canScrollForward = list.canScrollForward,
+                ),
+                visibleSizeHash = sizeHash,
+                isScrollInProgress = list.isScrollInProgress,
+                userDragging = userDragging,
+                autoFollow = autoFollow,
+            )
+        }.distinctUntilChanged().conflate().collect { snap ->
+            if (TranscriptAutoFollow.shouldReenable(snap.autoFollow, snap.userDragging, snap.isScrollInProgress, snap.tail)) {
+                autoFollow = true
+                return@collect
+            }
+            if (!snap.autoFollow || snap.userDragging) return@collect
+            when (val target = TranscriptAutoFollow.scrollTarget(snap.tail)) {
+                TranscriptScrollTarget.None -> Unit
+                is TranscriptScrollTarget.ByPixels -> try {
+                    list.animateScrollBy(target.pixels.toFloat())
+                } catch (e: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                }
+                is TranscriptScrollTarget.ToItem -> try {
+                    list.animateScrollToItem(target.index)
+                    val updated = list.layoutInfo
+                    val lastItem = updated.visibleItemsInfo.lastOrNull()?.takeIf { it.index == updated.totalItemsCount - 1 }
+                    if (lastItem != null && list.canScrollForward) {
+                        val overflow = TranscriptAutoFollow.overflowPx(
+                            lastVisibleOffset = lastItem.offset,
+                            lastVisibleSize = lastItem.size,
+                            viewportEndOffset = updated.viewportEndOffset,
+                            afterContentPadding = updated.afterContentPadding,
+                        )
+                        if (overflow > 0) list.animateScrollBy(overflow.toFloat())
+                    }
+                } catch (e: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                }
+            }
+        }
     }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     // Gone back to the card: from here the shared transition moves it.
@@ -749,14 +825,22 @@ internal fun HistoryChat(
     val overscrollPull = remember {
         object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: androidx.compose.ui.input.nestedscroll.NestedScrollSource): Offset {
-                if (collapse == null || pulled <= 0f || available.y >= 0f || source != androidx.compose.ui.input.nestedscroll.NestedScrollSource.UserInput) return Offset.Zero
+                val userInput = source == androidx.compose.ui.input.nestedscroll.NestedScrollSource.UserInput
+                if (TranscriptAutoFollow.disablesOnPreScroll(userInput, available.y, list.canScrollBackward)) {
+                    autoFollow = false
+                }
+                if (collapse == null || pulled <= 0f || available.y >= 0f || !userInput) return Offset.Zero
                 val take = maxOf(available.y, -pulled)
                 pull(take)
                 return Offset(0f, take)
             }
 
             override fun onPostScroll(consumed: Offset, available: Offset, source: androidx.compose.ui.input.nestedscroll.NestedScrollSource): Offset {
-                if (collapse == null || available.y <= 0f || source != androidx.compose.ui.input.nestedscroll.NestedScrollSource.UserInput) return Offset.Zero
+                val userInput = source == androidx.compose.ui.input.nestedscroll.NestedScrollSource.UserInput
+                if (TranscriptAutoFollow.disablesOnPostScroll(userInput, consumed.y)) {
+                    autoFollow = false
+                }
+                if (collapse == null || available.y <= 0f || !userInput) return Offset.Zero
                 pull(available.y)
                 return Offset(0f, available.y)
             }
@@ -1051,5 +1135,76 @@ private fun timeLabel(unix: Long, now: Long, zone: ZoneId = ZoneId.systemDefault
         at.toLocalDate() == today -> at.format(DateTimeFormatter.ofPattern("HH:mm"))
         at.year == today.year -> at.format(DateTimeFormatter.ofPattern("EEE d MMM", Locale.ENGLISH))
         else -> at.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.ENGLISH))
+    }
+}
+
+/** Tail layout measurements of the full-screen transcript's LazyColumn. */
+internal data class TranscriptTail(
+    val totalItems: Int,
+    val lastVisibleIndex: Int,
+    val lastVisibleOffset: Int,
+    val lastVisibleSize: Int,
+    val viewportEndOffset: Int,
+    val afterContentPadding: Int,
+    val canScrollForward: Boolean,
+)
+
+private data class TranscriptLayoutState(
+    val tail: TranscriptTail,
+    val visibleSizeHash: Int,
+    val isScrollInProgress: Boolean,
+    val userDragging: Boolean,
+    val autoFollow: Boolean,
+)
+
+/** Next scroll step needed to keep the bottom of the transcript visible. */
+internal sealed interface TranscriptScrollTarget {
+    data object None : TranscriptScrollTarget
+    data class ByPixels(val pixels: Int) : TranscriptScrollTarget
+    data class ToItem(val index: Int) : TranscriptScrollTarget
+}
+
+/**
+ * Pure auto-follow decisions for [HistoryChat]: keeps the viewport pinned to
+ * the bottom as streamed Markdown views grow asynchronously, pauses when the
+ * user scrolls up to read earlier messages, and resumes once they return to
+ * the bottom.
+ */
+internal object TranscriptAutoFollow {
+    fun overflowPx(
+        lastVisibleOffset: Int,
+        lastVisibleSize: Int,
+        viewportEndOffset: Int,
+        afterContentPadding: Int,
+    ): Int = (lastVisibleOffset + lastVisibleSize + afterContentPadding - viewportEndOffset).coerceAtLeast(0)
+
+    /** Finger dragging down (`availableY > 0`) scrolls upward toward older messages. */
+    fun disablesOnPreScroll(userInput: Boolean, availableY: Float, canScrollBackward: Boolean): Boolean =
+        userInput && availableY > 0f && canScrollBackward
+
+    /** Consumed upward scroll (`consumedY > 0`) moved away from the bottom. */
+    fun disablesOnPostScroll(userInput: Boolean, consumedY: Float): Boolean =
+        userInput && consumedY > 0f
+
+    /** Re-enable auto-follow once a user scroll settles at the bottom of the list. */
+    fun shouldReenable(
+        autoFollow: Boolean,
+        userDragging: Boolean,
+        isScrollInProgress: Boolean,
+        tail: TranscriptTail,
+    ): Boolean = !autoFollow && !userDragging && !isScrollInProgress && !tail.canScrollForward && tail.totalItems > 0
+
+    /** How to reach the bottom of [tail] while auto-following. */
+    fun scrollTarget(tail: TranscriptTail): TranscriptScrollTarget {
+        if (tail.totalItems <= 0 || !tail.canScrollForward) return TranscriptScrollTarget.None
+        val lastIndex = tail.totalItems - 1
+        if (tail.lastVisibleIndex < lastIndex) return TranscriptScrollTarget.ToItem(lastIndex)
+        val overflow = overflowPx(
+            lastVisibleOffset = tail.lastVisibleOffset,
+            lastVisibleSize = tail.lastVisibleSize,
+            viewportEndOffset = tail.viewportEndOffset,
+            afterContentPadding = tail.afterContentPadding,
+        )
+        return if (overflow > 0) TranscriptScrollTarget.ByPixels(overflow) else TranscriptScrollTarget.None
     }
 }
