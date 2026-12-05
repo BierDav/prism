@@ -7,25 +7,36 @@ import ai.koog.prompt.message.Message
 import ai.koog.prompt.message.MessagePart
 import ai.koog.prompt.message.ResponseMetaInfo
 import ai.koog.prompt.streaming.StreamFrame
+import at.quickme.prism.assistant.AssistAttachment
 import at.quickme.prism.assistant.AssistantTool
 import at.quickme.prism.assistant.Gateway
 import at.quickme.prism.assistant.Harness
 import at.quickme.prism.assistant.Steering
 import at.quickme.prism.assistant.ToolOutput
+import at.quickme.prism.assistant.Turns
 import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Event
 import at.quickme.prism.assistant.core.Transcript
+import java.util.concurrent.Executors
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class SteeringTest {
     private class FakeExecutor(
-        private val reply: (Int, Prompt, List<ToolDescriptor>) -> Message.Assistant,
+        private val reply: suspend (Int, Prompt, List<ToolDescriptor>) -> Message.Assistant,
     ) : PromptExecutor() {
         val prompts = mutableListOf<Prompt>()
         val toolsPerCall = mutableListOf<List<ToolDescriptor>>()
@@ -212,5 +223,184 @@ class SteeringTest {
         assertEquals(Harness.MAX_ROUNDS + 2, executor.prompts.size)
         assertTrue(executor.toolsPerCall[Harness.MAX_ROUNDS].isEmpty(), "forced final answer must have no tools")
         assertTrue(executor.toolsPerCall[Harness.MAX_ROUNDS + 1].isEmpty(), "steer during forced final answer must have no tools")
+    }
+
+    @Test
+    fun gatewayFailureOfOriginalRequestDrainsPreparingSteersAndPreventsMultipleFollowUps() = runBlocking {
+        val main = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + main)
+        try {
+            val requestStarted = CompletableDeferred<Unit>()
+            val failRequest = CompletableDeferred<Unit>()
+            val steer2Capturing = CompletableDeferred<Unit>()
+            val steer2Shot = CompletableDeferred<AssistAttachment?>()
+            val executor = FakeExecutor { _, _, _ ->
+                requestStarted.complete(Unit)
+                failRequest.await()
+                throw RuntimeException("gateway 502")
+            }
+            val harness = Harness(
+                Gateway("https://example.invalid", "k", "m", "test"),
+                tools = emptyList(),
+                systemPrompt = { "sys" },
+                customExecutor = executor,
+            )
+            var transcript = Transcript()
+            var savedHistory: List<Message> = emptyList()
+            val turnsStarted = mutableListOf<String>()
+            var failures = 0
+            val turns = Turns(
+                scope,
+                main,
+                { "conv" },
+                {},
+                { turn ->
+                    synchronized(turnsStarted) { turnsStarted += turn.message.text }
+                    val res = runCatching {
+                        harness.run(
+                            history = savedHistory,
+                            text = turn.message.text,
+                            attachments = turn.message.attachments,
+                            emit = { e -> withContext(main) { transcript = transcript.after(e) } },
+                            saved = { savedHistory = it },
+                            drain = turn::drain,
+                            drainFinal = turn::awaitDrain,
+                        )
+                    }
+                    if (res.isFailure) failures++
+                },
+                prepareTimeoutMs = 2_000L,
+            )
+
+            val first = withContext(main) { turns.post(Steering("one")) }
+            requestStarted.await()
+
+            // Two steers arrive in order while the original request is in flight: steer1 is ready, steer2 is preparing.
+            val (steer1, steer2) = withContext(main) {
+                val s1 = turns.post(Steering("two"))
+                val s2 = turns.post(Steering("three"), capture = { steer2Capturing.complete(Unit); steer2Shot.await() })
+                s1 to s2
+            }
+            steer2Capturing.await()
+
+            // Original request fails; failure exit must await and drain both steers instead of spawning extra turns.
+            failRequest.complete(Unit)
+            delay(50)
+            steer2Shot.complete(null)
+
+            withTimeout(5_000) { first.join(); steer1.join(); steer2.join() }
+
+            assertEquals(1, failures, "original request failure must propagate")
+            assertEquals(listOf("one"), turnsStarted, "failure drain must prevent extra follow-up turns")
+            assertEquals(listOf("one", "two", "three"), transcript.entries.filterIsInstance<Entry.User>().map { it.text })
+            val sanitized = Harness.sanitize(savedHistory)
+            assertEquals(savedHistory, sanitized, "saved history after failure drain must pass sanitize intact")
+            val lastUserTexts = (sanitized.last() as Message.User).parts.filterIsInstance<MessagePart.Text>().map { it.text }
+            assertTrue(Harness.STEERING in lastUserTexts)
+            assertTrue("two" in lastUserTexts)
+            assertTrue("three" in lastUserTexts)
+        } finally {
+            scope.cancel()
+            main.close()
+        }
+    }
+
+    @Test
+    fun gatewayFailureOfFollowUpRequestDrainsLatePreparingSteers() = runBlocking {
+        val main = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + main)
+        try {
+            val followUpStarted = CompletableDeferred<Unit>()
+            val failFollowUp = CompletableDeferred<Unit>()
+            val steer3Capturing = CompletableDeferred<Unit>()
+            val steer3Shot = CompletableDeferred<AssistAttachment?>()
+            val executor = FakeExecutor { round, _, _ ->
+                when (round) {
+                    0 -> Message.Assistant("First answer.", ResponseMetaInfo.Empty)
+                    else -> {
+                        followUpStarted.complete(Unit)
+                        failFollowUp.await()
+                        throw RuntimeException("gateway 502")
+                    }
+                }
+            }
+            val harness = Harness(
+                Gateway("https://example.invalid", "k", "m", "test"),
+                tools = emptyList(),
+                systemPrompt = { "sys" },
+                customExecutor = executor,
+            )
+            var transcript = Transcript()
+            var savedHistory: List<Message> = emptyList()
+            val turnsStarted = mutableListOf<String>()
+            var failures = 0
+            lateinit var turns: Turns
+            var steer1Sent: Turns.Sent? = null
+            turns = Turns(
+                scope,
+                main,
+                { "conv" },
+                {},
+                { turn ->
+                    synchronized(turnsStarted) { turnsStarted += turn.message.text }
+                    val res = runCatching {
+                        harness.run(
+                            history = savedHistory,
+                            text = turn.message.text,
+                            attachments = turn.message.attachments,
+                            emit = { e ->
+                                withContext(main) {
+                                    transcript = transcript.after(e)
+                                    if (e is Event.Answer && e.text == "First answer.") {
+                                        steer1Sent = turns.post(Steering("two"))
+                                    }
+                                }
+                            },
+                            saved = { savedHistory = it },
+                            drain = turn::drain,
+                            drainFinal = turn::awaitDrain,
+                        )
+                    }
+                    if (res.isFailure) failures++
+                },
+                prepareTimeoutMs = 2_000L,
+            )
+
+            val first = withContext(main) { turns.post(Steering("one")) }
+            followUpStarted.await()
+
+            // Two late steers arrive in order while the steered follow-up request is in flight.
+            val (steer2, steer3) = withContext(main) {
+                val s2 = turns.post(Steering("three"))
+                val s3 = turns.post(Steering("four"), capture = { steer3Capturing.complete(Unit); steer3Shot.await() })
+                s2 to s3
+            }
+            steer3Capturing.await()
+
+            // Follow-up request fails; failure exit must await and drain both late steers into this turn.
+            failFollowUp.complete(Unit)
+            delay(50)
+            steer3Shot.complete(null)
+
+            withTimeout(5_000) {
+                first.join()
+                steer1Sent?.join()
+                steer2.join()
+                steer3.join()
+            }
+
+            assertEquals(1, failures, "follow-up request failure must propagate")
+            assertEquals(listOf("one"), turnsStarted, "failure drain on follow-up must prevent extra turns")
+            assertEquals(listOf("one", "two", "three", "four"), transcript.entries.filterIsInstance<Entry.User>().map { it.text })
+            val sanitized = Harness.sanitize(savedHistory)
+            assertEquals(savedHistory, sanitized, "saved history after follow-up failure drain must pass sanitize intact")
+            val lastUserTexts = (sanitized.last() as Message.User).parts.filterIsInstance<MessagePart.Text>().map { it.text }
+            assertTrue(Harness.STEERING in lastUserTexts)
+            assertTrue("three" in lastUserTexts)
+            assertTrue("four" in lastUserTexts)
+        } finally {
+            scope.cancel()
+            main.close()
+        }
     }
 }

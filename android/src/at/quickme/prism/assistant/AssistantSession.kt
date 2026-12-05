@@ -275,6 +275,15 @@ class AssistantSession(
     suspend fun send(text: String, attachments: List<AssistAttachment> = emptyList(), shown: String? = null, background: Boolean = false) =
         send(text, attachments, shown, background, tap = null)
 
+    /** Resolves the live session for this conversation before submitting so an evicted session never revives a second queue. */
+    private fun liveForSubmit(): AssistantSession = live.resolveForSubmit(
+        conversationId,
+        this,
+        LIVE_SESSIONS,
+        isIdle = { s -> s.attached == 0 && s.turns.idle },
+        onRegistered = { liveChanged.intValue++ },
+    )
+
     /**
      * Sends a message the owner wrote or said in the overlay, on the buds or
      * on the watch. From the overlay (the buds open it too) the screen under
@@ -286,7 +295,10 @@ class AssistantSession(
         attachments: List<AssistAttachment> = emptyList(),
         source: AssistantRouteSource,
         requestId: String = PrismClient.requestId(),
-    ): Turns.Sent = turns.post(Steering(text, attachments, source = source, requestId = requestId, screen = screenNow(source)))
+    ): Turns.Sent {
+        val target = liveForSubmit()
+        return target.turns.post(Steering(text, attachments, source = source, requestId = requestId, screen = target.screenNow(source)))
+    }
 
     /** The screen under the overlay as the owner sends from it, or null when the assistant may not look. */
     private fun screenNow(source: AssistantRouteSource): SentScreen? {
@@ -300,12 +312,17 @@ class AssistantSession(
         return SentScreen(description, shot)
     }
 
-    private suspend fun send(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?) =
-        turns.send(
-            Steering(text, attachments, shown, source = AssistantRouteSource.OVERLAY.takeIf { shown == null && !background }),
-            background,
-            tap,
-        )
+    private suspend fun send(text: String, attachments: List<AssistAttachment>, shown: String?, background: Boolean, tap: OwnerTap?) {
+        val sent = withContext(Dispatchers.Main.immediate) {
+            val target = liveForSubmit()
+            target.turns.post(
+                Steering(text, attachments, shown, source = AssistantRouteSource.OVERLAY.takeIf { shown == null && !background }),
+                background,
+                tap,
+            )
+        }
+        sent.join()
+    }
 
     private suspend fun sendToThread(
         agentId: String,
@@ -804,6 +821,28 @@ class AssistantSession(
 
         /** The session holding conversation [id] now, if one does. */
         fun live(id: String): AssistantSession? = live.get(id)
+
+        /**
+         * Returns the live session for conversation [id], loading it from storage if
+         * evicted or not yet open, or null if the conversation was deleted. Checks
+         * deletion and the registry again on the main thread after loading so a
+         * conversation deleted while loading is never reopened and concurrent opens
+         * share a single live session.
+         */
+        internal suspend fun resolve(c: Context, id: String, capture: ScreenCapture = ScreenCapture.None): AssistantSession? =
+            live.resolveOrLoad(
+                id = id,
+                main = Dispatchers.Main.immediate,
+                isDeleted = { ConversationStore.isDeleted(c, id) },
+                load = {
+                    try {
+                        ConversationStore.load(c, id)
+                    } catch (e: PrismError) {
+                        if (e.status == 410) null else throw e
+                    }
+                },
+                open = { stored -> AssistantSession(c, capture, resume = false).also { it.open(stored) } },
+            )
 
         /** Changes when a session takes or leaves a conversation (Compose state: the strip reads [all]). */
         private val liveChanged = androidx.compose.runtime.mutableIntStateOf(0)

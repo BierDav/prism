@@ -227,9 +227,26 @@ class Harness(
                     for (s in steered) emit(Event.Said(s.shown ?: s.text, s.attachments.map { it.name }))
                     steered.isNotEmpty()
                 }
+            suspend fun request(allowTools: Boolean): Message.Assistant = try {
+                llm.writeSession { if (allowTools) requestLLM() else requestLLMWithoutTools() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Drain any steers (including still-preparing ones) before failing
+                // out so they stay in history/transcript and don't split into
+                // multiple follow-up turns if the gateway keeps failing.
+                try {
+                    append(keep = false, finalDrain = true)
+                } catch (drainError: CancellationException) {
+                    throw drainError
+                } catch (drainError: Exception) {
+                    e.addSuppressed(drainError)
+                }
+                throw e
+            }
             append(keep = false) { userParts(turn) }
             var response = try {
-                llm.writeSession { requestLLM() }
+                request(allowTools = true)
             } catch (e: CancellationException) {
                 // Stopped before any answer: the request stays in the
                 // conversation, as the transcript shows it, for what follows.
@@ -248,7 +265,7 @@ class Harness(
                 if (calls.isEmpty()) {
                     // Sent as it answered: wait (bounded) for preparing steers and drain them into this turn.
                     if (!append(keep = true, parts = null, finalDrain = true)) break
-                    response = llm.writeSession { if (enough()) requestLLMWithoutTools() else requestLLM() }
+                    response = request(allowTools = !enough())
                     remember()
                     continue
                 }
@@ -327,7 +344,7 @@ class Harness(
                         image(imageSource(image))
                     }
                 }
-                response = llm.writeSession { if (enough()) requestLLMWithoutTools() else requestLLM() }
+                response = request(allowTools = !enough())
                 remember()
             }
             llm.readSession { prompt.messages }.filter { it !is Message.System }
