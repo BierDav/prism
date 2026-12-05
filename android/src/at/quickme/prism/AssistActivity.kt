@@ -1236,7 +1236,7 @@ private fun Assist(
                 onOpen = { id -> if (id == session.conversationId && !session.transcript.isEmpty) newChat() else openChat(id) },
             )
         }
-        val selectors: @Composable () -> Unit = {
+        val selectors: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit = {
             // The recent chats sit between the panel and the card, where they
             // stay while the panel above changes: a chat that opens rises out
             // of the composer and sinks back into it when it closes (its chip
@@ -1249,7 +1249,10 @@ private fun Assist(
             // cross-fade in it (their own backgrounds hidden meanwhile).
             val switching = !reducedMotion && chatSwitch.currentState.chat != null &&
                 chatSwitch.targetState.chat != null && chatSwitch.currentState.chat?.id != chatSwitch.targetState.chat?.id
-            SharedTransitionLayout(Modifier.fillMaxWidth()) { Box(Modifier.fillMaxWidth()) {
+            // Weighted (fill = false) so the recent-chat strip below is measured
+            // first and always stays visible even when a long transcript fills
+            // the available height above the keyboard.
+            SharedTransitionLayout(Modifier.fillMaxWidth().weight(1f, fill = false)) { Box(Modifier.fillMaxWidth()) {
                 if (switching) Box(
                     Modifier.matchParentSize().padding(bottom = 8.dp)
                         .geminiChip(if (dark) Color.Black else Color.White, geminiPalette(), dark, SwitchPanelRadius),
