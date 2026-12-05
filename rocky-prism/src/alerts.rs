@@ -55,6 +55,9 @@ const CI_SOURCE: &str = "prism-ci";
 /// A subscription's script failed several runs in a row (`subscriptions`).
 pub const SUBSCRIPTION_ALERT_NAME: &str = "SubscriptionFailing";
 const SUBSCRIPTION_SOURCE: &str = "prism-subscriptions";
+/// A delegated child thread on a placement profile exhausted its automatic restarts.
+pub const DELEGATE_RESTART_ALERT_NAME: &str = "DelegateRestartGaveUp";
+const PLACEMENT_ALERT_SOURCE: &str = "prism-placement";
 
 /// The longest instruction a fix request carries.
 pub const MAX_INSTRUCTION_CHARS: usize = 10_000;
@@ -126,13 +129,15 @@ impl AmAlert {
     }
 
     /// Whether the worker raises and ends this episode itself (Fork Kit
-    /// syncs, watched CI workflows), so Alertmanager neither updates nor
-    /// ends it.
+    /// syncs, watched CI workflows, subscriptions, placement restarts), so
+    /// Alertmanager neither updates nor ends it.
     fn is_worker_episode(&self) -> bool {
         (self.label("source") == FORK_SYNC_SOURCE && self.name() == FORK_SYNC_ALERT_NAME)
             || (self.label("source") == CI_SOURCE && self.name() == CI_ALERT_NAME)
             || (self.label("source") == SUBSCRIPTION_SOURCE
                 && self.name() == SUBSCRIPTION_ALERT_NAME)
+            || (self.label("source") == PLACEMENT_ALERT_SOURCE
+                && self.name() == DELEGATE_RESTART_ALERT_NAME)
     }
 
     fn parse(payload: &str) -> Self {
@@ -309,6 +314,11 @@ const CATALOG: &[(&str, &str, &str)] = &[
     ),
     ("PodCrashLooping", "Workloads", "A container keeps crashing"),
     ("BridgeUnavailable", "Workloads", "A Matrix bridge is down"),
+    (
+        DELEGATE_RESTART_ALERT_NAME,
+        "Workloads",
+        "A delegated agent kept failing and Prism stopped restarting it",
+    ),
     (
         "PersistentVolumeLowSpace",
         "Storage",
@@ -1050,12 +1060,97 @@ impl PrismClient {
             .collect())
     }
 
+    /// Keeps one warning episode open for a delegated thread whose automatic
+    /// restarts exhausted the hourly cap (`failure`: `(title, profile, run_id, description)`),
+    /// until the thread recovers, completes, is stopped/settled, or disappears (`None`).
+    /// Raises or resolves the `DelegateRestartGaveUp` alert for one delegated
+    /// thread on `machine`. `failure` is `(title, profile, run_id, description, episode_at)`
+    /// when giving up, or `None` when the delegate has recovered. Using the
+    /// persisted `gave_up` row's timestamp as `episode_at` makes retries
+    /// idempotent without resurrecting an owner-dismissed or resolved episode.
+    pub async fn record_delegate_restart_gave_up(
+        &self,
+        machine: &str,
+        thread_id: &str,
+        failure: Option<(&str, &str, &str, &str, i64)>,
+        now: i64,
+    ) -> Result<(), PrismError> {
+        let labels = BTreeMap::from([
+            ("alertname".into(), DELEGATE_RESTART_ALERT_NAME.into()),
+            ("source".into(), PLACEMENT_ALERT_SOURCE.into()),
+            ("machine".into(), machine.into()),
+            ("thread_id".into(), thread_id.into()),
+            ("severity".into(), "warning".into()),
+        ]);
+        let starts_at_unix = failure.map(|(_, _, _, _, episode_at)| episode_at);
+        let annotations = failure.map(|(title, profile, run_id, description, _)| {
+            let label = if title.trim().is_empty() {
+                thread_id
+            } else {
+                title.trim()
+            };
+            let mut map = BTreeMap::from([
+                (
+                    "summary".into(),
+                    format!("Delegate stopped restarting: {label} ({profile})"),
+                ),
+                ("description".into(), description.into()),
+                ("profile".into(), profile.into()),
+            ]);
+            if !run_id.is_empty() {
+                map.insert("run_id".into(), run_id.into());
+            }
+            map
+        });
+        self.record_worker_episode_with_start(labels, annotations, starts_at_unix, now)
+            .await
+    }
+
+    /// Open `DelegateRestartGaveUp` episodes on `machine`, as `(thread_id, run_id)`.
+    pub(crate) async fn open_delegate_restart_alerts(
+        &self,
+        machine: &str,
+    ) -> Result<Vec<(String, String)>, PrismError> {
+        Ok(self
+            .alert_rows_where(
+                "WHERE name = ? AND machine = ?",
+                params![DELEGATE_RESTART_ALERT_NAME, machine],
+                false,
+            )
+            .await?
+            .into_iter()
+            .filter(|row| row.is_open())
+            .map(|row| row.alert())
+            .filter(|a| {
+                a.label("source") == PLACEMENT_ALERT_SOURCE
+                    && a.name() == DELEGATE_RESTART_ALERT_NAME
+            })
+            .map(|a| {
+                (
+                    a.label("thread_id").to_string(),
+                    a.annotation("run_id").to_string(),
+                )
+            })
+            .collect())
+    }
+
     /// Fires an episode the worker owns with these annotations, or ends the
     /// open one when there are none.
     async fn record_worker_episode(
         &self,
         labels: BTreeMap<String, String>,
         annotations: Option<BTreeMap<String, String>>,
+        now: i64,
+    ) -> Result<(), PrismError> {
+        self.record_worker_episode_with_start(labels, annotations, None, now)
+            .await
+    }
+
+    async fn record_worker_episode_with_start(
+        &self,
+        labels: BTreeMap<String, String>,
+        annotations: Option<BTreeMap<String, String>>,
+        starts_at_unix: Option<i64>,
         now: i64,
     ) -> Result<(), PrismError> {
         let fingerprint = label_fingerprint(&labels);
@@ -1068,11 +1163,16 @@ impl PrismClient {
                 None => Ok(()),
             };
         };
-        let starts_at = open.map(|row| row.episode.clone()).unwrap_or_else(|| {
-            DateTime::from_timestamp(now, 0)
+        let starts_at = match starts_at_unix {
+            Some(ts) => DateTime::from_timestamp(ts, 0)
                 .unwrap_or_default()
-                .to_rfc3339()
-        });
+                .to_rfc3339(),
+            None => open.map(|row| row.episode.clone()).unwrap_or_else(|| {
+                DateTime::from_timestamp(now, 0)
+                    .unwrap_or_default()
+                    .to_rfc3339()
+            }),
+        };
         let alert = AmAlert {
             status: "firing".into(),
             labels: Some(labels),

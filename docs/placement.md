@@ -271,7 +271,10 @@ is set (`worker/src/placement_log.rs`):
 - `ranking`: a host's ranking of a profile whenever its pick (`next`) or
   any entry's state changes, with every entry's state, reason, readings,
   running threads and prediction as JSON in `ranked`;
-- `move` and `compact`: each move or in-place compaction Prism asks for, once;
+- `move`, `compact`, and `restart`: each move, in-place compaction, or
+  delegate auto-restart Prism asks for, once;
+- `restart_gave_up`: when Prism stops retrying a failing delegate after its
+  hourly cap is exhausted;
 - `sync_failed`: a failed sync, at most every 10 minutes per host.
 
 Why did the default profile pick claude-1 at 08:36?
@@ -339,7 +342,12 @@ Request:
   picker. Android honors the cluster host's preference (or hides a model
   when all reporting hosts hide it). It does not change profile routing.
 - `threads`: every thread tagged `placement:<id>` that is not archived,
-  with its current selection; `running` while a run is in progress.
+  with its current selection; `running` while a run is in progress. For
+  app-owned delegated child threads (never provider-native subagents), T3
+  also sends optional restart-state fields: `delegate: true`, `status`,
+  `latestRunId`, `latestRunCompletedAt`, `stopRequested`, `waitingForOwner`,
+  `settled`, `snoozed`, `pendingBackgroundWork`, `lastErrorClass`,
+  `lastError`, and `usageLimitResetAt`. Older hosts omit them.
 
 Response:
 
@@ -347,6 +355,7 @@ Response:
 {
   "v": 1,
   "checkedAt": "2026-11-21T18:20:00Z",
+  "capabilities": {"delegateRestart": true},
   "policy": {"switchAtPercent": 95, "weeklySlackSessions": 3, "roleProfiles": {"review": "review"}},
   "profiles": [
     {
@@ -368,6 +377,11 @@ Response:
 }
 ```
 
+- `capabilities.delegateRestart`: `true` when this Prism worker manages
+  automatic delegate restarts. T3 only defers local usage-limit recovery for
+  delegates when Prism advertises this capability, preserving fallback behavior
+  across mixed-version rollouts.
+
 - `profiles` lists every profile in order, with `entries` as stored
   (reasoning already turned into `options`, using the `optionId` this host
   reported for that model, else the one another host reported), so T3 can
@@ -382,12 +396,17 @@ Response:
   rate are counted over every host's last report.
 - `moves`: threads of this host that should move now, as the fork's
   `placementMoveTarget` decides for each reported thread (running or not),
-  plus the in-place compactions above (`to` equal to `from`).
-  Prism lists a move until the host reports the thread on `to` or
-  acknowledges it; it never asks for a second move of the same thread
-  within 2 minutes. Each running thread a sync moves counts on its target
-  before the next thread's target is chosen, so evacuating an account
-  spreads its threads instead of filling the first runnable entry.
+  plus in-place compactions (`to` equal to `from`) and delegate restarts
+  (`kind: "restart"`, with `prompt` telling the resumed delegate to pick up
+  where it left off and `expectedRunId` naming the stopped run it replaces).
+  Prism lists an instruction until the host reports the thread on `to` (or
+  running / on a new `latestRunId` for restarts) or acknowledges it; it
+  never asks for a second move of the same thread within 2 minutes or a
+  concurrent restart. Stopped delegates never fall through to ordinary idle
+  moves. Each running thread a sync moves (and each delegate
+  it restarts) counts on its target before the next thread's target is
+  chosen, so evacuating an account or restarting several delegates spreads
+  them across runnable entries.
 
 - `actions.textGeneration`: the profile T3's text generation (thread
   titles, branch names, commit messages and other generated text) runs in,
@@ -455,6 +474,60 @@ the move as `continued` right away. An in-place compaction (`to` equal to
 limit before the interrupt lands, the thread stops its queue while that
 provider is limited; T3 then takes the queued compaction and continuation
 out of it and starts the continuation on the new account by itself.
+
+### Restarting delegates
+
+Delegated child threads that run on a placement profile are restarted by
+Prism when they stop without completing (`rocky-prism/src/restart.rs`). T3
+only reports the delegate's state on sync and executes the resulting
+`kind: "restart"` instruction; Prism makes every restart decision.
+
+- **When Prism restarts**: `delegate: true`, not running, not settled or
+  snoozed, not waiting for the owner (no pending question/approval/plan), no
+  pending background work, not user/parent stopped (`stopRequested: false`),
+  last run ended within 6 hours, and stopped for a retryable cause:
+  - `status: "failed"` with `usage_limit`, `transport_error`, or a transient
+    `provider_error` / `unknown` error;
+  - `status: "interrupted"` without user-stop markers, or `status: "cancelled"`
+    with an explicit host-restart/shutdown recovery reason (bare `cancelled`
+    with an empty or generic error is treated as a user/parent cancellation).
+- **When Prism does not restart**: completed or idle runs, explicit stops or
+  `task_cancel` (including bare `cancelled`), archived/deleted/settled parent
+  or child, waiting for owner input, `permission_error` or `validation_error`,
+  permanent auth/billing (402 / insufficient credits)/config/bad-request
+  errors, or stale stops older than 6 hours.
+- **Target selection**:
+  - For transient provider/transport errors or host restarts, Prism restarts
+    on the profile's current best runnable entry (`next`, which may be the
+    same entry if healthy).
+  - For `usage_limit`, Prism checks the hourly attempt cap first; if budget
+    remains, it waits in place if the spent window resets within 30 minutes
+    and no other entry is urgently draining weekly quota; otherwise it picks
+    another runnable entry (never bouncing back onto an un-reset limited
+    entry), or waits for capacity without consuming a restart attempt. Once
+    the reset time passes, the same entry is eligible again.
+- **Backoff, deduplication, and cap**: Prism backs off 1 min, 5 min, and
+  15 min across at most **3 automatic restarts per hour** per delegate,
+  tracked in the `instructions` table with `kind = 'restart'` and deterministic
+  instruction IDs keyed by `(machine, threadId, latestRunId, attempt)` plus
+  `expectedRunId`. An open restart is re-emitted only while the thread remains
+  eligible on the same source selection and runnable target, until T3
+  acknowledges it or reports the thread running / on a new `latestRunId`; a
+  failed run already acknowledged `continued` is never restarted twice, and T3
+  re-reads live thread state before dispatching.
+- **Giving up**: after 3 attempts in an hour fail to recover the delegate,
+  Prism records a terminal `kind = 'restart'`, `state = 'gave_up'` row with a
+  deterministic ID keyed by `(machine, threadId, latestRunId)` (never
+  restarting that same failed `latestRunId` again, even after the 1-hour
+  window passes), emits `restart_gave_up` once to ClickHouse (with bounded
+  in-process retry on transient HTTP failures), and raises a
+  `DelegateRestartGaveUp` warning alert
+  (`source: "prism-placement"`) keyed to the `gave_up` timestamp so retries
+  recover from transient alert-write failures without resurrecting an
+  owner-dismissed episode. Both the apps' Alerts view (and push notifications)
+  and `GET /v1/placement`'s `moves` list surface the failure. The alert
+  resolves automatically as soon as the delegate runs again, completes, is
+  stopped/settled, or disappears from the host's active threads.
 
 ## The phone's API
 

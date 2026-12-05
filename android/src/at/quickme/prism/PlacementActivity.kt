@@ -882,10 +882,21 @@ private fun MoveRow(move: PlacementMove) {
     val from = move.from.substringBefore('/')
     val to = move.to.substringBefore('/')
     val whenText = ago(move.at)
+    val headline = when {
+        move.kind == "restart" && move.state == "gave_up" -> "Gave up restarting · $from"
+        move.kind == "restart" && move.state == "asked" && from == to -> "Restarting on $to"
+        move.kind == "restart" && move.state == "asked" -> "Restarting $from → $to"
+        move.kind == "restart" && move.state == "failed" && from == to -> "Restart failed · $to"
+        move.kind == "restart" && move.state == "failed" -> "Restart failed · $from → $to"
+        move.kind == "restart" && move.state == "dropped" -> "Restart skipped · $from"
+        move.kind == "restart" && from == to -> "Restarted on $to"
+        move.kind == "restart" -> "Restarted $from → $to"
+        else -> "$from → $to"
+    }
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text(
-                "$from → $to",
+                headline,
                 style = MaterialTheme.typography.titleSmall,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

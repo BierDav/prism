@@ -932,16 +932,18 @@ data class PlacementActiveHours(
     val end: Int = 23,
 )
 
-/** A thread move Prism asked for. */
+/** A thread move or delegate restart Prism asked for. */
 @Serializable
 data class PlacementMove(
     val machine: String = "",
     val threadId: String = "",
+    /** `move` (default) or `restart`. */
+    val kind: String = "move",
     val from: String = "",
     val to: String = "",
     val reason: String = "",
     val at: Long = 0,
-    /** `asked`, `continued`, `failed` or `dropped`. */
+    /** `asked`, `continued`, `failed`, `dropped` or `gave_up`. */
     val state: String = "",
 )
 
