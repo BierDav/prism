@@ -79,3 +79,4 @@ wear-input = { module = "androidx.wear:wear-input", version = "1.2.0" }
 # server: android/home_sdk.py puts them into the local Maven repository.
 play-services-home = { module = "com.google.android.gms:play-services-home", version = "17.12.0" }
 play-services-home-types = { module = "com.google.android.gms:play-services-home-types", version = "17.12.0" }
+sentry-android = { module = "io.sentry:sentry-android", version = "8.67.0" }
