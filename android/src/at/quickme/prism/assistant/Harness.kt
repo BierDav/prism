@@ -71,10 +71,18 @@ data class Gateway(val url: String, val apiKey: String, val model: String, val h
 
 /**
  * What a tool did: [text] for the model, a [card] for the transcript (shown
- * as an A2UI surface), an [image] the model should see, and the surfaces
- * show_ui creates, changes or removes ([ui]).
+ * as an A2UI surface), an [image] the model should see, the surfaces show_ui
+ * or a tool confirmation creates, changes or removes ([ui]), and whether a
+ * `prism_run` batch must pause right after this step ([stopBatch], e.g. while
+ * awaiting owner confirmation).
  */
-data class ToolOutput(val text: String, val card: Card? = null, val image: AssistAttachment? = null, val ui: UiChange? = null)
+data class ToolOutput(
+    val text: String,
+    val card: Card? = null,
+    val image: AssistAttachment? = null,
+    val ui: UiChange? = null,
+    val stopBatch: Boolean = false,
+)
 
 /**
  * A tool of the assistant: its name, what it does (the model reads this),

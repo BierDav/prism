@@ -13,7 +13,10 @@ import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
 import at.quickme.prism.Settings
+import at.quickme.prism.assistant.core.HomeConsent
+import at.quickme.prism.assistant.core.HomeConsentDeniedException
 import at.quickme.prism.assistant.core.JevProtocol
+import at.quickme.prism.assistant.core.LocalActionResult
 import at.quickme.prism.assistant.core.LocalCapability
 import at.quickme.prism.assistant.core.Lookup
 import at.quickme.prism.assistant.core.Matrix
@@ -42,12 +45,7 @@ internal class LocalActionExecutor(
     private val from: () -> Context = { app },
     private val jev: JevClient = JevClient(app),
 ) {
-    sealed class ActionResult {
-        data class Done(val text: String, val disambiguation: Boolean = false) : ActionResult()
-        data class Fallback(val reason: String, val error: Boolean = false) : ActionResult()
-    }
-
-    suspend fun execute(capability: LocalCapability, utterance: String, record: (JevCall) -> Unit): ActionResult = when (capability) {
+    suspend fun execute(capability: LocalCapability, utterance: String, record: (JevCall) -> Unit): LocalActionResult = when (capability) {
         LocalCapability.CALL -> executeCall(utterance)
         LocalCapability.MESSAGE -> executeMessage(utterance)
         LocalCapability.SMARTHOME -> executeSmartHome(utterance, record)
@@ -59,43 +57,47 @@ internal class LocalActionExecutor(
     // -------------------------------------------------------------------------
     // Call (is_call > 0.7)
     // -------------------------------------------------------------------------
-    private suspend fun executeCall(utterance: String): ActionResult {
+    private suspend fun executeCall(utterance: String): LocalActionResult {
         val people = withContext(Dispatchers.IO) {
             PhoneIndex.people(app).ifEmpty { PhoneIndex.peopleNow(app) }
         }
         val matched = Lookup.people(utterance, people)
-        if (matched.isEmpty()) return ActionResult.Fallback("no_contact_matched")
+        if (matched.isEmpty()) return LocalActionResult.Fallback("no_contact_matched")
         if (matched.size > 1) {
             val names = matched.take(5).joinToString(", ") { it.name }
-            return ActionResult.Done("Several contacts match: $names. Who should I call?", disambiguation = true)
+            return LocalActionResult.Done("Several contacts match: $names. Who should I call?", disambiguation = true)
         }
         val person = matched.single()
         val contacts = Contacts(app)
         val (name, number) = try {
             withContext(Dispatchers.IO) { contacts.resolve(person.name) }
         } catch (e: ToolArgumentException) {
-            return ActionResult.Done(e.message ?: "Which number for ${person.name}?", disambiguation = true)
+            return LocalActionResult.Done(e.message ?: "Which number for ${person.name}?", disambiguation = true)
         }
         val guard = TurnGuard.turn(null)
         try {
             guard.allow(app, Tools.CALL, mapOf("to" to number))
         } catch (e: ToolArgumentException) {
-            return ActionResult.Done(e.message ?: "Confirm calling $name.", disambiguation = true)
+            return LocalActionResult.Done(e.message ?: "Confirm calling $name.", disambiguation = true)
         }
         Grants.require(app, Manifest.permission.CALL_PHONE)
         withContext(Dispatchers.Main) {
             app.launch(Intent(Intent.ACTION_CALL, Uri.fromParts("tel", number, null)))
         }
-        return ActionResult.Done("Calling $name ($number).")
+        return LocalActionResult.Done("Calling $name ($number).")
     }
 
     // -------------------------------------------------------------------------
     // Smart Home (is_smarthome > 0.7)
     // -------------------------------------------------------------------------
-    private suspend fun executeSmartHome(utterance: String, record: (JevCall) -> Unit): ActionResult {
-        val client = GoogleHome.ready(app, from())
+    private suspend fun executeSmartHome(utterance: String, record: (JevCall) -> Unit): LocalActionResult {
+        val client = try {
+            GoogleHome.ready(app, from())
+        } catch (e: HomeConsentDeniedException) {
+            return LocalActionResult.Denied(e.message ?: HomeConsent.DENIED_MESSAGE)
+        }
         val things = GoogleHome.things(client)
-        if (things.isEmpty()) return ActionResult.Fallback("no_smarthome_devices")
+        if (things.isEmpty()) return LocalActionResult.Fallback("no_smarthome_devices")
 
         val rooms = things.map { it.info.room }.filter { it.isNotEmpty() }.distinct()
         val localDevices = SmartHome.find(utterance, things.map { it.info })
@@ -117,7 +119,7 @@ internal class LocalActionExecutor(
             "off" -> GoogleHome.Change(on = false)
             "dim" -> GoogleHome.Change(on = true, brightness = 30)
             "brighten" -> GoogleHome.Change(on = true, brightness = 100)
-            else -> return ActionResult.Fallback("unsupported_home_action:$action")
+            else -> return LocalActionResult.Fallback("unsupported_home_action:$action")
         }
 
         fun ofKind(list: List<GoogleHome.Thing>, k: String?) =
@@ -138,7 +140,7 @@ internal class LocalActionExecutor(
             else -> emptyList()
         }.filter { it.online && GoogleHome.can(it, change) }
 
-        if (targetThings.isEmpty()) return ActionResult.Fallback("no_matching_smarthome_targets")
+        if (targetThings.isEmpty()) return LocalActionResult.Fallback("no_matching_smarthome_targets")
 
         coroutineScope {
             targetThings.map { t -> async { GoogleHome.apply(t, change) } }.awaitAll()
@@ -150,15 +152,15 @@ internal class LocalActionExecutor(
             "dim" -> "Dimmed"
             else -> "Brightened"
         }
-        return ActionResult.Done("$verb $names.")
+        return LocalActionResult.Done("$verb $names.")
     }
 
     // -------------------------------------------------------------------------
     // Weather (is_weather > 0.7)
     // -------------------------------------------------------------------------
-    private suspend fun executeWeather(utterance: String): ActionResult {
+    private suspend fun executeWeather(utterance: String): LocalActionResult {
         val day = JevProtocol.parseWeatherDay(utterance)
-        val loc = currentLocation(app) ?: return ActionResult.Fallback("no_location")
+        val loc = currentLocation(app) ?: return LocalActionResult.Fallback("no_location")
         val card = WeatherService.at(loc.latitude, loc.longitude, "Here")
         val text = when (day) {
             WeatherDay.NOW -> "${card.place}: ${Weather.deg(card.temperature)}, ${Weather.condition(card.code).lowercase()}."
@@ -175,13 +177,13 @@ internal class LocalActionExecutor(
                 "${card.place}: $upcoming."
             }
         }
-        return ActionResult.Done(text)
+        return LocalActionResult.Done(text)
     }
 
     // -------------------------------------------------------------------------
     // Open App (is_open_app > 0.7)
     // -------------------------------------------------------------------------
-    private suspend fun executeOpenApp(utterance: String): ActionResult {
+    private suspend fun executeOpenApp(utterance: String): LocalActionResult {
         val apps = withContext(Dispatchers.IO) {
             val pm = app.packageManager
             pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
@@ -194,21 +196,21 @@ internal class LocalActionExecutor(
             val l = label.lowercase()
             l.length >= 2 && (l in low || Lookup.words(l).let { lw -> lw.isNotEmpty() && lw.all { it in words } })
         }.maxByOrNull { it.first.length }
-            ?: return ActionResult.Fallback("no_app_matched")
+            ?: return LocalActionResult.Fallback("no_app_matched")
 
         val intent = app.packageManager.getLaunchIntentForPackage(pick.second)
-            ?: return ActionResult.Fallback("app_not_launchable")
+            ?: return LocalActionResult.Fallback("app_not_launchable")
         withContext(Dispatchers.Main) { app.launch(intent) }
-        return ActionResult.Done("Opened ${pick.first}.")
+        return LocalActionResult.Done("Opened ${pick.first}.")
     }
 
     // -------------------------------------------------------------------------
     // Device Setting (is_device_setting > 0.7)
     // -------------------------------------------------------------------------
-    private suspend fun executeDeviceSetting(utterance: String, record: (JevCall) -> Unit): ActionResult {
+    private suspend fun executeDeviceSetting(utterance: String, record: (JevCall) -> Unit): LocalActionResult {
         val details = jev.classifyDeviceSetting(utterance, record)
         val kind = details.choice("setting_kind")?.lowercase()
-            ?: return ActionResult.Fallback("unknown_setting_kind")
+            ?: return LocalActionResult.Fallback("unknown_setting_kind")
         val on = details.boolean("setting_on") ?: true
 
         return when (kind) {
@@ -218,9 +220,9 @@ internal class LocalActionExecutor(
                     val ch = cameras.getCameraCharacteristics(it)
                     ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
                         ch.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
-                } ?: return ActionResult.Fallback("no_flashlight")
+                } ?: return LocalActionResult.Fallback("no_flashlight")
                 cameras.setTorchMode(id, on)
-                ActionResult.Done("Flashlight ${if (on) "on" else "off"}.")
+                LocalActionResult.Done("Flashlight ${if (on) "on" else "off"}.")
             }
             "dnd" -> {
                 val nm = app.getSystemService(NotificationManager::class.java)
@@ -228,16 +230,16 @@ internal class LocalActionExecutor(
                     val r = withContext(Dispatchers.IO) {
                         Shell.run(10_000, "cmd", "notification", "set_dnd", if (on) "priority" else "off")
                     }
-                    if (r.ok()) return ActionResult.Done("Do Not Disturb is ${if (on) "on" else "off"}.")
+                    if (r.ok()) return LocalActionResult.Done("Do Not Disturb is ${if (on) "on" else "off"}.")
                 }
                 if (nm.isNotificationPolicyAccessGranted && android.os.Build.VERSION.SDK_INT < 35) {
                     nm.setInterruptionFilter(
                         if (on) NotificationManager.INTERRUPTION_FILTER_PRIORITY
                         else NotificationManager.INTERRUPTION_FILTER_ALL,
                     )
-                    ActionResult.Done("Do Not Disturb is ${if (on) "on" else "off"}.")
+                    LocalActionResult.Done("Do Not Disturb is ${if (on) "on" else "off"}.")
                 } else {
-                    ActionResult.Fallback("dnd_not_permitted")
+                    LocalActionResult.Fallback("dnd_not_permitted")
                 }
             }
             "volume_up", "volume_down", "mute", "unmute" -> {
@@ -255,9 +257,9 @@ internal class LocalActionExecutor(
                     "mute" -> "Muted."
                     else -> "Unmuted."
                 }
-                ActionResult.Done(label)
+                LocalActionResult.Done(label)
             }
-            else -> ActionResult.Fallback("unsupported_setting:$kind")
+            else -> LocalActionResult.Fallback("unsupported_setting:$kind")
         }
     }
 
@@ -268,22 +270,22 @@ internal class LocalActionExecutor(
     // 3. Make ONE fast, tool-less completion call returning [{"roomId": "!...", "body": "..."}]
     // 4. Send in parallel via MatrixClient.send(roomId, body)
     // -------------------------------------------------------------------------
-    private suspend fun executeMessage(utterance: String): ActionResult {
+    private suspend fun executeMessage(utterance: String): LocalActionResult {
         val apiKey = Settings.assistantApiKey(app)
-        if (apiKey.isBlank()) return ActionResult.Fallback("no_assistant_api_key")
+        if (apiKey.isBlank()) return LocalActionResult.Fallback("no_assistant_api_key")
         val matrix = PhoneIndex.matrixClient(app)
-        if (!matrix.configured) return ActionResult.Fallback("matrix_not_configured")
+        if (!matrix.configured) return LocalActionResult.Fallback("matrix_not_configured")
 
         val people = withContext(Dispatchers.IO) { PhoneIndex.people(app) }
         val rooms = withContext(Dispatchers.IO) { PhoneIndex.rooms(app).orEmpty() }
-        if (rooms.isEmpty()) return ActionResult.Fallback("no_cached_rooms")
+        if (rooms.isEmpty()) return LocalActionResult.Fallback("no_cached_rooms")
 
         val matchedPeople = Lookup.people(utterance, people)
         val personRooms = matchedPeople.mapNotNull { p -> Lookup.chats(p, rooms).firstOrNull() }
         val seenIds = personRooms.map { it.id }.toSet()
         val extraRooms = Lookup.rooms(utterance, rooms, skip = seenIds)
         val targetRooms = (personRooms + extraRooms).distinctBy { it.id }.take(5)
-        if (targetRooms.isEmpty()) return ActionResult.Fallback("no_message_recipient")
+        if (targetRooms.isEmpty()) return LocalActionResult.Fallback("no_message_recipient")
 
         val me = runCatching { matrix.me() }.getOrDefault("")
         val contexts: List<Pair<Matrix.Room, List<Matrix.Message>>> = coroutineScope {
@@ -328,10 +330,10 @@ internal class LocalActionExecutor(
             mapOf("Authorization" to "Bearer $apiKey"),
         )
         val content = extractCompletionContent(rawResp)
-            ?: return ActionResult.Fallback("empty_completion")
+            ?: return LocalActionResult.Fallback("empty_completion")
         val planned = JevProtocol.parsePlannedMessages(content)
             .filter { p -> targetRooms.any { it.id == p.roomId } }
-        if (planned.isEmpty()) return ActionResult.Fallback("no_planned_messages")
+        if (planned.isEmpty()) return LocalActionResult.Fallback("no_planned_messages")
 
         val roomNames = targetRooms.associate { it.id to it.name }
         coroutineScope {
@@ -340,7 +342,7 @@ internal class LocalActionExecutor(
         val summary = planned.joinToString("\n") { msg ->
             "Sent to ${roomNames[msg.roomId] ?: msg.roomId}: \"${msg.body}\""
         }
-        return ActionResult.Done(summary)
+        return LocalActionResult.Done(summary)
     }
 
     private fun extractCompletionContent(raw: String): String? = runCatching {
