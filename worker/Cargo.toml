@@ -53,7 +53,7 @@ testing = []
 
 [dev-dependencies]
 rocky-prism = { path = "../rocky-prism", features = ["test-support"] }
-rocky-core = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.30" }
+rocky-core = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.31" }
 axum = { version = "0.8", features = ["ws"] }
 http-body-util = "0.1"
 p256 = { version = "0.13", features = ["ecdsa"] }
