@@ -154,22 +154,35 @@ internal fun gatewayMatrixChecks() {
     // --- Rooms whose members can't be read ---
     check(!GatewayMatrix.roomFailure("The integrations gateway is rate limited right now.") && !GatewayMatrix.roomFailure("Rate limit exceeded"), "a rate limit is no room's fault")
     check(GatewayMatrix.roomFailure("M_FORBIDDEN: not in room"), "a refusal for the room is")
-    for (allFail in listOf(true, false)) {
+    // bad: the rooms whose member reads always fail; sweeps: how many reads.
+    for ((bad, sweeps) in listOf(setOf("all") to 2, setOf("!team:example.org") to 3, setOf("!team:example.org", "!old:example.org") to 8)) {
+        MatrixClient.MemberReads.reset()
         var stored: List<Matrix.Room>? = null
+        var asked = 0
         val flaky = MatrixClient(MatrixGateway { name, args ->
             when (name) {
                 GatewayMatrix.WHOAMI -> WHOAMI
                 GatewayMatrix.JOINED -> JOINED
                 GatewayMatrix.RECENT -> RECENT
-                GatewayMatrix.MEMBERS -> if (allFail || args["room_id"] == JsonPrimitive("!team:example.org")) throw IllegalStateException("M_FORBIDDEN: not in room") else MEMBERS_DM
+                GatewayMatrix.MEMBERS -> {
+                    asked++
+                    val id = (args["room_id"] as JsonPrimitive).content
+                    if ("all" in bad || id in bad) throw IllegalStateException("M_FORBIDDEN: not in room") else MEMBERS_DM
+                }
                 else -> throw IllegalStateException("no $name")
             }
         }, known = { stored }, read = { stored = it })
-        runBlocking { repeat(3) { flaky.rooms(fresh = true, members = true) } }
-        val team = stored.orEmpty().first { it.id == "!team:example.org" }
-        if (allFail) check(!team.membersRead, "no room is given up while the gateway reads none")
-        else check(team.membersRead && team.members.isEmpty() && !team.direct, "a room that fails three times among good reads counts as read, with nobody")
+        runBlocking { repeat(sweeps) { flaky.rooms(fresh = true, members = true) } }
+        check(asked > 0, "members were asked for ($bad)")
+        val rooms = stored.orEmpty()
+        if ("all" in bad) {
+            check(rooms.none { it.membersRead }, "no room is given up while the gateway reads none")
+        } else {
+            check(rooms.all { it.membersRead }, "every room read in the end, the failing ones too ($bad): ${rooms.filter { !it.membersRead }.map { it.id }}")
+            check(rooms.filter { it.id in bad }.all { it.members.isEmpty() && !it.direct }, "a room given up on is with nobody ($bad)")
+        }
     }
+    MatrixClient.MemberReads.reset()
 
     // --- Several contacts with a chat: a definite error ---
     val ambiguous = MatrixClient(gateway, known = { kept }, chatsOf = { q, _ -> throw ToolArgumentException("Several contacts with a Matrix chat match \"$q\"") })
