@@ -53,6 +53,7 @@ import at.quickme.prism.assistant.core.ContactEntry
 import at.quickme.prism.assistant.core.ContactsCard
 import at.quickme.prism.assistant.core.EventEntry
 import at.quickme.prism.assistant.core.EventsCard
+import at.quickme.prism.assistant.core.GatewayContacts
 import at.quickme.prism.assistant.core.GooglePeople
 import at.quickme.prism.assistant.core.HomeGuard
 import at.quickme.prism.assistant.core.HomeWrite
@@ -359,7 +360,7 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
                 if (target == null) {
                     val name = args.optString("name")?.trim()?.takeIf { it.isNotEmpty() }
                         ?: throw ToolArgumentException("give `contact` to change one, or `name` to add a new contact")
-                    val made = GoogleContacts.create(c, GooglePeople.newContact(name, phone, email, nick))
+                    val made = GoogleContacts.create(c, GatewayContacts.create(name, phone, email, nick))
                     PhoneIndex.peopleChanged(c, GooglePeople.person(made))
                     return ToolOutput("Added $name to Google Contacts [contact ${GooglePeople.id(made)}].")
                 }

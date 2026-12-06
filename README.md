@@ -15,7 +15,6 @@ workers behind them and the `prism` CLI machines report with.
 | `deploy/` | The Kubernetes manifests Argo CD deploys (`apps/prism.yaml` in selfhosted-platform); CI pins the image here |
 | `docs/prism-api.md` | The contract between the workers and the apps |
 | `docs/placement.md` | Placement profiles moved to T3: what Prism still passes through, and the tables left for the schema 15 cleanup |
-| `docs/quickme.md` | Signing in to Prism with QuickMe (auth.quickme.at): the session the leading worker keeps, Gmail and Microsoft mail over XOAUTH2 with tokens from QuickMe's Secret Vault, Matrix through MAS, FH OÖ Moodle |
 | `docs/gmessages-bridge.md` | The contract between the phone and the Google Messages bridge (the owner's fork of mautrix-gmessages): the SIMs, SMS/MMS metadata and Messages' health on the relay, and what Prism does when the bridge loses the phone |
 | `macos/` | **Prism for macOS**: a menu-bar popout with the server's alerts and agents, the hosts' performance and the subscriptions, the approval dialog, Touch ID and the Secure Enclave key; `install.sh` builds it |
 | `shared/` | The code both apps share: Kotlin Multiplatform, a Kotlin Toolchain module the Android app depends on, linked into the Mac app as `PrismShared.framework` (Kotlin/Native, built by Nix); `shared/README.md` |
@@ -228,8 +227,8 @@ the label. The icons are drawn
 from Material Symbols Rounded (Apache-2.0, notice in
 `android/assets/licenses/NOTICE.MaterialSymbols`), one static instance in
 `android/res/font/`. Asked to be told, alerted or rung when something
-happens ("ring my phone when Alexander's email arrives"), the assistant
-finds out what is meant (web search, the contacts and mail), writes a
+happens ("ring my phone when the ticket sale opens"), the assistant
+finds out what is meant (a web search, for instance), writes a
 subscription's script, tries it on the leader (`test_subscription`) and
 saves it with the phone's time zone (`create_subscription`;
 `assistant/SubscriptionTools.kt`). The answer panel above the card is Gemini's (its controls
@@ -471,15 +470,15 @@ The owner answers in the app or in T3, and follows up in T3.
 #### Subscriptions
 
 Ask the phone's assistant to keep watch ("notify me when Theo updates his
-t3skills repo", "I'm expecting an email from Alexander, ring my phone when
-it arrives"). It works out what you mean (it looks the repository up, or
-finds every Alexander in your contacts and mail and asks which one), writes
+t3skills repo", "ring my phone when the ticket sale opens"). It works out
+what you mean (it looks the repository or the shop up, and asks when it
+isn't sure), writes
 a small JavaScript script for it, tests it on the workers, and saves it as a
 subscription with a cron schedule and an urgency: `silent`, `normal`,
 `urgent`, or `ring` (the phone rings like an alarm, through Do Not Disturb,
 until you dismiss it). The leading worker runs each script on its schedule in
-a sandbox (QuickJS, with only `fetch` to the public internet, your mail
-accounts read-only, a `state` kept between runs, and `notify`), and the apps
+a sandbox (QuickJS, with only `fetch` to the public internet, a `state`
+kept between runs, and `notify`), and the apps
 notify you when it finds what you wait for. The Subscriptions tab on the Mac
 and the phone lists them with their last run, their errors and what they
 sent, and pauses, runs or deletes them. A script that fails three runs in a

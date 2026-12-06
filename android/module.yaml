@@ -92,12 +92,8 @@ dependencies:
   - $libs.wear.compose.material3
   - $libs.wear.compose.foundation
   - $libs.wear.input
-  # Email sending (SMTP & JMAP) for the assistant's mail tools.
-  - $libs.kotlinmailer.core
-  - $libs.kotlinmailer.smtp
-  - $libs.kotlinmailer.jmap
-  # Custom Tabs for the sign-ins (QuickMe.kt, MatrixAuth.kt): QuickMe,
-  # Matrix through MAS and FH OÖ Moodle, in the browser's own session.
+  # Custom Tabs for Matrix's sign-in through MAS (MatrixAuth.kt), in the
+  # browser's own session.
   - $libs.browser
   - $libs.matrix.sdk
   - $libs.rustls.platform.verifier

@@ -1,4 +1,4 @@
-// Matrix through MAS (auth.matrix.quickme.at, docs/quickme.md "Matrix"):
+// Matrix through MAS (auth.matrix.quickme.at):
 // Prism registers itself once (dynamic client registration, the client ID
 // kept), signs in with PKCE in a Custom Tab (MAS's upstream is QuickMe, so
 // the browser's QuickMe session signs it in), and keeps the tokens here,
@@ -278,7 +278,7 @@ internal object MatrixAuth {
         Log.w(TAG, "the session ended ($why)")
         save(c, null)
         Accounts.scope.launch { MatrixCrypto.forget(c.applicationContext, s.deviceId) }
-        Accounts.error = "Matrix's sign-in has ended. Sign in to QuickMe again on the Phone tab."
+        Accounts.error = "Matrix's sign-in has ended. Sign in to Matrix again on the Phone tab."
     }
 
     /** Under [lock]. MAS rotates the refresh token too. */
@@ -334,7 +334,7 @@ internal class MasMatrixToken(private val app: Context, private val deviceId: St
     override val available: Boolean get() = MatrixAuth.session(app)?.deviceId == deviceId
 
     override suspend fun current(): String =
-        MatrixAuth.activeSession(app, deviceId)?.accessToken ?: throw IllegalStateException("Matrix isn't signed in any more. Sign in to QuickMe on Prism's Phone tab.")
+        MatrixAuth.activeSession(app, deviceId)?.accessToken ?: throw IllegalStateException("Matrix isn't signed in any more. Sign in to Matrix on Prism's Phone tab.")
 
     override suspend fun refreshed(stale: String): String? = MatrixAuth.refreshed(app, deviceId, stale)
 }

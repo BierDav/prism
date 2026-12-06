@@ -1,8 +1,7 @@
-// The sign-ins of the accounts QuickMe connects (docs/quickme.md), as plain
-// logic: PKCE, the URLs the Custom Tab opens and the redirects that come
-// back, token answers, the XOAUTH2 string IMAP signs in with, MAS's dynamic
-// client registration and Moodle's mobile-app token. No Android here (the
-// tests run it on the JVM); QuickMe.kt and MatrixAuth.kt drive it.
+// Matrix's sign-in through MAS, as plain logic: PKCE, the URLs the Custom
+// Tab opens and the redirect that comes back, token answers and MAS's
+// dynamic client registration. No Android here (the tests run it on the
+// JVM); MatrixAuth.kt drives it.
 
 package at.quickme.prism.core
 
@@ -32,7 +31,7 @@ object Pkce {
     fun challenge(verifier: String): String =
         b64url(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII)))
 
-    /** An opaque value the redirect must carry back (state, nonce, Moodle's passport). */
+    /** An opaque value the redirect must carry back (state, nonce). */
     fun state(): String = randomToken(24)
 
     internal fun randomToken(bytes: Int): String = ByteArray(bytes).also(random::nextBytes).let(::b64url)
@@ -152,60 +151,17 @@ object OAuth {
 
 /** Which sign-in a redirect into the app belongs to. */
 enum class Redirect {
-    QUICKME, MATRIX, MOODLE;
+    MATRIX;
 
     companion object {
         fun of(uri: String): Redirect? = when {
-            uri.startsWith(QuickMeOidc.REDIRECT_URI) -> QUICKME
             uri.startsWith(MasOidc.REDIRECT_URI) -> MATRIX
-            uri.startsWith(MoodleLogin.SCHEME + "://") -> MOODLE
             else -> null
         }
     }
 }
 
-/** QuickMe (Logto at auth.quickme.at): Prism's native client and the Account API. */
-object QuickMeOidc {
-    const val ISSUER = "https://auth.quickme.at"
-    const val AUTHORIZE = "$ISSUER/oidc/auth"
-    const val TOKEN = "$ISSUER/oidc/token"
-    const val CLIENT_ID = "quickmeprism"
-    const val REDIRECT_URI = "at.quickme.prism://quickme/callback"
-    const val SCOPE = "openid profile email offline_access identities"
-
-    /** Where the owner links Gmail and Microsoft (Logto's Account Center). */
-    const val ACCOUNT_SECURITY = "$ISSUER/account/security"
-
-    fun authorizeUrl(state: String, verifier: String): String =
-        OAuth.authorizeUrl(AUTHORIZE, CLIENT_ID, REDIRECT_URI, SCOPE, state, verifier, listOf("prompt" to "consent"))
-
-    fun codeExchange(code: String, verifier: String): String = OAuth.codeExchange(CLIENT_ID, REDIRECT_URI, code, verifier)
-
-    /** The current provider token of the linked account [target] (`gmail`, `microsoft`). */
-    fun identityTokenUrl(target: String): String =
-        "$ISSUER/api/my-account/identities/" + URLEncoder.encode(target, Charsets.UTF_8) + "/access-token"
-
-    /** The Account API's answer: the provider's access token and its lifetime in seconds. */
-    fun identityToken(body: String): Pair<String, Long> {
-        val o = runCatching { OAuth.parse(body) }.getOrNull() ?: throw OAuth.Failure("QuickMe didn't answer with JSON")
-        val token = with(OAuth) { o.string("access_token") }
-        if (token.isEmpty()) throw OAuth.Failure("QuickMe gave no access token")
-        val expires = (o["expires_in"] as? JsonPrimitive)?.let { it.longOrNull ?: it.contentOrNull?.toLongOrNull() } ?: 0L
-        return token to expires
-    }
-}
-
-/** SASL XOAUTH2 (Google's and Microsoft's IMAP and SMTP). */
-object Xoauth2 {
-    /** `user=<user>^Aauth=Bearer <token>^A^A`. */
-    fun raw(user: String, token: String): String = "user=$user\u0001auth=Bearer $token\u0001\u0001"
-
-    /** The initial response, base64, for `AUTHENTICATE XOAUTH2 <it>`. */
-    fun initialResponse(user: String, token: String): String =
-        Base64.getEncoder().encodeToString(raw(user, token).toByteArray(Charsets.UTF_8))
-}
-
-/** Matrix through MAS (auth.matrix.quickme.at): dynamic registration and the scopes (docs/quickme.md, "Matrix"). */
+/** Matrix through MAS (auth.matrix.quickme.at): dynamic registration and the scopes. */
 object MasOidc {
     const val HOMESERVER = "https://matrix.quickme.at"
     const val ISSUER = "https://auth.matrix.quickme.at/"
@@ -259,44 +215,4 @@ object MasOidc {
 
     fun scope(deviceId: String): String =
         "openid urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:$deviceId"
-}
-
-/** FH OÖ Moodle's mobile-app sign-in (docs/quickme.md, "Moodle"). */
-object MoodleLogin {
-    const val SITE = "https://elearning.fh-ooe.at"
-    const val SCHEME = "moodlemobile"
-
-    fun launchUrl(site: String, passport: String): String = OAuth.url(
-        site.trimEnd('/') + "/admin/tool/mobile/launch.php",
-        listOf("service" to "moodle_mobile_app", "passport" to passport, "urlscheme" to SCHEME),
-    )
-
-    /** What Moodle's redirect carries. */
-    data class Token(val signature: String, val token: String, val privateToken: String)
-
-    /**
-     * `moodlemobile://token=<base64("signature:::token[:::private token]")>`
-     * (host-less: the base64 may hold `/`, so the raw string is read, not a
-     * parsed URI's parts); null when it isn't one.
-     */
-    fun parse(uri: String): Token? {
-        val rest = uri.trim().removePrefix("$SCHEME://").removePrefix("$SCHEME:").trimStart('/')
-        if (!rest.startsWith("token=")) return null
-        val encoded = rest.removePrefix("token=").substringBefore('&').substringBefore('#').trim()
-        val decoded = runCatching {
-            String(Base64.getMimeDecoder().decode(URLDecoder.decode(encoded, Charsets.UTF_8).replace(' ', '+')), Charsets.UTF_8)
-        }.getOrNull() ?: return null
-        val parts = decoded.split(":::")
-        if (parts.size < 2 || parts[0].isBlank() || parts[1].isBlank()) return null
-        return Token(parts[0].trim(), parts[1].trim(), parts.getOrNull(2)?.trim().orEmpty())
-    }
-
-    /** Whether the token is the answer to our [passport] on [site]: md5(site URL + passport). */
-    fun verify(token: Token, site: String, passport: String): Boolean {
-        val expected = md5(site.trimEnd('/') + passport)
-        return MessageDigest.isEqual(expected.toByteArray(), token.signature.lowercase().toByteArray())
-    }
-
-    fun md5(s: String): String =
-        MessageDigest.getInstance("MD5").digest(s.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 }

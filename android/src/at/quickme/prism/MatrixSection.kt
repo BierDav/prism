@@ -1,7 +1,5 @@
-// The Phone tab's QuickMe section (QuickMe.kt): who is signed in to Prism's
-// account and what it links (Gmail, Microsoft mail, and Matrix through MAS),
-// Sign in / Sign out, official Matrix device pairing for E2EE keys, and
-// FH OÖ Moodle.
+// The Phone tab's Matrix section (Accounts.kt, MatrixAuth): Matrix's
+// sign-in through MAS and the device pairing for end-to-end encryption keys.
 
 package at.quickme.prism
 
@@ -17,13 +15,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.List
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.Text
@@ -45,127 +41,35 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import at.quickme.prism.assistant.MatrixCrypto
-import at.quickme.prism.core.MoodleLogin
-import at.quickme.prism.core.QuickMeOidc
 import at.quickme.prism.ui.Health
 import at.quickme.prism.ui.Panel
 import at.quickme.prism.ui.SectionHeader
 import at.quickme.prism.ui.StatusRow
-import kotlinx.coroutines.flow.conflate
-
-/**
- * Right after QuickMe's sign-in, Matrix's: MAS signs in with the browser's
- * QuickMe session, so one sign-in connects both. On the Phone tab, which the
- * redirect opens, whether or not the section is scrolled into view.
- */
-@Composable
-internal fun QuickMeChain() {
-    val context = LocalContext.current
-    if (QuickMe.chainMatrix && Accounts.busy == null) {
-        LaunchedEffect(Unit) {
-            QuickMe.chainMatrix = false
-            MatrixAuth.signIn(context)
-        }
-    }
-}
 
 @Composable
-internal fun QuickMeSection() {
+internal fun MatrixSection() {
     val context = LocalContext.current
     val app = context.applicationContext
-    LaunchedEffect(app) {
-        MatrixAuth.session(app)
-        QuickMe.refresh(app)
-        PrismApi.changes(listOf("settings")).conflate().collect { QuickMe.refresh(app) }
-    }
-    val status = QuickMe.status
+    LaunchedEffect(app) { MatrixAuth.session(app) }
     val matrix = MatrixAuth.current
-    val moodle = MoodleSignIn.sites.firstOrNull { it.url.trimEnd('/') == MoodleLogin.SITE }
     val busy = Accounts.busy
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        SectionHeader("QuickMe", Modifier.padding(start = 4.dp, top = 8.dp))
+        SectionHeader("Matrix", Modifier.padding(start = 4.dp, top = 8.dp))
         Panel {
-            val signedIn = status?.signedIn == true
             StatusRow(
                 Icons.Rounded.AccountCircle,
-                "QuickMe",
-                when {
-                    status == null -> QuickMe.loadError ?: "Loading…"
-                    status.error.isNotEmpty() -> "Signed out: ${status.error}"
-                    signedIn -> listOf(status.name, status.email.ifEmpty { status.username }).filter { it.isNotEmpty() }.distinct().joinToString(" · ")
-                    else -> "Not signed in. One sign-in connects Gmail, Microsoft mail and Matrix."
-                },
-                when {
-                    status?.error?.isNotEmpty() == true -> Health.Bad
-                    signedIn -> Health.Good
-                    else -> Health.Off
-                },
+                "Matrix",
+                matrix?.let { m -> m.userId.ifEmpty { "Signed in" } } ?: "Not signed in: the assistant's chats and messages",
+                if (matrix != null) Health.Good else Health.Off,
             ) {
-                if (signedIn) {
-                    TextButton(onClick = { QuickMe.signOut(context) }, enabled = busy == null, shapes = ButtonDefaults.shapes()) {
-                        Text("Sign out")
-                    }
-                } else {
-                    FilledTonalButton(onClick = { QuickMe.signIn(context) }, enabled = busy == null, shapes = ButtonDefaults.shapes()) {
+                if (matrix == null) {
+                    FilledTonalButton(onClick = { MatrixAuth.signIn(context) }, enabled = busy == null, shapes = ButtonDefaults.shapes()) {
                         Text("Sign in")
                     }
                 }
             }
-            if (signedIn) {
-                val linkedParts = buildList {
-                    status.identities.forEach { i ->
-                        add(QuickMe.targetName(i.target) + (i.email.ifEmpty { i.name }.takeIf { it.isNotEmpty() }?.let { " ($it)" } ?: ""))
-                    }
-                    if (matrix != null) {
-                        add("Matrix" + (matrix.userId.takeIf { it.isNotEmpty() }?.let { " ($it)" } ?: ""))
-                    }
-                }
-                Text(
-                    if (linkedParts.isEmpty()) "No accounts linked yet." else "Linked: ${linkedParts.joinToString(", ")}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 60.dp),
-                )
-                TextButton(
-                    onClick = { openAuthTab(context, QuickMeOidc.ACCOUNT_SECURITY) },
-                    shapes = ButtonDefaults.shapes(),
-                    modifier = Modifier.padding(start = 48.dp),
-                ) {
-                    Text("Link Gmail or Microsoft…")
-                }
-                if (matrix == null) {
-                    TextButton(
-                        onClick = { MatrixAuth.signIn(context) },
-                        enabled = busy == null,
-                        shapes = ButtonDefaults.shapes(),
-                        modifier = Modifier.padding(start = 48.dp),
-                    ) {
-                        Text("Finish Matrix sign-in…")
-                    }
-                } else {
-                    MatrixPairingControl(app, matrix.deviceId, busy == null)
-                }
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            StatusRow(
-                Icons.AutoMirrored.Rounded.List,
-                "FH OÖ Moodle",
-                moodle?.let { m -> listOf(m.fullName, m.siteName).filter { it.isNotEmpty() }.joinToString(" · ").ifEmpty { "Connected" } }
-                    ?: "Not connected: deadlines, courses and grades for the assistant",
-                if (moodle != null) Health.Good else Health.Off,
-            ) {
-                if (moodle != null) {
-                    TextButton(onClick = { MoodleSignIn.disconnect(context, moodle.url) }, enabled = busy == null, shapes = ButtonDefaults.shapes()) {
-                        Text("Disconnect")
-                    }
-                } else {
-                    FilledTonalButton(onClick = { MoodleSignIn.start(context) }, enabled = busy == null, shapes = ButtonDefaults.shapes()) {
-                        Text("Connect")
-                    }
-                }
-            }
+            if (matrix != null) MatrixPairingControl(app, matrix.deviceId, busy == null)
 
             busy?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

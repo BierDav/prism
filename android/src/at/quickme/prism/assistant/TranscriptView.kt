@@ -54,6 +54,7 @@ import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DateRange
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Notifications
@@ -596,8 +597,8 @@ private fun toolIcon(tool: String): ImageVector = when (tool) {
     Tools.WEATHER -> Icons.Rounded.LocationOn
     Tools.CALL, Tools.CALL_HISTORY -> Icons.Rounded.Call
     Tools.FIND_CONTACTS, Tools.CONTACT_SAVE -> Icons.Rounded.Person
-    Tools.SEND_SMS, Tools.READ_SMS, Tools.MATRIX_ROOMS, Tools.MATRIX_READ, Tools.MATRIX_SEND, Tools.MATRIX_EDIT,
-    Tools.MAIL_ACCOUNTS, Tools.MAIL_LIST, Tools.MAIL_READ, Tools.MAIL_SEND -> Icons.Rounded.Email
+    Tools.SEND_SMS, Tools.READ_SMS, Tools.MATRIX_ROOMS, Tools.MATRIX_READ, Tools.MATRIX_SEND, Tools.MATRIX_EDIT -> Icons.Rounded.Email
+    Tools.INTEGRATION_TOOLS, Tools.INTEGRATION_CALL -> Icons.Rounded.AccountCircle
     Tools.ALARM -> Icons.Rounded.Notifications
     Tools.TIMER -> PrismIcons.Clock
     Tools.CALENDAR -> Icons.Rounded.DateRange

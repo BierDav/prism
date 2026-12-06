@@ -161,7 +161,6 @@ fun PhoneTab(padding: PaddingValues) {
     }
     var excludedApps by remember { mutableStateOf(ScreenPrivacy.excludedPackages(context)) }
     var editingExcludedApps by remember { mutableStateOf(false) }
-    QuickMeChain()
     PhoneContent(
         padding, s, version,
         deviceKey = key,
@@ -172,14 +171,9 @@ fun PhoneTab(padding: PaddingValues) {
         onHotspot = { context.startActivity(HotspotActivity.intent(context)) },
         onCheckUpdates = { Updater.checkSoon(context) },
         onShell = { Shell.openSetup(context) },
-        quickMe = {
+        matrix = {
             if (PrismApi.enrolled(context)) {
-                QuickMeSection()
-            }
-        },
-        mailSettings = {
-            if (PrismApi.enrolled(context)) {
-                MailSettingsSection()
+                MatrixSection()
             }
         },
         onRelease = {
@@ -212,8 +206,7 @@ internal fun PhoneContent(
     onNetbird: () -> Unit,
     onCheckUpdates: () -> Unit,
     onRelease: () -> Unit,
-    quickMe: @Composable () -> Unit = {},
-    mailSettings: @Composable () -> Unit = {},
+    matrix: @Composable () -> Unit = {},
     onShell: () -> Unit = {},
     onHotspot: () -> Unit = {},
     excludedAppsCount: Int = ScreenExclusions.DEFAULT_PACKAGES.size,
@@ -259,8 +252,7 @@ internal fun PhoneContent(
                 }
             }
         }
-        item { quickMe() }
-        item { mailSettings() }
+        item { matrix() }
         item { SectionHeader("Device", Modifier.padding(start = 4.dp, top = 8.dp)) }
         item {
             Panel {

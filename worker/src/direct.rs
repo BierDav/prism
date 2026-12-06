@@ -68,8 +68,6 @@ pub fn device_config(cfg: &Config) -> String {
         m.t3_token.clear();
     }
     c.alertmanager_url.clear();
-    c.quickme_refresher.clear();
-    c.quickme_url.clear();
     c.secret_files.clear();
     c.proxy_integrations.clear();
     c.fork_kit_forks.clear();

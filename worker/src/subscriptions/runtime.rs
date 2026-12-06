@@ -1,6 +1,6 @@
 //! One run of a subscription's script in QuickJS (docs/prism-api.md, "The
 //! script"): plain JavaScript with `state`, `first`, `now`, `fetch`,
-//! `mail.search`, `notify` and `log`, all synchronous. The script gets
+//! `notify` and `log`, all synchronous. The script gets
 //! nothing else: no modules, files, processes or timers. A run has a
 //! deadline (the interrupt handler stops the script, the host calls wait at
 //! most until it), a memory limit and a stack limit.
@@ -23,8 +23,6 @@ const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 const STACK_LIMIT: usize = 1024 * 1024;
 /// The most `fetch` calls one run may make.
 pub const MAX_FETCHES: usize = 20;
-/// The most `mail.search` calls one run may make.
-const MAX_MAIL_SEARCHES: usize = 10;
 /// The most notifications one run may send.
 pub const MAX_NOTIFICATIONS: usize = 5;
 /// The log lines a run keeps (the last ones), and how long each may be.
@@ -35,7 +33,6 @@ const MAX_LOG_LINE_CHARS: usize = 500;
 /// blocking thread) and must give up by `deadline`.
 pub trait Host: Send + Sync {
     fn fetch(&self, request: FetchRequest, deadline: Instant) -> Result<FetchResponse, String>;
-    fn mail_search(&self, query: MailQuery, deadline: Instant) -> Result<Vec<MailItem>, String>;
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -55,40 +52,6 @@ pub struct FetchResponse {
     pub url: String,
     pub headers: std::collections::BTreeMap<String, String>,
     pub text: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct MailQuery {
-    #[serde(default)]
-    pub from: Option<String>,
-    #[serde(default)]
-    pub to: Option<String>,
-    #[serde(default)]
-    pub subject: Option<String>,
-    #[serde(default)]
-    pub text: Option<String>,
-    /// Seconds since 1970.
-    #[serde(default)]
-    pub since: Option<f64>,
-    #[serde(default)]
-    pub unseen: Option<bool>,
-    #[serde(default)]
-    pub account: Option<String>,
-    #[serde(default)]
-    pub limit: Option<f64>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct MailItem {
-    /// The Message-ID, or the account and the server's id when it has none.
-    pub id: String,
-    pub account: String,
-    pub from: String,
-    pub to: String,
-    pub subject: String,
-    /// ISO 8601, UTC.
-    pub date: String,
-    pub unseen: bool,
 }
 
 /// A notification the script sent.
@@ -134,8 +97,8 @@ impl RunOutput {
 const PRELUDE: &str = r#"
 (() => {
   const g = globalThis;
-  const F = g.__fetch, M = g.__mail, N = g.__notify, L = g.__log;
-  for (const k of ["__fetch", "__mail", "__notify", "__log"]) delete g[k];
+  const F = g.__fetch, N = g.__notify, L = g.__log;
+  for (const k of ["__fetch", "__notify", "__log"]) delete g[k];
   const call = (fn, arg) => {
     const r = JSON.parse(fn(JSON.stringify(arg)));
     if (r.error) throw new Error(r.error);
@@ -162,22 +125,6 @@ const PRELUDE: &str = r#"
       status: r.status, ok: r.status >= 200 && r.status < 300, url: r.url, headers: r.headers, text: r.text,
       json() { return JSON.parse(r.text); },
     };
-  };
-  const seconds = (v) => {
-    if (v === undefined || v === null) return null;
-    if (v instanceof Date) return Math.floor(v.getTime() / 1000);
-    if (typeof v === "number") return v;
-    const t = Date.parse(String(v));
-    if (isNaN(t)) throw new Error("mail.search: since is not a date: " + v);
-    return Math.floor(t / 1000);
-  };
-  g.mail = {
-    search(q) {
-      q = Object.assign({}, q || {});
-      q.since = seconds(q.since);
-      for (const k of ["from", "to", "subject", "text", "account"]) if (q[k] != null) q[k] = String(q[k]);
-      return call(M, q);
-    },
   };
   g.notify = (n, body) => {
     if (typeof n === "string") n = { title: n, body };
@@ -256,7 +203,6 @@ pub fn run(input: &RunInput<'_>, host: Arc<dyn Host>) -> RunOutput {
     let logs: Rc<RefCell<Vec<String>>> = Rc::default();
     let notices: Rc<RefCell<Vec<Notice>>> = Rc::default();
     let fetches = Rc::new(RefCell::new(0usize));
-    let searches = Rc::new(RefCell::new(0usize));
 
     let result: Result<String, String> = ctx.with(|ctx| {
         let setup = || -> rquickjs::Result<()> {
@@ -274,26 +220,6 @@ pub fn run(input: &RunInput<'_>, host: Arc<dyn Host>) -> RunOutput {
                             serde_json::from_str(&req).map_err(|e| format!("fetch: {e}"))?;
                         let resp = h.fetch(req, deadline).map_err(|e| format!("fetch: {e}"))?;
                         serde_json::to_value(resp).map_err(|e| e.to_string())
-                    })())
-                })?,
-            )?;
-            let (h, n) = (Arc::clone(&host), Rc::clone(&searches));
-            g.set(
-                "__mail",
-                Function::new(ctx.clone(), move |q: String| -> String {
-                    answer((|| {
-                        *n.borrow_mut() += 1;
-                        if *n.borrow() > MAX_MAIL_SEARCHES {
-                            return Err(format!(
-                                "mail.search: at most {MAX_MAIL_SEARCHES} calls a run"
-                            ));
-                        }
-                        let q: MailQuery =
-                            serde_json::from_str(&q).map_err(|e| format!("mail.search: {e}"))?;
-                        let items = h
-                            .mail_search(q, deadline)
-                            .map_err(|e| format!("mail.search: {e}"))?;
-                        serde_json::to_value(items).map_err(|e| e.to_string())
                     })())
                 })?,
             )?;
@@ -437,14 +363,6 @@ mod tests {
                 text: json!([{"sha": "abc", "method": req.method, "body": req.body}]).to_string(),
             })
         }
-        fn mail_search(&self, q: MailQuery, _: Instant) -> Result<Vec<MailItem>, String> {
-            Ok(vec![MailItem {
-                id: "<1@x>".into(),
-                from: q.from.unwrap_or_default(),
-                subject: "Hi".into(),
-                ..Default::default()
-            }])
-        }
     }
 
     fn go(script: &str, state: &str, first: bool) -> RunOutput {
@@ -487,18 +405,18 @@ mod tests {
     }
 
     #[test]
-    fn mail_search_and_early_return() {
+    fn early_return() {
         let out = go(
-            r#"const m = mail.search({ from: "alexander@example.com", since: new Date(0), unseen: true });
-               if (m.length === 0) return;
-               notify("Mail from Alexander", m[0].subject);
-               state = { seen: [m[0].id] };"#,
+            r#"const r = fetch("https://api.github.com/repos/t3dotgg/t3skills/commits").json();
+               if (r.length === 0) return;
+               notify("New commit", r[0].sha);
+               state = { seen: [r[0].sha] };"#,
             "{}",
             false,
         );
         assert!(out.ok, "{}", out.error);
-        assert_eq!(out.notifications[0].title, "Mail from Alexander");
-        assert_eq!(out.state_json, r#"{"seen":["<1@x>"]}"#);
+        assert_eq!(out.notifications[0].body, "abc");
+        assert_eq!(out.state_json, r#"{"seen":["abc"]}"#);
     }
 
     #[test]
@@ -532,14 +450,14 @@ mod tests {
     #[test]
     fn the_sandbox_has_no_way_out() {
         let out = go(
-            "log(typeof require, typeof process, typeof std, typeof os, typeof setTimeout, typeof __fetch)",
+            "log(typeof require, typeof process, typeof std, typeof os, typeof setTimeout, typeof __fetch, typeof mail)",
             "{}",
             false,
         );
         assert!(out.ok, "{}", out.error);
         assert_eq!(
             out.logs,
-            vec!["undefined undefined undefined undefined undefined undefined"]
+            vec!["undefined undefined undefined undefined undefined undefined undefined"]
         );
     }
 }

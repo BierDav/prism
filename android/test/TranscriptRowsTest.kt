@@ -68,8 +68,8 @@ fun transcriptRowsChecks() {
 
     // Times and summaries.
     check(TranscriptRows.duration(4_200) == "4s" && TranscriptRows.duration(72_000) == "1m 12s" && TranscriptRows.duration(300) == "<1s", "durations")
-    val many = listOf(Tools.MAIL_SEND, Tools.MATRIX_SEND, Tools.WEATHER, Tools.CALENDAR, Tools.ALARM).map { TranscriptRows.Line(it, it, it, false) }
-    check(TranscriptRows.summary(many) == "Mail, Matrix, Weather +2", "at most three nouns, then a count")
+    val many = listOf(Tools.WEB_SEARCH, Tools.MATRIX_SEND, Tools.WEATHER, Tools.CALENDAR, Tools.ALARM).map { TranscriptRows.Line(it, it, it, false) }
+    check(TranscriptRows.summary(many) == "Web, Matrix, Weather +2", "at most three nouns, then a count")
     val timed = Transcript(listOf(Entry.User("e0", "x", at = 1_000), Entry.Step("s", Tools.ALARM, "Setting an alarm", running = false), Entry.Answer("e1", "Set.", at = 5_500)))
     check((TranscriptRows.of(timed.entries, false)[1] as TranscriptRows.Work).ms == 4_500L, "a fold's time runs from the request to the answer")
     val shownFirst = Transcript(timed.entries.take(2) + Entry.Ui("u", Tools.SHOW_UI, card.surface) + timed.entries.last())

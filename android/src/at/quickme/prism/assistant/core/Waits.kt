@@ -1,5 +1,5 @@
-// What the assistant waits for (wait_for): an email that arrives, or a T3
-// agent that finishes or asks something. A wait belongs to the conversation
+// What the assistant waits for (wait_for): a T3 agent that finishes or asks
+// something. A wait belongs to the conversation
 // that set it and carries what the owner asked to happen then; when it is
 // met, Waiter (assistant/Waiter.kt) continues that conversation in the
 // background with the note built here. This is the platform-free part:
@@ -23,18 +23,6 @@ data class Wait(
     val createdAt: Long,
     /** Unix ms; past it the wait ends unmet. */
     val expiresAt: Long,
-    // --- EMAIL ---
-    /** The mail account's ID (MailAccount.id) and how it is shown. */
-    val account: String = "",
-    val accountName: String = "",
-    /** Sender and subject must contain these (IMAP SEARCH: case-insensitive substrings); empty: any. */
-    val from: String = "",
-    val subject: String = "",
-    /** INBOX's UIDNEXT when the wait began: only mail from here on meets it. */
-    val uidNext: Long = 0,
-    /** INBOX's UIDVALIDITY then; when it changes, UIDs start over and [uidNext] no longer says anything. */
-    val uidValidity: Long = 0,
-    // --- T3 ---
     /** The agent (its T3 thread ID). */
     val agentId: String = "",
     val agentTitle: String = "",
@@ -42,7 +30,6 @@ data class Wait(
     val until: String = EITHER,
 ) {
     companion object {
-        const val EMAIL = "email"
         const val T3 = "t3_agent"
         const val DONE = "done"
         const val QUESTION = "question"
@@ -80,9 +67,6 @@ object Waits {
         else -> status != "running" && status.isNotEmpty()
     }
 
-    /** UIDs of a `UID SEARCH UID n:*` that are new: `n:*` matches the last message even when it is older than n. */
-    fun newUids(found: List<Long>, uidNext: Long): List<Long> = found.filter { it >= uidNext }.sorted()
-
     /** The waits list for the model, one a line. */
     fun describe(w: Wait, now: Long): String = buildString {
         append(w.id).append(": ")
@@ -93,20 +77,12 @@ object Waits {
     }
 
     /** What is awaited, in words. */
-    fun what(w: Wait): String = when (w.kind) {
-        Wait.EMAIL -> buildString {
-            append("an email")
-            if (w.from.isNotEmpty()) append(" from \"").append(w.from).append('"')
-            if (w.subject.isNotEmpty()) append(" about \"").append(w.subject).append('"')
-            if (w.accountName.isNotEmpty()) append(" in ").append(w.accountName)
-        }
-        else -> {
-            val name = w.agentTitle.ifEmpty { w.agentId }
-            when (w.until) {
-                Wait.QUESTION -> "the T3 agent \"$name\" asking something"
-                Wait.DONE -> "the T3 agent \"$name\" finishing"
-                else -> "the T3 agent \"$name\" finishing or asking something"
-            }
+    fun what(w: Wait): String {
+        val name = w.agentTitle.ifEmpty { w.agentId }
+        return when (w.until) {
+            Wait.QUESTION -> "the T3 agent \"$name\" asking something"
+            Wait.DONE -> "the T3 agent \"$name\" finishing"
+            else -> "the T3 agent \"$name\" finishing or asking something"
         }
     }
 
@@ -115,7 +91,7 @@ object Waits {
 
     /**
      * The message that continues the conversation when [w] is met: what
-     * happened ([event], untrusted: an email's text or an agent's message)
+     * happened ([event], untrusted: an agent's message)
      * framed as data, and what the owner asked for then.
      */
     fun prompt(w: Wait, event: String): String = buildString {

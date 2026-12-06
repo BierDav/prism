@@ -1,10 +1,13 @@
 // The owner's Google Contacts as the assistant reads and changes them
-// (assistant/core/GooglePeople.kt): People API pages into Lookup's people,
-// the file kept between reads, and the bodies of a new contact and a change.
+// (assistant/core/GooglePeople.kt, GatewayContacts.kt): the gateway's
+// Google server's answers into Lookup's people, the file kept between reads,
+// and the arguments of a new contact and a change.
 //
 //   ./kotlin test -m android (AppTest.kt)
 
+import at.quickme.prism.assistant.core.GatewayContacts
 import at.quickme.prism.assistant.core.GooglePeople
+import at.quickme.prism.assistant.core.McpGateway
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
@@ -32,10 +35,7 @@ internal fun googlePeopleChecks() {
           {"resourceName": "people/c3"}
         ], "nextPageToken": "p2"}
     """.trimIndent()
-    val (raw, next) = GooglePeople.page(body)
-    check(raw.size == 3 && next == "p2", "a page and the next one's token")
-    check(GooglePeople.page("""{"connections": []}""").second == null, "the last page")
-    check(GooglePeople.connectionsUrl("a b").endsWith("&pageToken=a+b") && GooglePeople.connectionsUrl(null).contains("pageSize=1000"), "page URLs")
+    val raw = Json.parseToJsonElement(body).jsonObject["connections"]!!.jsonArray.map { it.jsonObject }
 
     val people = GooglePeople.people(raw)
     check(people.map { it.name } == listOf("Christoph Krassnigg", "Alexander Nikolaus"), "starred first, nameless ones left out: ${people.map { it.name }}")
@@ -49,17 +49,19 @@ internal fun googlePeopleChecks() {
     check(kept?.second == 42L && kept.first == raw, "the file keeps them as read")
     check(GooglePeople.decode("not json") == null, "an unreadable file is none")
 
-    val made = GooglePeople.newContact("Anna Maria Berger", "+43 1 234", null, "Anni")
-    check(made.toString() == """{"names":[{"givenName":"Anna","familyName":"Maria Berger"}],"phoneNumbers":[{"value":"+43 1 234"}],"nicknames":[{"value":"Anni"}]}""", "a new contact: $made")
+    val made = GatewayContacts.create("Anna Maria Berger", "+43 1 234", null, "Anni")
+    check(made.toString() == """{"action":"create","given_name":"Anna","family_name":"Maria Berger","phones":[{"number":"+43 1 234"}],"nicknames":[{"value":"Anni"}]}""", "a new contact: $made")
 
     val first = raw[0]
     val add = GooglePeople.change(first, addNicknames = listOf("Xandi", "alex"))
     check(add?.fields == "nicknames", "adding a nickname changes the nicknames only")
     val nicks = add?.body?.get("nicknames")?.jsonArray?.map { it.jsonObject["value"]!!.jsonPrimitive.content }
     check(nicks == listOf("Alex", "Alexander Nikolaus", "Xandi"), "added once, a name it had (any case) not again: $nicks")
-    check(add?.body?.get("etag")?.jsonPrimitive?.content == "e1", "with the contact's etag")
-    val source = add?.body?.get("metadata")?.jsonObject?.get("sources")?.jsonArray?.single()?.jsonObject
-    check(source?.get("type")?.jsonPrimitive?.content == "CONTACT" && source["etag"]?.jsonPrimitive?.content == "s1", "and its own source as read: $source")
+    check(
+        GatewayContacts.update("c1", add!!).toString() ==
+            """{"action":"update","contact_id":"c1","nicknames":[{"value":"Alex"},{"value":"Alexander Nikolaus"},{"value":"Xandi"}],"nicknames_mode":"replace"}""",
+        "the change as manage_contact's arguments: the whole new list, replacing",
+    )
     val removed = GooglePeople.change(first, removeNicknames = listOf("ALEX"))
     check(removed?.body?.get("nicknames")?.jsonArray?.size == 1, "removing a nickname, any case")
     check(GooglePeople.change(first, addNicknames = listOf("Alex")) == null, "nothing to change: null")
@@ -78,7 +80,48 @@ internal fun googlePeopleChecks() {
     check(left == listOf("+43 1 234567 x43"), "an extension stays apart: $left")
     check(GooglePeople.sameNumber("+43 (0)660 1234567", "0660 1234567") && !GooglePeople.sameNumber("+43 660 1234567", "+43 660 12345678"), "whole numbers")
     check(GooglePeople.isId("c123") && !GooglePeople.isId("coach") && !GooglePeople.isId("c"), "a contact's ID, not a nickname")
-    check("sources=READ_SOURCE_TYPE_CONTACT" in GooglePeople.connectionsUrl(null), "contacts only, not the profiles")
+    val goneArgs = GatewayContacts.update("c1", gone!!)
+    check(goneArgs["phones"]!!.jsonArray.isEmpty() && goneArgs["phones_mode"]!!.jsonPrimitive.content == "replace", "removing the last number replaces them with none")
+
+    // --- The gateway's Google server (workspace-mcp's list_contacts text) ---
+    val page = """
+        Contacts for owner@gmail.com (3 of 120):
+
+        Contact ID: c1
+        Name: Alexander Nikolaus
+        Nicknames: Alex, Xandi
+        Phones:
+          - +43 660 1234567 (Mobile)
+          - 0660 1234567
+        Email: alex@example.com (Home)
+        Organization: CTO at Example (Since 2020)
+
+        Contact ID: c2
+        Name: Christoph Krassnigg
+        Phone: +43 1 234 (work)
+        Relations:
+          - Anna (spouse)
+
+        Contact ID: c3
+        Deleted: yes
+
+        Next page token: p2
+    """.trimIndent()
+    val (read, token) = GatewayContacts.page(page)
+    check(token == "p2" && read.size == 2, "a page's contacts (deleted ones left out) and the next one's token: ${read.size}, $token")
+    val readPeople = GooglePeople.people(read)
+    val a = readPeople.first { it.resource == "c1" }
+    check(a.name == "Alexander Nikolaus" && a.nicknames == listOf("Alex", "Xandi"), "name and nicknames read: ${a.nicknames}")
+    check(a.numbers.size == 1 && a.numbers[0].number == "+43 660 1234567" && a.numbers[0].label == "Mobile", "a listed number, the same one twice once, with its kind: ${a.numbers}")
+    check(a.emails == listOf("alex@example.com"), "its address without the kind")
+    val k = readPeople.first { it.resource == "c2" }
+    check(k.numbers.single().number == "+43 1 234" && k.nicknames.isEmpty(), "a single number; a relation's list isn't a number: ${k.numbers}")
+    check(GatewayContacts.page("Contacts for x (1 of 1):\n\nContact ID: c9\nName: Solo").second == null, "the last page has no token")
+    check(GatewayContacts.page("No contacts found for x.").first.isEmpty(), "no contacts")
+    check(GatewayContacts.listArguments("p2").toString() == """{"page_size":1000,"page_token":"p2"}""", "a later page's arguments")
+    val listTool = McpGateway.Tool("google__list_contacts", "", Json.parseToJsonElement("""{"required":["user_google_email"]}""").jsonObject)
+    check(GatewayContacts.find(listOf(listTool), GatewayContacts.LIST) == listTool && GatewayContacts.find(listOf(listTool), GatewayContacts.GET) == null, "the gateway's tool, by its name after the server's")
+    check(GatewayContacts.wantsEmail(listTool) && !GatewayContacts.wantsEmail(listTool.copy(inputSchema = JsonObject(emptyMap()))), "whether it still asks for the owner's address")
 
     check(failed == 0, "google people: all passed")
     if (failed > 0) error("$failed google people checks failed")

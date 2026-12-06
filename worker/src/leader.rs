@@ -1111,18 +1111,6 @@ impl Leader {
                 leading_rx
             }
         };
-        if work.cfg.refreshes_quickme(&work.worker) {
-            let client = Arc::clone(&work.client);
-            let now = Arc::clone(&work.now);
-            let quickme = crate::quickme::QuickMe::from_config(&work.cfg);
-            tasks.push(tokio::spawn(crate::quickme::run(
-                client,
-                quickme,
-                now,
-                eligible.clone(),
-                stop_rx.clone(),
-            )));
-        }
         let mut health_leading = leading_rx.clone();
         let mut health_stop = stop_rx.clone();
         tasks.push(tokio::spawn(async move {
@@ -1179,18 +1167,6 @@ impl Leader {
             )),
             tokio::spawn(election.run(candidate, eligible.clone(), idle_rx, stop_rx.clone())),
         ];
-        if work.cfg.refreshes_quickme(&work.worker) {
-            let client = Arc::clone(&work.client);
-            let now = Arc::clone(&work.now);
-            let quickme = crate::quickme::QuickMe::from_config(&work.cfg);
-            tasks.push(tokio::spawn(crate::quickme::run(
-                client,
-                quickme,
-                now,
-                eligible.clone(),
-                stop_rx,
-            )));
-        }
         tasks.push(tokio::spawn(
             work.run_while_leading(health.clone(), idle_tx),
         ));
@@ -1680,8 +1656,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_to_host_fenced_handoff_and_quickme_refresher() {
-        use axum::{Json, Router, routing::get};
+    async fn host_to_host_fenced_handoff() {
         let rig = rig().await;
         let host_a = "david-server";
         let host_b = "david-mb";
@@ -1704,38 +1679,13 @@ mod tests {
                 .await
                 .expect("register host");
         }
-        let refreshes = Arc::new(AtomicI64::new(0));
-        let quickme = serve(Router::new()
-            .route("/oidc/token", axum::routing::post({
-                let refreshes = Arc::clone(&refreshes);
-                move || async move {
-                    refreshes.fetch_add(1, Ordering::SeqCst);
-                    Json(json!({"access_token":"fake-access","refresh_token":"fake-rotated","expires_in":86400}))
-                }
-            }))
-            .route("/oidc/me", get(|| async { Json(json!({"sub":"owner"})) })))
-            .await;
-        let mut cfg = (*rig.cfg).clone();
-        cfg.quickme_refresher = host_b.into();
-        cfg.quickme_url = quickme;
         rig.client
             .set_mesh_leader(host_a, true, NOW)
             .await
             .expect("set initial mesh leader");
-        rig.client
-            .set_setting(
-                crate::quickme::SESSION_SETTING,
-                r#"{"refreshToken":"fake-refresh","subject":"owner"}"#,
-                NOW,
-            )
-            .await
-            .expect("QuickMe session");
-        let cfg = Arc::new(cfg);
         let start = |name| {
-            let mut work = rig.work(name);
-            work.cfg = Arc::clone(&cfg);
             Leader::start_probing(
-                work,
+                rig.work(name),
                 Duration::from_millis(75),
                 Timing {
                     every: Duration::from_millis(50),
@@ -1770,15 +1720,6 @@ mod tests {
         leads(&leader_a, true).await;
         marked(&rig.client, host_a).await;
         assert!(!leader_b.health.answer(String::new()).leading);
-        // Named QuickMe refresher (host_b) refreshes independently even while not leading.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while refreshes.load(Ordering::SeqCst) != 1 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("named refresher runs independently");
-
         // Graceful handoff host A -> host B: host A stops and acks, then host B starts.
         rig.client
             .set_mesh_leader(host_b, false, NOW + 10)
@@ -1787,7 +1728,6 @@ mod tests {
         leads(&leader_a, false).await;
         leads(&leader_b, true).await;
         marked(&rig.client, host_b).await;
-        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
 
         leader_a.shutdown().await;
         leader_b.shutdown().await;

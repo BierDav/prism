@@ -377,7 +377,7 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                 }
                 found
             } ?: throw if (l.failed.value) {
-                IllegalStateException("Matrix couldn't sync. Check the connection and QuickMe sign-in on Prism's Phone tab.")
+                IllegalStateException("Matrix couldn't sync. Check the connection and Matrix sign-in on Prism's Phone tab.")
             } else {
                 ToolArgumentException("Prism's Matrix device hasn't joined this room.")
             }
@@ -399,7 +399,7 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
             } catch (_: ClientBuildException) {
                 throw IllegalStateException("Prism couldn't open its Matrix store or reach the homeserver.")
             } catch (_: ClientException) {
-                throw IllegalStateException("Matrix couldn't complete the encrypted chat request. Check the connection and QuickMe sign-in on Prism's Phone tab.")
+                throw IllegalStateException("Matrix couldn't complete the encrypted chat request. Check the connection and Matrix sign-in on Prism's Phone tab.")
             }
         }
     }
@@ -412,7 +412,7 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
                 throw IllegalStateException("Prism couldn't open its Matrix store or reach the homeserver.")
             } catch (_: ClientException) {
                 // SDK errors can include message content or request details.
-                throw IllegalStateException("Matrix couldn't complete the encrypted chat request. Check the connection and QuickMe sign-in on Prism's Phone tab.")
+                throw IllegalStateException("Matrix couldn't complete the encrypted chat request. Check the connection and Matrix sign-in on Prism's Phone tab.")
             }
         }
     }
@@ -424,7 +424,7 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
      */
     private suspend fun current(): Client {
         if (MatrixAuth.session(app)?.deviceId != deviceId) {
-            throw ToolArgumentException("Sign in to QuickMe on Prism's Phone tab to use encrypted chats.")
+            throw ToolArgumentException("Sign in to Matrix on Prism's Phone tab to use encrypted chats.")
         }
         active?.takeIf { it.deviceId == deviceId }?.let { return it.client }
         active?.let { old ->
@@ -433,7 +433,7 @@ class MatrixCrypto internal constructor(private val app: Context, private val de
         }
         active = null
         val auth = MatrixAuth.handToSdk(app, deviceId)
-            ?: throw ToolArgumentException("Sign in to QuickMe on Prism's Phone tab to use encrypted chats.")
+            ?: throw ToolArgumentException("Sign in to Matrix on Prism's Phone tab to use encrypted chats.")
         val (client, watch) = try {
             open(auth)
         } catch (e: Throwable) {

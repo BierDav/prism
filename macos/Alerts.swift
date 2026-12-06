@@ -942,12 +942,13 @@ final class PrismStore: ObservableObject {
             }
             state.sha = latest;
             """
-        let mail = """
-            const found = mail.search({from: "alexander", since: now - 3600, limit: 5});
-            const fresh = found.filter(m => !(state.seen || []).includes(m.id));
-            for (const m of fresh) notify({title: "Mail from Alexander", body: m.subject, urgency: "ring"});
-            state.seen = found.map(m => m.id);
-            log(found.length + " found, " + fresh.length + " new");
+        let tickets = """
+            const r = fetch("https://example.org/tickets/frequency-2027.json");
+            if (!r.ok) throw new Error("The shop answered " + r.status);
+            const open = r.json().onSale;
+            if (open && !state.open) notify({title: "Tickets on sale", body: "Frequency 2027", urgency: "ring"});
+            state.open = open;
+            log(open ? "on sale" : "not yet");
             """
         return SubscriptionList(
             subscriptions: [
@@ -955,8 +956,8 @@ final class PrismStore: ObservableObject {
                     "s1", "Theo's t3skills", "Tell me when Theo updates t3skills", "*/15 * * * *", Urgency.shared.NORMAL,
                     lastRun: 6, next: 9, log: "latest 4f1c2e9", runs: 812, fired: 14, script: t3skills),
                 subscription(
-                    "s2", "Mail from Alexander", "Ring my phone when Alexander's email arrives", "*/5 * * * *",
-                    Urgency.shared.RING, lastRun: 2, next: 3, log: "2 found, 0 new", runs: 2410, fired: 3, script: mail),
+                    "s2", "Ticket sale", "Ring my phone when the ticket sale opens", "*/5 * * * *",
+                    Urgency.shared.RING, lastRun: 2, next: 3, log: "on sale", runs: 2410, fired: 1, script: tickets),
                 subscription(
                     "s3", "Train delays", "Tell me if the 7:42 to Linz is late", "0 7 * * 1-5", Urgency.shared.URGENT,
                     lastRun: 60 * 26, next: 60 * 14, status: "error",
@@ -973,7 +974,7 @@ final class PrismStore: ObservableObject {
                     body: "Add the review-loop skill\nFix the council prompt", url: "https://github.com/t3dotgg/t3skills/commits",
                     urgency: Urgency.shared.NORMAL, at: ago(42), source: ""),
                 SubscriptionEvent(
-                    id: "e2", subscriptionId: "s2", title: "Mail from Alexander", body: "Re: Contract draft for Monday",
+                    id: "e2", subscriptionId: "s2", title: "Tickets on sale", body: "Frequency 2027",
                     url: "", urgency: Urgency.shared.RING, at: ago(60 * 3), source: ""),
                 SubscriptionEvent(
                     id: "e3", subscriptionId: "s3", title: "The 7:42 to Linz is 12 minutes late", body: "Now leaving 7:54 from track 8.",
