@@ -38,7 +38,7 @@ object PrismSdkAliases {
         // The owner's connected accounts (Gmail, Calendar, Contacts, mail, Moodle, …) through the MCP gateway
         "integrations.tools" to Tools.INTEGRATION_TOOLS,
         "integrations.call" to Tools.INTEGRATION_CALL,
-        // Messages / Matrix (on-device Matrix session; sends immediately unlike SDK prism.messages.send)
+        // Messages / Matrix (the owner's account through the MCP gateway; sends immediately unlike SDK prism.messages.send)
         "matrix.rooms" to Tools.MATRIX_ROOMS,
         "matrix.read" to Tools.MATRIX_READ,
         "matrix.send" to Tools.MATRIX_SEND,

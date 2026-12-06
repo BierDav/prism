@@ -1,12 +1,14 @@
-// The owner's Matrix account for the assistant (signed in through MAS,
-// MatrixAuth):
-// find a room, read it, send into it at once, and
-// edit what was sent (m.replace), from the model or by hand on the message's
-// card (AssistantSession.edit). No Android here.
+// The owner's Matrix account for the assistant, through the MCP gateway's
+// Matrix server (core/GatewayMatrix.kt, on the assistant's key): find a
+// room, read it, send into it at once, and edit what was sent (m.replace),
+// from the model or by hand on the message's card (AssistantSession.edit).
+// The gateway's device holds the session and the encryption keys; the phone
+// signs in to nothing. No Android here.
 
 package at.quickme.prism.assistant
 
 import at.quickme.prism.assistant.core.Args
+import at.quickme.prism.assistant.core.GatewayMatrix
 import at.quickme.prism.assistant.core.Matrix
 import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.ThreadCard
@@ -17,102 +19,103 @@ import at.quickme.prism.assistant.core.ToolArgumentException
 import at.quickme.prism.assistant.core.Tools
 import java.text.DateFormat
 import java.util.Date
-import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonObject
 
-/** Where [MatrixClient] gets its access token. */
-interface MatrixToken {
-    /** Whether there is one at all. */
-    val available: Boolean
-
-    /** The token to send now. */
-    suspend fun current(): String
-
-    /** The homeserver refused [stale]: a fresh token, or null when there is none. */
-    suspend fun refreshed(stale: String): String? = null
-}
-
-/** A fixed token (tests). */
-class FixedMatrixToken(private val token: String) : MatrixToken {
-    override val available: Boolean get() = token.isNotBlank()
-    override suspend fun current(): String = token
+/** The gateway's Matrix tools: [call] runs `matrix__<tool>` with [arguments] and gives its whole text, or throws why not. */
+fun interface MatrixGateway {
+    suspend fun call(tool: String, arguments: JsonObject): String
 }
 
 /**
- * The client-server API as the owner ([token]) on [homeserver]. [known]: the
- * rooms as last read, earlier (PhoneIndex), which find a room without
- * reading them all again; [read] gets all rooms each time they were read;
- * [chatsOf] a contact's own chats, most fitting first, for a name no room
- * has ("Papa": the chat named "Herbert Bieregger").
+ * The owner's Matrix account through [gateway] (null: the phone has no key
+ * for it). [known]: the rooms as last read, earlier (PhoneIndex), which find
+ * a room without reading them all again and keep what was read of their
+ * members; [read] gets all rooms each time they were read; [chatsOf] a
+ * contact's own chats among the rooms given, most fitting first, for a name no room has ("Papa":
+ * the chat named "Herbert Bieregger").
  */
 class MatrixClient(
-    private val homeserver: String,
-    private val token: MatrixToken,
+    private val gateway: MatrixGateway?,
     private val known: () -> List<Matrix.Room>? = { null },
     private val read: (List<Matrix.Room>) -> Unit = {},
-    private val chatsOf: (String) -> List<Matrix.Room> = { emptyList() },
-    private val crypto: MatrixCrypto? = null,
+    private val chatsOf: (String, List<Matrix.Room>) -> List<Matrix.Room> = { _, _ -> emptyList() },
 ) {
-    constructor(homeserver: String, token: String) : this(homeserver, FixedMatrixToken(token))
-
-    val configured: Boolean get() = homeserver.isNotBlank() && token.available
+    val configured: Boolean get() = gateway != null
 
     private var me: String? = null
     private var rooms: List<Matrix.Room>? = null
-    /** How many of the most recent rooms [rooms] covers (all, after a full /sync). */
-    private var roomsCover = 0
 
-    private fun headers(token: String) = mapOf("Authorization" to "Bearer $token")
+    private suspend fun call(tool: String, arguments: JsonObject = JsonObject(emptyMap())): String =
+        (gateway ?: throw IllegalStateException("Matrix isn't reachable from this phone: it has no key for the assistant's gateway (assistant_api_key)"))
+            .call(tool, arguments)
 
-    /** [method] on [url] as the owner; a refused token is refreshed once (MAS's last minutes). */
-    private suspend fun request(method: String, url: String, body: String? = null): String {
-        val t = token.current()
-        return try {
-            Http.request(method, url, body, headers(t))
-        } catch (e: HttpException) {
-            if (e.status != 401) throw e
-            val fresh = token.refreshed(t) ?: throw e
-            Http.request(method, url, body, headers(fresh))
-        }
-    }
+    /** The account the gateway reads and sends as. */
+    suspend fun me(): String = me ?: whoami()
 
-    private fun requireSetUp() {
-        if (!configured) throw IllegalStateException("Matrix isn't set up on this phone: sign in to Matrix on Prism's Phone tab")
-    }
-
-    private suspend fun get(path: String) = request("GET", Matrix.base(homeserver) + path)
-
-    suspend fun me(): String = me ?: Matrix.userId(get(Matrix.whoamiPath())).also { me = it }
+    /** [me], asked of the gateway now (an SDK message's check before it is claimed). */
+    suspend fun whoami(): String = GatewayMatrix.account(call(GatewayMatrix.WHOAMI)).also { me = it }
 
     /**
-     * The [limit] most recently active joined rooms, most recent first (kept
-     * for this conversation). Finding a room by name looks through [ALL], so
-     * an older room is found and a name shared with one is seen as ambiguous.
+     * The joined rooms, the [limit] most recently active first (kept for this
+     * conversation). With [members], who the rooms not yet looked at are
+     * with is read too (their bridge and number, for the lookup ahead of a
+     * turn): a call a room, so only in the background (PhoneIndex).
      */
-    suspend fun rooms(fresh: Boolean = false, limit: Int = RECENT): List<Matrix.Room> {
-        requireSetUp()
-        if (!fresh && roomsCover >= limit) rooms?.let { all -> return all.take(limit) }
-        val (found, cover) = try {
-            Matrix.decodeSlidingRooms(
-                request("POST", Matrix.root(homeserver) + Matrix.slidingSyncPath(), Matrix.slidingSyncBody(limit).toString()),
-            ) to limit
-        } catch (e: HttpException) {
-            // A homeserver without sliding sync: the (slow) full /sync.
-            if (e.status != 404 && e.status != 400) throw e
-            Matrix.decodeRooms(get(Matrix.roomsSyncPath()), me()) to Int.MAX_VALUE
+    suspend fun rooms(fresh: Boolean = false, limit: Int = ALL, members: Boolean = false): List<Matrix.Room> {
+        if (!fresh) rooms?.let { all -> return all.take(limit) }
+        var all = coroutineScope {
+            val joined = async { GatewayMatrix.joined(call(GatewayMatrix.JOINED)) }
+            val recent = async { GatewayMatrix.recent(call(GatewayMatrix.RECENT, GatewayMatrix.recentArguments())) }
+            GatewayMatrix.merge(joined.await(), recent.await(), rooms ?: known())
         }
-        rooms = found
-        roomsCover = cover
-        if (cover >= ALL) read(found)
-        return found
+        if (members) {
+            val missing = GatewayMatrix.unread(all, MemberReads.take(GatewayMatrix.unread(all, MEMBERS_PER_READ).size))
+            if (missing.isNotEmpty()) {
+                val me = me()
+                val results = missing.chunked(PARALLEL).flatMap { chunk ->
+                    coroutineScope {
+                        chunk.map { r ->
+                            async {
+                                r.id to runCatching { GatewayMatrix.members(call(GatewayMatrix.MEMBERS, GatewayMatrix.membersArguments(r.id))) }
+                                    .onFailure { if (it is CancellationException) throw it }
+                            }
+                        }.awaitAll()
+                    }
+                }
+                val found = results.mapNotNull { (id, r) -> r.getOrNull()?.let { id to it } }.toMap()
+                // A room whose members can't be read (gone, too large) stops holding up the rest: after
+                // a few failed reads it counts as read, with nobody, and no contact's chat is found in it.
+                // Only a failure that may be the room's own counts, never a rate limit (matrix-mcp's is shared
+                // with every agent). When several were asked and none read, it may be the gateway's: only the
+                // first counts, so a tail of bad rooms still drains, a room every three reads.
+                val strikes = results.filter { (id, r) -> id !in found && GatewayMatrix.roomFailure(r.exceptionOrNull()?.message) }
+                val given = (if (found.isEmpty() && results.size > 1) strikes.take(1) else strikes)
+                    .filter { (id, _) -> MemberReads.failed(id) }
+                    .map { it.first }.toSet()
+                all = all.map { r ->
+                    found[r.id]?.let { GatewayMatrix.withMembers(r, it, me) }
+                        ?: if (r.id in given) r.copy(members = emptyList(), direct = false, membersRead = true) else r
+                }
+            }
+        }
+        rooms = all
+        read(all)
+        return all.take(limit)
     }
+
+    /** The IDs of the rooms the account is in now. */
+    suspend fun joinedIds(): Set<String> = GatewayMatrix.joined(call(GatewayMatrix.JOINED)).map { it.id }.toSet()
 
     /** The one room [query] names (ID or name); ambiguity goes back to the model. */
     suspend fun room(query: String): Matrix.Room {
         val q = query.trim()
-        // A room ID is taken as it is; the homeserver refuses one the owner isn't in.
+        // A room ID is taken as it is; the gateway refuses one the owner isn't in.
         if (q.startsWith("!") && ':' in q) {
-            return known()?.firstOrNull { it.id == q } ?: rooms(limit = ALL).firstOrNull { it.id == q } ?: Matrix.Room(q, q)
+            return known()?.firstOrNull { it.id == q } ?: rooms().firstOrNull { it.id == q } ?: Matrix.Room(q, q)
         }
         // One room of that name among those read earlier: no need to read them all again.
         if (rooms == null) {
@@ -121,8 +124,8 @@ class MatrixClient(
                 (exact.singleOrNull() ?: found.singleOrNull().takeIf { exact.isEmpty() })?.let { return it }
             }
         }
-        val found = Matrix.find(rooms(limit = ALL), query).ifEmpty { Matrix.find(rooms(fresh = true, limit = ALL), query) }
-        if (found.isEmpty()) chatsOf(q).firstOrNull()?.let { return it }
+        val found = Matrix.find(rooms(), query).ifEmpty { Matrix.find(rooms(fresh = true), query) }
+        if (found.isEmpty()) chatsOf(q, rooms()).firstOrNull()?.let { return it }
         val exact = found.filter { it.id == query.trim() || it.name.equals(query.trim(), true) }
         val pick = exact.singleOrNull() ?: found.singleOrNull().takeIf { exact.isEmpty() }
         return when {
@@ -135,56 +138,101 @@ class MatrixClient(
 
     /**
      * The one joined room an SDK message goes to ([Matrix.recipient]), read
-     * fresh from the homeserver: ambiguity is an error, never a guess.
+     * fresh from the gateway: ambiguity is an error, never a guess. A contact's
+     * chat is found by its members; while some rooms' members aren't read yet
+     * (they're read [MEMBERS_PER_READ] at a time), a match by contact could
+     * miss one of the person's chats, so the message waits (a non-definite
+     * error) unless a room name settles it.
      */
-    suspend fun recipient(query: String): Matrix.Room =
-        Matrix.recipient(rooms(fresh = true, limit = ALL), query, chatsOf(query.trim()))
-
-    /** A room may turn on encryption after its entry in the local room list was read. */
-    private suspend fun encrypted(roomId: String): Boolean = try {
-        get(Matrix.encryptionPath(roomId))
-        true
-    } catch (e: HttpException) {
-        // Only Matrix's "no such state" proves this is an unencrypted room.
-        if (e.status == 404 && Matrix.errorCode(e.responseBody) == "M_NOT_FOUND") false
-        else throw IllegalStateException("Matrix didn't say whether that room is encrypted (HTTP ${e.status})")
+    suspend fun recipient(query: String): Matrix.Room {
+        val all = rooms(fresh = true, members = true)
+        val q = query.trim()
+        try {
+            return Matrix.recipient(all, q)
+        } catch (e: Matrix.RecipientResolutionException) {
+            // Only "no room has that name" goes on to the contact's chats.
+            if (e.message?.startsWith("No Matrix room") != true || (q.startsWith("!") && ':' in q)) throw e
+        }
+        if (GatewayMatrix.unread(all, 1).isNotEmpty()) {
+            throw Matrix.RecipientPendingException("The Matrix rooms' members are still being read; \"$q\" is looked up again later.")
+        }
+        val chats = try {
+            chatsOf(q, all)
+        } catch (e: ToolArgumentException) {
+            throw Matrix.RecipientResolutionException(e.message ?: "Several contacts match \"$q\".") // ambiguity is an error
+        }
+        val pick = Matrix.recipient(all, q, chats)
+        // Its members as they are now: a direct chat that has become a group isn't the contact's own.
+        val now = GatewayMatrix.withMembers(pick, GatewayMatrix.members(call(GatewayMatrix.MEMBERS, GatewayMatrix.membersArguments(pick.id))), me())
+        if (pick.direct && !now.direct) {
+            throw Matrix.RecipientResolutionException("${pick.name.ifBlank { pick.id }} is no longer a direct chat with \"$q\". Name the room exactly or use its room ID.")
+        }
+        return pick
     }
 
-    private fun crypto() = crypto ?: throw ToolArgumentException(
-        "This room is end-to-end encrypted. Sign in to Matrix on Prism's Phone tab to use it.",
-    )
-
-    suspend fun messages(roomId: String, limit: Int): List<Matrix.Message> {
-        requireSetUp()
-        if (encrypted(roomId)) return crypto().messages(roomId, limit)
-        val body = get(Matrix.messagesPath(roomId, limit * 2))
-        return Matrix.decodeMessages(body, Matrix.decodeNames(body)).takeLast(limit)
+    /** The latest [limit] text messages of [roomId], oldest first, with their senders' names. */
+    suspend fun messages(roomId: String, limit: Int): List<Matrix.Message> = coroutineScope {
+        val names = async {
+            runCatching { GatewayMatrix.members(call(GatewayMatrix.MEMBERS, GatewayMatrix.membersArguments(roomId, 200))).names }.getOrDefault(emptyMap())
+        }
+        val text = call(GatewayMatrix.READ, GatewayMatrix.readArguments(roomId, limit))
+        GatewayMatrix.messages(text, names.await()).takeLast(limit)
     }
 
     /** Sends [text] to [roomId]; the new event's ID. */
-    suspend fun send(roomId: String, text: String, transactionId: String? = null): String =
-        sendContent(roomId, Matrix.text(text), transactionId)
+    suspend fun send(roomId: String, text: String): String =
+        GatewayMatrix.eventId(call(GatewayMatrix.SEND, GatewayMatrix.sendArguments(roomId, text)))
 
     /** Replaces the text of [eventId] (one of the owner's) in [roomId] with [text]. */
-    suspend fun edit(roomId: String, eventId: String, text: String): String = sendContent(roomId, Matrix.edit(eventId, text))
+    suspend fun edit(roomId: String, eventId: String, text: String): String =
+        GatewayMatrix.eventId(call(GatewayMatrix.EDIT, GatewayMatrix.editArguments(roomId, eventId, text)))
 
-    private suspend fun sendContent(roomId: String, content: JsonObject, transactionId: String? = null): String {
-        requireSetUp()
-        // Matrix SDK's Room.sendRaw does not accept a caller transaction ID (it generates its own);
-        // at-most-once delivery for encrypted SDK messages relies on OutboundMessages's local sent record.
-        if (encrypted(roomId)) return crypto().send(roomId, content)
-        val txn = transactionId ?: "prism-" + UUID.randomUUID()
-        return Matrix.eventId(
-            request("PUT", Matrix.base(homeserver) + Matrix.sendPath(roomId, txn), content.toString()),
-        )
+    /**
+     * matrix-mcp allows about 60 reads a minute for everyone: the background
+     * member reads, from every caller on this phone, take at most
+     * [MEMBERS_PER_READ] of them in any minute.
+     */
+    internal object MemberReads {
+        private val at = ArrayDeque<Long>()
+        private val failures = HashMap<String, Int>()
+
+        /** Starts over (the tests). */
+        @Synchronized
+        fun reset() {
+            at.clear()
+            failures.clear()
+        }
+
+        /** Counts a failed read of [roomId]'s members: whether it has failed often enough to give up on. */
+        @Synchronized
+        fun failed(roomId: String): Boolean {
+            val n = (failures[roomId] ?: 0) + 1
+            failures[roomId] = n
+            return n >= 3
+        }
+
+        /** How many of [wanted] reads may start now (each one counted). */
+        @Synchronized
+        fun take(wanted: Int): Int {
+            val now = System.currentTimeMillis()
+            while (at.isNotEmpty() && now - at.first() > 60_000) at.removeFirst()
+            val n = wanted.coerceAtMost(MEMBERS_PER_READ - at.size).coerceAtLeast(0)
+            repeat(n) { at.addLast(now) }
+            return n
+        }
     }
 
     companion object {
-        /** The rooms a list shows from (300 take about 6 s). */
+        /** The rooms a list shows from. */
         const val RECENT = 300
 
-        /** The rooms a name is looked up in: all of them, in practice (570 take about 13 s, once per conversation). */
-        const val ALL = 5000
+        /** All rooms. */
+        const val ALL = Int.MAX_VALUE
+
+        /** The rooms whose members one background read looks at, and how many at once. */
+        /** Member reads a minute (MemberReads). */
+        const val MEMBERS_PER_READ = 30
+        private const val PARALLEL = 4
     }
 }
 
@@ -219,7 +267,7 @@ internal fun matrixTools(matrix: MatrixClient): List<AssistantTool> = listOf(
             if (msgs.isEmpty()) return ToolOutput("No messages in ${room.name}.")
             val time = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
             val missingKeys = if (msgs.any { !it.decrypted }) {
-                "\nSome keys are missing. On Prism's Phone tab under Matrix, restore keys using the recovery key from your Matrix client."
+                "\nThe gateway's Matrix device lacks the keys of some messages; it asks its key backup for them, so reading again later may show them."
             } else ""
             return ToolOutput(
                 "${room.name} (${room.id}), oldest first:\n" + msgs.joinToString("\n") {

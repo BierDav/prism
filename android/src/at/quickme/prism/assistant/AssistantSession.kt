@@ -501,7 +501,7 @@ class AssistantSession(
         } catch (e: Exception) {
             Log.w(TAG, "editing a Matrix message failed (${e.javaClass.simpleName})")
             if (e is java.io.IOException || e.cause is java.io.IOException) {
-                "No connection to the Matrix homeserver."
+                "No connection to the integrations gateway."
             } else {
                 "The message couldn't be edited: ${e.message.orEmpty().lineSequence().firstOrNull().orEmpty().take(200)}"
             }
