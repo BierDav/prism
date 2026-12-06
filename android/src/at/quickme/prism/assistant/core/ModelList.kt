@@ -1,5 +1,5 @@
-// The models the assistant's gateway (CLIProxyAPI) serves, for the Models
-// page (ModelsActivity): its OpenAI-style `GET /v1/models`,
+// The models the assistant's gateway (CLIProxyAPI) serves, for the model
+// fields on the Phone tab (ModelsSection): its OpenAI-style `GET /v1/models`,
 //
 //   {"object":"list","data":[{"id":"claude-opus-5-5","owned_by":"anthropic"}, …]}
 //

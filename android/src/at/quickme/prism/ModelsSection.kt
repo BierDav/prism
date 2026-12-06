@@ -1,4 +1,4 @@
-// The Models page, from the Phone tab: which model on the assistant's gateway
+// The Phone tab's Assistant section: which model on the assistant's gateway
 // (CLIProxyAPI, assistant_url with assistant_api_key) the phone asks, one for
 // the assistant's turns and one for short text and icons (the recent chats'
 // labels, drafted messages). The gateway's own list (GET /v1/models,
@@ -8,24 +8,14 @@
 
 package at.quickme.prism
 
-import android.content.Context
-import android.content.Intent
-import android.os.Bundle
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenuItem
@@ -36,13 +26,10 @@ import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -53,7 +40,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
@@ -62,38 +48,12 @@ import at.quickme.prism.assistant.Http
 import at.quickme.prism.assistant.HttpException
 import at.quickme.prism.assistant.core.ModelList
 import at.quickme.prism.ui.CodeStyle
-import at.quickme.prism.ui.PageTitle
 import at.quickme.prism.ui.Panel
-import at.quickme.prism.ui.PrismTheme
 import at.quickme.prism.ui.SectionHeader
 import java.io.IOException
 import kotlinx.coroutines.ensureActive
 
-class ModelsActivity : ComponentActivity() {
-    companion object {
-        fun intent(c: Context): Intent = Intent(c, ModelsActivity::class.java)
-
-        /** The Phone tab's line for the models: the assistant's, and the text one when it differs. */
-        fun summary(c: Context): String {
-            val assistant = Settings.assistantModel(c)
-            val text = Settings.textModel(c)
-            return when {
-                assistant.isEmpty() && text.isEmpty() -> "No assistant model: the assistant doesn't run"
-                assistant.isEmpty() -> "No assistant model · text: $text"
-                text.isEmpty() || text == assistant -> assistant
-                else -> "$assistant · text: $text"
-            }
-        }
-    }
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge()
-        super.onCreate(savedInstanceState)
-        setContent { PrismTheme { ModelsScreen(onBack = ::finish) } }
-    }
-}
-
-/** What the page shows; the activity and the previews pass it in. */
+/** What the section shows; the live section and the previews pass it in. */
 internal data class ModelsState(
     /** The picks on this phone, "" for none. */
     val assistant: String,
@@ -108,30 +68,39 @@ internal data class ModelsState(
     val noKey: Boolean = false,
 )
 
+/**
+ * The gateway's models as last read, with the gateway and key they were read
+ * with: the section leaves the lazy list when it scrolls away, and doesn't
+ * ask again on its way back unless those changed.
+ */
+private var catalog: Pair<String, List<String>>? = null
+
+/** The live section: the picks, and the gateway's models read once (and on Reload). */
 @Composable
-private fun ModelsScreen(onBack: () -> Unit) {
+fun ModelsSection() {
     val context = LocalContext.current
     val sample = Sample.on(context)
     var picks by remember { mutableIntStateOf(0) }
     var reload by remember { mutableIntStateOf(0) }
-    var available by remember { mutableStateOf<List<String>?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
     val key = Settings.assistantApiKey(context)
+    val gateway = Settings.assistantUrl(context).trimEnd('/').removeSuffix("/v1")
+    var available by remember { mutableStateOf(catalog?.takeIf { it.first == "$gateway $key" && key.isNotEmpty() }?.second) }
+    var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(reload) {
         error = null
         if (sample) {
             available = Sample.MODELS
             return@LaunchedEffect
         }
-        if (key.isEmpty()) return@LaunchedEffect
+        if (key.isEmpty() || (reload == 0 && available != null)) return@LaunchedEffect
         available = null
         try {
             val body = Http.request(
                 "GET",
-                Settings.assistantUrl(context).trimEnd('/').removeSuffix("/v1") + "/v1/models",
+                "$gateway/v1/models",
                 headers = mapOf("Authorization" to "Bearer $key"),
             )
-            available = ModelList.ids(body)
+            available = ModelList.ids(body).also { catalog = "$gateway $key" to it }
         } catch (e: HttpException) {
             ensureActive() // a reload replaced this request: its failure is old
             error = if (e.status == 401 || e.status == 403) "The gateway refused this phone's key (HTTP ${e.status})."
@@ -161,92 +130,48 @@ private fun ModelsScreen(onBack: () -> Unit) {
             picks++
         },
         onReload = { reload++ },
-        onBack = onBack,
     )
 }
 
-/** The page as it shows [s]; [onPick] sets a role's model (null: no pick). */
+/** The section as it shows [s]; [onPick] sets a role's model (null: no pick). */
 @Composable
 internal fun ModelsContent(
     s: ModelsState,
     onPick: (role: String, model: String?) -> Unit,
     onReload: () -> Unit,
-    onBack: () -> Unit,
 ) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-    Scaffold(
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        topBar = {
-            LargeFlexibleTopAppBar(
-                title = { PageTitle("Models") },
-                subtitle = {
-                    Text(
-                        when {
-                            s.noKey -> "No gateway key on this phone"
-                            s.available == null && s.error == null -> "Loading the gateway's models…"
-                            s.available == null -> "The gateway's models couldn't be read"
-                            else -> "${s.available.size} models on the gateway"
-                        },
-                    )
-                },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") } },
-                actions = {
-                    if (!s.noKey) IconButton(onClick = onReload) { Icon(Icons.Rounded.Refresh, "Load the models again") }
-                },
-                scrollBehavior = scrollBehavior,
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                ),
-            )
-        },
-    ) { padding ->
-        LazyColumn(
-            // Below the top bar, not under it: D-pad focus moves down from the bar's buttons
-            // only into what lies wholly below them (the list counts as one block).
-            Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()).imePadding(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp,
-                bottom = padding.calculateBottomPadding() + 32.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (s.noKey || s.error != null) {
-                item {
-                    Text(
-                        if (s.noKey) "Without a gateway key (assistant_api_key) the phone can't list the models or ask one. A model can still be typed."
-                        else "${s.error} A model can still be typed.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(start = 4.dp),
-                    )
-                }
-            }
-            item { SectionHeader("Assistant", Modifier.padding(start = 4.dp)) }
-            // Keyed: the error line above mustn't move a picker's typed text to the other.
-            item(key = Settings.MODEL_ASSISTANT) {
-                ModelPicker(
-                    what = "Assistant model",
-                    about = "Runs the assistant's turns: it reads, uses the tools and answers.",
-                    picked = s.assistant,
-                    fallback = when {
-                        s.published.isNotEmpty() -> "Without a pick: ${s.published} (published for this phone)"
-                        else -> "Without a pick there is none, and the assistant doesn't run."
-                    },
-                    available = s.available,
-                    onPick = { onPick(Settings.MODEL_ASSISTANT, it) },
-                )
-            }
-            item { SectionHeader("Text and icons", Modifier.padding(start = 4.dp, top = 8.dp)) }
-            item(key = Settings.MODEL_TEXT) {
-                ModelPicker(
-                    what = "Text model",
-                    about = "Writes short text: the recent chats' icons and words, and drafted messages. A small, fast model is enough.",
-                    picked = s.text,
-                    fallback = "Without a pick: the assistant's model for the icons, dictation's for drafted messages.",
-                    available = s.available,
-                    onPick = { onPick(Settings.MODEL_TEXT, it) },
-                )
-            }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SectionHeader("Assistant", Modifier.padding(start = 4.dp, top = 8.dp)) {
+            if (!s.noKey) IconButton(onClick = onReload) { Icon(Icons.Rounded.Refresh, "Load the gateway's models again") }
         }
+        if (s.noKey || s.error != null) {
+            Text(
+                if (s.noKey) "Without a gateway key (assistant_api_key) the phone can't list the models or ask one. A model can still be typed."
+                else "${s.error} A model can still be typed.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(start = 4.dp),
+            )
+        }
+        ModelPicker(
+            what = "Assistant model",
+            about = "Runs the assistant's turns: it reads, uses the tools and answers.",
+            picked = s.assistant,
+            fallback = when {
+                s.published.isNotEmpty() -> "Without a pick: ${s.published} (published for this phone)"
+                else -> "Without a pick there is none, and the assistant doesn't run."
+            },
+            available = s.available,
+            onPick = { onPick(Settings.MODEL_ASSISTANT, it) },
+        )
+        ModelPicker(
+            what = "Text model",
+            about = "Writes short text: the recent chats' icons and words, and drafted messages. A small, fast model is enough.",
+            picked = s.text,
+            fallback = "Without a pick: the assistant's model for the icons, dictation's for drafted messages.",
+            available = s.available,
+            onPick = { onPick(Settings.MODEL_TEXT, it) },
+        )
     }
 }
 

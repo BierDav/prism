@@ -310,7 +310,7 @@ internal class LocalActionExecutor(
             append("\nReturn ONLY a JSON array of messages to send: [{\"roomId\": \"!...\", \"body\": \"...\"}]. Match the user's language and tone.")
         }
 
-        // The text model picked on the Models page, else dictation's (a fast one).
+        // The text model picked on the Phone tab, else dictation's (a fast one).
         val model = Settings.textModel(app).ifEmpty { Settings.dictationModel(app) }
         val url = Settings.assistantUrl(app).trimEnd('/') + "/v1/chat/completions"
         val reqBody = buildJsonObject {

@@ -209,7 +209,7 @@ object Settings {
     @JvmStatic
     fun exaApiKey(c: Context): String = get(c, "exa_api_key")
 
-    /** The models the owner picks on the phone (ModelsActivity): for the assistant's turns, and for text and icons. */
+    /** The models the owner picks on the phone (Phone tab, ModelsSection): for the assistant's turns, and for text and icons. */
     const val MODEL_ASSISTANT = "assistant"
     const val MODEL_TEXT = "text"
 
