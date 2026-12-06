@@ -76,20 +76,24 @@ class MatrixClient(
             val missing = GatewayMatrix.unread(all, MemberReads.take(GatewayMatrix.unread(all, MEMBERS_PER_READ).size))
             if (missing.isNotEmpty()) {
                 val me = me()
-                val found = missing.chunked(PARALLEL).flatMap { chunk ->
+                val results = missing.chunked(PARALLEL).flatMap { chunk ->
                     coroutineScope {
                         chunk.map { r ->
                             async {
-                                runCatching { r.id to GatewayMatrix.members(call(GatewayMatrix.MEMBERS, GatewayMatrix.membersArguments(r.id))) }
+                                r.id to runCatching { GatewayMatrix.members(call(GatewayMatrix.MEMBERS, GatewayMatrix.membersArguments(r.id))) }
                                     .onFailure { if (it is CancellationException) throw it }
-                                    .getOrNull()
                             }
                         }.awaitAll()
-                    }.filterNotNull()
-                }.toMap()
+                    }
+                }
+                val found = results.mapNotNull { (id, r) -> r.getOrNull()?.let { id to it } }.toMap()
                 // A room whose members can't be read (gone, too large) stops holding up the rest: after
                 // a few failed reads it counts as read, with nobody, and no contact's chat is found in it.
-                val given = missing.filter { it.id !in found && MemberReads.failed(it.id) }.map { it.id }.toSet()
+                // Only a failure of that room's own counts: not one while several were asked and the gateway
+                // read none of them, nor a rate limit (matrix-mcp's is shared with every agent).
+                val given = if (found.isEmpty() && results.size > 1) emptySet() else results
+                    .filter { (id, r) -> id !in found && GatewayMatrix.roomFailure(r.exceptionOrNull()?.message) && MemberReads.failed(id) }
+                    .map { it.first }.toSet()
                 all = all.map { r ->
                     found[r.id]?.let { GatewayMatrix.withMembers(r, it, me) }
                         ?: if (r.id in given) r.copy(members = emptyList(), direct = false, membersRead = true) else r

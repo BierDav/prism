@@ -151,5 +151,31 @@ internal fun gatewayMatrixChecks() {
         check(client.me() == "@me:example.org" && calls.count { it.first == GatewayMatrix.WHOAMI } == 1, "whoami asked once")
     }
 
+    // --- Rooms whose members can't be read ---
+    check(!GatewayMatrix.roomFailure("The integrations gateway is rate limited right now.") && !GatewayMatrix.roomFailure("Rate limit exceeded"), "a rate limit is no room's fault")
+    check(GatewayMatrix.roomFailure("M_FORBIDDEN: not in room"), "a refusal for the room is")
+    for (allFail in listOf(true, false)) {
+        var stored: List<Matrix.Room>? = null
+        val flaky = MatrixClient(MatrixGateway { name, args ->
+            when (name) {
+                GatewayMatrix.WHOAMI -> WHOAMI
+                GatewayMatrix.JOINED -> JOINED
+                GatewayMatrix.RECENT -> RECENT
+                GatewayMatrix.MEMBERS -> if (allFail || args["room_id"] == JsonPrimitive("!team:example.org")) throw IllegalStateException("M_FORBIDDEN: not in room") else MEMBERS_DM
+                else -> throw IllegalStateException("no $name")
+            }
+        }, known = { stored }, read = { stored = it })
+        runBlocking { repeat(3) { flaky.rooms(fresh = true, members = true) } }
+        val team = stored.orEmpty().first { it.id == "!team:example.org" }
+        if (allFail) check(!team.membersRead, "no room is given up while the gateway reads none")
+        else check(team.membersRead && team.members.isEmpty() && !team.direct, "a room that fails three times among good reads counts as read, with nobody")
+    }
+
+    // --- Several contacts with a chat: a definite error ---
+    val ambiguous = MatrixClient(gateway, known = { kept }, chatsOf = { q, _ -> throw ToolArgumentException("Several contacts with a Matrix chat match \"$q\"") })
+    runBlocking {
+        check(runCatching { ambiguous.recipient("Nobody By That Name") }.exceptionOrNull() is Matrix.RecipientResolutionException, "an ambiguous contact is refused, not left waiting")
+    }
+
     kotlin.check(failed == 0) { "GatewayMatrix: $failed failed" }
 }
