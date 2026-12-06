@@ -53,6 +53,13 @@ import at.quickme.prism.assistant.core.PrismCatalog
 import at.quickme.prism.assistant.core.StatusParts
 import at.quickme.prism.ui.prism
 
+/**
+ * Shared by every status component. It must stay above [statusComponents]: top-level vals
+ * initialize in file order, and listing the components initializes them, so a property declared
+ * below would still be null there and crash the renderer's catalog (PRISM-ANDROID-1).
+ */
+private val accessibility = A2uiProperty.dynamicValue("accessibility")
+
 /** The status components, as the renderer's catalog takes them. */
 internal val statusComponents: List<A2uiComponent> = listOf(ProgressComponent, MetricComponent, ChecklistComponent)
 
@@ -60,8 +67,6 @@ internal val statusComponents: List<A2uiComponent> = listOf(ProgressComponent, M
 internal val TILES = setOf("Metric")
 
 private fun spec(name: String) = PrismCatalog.status.first { it.name == name }
-
-private val accessibility = A2uiProperty.dynamicValue("accessibility")
 
 /** How far along: a label and the percentage over an expressive wavy bar; indeterminate without a value. */
 private object ProgressComponent : A2uiComponent {
