@@ -165,7 +165,7 @@ internal object PhoneIndex {
             gateway,
             known = { rooms(app) },
             read = { roomsRead(app, source, it) },
-            chatsOf = { name -> chatsOf(app, name) },
+            chatsOf = { name, rooms -> chatsOf(app, name, rooms) },
         )
     }
 
@@ -181,9 +181,8 @@ internal object PhoneIndex {
         }.onFailure { Log.w(TAG, "the old Matrix session not removed (${it.javaClass.simpleName})") }
     }
 
-    /** The own chats of the one contact [name] means (several: the model asks which). */
-    private fun chatsOf(c: Context, name: String): List<Matrix.Room> {
-        val rooms = rooms(c).orEmpty()
+    /** The own chats among [rooms] of the one contact [name] means (several: the model asks which). */
+    private fun chatsOf(c: Context, name: String, rooms: List<Matrix.Room>): List<Matrix.Room> {
         val withChats = Lookup.people(name, people(c)).map { it to Lookup.chats(it, rooms) }.filter { it.second.isNotEmpty() }
         if (withChats.size > 1) {
             throw ToolArgumentException("Several contacts with a Matrix chat match \"$name\": " + withChats.joinToString(", ") { (p, chats) -> "${p.name} (${chats[0].id})" } + ". Which one?")
