@@ -22,7 +22,6 @@ class AppTest {
     @Test fun gsound() = gsoundChecks()
     @Test fun subscriptions() = subscriptionsChecks()
     @Test fun gmessages() = gmessagesChecks()
-    @Test fun signIn() = signInChecks()
     @Test fun browser() = browserChecks()
     @Test fun speech() = speechChecks()
     @Test fun apkDelta() = apkDeltaChecks()
@@ -34,6 +33,7 @@ class AppTest {
     @Test fun screenContext() = screenContextChecks()
     @Test fun smartHome() = smartHomeChecks()
     @Test fun googlePeople() = googlePeopleChecks()
+    @Test fun gatewayMatrix() = gatewayMatrixChecks()
     @Test fun markdown() = markdownChecks()
 
     /** The remote-write body, decoded by the reference snappy too (remote_write_decode.py) where python3 has it. */

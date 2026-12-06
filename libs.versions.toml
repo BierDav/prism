@@ -24,9 +24,6 @@ okhttp = { module = "com.squareup.okhttp3:okhttp", version = "5.5.1" }
 ktor-client-darwin = { module = "io.ktor:ktor-client-darwin", version.ref = "ktor" }
 # The Rocky replica's bindings (gobley's generated code): JNA and atomicfu.
 jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }
-matrix-sdk = { module = "org.matrix.rustcomponents:sdk-android", version = "26.11.17" }
-# The Android JNI companion for rustls-platform-verifier 0.7.1 in the Matrix SDK.
-rustls-platform-verifier = { module = "org.rustls:rustls-platform-verifier", version = "0.2.0" }
 atomicfu = { module = "org.jetbrains.kotlinx:atomicfu", version = "0.33.0" }
 
 # android/
@@ -64,8 +61,6 @@ camera-compose = { module = "androidx.camera:camera-compose", version.ref = "cam
 guava = { module = "com.google.guava:guava", version = "33.7.1-jre" }
 a2ui-compose-ui = { module = "androidx.a2ui.compose:compose-ui", version.ref = "a2ui" }
 a2ui-compose-runtime = { module = "androidx.a2ui.compose:compose-runtime", version.ref = "a2ui" }
-# Custom Tabs for Matrix's sign-in through MAS.
-browser = { module = "androidx.browser:browser", version = "1.10.0" }
 # The owner's watch (android/src/at/quickme/prism/watch): Play services'
 # Data Layer between the phone and the watch, Wear Compose for the watch's
 # screens, and Wear's text input (voice, keyboard) for its answers.

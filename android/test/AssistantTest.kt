@@ -1,6 +1,6 @@
 // The assistant's pure logic on a plain JVM (src/at/quickme/prism/assistant/core):
-// tool arguments, phone numbers and clock times, the weather decoding, the
-// Matrix events and their decoding, the transcript as the harness reports
+// tool arguments, phone numbers and clock times, the weather decoding, finding
+// a Matrix room and an SDK message's recipient and delivery, the transcript as the harness reports
 // its progress, a card's switch flipped by hand and what the model hears of
 // it, and the Markdown the transcript shows.
 //
@@ -59,26 +59,6 @@ private const val FORECAST = """{"latitude":48.19,"longitude":16.36,"timezone":"
  "daily":{"time":["2026-11-24","2026-11-25","2026-11-26"],"weather_code":[3,51,73],
    "temperature_2m_max":[4.1,2.6,0.4],"temperature_2m_min":[-0.5,-1.9,-0.4],"precipitation_probability_max":[0,5,99]}}"""
 
-private const val SLIDING = """{"pos":"1","lists":{"rooms":{"count":3,"ops":[{"op":"SYNC","range":[0,2],"room_ids":["!team:example.org","!dm:example.org","!bob:example.org","!new:example.org"]}]}},
-"rooms":{"!dm:example.org":{"name":"Anna","is_dm":true},
-"!team:example.org":{"name":"Team","is_dm":false,"required_state":[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]},
-"!bob:example.org":{"is_dm":true,"heroes":[{"user_id":"@bob:example.org","displayname":"Bob"}]},
-"!new:example.org":{}}}"""
-
-private const val SYNC = """{"next_batch":"s1",
- "account_data":{"events":[{"type":"m.direct","content":{"@anna:example.org":["!dm:example.org"]}}]},
- "rooms":{"join":{
-   "!team:example.org":{"summary":{},"state":{"events":[{"type":"m.room.name","state_key":"","content":{"name":"Team"}},{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]},
-     "timeline":{"events":[{"type":"m.room.message","event_id":"${'$'}t1","sender":"@bob:example.org","origin_server_ts":1000,"content":{"msgtype":"m.text","body":"hi"}}]}},
-   "!dm:example.org":{"summary":{"m.heroes":["@anna:example.org"]},"state":{"events":[{"type":"m.room.member","state_key":"@anna:example.org","content":{"membership":"join","displayname":"Anna"}}]},
-     "timeline":{"events":[{"type":"m.room.message","event_id":"${'$'}d1","sender":"@anna:example.org","origin_server_ts":5000,"content":{"msgtype":"m.text","body":"see you"}}]}}
- }}}"""
-
-private const val MESSAGES = """{"chunk":[
-  {"type":"m.room.message","event_id":"${'$'}e3","sender":"@me:example.org","origin_server_ts":3000,"content":{"msgtype":"m.text","body":"* at 7","m.new_content":{"msgtype":"m.text","body":"at 7"},"m.relates_to":{"rel_type":"m.replace","event_id":"${'$'}e2"}}},
-  {"type":"m.room.message","event_id":"${'$'}e2","sender":"@me:example.org","origin_server_ts":2000,"content":{"msgtype":"m.text","body":"at 6"}},
-  {"type":"m.room.message","event_id":"${'$'}e1","sender":"@anna:example.org","origin_server_ts":1000,"content":{"msgtype":"m.text","body":"when?"}}
- ],"state":[{"type":"m.room.member","state_key":"@anna:example.org","content":{"displayname":"Anna"}}]}"""
 
 internal fun assistantChecks() {
     // --- Tool arguments ---
@@ -141,18 +121,11 @@ internal fun assistantChecks() {
     check(Weather.condition(95) == "Thunderstorm" && Weather.sky(63) == "rain" && Weather.sky(73) == "snow", "codes")
 
     // --- Matrix ---
-    val edit = Matrix.edit("\$e2", "at 7")
-    check(edit["m.relates_to"]!!.jsonObject["rel_type"]!!.jsonPrimitive.content == "m.replace", "an edit replaces")
-    check(edit["m.relates_to"]!!.jsonObject["event_id"]!!.jsonPrimitive.content == "\$e2", "the edit names its message")
-    check(edit["m.new_content"]!!.jsonObject["body"]!!.jsonPrimitive.content == "at 7" && edit["body"]!!.jsonPrimitive.content == "* at 7", "the edit's new text, and the fallback")
-    check(Matrix.text("hi") == JsonObject(mapOf("msgtype" to JsonPrimitive("m.text"), "body" to JsonPrimitive("hi"))), "a text message")
-    check(Matrix.sendPath("!a:b.c", "t1") == "/rooms/%21a%3Ab.c/send/m.room.message/t1", "the send path is encoded")
-    check(Matrix.encryptionPath("!a:b.c") == "/rooms/%21a%3Ab.c/state/m.room.encryption/", "the encryption state path")
-    check(Matrix.base("https://matrix.example.org/") == "https://matrix.example.org/_matrix/client/v3", "the API base")
-    val rooms = Matrix.decodeRooms(SYNC, "@me:example.org")
-    check(rooms.map { it.name } == listOf("Anna", "Team"), "rooms by activity, a direct chat named by its member: ${rooms.map { it.name }}")
-    check(rooms.first().direct && !rooms.last().direct, "m.direct marks direct chats")
-    check(rooms.last().encrypted && !rooms.first().encrypted, "m.room.encryption marks an encrypted room")
+    // Matrix's rooms and messages as the gateway gives them: GatewayMatrixTest.kt.
+    val rooms = listOf(
+        Matrix.Room("!dm:example.org", "Anna", direct = true, lastActive = 5000),
+        Matrix.Room("!team:example.org", "Team", lastActive = 1000, encrypted = true),
+    )
     check(Matrix.find(rooms, "team").single().id == "!team:example.org", "a room by name")
     check(Matrix.find(rooms, "!dm:example.org").single().name == "Anna", "a room by ID")
     check(Matrix.find(rooms, "nobody").isEmpty(), "no room")
@@ -190,6 +163,10 @@ internal fun assistantChecks() {
     check(
         !Outbound.isDefiniteResolutionError(IllegalStateException("Matrix isn't set up on this phone")),
         "unconfigured Matrix is not a terminal recipient error",
+    )
+    check(
+        !Outbound.isDefiniteResolutionError(at.quickme.prism.assistant.core.GatewayMatrix.NoRooms()),
+        "a gateway account that lists no rooms yet is not a terminal recipient error",
     )
     check(
         !Outbound.isDefiniteResolutionError(ToolArgumentException("network blip")),
@@ -265,16 +242,6 @@ internal fun assistantChecks() {
         "a lost write race (503) and transient errors keep retrying confirmation",
     )
     outboundDelivery(mapStore)
-    val sliding = Matrix.decodeSlidingRooms(SLIDING)
-    check(sliding.map { it.name } == listOf("Team", "Anna", "Bob", "!new:example.org"), "sliding sync rooms in the list's order, an unnamed one by its heroes, else by ID: ${sliding.map { it.name }}")
-    check(sliding[0].encrypted && !sliding[1].encrypted && sliding[1].direct && !sliding[0].direct, "encryption from required_state, direct from is_dm")
-    check(sliding.all { it.lastActive == 0L }, "no made-up activity times")
-    check(Matrix.slidingSyncBody(300).toString().contains("[[0,299]]"), "the range covers the limit: ${Matrix.slidingSyncBody(300)}")
-    val names = Matrix.decodeNames(MESSAGES)
-    val msgs = Matrix.decodeMessages(MESSAGES, names)
-    check(msgs.map { it.text } == listOf("when?", "at 7"), "messages oldest first, the edit in place: ${msgs.map { it.text }}")
-    check(msgs[1].edited && !msgs[0].edited && msgs[0].senderName == "Anna" && msgs[1].senderName == "me", "who wrote what, and what was edited")
-    check(Matrix.eventId("""{"event_id":"${'$'}x"}""") == "\$x", "the sent event's ID")
 
     // --- Transcript ---
     var t = Transcript()

@@ -458,8 +458,8 @@ export class MessagesApi {
 
   /**
    * Sends a message as the owner over Matrix. The phone resolves a room name,
-   * contact or room ID the same way as its assistant and sends it with its
-   * Matrix session. A new request returns as `resolving`. Use
+   * contact or room ID the same way as its assistant and sends it through the
+   * MCP gateway's Matrix server. A new request returns as `resolving`. Use
    * `prism.messages.wait(id)` or `prism.messages.get(id)` to follow it.
    *
    * Before sending a message on the owner's behalf, show the owner the exact

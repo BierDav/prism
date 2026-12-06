@@ -153,7 +153,7 @@ export const GENERATED_DOCS: DocEntry[] = [
     "summary": "Sends a message as the owner over Matrix.",
     "signature": "prism.messages.send(input: SendMessageInput): Promise<OutboundMessage>",
     "source": "sdk",
-    "body": "Sends a message as the owner over Matrix. The phone resolves a room name, contact or room ID the same way as its assistant and sends it with its Matrix session. A new request returns as `resolving`. Use `prism.messages.wait(id)` or `prism.messages.get(id)` to follow it.\n\nBefore sending a message on the owner's behalf, show the owner the exact recipient and text and get explicit consent through a T3 question (unless the owner already asked for that exact send in the conversation). Never send in bulk or to new recipients without asking.",
+    "body": "Sends a message as the owner over Matrix. The phone resolves a room name, contact or room ID the same way as its assistant and sends it through the MCP gateway's Matrix server. A new request returns as `resolving`. Use `prism.messages.wait(id)` or `prism.messages.get(id)` to follow it.\n\nBefore sending a message on the owner's behalf, show the owner the exact recipient and text and get explicit consent through a T3 question (unless the owner already asked for that exact send in the conversation). Never send in bulk or to new recipients without asking.",
     "examples": [
       "const msg = await prism.messages.send({ to: \"Papa\", text: \"Landing at 18:40\" });\nconst done = await prism.messages.wait(msg.id);\nif (done.state !== \"sent\") console.log(`Not sent: ${done.state} ${done.error ?? \"\"}`);"
     ],
