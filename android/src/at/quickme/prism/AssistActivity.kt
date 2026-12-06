@@ -1839,8 +1839,9 @@ private fun dragGrowth(pull: Float, threshold: Float): Float {
  * keyboard is up, there is text or something is attached, two rows, the text
  * across the whole card and the buttons under it, the attachments above it. The change animates: the text widens and moves,
  * the buttons drop below it and the card grows. While Prism listens, the text
- * gives way to the voice's bars and send to a pulsing stop; a tap on the bars
- * stops too but keeps the words for editing.
+ * gives way to the voice's bars and the mic pulses; a tap on it stops
+ * listening (and sends once speech is heard), a tap on the bars stops too but
+ * keeps the words for editing.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -2357,11 +2358,11 @@ private fun listeningShown(on: Boolean, animate: Boolean): Float {
 /**
  * Gemini's floaty mic (the Google app's Mic, its MicPeer in the floaty's
  * mode): idle, only its 28 dp glyph in onSurface, no disc. While it listens
- * ([pulsing], also once speech is heard: a tap then ends it and sends, [sends]), a disc in the primary container (primary
- * fixed dim in the light) fades in behind the glyph, now onPrimaryContainer,
+ * ([pulsing]), also once speech is heard, a disc in the primary container
+ * (primary fixed dim in the light) fades in behind the glyph, now onPrimaryContainer,
  * and a second disc of the same colour breathes out from under it ([pulse]).
  * The discs are 43 dp: Gemini's 48 dp ovals inside their 5 dp transparent
- * stroke.
+ * stroke. Once speech is heard ([sends]), a tap ends listening and sends.
  */
 @Composable
 internal fun MicButton(onClick: () -> Unit, pulsing: Boolean, animate: Boolean, modifier: Modifier = Modifier, sends: Boolean = false) {
