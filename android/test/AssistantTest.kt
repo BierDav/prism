@@ -114,7 +114,7 @@ internal fun assistantChecks() {
         "\"last_upstream_error\":\"Individual quota reached. Resets in 65h7m41s.\",\"message\":\"secret prompt echo\"}}"
     val spent = Problems.of(cooldown, "agy-pro/gemini-4-neon", connection = false)
     check(spent == "The assistant's model agy-pro/gemini-4-neon has used up its quota until it resets in 65 h 7 min. " +
-        "Set another assistant_model.", "a spent quota: $spent")
+        "Pick another on the Phone tab under Models.", "a spent quota: $spent")
     check("secret" !in spent, "never the gateway's body")
     check(Problems.of("Status code: 429\nError body: slow down", "m", false).startsWith("The gateway is limiting requests to m"), "a plain 429")
     check(Problems.of("Status code: 401", "m", false).startsWith("The gateway refused the assistant's key"), "a refused key")
