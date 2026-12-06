@@ -209,12 +209,40 @@ object Settings {
     @JvmStatic
     fun exaApiKey(c: Context): String = get(c, "exa_api_key")
 
+    /** The models the owner picks on the phone (ModelsActivity): for the assistant's turns, and for text and icons. */
+    const val MODEL_ASSISTANT = "assistant"
+    const val MODEL_TEXT = "text"
+
+    private fun models(c: Context): SharedPreferences =
+        c.applicationContext.getSharedPreferences("models", Context.MODE_PRIVATE)
+
+    /** The model the owner picked on the phone for [role] (MODEL_ASSISTANT, MODEL_TEXT); "" when none. */
+    @JvmStatic
+    fun pickedModel(c: Context, role: String): String = models(c).getString(role, null)?.trim().orEmpty()
+
+    /** Picks [model] for [role] on this phone; null or blank goes back to what applies without a pick. */
+    @JvmStatic
+    fun pickModel(c: Context, role: String, model: String?) {
+        val now = model?.trim().orEmpty()
+        models(c).edit().apply { if (now.isEmpty()) remove(role) else putString(role, now) }.apply()
+    }
+
     /**
-     * The assistant's model on the gateway; "" when unset. There is no default: without a model the assistant
-     * says so instead of asking one nobody chose (AssistantModel).
+     * The assistant's model on the gateway: the one picked on the phone, else
+     * the published assistant_model; "" when neither. There is no default:
+     * without a model the assistant says so instead of asking one nobody
+     * chose (AssistantModel).
      */
     @JvmStatic
-    fun assistantModel(c: Context): String = get(c, "assistant_model")
+    fun assistantModel(c: Context): String = pickedModel(c, MODEL_ASSISTANT).ifEmpty { get(c, "assistant_model") }
+
+    /**
+     * The model that writes short text for the phone (the recent chats'
+     * icons and words, drafted messages), picked on the phone; "" when none,
+     * and then each use falls back to its own (the assistant's, dictation's).
+     */
+    @JvmStatic
+    fun textModel(c: Context): String = pickedModel(c, MODEL_TEXT)
 
     /**
      * The model that cleans up what is said to the assistant (Dictation.kt),

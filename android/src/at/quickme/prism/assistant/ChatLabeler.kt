@@ -1,8 +1,8 @@
 // The labels of the recent-chats strip (RecentChats.kt): one icon and one
 // word per conversation, which the text generation model picks once the
 // owner said what the chat is about (ChatLabels.kt says how it is asked).
-// The model is the assistant's own (assistant_model), asked through the
-// assistant's gateway with its key.
+// The model is the text model picked on the Models page (Settings.textModel),
+// else the assistant's own, asked through the assistant's gateway with its key.
 //
 // The labels are kept on this phone, by conversation ID (preferences
 // "chat_labels"); a chat that has none yet (started on another device, or
@@ -166,8 +166,8 @@ object ChatLabeler {
         return ChatLabels.parse(answer, all.toHashSet())
     }
 
-    /** The assistant's model (T3's text-generation profile places T3's own text only). */
-    private fun models(c: Context): List<String> = listOfNotNull(AssistantModel.forTurn(c))
+    /** The text model, else the assistant's (T3's text-generation profile places T3's own text only). */
+    private fun models(c: Context): List<String> = listOfNotNull(Settings.textModel(c).ifEmpty { null } ?: AssistantModel.forTurn(c))
 
     /** Every Material Symbols (Rounded) name (assets/material_symbols.txt, as the font has them). */
     suspend fun iconNames(c: Context): List<String> = names ?: withContext(Dispatchers.IO) {
