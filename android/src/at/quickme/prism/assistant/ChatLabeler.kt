@@ -1,7 +1,7 @@
 // The labels of the recent-chats strip (RecentChats.kt): one icon and one
 // word per conversation, which the text generation model picks once the
 // owner said what the chat is about (ChatLabels.kt says how it is asked).
-// The model is the text model picked on the Models page (Settings.textModel),
+// The model is the text model picked on the Phone tab (Settings.textModel),
 // else the assistant's own, asked through the assistant's gateway with its key.
 //
 // The labels are kept on this phone, by conversation ID (preferences
