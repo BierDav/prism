@@ -98,6 +98,7 @@ private fun SampleTab(
         Tab.Phone -> PhoneContent(
             padding, remember { Sample.phoneStatus("vps-falkenstein") }, "1.0 (1)",
             onNetbird = {}, onCheckUpdates = {}, onRelease = {},
+            models = "claude-opus-5-5(low) · text: gemini-3-flash",
             deviceKey = remember { sampleDeviceKey() },
         )
     }

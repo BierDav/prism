@@ -12,6 +12,8 @@ import at.quickme.prism.AlertContent
 import at.quickme.prism.ApproveScreen
 import at.quickme.prism.HotspotContent
 import at.quickme.prism.HotspotState
+import at.quickme.prism.ModelsContent
+import at.quickme.prism.ModelsState
 import at.quickme.prism.NetbirdContent
 import at.quickme.prism.Sample
 import at.quickme.prism.shell.AdbState
@@ -97,6 +99,16 @@ private fun HotspotPreview() = Themed {
     HotspotContent(
         HotspotState("normal", on = true, info = remember { Sample.hotspot() }, error = null, shell = true),
         busy = null, notice = null, onKeepOn = {}, onTurnOn = {}, onTurnOff = {}, onSave = {}, onShell = {}, onBack = {},
+    )
+}
+
+/** The Models page: the assistant's model picked, the text model left to it. */
+@ScreenPreviews
+@Composable
+private fun ModelsPreview() = Themed {
+    ModelsContent(
+        ModelsState("claude-opus-5-5(low)", "", published = "", available = Sample.MODELS),
+        onPick = { _, _ -> }, onReload = {}, onBack = {},
     )
 }
 

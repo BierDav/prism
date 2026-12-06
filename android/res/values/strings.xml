@@ -45,7 +45,7 @@
     <string name="exa_api_key">Exa API key</string>
     <string name="exa_api_key_about">The assistant\'s web search (Exa); unset, Exa\'s rate-limited free tier</string>
     <string name="assistant_model">Assistant model</string>
-    <string name="assistant_model_about">The assistant\'s model on the gateway (default agy-pro/gemini-4-neon)</string>
+    <string name="assistant_model_about">The assistant\'s model on the gateway, unless one is picked on the phone (Phone tab, Models)</string>
     <string name="dictation_model">Dictation model</string>
     <string name="dictation_model_about">The model that cleans up what is said to the assistant, on its gateway (default copilot/gpt-4o-mini)</string>
     <string name="dictation_language">Dictation language</string>
