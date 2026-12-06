@@ -68,8 +68,12 @@ internal data class ModelsState(
     val noKey: Boolean = false,
 )
 
-/** The gateway's models as last read: the section leaves the lazy list when it scrolls away, and doesn't ask again on its way back. */
-private var catalog: List<String>? = null
+/**
+ * The gateway's models as last read, with the gateway and key they were read
+ * with: the section leaves the lazy list when it scrolls away, and doesn't
+ * ask again on its way back unless those changed.
+ */
+private var catalog: Pair<String, List<String>>? = null
 
 /** The live section: the picks, and the gateway's models read once (and on Reload). */
 @Composable
@@ -78,9 +82,10 @@ fun ModelsSection() {
     val sample = Sample.on(context)
     var picks by remember { mutableIntStateOf(0) }
     var reload by remember { mutableIntStateOf(0) }
-    var available by remember { mutableStateOf(catalog) }
-    var error by remember { mutableStateOf<String?>(null) }
     val key = Settings.assistantApiKey(context)
+    val gateway = Settings.assistantUrl(context).trimEnd('/').removeSuffix("/v1")
+    var available by remember { mutableStateOf(catalog?.takeIf { it.first == "$gateway $key" && key.isNotEmpty() }?.second) }
+    var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(reload) {
         error = null
         if (sample) {
@@ -92,10 +97,10 @@ fun ModelsSection() {
         try {
             val body = Http.request(
                 "GET",
-                Settings.assistantUrl(context).trimEnd('/').removeSuffix("/v1") + "/v1/models",
+                "$gateway/v1/models",
                 headers = mapOf("Authorization" to "Bearer $key"),
             )
-            available = ModelList.ids(body).also { catalog = it }
+            available = ModelList.ids(body).also { catalog = "$gateway $key" to it }
         } catch (e: HttpException) {
             ensureActive() // a reload replaced this request: its failure is old
             error = if (e.status == 401 || e.status == 403) "The gateway refused this phone's key (HTTP ${e.status})."
