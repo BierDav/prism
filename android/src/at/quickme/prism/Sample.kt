@@ -610,6 +610,12 @@ state.open = open;"""
         Health.Good to "Always on",
     )
 
+    /** The Models page: what the gateway lists. */
+    internal val MODELS = listOf(
+        "claude-haiku-5-5", "claude-opus-5-5", "claude-opus-5-5(low)", "claude-sonnet-5-5",
+        "copilot/gpt-4o-mini", "gemini-3-flash", "gemini-3-pro", "gpt-5.5",
+    )
+
     /** The hotspot page: Always on, with two devices. */
     internal fun hotspot() = Hotspot.Info(
         "normal",
