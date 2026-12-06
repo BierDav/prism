@@ -149,10 +149,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         prism_worker::host::NetbirdRoute::Node,
         Arc::new(|| chrono::Utc::now().timestamp()),
     ));
-    let usage_task = state.usage.as_ref().map(|source| {
-        let source = Arc::clone(source);
-        tokio::spawn(async move { source.observe().await })
-    });
     let edge_listener = TcpListener::bind(edge_bind).await?;
     let edge = prism_worker::publications::edge_router(state.clone());
     tokio::spawn(async move {
@@ -175,7 +171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let _ = stopping.wait_for(|s| *s).await;
         }
     });
-    // A long-lived request (a placement stream) would hold the drain open
+    // A long-lived request (a Rocky WebSocket) would hold the drain open
     // past the grace period; the worker closes after DRAIN regardless.
     let mut stopping = stopping;
     tokio::select! {
@@ -186,9 +182,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         } => eprintln!("prism-worker: requests still open after {DRAIN:?}; closing anyway"),
     }
 
-    if let Some(task) = usage_task {
-        task.abort();
-    }
     leader.shutdown().await;
     if let Ok(client) = Arc::try_unwrap(client) {
         let _ = client.close().await;
@@ -206,7 +199,6 @@ fn start_leader(
         state.node.clone(),
         Arc::clone(&state.secrets),
     );
-    work.usage = state.usage.clone();
     work.event_key = state.event_key.clone();
     let lease_cfg = lease::LeaseConfig::from_env(&state.node);
     Ok(leader::Leader::start_lease(work, lease_cfg)?)

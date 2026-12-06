@@ -29,8 +29,6 @@ of this contract on the device, from that replica
   request in T3 itself and answers as the server would; if it can't either,
   it answers `202` at once with the reason in `detail`
   (docs/direct-fix.md).
-- **Placement** edits (`PUT`/`DELETE /v1/placement/…`) are written straight
-  into the replica, as the server wrote them into its database.
 
 Below, "the server" means the worker leading the cluster: it collects
 alerts and questions, starts and watches agents and pushes, and the device
@@ -207,10 +205,10 @@ also has the repositories of every other T3 Prism reaches, marked
 `"clone": true`: starting an agent in one clones it from its remote next to
 the machine's own project (or most of its repositories) and registers it in
 that T3 first. SSH targets list only their workspace. SSH targets keep the runner's
-configured workspace. `profiles` lists the placement profiles of that T3
-(`id` and `label`, empty when it has none); a launch in one sends the model
-`{"instanceId": "placement", "model": "<profile id>"}`, and T3 picks the
-account.
+configured workspace. `models` and `profiles` are empty: T3 owns its model
+catalog and placement profiles (docs/placement.md). A launch in a T3 profile
+sends the model `{"instanceId": "placement", "model": "<profile id or
+label>"}`, which reaches T3 as `placementProfile`, and T3 picks the account.
 
 `GET /v1/agent-options?target=auto` answers for the machine Prism would
 pick now, named in `picked` (see `"target": "auto"` below).
@@ -236,7 +234,7 @@ projects of one name are told apart by the repository's owner
 | `task` | `"do"`. Kept for the apps that send it; the request alone says what the agent does. |
 | `target` | A machine name or alias from `GET /v1/machines`, or `"cluster"` / omitted for the cluster, or `"auto"`: a folder's own machine, else among the machines with T3 that answer, the strongest tier (cores × GiB of memory, by powers of two) with one under 60 % CPU and 85 % memory, and in it the least used one. `"via/machine"` picks the machine whose T3 link to use, or the SSH runner. |
 | `request` | What to do, at most 10,000 characters. Required. |
-| `model` | Optional `{instanceId, model}` from the target's options, or a placement profile as `{"instanceId": "placement", "model": "<profile id>"}`. Used only for this launch, with the model's default reasoning. When omitted, use the saved model and reasoning. |
+| `model` | Optional `{instanceId, model}` from the target's options, or a T3 placement profile as `{"instanceId": "placement", "model": "<profile id or label>"}`. Used only for this launch, with the model's default reasoning. When omitted, use the saved model and reasoning. |
 | `projectId` | Optional project ID from the target's options, or `"auto"`: the server's text generation model (`text_generation` in its config: an OpenAI-compatible `url` and a `model`, with the key PRISM_TEXT_GENERATION_KEY) reads the request and picks one of `GET /v1/projects`, or a scratch folder for none. An empty string starts in scratch; omitting it uses the configured workspace. Picking another project on the cluster host targets the machine rather than the cluster. |
 
 It answers `201 {"agent": Agent}`. A target that is offline or has no route
@@ -684,30 +682,27 @@ The apps draw each link's QR code themselves: rocky-prism-ffi's
 }
 ```
 
-`reasoning` is `null` when the model has no reasoning level. `current` is `""`
-when it uses the default. The list is the placement view's `models` (what
-the T3 hosts reported in the last day), and `model` is the `model` setting,
-else the first of them.
+`model` is the `model` setting (`{}` when unset). `models` is empty and
+`reasoning` is `null`: the model catalog came from the T3 hosts' placement
+reports, and T3 owns it now (docs/placement.md).
 
-- `PUT /v1/settings/model` `{"instanceId": "codex", "model": "codex-david/gpt-6.1-sol"}`
+- `PUT /v1/settings/model` `{"instanceId": "codex", "provider": "codex", "model": "codex-david/gpt-6.1-sol"}`
   stores the model (the replica's `settings`, key `model`) that agent
-  launches omitting `model` start with; alert fixes start in the alert-fix
-  placement profile. It must be one of `models`. It returns the same object
-  as the GET.
+  launches omitting `model` start with; `instanceId` and `model` are
+  required. Alert fixes name no model or profile: T3 places them with its
+  own default. It returns the same object as the GET.
 - `PUT /v1/settings/reasoning` `{"level": "high"}` (or `"default"`) stores
   the level for the current model (key `reasoning:<instanceId>/<model>`).
   Each model keeps its own. The worker does not pass it to T3 yet. It returns
   the same object as the GET.
 
-`GET /v1/agent-options?target=` comes from the same data: the placement
-models reported on that machine (all of them when none is), the placement
-profiles, and the machine's projects from the replica's `projects` plus the
-scratch folder.
+`GET /v1/agent-options?target=` answers the machine, the `model` setting as
+`defaultModel`, and the machine's projects from the replica's `projects` plus
+the scratch folder.
 
 ## Mail, QuickMe and Moodle
 
-These are settings in the replica, written straight into it like the
-placement edits; nothing waits for the leader. docs/quickme.md has the whole
+These are settings in the replica, written straight into it; nothing waits for the leader. docs/quickme.md has the whole
 picture.
 
 - `GET /v1/settings/mail` returns `{"accounts": [...]}`, shared/'s
@@ -741,30 +736,8 @@ picture.
 
 ## Placement profiles
 
-See [`docs/placement.md`](placement.md) for the full contract, ranking rules and
-the T3 host sync endpoint (`POST /v1/placement/sync` on the machine event API).
-
-- `GET /v1/placement` returns `profiles` (with live ranking from the cluster
-  machine), `models` (union reported in the last day), `alertFixProfile`,
-  `policy` and the last 20 `moves`.
-- `PUT /v1/placement/profiles/{id}` creates or replaces a profile.
-  An entry `{"instanceId": "placement", "model": "<profile id>"}` uses
-  that profile's models at its place (`docs/placement.md`).
-- `DELETE /v1/placement/profiles/{id}` removes a profile (`409` for the
-  alert-fix profile, or one another profile's entries name).
-- `PUT /v1/placement/order` `{"ids": […]}` orders the profiles.
-- `PUT /v1/placement/alert-fix-profile` `{"profile": "coding"}` sets the
-  profile alert fixes start on.
-- `PUT /v1/placement/policy` updates the placement policy (not its
-  `accountLimits`).
-- `PUT /v1/placement/account-limits/{account}` `{"sessionPercent": 70,
-  "weeklyPercent": 90, "until": "2026-11-28T08:00:00Z"}` sets an account's
-  temporary limit (`docs/placement.md`); `DELETE` removes it. In the
-  shared client: `setAccountLimit` and `clearAccountLimit` (the replica's
-  `PrismReplica` has both too).
-
-Each mutation returns the same object as `GET /v1/placement` and publishes
-`placement.changed`.
+T3 owns them (docs/placement.md): the phone API's `/v1/placement` routes
+and the `placement.changed` push are gone.
 
 ## Subscriptions
 
@@ -887,7 +860,7 @@ The ntfy message's `message` field is a JSON string:
 The server also sets ntfy's `title`, `priority` and `tags`, so a stock ntfy
 client shows something useful. Priority: 5 for a critical `alert.firing`, 4 for
 a warning one and for `agent.question`, 1 for `alert.ended`,
-`agent.started`, `app.release`, `app.settings`, `placement.changed`, `publication.ended` and `question.closed`, 3 for everything else. The apps build their
+`agent.started`, `app.release`, `app.settings`, `publication.ended` and `question.closed`, 3 for everything else. The apps build their
 own notification from the JSON.
 
 | `type` | When | Extra fields | Suggested handling |
@@ -904,7 +877,6 @@ own notification from the JSON.
 | `app.settings` | A phone's settings changed | `device` | The phone with that name applies its settings. Don't notify. No values in the push. |
 | `notice` | Something the owner should do (e.g. a T3 session expires soon) | — | Notify quietly. |
 | `app.release` | A new version of an Android package is published | `package`, `versionCode` | The app with that package checks for its update. Don't notify. |
-| `placement.changed` | Placement profiles or policy changed | — | Reload the Profiles page if it is open. Don't notify. |
 | `subscription.fired` | A subscription's script called `notify()`, or a machine ran `prism notify`/`prism ring` (see "Subscriptions") | `subscriptionId` (empty for a machine's), `urgency` (`silent`/`normal`/`urgent`/`ring`), `url`, `host` (the machine) | Notify by urgency: `silent` without sound, `normal` as usual, `urgent` heads-up with sound, `ring` rings until dismissed (full screen on the phone). Tap opens `url` if any, else the Subscriptions tab. The `key` is the event's id. |
 
 `title` and `body` are plain text, at most 200 and 1,000 characters. For

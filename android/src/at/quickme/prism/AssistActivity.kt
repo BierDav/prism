@@ -30,8 +30,7 @@
 // played back: the card goes back into its circle, the chips sink); the
 // navigation bar stays, and the live app remains underneath. The composer
 // alone asks: an agent starts on the machine and project Prism picks from the
-// request, with the assistant's placement profile (Phone › Profiles ›
-// Actions). The composer sends its request directly after unlock. While the
+// request, placed by T3's own default profile. The composer sends its request directly after unlock. While the
 // keyboard is up or an answer shows, the card spans the screen, as Gemini's.
 //
 // The card's + opens Gemini's attach menu (AssistAttach.kt): a photo from the
@@ -206,12 +205,10 @@ import androidx.compose.ui.unit.sp
 import at.quickme.prism.shared.AgentOptions
 import at.quickme.prism.shared.CatalogProject
 import at.quickme.prism.shared.Machines
-import at.quickme.prism.shared.ModelChoice
 import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.ProjectCatalog
 import at.quickme.prism.shared.ProjectChoice
 import at.quickme.prism.shared.ProjectIcon
-import at.quickme.prism.shared.ProfileChoice
 import at.quickme.prism.assistant.AssistAttachment
 import at.quickme.prism.assistant.AssistHistory
 import at.quickme.prism.assistant.AssistantRouteSource
@@ -519,7 +516,7 @@ private fun Assist(
             val oldStart = memory.starting()
             val oldId = memory.conversation()
             when {
-                oldStart != null -> resumed.restoreHandoff(HandoffCard(oldStart.text, oldStart.id, project = oldStart.project, profile = AssistantProfile.get(context).orEmpty()))
+                oldStart != null -> resumed.restoreHandoff(HandoffCard(oldStart.text, oldStart.id, project = oldStart.project))
                 oldId != null -> resumed.restoreHandoff(HandoffCard("", "", agentId = oldId))
             }
             memory.forgetConversation()
@@ -1550,48 +1547,6 @@ private fun DrawScope.drawVeil(t: Float, gone: Float) {
  * A request as sent, to send it again with the same [id]: [target] is the
  * agent's ID for a follow-up; [attachments] what the owner attached.
  */
-/**
- * The placement profile the overlay's assistant itself runs on (Phone ›
- * Profiles › Actions › Assistant): it asks that profile's best model through
- * the gateway (assistant/AssistantModel.kt). Unset, the published
- * assistant_model.
- */
-internal object AssistantProfile {
-    private const val KEY = "profile"
-
-    private fun prefs(context: Context) =
-        context.applicationContext.getSharedPreferences("assistant", Context.MODE_PRIVATE)
-
-    fun get(context: Context): String? = prefs(context).getString(KEY, null)?.takeIf { it.isNotEmpty() }
-
-    fun set(context: Context, id: String?) {
-        prefs(context).edit().apply { if (id.isNullOrEmpty()) remove(KEY) else putString(KEY, id) }.apply()
-    }
-}
-
-/**
- * The placement profile the T3 agents the overlay starts run on by default
- * (Phone › Profiles › Actions › Assistant's agents); the assistant takes
- * another when the owner names one (start_t3_agent's profile). The machine
- * and the project are always Prism's pick. Unset, the worker's own default
- * model applies.
- */
-internal object AgentProfile {
-    private const val KEY = "agent_profile"
-
-    private fun prefs(context: Context) =
-        context.applicationContext.getSharedPreferences("assistant", Context.MODE_PRIVATE)
-
-    fun get(context: Context): String? = prefs(context).getString(KEY, null)?.takeIf { it.isNotEmpty() }
-
-    fun set(context: Context, id: String?) {
-        prefs(context).edit().apply { if (id.isNullOrEmpty()) remove(KEY) else putString(KEY, id) }.apply()
-    }
-
-    /** The launch's model: profile [id] (else the default one) on T3's placement instance, or null for the worker's default. */
-    fun model(context: Context, id: String? = null): ModelChoice? = (id ?: get(context))?.let { ProfileChoice(it).model }
-}
-
 /** What the overlay keeps on this phone: the draft and the agent it follows. */
 internal class AssistMemory(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("assistant", Context.MODE_PRIVATE)

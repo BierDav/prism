@@ -111,19 +111,16 @@ enum SharedSelfTest {
         guard fetched.isEqual(served) else { throw Failure("fetched: \(fetched)") }
 
         // The Rocky replica (rocky-prism-ffi, linked into the framework): a
-        // profile written in a fresh database reads back.
+        // default model set in a fresh database reads back.
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("prism-self-test-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         let replica = try await PrismReplica.companion.open(directory: directory.path, dial: false, clusterMachine: "")
-        let entry = PlacementEntry(
-            instanceId: "claudeAgent", model: "claude-1/claude-opus-5-5", label: "", driver: "", provider: "",
-            reasoning: "high", enabled: true, sessionShareOfWeekly: nil, state: "", reason: "", runningThreads: 0)
-        let saved = try await replica.savePlacementProfile(id: "swift", label: "Swift", entries: [entry])
+        let api = replica.client(device: "swift", waitSeconds: 0, prismUrl: "")
+        let model = ModelChoice(instanceId: "claudeAgent", provider: "Claude", model: "claude-1/claude-opus-5-5")
+        let saved = try await api.setModel(model: model)
         try await replica.close()
-        guard let profile = saved.profiles.first(where: { $0.id == "swift" }),
-              profile.label == "Swift", profile.entries.map(\.model) == ["claude-1/claude-opus-5-5"]
-        else { throw Failure("replica: \(saved.profiles)") }
+        guard saved.model.isEqual(model) else { throw Failure("replica: \(saved.model)") }
 
         return "shared self-test passed: \(version), JSON round trip, Flow, Ktor GET on loopback, Rocky replica"
     }

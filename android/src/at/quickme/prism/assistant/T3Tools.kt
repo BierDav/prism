@@ -1,26 +1,25 @@
 // The hand-off to T3 Code: what needs a computer (coding, servers, the
 // cluster, long research) goes to a T3 Code agent through Prism's API
-// (PrismApi, docs/prism-api.md), on the machine Prism picks ("auto"), with
-// the placement profile the owner set for the assistant's agents (Phone ›
-// Profiles › Actions › Assistant's agents, AgentProfile) or the one they
-// named, and the project the model chose. Follow-ups go into an existing thread. The chat
-// then follows the agent (ThreadView.kt) as it does a direct start.
+// (PrismApi, docs/prism-api.md), on the machine Prism picks ("auto"), in the
+// project the model chose. T3 owns the placement profiles: a profile the
+// owner named goes to T3 as they said it (T3 takes a profile's ID or label),
+// and without one T3's own default for the work applies. Follow-ups go into
+// an existing thread. The chat then follows the agent (ThreadView.kt) as it
+// does a direct start.
 
 package at.quickme.prism.assistant
 
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
-import at.quickme.prism.AgentProfile
 import at.quickme.prism.PrismApi
 import at.quickme.prism.PrismPush
 import at.quickme.prism.assistant.core.AgentEntry
 import at.quickme.prism.assistant.core.AgentsCard
 import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.assistant.core.HandoffCard
-import at.quickme.prism.assistant.core.ToolArgumentException
 import at.quickme.prism.assistant.core.Tools
-import at.quickme.prism.shared.PlacementProfile
+import at.quickme.prism.assistant.core.t3ProfileModel
 import at.quickme.prism.shared.PrismClient
 
 /** Prism picks the machine (and, for "auto", the project) from the request. */
@@ -41,20 +40,6 @@ internal fun t3Tools(c: Context): List<AssistantTool> = listOf(
         }
     },
     object : AssistantTool(
-        Tools.T3_PROFILES,
-        "The placement profiles T3 Code agents can run on (each an ordered list of models), with their IDs, for start_t3_agent's profile, and which one is the owner's default.",
-    ) {
-        override suspend fun run(args: Args): ToolOutput {
-            val profiles = PrismApi.call(c) { placement() }.profiles
-            if (profiles.isEmpty()) return ToolOutput("No profiles; agents start on the default model.")
-            val default = AgentProfile.get(c)
-            return ToolOutput(profiles.joinToString("\n") { p ->
-                val models = p.configuredEntries.filter { it.enabled }.joinToString(", ") { it.displayLabel }
-                "${p.id}: ${p.displayLabel}" + (if (p.id == default) " (default)" else "") + (if (models.isNotEmpty()) " — $models" else "")
-            })
-        }
-    },
-    object : AssistantTool(
         Tools.START_T3,
         "Hand a request that needs a computer (coding, repositories, servers, the cluster, long research, anything beyond your tools) to a new T3 Code agent. The machine is chosen automatically. The overlay then shows the agent's progress.",
         required = listOf(
@@ -62,22 +47,18 @@ internal fun t3Tools(c: Context): List<AssistantTool> = listOf(
             stringParam("project", "A project ID from list_t3_projects, \"\" for no project (scratch folder), or \"auto\" to let Prism choose"),
         ),
         optional = listOf(
-            stringParam("profile", "Only when the owner names one: a placement profile's ID or name (list_t3_profiles); left out, the owner's default"),
+            stringParam("profile", "Only when the owner names one: the T3 placement profile's ID or name, as they said it; left out, T3's default"),
         ),
     ) {
         override suspend fun run(args: Args): ToolOutput {
             val request = args.string("request")
             val project = args.optString("project")?.trim() ?: AUTO
-            val profile = args.optString("profile")?.trim()?.takeIf { it.isNotEmpty() }?.let { named ->
-                val known = PrismApi.call(c) { placement() }.profiles
-                profileNamed(known, named)?.id
-                    ?: throw ToolArgumentException("No profile \"$named\". Known: " + known.joinToString(", ") { "${it.id} (${it.displayLabel})" } + "; or leave profile out.")
-            }
+            val profile = args.optString("profile")?.trim()?.takeIf { it.isNotEmpty() }
             val requestId = PrismClient.requestId()
             val start = SystemClock.elapsedRealtime()
             // The handoff card follows this request ID to the actual outcome.
             // Keep the assistant's turn moving once the request is queued.
-            val agent = PrismApi.call(c, waitSeconds = 1) { startAgent("do", AUTO, request, requestId, AgentProfile.model(c, profile), project) }
+            val agent = PrismApi.call(c, waitSeconds = 1) { startAgent("do", AUTO, request, requestId, t3ProfileModel(profile), project) }
             val status = if (agent.id.isEmpty()) "queued" else "started"
             Log.i(AssistantSession.LATENCY, "T3 handoff $status in ${SystemClock.elapsedRealtime() - start}ms (request $requestId)")
             PrismPush.changed()
@@ -118,8 +99,3 @@ internal fun t3Tools(c: Context): List<AssistantTool> = listOf(
         }
     },
 )
-
-/** The profile [named] means: its ID, else its name, ignoring case. */
-private fun profileNamed(profiles: List<PlacementProfile>, named: String): PlacementProfile? =
-    profiles.firstOrNull { it.id == named }
-        ?: profiles.firstOrNull { it.id.equals(named, ignoreCase = true) || it.displayLabel.equals(named, ignoreCase = true) }

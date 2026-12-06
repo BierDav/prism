@@ -2,7 +2,7 @@
 //! owner, the old one approves it and is retired, and the other workers sync
 //! with the new one.
 
-use rocky_prism::{Members, PrismClient, PutPlacementProfileRequest};
+use rocky_prism::{Members, PrismClient};
 use rocky_sdk::Network;
 use std::{
     net::SocketAddr,
@@ -18,36 +18,32 @@ async fn loopback() -> rocky_tcp::Attachment {
         .expect("rocky-tcp on loopback")
 }
 
-/// The placement profiles, or none while a read is refused for a moment
-/// (credentials renewing after the link: Rocky asks to retry).
-async fn profile_ids(client: &PrismClient) -> Vec<String> {
-    let view = match client.placement_view("cluster".into(), 0).await {
-        Ok(view) => view,
-        Err(rocky_prism::PrismError::Unavailable(_)) => return Vec::new(),
-        Err(err) => panic!("placement view: {err}"),
-    };
-    let mut ids: Vec<String> = view.profiles.into_iter().map(|p| p.id).collect();
+/// The markers (`put_marker`) this replica holds, of the ones the tests write.
+async fn marker_ids(client: &PrismClient) -> Vec<String> {
+    let mut ids = Vec::new();
+    for id in ["before", "from-new", "from-worker"] {
+        match client.get_setting(&format!("sync-probe:{id}")).await {
+            Ok(Some(_)) => ids.push(id.to_string()),
+            Ok(None) => {}
+            Err(rocky_prism::PrismError::Unavailable(_)) => return Vec::new(),
+            Err(err) => panic!("marker: {err}"),
+        }
+    }
     ids.sort();
     ids
 }
 
-async fn put_profile(client: &PrismClient, id: &str) {
+/// A replicated row to watch for: a setting named after `id`.
+async fn put_marker(client: &PrismClient, id: &str) {
     client
-        .put_placement_profile(
-            id.into(),
-            PutPlacementProfileRequest {
-                label: id.into(),
-                entries: Vec::new(),
-            },
-            0,
-        )
+        .set_setting(&format!("sync-probe:{id}"), id, 0)
         .await
-        .expect("put profile");
+        .expect("put marker");
 }
 
 async fn wait_for(client: &PrismClient, id: &str) {
     let deadline = Instant::now() + WAIT;
-    while !profile_ids(client).await.iter().any(|p| p == id) {
+    while !marker_ids(client).await.iter().any(|p| p == id) {
         assert!(Instant::now() < deadline, "{id} never synced");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -74,7 +70,7 @@ async fn a_new_owner_device_takes_over_from_the_old_one() {
     .await
     .expect("join a worker")
     .0;
-    put_profile(&old, "before").await;
+    put_marker(&old, "before").await;
     wait_for(&worker, "before").await;
     let old_node = old.node().await.expect("node");
 
@@ -127,9 +123,9 @@ async fn a_new_owner_device_takes_over_from_the_old_one() {
     attach_old.close().await;
 
     // The worker and the new owner keep syncing both ways.
-    put_profile(&new, "from-new").await;
+    put_marker(&new, "from-new").await;
     wait_for(&worker, "from-new").await;
-    put_profile(&worker, "from-worker").await;
+    put_marker(&worker, "from-worker").await;
     wait_for(&new, "from-worker").await;
 
     // It reopens from its directory as the owner.

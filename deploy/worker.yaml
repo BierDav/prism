@@ -392,8 +392,8 @@ spec:
             storage: 1Gi
 ---
 # prism.quickme.at, all of it: the apps' Rocky links
-# (wss://prism.quickme.at/rocky/<pod>), the APK download, T3's placement
-# sync, Alertmanager's webhook (with its token), the phone's metrics push
+# (wss://prism.quickme.at/rocky/<pod>), the APK download, Alertmanager's
+# webhook (with its token), the phone's metrics push
 # (its telemetry credential) and the owner's admin routes
 # (admin token). prism-events.quickme.at, where machines report (`prism run`
 # with their event tokens), reaches the same workers. Rocky's link sessions

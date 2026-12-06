@@ -1,4 +1,4 @@
-// `prism preview [--menu-bar] [--dark|--light] [--approval|--machines|--profiles|--subscriptions|--wifi] [--expand N]
+// `prism preview [--menu-bar] [--dark|--light] [--approval|--machines|--subscriptions|--wifi] [--expand N]
 // [--live --config FILE] [--snapshot PNG]`: the popout in an ordinary window,
 // for screenshots (`screencapture -l <id>`; it prints the window id), or with
 // --menu-bar as a live menu-bar icon next to the installed app.
@@ -34,8 +34,6 @@ enum Preview {
             UserDefaults.standard.set(PopoutView.Tab.wifi.rawValue, forKey: "popoutTab")
         } else if options.contains("--subscriptions") {
             UserDefaults.standard.set(PopoutView.Tab.subscriptions.rawValue, forKey: "popoutTab")
-        } else if options.contains("--profiles") {
-            UserDefaults.standard.set(PopoutView.Tab.profiles.rawValue, forKey: "popoutTab")
         } else if options.contains("--machines") {
             UserDefaults.standard.set(PopoutView.Tab.machines.rawValue, forKey: "popoutTab")
         } else {

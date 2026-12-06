@@ -243,6 +243,7 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
     suspend fun setModel(model: ModelChoice): ModelSettings {
         val body = buildJsonObject {
             put("instanceId", model.instanceId)
+            put("provider", model.provider)
             put("model", model.model)
         }
         return decode(send("PUT", "/v1/settings/model", body), ModelSettings.serializer())
@@ -325,81 +326,6 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
         if (e.status == 404) null else throw e
     }
 
-    // --- Placement ---
-
-    @Throws(Exception::class)
-    suspend fun placement(): Placement = decode(send("GET", "/v1/placement"), Placement.serializer())
-
-    /** Creates or replaces a profile; entries are stored in order. */
-    @Throws(Exception::class)
-    suspend fun savePlacementProfile(id: String, label: String, entries: List<PlacementEntry>): Placement {
-        val body = buildJsonObject {
-            put("label", label)
-            put("entries", JsonArray(entries.map { e ->
-                buildJsonObject {
-                    put("instanceId", e.instanceId)
-                    put("model", e.model)
-                    put("reasoning", e.reasoning)
-                    put("enabled", e.enabled)
-                    e.sessionShareOfWeekly?.let { put("sessionShareOfWeekly", it) }
-                }
-            }))
-        }
-        return decode(send("PUT", "/v1/placement/profiles/${T3Links.encode(id)}", body), Placement.serializer())
-    }
-
-    /** Removes a profile; the server answers 409 for the alert-fix profile. */
-    @Throws(Exception::class)
-    suspend fun deletePlacementProfile(id: String): Placement =
-        decode(send("DELETE", "/v1/placement/profiles/${T3Links.encode(id)}"), Placement.serializer())
-
-    /** Orders the profiles. */
-    @Throws(Exception::class)
-    suspend fun setPlacementOrder(ids: List<String>): Placement =
-        decode(
-            send("PUT", "/v1/placement/order", buildJsonObject { put("ids", JsonArray(ids.map { JsonPrimitive(it) })) }),
-            Placement.serializer(),
-        )
-
-    /** Sets the profile used for alert fixes. */
-    @Throws(Exception::class)
-    suspend fun setAlertFixProfile(profile: String): Placement =
-        decode(
-            send("PUT", "/v1/placement/alert-fix-profile", buildJsonObject { put("profile", profile) }),
-            Placement.serializer(),
-        )
-
-    /**
-     * Sets which profile each kind of work uses (PUT /v1/placement/actions).
-     * Null arguments leave that setting alone; pass `""` for [textGeneration] to clear it,
-     * and map a role to `""` in [roleProfiles] to remove it (inherit parent thread's profile).
-     */
-    @Throws(Exception::class)
-    suspend fun setPlacementActions(
-        alertFix: String? = null,
-        textGeneration: String? = null,
-        roleProfiles: Map<String, String>? = null,
-    ): Placement {
-        val body = buildJsonObject {
-            if (alertFix != null) put("alertFix", alertFix)
-            if (textGeneration != null) put("textGeneration", textGeneration)
-            if (roleProfiles != null) {
-                put("roleProfiles", buildJsonObject {
-                    for ((role, profile) in roleProfiles) put(role, profile)
-                })
-            }
-        }
-        return decode(send("PUT", "/v1/placement/actions", body), Placement.serializer())
-    }
-
-    /** Updates the placement policy; its [PlacementPolicy.accountLimits] are not sent (the server keeps its own). */
-    @Throws(Exception::class)
-    suspend fun setPlacementPolicy(policy: PlacementPolicy): Placement =
-        decode(
-            send("PUT", "/v1/placement/policy", json.encodeToJsonElement(PlacementPolicy.serializer(), policy.copy(accountLimits = emptyMap()))),
-            Placement.serializer(),
-        )
-
     // --- The assistant's conversations ---
 
     /** Every device's assistant conversations, the newest first. */
@@ -450,22 +376,6 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
     suspend fun deleteAssistantConversation(id: String) {
         send("DELETE", "/v1/assistant/conversations/${T3Links.encode(id)}")
     }
-
-    /** Sets [account]'s temporary limit (PUT /v1/placement/account-limits/{account}). */
-    @Throws(Exception::class)
-    suspend fun setAccountLimit(account: String, limit: PlacementAccountLimit): Placement =
-        decode(
-            send(
-                "PUT", "/v1/placement/account-limits/${T3Links.encode(account)}",
-                json.encodeToJsonElement(PlacementAccountLimit.serializer(), limit),
-            ),
-            Placement.serializer(),
-        )
-
-    /** Removes [account]'s temporary limit. */
-    @Throws(Exception::class)
-    suspend fun clearAccountLimit(account: String): Placement =
-        decode(send("DELETE", "/v1/placement/account-limits/${T3Links.encode(account)}"), Placement.serializer())
 
     /** Asks the phone to place an outgoing call to [number]. */
     @Throws(Exception::class)
