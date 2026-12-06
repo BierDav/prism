@@ -173,11 +173,6 @@ fun PhoneTab(padding: PaddingValues) {
         onCheckUpdates = { Updater.checkSoon(context) },
         onShell = { Shell.openSetup(context) },
         models = { ModelsSection() },
-        matrix = {
-            if (PrismApi.enrolled(context)) {
-                MatrixSection()
-            }
-        },
         onRelease = {
             if (!Sample.on(context)) Dpc.release(context)
             released++
@@ -208,7 +203,6 @@ internal fun PhoneContent(
     onNetbird: () -> Unit,
     onCheckUpdates: () -> Unit,
     onRelease: () -> Unit,
-    matrix: @Composable () -> Unit = {},
     /** The Assistant section (ModelsSection). */
     models: @Composable () -> Unit = {},
     onShell: () -> Unit = {},
@@ -257,7 +251,6 @@ internal fun PhoneContent(
             }
         }
         item { models() }
-        item { matrix() }
         item { SectionHeader("Device", Modifier.padding(start = 4.dp, top = 8.dp)) }
         item {
             Panel {

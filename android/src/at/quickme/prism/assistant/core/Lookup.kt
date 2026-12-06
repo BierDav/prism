@@ -7,7 +7,7 @@
 // agents (running and waiting ones always, others by their title). The
 // model gets the hits ahead of the owner's words ([framed]) and sends to a
 // chat's room ID right away. No Android here (assistant/PhoneIndex.kt feeds
-// it).
+// it, the rooms from the MCP gateway's Matrix server).
 
 package at.quickme.prism.assistant.core
 
@@ -274,9 +274,9 @@ object Lookup {
         }
     }
 
-    /** [rooms] for the phone's cache (assistant/PhoneIndex.kt), with when they were read and from which [homeserver]. */
-    fun encodeRooms(rooms: List<Matrix.Room>, homeserver: String, at: Long): String = buildJsonObject {
-        put("homeserver", homeserver)
+    /** [rooms] for the phone's cache (assistant/PhoneIndex.kt), with when they were read and from where ([source]: the gateway). */
+    fun encodeRooms(rooms: List<Matrix.Room>, source: String, at: Long): String = buildJsonObject {
+        put("source", source)
         put("at", at)
         put("rooms", JsonArray(rooms.map { r ->
             buildJsonObject {
@@ -284,21 +284,26 @@ object Lookup {
                 put("name", r.name)
                 put("direct", r.direct)
                 put("encrypted", r.encrypted)
+                put("lastActive", r.lastActive)
                 put("members", JsonArray(r.members.map(::JsonPrimitive)))
+                put("membersRead", r.membersRead)
             }
         }))
     }.toString()
 
-    /** The rooms of [encodeRooms] and when they were read; null when unreadable or from another homeserver. */
-    fun decodeRooms(body: String, homeserver: String): Pair<List<Matrix.Room>, Long>? = runCatching {
+    /** The rooms of [encodeRooms] and when they were read; null when unreadable or from another [source]. */
+    fun decodeRooms(body: String, source: String): Pair<List<Matrix.Room>, Long>? = runCatching {
         val root = Json.parseToJsonElement(body).jsonObject
-        if ((root["homeserver"] as? JsonPrimitive)?.contentOrNull != homeserver) return null
+        if ((root["source"] as? JsonPrimitive)?.contentOrNull != source) return null
         val at = (root["at"] as? JsonPrimitive)?.longOrNull ?: 0
         root["rooms"]!!.jsonArray.map { e ->
             val o = e as JsonObject
             fun s(k: String) = (o[k] as? JsonPrimitive)?.contentOrNull.orEmpty()
             fun b(k: String) = (o[k] as? JsonPrimitive)?.booleanOrNull == true
-            Matrix.Room(s("id"), s("name"), b("direct"), encrypted = b("encrypted"), members = (o["members"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull })
+            Matrix.Room(
+                s("id"), s("name"), b("direct"), lastActive = (o["lastActive"] as? JsonPrimitive)?.longOrNull ?: 0, encrypted = b("encrypted"),
+                members = (o["members"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull }, membersRead = b("membersRead"),
+            )
         } to at
     }.getOrNull()
 }

@@ -267,8 +267,9 @@ internal class LocalActionExecutor(
     // Messaging (is_message > 0.7)
     // 1. Resolve 1..N recipients locally via Lookup.people() + Lookup.chats() / Lookup.rooms()
     // 2. Fetch last 8 messages per target roomId in parallel via MatrixClient.messages(roomId, limit = 8)
+    //    (the MCP gateway's matrix__read_recent_messages)
     // 3. Make ONE fast, tool-less completion call returning [{"roomId": "!...", "body": "..."}]
-    // 4. Send in parallel via MatrixClient.send(roomId, body)
+    // 4. Send in parallel via MatrixClient.send(roomId, body) (matrix__send_text_message)
     // -------------------------------------------------------------------------
     private suspend fun executeMessage(utterance: String): LocalActionResult {
         val apiKey = Settings.assistantApiKey(app)

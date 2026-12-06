@@ -82,7 +82,8 @@ object Outbound {
     /**
      * Only definite recipient lookup failures (no match, ambiguous, not joined,
      * empty) permanently fail a message during resolution. Setup and transient
-     * errors (Matrix not configured, homeserver outage, auth hiccup) are skipped
+     * errors (no gateway key, gateway or homeserver outage, a Matrix account
+     * that lists no rooms yet, auth hiccup) are skipped
      * so a later sweep or another phone can resolve it.
      */
     fun isDefiniteResolutionError(e: Throwable): Boolean = e is Matrix.RecipientResolutionException
@@ -159,7 +160,7 @@ object Outbound {
         }
     }
 
-    /** Verifies against the live Matrix session (`whoami` and fresh joined rooms). */
+    /** Verifies against the live Matrix account (the gateway's `whoami` and fresh joined rooms). */
     fun verifyLiveMatrixTarget(
         roomId: String,
         account: String,
@@ -167,7 +168,7 @@ object Outbound {
         joinedRoomIds: Set<String>,
     ) {
         if (currentAccount != account) {
-            throw DeliveryTargetException("The phone's Matrix account changed after approval.")
+            throw DeliveryTargetException("The Matrix account the gateway sends as changed after approval.")
         }
         if (roomId !in joinedRoomIds) {
             throw DeliveryTargetException("The owner's Matrix account is no longer in room $roomId.")

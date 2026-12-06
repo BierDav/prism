@@ -101,17 +101,14 @@ internal fun lookupChecks() {
     )
 
     // --- The room cache ---
-    val cached = Lookup.encodeRooms(rooms, "https://q.at", 42)
-    val back = Lookup.decodeRooms(cached, "https://q.at")
+    val cached = Lookup.encodeRooms(rooms, "https://q.at/mcp", 42)
+    val back = Lookup.decodeRooms(cached, "https://q.at/mcp")
     check(back?.first == rooms && back.second == 42L, "rooms round-trip: ${back?.first}")
-    check(Lookup.decodeRooms(cached, "https://other.org") == null, "another homeserver's rooms aren't used")
-    check(Lookup.decodeRooms("garbage", "https://q.at") == null, "an unreadable cache")
-
-    // --- Rooms' members from sliding sync ---
-    val sliding = Matrix.decodeSlidingRooms(
-        """{"lists":{"rooms":{"ops":[{"op":"SYNC","room_ids":["!a:q.at"]}]}},"rooms":{"!a:q.at":{"is_dm":true,"heroes":[{"user_id":"@wa_436641234567:q.at","displayname":"Herbert"}]}}}""",
-    )
-    check(sliding.single().members == listOf("@wa_436641234567:q.at") && sliding.single().name == "Herbert", "a sliding sync room's heroes")
+    val read = listOf(Matrix.Room("!r:q.at", "R", direct = true, lastActive = 7, members = listOf("@wa_1:q.at"), membersRead = true))
+    check(Lookup.decodeRooms(Lookup.encodeRooms(read, "g", 1), "g")?.first == read, "what was read of the members, and when a room was active, round-trip")
+    check(Lookup.decodeRooms(cached, "https://other.org/mcp") == null, "another gateway's rooms aren't used")
+    check(Lookup.decodeRooms("""{"homeserver":"https://q.at","at":1,"rooms":[]}""", "https://q.at/mcp") == null, "the phone's own Matrix session's rooms aren't used")
+    check(Lookup.decodeRooms("garbage", "https://q.at/mcp") == null, "an unreadable cache")
 
     kotlin.check(failed == 0) { "Lookup: $failed failed" }
 }

@@ -51,10 +51,6 @@
 -keep class at.quickme.prism.rocky.** { *; }
 -dontwarn java.awt.**
 
-# The Matrix SDK loads the Android certificate verifier through JNI.
--keep class org.matrix.rustsdk.Android { native <methods>; }
--keep,includedescriptorclasses class org.rustls.platformverifier.** { *; }
-
 # The assistant's harness (assistant/Harness.kt) on JetBrains Koog: its
 # prompts and messages are kotlinx-serialization classes (the conversation is
 # stored as JSON), looked up through their companions; Koog's optional

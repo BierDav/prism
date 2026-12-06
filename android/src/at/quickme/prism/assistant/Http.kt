@@ -1,4 +1,4 @@
-// Plain HTTPS for the assistant's tools (Open-Meteo, the Matrix homeserver):
+// Plain HTTPS for the assistant's tools (Open-Meteo, the integrations gateway):
 // java.net, off the main thread, with short timeouts and errors that say what
 // the server answered. No Android here (it runs on a plain JVM too).
 
@@ -46,6 +46,8 @@ object Http {
             headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
             if (body != null) {
                 c.doOutput = true
+                // Streamed, not buffered: a POST the server may have acted on (a Matrix send) is never sent twice.
+                c.setFixedLengthStreamingMode(body.size)
                 if (headers.keys.none { it.equals("Content-Type", ignoreCase = true) }) {
                     c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 }

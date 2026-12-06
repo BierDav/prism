@@ -21,7 +21,7 @@ primitives:
   - id: android-app
     group: clients
     name: Android app
-    summary: Native Android client (Rocky replica, voice, approvals, questions, notifications).
+    summary: Native Android client (Rocky replica, voice, approvals, questions, notifications; the owner's accounts, Matrix included, through the MCP gateway).
     code:
       - android/
     docs:
@@ -92,13 +92,14 @@ primitives:
   - id: prism-sdk
     group: runtime
     name: Prism SDK (@prism/sdk)
-    summary: Scripting-first TypeScript SDK on Bun with credential proxy fetch, on-demand docs discovery, shared memory, a thread's status surface, and outbound Matrix messages.
+    summary: Scripting-first TypeScript SDK on Bun with credential proxy fetch, on-demand docs discovery, shared memory, a thread's status surface, and outbound Matrix messages the owner approves on their phone, sent through the MCP gateway.
     code:
       - sdk/
       - worker/src/agent_status.rs
       - rocky-prism/src/agent_status.rs
       - rocky-prism-ffi/src/api.rs
       - android/src/at/quickme/prism/assistant/OutboundMessages.kt
+      - android/src/at/quickme/prism/assistant/core/GatewayMatrix.kt
       - android/src/at/quickme/prism/assistant/core/PrismScriptTool.kt
     docs:
       - docs/prism-sdk.md

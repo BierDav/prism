@@ -6,6 +6,7 @@ import android.util.Log
 import at.quickme.prism.DeviceKey
 import at.quickme.prism.PrismApi
 import at.quickme.prism.Sample
+import at.quickme.prism.assistant.core.Matrix
 import at.quickme.prism.assistant.core.Outbound
 import at.quickme.prism.assistant.core.OutboundKeyValueStore
 import at.quickme.prism.shared.Approval
@@ -15,16 +16,27 @@ import at.quickme.prism.watch.Watch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** Resolves recipients for approval and sends approved messages with the phone's Matrix session. */
+/**
+ * Resolves recipients for approval and sends approved messages as the
+ * owner's Matrix account through the MCP gateway's Matrix server
+ * (MatrixClient over core/GatewayMatrix.kt): rooms and the account are read
+ * there, and the text goes out with its send_text_message.
+ */
 object OutboundMessages {
     private const val TAG = "PrismMessages"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sending = Mutex()
+    /** A sweep is due again (a recipient waited for rooms' members). */
+    private val again = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** The one sweep scheduled for that. */
+    @Volatile private var retry: Job? = null
 
     fun deliver(c: Context) {
         val app = c.applicationContext
@@ -52,6 +64,14 @@ object OutboundMessages {
                     throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Reading outbound messages failed", e)
+                } finally {
+                    // The next minute's member reads; nothing else would wake the sweep. One at a time.
+                    if (again.compareAndSet(true, false) && retry?.isActive != true) {
+                        retry = scope.launch {
+                            delay(65_000)
+                            deliver(app)
+                        }
+                    }
                 }
             }
         }
@@ -80,7 +100,7 @@ object OutboundMessages {
     }
 
     private suspend fun resolve(c: Context, matrix: MatrixClient, m: OutboundMessage) {
-        // Leave unsupported networks or unconfigured Matrix untouched so another
+        // Leave unsupported networks or a phone without the gateway untouched so another
         // phone or a later sweep can resolve the message.
         if (m.network != "matrix" || !matrix.configured) return
         val destination = runCatching {
@@ -101,6 +121,7 @@ object OutboundMessages {
                 },
                 onFailure = { e ->
                     if (e is CancellationException) throw e
+                    if (e is Matrix.RecipientPendingException) again.set(true)
                     if (!Outbound.isDefiniteResolutionError(e)) {
                         Log.w(TAG, "Skipping resolution of ${m.id} after non-terminal error: ${e.message}", e)
                         return
@@ -125,8 +146,8 @@ object OutboundMessages {
             resolved = Resolved.get(c, m.id),
             deliveryStore = Sent.store(c),
             now = { System.currentTimeMillis() },
-            fetchAccount = { matrix.me() },
-            fetchJoinedRooms = { matrix.rooms(fresh = true, limit = MatrixClient.ALL).map { it.id }.toSet() },
+            fetchAccount = { matrix.whoami() },
+            fetchJoinedRooms = { matrix.joinedIds() },
             claim = {
                 val approved = PrismApi.call(c) { claimMessage(m.id, key) }
                 Outbound.ApprovedTarget(
@@ -137,7 +158,9 @@ object OutboundMessages {
                     txnId = approved.txnId,
                 )
             },
-            sendMatrix = { roomId, text, txnId -> matrix.send(roomId, text, txnId) },
+            // The gateway's send takes no transaction ID: at most once rests on the phone's own
+            // Sent record (markSending before this call), as it did for encrypted rooms before.
+            sendMatrix = { roomId, text, _ -> matrix.send(roomId, text) },
             confirm = { id -> confirm(c, id) },
             reportDirect = { id, error -> reportDirect(c, id, error) },
             onSkip = { msg, e ->
