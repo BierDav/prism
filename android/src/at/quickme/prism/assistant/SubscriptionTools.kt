@@ -34,8 +34,6 @@ internal const val SCRIPT_API =
         "(no await, no promises, no timers, no modules). It has: " +
         "`state` (an object kept between runs as JSON, at most 64 KB, starts as {}; change it in place or assign it; a failed run keeps the old state); " +
         "`fetch(url, {method, headers, body})` → {status, ok, headers, text, json()} (public http(s) only, at most 20 per run, 2 MB and 20 s each; body a string or an object sent as JSON); " +
-        "`mail.search({from, to, subject, text, since, unseen, account, limit})` → [{id, account, from, to, subject, date, unseen}] newest first over the owner's mail accounts " +
-        "(since: seconds since 1970, a Date or an ISO date, default the last 3 days; account: a label or address, default all; limit at most 50, default 20; id is stable per message, for remembering it in state); " +
         "`notify({title, body, url, urgency})` or `notify(title, body)` (at most 5 per run; urgency only to override the subscription's); " +
         "`log(...)`/`console.log(...)` (the last 50 lines show with the run); `now` (the run's time, seconds since 1970); " +
         "`first` (true on the subscription's first run; in test_subscription, true when it starts from no state). A run may take 30 s; throwing fails it (the error shows on the subscription). " +

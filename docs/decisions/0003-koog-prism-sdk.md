@@ -2,6 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-12-04
+- **Superseded in part by:** [ADR 0004](0004-integrations-through-mcp-gateway.md): the `mail.*` and `moodle.*` calls are gone; `integrations.tools` and `integrations.call` reach the owner's accounts through the MCP gateway.
 
 ## Context
 

@@ -1,10 +1,9 @@
 // The owner's Google Contacts as the assistant reads and changes them
-// (assistant/GoogleContacts.kt): Google's People API answers turned into
-// Lookup's people, kept in a file between reads, and the bodies of a new
-// contact and of a change. The phone's own contact list isn't read; the
-// agents change the same contacts with `prism contacts` (the worker's
-// /v1/contacts). No Android here (tested on a plain JVM:
-// android/test/GooglePeopleTest.kt).
+// (assistant/GoogleContacts.kt), in the People API's shape
+// (GatewayContacts reads the gateway's answers into it): turned into
+// Lookup's people, kept in a file between reads, and what a change makes of
+// a contact. The phone's own contact list isn't read. No Android here (tested
+// on a plain JVM: android/test/GooglePeopleTest.kt).
 
 package at.quickme.prism.assistant.core
 
@@ -20,26 +19,6 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
 object GooglePeople {
-    const val BASE = "https://people.googleapis.com/v1"
-
-    /** What the assistant reads of a contact. */
-    const val FIELDS = "names,nicknames,phoneNumbers,emailAddresses,memberships,metadata"
-
-    /** Contacts only: not what the linked Google profiles say of them. */
-    const val CONTACT_ONLY = "sources=READ_SOURCE_TYPE_CONTACT"
-
-    /** The URL of one page of the owner's contacts. */
-    fun connectionsUrl(pageToken: String?): String =
-        "$BASE/people/me/connections?personFields=$FIELDS&$CONTACT_ONLY&pageSize=1000" +
-            (pageToken?.let { "&pageToken=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: "")
-
-    /** One page: its contacts as the API gave them, and the next page's token. */
-    fun page(body: String): Pair<List<JsonObject>, String?> {
-        val root = Json.parseToJsonElement(body).jsonObject
-        val people = (root["connections"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
-        return people to (root["nextPageToken"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
-    }
-
     private fun JsonObject.list(key: String): List<JsonObject> = (this[key] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
     private fun JsonObject.str(key: String): String = (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
 
@@ -104,21 +83,7 @@ object GooglePeople {
         root.list("people") to ((root["at"] as? JsonPrimitive)?.longOrNull ?: 0L)
     }.getOrNull()
 
-    /** A new contact's body. */
-    fun newContact(name: String, phone: String?, email: String?, nickname: String?): JsonObject {
-        val parts = name.trim().split(Regex("\\s+"), limit = 2)
-        return buildJsonObject {
-            put("names", JsonArray(listOf(buildJsonObject {
-                put("givenName", parts[0])
-                if (parts.size > 1) put("familyName", parts[1])
-            })))
-            if (!phone.isNullOrBlank()) put("phoneNumbers", JsonArray(listOf(buildJsonObject { put("value", phone.trim()) })))
-            if (!email.isNullOrBlank()) put("emailAddresses", JsonArray(listOf(buildJsonObject { put("value", email.trim()) })))
-            if (!nickname.isNullOrBlank()) put("nicknames", JsonArray(listOf(buildJsonObject { put("value", nickname.trim()) })))
-        }
-    }
-
-    /** A change to [p]: the fields it touches (updatePersonFields) and the body with [p]'s etag; null when nothing changes. */
+    /** A change to [p]: the fields it touches and each one's new list (GatewayContacts.update sends it). */
     class Change(val fields: String, val body: JsonObject)
 
     /**
@@ -166,15 +131,6 @@ object GooglePeople {
         }
         if (emails != values("emailAddresses")) body["emailAddresses"] = JsonArray(emails)
         if (body.isEmpty()) return null
-        val fields = body.keys.joinToString(",")
-        body["etag"] = JsonPrimitive(p.str("etag"))
-        // Google wants the contact's own source (as read, with its etag) in a change.
-        val source = ((p["metadata"] as? JsonObject)?.list("sources")).orEmpty().firstOrNull { it.str("type") == "CONTACT" }
-        if (source != null) {
-            body["metadata"] = buildJsonObject {
-                put("sources", JsonArray(listOf(source)))
-            }
-        }
-        return Change(fields, JsonObject(body))
+        return Change(body.keys.joinToString(","), JsonObject(body))
     }
 }

@@ -22,7 +22,7 @@ class AppTest {
     @Test fun gsound() = gsoundChecks()
     @Test fun subscriptions() = subscriptionsChecks()
     @Test fun gmessages() = gmessagesChecks()
-    @Test fun quickMe() = quickMeChecks()
+    @Test fun signIn() = signInChecks()
     @Test fun browser() = browserChecks()
     @Test fun speech() = speechChecks()
     @Test fun apkDelta() = apkDeltaChecks()

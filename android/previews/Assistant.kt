@@ -183,7 +183,7 @@ private fun AssistantWorkingPreview() = Transcript(
     transcript(
         Event.Said("Message Lukas on Matrix that I'm late"),
         Event.ToolStarted("x", Tools.MATRIX_SEND, "Messaging Lukas on Matrix"),
-        Event.ToolFinished("x", Tools.MATRIX_SEND, "Matrix isn't set up on this phone: connect Matrix on Prism's Phone tab (QuickMe)", failed = true),
+        Event.ToolFinished("x", Tools.MATRIX_SEND, "Matrix isn't set up on this phone: sign in to Matrix on Prism's Phone tab", failed = true),
         Event.Answer("Matrix isn't set up on this phone. Should I send Lukas an SMS instead?"),
         Event.Said("yes"),
         Event.ToolStarted("y", Tools.SEND_SMS, "Texting Lukas"),

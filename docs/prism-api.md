@@ -700,40 +700,6 @@ reports, and T3 owns it now (docs/placement.md).
 `defaultModel`, and the machine's projects from the replica's `projects` plus
 the scratch folder.
 
-## Mail, QuickMe and Moodle
-
-These are settings in the replica, written straight into it; nothing waits for the leader. docs/quickme.md has the whole
-picture.
-
-- `GET /v1/settings/mail` returns `{"accounts": [...]}`, shared/'s
-  `MailAccount`s (setting `mail.accounts`). `PUT` with the same body replaces
-  them. Each needs an `id`, an `email` and a `protocol` (`imap_smtp` or
-  `jmap`). `auth` is `password` (or absent) or `quickme`; a `quickme`
-  account is `imap_smtp` and names its `quickmeTarget`, `gmail` or
-  `microsoft`, and has no password.
-- `GET /v1/quickme` returns `{"signedIn", "username", "email", "name",
-  "identities": [{"target", "email", "name"}], "expiresAt", "error"}`, never
-  a token. `error` says why the session stopped working (QuickMe refused the
-  refresh); the app signs in again.
-- `PUT /v1/quickme/session` `{"refreshToken", "accessToken", "expiresIn",
-  "idToken"}` hands the app's fresh sign-in over: it stores
-  `quickme.session` (with `sub`, `username`, `email` and `name` from the ID
-  token's payload, unverified: it came from the token endpoint) and a first
-  `quickme.access` with this access token and no identities yet, which the
-  leader fills in at its next check. It returns what `GET /v1/quickme`
-  does; `400` without the tokens, a positive `expiresIn` or an ID token
-  that names a subject.
-- `DELETE /v1/quickme` removes both settings and the mail accounts with
-  `auth: "quickme"`, and returns what `GET /v1/quickme` does.
-- `GET /v1/quickme/access-token` returns `{"accessToken", "expiresAt"}`, the
-  leader's current QuickMe access token, for the Account API (a linked
-  account's token). `404` when nobody is signed in or QuickMe refused the
-  session, `409` with `code: "expired"` when the token has expired (the
-  leader is late, or hasn't refreshed yet).
-- `GET /v1/settings/moodle` returns `{"sites": [{"url", "token", "userId",
-  "fullName", "siteName"}]}` (setting `moodle.sites`). `PUT` with the same
-  body replaces them; each needs an `http(s)` `url` and a `token`.
-
 ## Placement profiles
 
 T3 owns them (docs/placement.md): the phone API's `/v1/placement` routes
@@ -742,8 +708,8 @@ and the `placement.changed` push are gone.
 ## Subscriptions
 
 A subscription is a small JavaScript script the assistant writes for the
-owner ("tell me when Theo updates t3skills", "ring my phone when Alexander's
-email arrives"), which the leading worker runs on a cron schedule in a
+owner ("tell me when Theo updates t3skills", "ring my phone when the
+ticket sale opens"), which the leading worker runs on a cron schedule in a
 sandbox (`worker/src/subscriptions.rs`). When it finds what the owner waits
 for, it calls `notify()`, and the apps notify with the subscription's
 urgency. Rocky tables: `subscriptions` (what devices write),
@@ -795,7 +761,6 @@ system and no process. What it has:
 | --- | --- |
 | `state` | An object kept between runs (JSON, at most 64 KB). Starts as `{}`. Change it in place or assign `state = {...}`. A failed run keeps the state from before it. |
 | `fetch(url, {method, headers, body})` | HTTP(S), returns `{status, ok, headers, text, json()}`. At most 20 a run, 2 MB each, 20 s each; `body` a string or an object (sent as JSON). Only public `http(s)` addresses: no cluster-internal or private ones. |
-| `mail.search({from, to, subject, text, since, unseen, account, limit})` | The owner's mail accounts (Phone tab › Mail; IMAP and JMAP), newest first (over IMAP, `text` must be ASCII): `[{id, account, from, to, subject, date, unseen}]`. `since` is seconds since 1970, a `Date` or an ISO date (default: the last 3 days); `account` an account's label or address (default: all); `limit` at most 50 (default 20). `id` is stable per message (its Message-ID), for remembering what was seen in `state`. |
 | `notify({title, body, url, urgency})` or `notify(title, body)` | Sends a notification. At most 5 a run. |
 | `log(...)` / `console.log(...)` | Lines shown with the run (the last 50). |
 | `now` | The run's time, seconds since 1970. |

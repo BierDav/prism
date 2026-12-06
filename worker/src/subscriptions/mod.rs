@@ -1,7 +1,7 @@
 //! The leader runs the owner's subscriptions (docs/prism-api.md,
 //! "Subscriptions"): each enabled one when its cron schedule comes round (or
 //! a device asked for a run), in QuickJS (`runtime`), with `fetch` to the
-//! public internet (`net`) and the owner's mail (`mail`). What `notify()`
+//! public internet (`net`). What `notify()`
 //! sent becomes `subscription_events` rows and `subscription.fired` pushes;
 //! the state, the outcome and the next run go to `subscription_state`. It
 //! also runs the dry runs devices ask for (`subscription_tests`).
@@ -10,7 +10,6 @@
 //! back. Three failures in a row open a `SubscriptionFailing` warning alert,
 //! which the next successful run ends (or pausing or deleting it).
 
-pub mod mail;
 pub mod net;
 pub mod runtime;
 
@@ -19,7 +18,7 @@ use futures_util::StreamExt;
 use rocky_prism::{
     Notification, SubscriptionEventRow, SubscriptionRow, SubscriptionStateRow, next_run,
 };
-use runtime::{FetchRequest, FetchResponse, Host, MailItem, MailQuery, RunInput, RunOutput};
+use runtime::{FetchRequest, FetchResponse, Host, RunInput, RunOutput};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -40,55 +39,21 @@ const PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
 const MAX_LOG_CHARS: usize = 4_000;
 const MAX_ERROR_CHARS: usize = 2_000;
 
-/// What the scripts reach: the public internet and the owner's mail.
+/// What the scripts reach: the public internet.
 struct WorkerHost {
     runtime: tokio::runtime::Handle,
-    accounts: Vec<mail::MailAccount>,
-    tokens: crate::quickme::MailTokens,
-    now: i64,
 }
 
 impl Host for WorkerHost {
     fn fetch(&self, request: FetchRequest, deadline: Instant) -> Result<FetchResponse, String> {
         self.runtime.block_on(net::fetch(request, deadline))
     }
-
-    fn mail_search(&self, query: MailQuery, deadline: Instant) -> Result<Vec<MailItem>, String> {
-        self.runtime.block_on(mail::search(
-            &self.accounts,
-            &query,
-            self.now,
-            deadline,
-            &self.tokens,
-        ))
-    }
 }
 
 /// Runs `script` from `state_json` on a blocking thread.
-async fn run_script(
-    work: &LeaderWork,
-    script: &str,
-    state_json: &str,
-    first: bool,
-    now: i64,
-) -> RunOutput {
-    let accounts = match work.client.get_setting(mail::MAIL_SETTING).await {
-        Ok(Some(json)) => mail::parse_accounts(&json),
-        _ => Vec::new(),
-    };
-    let tokens = if accounts
-        .iter()
-        .any(|a| a.auth == crate::quickme::AUTH_QUICKME)
-    {
-        crate::quickme::MailTokens::load(&work.client, &work.cfg, now).await
-    } else {
-        crate::quickme::MailTokens::none()
-    };
+async fn run_script(script: &str, state_json: &str, first: bool, now: i64) -> RunOutput {
     let host = Arc::new(WorkerHost {
         runtime: tokio::runtime::Handle::current(),
-        accounts,
-        tokens,
-        now,
     });
     let (script, state) = (script.to_string(), state_json.to_string());
     let run = tokio::task::spawn_blocking(move || {
@@ -204,7 +169,7 @@ pub async fn run_tests(work: &LeaderWork) -> Result<(), String> {
             let state = t.state_json.trim();
             let first = state.is_empty() || state == "{}";
             let state = if state.is_empty() { "{}" } else { state };
-            let out = run_script(work, &t.script, state, first, now).await;
+            let out = run_script(&t.script, state, first, now).await;
             let result = out.test_json().to_string();
             if let Err(err) = work
                 .client
@@ -363,7 +328,7 @@ async fn run_one(
     } else {
         s.state_json.clone()
     };
-    let out = run_script(work, &sub.script, &input_state, first, now).await;
+    let out = run_script(&sub.script, &input_state, first, now).await;
     s.runs += 1;
     s.last_run_at = now;
     s.handled_run_request = s.handled_run_request.max(sub.run_requested_at);

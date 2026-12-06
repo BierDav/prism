@@ -6,4 +6,5 @@ Durable decisions that shape Prism's primitives. When adding or superseding an A
 | --- | --- | --- | --- |
 | [0001](0001-vendor-agnostic-platform.md) | Vendor-agnostic platform core | accepted | 2026-12-03 |
 | [0002](0002-inbox-and-garden.md) | Unified Inbox and Garden | accepted | 2026-12-03 |
-| [0003](0003-koog-prism-sdk.md) | Koog agents use a batched Prism SDK surface | accepted | 2026-12-04 |
+| [0003](0003-koog-prism-sdk.md) | Koog agents use a batched Prism SDK surface | accepted (`mail.*`, `moodle.*` superseded by 0004) | 2026-12-04 |
+| [0004](0004-integrations-through-mcp-gateway.md) | The owner's accounts go through the CLIProxy MCP gateway | accepted | 2026-12-06 |

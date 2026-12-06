@@ -141,9 +141,7 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   which the T3 hosts register) and `t3.config` (the routing the devices
   read; both in docs/direct-fix.md), `prism.launch.<table>.<request_id>#…`
   (a request's launch record, one row per attempt, state and writer,
-  "Launch records"), `mail.accounts` and
-  `moodle.sites` (what the apps set up), `quickme.session` and
-  `quickme.access` (the owner's QuickMe session, "QuickMe session" below).
+  "Launch records").
 - `publications(...)`: services the dev hosts publish while `prism publish`
   runs ("Publications").
 - `android_releases(package, version_code, version_name, sha256, size, uploaded_at, uploaded_by, stored_on)`:
@@ -324,10 +322,7 @@ an ack for the current epoch.
   when you know the old leader is down**.
 
 Switch-on order:
-1. Roll out the new worker image to all worker pods. **Deploy note (QuickMe
-   rollout)**: because the StatefulSet uses `OnDelete`, delete all three worker
-   pods together for this upgrade (a short Prism outage) so no old Lease-based
-   QuickMe refresher runs alongside the new named `quickme_refresher`.
+1. Roll out the new worker image to all worker pods.
 2. Roll out the new `prism` binary to all dev hosts via `fleet`.
 3. Switch leadership live via the admin route on loopback in a worker pod
    (using the admin token):
@@ -391,26 +386,6 @@ the run link. A later failure updates the description, and a run that passes
 ends the alert. The repositories are public; the worker sends the Fork Kit
 token when it has one, which only lifts GitHub's anonymous rate limit.
 
-### QuickMe session
-
-The node named by `quickme_refresher` keeps the owner's QuickMe session
-(`worker/src/quickme.rs`, docs/quickme.md). When the setting is empty,
-`prism-worker-0` refreshes. Each refresh rotates the token, so when moving
-the role to david-server, restart pod 0 with `quickme_refresher` set to
-`david-server` before starting the david-server host with that setting.
-
-The refresher checks every minute. It refreshes when the access token has
-less than 20 minutes left, is missing or empty, or belongs to a previous
-sign-in. It stores the rotated refresh token before the access token and
-the linked accounts. It adds any new Gmail and Microsoft addresses to
-`mail.accounts`. On `invalid_grant` it marks the session refused and waits
-for a new sign-in. Other failures are tried again the next minute. A
-successful rotation logs its completion without credentials.
-
-The refresher and subscriptions both use `quickme_url`, falling back to
-`PRISM_QUICKME_URL` and then `https://auth.quickme.at`. The pods reach it
-through a `hostAliases` entry in `deploy/worker.yaml`.
-
 ### Subscriptions
 
 The leader runs the owner's subscriptions (`worker/src/subscriptions/`,
@@ -421,11 +396,7 @@ A script runs in QuickJS on a blocking thread, with a 30-second deadline
 (the interrupt handler stops it), 64 MB of memory and 1 MB of stack, and only
 what the host gives it: `fetch` resolves each host itself and refuses
 loopback, private, NetBird and directly attached LAN addresses at every
-redirect hop, and `mail.search` reads the accounts in the
-`mail.accounts` setting read-only (IMAP `EXAMINE` and `BODY.PEEK`, or JMAP;
-an account with `auth: "quickme"` signs in with `AUTHENTICATE XOAUTH2` and
-the token QuickMe's Account API gives for its `quickmeTarget`, asked for
-right before it connects).
+redirect hop.
 A successful run keeps the script's `state`; the notifications it sent
 become `subscription_events` rows, which the leader posts as
 `subscription.fired` (a push outbox over the last hour, keyed by event).
@@ -802,19 +773,6 @@ The worker keeps the paths that outside callers use:
   `docs/prism-api.md`.
 - `POST /v1/publications`, `PUT|DELETE /v1/publications/{id}`: `prism
   publish` creates, renews and ends a publication (machine token, "Publications")
-- `GET|POST /v1/contacts`, `GET|PATCH|DELETE /v1/contacts/{id}`: `prism
-  contacts`, the owner's Google Contacts for agents (machine token of a dev
-  host, one in `publish.machines`; worker/src/contacts.rs). The worker asks
-  Google's People API (`PRISM_PEOPLE_URL`, Google's by default) with the
-  token of the Gmail account linked in QuickMe (docs/quickme.md). A contact
-  is the People API's `Person` with `id` (its `resourceName` without
-  `people/`); `GET /v1/contacts?q=` keeps those whose names, nicknames,
-  numbers or addresses hold all the words. `POST` takes a `Person`, `PATCH`
-  replaces the fields it gives (the worker reads the etag unless given).
-  JSON errors `{error}`: `403` another machine, `409` a `PATCH` whose etag
-  is no longer the contact's, `503` no Gmail token or one without the
-  contacts scope, `424` a write Google failed (it may have
-  happened: check before retrying, which the client doesn't do for 4xx)
 - `GET /v1/memories[?q=]`, `GET|PUT|DELETE /v1/memories/{key}`: the
   agents' shared memory (machine token of a dev host, one in
   `publish.machines`; worker/src/memories.rs, rocky-prism/src/memories.rs,
@@ -2114,7 +2072,6 @@ over requests.
 
 | Host config | Values |
 | --- | --- |
-| `quickme_refresher`, `quickme_url` | `david-server` for the rollout, with the QuickMe origin if different from the default. |
 | `alertmanager_url` | Worker's internal Alertmanager URL (alerts move to the cluster alerts API in a follow-up). |
 | `push.url`, `push.topic` | `https://ntfy.quickme.at` and `prism-events` (defaults). |
 | `text_generation.url`, `text_generation.model` | `https://ai.quickme.at/v1` and the model for project selection. |
@@ -2135,8 +2092,7 @@ GitHub polls wait for their token.
 
 Keep the workers' Lease Role and RoleBinding (`get`, `create` and `update`
 on `leases`): `"lease"` stays the default leader, and the Lease holder keeps
-renewing it while a host leads. Set `quickme_refresher` on
-the workers before enabling the david-server refresher. Keep Alertmanager's
+renewing it while a host leads. Keep Alertmanager's
 webhook route and token mounted through the transition. Verify that every
 host reaches Alertmanager and ClickHouse through NetBird and can probe each
 worker via the existing Rocky ingress.

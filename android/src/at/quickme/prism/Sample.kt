@@ -357,15 +357,13 @@ if (!first && state.sha && latest !== state.sha) {
 }
 state.sha = latest;"""
 
-    private const val MAIL_SCRIPT = """// Alexander's offer: ring once it arrives.
-const found = mail.search({ from: "alexander.huber@example.com", subject: "Angebot", since: now - 7 * 86400 });
-state.seen = state.seen || [];
-for (const m of found) {
-  if (state.seen.includes(m.id)) continue;
-  state.seen.push(m.id);
-  if (!first) notify({ title: "Alexander's offer arrived", body: m.subject });
-}
-log("checked " + found.length + " messages");"""
+    private const val TICKETS_SCRIPT = """// The ticket sale: ring once it opens.
+const r = fetch("https://example.org/tickets/festival-2027");
+if (!r.ok) throw new Error("the shop answered " + r.status);
+const open = !r.text.includes("Coming soon");
+if (open && !state.open && !first) notify({ title: "The ticket sale is open", url: "https://example.org/tickets/festival-2027" });
+state.open = open;
+log(open ? "on sale" : "not yet");"""
 
     private const val STATUS_SCRIPT = """// The status page: tell me when an incident opens.
 const r = fetch("https://www.githubstatus.com/api/v2/incidents/unresolved.json");
@@ -385,9 +383,9 @@ state.open = open;"""
                 lastRunAt = now - 11 * 60, lastStatus = "ok", lastLog = "", nextRunAt = now + 19 * 60, runs = 287, fired = 3,
             ),
             Subscription(
-                "sub-offer", "Alexander's offer", "Ring my phone when Alexander's email with the offer arrives", MAIL_SCRIPT, "*/5 * * * *",
+                "sub-tickets", "Ticket sale", "Ring my phone when the ticket sale opens", TICKETS_SCRIPT, "*/5 * * * *",
                 "Europe/Vienna", Urgency.RING, true, "david-pixel", now - 2 * 3600, now - 2 * 3600,
-                lastRunAt = now - 3 * 60, lastStatus = "ok", lastLog = "checked 4 messages", nextRunAt = now + 2 * 60, runs = 24,
+                lastRunAt = now - 3 * 60, lastStatus = "ok", lastLog = "not yet", nextRunAt = now + 2 * 60, runs = 24,
             ),
             Subscription(
                 "sub-status", "GitHub incidents", "Let me know when GitHub has an incident", STATUS_SCRIPT, "0 8-18 * * 1-5",
