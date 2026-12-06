@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -57,7 +58,6 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.LifecycleResumeEffect
 import at.quickme.prism.assistant.ScreenPrivacy
 import at.quickme.prism.assistant.core.ScreenExclusions
 import at.quickme.prism.netbird.Netbird
@@ -160,12 +160,6 @@ fun PhoneTab(padding: PaddingValues) {
             DeviceKeyStatus.failed("Unusable: ${e.message}")
         }
     }
-    // Read again whenever the tab comes back (from the Models page).
-    var models by remember { mutableStateOf(ModelsActivity.summary(context)) }
-    LifecycleResumeEffect(Unit) {
-        models = ModelsActivity.summary(context)
-        onPauseOrDispose {}
-    }
     var excludedApps by remember { mutableStateOf(ScreenPrivacy.excludedPackages(context)) }
     var editingExcludedApps by remember { mutableStateOf(false) }
     PhoneContent(
@@ -178,8 +172,7 @@ fun PhoneTab(padding: PaddingValues) {
         onHotspot = { context.startActivity(HotspotActivity.intent(context)) },
         onCheckUpdates = { Updater.checkSoon(context) },
         onShell = { Shell.openSetup(context) },
-        models = models,
-        onModels = { context.startActivity(ModelsActivity.intent(context)) },
+        models = { ModelsSection() },
         matrix = {
             if (PrismApi.enrolled(context)) {
                 MatrixSection()
@@ -216,9 +209,8 @@ internal fun PhoneContent(
     onCheckUpdates: () -> Unit,
     onRelease: () -> Unit,
     matrix: @Composable () -> Unit = {},
-    /** The models' line (ModelsActivity.summary); null hides the row. */
-    models: String? = null,
-    onModels: () -> Unit = {},
+    /** The Assistant section (ModelsSection). */
+    models: @Composable () -> Unit = {},
     onShell: () -> Unit = {},
     onHotspot: () -> Unit = {},
     excludedAppsCount: Int = ScreenExclusions.DEFAULT_PACKAGES.size,
@@ -232,7 +224,7 @@ internal fun PhoneContent(
     LazyColumn(
         // Below the top bar, not under it: D-pad focus moves down from the bar's buttons
         // only into what lies wholly below them (the list counts as one block).
-        Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()),
+        Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()).imePadding(),
         contentPadding = listPadding(padding, top = 8.dp,
             bottom = padding.calculateBottomPadding() + 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -264,18 +256,7 @@ internal fun PhoneContent(
                 }
             }
         }
-        if (models != null) {
-            item { SectionHeader("Assistant", Modifier.padding(start = 4.dp, top = 8.dp)) }
-            item {
-                Panel {
-                    StatusRow(PrismIcons.Sparkle, "Models", models, if (models.startsWith("No assistant model")) Health.Busy else Health.Good) {
-                        FilledTonalIconButton(onClick = onModels) {
-                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Model settings")
-                        }
-                    }
-                }
-            }
-        }
+        item { models() }
         item { matrix() }
         item { SectionHeader("Device", Modifier.padding(start = 4.dp, top = 8.dp)) }
         item {

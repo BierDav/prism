@@ -1,4 +1,4 @@
-// The gateway's model list for the Models page (assistant/core/ModelList.kt),
+// The gateway's model list for the Phone tab's model fields (assistant/core/ModelList.kt),
 // on a plain JVM:
 //
 //   ./kotlin test -m android
