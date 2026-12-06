@@ -99,7 +99,7 @@ private fun ComposerIdlePreview() = ComposerSample("", margin = 40)
 @Composable
 private fun ComposerTypingPreview() = ComposerSample("Fix the stale Paperless backup on david-server", margin = 8)
 
-/** Listening: the voice's bars and the stop, in the margins. */
+/** Listening: the voice's bars and the pulsing mic, in the margins. */
 @DarkScreenPreview
 @Composable
 private fun ComposerListeningPreview() = ComposerSample("", margin = 40, voice = listeningVoice())

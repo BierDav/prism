@@ -1839,8 +1839,9 @@ private fun dragGrowth(pull: Float, threshold: Float): Float {
  * keyboard is up, there is text or something is attached, two rows, the text
  * across the whole card and the buttons under it, the attachments above it. The change animates: the text widens and moves,
  * the buttons drop below it and the card grows. While Prism listens, the text
- * gives way to the voice's bars and send to a pulsing stop; a tap on the bars
- * stops too but keeps the words for editing.
+ * gives way to the voice's bars and the mic pulses; a tap on it stops
+ * listening (and sends once speech is heard), a tap on the bars stops too but
+ * keeps the words for editing.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -1876,7 +1877,6 @@ private fun Composer(
 ) {
     val voiceActive = voice?.active == true
     val speaking = voiceActive && voice.speaking
-    val waiting = voiceActive && !voice.speaking
     val colors = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
     // Two rows for what is in the card (text, attachments): animated on its
@@ -2126,13 +2126,13 @@ private fun Composer(
                         }
                     },
                 )
-                // At the card's end: the mic (and its stop state while speaking)
-                // beside the send/stop slot. Both stay reachable while a turn runs.
+                // At the card's end: the mic beside the send/stop slot; it stays the
+                // mic, pulsing, all the while it listens (also once speech is heard).
+                // Both stay reachable while a turn runs.
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     val mic = onMic?.takeIf { !sending || onStop != null }
                     if (mic != null) Box(Modifier.then(parts.mic).size(48.dp), contentAlignment = Alignment.Center) {
-                        if (speaking) ListeningStop(onClick = mic, animate = animate)
-                        else MicButton(onClick = mic, pulsing = waiting, animate = animate)
+                        MicButton(onClick = mic, pulsing = voiceActive, animate = animate, sends = speaking)
                     }
                     SendSlot(
                         shown = sendShown,
@@ -2358,14 +2358,14 @@ private fun listeningShown(on: Boolean, animate: Boolean): Float {
 /**
  * Gemini's floaty mic (the Google app's Mic, its MicPeer in the floaty's
  * mode): idle, only its 28 dp glyph in onSurface, no disc. While it listens
- * and no one speaks yet ([pulsing]), a disc in the primary container (primary
- * fixed dim in the light) fades in behind the glyph, now onPrimaryContainer,
+ * ([pulsing]), also once speech is heard, a disc in the primary container
+ * (primary fixed dim in the light) fades in behind the glyph, now onPrimaryContainer,
  * and a second disc of the same colour breathes out from under it ([pulse]).
  * The discs are 43 dp: Gemini's 48 dp ovals inside their 5 dp transparent
- * stroke.
+ * stroke. Once speech is heard ([sends]), a tap ends listening and sends.
  */
 @Composable
-internal fun MicButton(onClick: () -> Unit, pulsing: Boolean, animate: Boolean, modifier: Modifier = Modifier) {
+internal fun MicButton(onClick: () -> Unit, pulsing: Boolean, animate: Boolean, modifier: Modifier = Modifier, sends: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < 0.5f
     val fill = if (dark) colors.primaryContainer else colors.primaryFixedDim
@@ -2380,45 +2380,13 @@ internal fun MicButton(onClick: () -> Unit, pulsing: Boolean, animate: Boolean, 
                 drawCircle(fill.copy(alpha = fill.alpha * shown), r)
             }
             .clip(CircleShape)
-            .clickable(onClickLabel = if (pulsing) "Stop listening" else "Speak to Prism", onClick = onClick),
+            .clickable(onClickLabel = if (sends) "Stop listening and send" else if (pulsing) "Stop listening" else "Speak to Prism", onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
             GeminiIcons.Mic, if (pulsing) "Listening" else "Speak to Prism", Modifier.size(28.dp),
             tint = if (pulsing) colors.onPrimaryContainer else colors.onSurface,
         )
-    }
-}
-
-/**
- * Gemini's stop while speech is being heard (its PulsingButton, listening): a
- * 44 dp button in the highest surface container (dark; the surface container
- * in the light) with the stop in the primary colour, over a disc of the
- * primary container at half opacity that breathes as the mic's does.
- */
-@Composable
-internal fun ListeningStop(onClick: () -> Unit, animate: Boolean, modifier: Modifier = Modifier) {
-    val colors = MaterialTheme.colorScheme
-    val dark = colors.background.luminance() < 0.5f
-    val scale = pulse(animate)
-    val shown = listeningShown(true, animate)
-    val ring = colors.primaryContainer.copy(alpha = 0.5f)
-    Box(
-        modifier.size(48.dp).drawBehind {
-            drawCircle(ring.copy(alpha = ring.alpha * shown), DiscDiameter.toPx() / 2 * scale)
-        },
-        contentAlignment = Alignment.Center,
-    ) {
-        Surface(
-            onClick = onClick, shape = CircleShape,
-            color = if (dark) colors.surfaceContainerHighest else colors.surfaceContainer,
-            contentColor = colors.primary,
-            modifier = Modifier.size(44.dp),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(GeminiIcons.Stop, "Stop listening and send", Modifier.size(24.dp))
-            }
-        }
     }
 }
 
