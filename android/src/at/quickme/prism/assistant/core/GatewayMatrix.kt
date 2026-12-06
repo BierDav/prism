@@ -161,6 +161,13 @@ object GatewayMatrix {
     }
 
     /** The rooms whose members are still to be read, most recent first, at most [max]. */
+    /** Whether a failed read's [message] may be the room's own fault (not a rate limit, an outage or no connection). */
+    fun roomFailure(message: String?): Boolean {
+        val m = message.orEmpty().lowercase()
+        return listOf("rate limit", "too many requests", "429", "http 5", "timeout", "timed out", "connection", "unavailable", "isn't enabled", "refused this phone")
+            .none { it in m }
+    }
+
     fun unread(rooms: List<Matrix.Room>, max: Int): List<Matrix.Room> = rooms.filter { !it.membersRead }.take(max)
 
     /**
