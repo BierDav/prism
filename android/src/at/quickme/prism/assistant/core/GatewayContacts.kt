@@ -12,7 +12,8 @@
 // and "Next page token: …" after a page. Read here into the People API's
 // shape (resourceName, names, nicknames, phoneNumbers, emailAddresses), which
 // GooglePeople turns into the lookup's people. Starred contacts aren't in
-// that text, so none come first.
+// that text, so none come first. Only the leading fields are read: the
+// detailed form goes on with free text (notes) that may look like them.
 
 package at.quickme.prism.assistant.core
 
@@ -81,6 +82,9 @@ object GatewayContacts {
                 "Phones" -> list = phones
                 "Email" -> emails += labelled(value)
                 "Emails" -> list = emails
+                // The formatter puts these first; what follows (organization, notes, custom fields) may hold
+                // free text such as "Email: …" that isn't the contact's.
+                else -> break
             }
         }
         return buildJsonObject {
@@ -112,28 +116,41 @@ object GatewayContacts {
     }
 
     /**
-     * manage_contact's arguments for [change] (GooglePeople.change: the
-     * fields it touches, each whole) to the contact [id]: every changed field
-     * replaced by its new list.
+     * manage_contact's calls for [change] (GooglePeople.change: each field it
+     * touches, whole) to the contact [id], as it was [before]: first the
+     * values it drops (mode remove), then the ones it adds (mode merge). The
+     * entries it keeps aren't sent, so they keep their kinds (Mobile, Work).
      */
-    fun update(id: String, change: GooglePeople.Change): JsonObject = buildJsonObject {
-        put("action", "update")
-        put("contact_id", id)
-        fun values(key: String) = (change.body[key] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.get("value")?.let { v -> (v as? JsonPrimitive)?.contentOrNull } }
-        for (field in change.fields.split(',')) when (field) {
-            "nicknames" -> {
-                put("nicknames", JsonArray(values("nicknames").map { v -> buildJsonObject { put("value", v) } }))
-                put("nicknames_mode", "replace")
-            }
-            "phoneNumbers" -> {
-                put("phones", JsonArray(values("phoneNumbers").map { v -> buildJsonObject { put("number", v) } }))
-                put("phones_mode", "replace")
-            }
-            "emailAddresses" -> {
-                put("emails", JsonArray(values("emailAddresses").map { v -> buildJsonObject { put("address", v) } }))
-                put("emails_mode", "replace")
+    fun update(id: String, before: JsonObject, change: GooglePeople.Change): List<JsonObject> {
+        // Each field: its name in manage_contact, how an entry is sent, its mode's name.
+        val fields = listOf(
+            Triple("nicknames", "nicknames", "value"),
+            Triple("phoneNumbers", "phones", "number"),
+            Triple("emailAddresses", "emails", "address"),
+        )
+        fun values(o: JsonObject, key: String) = (o[key] as? JsonArray).orEmpty()
+            .mapNotNull { ((it as? JsonObject)?.get("value") as? JsonPrimitive)?.contentOrNull }
+        val removed = LinkedHashMap<String, Pair<String, List<String>>>()
+        val added = LinkedHashMap<String, Pair<String, List<String>>>()
+        for ((key, param, entry) in fields) {
+            if (key !in change.fields.split(',')) continue
+            val old = values(before, key)
+            val new = values(change.body, key)
+            (old - new.toSet()).takeIf { it.isNotEmpty() }?.let { removed[param] = entry to it }
+            (new - old.toSet()).takeIf { it.isNotEmpty() }?.let { added[param] = entry to it }
+        }
+        fun call(of: Map<String, Pair<String, List<String>>>, mode: String) = buildJsonObject {
+            put("action", "update")
+            put("contact_id", id)
+            for ((param, e) in of) {
+                put(param, JsonArray(e.second.map { v -> buildJsonObject { put(e.first, v) } }))
+                put("${param}_mode", mode)
             }
         }
+        return listOfNotNull(
+            removed.takeIf { it.isNotEmpty() }?.let { call(it, "remove") },
+            added.takeIf { it.isNotEmpty() }?.let { call(it, "merge") },
+        )
     }
 
     /** The contact ID in manage_contact's answer ("Contact ID: c123"), if it says one. */

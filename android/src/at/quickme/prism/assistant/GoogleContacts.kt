@@ -21,14 +21,14 @@ internal object GoogleContacts {
 
     private fun file(c: Context) = File(c.applicationContext.noBackupFilesDir, "google-contacts.json")
 
-    /** The gateway's [name] tool for contacts; says why when there is none. */
+    /** The gateway's [name] tool for contacts (asking the gateway again once when the tools kept lack it); says why when there is none. */
     private suspend fun tool(c: Context, name: String): McpGateway.Tool {
-        val tools = try {
-            Integrations.tools(c)
+        suspend fun find(): McpGateway.Tool? = try {
+            GatewayContacts.find(Integrations.tools(c), name)
         } catch (e: IllegalStateException) {
             throw IllegalStateException("Google Contacts aren't reachable: ${e.message}")
         }
-        val tool = GatewayContacts.find(tools, name)
+        val tool = find() ?: run { Integrations.forget(); find() }
             ?: throw IllegalStateException("Google Contacts aren't connected: the integrations gateway has no $name tool.")
         if (GatewayContacts.wantsEmail(tool)) {
             throw IllegalStateException("The gateway's Google server asks for the owner's address (user_google_email); it should fill it in itself.")
@@ -36,8 +36,9 @@ internal object GoogleContacts {
         return tool
     }
 
+    /** The whole answer: a page of a thousand contacts runs far past what the model may get. */
     private suspend fun call(c: Context, name: String, arguments: JsonObject): String =
-        Integrations.call(c, tool(c, name).name, arguments)
+        Integrations.call(c, tool(c, name).name, arguments, limit = null)
 
     /** The contacts as last read (from the file after a restart), with the wall-clock time; null when never read. */
     fun kept(c: Context): Pair<List<JsonObject>, Long>? =
@@ -72,7 +73,10 @@ internal object GoogleContacts {
     suspend fun create(c: Context, arguments: JsonObject): JsonObject =
         one(call(c, GatewayContacts.MANAGE, arguments), "new")
 
-    /** Makes [change] to the contact [id]: it as Google has it after. */
-    suspend fun update(c: Context, id: String, change: GooglePeople.Change): JsonObject =
-        one(call(c, GatewayContacts.MANAGE, GatewayContacts.update(id, change)), "changed")
+    /** Makes [change] to the contact [id], as it was [before]: it as Google has it after. */
+    suspend fun update(c: Context, id: String, before: JsonObject, change: GooglePeople.Change): JsonObject {
+        var after = before
+        for (arguments in GatewayContacts.update(id, before, change)) after = one(call(c, GatewayContacts.MANAGE, arguments), "changed")
+        return after
+    }
 }

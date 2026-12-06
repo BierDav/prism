@@ -37,7 +37,8 @@ internal fun waitsChecks() {
     // --- Stored ---
     check(Waits.decode(Waits.encode(listOf(later, agent))) == listOf(later, agent), "waits round-trip")
     check(Waits.decode(null).isEmpty() && Waits.decode("not json").isEmpty(), "unreadable waits are none")
-    check(Waits.decode("""[{"id":"w","conversationId":"c","kind":"email","then":"x","createdAt":1,"expiresAt":2,"uidNext":120}]""").single().agentId == "", "unknown fields (an old email wait's) are ignored")
+    check(Waits.decode("""[{"id":"w","conversationId":"c","kind":"t3_agent","then":"x","createdAt":1,"expiresAt":2,"later":true}]""").single().id == "w", "unknown fields are ignored")
+    check(Waits.decode("""[{"id":"w","conversationId":"c","kind":"email","then":"x","createdAt":1,"expiresAt":2,"uidNext":120}]""").isEmpty(), "an old email wait is dropped")
 
     // --- When they're met ---
     check(!Waits.expired(later, now) && Waits.expired(agent, now + 3_600_000L), "expiry")

@@ -58,9 +58,9 @@ internal fun googlePeopleChecks() {
     val nicks = add?.body?.get("nicknames")?.jsonArray?.map { it.jsonObject["value"]!!.jsonPrimitive.content }
     check(nicks == listOf("Alex", "Alexander Nikolaus", "Xandi"), "added once, a name it had (any case) not again: $nicks")
     check(
-        GatewayContacts.update("c1", add!!).toString() ==
-            """{"action":"update","contact_id":"c1","nicknames":[{"value":"Alex"},{"value":"Alexander Nikolaus"},{"value":"Xandi"}],"nicknames_mode":"replace"}""",
-        "the change as manage_contact's arguments: the whole new list, replacing",
+        GatewayContacts.update("c1", first, add!!).map { it.toString() } ==
+            listOf("""{"action":"update","contact_id":"c1","nicknames":[{"value":"Xandi"}],"nicknames_mode":"merge"}"""),
+        "adding a nickname sends only it, merged: the others keep their kinds",
     )
     val removed = GooglePeople.change(first, removeNicknames = listOf("ALEX"))
     check(removed?.body?.get("nicknames")?.jsonArray?.size == 1, "removing a nickname, any case")
@@ -80,8 +80,19 @@ internal fun googlePeopleChecks() {
     check(left == listOf("+43 1 234567 x43"), "an extension stays apart: $left")
     check(GooglePeople.sameNumber("+43 (0)660 1234567", "0660 1234567") && !GooglePeople.sameNumber("+43 660 1234567", "+43 660 12345678"), "whole numbers")
     check(GooglePeople.isId("c123") && !GooglePeople.isId("coach") && !GooglePeople.isId("c"), "a contact's ID, not a nickname")
-    val goneArgs = GatewayContacts.update("c1", gone!!)
-    check(goneArgs["phones"]!!.jsonArray.isEmpty() && goneArgs["phones_mode"]!!.jsonPrimitive.content == "replace", "removing the last number replaces them with none")
+    check(
+        GatewayContacts.update("c1", first, gone!!).map { it.toString() } ==
+            listOf("""{"action":"update","contact_id":"c1","phones":[{"number":"+43 660 1234567"},{"number":"0660 1234567"}],"phones_mode":"remove","emails":[{"address":"alex@example.com"}],"emails_mode":"remove"}"""),
+        "removing sends what goes, as stored, to remove",
+    )
+    val swap = GooglePeople.change(first, addNicknames = listOf("Xandi"), removeNicknames = listOf("Alex"), addPhone = "+43 699 1")!!
+    check(
+        GatewayContacts.update("c1", first, swap).map { it.toString() } == listOf(
+            """{"action":"update","contact_id":"c1","nicknames":[{"value":"Alex"}],"nicknames_mode":"remove"}""",
+            """{"action":"update","contact_id":"c1","nicknames":[{"value":"Xandi"}],"nicknames_mode":"merge","phones":[{"number":"+43 699 1"}],"phones_mode":"merge"}""",
+        ),
+        "a swap: the removals first, then the additions",
+    )
 
     // --- The gateway's Google server (workspace-mcp's list_contacts text) ---
     val page = """
@@ -101,6 +112,8 @@ internal fun googlePeopleChecks() {
         Phone: +43 1 234 (work)
         Relations:
           - Anna (spouse)
+        Notes: Old number
+        Phone: +43 1 999
 
         Contact ID: c3
         Deleted: yes
@@ -115,7 +128,7 @@ internal fun googlePeopleChecks() {
     check(a.numbers.size == 1 && a.numbers[0].number == "+43 660 1234567" && a.numbers[0].label == "Mobile", "a listed number, the same one twice once, with its kind: ${a.numbers}")
     check(a.emails == listOf("alex@example.com"), "its address without the kind")
     val k = readPeople.first { it.resource == "c2" }
-    check(k.numbers.single().number == "+43 1 234" && k.nicknames.isEmpty(), "a single number; a relation's list isn't a number: ${k.numbers}")
+    check(k.numbers.single().number == "+43 1 234" && k.nicknames.isEmpty(), "a single number; a relation's list and a note's text aren't numbers: ${k.numbers}")
     check(GatewayContacts.page("Contacts for x (1 of 1):\n\nContact ID: c9\nName: Solo").second == null, "the last page has no token")
     check(GatewayContacts.page("No contacts found for x.").first.isEmpty(), "no contacts")
     check(GatewayContacts.listArguments("p2").toString() == """{"page_size":1000,"page_token":"p2"}""", "a later page's arguments")
