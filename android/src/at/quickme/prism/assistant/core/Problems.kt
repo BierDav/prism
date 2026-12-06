@@ -7,7 +7,7 @@
 package at.quickme.prism.assistant.core
 
 object Problems {
-    /** No model is picked (Phone tab → Models) or published (assistant_model): the assistant doesn't run. */
+    /** No model is picked (Phone tab → Assistant) or published (assistant_model): the assistant doesn't run. */
     const val NO_MODEL =
         "The assistant has no model set. Pick one on Prism's Phone tab under Assistant."
 

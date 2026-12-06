@@ -68,14 +68,17 @@ internal data class ModelsState(
     val noKey: Boolean = false,
 )
 
-/** The live section: the picks, and the gateway's models read when the tab shows. */
+/** The gateway's models as last read: the section leaves the lazy list when it scrolls away, and doesn't ask again on its way back. */
+private var catalog: List<String>? = null
+
+/** The live section: the picks, and the gateway's models read once (and on Reload). */
 @Composable
 fun ModelsSection() {
     val context = LocalContext.current
     val sample = Sample.on(context)
     var picks by remember { mutableIntStateOf(0) }
     var reload by remember { mutableIntStateOf(0) }
-    var available by remember { mutableStateOf<List<String>?>(null) }
+    var available by remember { mutableStateOf(catalog) }
     var error by remember { mutableStateOf<String?>(null) }
     val key = Settings.assistantApiKey(context)
     LaunchedEffect(reload) {
@@ -84,7 +87,7 @@ fun ModelsSection() {
             available = Sample.MODELS
             return@LaunchedEffect
         }
-        if (key.isEmpty()) return@LaunchedEffect
+        if (key.isEmpty() || (reload == 0 && available != null)) return@LaunchedEffect
         available = null
         try {
             val body = Http.request(
@@ -92,7 +95,7 @@ fun ModelsSection() {
                 Settings.assistantUrl(context).trimEnd('/').removeSuffix("/v1") + "/v1/models",
                 headers = mapOf("Authorization" to "Bearer $key"),
             )
-            available = ModelList.ids(body)
+            available = ModelList.ids(body).also { catalog = it }
         } catch (e: HttpException) {
             ensureActive() // a reload replaced this request: its failure is old
             error = if (e.status == 401 || e.status == 403) "The gateway refused this phone's key (HTTP ${e.status})."
