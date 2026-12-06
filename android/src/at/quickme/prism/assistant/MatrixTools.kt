@@ -19,6 +19,7 @@ import at.quickme.prism.assistant.core.ToolArgumentException
 import at.quickme.prism.assistant.core.Tools
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -78,11 +79,21 @@ class MatrixClient(
                 val found = missing.chunked(PARALLEL).flatMap { chunk ->
                     coroutineScope {
                         chunk.map { r ->
-                            async { runCatching { r.id to GatewayMatrix.members(call(GatewayMatrix.MEMBERS, GatewayMatrix.membersArguments(r.id))) }.getOrNull() }
+                            async {
+                                runCatching { r.id to GatewayMatrix.members(call(GatewayMatrix.MEMBERS, GatewayMatrix.membersArguments(r.id))) }
+                                    .onFailure { if (it is CancellationException) throw it }
+                                    .getOrNull()
+                            }
                         }.awaitAll()
                     }.filterNotNull()
                 }.toMap()
-                all = all.map { r -> found[r.id]?.let { GatewayMatrix.withMembers(r, it, me) } ?: r }
+                // A room whose members can't be read (gone, too large) stops holding up the rest: after
+                // a few failed reads it counts as read, with nobody, and no contact's chat is found in it.
+                val given = missing.filter { it.id !in found && MemberReads.failed(it.id) }.map { it.id }.toSet()
+                all = all.map { r ->
+                    found[r.id]?.let { GatewayMatrix.withMembers(r, it, me) }
+                        ?: if (r.id in given) r.copy(members = emptyList(), direct = false, membersRead = true) else r
+                }
             }
         }
         rooms = all
@@ -139,7 +150,12 @@ class MatrixClient(
         if (GatewayMatrix.unread(all, 1).isNotEmpty()) {
             throw Matrix.RecipientPendingException("The Matrix rooms' members are still being read; \"$q\" is looked up again later.")
         }
-        val pick = Matrix.recipient(all, q, chatsOf(q, all))
+        val chats = try {
+            chatsOf(q, all)
+        } catch (e: ToolArgumentException) {
+            throw Matrix.RecipientResolutionException(e.message ?: "Several contacts match \"$q\".") // ambiguity is an error
+        }
+        val pick = Matrix.recipient(all, q, chats)
         // Its members as they are now: a direct chat that has become a group isn't the contact's own.
         val now = GatewayMatrix.withMembers(pick, GatewayMatrix.members(call(GatewayMatrix.MEMBERS, GatewayMatrix.membersArguments(pick.id))), me())
         if (pick.direct && !now.direct) {
@@ -166,12 +182,21 @@ class MatrixClient(
         GatewayMatrix.eventId(call(GatewayMatrix.EDIT, GatewayMatrix.editArguments(roomId, eventId, text)))
 
     /**
-     * matrix-mcp allows about 60 reads a minute for everyone: member reads,
-     * from every caller on this phone, take at most [MEMBERS_PER_READ] of
-     * them in any minute.
+     * matrix-mcp allows about 60 reads a minute for everyone: the background
+     * member reads, from every caller on this phone, take at most
+     * [MEMBERS_PER_READ] of them in any minute.
      */
     private object MemberReads {
         private val at = ArrayDeque<Long>()
+        private val failures = HashMap<String, Int>()
+
+        /** Counts a failed read of [roomId]'s members: whether it has failed often enough to give up on. */
+        @Synchronized
+        fun failed(roomId: String): Boolean {
+            val n = (failures[roomId] ?: 0) + 1
+            failures[roomId] = n
+            return n >= 3
+        }
 
         /** How many of [wanted] reads may start now (each one counted). */
         @Synchronized

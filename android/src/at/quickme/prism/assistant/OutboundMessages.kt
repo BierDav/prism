@@ -16,6 +16,7 @@ import at.quickme.prism.watch.Watch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -34,6 +35,8 @@ object OutboundMessages {
     private val sending = Mutex()
     /** A sweep is due again (a recipient waited for rooms' members). */
     private val again = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** The one sweep scheduled for that. */
+    @Volatile private var retry: Job? = null
 
     fun deliver(c: Context) {
         val app = c.applicationContext
@@ -57,17 +60,18 @@ object OutboundMessages {
                         val key = DeviceKey.loadOrCreate(app).publicKeyLine()
                         for (m in deliverable) send(app, matrix, m, key)
                     }
-                    if (again.compareAndSet(true, false)) {
-                        // The next minute's member reads; nothing else would wake the sweep.
-                        scope.launch {
-                            delay(65_000)
-                            deliver(app)
-                        }
-                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Reading outbound messages failed", e)
+                } finally {
+                    // The next minute's member reads; nothing else would wake the sweep. One at a time.
+                    if (again.compareAndSet(true, false) && retry?.isActive != true) {
+                        retry = scope.launch {
+                            delay(65_000)
+                            deliver(app)
+                        }
+                    }
                 }
             }
         }
