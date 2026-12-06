@@ -375,17 +375,17 @@ final class Approver: ObservableObject {
                 requestedAt: now - 40, expiresAt: now + 260,
                 summary: "Argo CD syncs selfhosted-platform at 3f2c1ab. Four apps change; prism and grafana restart.",
                 details: [
-                    ApprovalDetail(label: "Repository", value: "david-cluster-1/selfhosted-platform", code: false),
-                    ApprovalDetail(label: "Apps", value: "prism, grafana, loki, ntfy", code: false),
-                    ApprovalDetail(label: "Command", value: "argocd app sync platform --revision 3f2c1ab --prune", code: true),
-                    ApprovalDetail(label: "Changed", value: "4 files, +38 −12", code: false),
+                    ApprovalDetail(label: "Repository", value: "david-cluster-1/selfhosted-platform", code: false, lines: false),
+                    ApprovalDetail(label: "Apps", value: "prism, grafana, loki, ntfy", code: false, lines: false),
+                    ApprovalDetail(label: "Command", value: "argocd app sync platform --revision 3f2c1ab --prune", code: true, lines: false),
+                    ApprovalDetail(label: "Changed", value: "4 files, +38 −12", code: false, lines: false),
                 ],
                 thread: ThreadLink(environmentId: "sample", threadId: "thread-roll-out-2-1", title: "Roll out Prism 2.1 to the cluster"), options: [], decision: "accept"),
             Approval(
                 id: "sample-pvc", title: "Delete the PVC data-loki-0", source: "david-server",
                 requestedAt: now - 15, expiresAt: now + 110,
                 summary: "Loki's volume is corrupt after the node crash; the StatefulSet recreates it empty.",
-                details: [ApprovalDetail(label: "Namespace", value: "monitoring", code: false)],
+                details: [ApprovalDetail(label: "Namespace", value: "monitoring", code: false, lines: false)],
                 thread: nil, options: [], decision: "accept"),
         ]
         for approval in approvals { _ = approver.queue.offer(approval: approval, channel: channel, now: now) }

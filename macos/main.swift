@@ -235,7 +235,7 @@ enum SelfTest {
         let approval = Approval(
             id: "self-test-\(round)-\(UUID().uuidString)", title: "Self-test \(round): ü \"quoted\"", source: "self-test",
             requestedAt: now, expiresAt: now + 300, summary: "A sample approval.",
-            details: [ApprovalDetail(label: "Command", value: "true \(round)", code: true)],
+            details: [ApprovalDetail(label: "Command", value: "true \(round)", code: true, lines: false)],
             thread: round % 4 == 0 ? ThreadLink(environmentId: "env", threadId: "thread-\(round)", title: nil) : nil, options: [], decision: "accept")
         let channel = CapturingChannel()
         let queue = ApprovalQueue(history: [], onHistory: { _ in })
