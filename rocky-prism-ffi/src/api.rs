@@ -26,9 +26,8 @@ use prism_worker::agent_status::message_json;
 use prism_worker::quickme;
 use rocky_prism::{
     ACTION_FIX, ASSISTANT_DELETED, AgentRow, AlertActionRequest, AlertFilter, AlertView,
-    AssistantConversationRow, AssistantEntry, PlacementPolicy, PrismClient, PrismError,
-    PutPlacementProfileRequest, QuestionRow, RequestOutcome, RequestTable,
-    SetPlacementActionsRequest, SubscriptionRow, SubscriptionView, check_subscription, sha256_hex,
+    AssistantConversationRow, AssistantEntry, PrismClient, PrismError, QuestionRow, RequestOutcome,
+    RequestTable, SubscriptionRow, SubscriptionView, check_subscription, sha256_hex,
 };
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -47,7 +46,7 @@ pub struct ApiRequest {
     /// This device's name (`david-pixel`, `david-mb`): who requested an
     /// action, and whose key the worker checks an approval's signature with.
     pub device: String,
-    /// The T3 host whose models count as the cluster's (placement, models);
+    /// The T3 host the agent screen launches on by default;
     /// empty: the one the leader names (the `cluster_machine` setting).
     #[uniffi(default = "")]
     pub cluster_machine: String,
@@ -579,54 +578,6 @@ impl Api {
                 let (c, id, now) = (&self.client, id.to_string(), now_unix());
                 retrying(|| c.delete_assistant_conversation(&id, &self.device, now)).await?;
                 ok(json!({"ok": true}))
-            }
-            ("GET", ["v1", "placement"]) => self.placement().await,
-            ("PUT", ["v1", "placement", "profiles", id]) => {
-                let req: PutPlacementProfileRequest = serde_json::from_value(body)?;
-                let (c, id) = (&self.client, id.to_string());
-                retrying(|| c.put_placement_profile(id.clone(), req.clone(), now_unix())).await?;
-                self.placement().await
-            }
-            ("DELETE", ["v1", "placement", "profiles", id]) => {
-                let (c, id) = (&self.client, id.to_string());
-                retrying(|| c.delete_placement_profile(id.clone())).await?;
-                self.placement().await
-            }
-            ("PUT", ["v1", "placement", "order"]) => {
-                let ids: Vec<String> =
-                    serde_json::from_value(body.get("ids").cloned().unwrap_or(json!([])))?;
-                let c = &self.client;
-                retrying(|| c.order_placement_profiles(ids.clone())).await?;
-                self.placement().await
-            }
-            ("PUT", ["v1", "placement", "alert-fix-profile"]) => {
-                let profile = str_field(&body, "profile");
-                let c = &self.client;
-                retrying(|| c.set_alert_fix_profile(profile.clone())).await?;
-                self.placement().await
-            }
-            ("PUT", ["v1", "placement", "actions"]) => {
-                let req: SetPlacementActionsRequest = serde_json::from_value(body)?;
-                let c = &self.client;
-                retrying(|| c.set_placement_actions(req.clone())).await?;
-                self.placement().await
-            }
-            ("PUT", ["v1", "placement", "account-limits", account]) => {
-                let limit: rocky_prism::PlacementAccountLimit = serde_json::from_value(body)?;
-                let (c, account) = (&self.client, account.to_string());
-                retrying(|| c.set_account_limit(&account, Some(limit.clone()), now_unix())).await?;
-                self.placement().await
-            }
-            ("DELETE", ["v1", "placement", "account-limits", account]) => {
-                let (c, account) = (&self.client, account.to_string());
-                retrying(|| c.set_account_limit(&account, None, now_unix())).await?;
-                self.placement().await
-            }
-            ("PUT", ["v1", "placement", "policy"]) => {
-                let policy: PlacementPolicy = serde_json::from_value(body)?;
-                let c = &self.client;
-                retrying(|| c.set_placement_policy(policy.clone())).await?;
-                self.placement().await
             }
             ("POST", ["v1", "calls", "dial"]) => {
                 let number = str_field(&body, "number").trim().to_string();
@@ -1197,8 +1148,10 @@ impl Api {
         })
     }
 
-    /// What the agent screen offers for `target`: the placement models on
-    /// that machine, the placement profiles, and its projects.
+    /// What the agent screen offers for `target`: its machine and projects,
+    /// and the default model. T3 now owns its model catalog and placement
+    /// profiles (nothing reports them to Prism any more), so `models` and
+    /// `profiles` are empty: a launch without a model gets T3's defaults.
     async fn agent_options(&self, target: &str) -> Result<Reply, ApiError> {
         let target = target.trim().trim_start_matches('@').to_lowercase();
         let picked = target == "auto";
@@ -1207,46 +1160,7 @@ impl Api {
         } else {
             target.clone()
         };
-        let placement = self.placement_value().await?;
-        let all: Vec<&Value> = placement["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .collect();
-        let on_machine: Vec<&Value> = all
-            .iter()
-            .copied()
-            .filter(|m| {
-                m["machines"]
-                    .as_array()
-                    .is_some_and(|ms| ms.iter().any(|x| x.as_str() == Some(machine.as_str())))
-            })
-            .collect();
-        let models: Vec<Value> = if on_machine.is_empty() {
-            all
-        } else {
-            on_machine
-        }
-        .into_iter()
-        .map(|m| {
-            json!({
-                "instanceId": m["instanceId"],
-                "provider": m["provider"],
-                "model": m["model"],
-            })
-        })
-        .collect();
-        let default_model = self
-            .default_model()
-            .await?
-            .or_else(|| models.first().cloned())
-            .unwrap_or_else(|| json!({}));
-        let profiles: Vec<Value> = placement["profiles"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|p| json!({"id": p["id"], "label": p["label"]}))
-            .collect();
+        let default_model = self.default_model().await?.unwrap_or_else(|| json!({}));
         let mut projects: Vec<Value> = self
             .client
             .list_projects()
@@ -1262,10 +1176,10 @@ impl Api {
         projects.push(json!({"id": "", "name": "Scratch folder"}));
         ok(json!({
             "machine": machine,
-            "models": models,
+            "models": [],
             "defaultModel": default_model,
             "projects": projects,
-            "profiles": profiles,
+            "profiles": [],
             "picked": if picked { Value::String(machine.clone()) } else { Value::Null },
         }))
     }
@@ -1462,7 +1376,10 @@ impl Api {
         let mut out: Vec<(i64, Value)> = Vec::new();
         for a in self.client.list_open_approvals(None).await? {
             if a.approval_id.starts_with("message:") || a.approval_id.starts_with("mail:") {
-                let _ = self.client.close_approval(&a.approval_id, "closed", now).await;
+                let _ = self
+                    .client
+                    .close_approval(&a.approval_id, "closed", now)
+                    .await;
                 continue;
             }
             let v = parse(&a.payload);
@@ -1786,49 +1703,12 @@ impl Api {
             .filter(Value::is_object))
     }
 
-    /// `GET /v1/settings/model`: the model launches without one start with,
-    /// its reasoning level, and the models the cluster machine offers (from
-    /// the placement reports).
+    /// `GET /v1/settings/model`: the model launches without one start with.
+    /// T3 owns the model catalog now (no host reports it to Prism), so
+    /// `models` is empty and there is no reasoning level to choose.
     async fn model_settings(&self) -> Result<Reply, ApiError> {
-        let placement = self.placement_value().await?;
-        let reported: Vec<&Value> = placement["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .collect();
-        let models: Vec<Value> = reported
-            .iter()
-            .map(|m| json!({"instanceId": m["instanceId"], "provider": m["provider"], "model": m["model"]}))
-            .collect();
-        let model = self
-            .default_model()
-            .await?
-            .or_else(|| models.first().cloned())
-            .unwrap_or_else(|| json!({}));
-        let reasoning = reported
-            .iter()
-            .find(|m| m["instanceId"] == model["instanceId"] && m["model"] == model["model"])
-            .and_then(|m| m["reasoning"].as_object().cloned());
-        let reasoning = match reasoning {
-            Some(r)
-                if r.get("levels")
-                    .and_then(Value::as_array)
-                    .is_some_and(|l| !l.is_empty()) =>
-            {
-                let current = self
-                    .client
-                    .get_setting(&reasoning_key(&model))
-                    .await?
-                    .unwrap_or_default();
-                json!({
-                    "current": current,
-                    "default": r.get("default").cloned().unwrap_or(json!("")),
-                    "levels": r.get("levels").cloned().unwrap_or(json!([])),
-                })
-            }
-            _ => Value::Null,
-        };
-        ok(json!({"model": model, "reasoning": reasoning, "models": models}))
+        let model = self.default_model().await?.unwrap_or_else(|| json!({}));
+        ok(json!({"model": model, "reasoning": Value::Null, "models": []}))
     }
 
     async fn set_model(&self, body: &Value) -> Result<Reply, ApiError> {
@@ -1837,20 +1717,9 @@ impl Api {
         if instance.is_empty() || model.is_empty() {
             return Err(ApiError::invalid("instanceId and model are required."));
         }
-        let placement = self.placement_value().await?;
-        let found = placement["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|m| m["instanceId"] == json!(instance) && m["model"] == json!(model))
-            .cloned();
-        let Some(found) = found else {
-            return Err(ApiError::invalid(format!(
-                "{model} is not a model the cluster machine offers."
-            )));
-        };
-        let value = json!({"instanceId": instance, "provider": found["provider"], "model": model})
-            .to_string();
+        let provider = str_field(body, "provider");
+        let value =
+            json!({"instanceId": instance, "provider": provider, "model": model}).to_string();
         let c = &self.client;
         retrying(|| c.set_setting(MODEL_SETTING, &value, now_unix())).await?;
         self.model_settings().await
@@ -2143,20 +2012,6 @@ impl Api {
             }),
             Err(e) => Err(e.into()),
         }
-    }
-
-    // --- Placement ------------------------------------------------------------
-
-    async fn placement_value(&self) -> Result<Value, ApiError> {
-        let view = self
-            .client
-            .placement_view(self.cluster_machine.clone(), now_unix())
-            .await?;
-        Ok(serde_json::to_value(view)?)
-    }
-
-    async fn placement(&self) -> Result<Reply, ApiError> {
-        ok(self.placement_value().await?)
     }
 }
 

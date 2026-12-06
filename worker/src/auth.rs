@@ -148,8 +148,8 @@ pub fn verify_automation_token(key: &[u8], token: &str) -> Option<String> {
 /// The admin token's prefix. It has no dot, so it is never a machine token.
 const ADMIN_PREFIX: &str = "admin:";
 
-/// Derives the admin API token from Prism's event key: `prism pair`,
-/// `machines` and `account-limit` mint it where the key is (the worker pod)
+/// Derives the admin API token from Prism's event key: `prism pair` and
+/// `machines` mint it where the key is (the worker pod)
 /// and the worker checks it. The CLI derives it the same way
 /// (`cli/src/token.rs`), and so does the rollout Job (`prism-worker
 /// coordinate`).

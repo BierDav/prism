@@ -81,11 +81,6 @@ const USAGE: &str = r#"Usage:
       "[url] <code>") from stdin, so it never appears in arguments or logs.
   prism machines
       Print how the server reaches each machine.
-  prism account-limit <account> [--session N] [--weekly N] [--until TIME]
-  prism account-limit <account> --clear
-      Limit how much of an account's session and weekly windows placement
-      uses (percent used, 1-100), until TIME (RFC 3339) or until cleared.
-      "Stop with 30% of the session left" is --session 70.
 
 Settings come from /etc/prism/client.json ({"urls": […], "token_file": …}).
 The old single "url" still works. PRISM_CLIENT_CONFIG, PRISM_URL,
@@ -94,7 +89,7 @@ The client tries URLs in order on connection failures. Publish uses the
 local host API (default http://127.0.0.1:7412).
 Severity is info, warning (default) or critical.
 
-pair, machines and account-limit need PRISM_EVENT_KEY (or
+pair and machines need PRISM_EVENT_KEY (or
 PRISM_EVENT_KEY_FILE): run them on a dev host with the loopback URL in
 client.json, or in a prism-worker pod (default http://127.0.0.1:8080).
 PRISM_URL can override the address.
@@ -233,13 +228,6 @@ fn dispatch(argv: &[String], env: Env) -> i32 {
         "machines" => match machines_command(env) {
             Ok(text) => {
                 println!("{text}");
-                0
-            }
-            Err(err) => fail(err),
-        },
-        "account-limit" => match account_limit_command(args, env) {
-            Ok(line) => {
-                println!("{line}");
                 0
             }
             Err(err) => fail(err),
@@ -552,67 +540,6 @@ fn render_machines(view: &Value) -> String {
         lines.push(parts.join(" · "));
     }
     lines.join("\n")
-}
-
-/// `prism account-limit <account> [--session N] [--weekly N] [--until T] | --clear`.
-fn account_limit_command(args: &[String], env: Env) -> Result<String, String> {
-    const USE: &str =
-        "usage: prism account-limit <account> [--session N] [--weekly N] [--until TIME] | --clear";
-    let (account, flags) = args.split_first().ok_or(USE)?;
-    let mut body = serde_json::Map::new();
-    let mut clear = false;
-    let mut it = flags.iter();
-    while let Some(flag) = it.next() {
-        let mut value = || {
-            it.next()
-                .cloned()
-                .ok_or_else(|| format!("{flag} needs a value"))
-        };
-        match flag.as_str() {
-            "--clear" => clear = true,
-            "--session" | "--weekly" => {
-                let v = value()?;
-                let n: f64 = v
-                    .parse()
-                    .map_err(|_| format!("{flag}: not a number: {v}"))?;
-                let key = if flag == "--session" {
-                    "sessionPercent"
-                } else {
-                    "weeklyPercent"
-                };
-                body.insert(key.into(), serde_json::json!(n));
-            }
-            "--until" => {
-                body.insert("until".into(), Value::String(value()?));
-            }
-            _ => return Err(USE.into()),
-        }
-    }
-    if clear == !body.is_empty() {
-        return Err(USE.into());
-    }
-    let client = Client::admin_from_env(env)?;
-    let path = format!("/v1/placement/account-limits/{}", url_segment(account));
-    if clear {
-        client.json("DELETE", &path, None)?;
-        return Ok(format!("{account}: limit removed"));
-    }
-    let out = client.json("PUT", &path, Some(&Value::Object(body)))?;
-    Ok(format!("{account}: {}", out["limit"]))
-}
-
-/// Percent-encodes a path segment, so any name reaches the worker, which
-/// refuses invalid ones.
-fn url_segment(s: &str) -> String {
-    s.bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]

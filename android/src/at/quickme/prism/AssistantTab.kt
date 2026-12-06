@@ -4,7 +4,7 @@
 // host, project, title and status. Tapping one opens it in T3 (T3Activity).
 // Above the list, a prompt box starts a new thread the way the assistant
 // overlay does (AssistActivity.send): a "do" agent on the machine and project
-// Prism picks, with the Assistant placement profile. Subagents and delegated
+// Prism picks, placed by T3's own default profile. Subagents and delegated
 // work never show; the thread that orchestrates them does.
 //
 // Each thread shows its project's icon in T3 (the chosen one, else the
@@ -100,7 +100,7 @@ class AssistantState {
 
     /**
      * Starts a new thread from [draft]: Prism picks the machine and the
-     * project, the Assistant placement profile the model (as the overlay).
+     * project, T3's own default profile the model (as the overlay).
      * What happened goes to [show]; a failure keeps the draft to send again.
      */
     suspend fun start(c: Context, show: (String) -> Unit) {
@@ -111,8 +111,8 @@ class AssistantState {
         sent = prompt to id
         sending = true
         try {
-            val model = AgentProfile.model(c, AssistantProfile.get(c))
-            val agent = PrismApi.call(c) { startAgent("do", AUTO_PICK, prompt, id, model, AUTO_PICK) }
+            // No model: T3 places the thread with its own default profile.
+            val agent = PrismApi.call(c) { startAgent("do", AUTO_PICK, prompt, id, null, AUTO_PICK) }
             PrismPush.changed()
             draft = ""
             sent = null

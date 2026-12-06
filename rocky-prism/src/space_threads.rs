@@ -282,8 +282,6 @@ impl PrismClient {
             .into_iter()
             .map(|t| (t.thread_id.clone(), t))
             .collect();
-        let running = self.reported_threads().await?;
-        let environments = self.host_environments().await?;
 
         let mut out: Vec<SpaceThreadView> = attached
             .into_iter()
@@ -291,9 +289,8 @@ impl PrismClient {
             .map(|r| {
                 let agent = agents.get(&r.thread_id);
                 let finish = finishes.get(&r.thread_id);
-                let report = running.get(&(r.host.clone(), r.thread_id.clone()));
                 let t3 = live_t3.get(&r.thread_id);
-                let first = |vals: [Option<&str>; 5]| {
+                let first = |vals: [Option<&str>; 4]| {
                     vals.into_iter()
                         .flatten()
                         .find(|v| !v.is_empty())
@@ -302,7 +299,6 @@ impl PrismClient {
                 };
                 let title = first([
                     t3.map(|t| t.title.as_str()),
-                    report.map(|t| t.0.as_str()),
                     finish.map(|f| f.title.as_str()),
                     agent.map(|a| a.title.as_str()),
                     Some(r.title.as_str()),
@@ -312,11 +308,8 @@ impl PrismClient {
                     t3.map(|t| t.environment_id.as_str()),
                     agent.map(|a| a.environment_id.as_str()),
                     finish.map(|f| f.environment_id.as_str()),
-                    environments.get(&r.host).map(String::as_str),
                 ]);
-                let is_running = t3.is_some()
-                    || report.is_some_and(|t| t.1)
-                    || finish.is_some_and(|f| f.state == "active");
+                let is_running = t3.is_some() || finish.is_some_and(|f| f.state == "active");
                 let status = if let Some(t) = t3.filter(|t| !t.status.is_empty()) {
                     // T3's own: `running`, `waiting` (for the owner), `queued`, …
                     t.status.clone()
@@ -324,7 +317,6 @@ impl PrismClient {
                     "running".to_owned()
                 } else {
                     first([
-                        None,
                         finish.map(|f| f.status.as_str()),
                         agent.map(|a| a.run_status.as_str()),
                         agent.map(|a| a.state.as_str()),
@@ -334,7 +326,6 @@ impl PrismClient {
                 let updated_at = [
                     Some(r.updated_at),
                     t3.map(|t| t.updated_at),
-                    report.map(|t| t.2),
                     finish.map(|f| f.updated_at),
                     agent.map(|a| a.updated_at),
                 ]
@@ -361,60 +352,6 @@ impl PrismClient {
                 .then_with(|| a.thread_id.cmp(&b.thread_id))
         });
         Ok(out)
-    }
-
-    /// The hosts' reported threads: `(host, thread) -> (title, running, updated_at)`.
-    async fn reported_threads(
-        &self,
-    ) -> Result<BTreeMap<(String, String), (String, bool, i64)>, PrismError> {
-        let mut rows = self
-            .db
-            .query(
-                "SELECT host, thread_id, title, running, updated_at FROM threads",
-                params![],
-            )
-            .await
-            .map_err(storage_err)?;
-        let mut out: BTreeMap<(String, String), (String, bool, i64)> = BTreeMap::new();
-        while let Some(r) = rows.next().await.map_err(storage_err)? {
-            let host: String = r.get("host").unwrap_or_default();
-            let thread: String = r.get("thread_id").unwrap_or_default();
-            let running: i64 = r.get("running").unwrap_or(0);
-            let updated_at: i64 = r.get("updated_at").unwrap_or(0);
-            let entry = (r.get("title").unwrap_or_default(), running != 0, updated_at);
-            match out.get(&(host.clone(), thread.clone())) {
-                Some(have) if have.2 >= updated_at => {}
-                _ => {
-                    out.insert((host, thread), entry);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Each host's T3 environment from its newest report.
-    async fn host_environments(&self) -> Result<BTreeMap<String, String>, PrismError> {
-        let mut rows = self
-            .db
-            .query("SELECT name, seen_at, environment_id FROM hosts", params![])
-            .await
-            .map_err(storage_err)?;
-        let mut newest: BTreeMap<String, (i64, String)> = BTreeMap::new();
-        while let Some(r) = rows.next().await.map_err(storage_err)? {
-            let name: String = r.get("name").unwrap_or_default();
-            let seen_at: i64 = r.get("seen_at").unwrap_or(0);
-            let env: String = r.get("environment_id").unwrap_or_default();
-            if env.is_empty() {
-                continue;
-            }
-            match newest.get(&name) {
-                Some(have) if have.0 >= seen_at => {}
-                _ => {
-                    newest.insert(name, (seen_at, env));
-                }
-            }
-        }
-        Ok(newest.into_iter().map(|(k, v)| (k, v.1)).collect())
     }
 }
 

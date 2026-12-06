@@ -103,7 +103,7 @@ struct RockyConfig: Decodable {
     let provisioningFile: String
     /// The workers' Rocky contacts (`prism-worker peer`).
     let peers: [String]
-    /// The T3 host whose models count as the cluster's (placement, models);
+    /// The T3 host the agent screen launches on by default;
     /// unset: the one the workers name.
     let clusterMachine: String?
 
@@ -183,9 +183,6 @@ final class PrismStore: ObservableObject {
     private var ringTimer: Timer?
     private var ringSound: NSSound?
 
-    @Published private(set) var placement: Placement?
-    @Published private(set) var savingProfiles = false
-    @Published var profilesError: String?
 
     let config: RockyConfig?
     private let device: String
@@ -287,38 +284,12 @@ final class PrismStore: ObservableObject {
                 monitor.start()
             }
             refresh()
-            Task { await watchPlacement(replica) }
             for try await _ in stream(replica.updates(tables: PrismStore.shownTables)) {
                 refresh()
             }
         } catch {
             log("replica: \(error.text)")
             connection = .failed(error.text)
-        }
-    }
-
-    private func watchPlacement(_ replica: PrismReplica) async {
-        do {
-            for try await view in stream(replica.placementUpdates()) {
-                if !savingProfiles { placement = view }
-            }
-        } catch {
-            profilesError = error.text
-        }
-    }
-
-    func changeProfiles(_ change: (PrismReplica) async throws -> Placement) async -> Bool {
-        guard let replica, !savingProfiles else { return false }
-        savingProfiles = true
-        profilesError = nil
-        defer { savingProfiles = false }
-        do {
-            placement = try await change(replica)
-            return true
-        } catch {
-            profilesError = error.text
-            if let current = try? await replica.placement() { placement = current }
-            return false
         }
     }
 
@@ -845,21 +816,6 @@ final class PrismStore: ObservableObject {
                 description: "", command: "", output: output, labels: [:], state: "open", startsAt: ago(minutes),
                 createdAt: ago(minutes), updatedAt: ago(minutes), endedAt: 0, agents: agents)
         }
-        let review = PlacementProfile(id: "review", label: "Review", entries: [], configuredEntryCount: nil)
-        store.placement = Placement(
-            profiles: [
-                PlacementProfile(
-                    id: "coding", label: "Coding",
-                    entries: [PlacementEntry.companion.reference(profile: review, enabled: true)], configuredEntryCount: 1),
-                review,
-            ], models: [], alertFixProfile: "coding",
-            actions: PlacementActions(alertFix: "coding", textGeneration: nil), roles: [],
-            policy: PlacementPolicy(
-                switchAtPercent: 95, weeklySlackSessions: 1, activeHours: nil, roleProfiles: [:],
-                weeklyMoveSlackSessions: nil,
-                accountLimits: ["claude-alex": PlacementAccountLimit(
-                    sessionPercent: KotlinDouble(double: 70), weeklyPercent: KotlinDouble(double: 90), until: "2026-11-28T08:00:00Z")]),
-            moves: [])
         store.alerts = [
             alert(41, "alert", "KubePersistentVolumeFillingUp", "Storage", "critical", "",
                   "PVC data-postgres-0 in namespace databases is 91% full and fills up within 4 hours.", 23,

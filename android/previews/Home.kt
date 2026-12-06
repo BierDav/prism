@@ -38,7 +38,6 @@ import at.quickme.prism.HomeScaffold
 import at.quickme.prism.MachinesState
 import at.quickme.prism.MachinesTab
 import at.quickme.prism.PhoneContent
-import at.quickme.prism.PlacementSection
 import at.quickme.prism.QuestionsState
 import at.quickme.prism.Sample
 import at.quickme.prism.SubscriptionsContent
@@ -100,16 +99,6 @@ private fun SampleTab(
             padding, remember { Sample.phoneStatus("vps-falkenstein") }, "1.0 (1)",
             onNetbird = {}, onCheckUpdates = {}, onRelease = {},
             deviceKey = remember { sampleDeviceKey() },
-            placementSettings = {
-                androidx.compose.foundation.layout.Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
-                    at.quickme.prism.ui.SectionHeader("Placement", Modifier.padding(start = 4.dp, top = 8.dp))
-                    PlacementSection(
-                        placement = remember { Sample.placement() },
-                        onOpenProfile = {},
-                        onOpenActions = {},
-                    )
-                }
-            },
         )
     }
 }

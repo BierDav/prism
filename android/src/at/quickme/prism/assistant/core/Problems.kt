@@ -7,10 +7,9 @@
 package at.quickme.prism.assistant.core
 
 object Problems {
-    /** No Assistant profile picks a model and assistant_model is unset: the assistant doesn't run. */
+    /** assistant_model is unset: the assistant doesn't run. */
     const val NO_MODEL =
-        "The assistant has no model set. Choose an Assistant profile under Phone › Profiles › Actions › Assistant, " +
-            "or publish an assistant_model setting for this phone."
+        "The assistant has no model set. Publish an assistant_model setting for this phone."
 
     private val STATUS = Regex("""Status code:\s*(\d{3})""")
     private val RESETS = Regex("""Resets in ((?:\d+h)?(?:\d+m)?(?:\d+s)?)""")
@@ -29,10 +28,10 @@ object Problems {
                 val reset = resetIn(message)
                 "The assistant's model $model has used up its quota" +
                     (if (reset != null) " until it resets in $reset." else ".") +
-                    " Choose another model in the Assistant profile, or set assistant_model."
+                    " Set another assistant_model."
             }
             status == 429 -> "The gateway is limiting requests to $model (HTTP 429). Try again in a moment."
-            status == 404 -> "The gateway doesn't serve the model $model (HTTP 404). Check the Assistant profile or assistant_model."
+            status == 404 -> "The gateway doesn't serve the model $model (HTTP 404). Check assistant_model."
             status != null && status in 500..599 -> "The model's gateway had a problem (HTTP $status). Try again in a moment."
             status != null && status in 400..499 -> "The gateway refused the request to $model (HTTP $status)."
             connection -> "No connection to the model's gateway."

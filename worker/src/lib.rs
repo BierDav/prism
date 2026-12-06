@@ -2,7 +2,6 @@
 //! the apps' replica (`rocky-prism-ffi`) runs the same request handling with
 //! a device's own T3 sessions when the workers are unreachable (`direct`).
 
-pub mod activate;
 pub mod admin;
 mod agent_attachments;
 pub mod agent_status;
@@ -37,8 +36,6 @@ pub mod metrics;
 pub mod micro_apps;
 mod net;
 pub mod pairing;
-pub mod placement_log;
-pub mod placement_stream;
 pub mod provision;
 pub mod publications;
 pub mod push;
@@ -55,5 +52,4 @@ pub mod telemetry;
 #[cfg(test)]
 mod testutil;
 pub mod threads;
-pub mod usage;
 pub mod workloads;

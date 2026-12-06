@@ -26,8 +26,6 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.AlarmClock
 import android.provider.CalendarContract
-import at.quickme.prism.AgentProfile
-import at.quickme.prism.AssistantProfile
 import at.quickme.prism.AudioContext
 import at.quickme.prism.PrismApi
 import at.quickme.prism.PrismAssistantSession
@@ -40,6 +38,7 @@ import at.quickme.prism.assistant.core.OwnerTap
 import at.quickme.prism.assistant.core.PrismScriptRunner
 import at.quickme.prism.assistant.core.PrismSdkAliases
 import at.quickme.prism.assistant.core.Tools
+import at.quickme.prism.assistant.core.t3ProfileModel
 import at.quickme.prism.assistant.core.UiAction
 import at.quickme.prism.assistant.core.UiActions
 import kotlinx.serialization.json.JsonObject
@@ -343,7 +342,6 @@ class AssistantSession(
             T3AssistantPrompt.fit(request),
             requestId,
             title = title,
-            profile = AssistantProfile.get(app).orEmpty(),
             pendingPictures = pendingPictures,
         )
 
@@ -372,7 +370,7 @@ class AssistantSession(
         if (card.agentId.isNotBlank()) return card.agentId
         storing?.cancel()
         if (!ConversationStore.saveBeforeLaunch(app, snapshot()) || conversationId != mine) return null
-        val model = AgentProfile.model(app, card.profile.ifEmpty { null })
+        val model = t3ProfileModel(card.profile)
         var wait = 1500L
         while (conversationId == mine) {
             val agent: Agent = PrismApi.call(app) {
@@ -441,7 +439,6 @@ class AssistantSession(
         val url = Settings.assistantUrl(app)
         storeScope.launch(Dispatchers.IO) { Harness.warm(url) }
         storeScope.launch(Dispatchers.IO) {
-            AssistantModel.refresh(app)
             PhoneIndex.refresh(app)
         }
         Waiter.poke(app)
@@ -1003,7 +1000,6 @@ internal val PRISM_RUN_TEXT_ONLY_TOOLS = setOf(
     Tools.LIST_SUBSCRIPTIONS,
     Tools.TEST_SUBSCRIPTION,
     Tools.T3_PROJECTS,
-    Tools.T3_PROFILES,
     Tools.WEB_SEARCH,
     Tools.WEB_FETCH,
     Tools.WAIT_FOR,

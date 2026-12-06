@@ -57,7 +57,7 @@ func usage() -> Never {
                prism wifi-status
                prism presence-status
                prism trackpad-status | trackpad-record FILE [SECONDS] | trackpad-replay FILE... | trackpad-train [--dry-run] FILE... | trackpad-haptic [WAVEFORM[:A:B]...]
-               prism preview [--menu-bar] [--dark|--light] [--approval|--machines|--profiles|--subscriptions|--wifi] [--expand N] [--live --config FILE] [--snapshot PNG]
+               prism preview [--menu-bar] [--dark|--light] [--approval|--machines|--subscriptions|--wifi] [--expand N] [--live --config FILE] [--snapshot PNG]
 
         """.utf8))
     exit(2)

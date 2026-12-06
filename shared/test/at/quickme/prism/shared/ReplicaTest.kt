@@ -1,6 +1,5 @@
 package at.quickme.prism.shared
 
-import at.quickme.prism.rocky.ReplicaException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
@@ -8,60 +7,37 @@ import kotlinx.coroutines.withTimeout
 
 /**
  * The replica through the bindings, end to end: rocky-prism-ffi opens a
- * Rocky database in [directory] (empty), a profile written through it reads
+ * Rocky database in [directory] (empty), a setting written through it reads
  * back, an edit wakes a change watcher, rocky-prism's validation arrives as
- * a typed exception, and the data is still there after reopening.
+ * an error, and the data is still there after reopening.
  * Throws on the first failure.
  */
 suspend fun replicaTests(directory: String) {
     var replica = PrismReplica.open(directory)
-    val seeded = replica.placement()
-    // Prism builds in no profiles: an empty replica has none, and no alert-fix profile.
-    check(seeded.profiles.isEmpty()) { "seeded profiles: ${seeded.profiles.map { it.id }}" }
-    check(seeded.effectiveAlertFixProfile.isEmpty()) { "alert fix: ${seeded.effectiveAlertFixProfile}" }
-
-    val entries = listOf(
-        PlacementEntry(instanceId = "claudeAgent", model = "claude-1/claude-opus-5-5", reasoning = "high"),
-        PlacementEntry(instanceId = "codex", model = "gpt-5.5", enabled = false, sessionShareOfWeekly = 0.25),
-    )
-    replica.savePlacementProfile("default", "Default", entries.take(1))
-    val saved = coroutineScope {
-        val changed = async { withTimeout(10_000) { replica.changes(listOf("profiles")).first() } }
-        // Let the watcher subscribe before the write it waits for.
-        kotlinx.coroutines.delay(200)
-        val saved = replica.savePlacementProfile("night", "Night", entries)
-        check("profiles" in changed.await()) { "change watcher missed the profile write" }
-        saved
-    }
-    val night = saved.profiles.single { it.id == "night" }
-    check(night.label == "Night") { "label: ${night.label}" }
-    check(night.entries.map { Triple(it.instanceId, it.model, it.reasoning) } ==
-        entries.map { Triple(it.instanceId, it.model, it.reasoning) }) { "entries: ${night.entries}" }
-    check(night.entries.map { it.enabled } == listOf(true, false)) { "enabled: ${night.entries}" }
-    check(night.entries[1].sessionShareOfWeekly == 0.25) { "share: ${night.entries[1]}" }
-
-    val ordered = replica.setPlacementOrder(listOf("night", "default"))
-    check(ordered.profiles.map { it.id } == listOf("night", "default")) { "order: ${ordered.profiles.map { it.id }}" }
-    val policy = replica.setPlacementPolicy(seeded.policy.copy(switchAtPercent = 80.0)).policy
-    check(policy.switchAtPercent == 80.0) { "policy: $policy" }
-    val limited = replica.setAccountLimit("claude-alex", PlacementAccountLimit.keeping(30, 10, "2099-11-28T08:00:00Z")).policy
-    check(limited.accountLimits["claude-alex"] == PlacementAccountLimit(70.0, 90.0, "2099-11-28T08:00:00Z")) { "account limit: $limited" }
-    check(replica.setPlacementPolicy(limited.copy(weeklySlackSessions = limited.weeklySlackSessions)).policy.accountLimits.keys == setOf("claude-alex")) {
-        "saving the policy dropped the account limits"
-    }
-    check(replica.clearAccountLimit("claude-alex").policy.accountLimits.isEmpty()) { "account limit not cleared" }
-
-    val refused = try {
-        replica.savePlacementProfile("Not Valid", "x", emptyList())
-        null
-    } catch (e: ReplicaException.InvalidInput) {
-        e
-    }
-    check(refused != null) { "an invalid profile id was accepted" }
-
     // The Prism API on the replica, through the client the apps use.
     val api = replica.client("david-pixel", waitSeconds = 0)
-    check(api.placement().profiles.map { it.id } == listOf("night", "default")) { "API placement" }
+    // A fresh replica has no default model, and Prism no model catalog (T3 owns it).
+    val empty = api.modelSettings()
+    check(empty.model == ModelChoice() && empty.models.isEmpty()) { "fresh model settings: $empty" }
+    val opus = ModelChoice("claudeAgent", "Claude", "claude-1/claude-opus-5-5")
+    val saved = coroutineScope {
+        val changed = async { withTimeout(10_000) { replica.changes(listOf("settings")).first() } }
+        // Let the watcher subscribe before the write it waits for.
+        kotlinx.coroutines.delay(200)
+        val saved = api.setModel(opus)
+        check("settings" in changed.await()) { "change watcher missed the settings write" }
+        saved
+    }
+    check(saved.model == opus) { "saved model: ${saved.model}" }
+
+    val refused = try {
+        api.setModel(ModelChoice("claudeAgent", "Claude", ""))
+        null
+    } catch (e: PrismError) {
+        e
+    }
+    check(refused?.status == 400) { "a model without its ID was accepted: ${refused?.status}" }
+
     check(api.alerts("open").isEmpty()) { "alerts on an empty replica" }
     check(api.agents("active").isEmpty()) { "agents on an empty replica" }
     val missing = try {
@@ -145,7 +121,7 @@ suspend fun replicaTests(directory: String) {
 
     replica.close()
     val closed = try {
-        replica.placement()
+        replica.client("david-pixel", waitSeconds = 0).modelSettings()
         null
     } catch (e: Exception) {
         e
@@ -154,9 +130,8 @@ suspend fun replicaTests(directory: String) {
 
     replica = PrismReplica.open(directory)
     try {
-        val reopened = replica.placement()
-        check(reopened.profiles.map { it.id } == listOf("night", "default")) { "reopened: ${reopened.profiles.map { it.id }}" }
-        check(reopened.policy.switchAtPercent == 80.0) { "reopened policy: ${reopened.policy}" }
+        val reopened = replica.client("david-pixel", waitSeconds = 0).modelSettings()
+        check(reopened.model == opus) { "reopened: ${reopened.model}" }
     } finally {
         replica.close()
     }

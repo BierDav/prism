@@ -277,7 +277,6 @@ pub struct FakeT3 {
     pub sessions: Arc<std::sync::atomic::AtomicUsize>,
     /// Launched threads: (thread, title, first message).
     pub launched: Arc<Mutex<Vec<(String, String, String)>>>,
-    pub profiles: Arc<Mutex<Vec<String>>>,
     pub pending: Arc<Mutex<PendingByThread>>,
     /// `t3_pending_request` respond calls, as sent.
     pub responds: Arc<Mutex<Vec<Value>>>,
@@ -393,16 +392,7 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
         return tool_failure(&code, &message);
     }
     let result = match tool {
-        "orchestrator_capabilities" => {
-            let profiles: Vec<Value> = f
-                .profiles
-                .lock()
-                .expect("profiles")
-                .iter()
-                .map(|p| json!({"id": p, "label": p}))
-                .collect();
-            json!({"providers": [], "placement": {"profiles": profiles}})
-        }
+        "orchestrator_capabilities" => json!({"providers": []}),
         "t3_project_list" => json!({"projects": [{
             "id": "project-platform", "title": "selfhosted-platform",
             "workspaceRoot": "/srv/selfhosted-platform",

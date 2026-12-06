@@ -144,7 +144,6 @@ async fn the_host_serves_the_api_to_everyone_and_admin_to_loopback_only() {
         ("POST", "/v1/rocky/admins"),
         ("POST", "/v1/rocky/invite"),
         ("POST", "/v1/t3/pair"),
-        ("PUT", "/v1/placement/account-limits/claude-david"),
     ] {
         let (status, body) = call(&app, method, uri, Some(&admin), netbird).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
@@ -302,7 +301,7 @@ async fn the_host_reads_its_config_from_fleet_only() {
         "android_publishers": ["david-tp"],
         "publish": {"machines": {"david-tp": "100.64.0.7"}},
         "devices": {"phone": {"key": "ssh-ed25519 AAAA"}},
-        "usage_url": "http://clickhouse.observability.svc:8123",
+        "metrics_url": "http://clickhouse.observability.svc:8123",
     });
     client
         .set_setting(crate::direct::CONFIG_SETTING, &published.to_string(), 1)
@@ -312,13 +311,13 @@ async fn the_host_reads_its_config_from_fleet_only() {
     let file = dir.path().join("config.json");
     std::fs::write(
         &file,
-        json!({"usage_url": "https://clickhouse.quickme.at"}).to_string(),
+        json!({"metrics_url": "https://clickhouse.quickme.at"}).to_string(),
     )
     .expect("write");
     let vars = [("PRISM_HOST_CONFIG", file.display().to_string())];
     let (cfg, source) = host_config(env(&vars)).expect("file");
     assert_eq!(source, ConfigSource::File(file.display().to_string()));
-    assert_eq!(cfg.usage_url, "https://clickhouse.quickme.at");
+    assert_eq!(cfg.metrics_url, "https://clickhouse.quickme.at");
     assert!(cfg.publish.machines.is_empty() && cfg.android_publishers.is_empty());
     let vars = [("PRISM_HOST_CONFIG", "/nonexistent/config.json".to_string())];
     assert!(host_config(env(&vars)).is_err());
@@ -326,7 +325,7 @@ async fn the_host_reads_its_config_from_fleet_only() {
         let (cfg, source) = host_config(env(&[])).expect("defaults");
         assert_eq!(source, ConfigSource::Defaults);
         assert!(cfg.android_publishers.is_empty() && cfg.devices.is_empty());
-        assert!(cfg.publish.machines.is_empty() && cfg.usage_url.is_empty());
+        assert!(cfg.publish.machines.is_empty() && cfg.metrics_url.is_empty());
     }
 
     // A host without the file: david-tp's upload is refused, although the

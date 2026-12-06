@@ -9,11 +9,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -21,24 +17,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Surface
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.LoadingIndicator
-import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExposedDropdownMenu
@@ -47,14 +33,12 @@ import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -71,27 +55,17 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import at.quickme.prism.assistant.ScreenPrivacy
 import at.quickme.prism.assistant.core.ScreenExclusions
 import at.quickme.prism.netbird.Netbird
 import at.quickme.prism.shell.Shell
-import at.quickme.prism.shared.Placement
-import at.quickme.prism.shared.PlacementProfile
 import at.quickme.prism.ui.CodeStyle
 import at.quickme.prism.ui.Health
 import at.quickme.prism.ui.listPadding
 import at.quickme.prism.ui.Panel
 import at.quickme.prism.ui.PrismIcons
-import at.quickme.prism.ui.ReorderableColumn
 import at.quickme.prism.ui.SectionHeader
 import at.quickme.prism.ui.ShapedIcon
 import at.quickme.prism.ui.StatusRow
@@ -198,15 +172,6 @@ fun PhoneTab(padding: PaddingValues) {
         onHotspot = { context.startActivity(HotspotActivity.intent(context)) },
         onCheckUpdates = { Updater.checkSoon(context) },
         onShell = { Shell.openSetup(context) },
-        placementSettings = {
-            if (PrismApi.enrolled(context)) {
-                PlacementSettings(
-                    onOpenProfile = { id -> context.startActivity(PlacementActivity.profileIntent(context, id)) },
-                    onOpenActions = { context.startActivity(PlacementActivity.actionsIntent(context)) },
-                    onOpenLimits = { context.startActivity(PlacementActivity.limitsIntent(context)) },
-                )
-            }
-        },
         quickMe = {
             if (PrismApi.enrolled(context)) {
                 QuickMeSection()
@@ -247,7 +212,6 @@ internal fun PhoneContent(
     onNetbird: () -> Unit,
     onCheckUpdates: () -> Unit,
     onRelease: () -> Unit,
-    placementSettings: @Composable () -> Unit,
     quickMe: @Composable () -> Unit = {},
     mailSettings: @Composable () -> Unit = {},
     onShell: () -> Unit = {},
@@ -295,7 +259,6 @@ internal fun PhoneContent(
                 }
             }
         }
-        item { placementSettings() }
         item { quickMe() }
         item { mailSettings() }
         item { SectionHeader("Device", Modifier.padding(start = 4.dp, top = 8.dp)) }
@@ -564,299 +527,3 @@ private fun ReleaseOwnerDialog(onRelease: () -> Unit, onDismiss: () -> Unit) {
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
-
-/** Placement profiles listed directly on the Phone tab, plus Add profile and Actions. */
-@Composable
-private fun PlacementSettings(
-    onOpenProfile: (String) -> Unit,
-    onOpenActions: () -> Unit,
-    onOpenLimits: () -> Unit,
-) {
-    val context = LocalContext.current
-    val state = rememberPlacementSettings()
-    val placement = state.placement
-    val error = state.error
-    val saving = state.saving
-
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionHeader(
-            text = "Placement",
-            modifier = Modifier.padding(start = 4.dp, top = 8.dp),
-            trailing = {
-                if (saving) LoadingIndicator(Modifier.size(18.dp))
-            },
-        )
-        if (error != null) {
-            Panel(color = MaterialTheme.colorScheme.errorContainer) {
-                Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
-                TextButton(onClick = { state.reload(context) }) {
-                    Text("Reload profiles", color = MaterialTheme.colorScheme.onErrorContainer)
-                }
-            }
-        }
-        when {
-            placement != null -> PlacementSection(
-                placement = placement,
-                onOpenProfile = onOpenProfile,
-                onOpenActions = onOpenActions,
-                onOpenLimits = onOpenLimits,
-                onReorder = { ids -> state.order(context, ids) },
-                onDeleteProfile = { id -> state.delete(context, id) },
-                onCreateProfile = { label ->
-                    val id = uniqueProfileId(label, placement.profiles.map { it.id }.toSet())
-                    state.save(context, id, label.trim(), emptyList())
-                    onOpenProfile(id)
-                },
-            )
-            error == null -> Panel {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    LoadingIndicator(Modifier.size(24.dp))
-                    Text("Loading profiles", style = MaterialTheme.typography.bodyMedium)
-                }
-            }
-        }
-    }
-}
-
-/** Profiles list (tap to open, hold-and-drag to reorder, hold without moving to delete), Add profile,
- *  Actions and Account limits. */
-@Composable
-internal fun PlacementSection(
-    placement: Placement,
-    onOpenProfile: (String) -> Unit,
-    onOpenActions: () -> Unit,
-    onOpenLimits: () -> Unit = {},
-    onReorder: (List<String>) -> Unit = {},
-    onDeleteProfile: (String) -> Unit = {},
-    onCreateProfile: (String) -> Unit = {},
-) {
-    val hiddenModels = remember(placement.models) {
-        placement.models.filter { it.hidden }.map { it.instanceId to it.model }.toSet()
-    }
-    var addingProfile by remember { mutableStateOf(false) }
-    var deleteCandidate by remember { mutableStateOf<PlacementProfile?>(null) }
-
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.large,
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-        ) {
-            Column(Modifier.fillMaxWidth()) {
-                if (placement.profiles.isNotEmpty()) {
-                    ReorderableColumn(
-                        items = placement.profiles,
-                        key = { it.id },
-                        enabled = true,
-                        onReorder = { from, to ->
-                            val ids = placement.profiles.map { it.id }.toMutableList()
-                            ids.add(to, ids.removeAt(from))
-                            onReorder(ids)
-                        },
-                        onLongPressRelease = { idx ->
-                            deleteCandidate = placement.profiles.getOrNull(idx)
-                        },
-                    ) { _, profile, isDragging ->
-                        val tags = buildList {
-                            if (profile.id == placement.effectiveAlertFixProfile) add("Alert fixes")
-                            if (profile.id == placement.effectiveTextGenerationProfile) add("Text generation")
-                        }
-                        PlacementProfileRow(
-                            profile = profile,
-                            placement = placement,
-                            hiddenModels = hiddenModels,
-                            tags = tags,
-                            isDragging = isDragging,
-                            enabled = true,
-                            onClick = { onOpenProfile(profile.id) },
-                        )
-                    }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                }
-                AddRow("Add profile") { addingProfile = true }
-            }
-        }
-
-        val fixLabel = placement.profiles.firstOrNull { it.id == placement.effectiveAlertFixProfile }?.displayLabel
-            ?: placement.effectiveAlertFixProfile.ifEmpty { "None" }
-        val textGenLabel = placement.effectiveTextGenerationProfile?.let { id ->
-            placement.profiles.firstOrNull { it.id == id }?.displayLabel ?: id
-        } ?: "None"
-        Panel(modifier = Modifier.clip(MaterialTheme.shapes.large).clickable(onClick = onOpenActions)) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Actions", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "Alert fixes: $fixLabel · Text generation: $textGenLabel",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Open actions", tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-
-        val now = System.currentTimeMillis() / 1000
-        val active = placement.policy.accountLimits.filterValues { !it.ended(now) }
-        val limitsLine = when (active.size) {
-            0 -> if (placement.policy.accountLimits.isEmpty()) "None: every account up to the switch point" else "None active"
-            1 -> active.entries.first().let { (account, limit) -> "$account · ${limit.summary.replaceFirstChar { it.lowercase() }}" }
-            else -> "${active.size} accounts held back: ${active.keys.sorted().joinToString(", ")}"
-        }
-        Panel(modifier = Modifier.clip(MaterialTheme.shapes.large).clickable(onClick = onOpenLimits)) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Account limits", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        limitsLine,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Open account limits", tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-    }
-
-    if (addingProfile) {
-        ProfileNameDialog(
-            title = "New profile",
-            initial = "",
-            confirmLabel = "Create",
-            onConfirm = { label ->
-                addingProfile = false
-                onCreateProfile(label)
-            },
-            onDismiss = { addingProfile = false },
-        )
-    }
-
-    deleteCandidate?.let { profile ->
-        DeleteProfileDialog(
-            placement = placement,
-            profile = profile,
-            onDelete = {
-                deleteCandidate = null
-                onDeleteProfile(profile.id)
-            },
-            onDismiss = { deleteCandidate = null },
-        )
-    }
-}
-
-/** Asks before deleting [profile], or says what still uses it (the server refuses those with 409). */
-@Composable
-internal fun DeleteProfileDialog(
-    placement: Placement,
-    profile: PlacementProfile,
-    onDelete: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val usedBy = placement.profileUsedBy(profile.id)
-    if (usedBy.isNotEmpty()) {
-        val inProfiles = placement.profiles.count { it.id != profile.id && profile.id in placement.referencedProfiles(it.id) }
-        val inActions = usedBy.size > inProfiles
-        val fix = when {
-            inActions && inProfiles > 0 -> "Choose a different profile in Actions, and remove it from those profiles, first."
-            inProfiles > 0 -> "Remove it from ${if (inProfiles == 1) "that profile" else "those profiles"} first."
-            else -> "Choose a different profile in Actions first."
-        }
-        AlertDialog(
-            onDismissRequest = onDismiss,
-            title = { Text("Can't delete ${profile.displayLabel}") },
-            text = { Text("This profile is used by ${usedBy.joinToString(", ")}. $fix") },
-            confirmButton = { TextButton(onClick = onDismiss) { Text("OK") } },
-        )
-    } else {
-        AlertDialog(
-            onDismissRequest = onDismiss,
-            title = { Text("Delete ${profile.displayLabel}?") },
-            text = { Text("Threads tagged with this profile will no longer be scheduled by it.") },
-            confirmButton = {
-                TextButton(onClick = onDelete) { Text("Delete", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-        )
-    }
-}
-
-@Composable
-private fun PlacementProfileRow(
-    profile: PlacementProfile,
-    placement: Placement,
-    hiddenModels: Set<Pair<String, String>>,
-    tags: List<String>,
-    isDragging: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
-) {
-    val entries = profile.configuredEntries
-    val enabledEntries = entries.filter { it.enabled && (it.instanceId to it.model) !in hiddenModels }
-    val first = enabledEntries.firstOrNull()?.let {
-        if (it.isProfileReference) "Profile · ${placement.profileLabel(it.model)}" else it.displayLabel
-    }
-    val supporting = when (enabledEntries.size) {
-        0 -> if (entries.isEmpty()) "No models yet" else if (entries.any { it.enabled }) "No visible models enabled" else "No models enabled"
-        else -> "$first · ${enabledEntries.size} on"
-    }
-    val rowBg = if (isDragging) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainerLow
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(rowBg)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    profile.displayLabel,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                for (tag in tags) {
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                    ) {
-                        Text(
-                            tag,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                    }
-                }
-            }
-            Text(
-                supporting,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Open profile", tint = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
