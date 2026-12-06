@@ -6,6 +6,8 @@
 
 package at.quickme.prism
 
+import androidx.a2ui.compose.ui.A2uiCatalog
+import androidx.a2ui.model.catalog.A2uiFunctionCollection
 import at.quickme.prism.assistant.a2ui.BodyText
 import at.quickme.prism.assistant.a2ui.TextUi
 import at.quickme.prism.assistant.a2ui.catalogComponents
@@ -267,5 +269,18 @@ class ThreadLinesTest {
         val chatText = catalogComponents(displayOnly = false).filterIsInstance<TextUi>().single()
         assertFalse(chatText.displayOnly)
         assertEquals(BodyText.Markdown(sample), chatText.body(sample))
+    }
+
+    /** The renderer's catalog reads every component's properties: none may be null (PRISM-ANDROID-1). */
+    @Test
+    fun catalogBuildsWithEveryComponentsProperties() {
+        for (displayOnly in listOf(false, true)) {
+            val components = catalogComponents(displayOnly)
+            for (component in components) {
+                @Suppress("SENSELESS_COMPARISON")
+                assertTrue(component.properties.none { it == null }, "${component.name} has a null property")
+            }
+            A2uiCatalog(catalogId = PrismCatalog.ID, components = components, functions = A2uiFunctionCollection(emptyList()))
+        }
     }
 }
