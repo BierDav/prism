@@ -89,10 +89,12 @@ class MatrixClient(
                 val found = results.mapNotNull { (id, r) -> r.getOrNull()?.let { id to it } }.toMap()
                 // A room whose members can't be read (gone, too large) stops holding up the rest: after
                 // a few failed reads it counts as read, with nobody, and no contact's chat is found in it.
-                // Only a failure of that room's own counts: not one while several were asked and the gateway
-                // read none of them, nor a rate limit (matrix-mcp's is shared with every agent).
-                val given = if (found.isEmpty() && results.size > 1) emptySet() else results
-                    .filter { (id, r) -> id !in found && GatewayMatrix.roomFailure(r.exceptionOrNull()?.message) && MemberReads.failed(id) }
+                // Only a failure that may be the room's own counts, never a rate limit (matrix-mcp's is shared
+                // with every agent). When several were asked and none read, it may be the gateway's: only the
+                // first counts, so a tail of bad rooms still drains, a room every three reads.
+                val strikes = results.filter { (id, r) -> id !in found && GatewayMatrix.roomFailure(r.exceptionOrNull()?.message) }
+                val given = (if (found.isEmpty() && results.size > 1) strikes.take(1) else strikes)
+                    .filter { (id, _) -> MemberReads.failed(id) }
                     .map { it.first }.toSet()
                 all = all.map { r ->
                     found[r.id]?.let { GatewayMatrix.withMembers(r, it, me) }
@@ -190,9 +192,16 @@ class MatrixClient(
      * member reads, from every caller on this phone, take at most
      * [MEMBERS_PER_READ] of them in any minute.
      */
-    private object MemberReads {
+    internal object MemberReads {
         private val at = ArrayDeque<Long>()
         private val failures = HashMap<String, Int>()
+
+        /** Starts over (the tests). */
+        @Synchronized
+        fun reset() {
+            at.clear()
+            failures.clear()
+        }
 
         /** Counts a failed read of [roomId]'s members: whether it has failed often enough to give up on. */
         @Synchronized
