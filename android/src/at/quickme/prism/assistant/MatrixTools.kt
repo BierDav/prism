@@ -53,7 +53,10 @@ class MatrixClient(
             .call(tool, arguments)
 
     /** The account the gateway reads and sends as. */
-    suspend fun me(): String = me ?: GatewayMatrix.account(call(GatewayMatrix.WHOAMI)).also { me = it }
+    suspend fun me(): String = me ?: whoami()
+
+    /** [me], asked of the gateway now (an SDK message's check before it is claimed). */
+    suspend fun whoami(): String = GatewayMatrix.account(call(GatewayMatrix.WHOAMI)).also { me = it }
 
     /**
      * The joined rooms, the [limit] most recently active first (kept for this
@@ -118,10 +121,23 @@ class MatrixClient(
 
     /**
      * The one joined room an SDK message goes to ([Matrix.recipient]), read
-     * fresh from the gateway: ambiguity is an error, never a guess.
+     * fresh from the gateway: ambiguity is an error, never a guess. A contact's
+     * chat is found by its members; while some rooms' members aren't read yet
+     * (they're read [MEMBERS_PER_READ] at a time), a match by contact could
+     * miss one of the person's chats, so the message waits (a non-definite
+     * error) unless a room name settles it.
      */
-    suspend fun recipient(query: String): Matrix.Room =
-        Matrix.recipient(rooms(fresh = true), query, chatsOf(query.trim()))
+    suspend fun recipient(query: String): Matrix.Room {
+        val all = rooms(fresh = true, members = true)
+        val q = query.trim()
+        if (GatewayMatrix.unread(all, 1).isEmpty() || (q.startsWith("!") && ':' in q)) return Matrix.recipient(all, q, chatsOf(q))
+        return try {
+            Matrix.recipient(all, q)
+        } catch (e: Matrix.RecipientResolutionException) {
+            if (e.message?.startsWith("No Matrix room") != true) throw e
+            throw IllegalStateException("The Matrix rooms' members are still being read; \"$q\" is looked up again later.")
+        }
+    }
 
     /** The latest [limit] text messages of [roomId], oldest first, with their senders' names. */
     suspend fun messages(roomId: String, limit: Int): List<Matrix.Message> = coroutineScope {
@@ -148,8 +164,9 @@ class MatrixClient(
         const val ALL = Int.MAX_VALUE
 
         /** The rooms whose members one background read looks at, and how many at once. */
-        const val MEMBERS_PER_READ = 120
-        private const val PARALLEL = 8
+        // matrix-mcp allows about 60 reads a minute for everyone: a read leaves room for the rest.
+        const val MEMBERS_PER_READ = 30
+        private const val PARALLEL = 4
     }
 }
 

@@ -130,7 +130,7 @@ object OutboundMessages {
             resolved = Resolved.get(c, m.id),
             deliveryStore = Sent.store(c),
             now = { System.currentTimeMillis() },
-            fetchAccount = { matrix.me() },
+            fetchAccount = { matrix.whoami() },
             fetchJoinedRooms = { matrix.joinedIds() },
             claim = {
                 val approved = PrismApi.call(c) { claimMessage(m.id, key) }

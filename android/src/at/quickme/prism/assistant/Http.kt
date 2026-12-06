@@ -46,6 +46,8 @@ object Http {
             headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
             if (body != null) {
                 c.doOutput = true
+                // Streamed, not buffered: a POST the server may have acted on (a Matrix send) is never sent twice.
+                c.setFixedLengthStreamingMode(body.size)
                 if (headers.keys.none { it.equals("Content-Type", ignoreCase = true) }) {
                     c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 }
