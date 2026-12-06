@@ -6,6 +6,7 @@ import android.util.Log
 import at.quickme.prism.DeviceKey
 import at.quickme.prism.PrismApi
 import at.quickme.prism.Sample
+import at.quickme.prism.assistant.core.Matrix
 import at.quickme.prism.assistant.core.Outbound
 import at.quickme.prism.assistant.core.OutboundKeyValueStore
 import at.quickme.prism.shared.Approval
@@ -16,6 +17,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -30,6 +32,8 @@ object OutboundMessages {
     private const val TAG = "PrismMessages"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sending = Mutex()
+    /** A sweep is due again (a recipient waited for rooms' members). */
+    private val again = java.util.concurrent.atomic.AtomicBoolean(false)
 
     fun deliver(c: Context) {
         val app = c.applicationContext
@@ -52,6 +56,13 @@ object OutboundMessages {
                     if (deliverable.isNotEmpty()) {
                         val key = DeviceKey.loadOrCreate(app).publicKeyLine()
                         for (m in deliverable) send(app, matrix, m, key)
+                    }
+                    if (again.compareAndSet(true, false)) {
+                        // The next minute's member reads; nothing else would wake the sweep.
+                        scope.launch {
+                            delay(65_000)
+                            deliver(app)
+                        }
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -106,6 +117,7 @@ object OutboundMessages {
                 },
                 onFailure = { e ->
                     if (e is CancellationException) throw e
+                    if (e is Matrix.RecipientPendingException) again.set(true)
                     if (!Outbound.isDefiniteResolutionError(e)) {
                         Log.w(TAG, "Skipping resolution of ${m.id} after non-terminal error: ${e.message}", e)
                         return

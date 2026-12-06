@@ -34,14 +34,14 @@ fun interface MatrixGateway {
  * for it). [known]: the rooms as last read, earlier (PhoneIndex), which find
  * a room without reading them all again and keep what was read of their
  * members; [read] gets all rooms each time they were read; [chatsOf] a
- * contact's own chats, most fitting first, for a name no room has ("Papa":
+ * contact's own chats among the rooms given, most fitting first, for a name no room has ("Papa":
  * the chat named "Herbert Bieregger").
  */
 class MatrixClient(
     private val gateway: MatrixGateway?,
     private val known: () -> List<Matrix.Room>? = { null },
     private val read: (List<Matrix.Room>) -> Unit = {},
-    private val chatsOf: (String) -> List<Matrix.Room> = { emptyList() },
+    private val chatsOf: (String, List<Matrix.Room>) -> List<Matrix.Room> = { _, _ -> emptyList() },
 ) {
     val configured: Boolean get() = gateway != null
 
@@ -72,7 +72,7 @@ class MatrixClient(
             GatewayMatrix.merge(joined.await(), recent.await(), rooms ?: known())
         }
         if (members) {
-            val missing = GatewayMatrix.unread(all, MEMBERS_PER_READ)
+            val missing = GatewayMatrix.unread(all, MemberReads.take(GatewayMatrix.unread(all, MEMBERS_PER_READ).size))
             if (missing.isNotEmpty()) {
                 val me = me()
                 val found = missing.chunked(PARALLEL).flatMap { chunk ->
@@ -108,7 +108,7 @@ class MatrixClient(
             }
         }
         val found = Matrix.find(rooms(), query).ifEmpty { Matrix.find(rooms(fresh = true), query) }
-        if (found.isEmpty()) chatsOf(q).firstOrNull()?.let { return it }
+        if (found.isEmpty()) chatsOf(q, rooms()).firstOrNull()?.let { return it }
         val exact = found.filter { it.id == query.trim() || it.name.equals(query.trim(), true) }
         val pick = exact.singleOrNull() ?: found.singleOrNull().takeIf { exact.isEmpty() }
         return when {
@@ -130,13 +130,22 @@ class MatrixClient(
     suspend fun recipient(query: String): Matrix.Room {
         val all = rooms(fresh = true, members = true)
         val q = query.trim()
-        if (GatewayMatrix.unread(all, 1).isEmpty() || (q.startsWith("!") && ':' in q)) return Matrix.recipient(all, q, chatsOf(q))
-        return try {
-            Matrix.recipient(all, q)
+        try {
+            return Matrix.recipient(all, q)
         } catch (e: Matrix.RecipientResolutionException) {
-            if (e.message?.startsWith("No Matrix room") != true) throw e
-            throw IllegalStateException("The Matrix rooms' members are still being read; \"$q\" is looked up again later.")
+            // Only "no room has that name" goes on to the contact's chats.
+            if (e.message?.startsWith("No Matrix room") != true || (q.startsWith("!") && ':' in q)) throw e
         }
+        if (GatewayMatrix.unread(all, 1).isNotEmpty()) {
+            throw Matrix.RecipientPendingException("The Matrix rooms' members are still being read; \"$q\" is looked up again later.")
+        }
+        val pick = Matrix.recipient(all, q, chatsOf(q, all))
+        // Its members as they are now: a direct chat that has become a group isn't the contact's own.
+        val now = GatewayMatrix.withMembers(pick, GatewayMatrix.members(call(GatewayMatrix.MEMBERS, GatewayMatrix.membersArguments(pick.id))), me())
+        if (pick.direct && !now.direct) {
+            throw Matrix.RecipientResolutionException("${pick.name.ifBlank { pick.id }} is no longer a direct chat with \"$q\". Name the room exactly or use its room ID.")
+        }
+        return pick
     }
 
     /** The latest [limit] text messages of [roomId], oldest first, with their senders' names. */
@@ -156,6 +165,25 @@ class MatrixClient(
     suspend fun edit(roomId: String, eventId: String, text: String): String =
         GatewayMatrix.eventId(call(GatewayMatrix.EDIT, GatewayMatrix.editArguments(roomId, eventId, text)))
 
+    /**
+     * matrix-mcp allows about 60 reads a minute for everyone: member reads,
+     * from every caller on this phone, take at most [MEMBERS_PER_READ] of
+     * them in any minute.
+     */
+    private object MemberReads {
+        private val at = ArrayDeque<Long>()
+
+        /** How many of [wanted] reads may start now (each one counted). */
+        @Synchronized
+        fun take(wanted: Int): Int {
+            val now = System.currentTimeMillis()
+            while (at.isNotEmpty() && now - at.first() > 60_000) at.removeFirst()
+            val n = wanted.coerceAtMost(MEMBERS_PER_READ - at.size).coerceAtLeast(0)
+            repeat(n) { at.addLast(now) }
+            return n
+        }
+    }
+
     companion object {
         /** The rooms a list shows from. */
         const val RECENT = 300
@@ -164,7 +192,7 @@ class MatrixClient(
         const val ALL = Int.MAX_VALUE
 
         /** The rooms whose members one background read looks at, and how many at once. */
-        // matrix-mcp allows about 60 reads a minute for everyone: a read leaves room for the rest.
+        /** Member reads a minute (MemberReads). */
         const val MEMBERS_PER_READ = 30
         private const val PARALLEL = 4
     }

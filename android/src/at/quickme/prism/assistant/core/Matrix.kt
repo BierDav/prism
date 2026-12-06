@@ -73,6 +73,9 @@ object Matrix {
      */
     class RecipientResolutionException(message: String) : IllegalArgumentException(message)
 
+    /** The recipient can't be told yet (rooms' members still unread): looked up again later. */
+    class RecipientPendingException(message: String) : IllegalStateException(message)
+
     /**
      * The one room a message the owner approves goes to (the Prism SDK's
      * `messages.send`): stricter than [find], which the assistant uses with
