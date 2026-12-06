@@ -1183,15 +1183,14 @@ impl T3Hub {
     }
 
     /// The first attempt of a fix's launch ([`T3Hub::plan_agent`] for
-    /// alerts): an agent in the alert-fix placement profile that
-    /// investigates the alert, or follows the owner's instruction.
+    /// alerts): an agent that investigates the alert, or follows the
+    /// owner's instruction, placed by T3 with its own default profile.
     pub async fn plan_fix(
         &self,
         row: &AlertRow,
         instruction: &str,
         requested_by: &str,
         request_id: &str,
-        profile: &str,
     ) -> Result<LaunchRecord, LaunchError> {
         let target = self.alert_target(row).await?;
         let name = with_id(row.number, row.alert().name());
@@ -1205,7 +1204,7 @@ impl T3Hub {
         };
         let prompt = self.agent_prompt(&target, task, instruction, row);
         let key = fix_key(instruction, requested_by, request_id);
-        let args = self.fix_args(&prompt, &target, profile).await?;
+        let args = self.fix_args(&prompt, &target).await?;
         Ok(first_attempt(&target, &title, &key, "", args))
     }
 
@@ -1387,55 +1386,16 @@ impl T3Hub {
         }))
     }
 
-    /// Whether T3 on `t` offers the placement profile `profile`.
-    async fn offers_profile(&self, t: &Target, profile: &str) -> Result<bool, T3Error> {
-        let caps = self
-            .call(
-                &t.client,
-                &t.environment_id,
-                "orchestrator_capabilities",
-                Value::Object(Map::new()),
-            )
-            .await?;
-        Ok(caps
-            .pointer("/placement/profiles")
-            .and_then(Value::as_array)
-            .is_some_and(|ps| {
-                ps.iter()
-                    .any(|p| p.get("id").and_then(Value::as_str) == Some(profile))
-            }))
-    }
-
     /// A fix's `t3_thread_launch` arguments (no `clientRequestId`: each
-    /// attempt adds its own) in placement profile `profile` (T3's default
-    /// when empty).
-    async fn fix_args(
-        &self,
-        prompt: &str,
-        t: &Target,
-        profile: &str,
-    ) -> Result<Value, LaunchError> {
-        if !profile.is_empty() && !self.offers_profile(t, profile).await? {
-            let host = if t.host.is_empty() {
-                "the cluster machine"
-            } else {
-                &t.host
-            };
-            return Err(T3Error::user(format!(
-                "The profile {profile} is not available on {host}. Choose another profile."
-            ))
-            .into());
-        }
+    /// attempt adds its own). It names no model or profile: T3 places the
+    /// thread with its own default.
+    async fn fix_args(&self, prompt: &str, t: &Target) -> Result<Value, LaunchError> {
         let mut args = Map::new();
         args.insert("title".into(), "New thread".into());
         args.insert("generateTitle".into(), true.into());
         args.insert("message".into(), prompt.into());
         args.insert("runtimeMode".into(), "full-access".into());
         args.insert("interactionMode".into(), "default".into());
-        // No profile: T3 places the thread with its own default.
-        if !profile.is_empty() {
-            args.insert("placementProfile".into(), profile.into());
-        }
         if t.workspace.is_empty() {
             args.insert("scratch".into(), true.into());
         } else {

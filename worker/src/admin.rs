@@ -1,13 +1,11 @@
-//! The owner's admin API: what `prism pair`, `machines` and `account-limit`
-//! call. The Go server ran these in its pod against PostgreSQL; the worker
-//! serves them over HTTP to the admin token, which `prism` derives from the
-//! event key (`auth::verify_admin_token`), so only where the key is (the
-//! worker pod) can call them.
+//! The owner's admin API: what `prism pair` and `machines` call. The Go
+//! server ran these in its pod against PostgreSQL; the worker serves them
+//! over HTTP to the admin token, which `prism` derives from the event key
+//! (`auth::verify_admin_token`), so only where the key is (the worker pod)
+//! can call them.
 //!
 //! - `POST /v1/t3/pair` `{machine, link, access?}` → `{paired, answer}`
 //! - `GET /v1/machines` → the machines view (`machines.rs`)
-//! - `PUT /v1/placement/account-limits/{account}` `{sessionPercent?,
-//!   weeklyPercent?, until?}` → the account's limits; `DELETE` removes it
 //! - `GET /v1/rocky/members` → `{members}`, every Rocky member's devices
 //! - `GET /v1/rocky/sync` → `{pass, peers}`: one sync pass now, what it
 //!   moved with each peer, and when each peer last exchanged with this one
@@ -36,7 +34,7 @@ use crate::http::AppState;
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, State},
+    extract::State,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -1146,55 +1144,6 @@ pub async fn get_machines(State(state): State<AppState>) -> Response {
     {
         Ok(view) => (StatusCode::OK, Json(view)).into_response(),
         Err(err) => unavailable("machine list", err),
-    }
-}
-
-/// `PUT` and `DELETE /v1/placement/account-limits/{account}`: sets or
-/// removes an account's temporary placement limit (`prism account-limit`).
-pub async fn put_account_limit(
-    State(state): State<AppState>,
-    Path(account): Path<String>,
-    body: Bytes,
-) -> Response {
-    if body.len() > MAX_ADMIN_BODY {
-        return error(StatusCode::PAYLOAD_TOO_LARGE, "Body too large.", "invalid");
-    }
-    let Ok(limit) = serde_json::from_slice::<rocky_prism::PlacementAccountLimit>(&body) else {
-        return error(StatusCode::BAD_REQUEST, "Invalid JSON.", "invalid");
-    };
-    account_limit(&state, &account, Some(limit)).await
-}
-
-pub async fn delete_account_limit(
-    State(state): State<AppState>,
-    Path(account): Path<String>,
-) -> Response {
-    account_limit(&state, &account, None).await
-}
-
-async fn account_limit(
-    state: &AppState,
-    account: &str,
-    limit: Option<rocky_prism::PlacementAccountLimit>,
-) -> Response {
-    let now = (state.now_fn)();
-    match rocky_prism::retry_unavailable(|| {
-        state.client.set_account_limit(account, limit.clone(), now)
-    })
-    .await
-    {
-        Ok(()) => {
-            println!("prism-worker: account limit for {account}: {limit:?}");
-            (
-                StatusCode::OK,
-                Json(json!({ "account": account, "limit": limit })),
-            )
-                .into_response()
-        }
-        Err(rocky_prism::PrismError::InvalidInput(message)) => {
-            error(StatusCode::BAD_REQUEST, message, "invalid")
-        }
-        Err(err) => unavailable("account limit", err),
     }
 }
 

@@ -851,7 +851,7 @@ async fn bad_requests_get_the_servers_errors() {
         (
             "PUT",
             "/v1/settings/model",
-            Some(json!({"instanceId": "x", "model": "y"})),
+            Some(json!({"instanceId": "x"})),
             400,
             "invalid",
         ),
@@ -878,11 +878,25 @@ async fn bad_requests_get_the_servers_errors() {
     assert_eq!(response.status, 400);
     let (status, body) = call(&replica, "GET", "/v1/health", None).await;
     assert_eq!((status, body), (200, json!({"ok": true})));
-    let (status, body) = call(&replica, "GET", "/v1/placement", None).await;
-    assert_eq!(status, 200);
-    assert!(body["profiles"].is_array());
+    // T3 owns placement profiles now: the phone's placement API is gone.
+    let (status, _) = call(&replica, "GET", "/v1/placement", None).await;
+    assert_eq!(status, 404);
     let (status, body) = call(&replica, "GET", "/v1/settings/model", None).await;
     assert_eq!((status, &body["reasoning"]), (200, &Value::Null), "{body}");
+    assert_eq!(body["models"], json!([]), "{body}");
+    // Any model T3 names can be the default: Prism has no catalog to check.
+    let (status, body) = call(
+        &replica,
+        "PUT",
+        "/v1/settings/model",
+        Some(json!({"instanceId": "codex", "provider": "Codex", "model": "gpt-6"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["model"],
+        json!({"instanceId": "codex", "provider": "Codex", "model": "gpt-6"})
+    );
     let (status, body) = call(&replica, "GET", "/v1/publications", None).await;
     assert_eq!((status, body), (200, json!({"publications": []})));
     replica.shutdown().await.expect("shutdown");
@@ -1269,7 +1283,10 @@ async fn the_phone_shows_a_threads_status_and_sends_approved_messages() {
         Some(json!({"roomId": "!papa:example.org", "roomName": "Papa", "account": "@owner:example.org"})),
     )
     .await;
-    assert!(s == 404 || s == 409, "rogue machine must be refused: {s} {b}");
+    assert!(
+        s == 404 || s == 409,
+        "rogue machine must be refused: {s} {b}"
+    );
 
     // A second, independent phone can't resolve or claim a message assigned to david-pixel.
     worker

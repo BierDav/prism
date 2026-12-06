@@ -14,7 +14,7 @@ workers behind them and the `prism` CLI machines report with.
 | `rocky-prism/`, `rocky-prism-ffi/`, `uniffi-bindgen/` | Prism's Rocky schema and client API, shared by the worker and the apps, and the apps' bindings to it |
 | `deploy/` | The Kubernetes manifests Argo CD deploys (`apps/prism.yaml` in selfhosted-platform); CI pins the image here |
 | `docs/prism-api.md` | The contract between the workers and the apps |
-| `docs/placement.md` | Placement profiles: how Prism schedules models across T3 hosts and the phone API |
+| `docs/placement.md` | Placement profiles moved to T3: what Prism still passes through, and the tables left for the schema 15 cleanup |
 | `docs/quickme.md` | Signing in to Prism with QuickMe (auth.quickme.at): the session the leading worker keeps, Gmail and Microsoft mail over XOAUTH2 with tokens from QuickMe's Secret Vault, Matrix through MAS, FH OÖ Moodle |
 | `docs/gmessages-bridge.md` | The contract between the phone and the Google Messages bridge (the owner's fork of mautrix-gmessages): the SIMs, SMS/MMS metadata and Messages' health on the relay, and what Prism does when the bridge loses the phone |
 | `macos/` | **Prism for macOS**: a menu-bar popout with the server's alerts and agents, the hosts' performance and the subscriptions, the approval dialog, Touch ID and the Secure Enclave key; `install.sh` builds it |
@@ -198,8 +198,8 @@ or starting playback waits for the owner's tap on a confirmation
 Gemini's input card (Gemini's own colours, its halo round the card); it
 spreads over two rows while typing and spans the screen while the keyboard
 is up or an answer shows. Agents start on the machine and project Prism picks
-from the request, with the assistant's placement profile (Phone tab ›
-Profiles › Actions › Assistant, this phone's own setting). Type, or tap the
+from the request, placed by T3's own default profile (or the T3 profile the
+owner names to the assistant). Type, or tap the
 mic: Google's recognizer (Speech Services by
 Google, through Android's SpeechRecognizer; `Voice.kt`) listens while
 Gemini's voice bars move, and what it hears is sent (tap the bars to edit it
@@ -214,8 +214,7 @@ assistant's conversations are kept in Prism's replica (`assistant_*`
 tables, so on every device and across reinstalls). Above the panel (or
 the card) a strip shows every chat of the last 15 minutes as one Material
 Symbols icon and one word, the newest at the right, where the right thumb
-is (`assistant/RecentChats.kt`): the text generation
-profile's model (Phone › Profiles › Actions, else the assistant's) picks the
+is (`assistant/RecentChats.kt`): the assistant's model picks the
 label once the owner said what a chat is about, from every icon name there
 is and the labels already in the strip (`assistant/ChatLabeler.kt`,
 `assistant/core/ChatLabels.kt`; kept on the phone by conversation). A tap
@@ -249,9 +248,7 @@ buttons of a card a tool made act on the phone (call back, a switch, open the
 alarms in Clock, …), and the model hears of it in its next turn; anything on
 a surface the model composed is only ever the next turn, and `show_ui` can't
 change a tool's card. The surfaces are what a conversation stores (old typed cards
-open as surfaces). The Phone tab's Profiles page configures placement
-profiles (ordered models, reasoning levels, on/off switches, and which profile
-alert fixes and the assistant use).
+open as surfaces).
 Android launches the overlay in its assistant layer so it doesn't appear in
 the app switcher. If Android sends another assistant invocation from a
 diagonal corner swipe while Prism is in focus, that swipe closes the overlay.
@@ -620,7 +617,7 @@ machine and shows on the Subscriptions tab's recent notifications.
 - `prism publish` uses the first loopback URL in `urls`, defaulting to
   `http://127.0.0.1:7412`. During rollout a legacy `url` is a fallback if
   the local API cannot be reached. `PRISM_URL` can select an explicit
-  endpoint. `prism pair`, `machines` and `account-limit` use the loopback
+  endpoint. `prism pair` and `machines` use the loopback
   address on a dev host with the new config. Worker pods retain their
   existing admin defaults. Fleet installs the CLI, configuration and machine
   token through the `prism-client` trait.

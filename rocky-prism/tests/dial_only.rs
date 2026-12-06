@@ -2,7 +2,7 @@
 //! so nobody can reach them. Rows still flow from one such device to another
 //! through a worker, and the worker lists no route for either.
 
-use rocky_prism::{PrismClient, PrismError, PutPlacementProfileRequest};
+use rocky_prism::{PrismClient, PrismError};
 use rocky_sdk::Network;
 use std::{
     net::SocketAddr,
@@ -29,35 +29,33 @@ async fn open(dir: &Path, invitation: &str, attachment: &rocky_tcp::Attachment) 
     .expect("open from invitation")
 }
 
-async fn profile_ids(client: &PrismClient) -> Option<Vec<String>> {
-    let view = match client.placement_view("cluster".into(), 0).await {
-        Ok(view) => view,
-        Err(PrismError::Unavailable(_)) => return None,
-        Err(error) => panic!("placement view: {error:?}"),
-    };
-    let mut ids: Vec<String> = view.profiles.into_iter().map(|p| p.id).collect();
+/// The markers (`put_marker`) this replica holds, of the ones the tests write.
+async fn marker_ids(client: &PrismClient) -> Option<Vec<String>> {
+    let mut ids = Vec::new();
+    for id in ["from-a", "from-b"] {
+        match client.get_setting(&format!("sync-probe:{id}")).await {
+            Ok(Some(_)) => ids.push(id.to_string()),
+            Ok(None) => {}
+            Err(PrismError::Unavailable(_)) => return None,
+            Err(error) => panic!("marker: {error:?}"),
+        }
+    }
     ids.sort();
     Some(ids)
 }
 
-async fn put_profile(client: &PrismClient, id: &str) {
+/// A replicated row to watch for: a setting named after `id`.
+async fn put_marker(client: &PrismClient, id: &str) {
     client
-        .put_placement_profile(
-            id.into(),
-            PutPlacementProfileRequest {
-                label: id.into(),
-                entries: Vec::new(),
-            },
-            0,
-        )
+        .set_setting(&format!("sync-probe:{id}"), id, 0)
         .await
-        .expect("put profile");
+        .expect("put marker");
 }
 
 async fn wait_for(client: &PrismClient, expected: &[&str]) {
     let deadline = Instant::now() + SYNC_WAIT;
     loop {
-        let ids = profile_ids(client).await;
+        let ids = marker_ids(client).await;
         if ids.as_deref().is_some_and(|ids| ids == expected) {
             return;
         }
@@ -95,10 +93,10 @@ async fn rows_flow_between_dial_only_devices_through_a_worker() {
     let client_a = open(&dir.path().join("a"), &inv_a, &attach_a).await;
     let client_b = open(&dir.path().join("b"), &inv_b, &attach_b).await;
 
-    put_profile(&client_a, "from-a").await;
+    put_marker(&client_a, "from-a").await;
     wait_for(&worker, &["from-a"]).await;
     wait_for(&client_b, &["from-a"]).await;
-    put_profile(&client_b, "from-b").await;
+    put_marker(&client_b, "from-b").await;
     wait_for(&client_a, &["from-a", "from-b"]).await;
 
     let routes = worker.peer_routes().await.expect("worker's peer routes");

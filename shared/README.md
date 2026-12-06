@@ -59,10 +59,8 @@ python3 -I shared/deps/resolve.py --native macos_arm64 macos-roots.txt macos-loc
 
 The apps read and write their own replica of Prism's Rocky database
 (docs/worker.md) through `rocky-prism`, the Rust crate the worker uses.
-`PrismReplica.kt` is the apps' side: the placement calls `PrismClient` makes
-to the server, on the local replica, returning the same `Placement`, and
-`changes()` / `placementUpdates()` to redraw when the replica changes (a
-local write or a sync).
+`PrismReplica.kt` is the apps' side, with `changes()` to redraw when the
+replica changes (a local write or a sync).
 
 `client(device)` is the whole Prism API on the replica: the `PrismClient`
 the apps used over HTTP before, whose transport is rocky-prism-ffi's
@@ -76,31 +74,23 @@ val alerts = replica.client("david-pixel").alerts("open")
 replica.changes(listOf("alerts")).collect { reload() }
 ```
 
-```kotlin
-val replica = PrismReplica.open(filesDir.resolve("prism").path, dial = true)
-val placement = replica.savePlacementProfile("night", "Night", entries)
-replica.placementUpdates().flow.collect { show(it) }
-```
-
 ```swift
 let replica = try await PrismReplica.companion.open(directory: path, dial: true, clusterMachine: "")
-for try await placement in stream(replica.placementUpdates()) { … }
+for try await tables in stream(replica.updates(tables: ["alerts"])) { … }
 ```
 
 How it is put together:
 
 | Piece | What |
 |---|---|
-| `../rocky-prism-ffi/src/lib.rs` | The UniFFI surface (proc macros, UniFFI 0.29.4): `open_replica`, `Replica` (placement view and edits, `changes`, `shutdown`), `Changes.next()`, `ReplicaError`. Every call is async, run on the library's own tokio runtime |
+| `../rocky-prism-ffi/src/lib.rs` | The UniFFI surface (proc macros, UniFFI 0.29.4): `open_replica`, `Replica` (`call`, the automations, micro-apps and Spaces lists, `changes`, `shutdown`), `Changes.next()`, `ReplicaError`. Every call is async, run on the library's own tokio runtime |
 | `../uniffi-bindgen/` | gobley's bindgen (`gobley-uniffi-bindgen` 0.3.7) as a workspace binary: it reads the UniFFI metadata out of the built library and writes Kotlin Multiplatform sources and a C header |
 | `../rocky-prism-ffi/uniffi.toml` | Its settings: package `at.quickme.prism.rocky`, JVM and native targets, JNA's cleaner |
 | `../rocky-prism-ffi/default.nix` | `host` (the library and bindgen for this machine), `bindings` (the generated sources), `androidAbi` / `android` (the Android libraries) |
 | `../build-plugins/uniffi` | The Kotlin Toolchain plugin `module.yaml` enables: on every build that needs the bindings it runs cargo (the library for this machine and the bindgen) and the bindgen, and adds commonMain (the `expect`s) to `src/`, jvmMain (JNA) to `src@jvmAndAndroid/`, nativeMain (Kotlin/Native) to `src@apple/`, the library as a JVM resource and the header and static library as a cinterop definition |
 | `default.nix` (`sources`) | The same for the framework, from Nix's build of the library |
 
-Structured values cross the boundary as JSON in the HTTP API's shapes (the
-placement view is `GET /v1/placement`'s body, each edit takes its `PUT`'s
-body), so the replica and the server share `Api.kt`'s objects while both
+Structured values cross the boundary as JSON in the HTTP API's shapes, so the replica and the server share `Api.kt`'s objects while both
 exist. The bindings' own types stay in `at.quickme.prism.rocky`; app code
 uses `PrismReplica`.
 
@@ -108,8 +98,8 @@ Per platform:
 
 - **JVM tests**: JNA loads the host's `librocky_prism_ffi` from the
   resources the uniffi plugin adds; `ReplicaTest.kt` opens a replica in a
-  temporary directory, writes a profile, reads it back, watches a change,
-  gets a typed error, reopens.
+  temporary directory, sets the default model through the replica's API,
+  reads it back, watches a change, gets a refusal, reopens.
 - **Android**: the app gets the JNA bindings (`src@jvmAndAndroid/`) through
   shared/. The APK carries `lib/<abi>/librocky_prism_ffi.so` for arm64-v8a
   and armeabi-v7a (`../build-plugins/android-natives`: cross-compiled with the

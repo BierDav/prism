@@ -133,7 +133,8 @@ Resilience
   (`rocky-prism-ffi`).
 - Placement profiles schedule models across all T3 hosts; the workers see
   every host's running threads (`docs/placement.md`; T3 side is the
-  `placement-profiles` fork).
+  `placement-profiles` fork). *Superseded 2026-12-05: each T3 server owns
+  and schedules its own profiles; Prism's placement code is removed.*
 - Every fleet T3 host registers Prism's sessions hourly, so nobody pairs by
   hand; devices fall back to T3 directly over NetBird when the workers are
   unreachable (`docs/direct-fix.md`).

@@ -7,6 +7,8 @@
 
 package at.quickme.prism.assistant.core
 
+import at.quickme.prism.shared.ModelChoice
+import at.quickme.prism.shared.ProfileChoice
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -165,7 +167,7 @@ data class HandoffCard(
     val followUp: Boolean = false,
     /** Why the start failed; empty while it starts or once it runs. */
     val failed: String = "",
-    /** The placement profile the agent starts on, when not the default one (AgentProfile). */
+    /** The T3 placement profile (id or label) the owner named for the agent; empty: T3's own default. */
     val profile: String = "",
     /** Pictures from the initial request still need to be sent once [agentId] is bound. */
     val pendingPictures: Boolean = false,
@@ -204,3 +206,11 @@ data class SubscriptionCard(
     val replaced: Boolean = false,
     val deleted: Boolean = false,
 ) : Card
+
+/**
+ * The launch's model for T3 placement profile [profile] (its ID or label, as
+ * T3 resolves it), or null for none: T3 then places the agent with its own
+ * default.
+ */
+fun t3ProfileModel(profile: String?): ModelChoice? =
+    profile?.trim()?.takeIf { it.isNotEmpty() }?.let { ProfileChoice(it).model }

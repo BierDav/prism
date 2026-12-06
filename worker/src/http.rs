@@ -13,8 +13,7 @@ use axum::{
 };
 use chrono::Utc;
 use rocky_prism::{
-    AlertWebhookError, HostEventError, HostEventReport, PlacementSyncRequest,
-    PlacementSyncResponse, PrismClient, T3ClientSessionRow,
+    AlertWebhookError, HostEventError, HostEventReport, PrismClient, T3ClientSessionRow,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -22,7 +21,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-pub(crate) const MAX_SYNC_BODY_BYTES: usize = 4 << 20;
 const MAX_WEBHOOK_BYTES: usize = 2 << 20;
 const MAX_EVENT_BODY_BYTES: usize = 256 << 10;
 const MAX_NOTIFY_BODY_BYTES: usize = 16 << 10;
@@ -54,10 +52,6 @@ pub struct AppState {
     /// Whether this worker's replica can serve (`/ready`); ready unless set.
     pub eligible: watch::Receiver<Eligibility>,
     pub mesh_health: crate::mesh::Health,
-    /// Where placement decisions are written, when configured.
-    pub placement_log: Option<Arc<crate::placement_log::PlacementLog>>,
-    /// Where placement reads the accounts' usage, when configured.
-    pub usage: Option<Arc<crate::usage::UsageSource>>,
     /// Where `GET /v1/machines/metrics` reads host metrics from ClickHouse,
     /// when configured.
     pub metrics: Option<Arc<crate::metrics::HostMetricsSource>>,
@@ -90,8 +84,6 @@ impl AppState {
             secrets: Arc::new(crate::auth::secret),
             eligible: watch::channel(Eligibility::Ready).1,
             mesh_health: Default::default(),
-            placement_log: None,
-            usage: None,
             metrics: None,
             automations: Arc::new(crate::automations::AutomationManager::new(
                 PathBuf::from("./local/prism"),
@@ -124,9 +116,6 @@ impl AppState {
     }
 
     pub fn with_config(mut self, cfg: Arc<Config>) -> Self {
-        self.placement_log =
-            crate::placement_log::PlacementLog::from_config(&cfg, &self.secrets, &self.node);
-        self.usage = crate::usage::UsageSource::from_config(&cfg, &self.secrets);
         self.metrics = crate::metrics::HostMetricsSource::from_config(
             Arc::clone(&cfg),
             Arc::clone(&self.secrets),
@@ -207,16 +196,6 @@ pub fn api_routes(state: AppState) -> Router {
     HttpRoutes::new(state)
         .dedupe_posts()
         .route("/v1/health", Permission::None, get(v1_health))
-        .route(
-            "/v1/placement/sync",
-            Permission::Machine,
-            post(placement_sync).layer(DefaultBodyLimit::max(MAX_SYNC_BODY_BYTES + 1)),
-        )
-        .route(
-            "/v1/placement/stream",
-            Permission::Machine,
-            get(crate::placement_stream::placement_stream),
-        )
         .route(
             "/v1/events",
             Permission::Machine,
@@ -609,11 +588,6 @@ pub fn admin_routes(state: AppState) -> Router {
             Permission::Admin,
             post(crate::admin::post_rocky_approve_link),
         )
-        .route(
-            "/v1/placement/account-limits/{account}",
-            Permission::Admin,
-            put(crate::admin::put_account_limit).delete(crate::admin::delete_account_limit),
-        )
         .into_router()
 }
 
@@ -707,80 +681,6 @@ async fn alerts_cluster(
         Err(err) => {
             eprintln!("prism-worker: webhook delivery failed; Alertmanager must retry: {err}");
             StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
-    }
-}
-
-async fn placement_sync(
-    State(state): State<AppState>,
-    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
-    body: Bytes,
-) -> Response {
-    if body.len() > MAX_SYNC_BODY_BYTES {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
-    }
-    let req: PlacementSyncRequest = match serde_json::from_slice(&body) {
-        Ok(req) => req,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid JSON").into_response(),
-    };
-
-    match run_placement_sync(&state, &machine, req, Some(body.len())).await {
-        Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        None => (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response(),
-    }
-}
-
-/// One placement sync for `machine`, as `POST /v1/placement/sync` and the
-/// placement stream (`placement_stream.rs`) run it: ranked with the
-/// accounts' usage, written to the decision log. None when it failed (the
-/// failure is logged); the host tries again.
-pub(crate) async fn run_placement_sync(
-    state: &AppState,
-    machine: &str,
-    req: PlacementSyncRequest,
-    body_len: Option<usize>,
-) -> Option<PlacementSyncResponse> {
-    let now = (state.now_fn)();
-    let (threads, models, acks) = (req.threads.len(), req.models.len(), req.moves.len());
-    let usage = match &state.usage {
-        Some(source) if body_len.is_some() => source.current().await,
-        Some(source) => source.latest(),
-        None => Arc::default(),
-    };
-    let result = if body_len.is_some() {
-        state
-            .client
-            .sync_placement_with_usage(machine.to_string(), req, now, &usage)
-            .await
-    } else {
-        state
-            .client
-            .refresh_placement(machine.to_string(), req, now, &usage)
-            .await
-    };
-    match result {
-        Ok(resp) => {
-            if state.host_cluster_url.is_some()
-                && let Some(bytes) = body_len
-            {
-                eprintln!(
-                    "prism-worker: placement sync for {machine} ({threads} threads, {models} models, {acks} move acks, {bytes} bytes)"
-                );
-            }
-            if let Some(log) = &state.placement_log {
-                log.record_sync(machine, now, &resp);
-            }
-            Some(resp)
-        }
-        Err(err) => {
-            if let Some(log) = &state.placement_log {
-                log.record_failure(machine, now, &err.to_string());
-            }
-            let body_len = body_len.unwrap_or(0);
-            eprintln!(
-                "prism-worker: placement sync failed for {machine} ({threads} threads, {models} models, {acks} move acks, {body_len} bytes): {err}",
-            );
-            None
         }
     }
 }
@@ -1075,7 +975,6 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use rocky_prism::PlacementSyncResponse;
     use tower::ServiceExt;
 
     /// A POST resent with its `Idempotency-Key` gets the first answer and
@@ -1291,47 +1190,34 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(v["ok"], true);
 
-        // POST /v1/placement/sync without auth -> 401
+        // A machine route without auth -> 401
         let res = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .method("POST")
-                    .uri("/v1/placement/sync")
-                    .body(Body::from("{}"))
+                    .uri("/v1/ping")
+                    .body(Body::empty())
                     .expect("req"),
             )
             .await
             .expect("unauth");
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
-        // POST /v1/placement/sync with bad JSON -> 400
+        // ... and with the machine's token -> 200
         let res = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .method("POST")
-                    .uri("/v1/placement/sync")
+                    .uri("/v1/ping")
                     .header("authorization", format!("Bearer {token}"))
-                    .body(Body::from("{not-json"))
+                    .body(Body::empty())
                     .expect("req"),
             )
             .await
-            .expect("bad json");
-        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            .expect("ping");
+        assert_eq!(res.status(), StatusCode::OK);
 
-        // POST /v1/placement/sync with valid token and payload -> 200
-        let payload = serde_json::json!({
-            "v": 1,
-            "environmentId": "env-a",
-            "models": [{
-                "instanceId": "claudeAgent",
-                "model": "claude-david/claude-opus-5-5",
-                "label": "Opus 5.5 · claude-david",
-                "session": { "usedPercent": 42.0 }
-            }],
-            "threads": []
-        });
+        // T3 runs placement itself now: the old sync route is gone.
         let res = app
             .oneshot(
                 Request::builder()
@@ -1339,17 +1225,12 @@ mod tests {
                     .uri("/v1/placement/sync")
                     .header("authorization", format!("Bearer {token}"))
                     .header("content-type", "application/json")
-                    .body(Body::from(payload.to_string()))
+                    .body(Body::from("{}"))
                     .expect("req"),
             )
             .await
             .expect("sync");
-        assert_eq!(res.status(), StatusCode::OK);
-        let bytes = res.into_body().collect().await.expect("body").to_bytes();
-        let sync_resp: PlacementSyncResponse = serde_json::from_slice(&bytes).expect("resp json");
-        assert_eq!(sync_resp.v, 1);
-        // Nothing is built in: a new database has no profiles.
-        assert!(sync_resp.profiles.is_empty());
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
     async fn post_webhook(app: &Router, body: &str, auth: Option<&str>) -> StatusCode {

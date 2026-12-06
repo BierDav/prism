@@ -1873,7 +1873,7 @@ mod tests {
         // A row that reaches the old owner device after the link (written
         // there here; in the incident, synced in from another device): the
         // catch-up right before the swap brings it to the new device.
-        put_profile(&owner, "after-the-link").await;
+        put_marker(&owner, "after-the-link").await;
         catch_up_staged(
             &next,
             &contact,
@@ -1900,7 +1900,7 @@ mod tests {
         assert_eq!(pod0.node().await.expect("node"), request.device);
         assert_eq!(people(pod0.members().await.expect("members")), expected);
         assert!(
-            has_profile(&pod0, "after-the-link").await,
+            has_marker(&pod0, "after-the-link").await,
             "the swapped-in device holds what the old one got after the link"
         );
         assert!(!next.exists());
@@ -1922,29 +1922,23 @@ mod tests {
         pod0.close().await.expect("close");
     }
 
-    async fn put_profile(client: &PrismClient, id: &str) {
+    /// A replicated row to watch for: a setting named after `id`.
+    async fn put_marker(client: &PrismClient, id: &str) {
         client
-            .put_placement_profile(
-                id.into(),
-                rocky_prism::PutPlacementProfileRequest {
-                    label: id.into(),
-                    entries: Vec::new(),
-                },
-                0,
-            )
+            .set_setting(&format!("sync-probe:{id}"), id, 0)
             .await
-            .expect("put profile");
+            .expect("put marker");
     }
 
-    /// Whether `client` lists the placement profile `id` within a minute (a
-    /// read refused for a moment, as while credentials renew, counts as no).
-    async fn has_profile(client: &PrismClient, id: &str) -> bool {
+    /// Whether `client` holds the marker `id` within a minute (a read refused
+    /// for a moment, as while credentials renew, counts as no).
+    async fn has_marker(client: &PrismClient, id: &str) -> bool {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
-            match client.placement_view("cluster".into(), 0).await {
-                Ok(view) if view.profiles.iter().any(|p| p.id == id) => return true,
-                Ok(_) | Err(PrismError::Unavailable(_)) => {}
-                Err(err) => panic!("placement view: {err}"),
+            match client.get_setting(&format!("sync-probe:{id}")).await {
+                Ok(Some(_)) => return true,
+                Ok(None) | Err(PrismError::Unavailable(_)) => {}
+                Err(err) => panic!("marker: {err}"),
             }
             if std::time::Instant::now() >= deadline {
                 return false;

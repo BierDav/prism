@@ -26,6 +26,9 @@ pub const SCHEMA_VERSION: u32 = 14;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
+        // `profiles` through `samples`: the former placement tables. T3 owns
+        // placement now (docs/placement.md); nothing reads or writes them,
+        // and schema 15 drops them. Kept so live replicas still open.
         .table(
             Table::replayed("profiles")
                 .column(Column::new("slug", Affinity::Text).required())

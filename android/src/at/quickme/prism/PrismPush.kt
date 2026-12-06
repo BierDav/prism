@@ -284,7 +284,6 @@ object PrismPush {
                 return
             }
             "subscription.fired" -> subscriptionFired(c, m, tag, title, text)
-            "placement.changed" -> {} // refresh open screens, don't notify
             else -> {} // agent.started and anything new: just refresh
         }
         changed()

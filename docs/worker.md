@@ -4,16 +4,17 @@ The **prism worker** (`worker/`, Rust) is Prism's server. It replaced the
 Go server and its Postgres database in phase 7. Every Prism device (the workers, the phone and the Macs)
 holds a full replica of one Rocky database and syncs it peer to peer with
 `rocky-tcp` over NetBird. There is no central database. The workers alone
-make placement decisions and talk to the outside world.
+talk to the outside world. Placement (profiles, moves, delegate restarts)
+is T3's own (docs/placement.md).
 
 Postgres's data was dropped at the cutover: there was no migration. The
-workers started empty, and the owner sets profiles up again on the phone.
+workers started empty.
 
 ## Decisions
 
 | Question | Decision |
 | --- | --- |
-| Who decides placement | The workers. Phones and Macs only edit settings and answer. |
+| Who decides placement | Each T3 server, from its own placement profiles (docs/placement.md). Prism passes a named profile through. |
 | Scaling | Workers scale horizontally: any number, each a full replica. |
 | Permissions | None inside the database. Every enrolled device can read and write everything. |
 | Outside HTTP | `prism.quickme.at`, served by every worker behind one Service. Alertmanager and T3 keep using it. |
@@ -28,7 +29,7 @@ workers started empty, and the owner sets profiles up again on the phone.
 
 ```
 cli/               Rust: the `prism` command (packages.<system>.prism; also /prism in the worker image)
-worker/            Rust: the prism worker (HTTP + Rocky peer + placement engine)
+worker/            Rust: the prism worker (HTTP + Rocky peer + leader loop)
 rocky-prism/       Rust: the schema and the client API, shared by the worker and the apps
 rocky-prism-ffi/   Rust: rocky-prism's UniFFI surface for the apps (cdylib for JNA, staticlib for the Mac)
 uniffi-bindgen/    Rust: gobley's bindgen, generating the Kotlin Multiplatform bindings
@@ -49,17 +50,10 @@ Prism for their data; they read and write their local replica.
 
 All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
 
-- `profiles(slug, label, position)`: `slug` matches `^[a-z0-9][a-z0-9-]*$`
-  and is what T3 sees as `Profiles/<slug>`.
-- `profile_entries(profile, position, instance_id, model, reasoning, enabled, session_share_of_weekly)`
-- `actions(action, profile)`: `alert-fix`, `text-generation`, and one row per
-  role from `docs/placement.md`.
-- `policy(key, value)`: the placement policy knobs.
-- `hosts(name, seen_at, models_json)`: what each T3 host last reported.
-- `threads(host, thread_id, profile, model, state, updated_at)`: running
-  placed threads, which the load per account is counted from.
-- `instructions(host, thread_id, kind, selection_json, reason, created_at, done_at)`:
-  moves and interrupts the workers decided and T3 has yet to apply.
+- `profiles`, `profile_entries`, `actions`, `policy`, `hosts`, `threads`,
+  `instructions`, `move_acks`, `samples`: Prism's former placement tables,
+  still declared by schema 14 and no longer read or written; the schema 15
+  cleanup drops them (docs/placement.md).
 - `alerts(key, fingerprint, episode, payload, name, check_name, severity, machine, summary, state, received_at, resolved_at, missing_since)`:
   one row per episode. `key` is derived from the label fingerprint (the Go
   server's) and Alertmanager's `startsAt`; `state` is `open`, `resolved` or
@@ -140,7 +134,7 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
 - `settings(key, value)`: `model` (the apps' default launch model, `{"instanceId", "provider", "model"}`,
   which `agent_requests` without a model start with), `reasoning:<instanceId>/<model>`
   (its reasoning level, stored only), `cluster_machine` (the leader's
-  `cluster_machine`, which the apps' placement view and model list rank by)
+  `cluster_machine`, the machine the apps' agent screen launches on by default)
   `android.settings.<device>` (a phone's published settings, which the
   phone reads from its replica as `GET /v1/android/settings`),
   `t3.device.<device>.<machine>.<client|mcp>` (a device's own T3 sessions,
@@ -203,8 +197,7 @@ worker, then `done_at`.
 | Approvals | `approvals`, `approval_answers` | `approval_answers` (signed with device SSH key) |
 | Questions | `questions`, `question_answers` | `question_answers` |
 | Agents / Assistant | `agents`, `agent_activity`, `agent_requests`, `agent_messages`, `machines`, `projects` | `agent_requests`, `agent_messages` |
-| Machines & metrics | `machines`, `hosts` | — |
-| Placement & profiles | `profiles`, `profile_entries`, `actions`, `policy`, `hosts`, `threads` | `profiles`, `profile_entries`, `actions`, `policy` |
+| Machines & metrics | `machines` | — |
 | Settings | `settings` | `settings` |
 | Assistant history (phone) | `assistant_conversations`, `assistant_entries`, `assistant_history` | the same |
 | Android self-update | `GET /v1/android/release`, `GET /v1/android/release.apk` (HTTP, before sync) | — |
@@ -261,13 +254,9 @@ image until the issuer publishes and replicates the new schema.
 
 ## Workers scaling out
 
-Placement ranking is a pure function of the replicated rows, so any worker
-can answer T3's `POST /v1/placement/sync`. It writes the host's report and
-answers with the instructions it derives.
-
 Work that must happen once runs only on the leader: numbering alerts,
 claiming requests, launching fix threads, posting to ntfy and reconciling
-with Alertmanager (deciding moves joins it later).
+with Alertmanager.
 
 ### The Lease
 
@@ -296,19 +285,7 @@ CA from `/var/run/secrets/kubernetes.io/serviceaccount`, and needs `get`, `creat
 `PRISM_LEADER_NAMESPACE` name the Lease ("Environment").
 
 The leader's generation is the Lease's `spec.leaseTransitions + 1` (the
-worker logs it: `leading as prism-worker-0 (generation N)`). It fences the
-apps' usage snapshot (`placement_usage`, docs/placement.md): a leader never
-overwrites a snapshot from a higher generation. Deleting and recreating
-the Lease starts again at generation 1, so the new leader stops updating
-the snapshot until its generation catches up. Avoid deleting the Lease. If
-it was deleted, set the new Lease's `leaseTransitions` to the old value (or
-to the highest generation in the old leader's logs) or higher. The holder
-uses the new generation from its next renewal, a few seconds later:
-
-```sh
-kubectl -n monitoring get lease prism-worker-leader -o jsonpath='{.spec.leaseTransitions}'
-kubectl -n monitoring patch lease prism-worker-leader --type merge -p '{"spec":{"leaseTransitions":N}}'
-```
+worker logs it: `leading as prism-worker-0 (generation N)`).
 
 ### Mesh leadership
 
@@ -358,7 +335,7 @@ Switch-on order:
 
 The same leader loop numbers alerts, reconciles them with Alertmanager,
 posts ntfy pushes,
-handles requests and `auto` picks, activates weekly account windows, watches
+handles requests and `auto` picks, watches
 Fork Kit and CI, runs subscriptions, expires and announces publications, and
 publishes `t3.config`. The leader writes `prism.leader` with `holder`, `node`
 and `since` when the holder or its Rocky node changes (bypassing the 60 s
@@ -399,7 +376,7 @@ Roll out the worker and the Secret, confirm it can dispatch a run in a fork
 and observe its result, then remove the central workflow's cron. Keep
 `workflow_dispatch` for manual syncs and reviewed workflow changes. The T3 Code
 fork's CLI and desktop build runs after a successful `Fork check` on
-`placement-profiles` and can still be dispatched manually.
+its default branch and can still be dispatched manually.
 
 ### Watched CI workflows
 
@@ -494,7 +471,7 @@ reconcile the external write before deciding what to do next.
 Call `RunLog::started()` with the tracker at the start and
 `RunLog::finished()` with the final record. The writer sends both rows to
 ClickHouse's `observability.prism_run_records` at `run_records_url` with
-the placement log's telemetry credential.
+the telemetry credential.
 Rows go in the background. An unreachable ClickHouse leaves a diagnostic
 in the worker log. A lone `running` row means the outcome is unknown. The
 run may still be active, or the final row may have been lost. The retry
@@ -544,8 +521,7 @@ on Linux; Mach host statistics and `sysctl` on macOS), the threads running on
 its T3 (status `preparing`, `starting` or `running`, subagents included) and
 its Spaces in status `running`. It answers the last sample in `/health` as
 `load` (`rocky_prism::HostLoad`), so the leader knows every host's load from
-its probes without a replicated write; the T3 placement reports keep only
-running threads per model. Once a minute it also writes the sample to
+its probes without a replicated write. Once a minute it also writes the sample to
 ClickHouse, `observability.prism_host_load`.
 
 **Workload records.** Every 30 seconds a host with an MCP session reads its
@@ -663,8 +639,8 @@ Failed inserts are logged by the worker.
 
 The worker uses the existing `telemetry_user` and password for the insert.
 When `telemetry_url` ends in `/write` or `/api/v1/write`, the worker uses
-`placement_log_url` for SQL. On a shared listener without a placement log
-URL, it removes the remote-write suffix. A SQL URL in `telemetry_url` can
+`placement_log_url` (a historical name: the SQL listener) for SQL. Without
+it, on a shared listener, it removes the remote-write suffix. A SQL URL in `telemetry_url` can
 also be used directly.
 
 Use Unix milliseconds in `ts_ms` and `overlay`, `watch`, or `buds` in
@@ -687,7 +663,7 @@ handoff to T3 or the local response.
 Provision the table in ClickHouse before sending decisions. The worker never
 creates it: the cluster's ClickHouse schema is `selfhosted-platform`'s
 `manifests/cliproxy-analytics/schema.sql` (Argo CD app `cliproxy-analytics`),
-which must carry this table as it carries `observability.placement_decisions`.
+which must carry this table.
 Until it does, ClickHouse rejects the writes with `UNKNOWN_TABLE` and the
 worker logs the failed insert's HTTP status.
 
@@ -760,8 +736,6 @@ The worker keeps the paths that outside callers use:
   cluster sets `PRISM_ALERTS_TOKEN(_FILE)` (the `prism-alerts` Sealed
   Secret), which the webhook carries as a bearer token (Alertmanager's
   `http_config.authorization.credentials_file`).
-- `POST /v1/placement/sync` and `GET /v1/placement/stream` (WebSocket):
-  T3 hosts (machine token)
 - `POST /v1/events`, `GET /v1/ping`: `prism run` host check events and its
   token check (machine token; 202 and plain-text errors, as in Go; 429 only
   when nothing was written, which `prism` sends again, and 503 when part of
@@ -864,8 +838,7 @@ The worker keeps the paths that outside callers use:
 - `GET /health`, `GET /v1/health` (`503` only while the replica is
   incomplete; it reads nothing, so a busy database never delays it)
 
-The owner's admin routes, what `prism pair`, `machines` and `account-limit`
-call. The Go server ran these commands in its pod against PostgreSQL; the
+The owner's admin routes, what `prism pair` and `machines` call. The Go server ran these commands in its pod against PostgreSQL; the
 worker serves them to the admin token, `admin:<hex HMAC-SHA256(event key,
 "prism-admin-v1")>`, which `prism` derives from
 `PRISM_EVENT_KEY(_FILE)`. So they run where the key is, in a worker pod
@@ -882,9 +855,6 @@ worker serves them to the admin token, `admin:<hex HMAC-SHA256(event key,
   /v1/devices/{device}/token`) are gone: the phone and the Macs read
   everything from their own replica, the TV only fetches the public APK
   updates, and nothing sent one any more.
-- `PUT|DELETE /v1/placement/account-limits/{account}` → `{account, limit}`:
-  an account's temporary placement limit (`prism account-limit`,
-  `docs/placement.md`).
 - `GET /v1/rocky/admins`, `POST /v1/rocky/admins` `{root, people?,
   demote?}`: promotes worker pods and `prism host`s to Rocky admins ("Admin
   promotion").
@@ -908,7 +878,7 @@ request row.
 | | Rust |
 | --- | --- |
 | `prism run`, `report`, `ping`, `token`, `register-t3`, `register-t3-devices`, `register-t3-mcp`, the Mac app's subcommands | `prism` (`cli/`), packages.<system>.prism |
-| `prism pair`, `machines`, `account-limit` | `prism` in a worker pod, over the admin routes above |
+| `prism pair`, `machines` | `prism` in a worker pod, over the admin routes above |
 | Admin promotion (`make-admins`) | `prism-worker make-admins`, the one-shot Job `deploy/jobs/rocky-make-admins.yaml` |
 | The server | `prism-worker` (`worker/`), the image's entrypoint |
 | `prism host` on a dev host | `prism-worker host`, which `prism host` runs in its place |
@@ -1234,8 +1204,7 @@ address.
 ### Not done yet
 
 - Seeding: an enrolled device seeds nothing, because each device would seed
-  its own copy of the default profiles and every copy would sync. The owner
-  sets up profiles on the phone, or the leader (phase 2) seeds them once.
+  its own copy and every copy would sync.
 - Revoking a device needs the root key and a running device. There is no
   command for it yet.
 
@@ -1406,16 +1375,12 @@ only in that order, and nothing negotiates versions across them:
 3. Only then does fleet repin the dev hosts to the new Prism (`prism host`
    and the `prism` CLI).
 
-Why the order matters: a new host refreshes an unchanged idle placement
-report only every 6 hours, and a new reader counts such a report for 12
-hours; an old worker drops every report older than 3 minutes. If hosts are
-updated before the workers, the old workers lose the idle hosts' catalogs
-(reasoning option IDs and other fallbacks) until they are updated. An old
-worker also cannot fetch an APK stored on a host (see the APK steps below).
+Why the order matters: an old worker cannot fetch an APK stored on a host
+(see the APK steps below).
 Transient effects in the window between steps 1 and 3 are accepted.
 
 On port 7412 a host serves the machine and device routes listed under
-"HTTP on prism.quickme.at", including placement sync and stream, public APK
+"HTTP on prism.quickme.at", including public APK
 downloads, phone settings updates and remote write. Its peers still get
 `{machine}` from `GET /health`. The app's `GET /v1/health` reflects replica
 readiness. The cluster still serves the `/rocky/<pod>` links,
@@ -1463,7 +1428,6 @@ reachable from the dev hosts:
   "devices": { "phone": { "key": "ssh-ed25519 ..." } },
   "metrics_url": "https://clickhouse.quickme.at",
   "metrics_user": "prism",
-  "usage_url": "https://clickhouse.quickme.at",
   "placement_log_url": "https://clickhouse.quickme.at",
   "telemetry_url": "https://metrics.quickme.at/api/v1/write",
   "telemetry_user": "prism"
@@ -1471,7 +1435,7 @@ reachable from the dev hosts:
 ```
 
 It keeps publication, machine and publisher settings aligned with the workers;
-omit optional URLs (`metrics_url`, `usage_url`, `placement_log_url`, `run_records_url`,
+omit optional URLs (`metrics_url`, `placement_log_url`, `run_records_url`,
 `telemetry_url`) when not enabled. Only local fleet config is trusted: the host
 never loads publisher allowlists, publication policy or server connections from
 replicated Rocky settings. Without `/etc/prism/config.json`, those features stay
@@ -1529,7 +1493,7 @@ point a server's outbound request elsewhere. Rollout order for APK uploads:
 
 Fleet opens TCP 7412 on each dev host's NetBird interface and renders
 `/etc/prism/client.json`. During transition, include both `"url"` (used by older
-readers such as fleet's `render-secrets.py` for T3's `placementSource`) and
+readers) and
 `"urls"` (the ordered failover list used by `prism`):
 
 - Dev hosts (local host API):
@@ -1562,9 +1526,8 @@ duplicate episodes in separate writes), so it is reported, never resent; a
 resend with the same `Idempotency-Key` gets that answer again. GET, PUT and
 DELETE are retried on the server that may have taken them, after a 5xx too.
 
-The legacy single `"url"` key still works. Set the dev hosts' T3
-`placementSource` to `http://127.0.0.1:7412` and keep its machine token. The
-host logs each successful placement sync it receives. The pod leader continues
+The legacy single `"url"` key still works. T3 no longer syncs placement
+with Prism (docs/placement.md). The pod leader continues
 to push the alerts opened or ended by hosts. Health probes and Traefik polls
 perform no replicated writes.
 
@@ -1985,7 +1948,7 @@ For enrollment it reads `PRISM_WORKER_PROVISIONING(_FILE)` and
 ## Fix threads
 
 A fix launches through T3's MCP endpoint (`t3_thread_launch`), as the Go
-server does, in the alert-fix placement profile (the `actions` row), with
+server does, with no model or profile (T3 places it with its own default), with
 the Go server's prompt. The target is the alert's `machine` label, else the
 cluster (`cluster_machine`, `t3_workspace`). The worker reaches the cluster machine (`T3_ACCESS_TOKEN(_FILE)`, or its
 `t3_token`), machines with a configured `t3_token`, paired sessions stored in
@@ -2155,7 +2118,7 @@ over requests.
 | `alertmanager_url` | Worker's internal Alertmanager URL (alerts move to the cluster alerts API in a follow-up). |
 | `push.url`, `push.topic` | `https://ntfy.quickme.at` and `prism-events` (defaults). |
 | `text_generation.url`, `text_generation.model` | `https://ai.quickme.at/v1` and the model for project selection. |
-| `metrics_url`, `usage_url`, `metrics_user` | The host-reachable ClickHouse HTTP endpoints and `telemetry_reader`. |
+| `metrics_url`, `metrics_user` | The host-reachable ClickHouse HTTP endpoints and `telemetry_reader`. |
 | `fork_kit_forks`, `ci_watch` | Arrays of `owner/repo` and `owner/repo/workflow.yaml` entries. Workers still accept `PRISM_FORK_KIT_FORKS` and `PRISM_CI_WATCH`. |
 | `secret_files` | Maps credential names to sops file paths. Supply `PRISM_PUSH_TOKEN`, `PRISM_TEXT_GENERATION_KEY`, `PRISM_METRICS_PASSWORD` and `PRISM_FORK_KIT_TOKEN`. |
 
@@ -2167,8 +2130,7 @@ Use paired sessions or configure the file named by `machines.*.t3_token`
 (`T3_ACCESS_TOKEN` by default).
 
 Pushes wait in the pending queue, auto selection falls back to replicated
-load and the chosen machine's workspace,
-weekly activation skips the unavailable gateway or usage data, and the
+load and the chosen machine's workspace, and the
 GitHub polls wait for their token.
 
 Keep the workers' Lease Role and RoleBinding (`get`, `create` and `update`
@@ -2232,15 +2194,15 @@ Beyond the network settings above:
 
 | Variable | Use |
 | --- | --- |
-| `PRISM_CONFIG` | The config file (default `/config/config.json`; without it and without the file, defaults). The worker reads `push`, `cluster_machine`, `machines`, `ssh_runners`, `ssh_user`, `t3_url`, `t3_workspace`, `machine_instructions`, `alertmanager_url`, `reconcile_grace_seconds`, `reconcile_uptime_seconds`, `netbird_domain`, `t3_web_port`, `metrics_url`, `metrics_user`, `telemetry_url`, `telemetry_user`, `placement_log_url`, `run_records_url`, `usage_url`, `text_generation`, `android_publishers`, `devices`, `publish`, and `proxy_integrations`. |
+| `PRISM_CONFIG` | The config file (default `/config/config.json`; without it and without the file, defaults). The worker reads `push`, `cluster_machine`, `machines`, `ssh_runners`, `ssh_user`, `t3_url`, `t3_workspace`, `machine_instructions`, `alertmanager_url`, `reconcile_grace_seconds`, `reconcile_uptime_seconds`, `netbird_domain`, `t3_web_port`, `metrics_url`, `metrics_user`, `telemetry_url`, `telemetry_user`, `placement_log_url`, `run_records_url`, `text_generation`, `android_publishers`, `devices`, `publish`, and `proxy_integrations`. |
 | `PRISM_EVENT_KEY(_FILE)` | The key machine tokens and the admin token derive from. `prism` in the pod reads it too. |
 | `T3_ACCESS_TOKEN(_FILE)` | Prism's session with the cluster machine's T3 (or the secret its `t3_token` names). |
 | `PRISM_PUSH_TOKEN(_FILE)` | ntfy's publish token. |
 | `PRISM_PROXY_TOKEN(_FILE)` | Bearer credential for the credential proxy. |
 | `PRISM_ALERTS_TOKEN(_FILE)` | Optional: the bearer token Alertmanager's webhook must carry. |
-| `PRISM_METRICS_PASSWORD(_FILE)` | Password of `metrics_user` (ClickHouse's `telemetry_reader`), for host metrics (PromQL, `metrics_url`) and the accounts' usage (`usage_url`, which needs `SELECT` on `ai_usage.account_limits`). |
+| `PRISM_METRICS_PASSWORD(_FILE)` | Password of `metrics_user` (ClickHouse's `telemetry_reader`), for host metrics (PromQL, `metrics_url`). |
 | `PRISM_TEXT_GENERATION_KEY(_FILE)` | API key for OpenAI-compatible text generation (magic picks). |
-| `PRISM_TELEMETRY_PASSWORD(_FILE)` | The password for `telemetry_user` (default `prism_phone`). Used for phone metrics and assistant routing decisions, placement decisions (`placement_log_url`), and run records and workload records (`run_records_url`). |
+| `PRISM_TELEMETRY_PASSWORD(_FILE)` | The password for `telemetry_user` (default `prism_phone`). Used for phone metrics and assistant routing decisions (SQL at `placement_log_url`), and run records and workload records (`run_records_url`). |
 | `PRISM_ROCKY_STATUS_EVERY` | Seconds between the checks of Rocky's status (default 60; `0` turns them off; "Rocky's own status"). |
 | `PRISM_LEADER_LEASE` | The Lease's name (default `prism-worker-leader`). |
 | `PRISM_LEADER_NAMESPACE` | Its namespace (default: the pod's own). |
@@ -2249,8 +2211,8 @@ Beyond the network settings above:
 ## Phases
 
 1. `rocky-prism` schema and client API. The worker opens the database, serves
-   rocky-tcp, and handles `POST /v1/placement/sync` and the placement
-   ranking ported from Go.
+   rocky-tcp, and handled `POST /v1/placement/sync` and the placement
+   ranking ported from Go (since moved to T3, docs/placement.md).
 2. Alerts: the Alertmanager webhook, alert rows, the leader, request
    claiming, fix-thread launches, ntfy.
 3. Approvals, questions, agents, activity and machines from T3's RPC.

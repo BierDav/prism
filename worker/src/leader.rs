@@ -32,10 +32,6 @@ const TICK: Duration = Duration::from_secs(2);
 const RECONCILE_EVERY: Duration = Duration::from_secs(60);
 const SCAN_EVERY: Duration = Duration::from_secs(30);
 
-/// How long a worker leads before it trims the profiles' stored padding, so
-/// its replica has caught up with the profiles first.
-const TRIM_AFTER: Duration = Duration::from_secs(120);
-
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 pub struct LeaderWork {
@@ -48,7 +44,6 @@ pub struct LeaderWork {
     pub secrets: Secrets,
     pub http: reqwest::Client,
     pub now: Clock,
-    pub usage: Option<Arc<crate::usage::UsageSource>>,
     /// Signing key (`PRISM_EVENT_KEY`) used to verify staged attachment references.
     pub event_key: Option<Vec<u8>>,
     /// When each request whose launch waits is tried again.
@@ -77,7 +72,6 @@ impl LeaderWork {
             cfg,
             worker,
             now: Arc::new(|| Utc::now().timestamp()),
-            usage: None,
             event_key: None,
             retries: Default::default(),
             host: false,
@@ -96,7 +90,6 @@ impl LeaderWork {
         let mut work = Self::new(client, cfg, machine, secrets);
         work.host = true;
         work.pusher.require_token();
-        work.usage = crate::usage::UsageSource::for_host(&work.cfg, &work.secrets);
         work
     }
 
@@ -386,13 +379,6 @@ impl LeaderWork {
         {
             eprintln!("prism-worker: approval scanner failed: {err}");
         }
-        if let Err(err) = self
-            .client
-            .prune_done_instructions(now - 24 * 60 * 60)
-            .await
-        {
-            eprintln!("prism-worker: pruning done instructions failed: {err}");
-        }
         for machine in self.cfg.machines.keys().filter(|m| !owned.contains(*m)) {
             if let Err(err) =
                 crate::agents::refresh_machine(&self.client, &self.cfg, machine, now).await
@@ -412,7 +398,7 @@ impl LeaderWork {
                 eprintln!("prism-worker: project refresh failed: {err}");
             }
         }
-        // The apps' placement view and models rank the cluster machine's models.
+        // The apps' agent screen launches on the cluster machine by default.
         if !self.cfg.cluster_machine.is_empty()
             && let Err(err) = self
                 .client
@@ -685,9 +671,7 @@ impl LeaderWork {
 
     /// Works while the Kubernetes Lease `leading` channel is
     /// `Some(generation)`; stops at once when it turns `None` or changes
-    /// generation. Only while it leads does this worker write the apps'
-    /// usage snapshot (`PrismClient::set_usage_writer_generation`): one
-    /// writer, fenced by Lease generation.
+    /// generation.
     async fn run_while_lease_leading(
         self,
         mut leading: watch::Receiver<Option<u64>>,
@@ -695,17 +679,14 @@ impl LeaderWork {
     ) {
         loop {
             if leading.wait_for(|l| l.is_some()).await.is_err() {
-                self.client.set_usage_writer_generation(None);
                 return;
             }
             let generation = *leading.borrow();
-            self.client.set_usage_writer_generation(generation);
             idle.send_replace(false);
             tokio::select! {
                 _ = self.lead() => {}
                 _ = leading.wait_for(|l| *l != generation) => {}
             }
-            self.client.set_usage_writer_generation(None);
             idle.send_replace(true);
         }
     }
@@ -717,8 +698,6 @@ impl LeaderWork {
         // The scans call every T3 and may wait on an offline one for
         // minutes; they run beside the requests and pushes, never before them
         // (Go runs each on its own timer).
-        // Prompting accounts waits on the AI gateway, so it runs on its own
-        // timer too.
         // The owner's subscriptions run their scripts, each up to 30 s, on
         // their own timers too.
         #[cfg(feature = "scripts")]
@@ -730,68 +709,17 @@ impl LeaderWork {
             self.lead_alerts(),
             self.lead_reconciliation(),
             self.lead_scans(),
-            self.lead_weekly_activations(),
-            async {
-                if self.host
-                    && let Some(source) = &self.usage
-                {
-                    source.observe().await;
-                }
-            },
             crate::fork_kit::lead(self),
             crate::ci_watch::lead(self),
             subscriptions,
         );
     }
 
-    async fn lead_weekly_activations(&self) {
-        let Some(source) = &self.usage else {
-            return;
-        };
-        let mut ticker = tokio::time::interval(crate::activate::ACTIVATE_EVERY);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            if self.host && (self.secrets)("PRISM_TEXT_GENERATION_KEY").is_none() {
-                continue;
-            }
-            let usage = source.latest();
-            if let Err(err) = crate::activate::activate_weekly_windows(
-                &self.client,
-                &self.cfg,
-                &self.secrets,
-                &usage,
-                (self.now)(),
-            )
-            .await
-            {
-                eprintln!("prism-worker: starting weekly windows failed; retrying: {err}");
-            }
-        }
-    }
-
     pub(crate) async fn lead_requests(&self) {
         let mut ticker = tokio::time::interval(TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let leading_since = tokio::time::Instant::now();
-        let mut trimmed = false;
         loop {
             ticker.tick().await;
-            if !trimmed && leading_since.elapsed() >= TRIM_AFTER {
-                let now = (self.now)();
-                match rocky_prism::retry_unavailable(|| self.client.trim_profile_padding(now)).await
-                {
-                    Ok(ids) => {
-                        trimmed = true;
-                        if !ids.is_empty() {
-                            eprintln!("prism-worker: trimmed padding from profiles {ids:?}");
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("prism-worker: trimming profiles failed; retrying: {err}")
-                    }
-                }
-            }
             if let Err(err) = self.tick_requests().await {
                 eprintln!("prism-worker: leader work failed; retrying: {err}");
             }
@@ -911,26 +839,16 @@ pub async fn run_alert_action(
         }
         // Round 2 of P10 step 6 recorded no launch arguments: they are
         // planned again, and sent as the record's next attempt.
-        Prior::Again(record) => {
-            let profile = match client.alert_fix_profile().await {
-                Ok(p) => p,
-                Err(err) => return Ok(failed(storage_failure(err))),
-            };
-            match plan_fix_attempt(t3, &row, req, runner, &profile, clock()).await {
-                Ok(planned) => {
-                    let from = crate::launches::again_with(&record, planned);
-                    crate::launches::launch_again_from(client, t3, &record, &from, runner, clock())
-                        .await
-                }
-                Err(err) => Err(err),
+        Prior::Again(record) => match plan_fix_attempt(t3, &row, req, runner, clock()).await {
+            Ok(planned) => {
+                let from = crate::launches::again_with(&record, planned);
+                crate::launches::launch_again_from(client, t3, &record, &from, runner, clock())
+                    .await
             }
-        }
+            Err(err) => Err(err),
+        },
         Prior::Fresh => {
-            let profile = match client.alert_fix_profile().await {
-                Ok(p) => p,
-                Err(err) => return Ok(failed(storage_failure(err))),
-            };
-            match plan_fix_attempt(t3, &row, req, runner, &profile, clock()).await {
+            match plan_fix_attempt(t3, &row, req, runner, clock()).await {
                 Err(err) => Err(err),
                 Ok(first) => {
                     // Without a record, a runner that kept none (an older
@@ -996,17 +914,10 @@ async fn plan_fix_attempt(
     row: &rocky_prism::AlertRow,
     req: &AlertActionView,
     runner: &str,
-    profile: &str,
     now: i64,
 ) -> Result<rocky_prism::LaunchRecord, LaunchError> {
     let mut first = t3
-        .plan_fix(
-            row,
-            &req.instruction,
-            &req.requested_by,
-            &req.request_id,
-            profile,
-        )
+        .plan_fix(row, &req.instruction, &req.requested_by, &req.request_id)
         .await?;
     first.table = "alert_actions".into();
     first.request_id = req.request_id.clone();
@@ -1327,28 +1238,7 @@ mod tests {
                 .expect("open"),
         );
         let ntfy = FakeNtfy::default();
-        // Nothing is built in: the owner's own alert-fix profile.
-        client
-            .put_placement_profile(
-                "fixes".into(),
-                rocky_prism::PutPlacementProfileRequest {
-                    label: "Fixes".into(),
-                    entries: Vec::new(),
-                },
-                0,
-            )
-            .await
-            .expect("profile");
-        client
-            .set_placement_actions(rocky_prism::SetPlacementActionsRequest {
-                alert_fix: Some("fixes".into()),
-                text_generation: None,
-                role_profiles: None,
-            })
-            .await
-            .expect("alert-fix profile");
         let t3 = FakeT3::default();
-        t3.profiles.lock().expect("profiles").push("fixes".into());
         let ntfy_url = serve(ntfy.router()).await;
         let t3_url = serve(t3.router()).await;
         let cfg = Arc::new(
@@ -1648,7 +1538,7 @@ mod tests {
         work.tick().await.expect("tick");
         assert_eq!(rig.posts().len(), 1, "a push is posted once");
 
-        // fix without instruction: an investigation in the alert-fix profile.
+        // fix without instruction: an investigation, placed by T3's default.
         rig.request("r1", "fix", "").await;
         work.tick().await.expect("tick");
         let launches = rig.t3.launches.lock().expect("launches").clone();
@@ -1659,7 +1549,7 @@ mod tests {
             sha256_hex(&launch_key("investigate", "david-phone", "r1"))
         );
         assert_eq!(launch["clientRequestId"], expected_id);
-        assert_eq!(launch["placementProfile"], "fixes");
+        assert!(launch.get("placementProfile").is_none(), "{launch}");
         assert_eq!(launch["projectId"], "project-platform");
         assert_eq!(
             launch["workspaceStrategy"],
@@ -1708,7 +1598,7 @@ mod tests {
         );
         let planned = work
             .t3
-            .plan_fix(&row, "restart the node", "david-phone", "r2", "fixes")
+            .plan_fix(&row, "restart the node", "david-phone", "r2")
             .await
             .expect("plan");
         let first = work.t3.launch_unrecorded(&planned).await.expect("launch");
@@ -1756,21 +1646,6 @@ mod tests {
         let last = rig.posts().pop().expect("post");
         assert_eq!(last.1["title"], "#1 NodeNotReady resolved");
         assert_eq!(last.1["tags"], json!(["prism", "alert-ended"]));
-
-        // A fix on a profile T3 does not offer fails with the owner's text.
-        rig.t3.profiles.lock().expect("profiles").clear();
-        rig.request("r4", "fix", "anyway").await;
-        next.tick().await.expect("tick");
-        let failed = rig
-            .client
-            .alert_action("r4")
-            .await
-            .expect("get")
-            .expect("r4");
-        assert_eq!(
-            failed.error,
-            "The profile fixes is not available on david-server. Choose another profile."
-        );
     }
 
     #[tokio::test]

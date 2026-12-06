@@ -2,7 +2,7 @@
 //! another device's rows arrive through it.
 
 use rocky_prism::PrismClient;
-use rocky_prism_ffi::{Replica, open_provisioned_replica};
+use rocky_prism_ffi::{ApiRequest, Replica, open_provisioned_replica};
 use rocky_sdk::Network;
 use std::{
     net::SocketAddr,
@@ -10,22 +10,29 @@ use std::{
     time::{Duration, Instant},
 };
 
-async fn profile_ids(replica: &Replica) -> Vec<String> {
-    let view: serde_json::Value =
-        serde_json::from_str(&replica.placement(String::new()).await.expect("view")).expect("JSON");
-    let mut ids: Vec<String> = view["profiles"]
-        .as_array()
-        .expect("profiles")
-        .iter()
-        .filter_map(|p| p["id"].as_str().map(str::to_owned))
-        .collect();
-    ids.sort();
-    ids
+/// The default model `replica` holds (`/v1/settings/model`), "" for none.
+async fn default_model(replica: &Replica) -> String {
+    let response = replica
+        .call(ApiRequest {
+            method: "GET".into(),
+            path: "/v1/settings/model".into(),
+            body: None,
+            device: "david-mb".into(),
+            cluster_machine: String::new(),
+            wait_seconds: 0,
+            prism_url: String::new(),
+        })
+        .await;
+    let view: serde_json::Value = serde_json::from_str(&response.body).expect("JSON");
+    view["model"]["model"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 async fn wait_for(replica: &Arc<Replica>, id: &str) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !profile_ids(replica).await.iter().any(|have| have == id) {
+    while default_model(replica).await != id {
         assert!(Instant::now() < deadline, "{id} did not arrive");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -63,13 +70,18 @@ async fn provisioned_replicas_sync_through_a_worker() {
     let on_phone = open("phone", phone_inv).await;
     let on_mac = open("mac", mac_inv).await;
 
-    on_phone
-        .put_placement_profile(
-            "from-phone".into(),
-            r#"{"label":"Phone","entries":[]}"#.into(),
-        )
-        .await
-        .expect("put");
+    let put = on_phone
+        .call(ApiRequest {
+            method: "PUT".into(),
+            path: "/v1/settings/model".into(),
+            body: Some(r#"{"instanceId":"codex","model":"from-phone"}"#.into()),
+            device: "david-pixel".into(),
+            cluster_machine: String::new(),
+            wait_seconds: 0,
+            prism_url: String::new(),
+        })
+        .await;
+    assert_eq!(put.status, 200, "{}", put.body);
     wait_for(&on_mac, "from-phone").await;
 
     on_phone.shutdown().await.expect("shutdown phone");

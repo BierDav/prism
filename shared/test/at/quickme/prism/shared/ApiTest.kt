@@ -139,69 +139,10 @@ private fun objectTests() {
 
     val pushed = PushMessage.parse("""{"v":1,"type":"agent.question","key":"q:1","threadId":"t","agentId":"","time":1000,"package":"p"}""")
     check(pushed != null && pushed.notificationTag == "agent-t" && pushed.packageName == "p" && pushed.fresh(1000 + 60) && !pushed.fresh(1000 + 3600)) { "push: $pushed" }
-    val placementPush = PushMessage.parse("""{"v":1,"type":"placement.changed","key":"placement:1","time":1000}""")
-    check(placementPush != null && placementPush.type == "placement.changed") { "placement push: $placementPush" }
     check(PushMessage.parse("""{"v":2,"type":"x"}""") == null && PushMessage.parse("nope") == null)
 
-    val placement = json.decodeFromString(
-        Placement.serializer(),
-        """{"profiles":[{"id":"coding","label":"Coding","entries":[{"instanceId":"claudeAgent","model":"claude-david/claude-opus-5-5","label":"Opus 5.5 · claude-david","driver":"claudeAgent","provider":"Claude","reasoning":"high","enabled":true,"sessionShareOfWeekly":13.7,"state":"ok","reason":"Session window at 42%.","runningThreads":2}]}],
-            "models":[{"instanceId":"claudeAgent","model":"claude-david/claude-opus-5-5","label":"Opus 5.5 · claude-david","driver":"claudeAgent","provider":"Claude","reasoning":{"levels":["low","medium","high","max"],"default":"high"},"machines":["david-mb"]}],
-            "alertFixProfile":"coding",
-            "actions":{"alertFix":"coding","textGeneration":"minor"},
-            "roles":["implementation","research","review","design","test","general"],
-            "policy":{"switchAtPercent":95,"weeklySlackSessions":2.5,"activeHours":{"start":8,"end":23},"roleProfiles":{"review":"review"}},
-            "moves":[{"machine":"david-mb","threadId":"thr-1","from":"claude-david/claude-opus-5-5","to":"claude-1/claude-opus-5-5","reason":"limit","at":1763749200,"state":"continued"}]}""",
-    )
-    check(placement.profiles.single().displayLabel == "Coding" && placement.effectiveAlertFixProfile == "coding") { "placement: $placement" }
-    check(placement.effectiveTextGenerationProfile == "minor" && placement.roles.size == 6) { "placement actions/roles: $placement" }
-    check(placement.profiles.single().entries.single().let { it.driver == "claudeAgent" && it.displayProvider == "Claude" }) { "entry driver/provider: $placement" }
-    check(placement.models.single().let { it.driver == "claudeAgent" && it.provider == "Claude" && it.reasoning?.defaultLevel == "high" }) { "model: $placement" }
-    check(placement.policy.activeHours?.end == 23 && placement.policy.weeklySlackSessions == 2.5) { "placement: $placement" }
-    check(placement.moves.single().state == "continued") { "placement moves: ${placement.moves}" }
-    check(placement.policy.accountLimits.isEmpty()) { "no account limits: ${placement.policy}" }
-
-    // Profile references, account limits.
-    val nested = json.decodeFromString(
-        Placement.serializer(),
-        """{"profiles":[
-            {"id":"coding","label":"Coding","configuredEntryCount":2,"entries":[
-              {"instanceId":"placement","model":"anthropic","label":"Anthropic","driver":"placement","enabled":true,"state":"ok"},
-              {"instanceId":"codex","model":"codex-david/gpt-6.2-sol","enabled":true},
-              {"instanceId":"claudeAgent","model":"claude-alex/claude-opus-5-5","enabled":false}]},
-            {"id":"anthropic","label":"Anthropic","configuredEntryCount":1,"entries":[
-              {"instanceId":"placement","model":"claude","enabled":true}]},
-            {"id":"claude","label":"Claude","entries":[{"instanceId":"claudeAgent","model":"claude-alex/claude-opus-5-5"}]},
-            {"id":"other","label":"Other","entries":[]}],
-          "models":[
-            {"instanceId":"claudeAgent","model":"claude-alex/claude-opus-5-5"},
-            {"instanceId":"claudeAgent","model":"claude-1/claude-opus-5-5"},
-            {"instanceId":"codex","model":"codex-david/gpt-6.2-sol"},
-            {"instanceId":"agy-pooled","model":"agy-pro"},
-            {"instanceId":"placement","model":"x/y"}],
-          "policy":{"switchAtPercent":95,"weeklySlackSessions":3,"weeklyMoveSlackSessions":1.2,
-            "accountLimits":{"claude-alex":{"sessionPercent":70,"weeklyPercent":90,"until":"2026-11-28T08:00:00Z"},"codex-david":{"weeklyPercent":80}}}}""",
-    )
-    val ref = nested.profiles[0].configuredEntries[0]
-    check(ref.isProfileReference && ref.displayProvider == "Profile" && ref.displayLabel == "Anthropic") { "reference: $ref" }
-    check(nested.accounts == listOf("claude-1", "claude-alex", "codex-david")) { "accounts: ${nested.accounts}" }
-    check(nested.reaches("coding", "claude") && !nested.reaches("claude", "coding")) { "reaches" }
-    check(nested.referenceCandidates("claude", emptyList()).map { it.id } == listOf("other")) {
-        "candidates for claude: ${nested.referenceCandidates("claude", emptyList())}"
-    }
-    check(nested.referenceCandidates("coding", nested.profiles[0].configuredEntries).map { it.id } == listOf("claude", "other")) { "candidates for coding" }
-    check(nested.profileUsedBy("anthropic") == listOf("the profile Coding")) { "used by: ${nested.profileUsedBy("anthropic")}" }
-    check(nested.profileUsedBy("other").isEmpty()) { "other is unused" }
-    check(nested.policy.weeklyMoveSlackSessions == 1.2) { "move slack: ${nested.policy}" }
-    val alex = nested.policy.accountLimits.getValue("claude-alex")
-    check(alex.sessionKept == 30 && alex.weeklyKept == 10 && alex.summary == "Keeps 30% of the 5-hour window and 10% of the week") { "limit: $alex" }
-    check(alex.untilEpochSeconds == 1795852800L && !alex.ended(1795852799L) && alex.ended(1795852800L)) { "until: ${alex.untilEpochSeconds}" }
-    check(nested.policy.accountLimits.getValue("codex-david").let { it.sessionKept == null && it.weeklyKept == 20 && !it.ended(Long.MAX_VALUE) })
-    check(PlacementAccountLimit.keeping(30, null, "x") == PlacementAccountLimit(sessionPercent = 70.0, until = "x"))
-    check(PlacementAccountLimit.formatRfc3339(1795852800L) == "2026-11-28T08:00:00Z") { PlacementAccountLimit.formatRfc3339(1795852800L) }
-    check(PlacementAccountLimit.parseRfc3339("2026-11-28T09:00:00+01:00") == 1795852800L)
-    check(PlacementAccountLimit.parseRfc3339("2024-02-29T00:00:00.5Z") == 1709164800L)
-    check(PlacementAccountLimit.parseRfc3339("tomorrow") == null)
+    // A T3 profile picked as the launch's model: T3 resolves the id or label.
+    check(ProfileChoice("review").model == ModelChoice("placement", "placement", "review")) { "profile launch: ${ProfileChoice("review").model}" }
 
     var kept: List<String> = emptyList()
     val seen = SeenKeys(listOf("a", "b"), limit = 3) { kept = it }
@@ -302,46 +243,6 @@ private suspend fun clientTests() {
     val mailAccounts = PrismClient.json.parseToJsonElement(checkNotNull(mailSave.body)).jsonObject.getValue("accounts").jsonArray
     check(mailAccounts.map { it.jsonObject.getValue("protocol").jsonPrimitive.content } == listOf("imap_smtp", "jmap")) {
         "Mail settings must send the protocol even when it has its default"
-    }
-
-    val placementJson = """{"profiles":[{"id":"coding","label":"Coding","entries":[]}],"models":[],"alertFixProfile":"coding"}"""
-    answer = PrismResponse(200, placementJson)
-    check(client.placement().alertFixProfile == "coding" && sent.last().let { it.method == "GET" && it.path == "/v1/placement" })
-    client.savePlacementProfile("coding", "Coding", listOf(PlacementEntry("claudeAgent", "claude-david/claude-opus-5-5", reasoning = "high", enabled = true)))
-    check(sent.last().let {
-        it.method == "PUT" && it.path == "/v1/placement/profiles/coding" &&
-            it.body == """{"label":"Coding","entries":[{"instanceId":"claudeAgent","model":"claude-david/claude-opus-5-5","reasoning":"high","enabled":true}]}"""
-    }) { "savePlacementProfile: ${sent.last()}" }
-    client.deletePlacementProfile("minor")
-    check(sent.last().let { it.method == "DELETE" && it.path == "/v1/placement/profiles/minor" })
-    client.setPlacementOrder(listOf("coding", "review"))
-    check(sent.last().let { it.method == "PUT" && it.path == "/v1/placement/order" && it.body == """{"ids":["coding","review"]}""" })
-    client.setAlertFixProfile("review")
-    check(sent.last().let { it.method == "PUT" && it.path == "/v1/placement/alert-fix-profile" && it.body == """{"profile":"review"}""" })
-    client.setPlacementActions(alertFix = "coding", textGeneration = "", roleProfiles = mapOf("review" to "review", "test" to ""))
-    check(sent.last().let {
-        it.method == "PUT" && it.path == "/v1/placement/actions" &&
-            it.body == """{"alertFix":"coding","textGeneration":"","roleProfiles":{"review":"review","test":""}}"""
-    }) { "setPlacementActions: ${sent.last()}" }
-    client.setPlacementPolicy(PlacementPolicy(
-        switchAtPercent = 90.0, weeklySlackSessions = 2.5,
-        accountLimits = mapOf("claude-alex" to PlacementAccountLimit(sessionPercent = 70.0)),
-    ))
-    check(sent.last().let { it.method == "PUT" && it.path == "/v1/placement/policy" && "accountLimits" !in it.body.orEmpty() }) {
-        "setPlacementPolicy: ${sent.last()}"
-    }
-    client.setAccountLimit("claude-alex", PlacementAccountLimit.keeping(30, 10, "2026-11-28T08:00:00Z"))
-    check(sent.last().let {
-        it.method == "PUT" && it.path == "/v1/placement/account-limits/claude-alex" &&
-            it.body == """{"sessionPercent":70.0,"weeklyPercent":90.0,"until":"2026-11-28T08:00:00Z"}"""
-    }) { "setAccountLimit: ${sent.last()}" }
-    client.setAccountLimit("claude-alex", PlacementAccountLimit.keeping(null, 10))
-    check(sent.last().body == """{"weeklyPercent":90.0}""") { "setAccountLimit without end: ${sent.last()}" }
-    client.clearAccountLimit("claude-alex")
-    check(sent.last().let { it.method == "DELETE" && it.path == "/v1/placement/account-limits/claude-alex" && it.body == null })
-    client.savePlacementProfile("coding", "Coding", listOf(PlacementEntry.reference(PlacementProfile("anthropic", "Anthropic"))))
-    check(sent.last().body == """{"label":"Coding","entries":[{"instanceId":"placement","model":"anthropic","reasoning":"","enabled":true}]}""") {
-        "profile reference: ${sent.last()}"
     }
 }
 
