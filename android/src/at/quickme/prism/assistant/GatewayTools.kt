@@ -31,14 +31,19 @@ internal object Integrations {
     private var cached: Pair<List<McpGateway.Tool>, Long>? = null
     private const val FRESH_MS = 10 * 60_000L
 
-    private suspend fun post(app: Context, method: String, body: String): String {
+    private suspend fun post(app: Context, method: String, body: String, tool: String? = null): String {
         val key = Settings.assistantApiKey(app)
         if (key.isBlank()) throw IllegalStateException("The integrations gateway needs the assistant's key (assistant_api_key).")
         return try {
-            Http.request("POST", McpGateway.url(Settings.assistantUrl(app)), body, McpGateway.headers(key, method), readMs = 90_000)
+            Http.request("POST", McpGateway.url(Settings.assistantUrl(app)), body, McpGateway.headers(key, method, tool), readMs = 90_000)
         } catch (e: HttpException) {
-            throw IllegalStateException(McpGateway.status(e.status))
+            throw IllegalStateException(McpGateway.status(e.status, e.responseBody))
         }
+    }
+
+    /** Forgets the tools kept, so the next [tools] asks the gateway again (e.g. after a server was still connecting). */
+    fun forget() {
+        cached = null
     }
 
     /** Every tool the gateway lists for this key, kept for ten minutes. */
@@ -59,9 +64,9 @@ internal object Integrations {
         all
     }
 
-    /** Runs the gateway's tool [name] with [arguments]: its text. */
-    suspend fun call(app: Context, name: String, arguments: JsonObject): String = try {
-        McpGateway.text(post(app, "tools/call", McpGateway.callTool(rpcId.incrementAndGet(), name, arguments)))
+    /** Runs the gateway's tool [name] with [arguments]: its text, cut at [limit] (null: whole, for Prism's own reading). */
+    suspend fun call(app: Context, name: String, arguments: JsonObject, limit: Int? = McpGateway.MAX_CHARS): String = try {
+        McpGateway.text(post(app, "tools/call", McpGateway.callTool(rpcId.incrementAndGet(), name, arguments), tool = name), limit)
     } catch (e: McpGateway.Failure) {
         throw IllegalStateException(e.message)
     }

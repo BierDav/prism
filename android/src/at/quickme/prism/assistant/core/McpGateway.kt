@@ -5,7 +5,8 @@
 // `<upstream>__<tool>`. It speaks only the stateless MCP revision 2026-07-28:
 // every request is its own POST and carries the protocol version, the
 // client's identity and capabilities in `_meta` (mirrored in the
-// MCP-Protocol-Version and Mcp-Method headers), there is no `initialize`, and
+// MCP-Protocol-Version and Mcp-Method headers, and a call's tool in
+// Mcp-Name, which the gateway's SDK requires), there is no `initialize`, and
 // the answer comes as JSON or as server-sent events. The requests and how
 // their answers are read; the HTTP is the caller's (assistant/GatewayTools.kt).
 
@@ -32,12 +33,14 @@ object McpGateway {
     /** The gateway's MCP endpoint for the assistant's [baseUrl] (assistant_url). */
     fun url(baseUrl: String): String = baseUrl.trimEnd('/').removeSuffix("/v1") + "/mcp"
 
-    fun headers(apiKey: String, method: String): Map<String, String> = mapOf(
-        "Authorization" to "Bearer ${apiKey.trim()}",
-        "Accept" to "application/json, text/event-stream",
-        "MCP-Protocol-Version" to PROTOCOL,
-        "Mcp-Method" to method,
-    )
+    /** The headers of a request [method]; [tool] for `tools/call` (Mcp-Name; gateway tool names are header-safe). */
+    fun headers(apiKey: String, method: String, tool: String? = null): Map<String, String> = buildMap {
+        put("Authorization", "Bearer ${apiKey.trim()}")
+        put("Accept", "application/json, text/event-stream")
+        put("MCP-Protocol-Version", PROTOCOL)
+        put("Mcp-Method", method)
+        if (tool != null) put("Mcp-Name", tool)
+    }
 
     /** A JSON-RPC request [method] with [params] and the per-request `_meta` the revision requires. */
     fun request(id: Int, method: String, params: JsonObject = JsonObject(emptyMap())): String = buildJsonObject {
@@ -100,8 +103,8 @@ object McpGateway {
         return tools to r.string("nextCursor")?.takeIf { it.isNotEmpty() }
     }
 
-    /** The text of a `tools/call` answer [body], cut at [MAX_CHARS]; throws [Failure] for a tool error. */
-    fun text(body: String): String {
+    /** The text of a `tools/call` answer [body], cut at [limit] (null: whole); throws [Failure] for a tool error. */
+    fun text(body: String, limit: Int? = MAX_CHARS): String {
         val r = result(body)
         val parts = (r["content"] as? JsonArray).orEmpty()
             .mapNotNull { (it as? JsonObject)?.takeIf { p -> p.string("type") == "text" }?.string("text")?.takeIf(String::isNotEmpty) }
@@ -110,7 +113,7 @@ object McpGateway {
             throw Failure(text.take(1_000).ifEmpty { "The tool failed." })
         }
         if (text.isEmpty()) return "(no output)"
-        return if (text.length > MAX_CHARS) text.take(MAX_CHARS) + "\n…(cut off)" else text
+        return if (limit != null && text.length > limit) text.take(limit) + "\n…(cut off)" else text
     }
 
     /**
@@ -134,13 +137,21 @@ object McpGateway {
         else "- ${t.name}: ${t.description.trim().lineSequence().firstOrNull().orEmpty().take(200)}"
     }
 
-    /** Why an HTTP [status] failed, for the model. */
-    fun status(status: Int): String = when (status) {
-        401, 403 -> "The integrations gateway refused this phone's key (assistant_api_key), or the key may not use /mcp."
-        404 -> "The integrations gateway isn't enabled on the assistant's gateway."
-        429 -> "The integrations gateway is rate limited right now."
-        else -> "The integrations gateway failed (HTTP $status)."
+    /** Why an HTTP [status] with [body] failed, for the model: on a 4xx, the JSON-RPC error the gateway sent, if any. */
+    fun status(status: Int, body: String = ""): String {
+        if (status in 400..499) rpcError(body)?.let { return "The integrations gateway refused the request (HTTP $status): $it" }
+        return when (status) {
+            401, 403 -> "The integrations gateway refused this phone's key (assistant_api_key), or the key may not use /mcp."
+            404 -> "The integrations gateway isn't enabled on the assistant's gateway."
+            429 -> "The integrations gateway is rate limited right now."
+            else -> "The integrations gateway failed (HTTP $status)."
+        }
     }
+
+    /** The message of a JSON-RPC error in [body], if it is one. */
+    private fun rpcError(body: String): String? =
+        runCatching { json.parseToJsonElement(body.trim()).jsonObject }.getOrNull()
+            ?.let { (it["error"] as? JsonObject)?.string("message") }
 
     private fun JsonObject.string(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
 }

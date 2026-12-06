@@ -31,6 +31,16 @@ const MESSAGE_ATTACHMENTS_KEEP_SECS: i64 = 24 * 60 * 60;
 const TICK: Duration = Duration::from_secs(2);
 const RECONCILE_EVERY: Duration = Duration::from_secs(60);
 const SCAN_EVERY: Duration = Duration::from_secs(30);
+/// Settings of the integrations ADR 0004 removed: the QuickMe session and
+/// its access token, the mail accounts' passwords and the Moodle tokens.
+/// Nothing reads them any more, so the leader deletes them rather than keep
+/// replicating secrets to every replica and device.
+const RETIRED_SETTINGS: [&str; 4] = [
+    "quickme.session",
+    "quickme.access",
+    "mail.accounts",
+    "moodle.sites",
+];
 
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -50,6 +60,8 @@ pub struct LeaderWork {
     retries: crate::launches::Retries,
     pub(crate) host: bool,
     last_mark_write: std::sync::Mutex<Option<tokio::time::Instant>>,
+    /// Whether this process deleted the [`RETIRED_SETTINGS`] already.
+    retired_gone: std::sync::atomic::AtomicBool,
     pub agent_watch: crate::agents::AgentWatchState,
 }
 
@@ -76,6 +88,7 @@ impl LeaderWork {
             retries: Default::default(),
             host: false,
             last_mark_write: std::sync::Mutex::new(None),
+            retired_gone: std::sync::atomic::AtomicBool::new(false),
             agent_watch: crate::agents::AgentWatchState::default(),
         }
     }
@@ -117,6 +130,7 @@ impl LeaderWork {
             self.t3.load_paired_sessions(&sessions);
         }
         self.publish_device_config(now).await;
+        self.forget_retired_settings().await;
         crate::host::lead_hosts(&self.client, now).await;
         if let Err(err) = self.pusher.deliver_pending(&self.client, now).await {
             eprintln!("prism-worker: hosts' pending pushes failed; retrying: {err}");
@@ -227,6 +241,26 @@ impl LeaderWork {
         } else {
             *self.last_mark_write.lock().expect("last_mark_write") =
                 Some(tokio::time::Instant::now());
+        }
+    }
+
+    /// Deletes the [`RETIRED_SETTINGS`], once per process once it worked.
+    async fn forget_retired_settings(&self) {
+        use std::sync::atomic::Ordering;
+        if self.retired_gone.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut all = true;
+        for key in RETIRED_SETTINGS {
+            if let Err(err) = self.client.delete_setting(key).await {
+                eprintln!(
+                    "prism-worker: deleting the retired setting {key} failed; retrying: {err}"
+                );
+                all = false;
+            }
+        }
+        if all {
+            self.retired_gone.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1361,6 +1395,40 @@ mod tests {
                 .await
                 .expect("get")
                 .is_some()
+        );
+    }
+
+    /// The retired integrations' settings (secrets nobody reads) leave the
+    /// replica on the leader's first tick; other settings stay.
+    #[tokio::test]
+    async fn the_leader_deletes_the_retired_integrations_settings() {
+        let rig = rig().await;
+        for key in RETIRED_SETTINGS {
+            rig.client
+                .set_setting(key, "{\"secret\":\"x\"}", 1)
+                .await
+                .expect("set");
+        }
+        rig.client
+            .set_setting("assistant.labels", "{}", 1)
+            .await
+            .expect("set");
+        let work = rig.work("prism-worker-0");
+        work.tick().await.expect("tick");
+        for key in RETIRED_SETTINGS {
+            assert_eq!(
+                rig.client.get_setting(key).await.expect("get"),
+                None,
+                "{key} deleted"
+            );
+        }
+        assert!(
+            rig.client
+                .get_setting("assistant.labels")
+                .await
+                .expect("get")
+                .is_some(),
+            "others stay"
         );
     }
 

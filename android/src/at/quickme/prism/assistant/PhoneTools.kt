@@ -375,7 +375,7 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
                 val current = GoogleContacts.get(c, id)
                 val change = GooglePeople.change(current, listOfNotNull(nick), listOfNotNull(unnick), phone, email, unphone, unemail)
                     ?: return ToolOutput("Nothing to change: ${GooglePeople.person(current)?.name ?: id} already has that.")
-                val after = GoogleContacts.update(c, id, change)
+                val after = GoogleContacts.update(c, id, current, change)
                 val p = GooglePeople.person(after)
                 PhoneIndex.peopleChanged(c, p)
                 return ToolOutput(

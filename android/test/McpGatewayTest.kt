@@ -37,6 +37,9 @@ class McpGatewayTest {
         assertEquals("2026-07-28", h["MCP-Protocol-Version"])
         assertEquals("tools/call", h["Mcp-Method"])
         assertTrue("text/event-stream" in h["Accept"]!!)
+        assertEquals(null, h["Mcp-Name"])
+        // The gateway's SDK refuses a tools/call without Mcp-Name naming its tool.
+        assertEquals("google__list_contacts", McpGateway.headers("key", "tools/call", "google__list_contacts")["Mcp-Name"])
     }
 
     @Test
@@ -73,7 +76,12 @@ class McpGatewayTest {
         assertFailsWith<McpGateway.Failure> { McpGateway.text("<html>") }
         assertEquals("(no output)", McpGateway.text("""{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"""))
         assertTrue(McpGateway.text("""{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"${"x".repeat(20_000)}"}]}}""").endsWith("…(cut off)"))
-        assertTrue("isn't enabled" in McpGateway.status(404))
+        assertTrue("isn't enabled" in McpGateway.status(404, """{"error":"MCP gateway is not enabled"}"""))
+        assertTrue(
+            "Unsupported protocol version" in McpGateway.status(400, """{"jsonrpc":"2.0","id":1,"error":{"code":-32022,"message":"Unsupported protocol version"}}"""),
+            "a 4xx's JSON-RPC error is said",
+        )
+        assertTrue("failed (HTTP 502)" in McpGateway.status(502, """{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"x"}}"""))
     }
 
     @Test

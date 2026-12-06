@@ -49,8 +49,10 @@ object Waits {
 
     fun encode(waits: List<Wait>): String = json.encodeToString(list, waits)
 
+    /** The waits kept; another kind's (an email wait from before they were removed) are dropped. */
     fun decode(text: String?): List<Wait> =
-        if (text.isNullOrBlank()) emptyList() else runCatching { json.decodeFromString(list, text) }.getOrDefault(emptyList())
+        if (text.isNullOrBlank()) emptyList()
+        else runCatching { json.decodeFromString(list, text) }.getOrDefault(emptyList()).filter { it.kind == Wait.T3 }
 
     fun expired(w: Wait, now: Long): Boolean = now >= w.expiresAt
 
