@@ -77,7 +77,7 @@ class MatrixClient(
     }
 
     private fun requireSetUp() {
-        if (!configured) throw IllegalStateException("Matrix isn't set up on this phone: sign in to QuickMe on Prism's Phone tab")
+        if (!configured) throw IllegalStateException("Matrix isn't set up on this phone: sign in to Matrix on Prism's Phone tab")
     }
 
     private suspend fun get(path: String) = request("GET", Matrix.base(homeserver) + path)
@@ -151,7 +151,7 @@ class MatrixClient(
     }
 
     private fun crypto() = crypto ?: throw ToolArgumentException(
-        "This room is end-to-end encrypted. Connect Matrix through QuickMe on Prism's Phone tab to use it.",
+        "This room is end-to-end encrypted. Sign in to Matrix on Prism's Phone tab to use it.",
     )
 
     suspend fun messages(roomId: String, limit: Int): List<Matrix.Message> {
@@ -219,7 +219,7 @@ internal fun matrixTools(matrix: MatrixClient): List<AssistantTool> = listOf(
             if (msgs.isEmpty()) return ToolOutput("No messages in ${room.name}.")
             val time = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
             val missingKeys = if (msgs.any { !it.decrypted }) {
-                "\nSome keys are missing. On Prism's Phone tab under QuickMe → Matrix, restore keys using the recovery key from your Matrix client."
+                "\nSome keys are missing. On Prism's Phone tab under Matrix, restore keys using the recovery key from your Matrix client."
             } else ""
             return ToolOutput(
                 "${room.name} (${room.id}), oldest first:\n" + msgs.joinToString("\n") {

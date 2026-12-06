@@ -83,9 +83,6 @@ single `authorize()` gate (platform primitive 3).
 | `status.clear({threadId})` | `DELETE /v1/threads/{thread}/status` | | `204 No Content` |
 | `messages.send(input)` | `POST /v1/outbound-messages` | `{to, text, network?, threadId?, requestId?}` | `202 {"message": OutboundMessage}` |
 | `messages.get(id)`, `messages.wait(id)` | `GET /v1/outbound-messages/{id}` | | `{"message": OutboundMessage}` |
-| `mail.search(query?)` | `GET /v1/mail/search` | `?from=&to=&subject=&text=&since=&unseen=&account=&limit=` | `{"messages": MailItem[]}` |
-| `mail.get(id, {account})` | `GET /v1/mail/messages/{id}[?account=]` | | `{"message": MailMessage}` |
-| `mail.send(input)`, `mail.reply(input)` | `POST /v1/mail/send` | `{to, cc?, bcc?, subject, text?, html?, account?, inReplyTo?, references?, attachments?}` | `200 {"sent": SentMail}` |
 
 The SDK's own docs topics (`prism.docs.get("types.MemoryEntry")`) define the
 shapes, generated from `sdk/src/types.ts`.
@@ -243,6 +240,15 @@ phone fails to confirm a send within 15 minutes, the SDK reports `failed`
 with an uncertain delivery outcome. A late confirmation can still record
 the actual outcome.
 
+**Trust boundary:** `POST /v1/outbound-messages` requires
+`Permission::DevHost` (a host's machine token from `publish.machines`),
+assigns one designated sender phone deterministically
+(`outbound.sender_device` setting, else the lexicographically first device in
+`cfg.devices`), and keys the row deterministically by `(machine, requestId)`
+so cross-pod retries merge into one row. On the phone, `rocky-prism-ffi` only
+resolves and claims rows whose `machine` is a registered Prism host in
+`hosts` (fail-closed) and whose assigned sender matches that phone.
+
 ### Rollout
 
 Schema 14 adds `agent_status` and `outbound_messages`
@@ -259,51 +265,6 @@ Deploy in this order (docs/worker.md, "Schema changes"):
    the worker image, then fleet (the hosts and the SDK), then the apps.
    A phone on the old app never resolves or claims messages, so requests
    expire after 24 hours and nothing is sent.
-
-### Mail
-
-`prism.mail` gives agents read-only search (`mail.search`), read-only message
-inspection (`mail.get`), and direct sending/replying (`mail.send`,
-`mail.reply`) across the owner's configured mail accounts (`mail.accounts`).
-
-- **Agent consent guidance:** Before sending an email or reply on the owner's
-  behalf, show the owner the exact recipients, subject, and text and get
-  explicit consent through a T3 question (unless the owner already asked for
-  that exact send in the conversation). Never send in bulk or to new
-  recipients without asking.
-- **Authorization:** `MailRead` (`GET /v1/mail/search`, `GET /v1/mail/messages/{id}`)
-  admits host/machine tokens and `automation:*` tokens. `MailWrite`
-  (`POST /v1/mail/send`) admits only host/machine tokens.
-- **Error handling & timeouts:** `POST /v1/mail/send` validates the account,
-  addresses, and MIME payload up front (`400 invalid`) before opening an
-  SMTP/JMAP connection. Once sending starts, transport or server errors return
-  `502 send_failed` and timeouts return `504 outcome_uncertain` (do not
-  automatically retry without checking Sent).
-- **Rate limits & size limits:** reads and sends are rate-limited to 10/min per
-  caller (`429 rate_limited`). `POST /v1/mail/send` caps JSON bodies at 16 MiB
-  and total decoded attachments at 10 MiB. `mail.get` caps IMAP fetches at
-  4 MiB and MIME nesting at 16 levels.
-- **Bcc handling:** `bcc` recipients are delivered via the
-  SMTP/JMAP submission envelope, but are never written into MIME headers or
-  stored JMAP Email objects.
-- **Idempotency & retries:** `POST /v1/mail/send` accepts an optional
-  `requestId` (the SDK generates one per `mail.send` call and reuses it on
-  retry), derives a deterministic `Message-ID` from it, and dedupes successful
-  sends by `(caller, requestId)` in Rocky so cross-pod retries return the first
-  outcome without sending twice.
-- **Send outcome:** transport or server errors before SMTP `DATA` return
-  `502 send_failed`. Any failure or timeout after SMTP `DATA` was transmitted
-  returns `504 outcome_uncertain` — do not blindly re-send without checking the
-  Sent folder or asking the owner.
-- **Trust boundary:** `POST /v1/mail/send` requires `Permission::MailWrite`
-  (host/machine bearer token from `publish.machines`). `POST /v1/outbound-messages`
-  requires `Permission::DevHost`, assigns one designated sender phone
-  deterministically (`outbound.sender_device` setting, else the lexicographically
-  first device in `cfg.devices`), and keys the row deterministically by
-  `(machine, requestId)` so cross-pod retries merge into one row. On the phone,
-  `rocky-prism-ffi` only resolves and claims rows whose `machine` is a registered
-  Prism host in `hosts` (fail-closed) and whose assigned sender matches that
-  phone.
 
 ## Development
 

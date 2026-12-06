@@ -275,18 +275,6 @@ pub fn api_routes(state: AppState) -> Router {
             post(post_notify).layer(DefaultBodyLimit::max(MAX_NOTIFY_BODY_BYTES + 1)),
         )
         .route(
-            "/v1/contacts",
-            Permission::Machine,
-            get(crate::contacts::list_contacts).post(crate::contacts::create_contact),
-        )
-        .route(
-            "/v1/contacts/{id}",
-            Permission::Machine,
-            get(crate::contacts::get_contact)
-                .patch(crate::contacts::update_contact)
-                .delete(crate::contacts::delete_contact),
-        )
-        .route(
             "/v1/memories",
             Permission::MemoryRead,
             get(crate::memories::list_memories),
@@ -314,22 +302,6 @@ pub fn api_routes(state: AppState) -> Router {
             "/v1/outbound-messages/{id}",
             Permission::DevHost,
             get(crate::agent_status::get_message),
-        )
-        .route(
-            "/v1/mail/search",
-            Permission::MailRead,
-            get(crate::mail_api::search_mail),
-        )
-        .route(
-            "/v1/mail/messages/{id}",
-            Permission::MailRead,
-            get(crate::mail_api::get_mail_message),
-        )
-        .route(
-            "/v1/mail/send",
-            Permission::MailWrite,
-            post(crate::mail_api::send_mail)
-                .layer(DefaultBodyLimit::max(crate::mail_api::MAX_SEND_BODY_BYTES)),
         )
         .route(
             "/v1/automations",

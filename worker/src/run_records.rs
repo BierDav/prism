@@ -2,7 +2,7 @@
 //! (`observability.prism_run_records`).
 //!
 //! A run is one execution of a step that may write to the outside world,
-//! such as an automation, a push, or mail sent for a subscription. A
+//! such as an automation or a push. A
 //! `RunTracker` follows it: the step calls `record_external_write()` before
 //! (or right after) each non-idempotent write, such as a message sent or a
 //! payment made, and finishes with `finish_ok()` or `finish_with_error()`.

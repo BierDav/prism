@@ -39,15 +39,13 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 toml = "0.5"
 url = "2"
 # Subscriptions (src/subscriptions/): the owner's scripts, run by the leader
-# in QuickJS, with mail read over IMAP or JMAP. Not in the
-# apps' build (rocky-prism-ffi takes no default features).
+# in QuickJS. Not in the apps' build (rocky-prism-ffi takes no default
+# features).
 rquickjs = { version = "0.15", optional = true }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"], optional = true }
-webpki-roots = { version = "1", optional = true }
 
 [features]
 default = ["scripts"]
-scripts = ["dep:rquickjs", "dep:tokio-rustls", "dep:webpki-roots"]
+scripts = ["dep:rquickjs"]
 # Test helpers for other crates (approvals::sshsig_testing).
 testing = []
 
