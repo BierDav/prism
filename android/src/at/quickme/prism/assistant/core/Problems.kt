@@ -7,9 +7,9 @@
 package at.quickme.prism.assistant.core
 
 object Problems {
-    /** No model is picked (Phone tab → Models) or published (assistant_model): the assistant doesn't run. */
+    /** No model is picked (Phone tab → Assistant) or published (assistant_model): the assistant doesn't run. */
     const val NO_MODEL =
-        "The assistant has no model set. Pick one on Prism's Phone tab under Models."
+        "The assistant has no model set. Pick one on Prism's Phone tab under Assistant."
 
     private val STATUS = Regex("""Status code:\s*(\d{3})""")
     private val RESETS = Regex("""Resets in ((?:\d+h)?(?:\d+m)?(?:\d+s)?)""")
@@ -28,10 +28,10 @@ object Problems {
                 val reset = resetIn(message)
                 "The assistant's model $model has used up its quota" +
                     (if (reset != null) " until it resets in $reset." else ".") +
-                    " Pick another on the Phone tab under Models."
+                    " Pick another on the Phone tab under Assistant."
             }
             status == 429 -> "The gateway is limiting requests to $model (HTTP 429). Try again in a moment."
-            status == 404 -> "The gateway doesn't serve the model $model (HTTP 404). Pick another on the Phone tab under Models."
+            status == 404 -> "The gateway doesn't serve the model $model (HTTP 404). Pick another on the Phone tab under Assistant."
             status != null && status in 500..599 -> "The model's gateway had a problem (HTTP $status). Try again in a moment."
             status != null && status in 400..499 -> "The gateway refused the request to $model (HTTP $status)."
             connection -> "No connection to the model's gateway."

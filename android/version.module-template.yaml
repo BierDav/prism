@@ -1,7 +1,5 @@
-# The version the phone sees. build.py writes a release's (the commit
-# time as the code, which grows with every commit) for the build and puts
-# this back afterwards; a debug build keeps these.
+# Written by build.py for this build; it puts the original back.
 settings:
   android:
-    versionCode: 1
-    versionName: 1.0-dev
+    versionCode: 1796574679
+    versionName: "1.0-9640b85"

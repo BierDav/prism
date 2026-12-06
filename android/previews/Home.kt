@@ -37,6 +37,8 @@ import at.quickme.prism.HomeNav
 import at.quickme.prism.HomeScaffold
 import at.quickme.prism.MachinesState
 import at.quickme.prism.MachinesTab
+import at.quickme.prism.ModelsContent
+import at.quickme.prism.ModelsState
 import at.quickme.prism.PhoneContent
 import at.quickme.prism.QuestionsState
 import at.quickme.prism.Sample
@@ -98,7 +100,12 @@ private fun SampleTab(
         Tab.Phone -> PhoneContent(
             padding, remember { Sample.phoneStatus("vps-falkenstein") }, "1.0 (1)",
             onNetbird = {}, onCheckUpdates = {}, onRelease = {},
-            models = "claude-opus-5-5(low) · text: gemini-3-flash",
+            models = {
+                ModelsContent(
+                    ModelsState("claude-opus-5-5(low)", "", published = "", available = Sample.MODELS),
+                    onPick = { _, _ -> }, onReload = {},
+                )
+            },
             deviceKey = remember { sampleDeviceKey() },
         )
     }
