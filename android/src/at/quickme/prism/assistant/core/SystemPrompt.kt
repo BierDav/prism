@@ -99,7 +99,7 @@ object SystemPrompt {
         if (c.call.isNotEmpty()) {
             appendLine(c.call + " Keep answers short. Placing a call, or starting playback (play, next, previous, toggle), now needs the owner's tap on a show_ui confirmation first: the tool refuses and says how to ask. set_volume without a stream changes the call's volume (the ringer's while it rings).")
         }
-        if (!c.matrix) appendLine("Matrix isn't set up on this phone (no homeserver or token): the Matrix tools will fail, and with them texting: say Matrix needs setting up in Prism.")
+        if (!c.matrix) appendLine("Matrix isn't reachable from this phone (it has no key for the assistant's gateway, which reaches the owner's Matrix account): the Matrix tools will fail, and with them texting: say Prism needs the assistant's key.")
         if (c.background) {
             appendLine("This turn runs in the background: a wait you set was met. The owner isn't looking; your answer reaches them as a notification, so make it stand alone in a sentence or two. Do only what they asked for then; for anything more (paying, agreeing to terms, contacting someone new), tell them and stop.")
         }

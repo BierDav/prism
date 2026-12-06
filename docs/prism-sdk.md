@@ -207,8 +207,9 @@ Statuses expire after seven days without an update.
 ### Messages
 
 `prism.messages.send({to, text})` sends a message as the owner over Matrix.
-Because the owner's Matrix session and end-to-end keys live on their phone,
-the phone resolves the recipient and sends the message directly.
+The owner approves it on their phone, which resolves the recipient and sends
+the message through the CLIProxy MCP gateway's Matrix server (ADR 0004),
+signed in there as the owner.
 
 **Agent consent guidance:** Before sending a message on the owner's behalf,
 show the owner the exact recipient and text and get explicit consent through
@@ -217,16 +218,17 @@ conversation). Never send in bulk or to new recipients without asking.
 
 1. The host queues the message in `resolving` and wakes the owner's phone.
    The phone resolves `to` the same way as `matrix_send`, using a room ID,
-   room name or a contact's chat. If recipient lookup fails (no match,
+   room name or a contact's chat among the rooms the gateway's Matrix account
+   has joined. If recipient lookup fails (no match,
    ambiguous, or not joined), the message moves to `failed` and the SDK
    returns the reason in `error` when reading it; transient or setup errors
    are skipped so a later sweep or another phone can resolve it.
 2. Once resolved, the message moves directly to `approved` for that phone,
    which verifies the room and account, atomically claims the message
    (`sending`), writes a phone-local sent record, and sends to the room with
-   its Matrix session. Unencrypted sends use the claim's `txnId`; encrypted
-   sends go through the Matrix SDK, which picks its own transaction ID, so
-   the local sent record is what keeps the phone from sending twice. The phone
+   the gateway's `matrix__send_text_message`. That tool takes no transaction
+   ID, so the local sent record is what keeps the phone from sending twice
+   (the claim's `txnId` goes unused). The phone
    keeps the outcome locally and records `sent` with the room and event, or
    `failed` with the reason, replaying unconfirmed outcomes on later sweeps.
    Repeating the stored outcome is accepted; `409` means the message has

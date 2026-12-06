@@ -67,7 +67,7 @@ export const CONCEPT_DOCS: DocEntry[] = [
     summary: "Send a Matrix message as the owner through the owner's phone.",
     source: "sdk",
     body: [
-      "`prism.messages.send({ to, text })` sends a message as the owner over Matrix, the owner's chat network (it bridges WhatsApp, Signal, SMS and more). The owner's Matrix session and its end-to-end keys live only on their phone, so the phone resolves `to` and sends it.",
+      "`prism.messages.send({ to, text })` sends a message as the owner over Matrix, the owner's chat network (it bridges WhatsApp, Signal, SMS and more). The owner's phone resolves `to` and sends it as the owner through the MCP gateway's Matrix server.",
       "Before sending a message on the owner's behalf, show the owner the exact recipient and text and get explicit consent through a T3 question (unless the owner already asked for that exact send in the conversation). Never send in bulk or to new recipients without asking.",
       "The phone resolves `to` like its assistant does, using a Matrix room ID, room name or a contact's chat. Several matches or none fail the message with the reason in `error`. You can try again with a room ID or a more exact name.",
       "A new message starts in `resolving`, then moves to `approved` and `sending` on the way to `sent`. Other outcomes are `failed` and `expired`. `prism.messages.wait(id)` waits for the outcome. `prism.messages.get(id)` reads it. Only the dev host that asked can read a message.",

@@ -20,7 +20,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** Resolves recipients for approval and sends approved messages with the phone's Matrix session. */
+/**
+ * Resolves recipients for approval and sends approved messages as the
+ * owner's Matrix account through the MCP gateway's Matrix server
+ * (MatrixClient over core/GatewayMatrix.kt): rooms and the account are read
+ * there, and the text goes out with its send_text_message.
+ */
 object OutboundMessages {
     private const val TAG = "PrismMessages"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -80,7 +85,7 @@ object OutboundMessages {
     }
 
     private suspend fun resolve(c: Context, matrix: MatrixClient, m: OutboundMessage) {
-        // Leave unsupported networks or unconfigured Matrix untouched so another
+        // Leave unsupported networks or a phone without the gateway untouched so another
         // phone or a later sweep can resolve the message.
         if (m.network != "matrix" || !matrix.configured) return
         val destination = runCatching {
@@ -126,7 +131,7 @@ object OutboundMessages {
             deliveryStore = Sent.store(c),
             now = { System.currentTimeMillis() },
             fetchAccount = { matrix.me() },
-            fetchJoinedRooms = { matrix.rooms(fresh = true, limit = MatrixClient.ALL).map { it.id }.toSet() },
+            fetchJoinedRooms = { matrix.joinedIds() },
             claim = {
                 val approved = PrismApi.call(c) { claimMessage(m.id, key) }
                 Outbound.ApprovedTarget(
@@ -137,7 +142,9 @@ object OutboundMessages {
                     txnId = approved.txnId,
                 )
             },
-            sendMatrix = { roomId, text, txnId -> matrix.send(roomId, text, txnId) },
+            // The gateway's send takes no transaction ID: at most once rests on the phone's own
+            // Sent record (markSending before this call), as it did for encrypted rooms before.
+            sendMatrix = { roomId, text, _ -> matrix.send(roomId, text) },
             confirm = { id -> confirm(c, id) },
             reportDirect = { id, error -> reportDirect(c, id, error) },
             onSkip = { msg, e ->

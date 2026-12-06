@@ -1,9 +1,10 @@
 // What the local lookup ahead of a turn (core/Lookup.kt) searches, kept on
 // the phone so it costs the turn nothing: the owner's Google Contacts with
 // their nicknames and numbers (GoogleContacts.kt, kept in a file and read
-// again in the background after 10 minutes; not the phone's contact list), the owner's Matrix rooms (a
-// sliding sync of all of them takes seconds, so the last one is kept in a
-// file and read again in the background after 10 minutes), and the T3
+// again in the background after 10 minutes; not the phone's contact list), the owner's Matrix rooms
+// (through the MCP gateway's Matrix server: MatrixTools.kt; the last read is
+// kept in a file, with who each chat is with, and read again in the
+// background after 10 minutes), and the T3
 // agents Prism knows (read again after 30 seconds). Each is refreshed in the
 // background when the overlay opens or the owner starts speaking
 // (AssistantSession), and a turn takes what is there; only agents older than
@@ -14,14 +15,16 @@ package at.quickme.prism.assistant
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
-import at.quickme.prism.MasMatrixToken
-import at.quickme.prism.MatrixAuth
 import at.quickme.prism.PrismApi
+import at.quickme.prism.Settings
+import at.quickme.prism.assistant.core.GatewayMatrix
 import at.quickme.prism.assistant.core.GooglePeople
 import at.quickme.prism.assistant.core.Lookup
 import at.quickme.prism.assistant.core.Matrix
+import at.quickme.prism.assistant.core.McpGateway
 import at.quickme.prism.assistant.core.ToolArgumentException
 import java.io.File
+import java.security.KeyStore
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -50,10 +53,12 @@ internal object PhoneIndex {
     private val readingPeople = AtomicBoolean()
     private val readingRooms = AtomicBoolean()
     private val readingAgents = AtomicBoolean()
+    private val forgotSession = AtomicBoolean()
 
     /** Reads again in the background what is old. */
     fun refresh(c: Context) {
         val app = c.applicationContext
+        if (forgotSession.compareAndSet(false, true)) scope.launch { forgetMatrixSession(app) }
         // The file is read here too, off the caller's thread (the overlay opening on the main one).
         if (people == null || System.currentTimeMillis() - (people?.second ?: 0L) > PEOPLE_MS) {
             once(readingPeople) {
@@ -100,22 +105,26 @@ internal object PhoneIndex {
         return GooglePeople.people(kept.first).also { people = it to kept.second }
     }
 
+    /** Where the rooms come from: the gateway (another one has other rooms); "" without the assistant's key. */
+    private fun roomsSource(c: Context): String =
+        if (Settings.assistantApiKey(c).isBlank()) "" else McpGateway.url(Settings.assistantUrl(c))
+
     /** The owner's Matrix rooms as last read (from the file after a restart), or null. */
     fun rooms(c: Context): List<Matrix.Room>? {
-        val homeserver = MatrixAuth.homeserver(c)
-        if (homeserver.isBlank()) return null
-        rooms?.takeIf { it.first == homeserver }?.let { return it.second.first }
+        val source = roomsSource(c)
+        if (source.isBlank()) return null
+        rooms?.takeIf { it.first == source }?.let { return it.second.first }
         val file = roomsFile(c).takeIf { it.exists() } ?: return null
-        val read = runCatching { Lookup.decodeRooms(file.readText(), homeserver) }.getOrNull() ?: return null
-        rooms = homeserver to read
+        val read = runCatching { Lookup.decodeRooms(file.readText(), source) }.getOrNull() ?: return null
+        rooms = source to read
         return read.first
     }
 
     /** All of the owner's rooms were just read (MatrixClient): kept for the lookup. */
-    fun roomsRead(c: Context, homeserver: String, all: List<Matrix.Room>) {
+    fun roomsRead(c: Context, source: String, all: List<Matrix.Room>) {
         val now = System.currentTimeMillis()
-        rooms = homeserver to (all to now)
-        runCatching { roomsFile(c).writeText(Lookup.encodeRooms(all, homeserver, now)) }
+        rooms = source to (all to now)
+        runCatching { roomsFile(c).writeText(Lookup.encodeRooms(all, source, now)) }
             .onFailure { Log.w(TAG, "rooms not kept (${it.javaClass.simpleName})") }
     }
 
@@ -130,25 +139,47 @@ internal object PhoneIndex {
         val matrix = matrixClient(c)
         if (!matrix.configured) return
         val started = SystemClock.elapsedRealtime()
-        val all = matrix.rooms(fresh = true, limit = MatrixClient.ALL)
+        val all = matrix.rooms(fresh = true, members = true)
         Log.i(TAG, "${all.size} Matrix rooms read in ${SystemClock.elapsedRealtime() - started}ms")
     }
 
-    /** The owner's Matrix account, keeping what it reads of the rooms here. */
+    /** The gateway's Matrix tool [name] (asking the gateway again once when the tools kept lack it); says why when there is none. */
+    private suspend fun matrixTool(c: Context, name: String): McpGateway.Tool {
+        suspend fun find(): McpGateway.Tool? = try {
+            GatewayMatrix.find(Integrations.tools(c), name)
+        } catch (e: IllegalStateException) {
+            throw IllegalStateException("Matrix isn't reachable: ${e.message}")
+        }
+        return find() ?: run { Integrations.forget(); find() }
+            ?: throw IllegalStateException("Matrix isn't connected: the integrations gateway has no matrix__$name tool.")
+    }
+
+    /** The owner's Matrix account through the gateway, keeping what it reads of the rooms here. */
     fun matrixClient(c: Context): MatrixClient {
         val app = c.applicationContext
-        // Signed in through MAS (MatrixAuth); signed out, the tools say so.
-        val session = MatrixAuth.session(app)
-        val homeserver = session?.homeserver.orEmpty()
-        val deviceId = session?.deviceId
-        val token = MasMatrixToken(app, deviceId.orEmpty())
+        // Without the assistant's key there is no gateway; the tools say so.
+        val source = roomsSource(app)
+        val gateway = if (source.isBlank()) null else MatrixGateway { tool, arguments ->
+            Integrations.call(app, matrixTool(app, tool).name, arguments, limit = null)
+        }
         return MatrixClient(
-            homeserver, token,
+            gateway,
             known = { rooms(app) },
-            read = { roomsRead(app, homeserver, it) },
+            read = { roomsRead(app, source, it) },
             chatsOf = { name -> chatsOf(app, name) },
-            crypto = deviceId?.let { MatrixCrypto(app, it) },
         )
+    }
+
+    /**
+     * What the phone's own Matrix sign-in left (before Matrix went through
+     * the gateway): its tokens, its encryption store and their Keystore key.
+     */
+    private fun forgetMatrixSession(c: Context) {
+        runCatching {
+            for (prefs in listOf("matrix-mas", "matrix-client", "matrix-crypto")) c.deleteSharedPreferences(prefs)
+            File(c.noBackupFilesDir, "matrix-crypto").takeIf { it.exists() }?.deleteRecursively()
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.takeIf { it.containsAlias("prism-secrets") }?.deleteEntry("prism-secrets")
+        }.onFailure { Log.w(TAG, "the old Matrix session not removed (${it.javaClass.simpleName})") }
     }
 
     /** The own chats of the one contact [name] means (several: the model asks which). */

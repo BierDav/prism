@@ -1,4 +1,4 @@
-// Plain HTTPS for the assistant's tools (Open-Meteo, the Matrix homeserver):
+// Plain HTTPS for the assistant's tools (Open-Meteo, the integrations gateway):
 // java.net, off the main thread, with short timeouts and errors that say what
 // the server answered. No Android here (it runs on a plain JVM too).
 
