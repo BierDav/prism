@@ -1,7 +1,7 @@
 // Batched Prism SDK surface for Koog agents (ADR 0003): collapses many
 // individual assistant tools into a single `prism_run` tool whose call names
-// match `@prism/sdk` (`mail.search`, `mail.get`, `mail.send`, `matrix.send`,
-// `web.search`, `contacts.find`, …). One model turn can run multiple calls in
+// match `@prism/sdk` (`matrix.send`, `web.search`, `contacts.find`,
+// `integrations.call`, …). One model turn can run multiple calls in
 // sequence and receive all results together.
 
 package at.quickme.prism.assistant.core
@@ -30,16 +30,14 @@ data class PrismStepResult(
 )
 
 /**
- * Maps `@prism/sdk`-aligned call names (e.g. `mail.search`, `messages.send`)
+ * Maps `@prism/sdk`-aligned call names (e.g. `web.search`, `matrix.send`)
  * to the phone's underlying tool names (`Tools.*`).
  */
 object PrismSdkAliases {
     val sdkToTool: Map<String, String> = mapOf(
-        // Mail (@prism/sdk prism.mail.*)
-        "mail.accounts" to Tools.MAIL_ACCOUNTS,
-        "mail.search" to Tools.MAIL_LIST,
-        "mail.get" to Tools.MAIL_READ,
-        "mail.send" to Tools.MAIL_SEND,
+        // The owner's connected accounts (Gmail, Calendar, Contacts, mail, Moodle, …) through the MCP gateway
+        "integrations.tools" to Tools.INTEGRATION_TOOLS,
+        "integrations.call" to Tools.INTEGRATION_CALL,
         // Messages / Matrix (on-device Matrix session; sends immediately unlike SDK prism.messages.send)
         "matrix.rooms" to Tools.MATRIX_ROOMS,
         "matrix.read" to Tools.MATRIX_READ,
@@ -81,17 +79,11 @@ object PrismSdkAliases {
         "subscriptions.test" to Tools.TEST_SUBSCRIPTION,
         "subscriptions.create" to Tools.CREATE_SUBSCRIPTION,
         "subscriptions.delete" to Tools.DELETE_SUBSCRIPTION,
-        // Moodle
-        "moodle.upcoming" to Tools.MOODLE_UPCOMING,
-        "moodle.courses" to Tools.MOODLE_COURSES,
-        "moodle.contents" to Tools.MOODLE_COURSE_CONTENTS,
-        "moodle.grades" to Tools.MOODLE_GRADES,
-        "moodle.call" to Tools.MOODLE_CALL,
     )
 
     val toolToSdk: Map<String, String> = sdkToTool.entries.associate { (k, v) -> v to k }
 
-    /** Resolves either an SDK name (`mail.search`) or a legacy tool name (`mail_list`) to its tool name. */
+    /** Resolves either an SDK name (`web.search`) or a tool name (`web_search`) to its tool name. */
     fun resolveToolName(call: String): String = sdkToTool[call.trim()] ?: call.trim()
 }
 

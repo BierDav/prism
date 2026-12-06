@@ -25,7 +25,8 @@ object Http {
         url: String,
         body: String? = null,
         headers: Map<String, String> = emptyMap(),
-    ): String = requestBytes(method, url, body?.toByteArray(), headers)
+        readMs: Int = READ_MS,
+    ): String = requestBytes(method, url, body?.toByteArray(), headers, readMs)
 
     /** [method] on [url] with [body] as is (its type in [headers]); the answer's text. */
     suspend fun requestBytes(
@@ -33,12 +34,13 @@ object Http {
         url: String,
         body: ByteArray?,
         headers: Map<String, String>,
+        readMs: Int = READ_MS,
     ): String = withContext(Dispatchers.IO) {
         val c = URI(url).toURL().openConnection() as HttpURLConnection
         try {
             c.requestMethod = method
             c.connectTimeout = CONNECT_MS
-            c.readTimeout = READ_MS
+            c.readTimeout = readMs
             c.setRequestProperty("Accept", "application/json")
             c.setRequestProperty("User-Agent", "Prism-Assistant")
             headers.forEach { (k, v) -> c.setRequestProperty(k, v) }

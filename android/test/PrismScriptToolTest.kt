@@ -16,7 +16,7 @@ class PrismScriptToolTest {
         val calls = PrismScriptRunner.parse(
             """
             [
-              {"call": "mail.search", "args": {"query": "invoice", "limit": 5}},
+              {"call": "web.search", "args": {"query": "invoice", "results": 5}},
               {"call": "contacts.find", "args": {"query": "Anna"}},
               {"call": "matrix.send", "args": {"room": "!abc:example.com", "text": "Found it"}}
             ]
@@ -29,12 +29,12 @@ class PrismScriptToolTest {
             "ran $toolName"
         }
         assertEquals(
-            listOf(Tools.MAIL_LIST, Tools.FIND_CONTACTS, Tools.MATRIX_SEND),
+            listOf(Tools.WEB_SEARCH, Tools.FIND_CONTACTS, Tools.MATRIX_SEND),
             seen.map { it.first },
         )
         assertTrue(results.all { it.ok })
         val formatted = PrismScriptRunner.format(results)
-        assertTrue(formatted.contains("[0] mail.search (OK):"))
+        assertTrue(formatted.contains("[0] web.search (OK):"))
         assertTrue(formatted.contains("[2] matrix.send (OK):"))
     }
 
@@ -43,7 +43,7 @@ class PrismScriptToolTest {
         val calls = PrismScriptRunner.parse(
             """
             [
-              {"call": "mail.search", "args": {}},
+              {"call": "web.search", "args": {}},
               {"call": "unknown.op", "args": {}},
               {"call": "messages.send", "args": {"room": "!r:x", "text": "should not send"}}
             ]
@@ -55,7 +55,7 @@ class PrismScriptToolTest {
             if (toolName == "unknown.op") throw ToolArgumentException("unknown call")
             "ok"
         }
-        assertEquals(listOf(Tools.MAIL_LIST, "unknown.op"), executed)
+        assertEquals(listOf(Tools.WEB_SEARCH, "unknown.op"), executed)
         assertEquals(2, results.size)
         assertTrue(results[0].ok)
         assertFalse(results[1].ok)
@@ -65,7 +65,7 @@ class PrismScriptToolTest {
     @Test
     fun returnsCompletedStepsAndStoppedMarkerOnCancellation() = runBlocking {
         val calls = PrismScriptRunner.parse(
-            """[{"call": "mail.search", "args": {}}, {"call": "matrix.send", "args": {}}]""",
+            """[{"call": "web.search", "args": {}}, {"call": "matrix.send", "args": {}}]""",
         )
         val results = PrismScriptRunner.run(calls) { toolName, _ ->
             if (toolName == Tools.MATRIX_SEND) throw CancellationException("turn stopped")
@@ -129,8 +129,8 @@ class PrismScriptToolTest {
 
     @Test
     fun aliasesResolveBothSdkAndLegacyNames() {
-        assertEquals(Tools.MAIL_LIST, PrismSdkAliases.resolveToolName("mail.search"))
-        assertEquals(Tools.MAIL_LIST, PrismSdkAliases.resolveToolName("mail_list"))
+        assertEquals(Tools.INTEGRATION_CALL, PrismSdkAliases.resolveToolName("integrations.call"))
+        assertEquals(Tools.WEB_SEARCH, PrismSdkAliases.resolveToolName("web_search"))
         assertEquals(Tools.MATRIX_SEND, PrismSdkAliases.resolveToolName("matrix.send"))
     }
 
@@ -164,7 +164,7 @@ class PrismScriptToolTest {
             assertEquals(expectedProducer, at.quickme.prism.assistant.isPrismRunProducer(sdkName), "classification mismatch for $sdkName")
             assertEquals(expectedProducer, at.quickme.prism.assistant.isPrismRunProducer(toolName), "classification mismatch for $toolName")
         }
-        assertFalse(at.quickme.prism.assistant.isPrismRunProducer("mail.search"))
+        assertFalse(at.quickme.prism.assistant.isPrismRunProducer("integrations.call"))
         assertTrue(at.quickme.prism.assistant.isPrismRunProducer("matrix.send"))
         assertTrue(at.quickme.prism.assistant.isPrismRunProducer("phone.call"))
     }

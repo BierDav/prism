@@ -5,12 +5,10 @@
 //    agent.question and thread.finished to the running relay stream; each one
 //    is checked against the waits (onPush), and so are the replica's agents
 //    when it syncs while open (onAgents). The periodic check below catches
-//    a missed message.
-//  - An email: no IMAP IDLE (a socket held open all day). The 15-minute
-//    metrics job (MetricsJob), which Android batches with other work,
-//    checks the inboxes waited on (check), at most every 15 minutes, and
-//    hourly while the phone is unplugged with the screen off, as the metrics
-//    push does; opening the assistant checks too (poke).
+//    a missed message: the 15-minute metrics job (MetricsJob), at most
+//    every 10 minutes and hourly while the phone is unplugged with the
+//    screen off, as the metrics push does; opening the assistant checks too
+//    (poke).
 //
 // A wait that is met leaves the list and continues its conversation in the
 // background (AssistantSession with no screen): the model gets what arrived,
@@ -48,7 +46,6 @@ import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 object Waiter {
@@ -56,12 +53,12 @@ object Waiter {
     const val CHANNEL = "assistant-waits"
     private const val PREFS = "assistant-waits"
     private const val KEY = "waits"
-    private const val MAIL_CHECKED = "mail_checked_at"
+    private const val CHECKED = "checked_at"
 
-    /** Between two looks at the inboxes, at least; the metrics job runs every 15 minutes, anywhere in its last 5. */
-    private const val MAIL_EVERY_MS = 10 * 60_000L
+    /** Between two periodic looks, at least; the metrics job runs every 15 minutes, anywhere in its last 5. */
+    private const val CHECK_EVERY_MS = 10 * 60_000L
     /** While unplugged with the screen off, as the metrics push (Metrics.IDLE_PUSH_MS). */
-    private const val MAIL_IDLE_EVERY_MS = 55 * 60_000L
+    private const val CHECK_IDLE_EVERY_MS = 55 * 60_000L
     /** Opening the assistant looks if the last look is older than this. */
     private const val POKE_AFTER_MS = 2 * 60_000L
     /** How long a met wait waits for a turn the owner is in to end. */
@@ -141,19 +138,18 @@ object Waiter {
         else "T3 agent \"${w.agentTitle}\": $title\n$body"
     }
 
-    // --- Email, and the periodic look ---
+    // --- The periodic look ---
 
     /** The assistant opened (the screen is on anyway): look, unless that was just done. */
     fun poke(c: Context) {
         if (all(c).isEmpty()) return
-        if (System.currentTimeMillis() - prefs(c).getLong(MAIL_CHECKED, 0) < POKE_AFTER_MS) return
+        if (System.currentTimeMillis() - prefs(c).getLong(CHECKED, 0) < POKE_AFTER_MS) return
         scope.launch { runCatching { check(c, force = true) } }
     }
 
     /**
      * The periodic look (MetricsJob, on its thread): waits past their time
-     * end, the inboxes are read when due, the agents when a push may have
-     * been missed. Returns once the turns it started ended (or after a few
+     * end, the agents are read when a push may have been missed. Returns once the turns it started ended (or after a few
      * minutes: they go on).
      */
     fun checkFromJob(c: Context) {
@@ -171,48 +167,19 @@ object Waiter {
         }
         val turns = ArrayList<Job>()
         if (all(c).isNotEmpty() && (force || due(c, now))) {
-            prefs(c).edit().putLong(MAIL_CHECKED, now).apply()
-            turns += runCatching { checkMail(c) }.onFailure { Log.w(TAG, "checking mail: ${it.javaClass.simpleName}") }.getOrDefault(emptyList())
+            prefs(c).edit().putLong(CHECKED, now).apply()
             turns += runCatching { checkAgents(c) }.onFailure { Log.w(TAG, "checking agents: ${it.javaClass.simpleName}") }.getOrDefault(emptyList())
         }
         turns
     }
 
-    /** Whether the last look is old enough for another (it costs a connection per inbox, and the replica's sync). */
+    /** Whether the last look is old enough for another (it costs the replica's sync). */
     private fun due(c: Context, now: Long): Boolean {
-        val since = now - prefs(c).getLong(MAIL_CHECKED, 0)
+        val since = now - prefs(c).getLong(CHECKED, 0)
         val battery = c.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val plugged = battery != null && battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
         val idle = !plugged && !c.getSystemService(PowerManager::class.java).isInteractive
-        return since !in 0 until (if (idle) MAIL_IDLE_EVERY_MS else MAIL_EVERY_MS)
-    }
-
-    private suspend fun checkMail(c: Context): List<Job> {
-        val waits = all(c).filter { it.kind == Wait.EMAIL }
-        if (waits.isEmpty()) return emptyList()
-        val accounts = enabledMailAccounts(c).associateBy { it.id }
-        val turns = ArrayList<Job>()
-        for (w in waits) {
-            val account = accounts[w.account] ?: continue
-            try {
-                val login = mailLogin(c, account)
-                val (validity, found) = withContext(Dispatchers.IO) { ImapReader.since(account, login, w.uidNext, w.from, w.subject) }
-                if (w.uidValidity != 0L && validity != 0L && validity != w.uidValidity) {
-                    // The server numbered INBOX anew: from now on.
-                    val (v, next) = withContext(Dispatchers.IO) { ImapReader.mark(account, login) }
-                    replace(c, w.copy(uidValidity = v, uidNext = next))
-                    continue
-                }
-                val uid = Waits.newUids(found, w.uidNext).firstOrNull() ?: continue
-                val mail = withContext(Dispatchers.IO) { ImapReader.read(account, login, uid.toInt()) }
-                start(c, w) { "Email UID $uid in ${account.displayName} (${account.email}):\n$mail" }?.let(turns::add)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "checking ${account.displayName}: ${e.javaClass.simpleName}")
-            }
-        }
-        return turns
+        return since !in 0 until (if (idle) CHECK_IDLE_EVERY_MS else CHECK_EVERY_MS)
     }
 
     // --- Continuing the conversation ---

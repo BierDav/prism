@@ -1,9 +1,8 @@
-// Where the sign-ins come back to (docs/quickme.md): QuickMe's
-// at.quickme.prism://quickme/callback, MAS's at.quickme.prism:/matrix/callback
-// and Moodle's moodlemobile://token=…. It hands the redirect to Accounts,
-// which checks it against what the sign-in started (state, PKCE, Moodle's
-// passport: any app can send these), and brings the Phone tab back over the
-// Custom Tab. No screen of its own.
+// Where Matrix's sign-in comes back to: MAS's
+// at.quickme.prism:/matrix/callback. It hands the redirect to Accounts,
+// which checks it against what the sign-in started (state, PKCE: any app can
+// send these), and brings the Phone tab back over the Custom Tab. No screen
+// of its own.
 
 package at.quickme.prism
 

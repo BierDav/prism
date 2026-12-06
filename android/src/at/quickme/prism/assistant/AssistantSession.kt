@@ -209,16 +209,15 @@ class AssistantSession(
         val guard = TurnGuard.turn(turn.tap)
         val phone = phoneTools(context, turnCapture, guard)
         val home = homeTools(app, guard) { context }
-        val mail = mailTools(app)
         val chat = matrixTools(m)
         val tools = if (turn.background) {
-            val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + mail + t3Tools(app) + webTools(app) +
-                waitTools(app) { conversationId } + subscriptionTools(app) + moodleTools(app)
+            val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + t3Tools(app) + webTools(app) +
+                waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app)
             listOf(prismRunTool(delegates)) +
                 browserTools(app) { context } +
                 uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         } else {
-            val delegates = (phone + mail + chat).filter { it.name in readOnlyTools } +
+            val delegates = (phone + chat).filter { it.name in readOnlyTools } +
                 // The smart home is the quick tier's too: a request the local
                 // router hands over ("no_smarthome_devices", a target it can't
                 // place) would otherwise get "I can't control devices".
@@ -800,7 +799,7 @@ class AssistantSession(
         private const val PICTURES_NOTE = "The pictures sent with the request above: the phone's screen as the owner sent it, and what they attached."
         private val readOnlyTools = setOf(
             Tools.WEATHER, Tools.FIND_CONTACTS, Tools.CALL_HISTORY, Tools.CALENDAR,
-            Tools.MATRIX_ROOMS, Tools.MATRIX_READ, Tools.MAIL_ACCOUNTS, Tools.MAIL_LIST, Tools.MAIL_READ,
+            Tools.MATRIX_ROOMS, Tools.MATRIX_READ,
         )
         /** Where the time of a spoken turn goes, in logcat (VoiceInput logs there too). */
         const val LATENCY = "PrismLatency"
@@ -993,9 +992,6 @@ internal class AssistantMemory(context: Context) {
  * before any side effect runs.
  */
 internal val PRISM_RUN_TEXT_ONLY_TOOLS = setOf(
-    Tools.MAIL_ACCOUNTS,
-    Tools.MAIL_LIST,
-    Tools.MAIL_READ,
     Tools.CALL_HISTORY,
     Tools.LIST_SUBSCRIPTIONS,
     Tools.TEST_SUBSCRIPTION,
@@ -1005,11 +1001,8 @@ internal val PRISM_RUN_TEXT_ONLY_TOOLS = setOf(
     Tools.WAIT_FOR,
     Tools.LIST_WAITS,
     Tools.CANCEL_WAIT,
-    Tools.MOODLE_UPCOMING,
-    Tools.MOODLE_COURSES,
-    Tools.MOODLE_COURSE_CONTENTS,
-    Tools.MOODLE_GRADES,
-    Tools.MOODLE_CALL,
+    Tools.INTEGRATION_TOOLS,
+    Tools.INTEGRATION_CALL,
 )
 
 internal fun isPrismRunProducer(callName: String): Boolean =

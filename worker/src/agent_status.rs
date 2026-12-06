@@ -30,8 +30,8 @@ use axum::{
 use rocky_prism::{
     AGENT_STATUS_MAX_BYTES, AGENT_STATUS_MIN_INTERVAL_SECS, AGENT_STATUS_THREAD_MAX,
     AgentStatusRow, MESSAGE_APPROVAL_SECS, MESSAGE_NETWORKS, MESSAGE_TEXT_MAX_CHARS,
-    MESSAGE_TO_MAX_CHARS, MessageCreated, Notification, OutboundMessageRow, PrismError, StatusWrite,
-    sha256_hex, truncate,
+    MESSAGE_TO_MAX_CHARS, MessageCreated, Notification, OutboundMessageRow, PrismError,
+    StatusWrite, sha256_hex, truncate,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -43,9 +43,9 @@ pub const SDK_PROMPT_NOTE: &str = "The owner follows you on their phone. If `@pr
 (`import { prism } from \"@prism/sdk\"` in a Bun script), check what this Prism version supports first: \
 if `prism.docs.get(\"status.set\")` succeeds, call `prism.status.set(surface)` with an A2UI surface \
 (progress, metrics, a checklist, text) when you start, and again whenever your task or progress changes; \
-if `prism.docs.get(\"messages.send\")` or `prism.docs.get(\"mail.send\")` succeeds, you can send Matrix messages (`prism.messages.send`) and emails (`prism.mail.send`) as the owner — \
-before sending an email or Matrix message on the owner's behalf, ask the owner with a T3 question showing recipients and text, unless the owner asked for that exact send. \
-Use `prism.docs.search(\"status\")`, `prism.docs.search(\"messages\")`, and `prism.docs.search(\"mail\")` for examples.";
+if `prism.docs.get(\"messages.send\")` succeeds, you can send Matrix messages (`prism.messages.send`) as the owner — \
+before sending a Matrix message on the owner's behalf, ask the owner with a T3 question showing recipients and text, unless the owner asked for that exact send. \
+Use `prism.docs.search(\"status\")` and `prism.docs.search(\"messages\")` for examples.";
 
 /// Prism's A2UI catalog (android/…/assistant/core/PrismCatalog.kt).
 pub const PRISM_CATALOG_ID: &str = "https://prism.quickme.at/a2ui/catalog/v1";

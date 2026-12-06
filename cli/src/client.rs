@@ -389,12 +389,6 @@ impl Client {
         )
     }
 
-    /// This client without retries: for a change that must not happen twice.
-    pub fn once(mut self) -> Self {
-        self.retry.clear();
-        self
-    }
-
     /// Sends a request and decodes the JSON answer, preserving whether a
     /// failed request may have been delivered.
     pub fn json_with_outcome(

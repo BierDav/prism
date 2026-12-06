@@ -150,11 +150,11 @@ internal fun browserChecks() {
     val browserTools = listOf(Tools.BROWSER_OPEN, Tools.BROWSER_READ, Tools.BROWSER_CLICK, Tools.BROWSER_TYPE, Tools.BROWSER_SELECT,
         Tools.BROWSER_SCROLL, Tools.BROWSER_BACK, Tools.BROWSER_WAIT, Tools.BROWSER_SHOW, Tools.BROWSER_CLOSE)
     check(browserTools.all { Tools.isBrowser(it) && Regex("^[a-z_]+$").matches(it) } && browserTools.toSet().size == 10, "ten snake_case browser tools")
-    check(!Tools.isBrowser(Tools.WEB_FETCH) && !Tools.isBrowser(Tools.MAIL_LIST), "other tools aren't the browser")
+    check(!Tools.isBrowser(Tools.WEB_FETCH) && !Tools.isBrowser(Tools.INTEGRATION_CALL), "other tools aren't the browser")
     check(Tools.label(Tools.BROWSER_OPEN, kotlinx.serialization.json.buildJsonObject { put("url", kotlinx.serialization.json.JsonPrimitive("account.live.com/names/Manage")) }) == "Opening account.live.com", "opening names the site")
     check(Tools.label(Tools.BROWSER_TYPE, kotlinx.serialization.json.buildJsonObject { put("text", kotlinx.serialization.json.JsonPrimitive("hunter2")) }).let { "hunter2" !in it }, "typing never shows the text")
     val prompt = SystemPrompt.build(SystemPrompt.Context(now = "Monday, 30 November 2026, 10:00", timeZone = "Europe/Vienna", device = "Pixel"))
-    check(Tools.BROWSER_SHOW in prompt && Tools.MAIL_LIST in prompt && Tools.MATRIX_READ in prompt && "Never guess" in prompt, "the prompt says how to do web tasks")
+    check(Tools.BROWSER_SHOW in prompt && Tools.INTEGRATION_CALL in prompt && Tools.MATRIX_READ in prompt && "Never guess" in prompt, "the prompt says how to do web tasks")
 
     println(if (failed == 0) "all passed" else "$failed failed")
     kotlin.check(failed == 0) { "Browser: $failed failed" }
