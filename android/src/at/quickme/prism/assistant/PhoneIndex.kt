@@ -24,7 +24,6 @@ import at.quickme.prism.assistant.core.Matrix
 import at.quickme.prism.assistant.core.McpGateway
 import at.quickme.prism.assistant.core.ToolArgumentException
 import java.io.File
-import java.security.KeyStore
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -171,14 +170,14 @@ internal object PhoneIndex {
     }
 
     /**
-     * What the phone's own Matrix sign-in left (before Matrix went through
-     * the gateway): its tokens, its encryption store and their Keystore key.
+     * The tokens the phone's own Matrix sign-in left (before Matrix went
+     * through the gateway). Its encryption store ("matrix-crypto", with its
+     * passphrase sealed by the Keystore key "prism-secrets") stays: it may
+     * hold the only copy of some rooms' keys.
      */
     private fun forgetMatrixSession(c: Context) {
         runCatching {
-            for (prefs in listOf("matrix-mas", "matrix-client", "matrix-crypto")) c.deleteSharedPreferences(prefs)
-            File(c.noBackupFilesDir, "matrix-crypto").takeIf { it.exists() }?.deleteRecursively()
-            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.takeIf { it.containsAlias("prism-secrets") }?.deleteEntry("prism-secrets")
+            for (prefs in listOf("matrix-mas", "matrix-client")) c.deleteSharedPreferences(prefs)
         }.onFailure { Log.w(TAG, "the old Matrix session not removed (${it.javaClass.simpleName})") }
     }
 
