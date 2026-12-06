@@ -74,7 +74,6 @@ pub fn device_config(cfg: &Config) -> String {
     c.proxy_integrations.clear();
     c.fork_kit_forks.clear();
     c.ci_watch.clear();
-    c.usage_url.clear();
     c.placement_log_url.clear();
     c.run_records_url.clear();
     c.telemetry_url.clear();

@@ -6,7 +6,7 @@
 //! contacts (`prism-worker peer wss://.../rocky/<pod>`).
 //! `cargo test -p rocky-prism --test live -- --ignored`
 
-use rocky_prism::{PrismClient, PutPlacementProfileRequest};
+use rocky_prism::PrismClient;
 use rocky_sdk::Network;
 use std::{
     net::SocketAddr,
@@ -35,28 +35,21 @@ async fn open(dir: &Path, invitation: &str, attachment: &rocky_tcp::Attachment) 
     .expect("open from invitation")
 }
 
-async fn profile_ids(client: &PrismClient) -> Vec<String> {
-    let view = client
-        .placement_view("cluster".into(), 0)
+/// Whether `client` holds the marker `id` (`put_marker`).
+async fn has_marker(client: &PrismClient, id: &str) -> bool {
+    client
+        .get_setting(&format!("sync-probe:{id}"))
         .await
-        .expect("placement view");
-    let mut ids: Vec<String> = view.profiles.into_iter().map(|p| p.id).collect();
-    ids.sort();
-    ids
+        .expect("marker")
+        .is_some()
 }
 
-async fn put_profile(client: &PrismClient, id: &str) {
+/// A replicated row to watch for: a setting named after `id`.
+async fn put_marker(client: &PrismClient, id: &str) {
     client
-        .put_placement_profile(
-            id.into(),
-            PutPlacementProfileRequest {
-                label: id.into(),
-                entries: Vec::new(),
-            },
-            0,
-        )
+        .set_setting(&format!("sync-probe:{id}"), id, 0)
         .await
-        .expect("put profile");
+        .expect("put marker");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -83,9 +76,9 @@ async fn two_devices_sync_through_the_deployed_workers() {
     client_b.add_peers(peers).await.expect("peers b");
 
     let id = format!("live-{}", std::process::id());
-    put_profile(&client_a, &id).await;
+    put_marker(&client_a, &id).await;
     let deadline = Instant::now() + SYNC_WAIT;
-    while !profile_ids(&client_b).await.contains(&id) {
+    while !has_marker(&client_b, &id).await {
         assert!(Instant::now() < deadline, "{id} did not reach b");
         tokio::time::sleep(Duration::from_millis(500)).await;
     }

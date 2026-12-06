@@ -17,11 +17,9 @@ import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.core.Markdown
 import at.quickme.prism.assistant.core.Matrix
 import at.quickme.prism.assistant.core.MessageCard
-import at.quickme.prism.assistant.core.ModelPick
 import at.quickme.prism.assistant.core.Outbound
 import at.quickme.prism.assistant.core.OutboundKeyValueStore
 import at.quickme.prism.assistant.core.PhoneNumbers
-import at.quickme.prism.assistant.core.ProfileModel
 import at.quickme.prism.assistant.core.Problems
 import at.quickme.prism.assistant.core.SettingCard
 import at.quickme.prism.assistant.core.Toggles
@@ -31,6 +29,8 @@ import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.assistant.core.Weather
 import at.quickme.prism.assistant.core.WeatherCard
 import at.quickme.prism.assistant.core.formatDuration
+import at.quickme.prism.assistant.core.t3ProfileModel
+import at.quickme.prism.shared.ModelChoice
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -114,7 +114,7 @@ internal fun assistantChecks() {
         "\"last_upstream_error\":\"Individual quota reached. Resets in 65h7m41s.\",\"message\":\"secret prompt echo\"}}"
     val spent = Problems.of(cooldown, "agy-pro/gemini-4-neon", connection = false)
     check(spent == "The assistant's model agy-pro/gemini-4-neon has used up its quota until it resets in 65 h 7 min. " +
-        "Choose another model in the Assistant profile, or set assistant_model.", "a spent quota: $spent")
+        "Set another assistant_model.", "a spent quota: $spent")
     check("secret" !in spent, "never the gateway's body")
     check(Problems.of("Status code: 429\nError body: slow down", "m", false).startsWith("The gateway is limiting requests to m"), "a plain 429")
     check(Problems.of("Status code: 401", "m", false).startsWith("The gateway refused the assistant's key"), "a refused key")
@@ -368,31 +368,9 @@ internal fun assistantChecks() {
     check(Markdown.inline("**open") == listOf(Markdown.Span("**open")), "an unclosed marker stays")
     check(Markdown.plain("**a** and *b*\n- c") == "a and b\n• c", "plain text")
 
-    // --- The assistant's model from its placement profile (ModelPick) ---
-    val profiles = mapOf(
-        "fast" to listOf(
-            ProfileModel("agy/gemini-3.8-flash-high", "low", state = "exhausted"),
-            ProfileModel("claude/claude-haiku-5-5", "max", state = "ok"),
-            ProfileModel("agy-1/gemini-3.8-flash-high", "high", state = "promoted"),
-        ),
-        "chain" to listOf(
-            ProfileModel("off/model", enabled = false),
-            ProfileModel("fast", profile = true),
-            ProfileModel("codex/gpt-6.1-sol", "medium"),
-        ),
-        "spent" to listOf(ProfileModel("agy/gemini-4-neon", state = "exhausted"), ProfileModel("localmodel", state = "ok")),
-        "loop" to listOf(ProfileModel("loop", profile = true), ProfileModel("codex/gpt-6.1-sol", "HIGH", state = "full")),
-    )
-    check(ModelPick.pick("fast", profiles) == "agy-1/gemini-3.8-flash-high(high)", "a promoted model first, with its level")
-    check(ModelPick.pick("chain", profiles) == "agy-1/gemini-3.8-flash-high(high)", "a profile entry ranks as its models")
-    check(ModelPick.gatewayId(ProfileModel("claude/claude-haiku-5-5", "max")) == "claude/claude-haiku-5-5", "a level not every model takes is left out")
-    check(ModelPick.pick("spent", profiles) == null, "nothing exhausted, nothing the gateway can't route")
-    check(ModelPick.pick("loop", profiles) == "codex/gpt-6.1-sol(high)", "a cycle ends, levels ignore case")
-    check(ModelPick.pick("missing", profiles) == null, "an unknown profile picks nothing")
-    check(
-        ModelPick.pick("p", mapOf("p" to listOf(ProfileModel("a/x", state = "over_threshold"), ProfileModel("b/y", state = "ok")))) == "b/y",
-        "ok before over the threshold",
-    )
+    // --- A T3 placement profile the owner named: T3 resolves its ID or label ---
+    check(t3ProfileModel(" Review ") == ModelChoice("placement", "placement", "Review"), "a named profile goes to T3 as said")
+    check(t3ProfileModel("") == null && t3ProfileModel(null) == null, "no profile: T3's default")
 
     println(if (failed == 0) "all passed" else "$failed failed")
     kotlin.check(failed == 0) { "Assistant: $failed failed" }

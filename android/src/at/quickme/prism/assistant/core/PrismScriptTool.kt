@@ -73,7 +73,6 @@ object PrismSdkAliases {
         "t3.list" to Tools.LIST_T3,
         "t3.send" to Tools.SEND_T3,
         "t3.projects" to Tools.T3_PROJECTS,
-        "t3.profiles" to Tools.T3_PROFILES,
         // Waits & Subscriptions
         "wait.for" to Tools.WAIT_FOR,
         "wait.list" to Tools.LIST_WAITS,

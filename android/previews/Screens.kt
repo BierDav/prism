@@ -13,9 +13,6 @@ import at.quickme.prism.ApproveScreen
 import at.quickme.prism.HotspotContent
 import at.quickme.prism.HotspotState
 import at.quickme.prism.NetbirdContent
-import at.quickme.prism.PlacementActionsContent
-import at.quickme.prism.PlacementLimitsContent
-import at.quickme.prism.PlacementProfileContent
 import at.quickme.prism.Sample
 import at.quickme.prism.shell.AdbState
 import at.quickme.prism.shell.Pairing
@@ -100,73 +97,6 @@ private fun HotspotPreview() = Themed {
     HotspotContent(
         HotspotState("normal", on = true, info = remember { Sample.hotspot() }, error = null, shell = true),
         busy = null, notice = null, onKeepOn = {}, onTurnOn = {}, onTurnOff = {}, onSave = {}, onShell = {}, onBack = {},
-    )
-}
-
-/** One placement profile: the entries it holds (another profile, a model with a reasoning chip), switches, Add model. */
-@ScreenPreviews
-@Composable
-private fun PlacementProfilePreview() = Themed {
-    val placement = remember { Sample.placement() }
-    PlacementProfileContent(
-        profile = placement.profiles.first(),
-        placement = placement,
-        loading = false,
-        saving = false,
-        error = null,
-        onBack = {},
-        onReload = {},
-        onSaveProfile = { _, _, _ -> },
-        onDeleteProfile = {},
-    )
-}
-
-/** The profile a profile uses: two Claude accounts, one held back by an account limit. */
-@ScreenPreviews
-@Composable
-private fun PlacementProfileNestedPreview() = Themed {
-    val placement = remember { Sample.placement() }
-    PlacementProfileContent(
-        profile = placement.profiles.first { it.id == "anthropic" },
-        placement = placement,
-        loading = false,
-        saving = false,
-        error = null,
-        onBack = {},
-        onReload = {},
-        onSaveProfile = { _, _, _ -> },
-    )
-}
-
-/** Account limits: one active (with its end), one that ended, and Add limit. */
-@ScreenPreviews
-@Composable
-private fun PlacementLimitsPreview() = Themed {
-    PlacementLimitsContent(
-        placement = remember { Sample.placement() },
-        saving = false,
-        error = null,
-        onBack = {},
-        onReload = {},
-        onSetLimit = { _, _ -> },
-    )
-}
-
-/** Placement actions: alert fixes, text generation, the assistant and its agents, and recent moves. */
-@ScreenPreviews
-@WholePreview
-@Composable
-private fun PlacementActionsPreview() = Themed {
-    PlacementActionsContent(
-        placement = remember { Sample.placement() },
-        saving = false,
-        error = null,
-        onBack = {},
-        onReload = {},
-        onAlertFix = {},
-        onTextGeneration = {},
-        assistant = "minor",
-        agents = "coding",
     )
 }
 

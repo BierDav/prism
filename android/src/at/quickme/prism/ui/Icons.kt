@@ -220,13 +220,6 @@ object PrismIcons {
         fill(0.85f) { roundRect(9.2f, 11f, 14.8f, 18.8f, 0.8f) }
     }
 
-    /** A profile used inside another profile: stacked layers. */
-    val Layers = icon("Layers") {
-        stroke { moveTo(12f, 3.5f); lineTo(21f, 8f); lineTo(12f, 12.5f); lineTo(3f, 8f); close() }
-        stroke { moveTo(3f, 12f); lineTo(12f, 16.5f); lineTo(21f, 12f) }
-        stroke { moveTo(3f, 16f); lineTo(12f, 20.5f); lineTo(21f, 16f) }
-    }
-
     /** Read aloud: Gemini's speaker (volume_up), a speaker with two waves. */
     val Speaker = icon("Speaker") {
         stroke { moveTo(4f, 9.5f); lineTo(7.5f, 9.5f); lineTo(12f, 5.5f); lineTo(12f, 18.5f); lineTo(7.5f, 14.5f); lineTo(4f, 14.5f); close() }

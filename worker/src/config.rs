@@ -188,9 +188,10 @@ pub struct Config {
     pub telemetry_url: String,
     #[serde(default)]
     pub telemetry_user: String,
-    /// ClickHouse's HTTP interface, where the workers write their placement
-    /// decisions (`observability.placement_decisions`, `placement_log.rs`),
-    /// with the telemetry credential. Empty turns the log off.
+    /// ClickHouse's HTTP (SQL) interface the assistant's telemetry route
+    /// writes to when `telemetry_url` is a remote-write URL
+    /// (`assistant_routes.rs`), with the telemetry credential. The name is
+    /// historical: it once also took the placement decision log.
     #[serde(default)]
     pub placement_log_url: String,
     /// ClickHouse's HTTP interface, where run records go
@@ -198,11 +199,6 @@ pub struct Config {
     /// telemetry credential. Empty turns them off.
     #[serde(default)]
     pub run_records_url: String,
-    /// ClickHouse's HTTP interface, where placement reads every gateway
-    /// account's usage (`ai_usage.account_limits`, `usage.rs`) as
-    /// `metrics_user`. Empty: placement ranks with the hosts' own readings.
-    #[serde(default)]
-    pub usage_url: String,
     #[serde(default)]
     pub text_generation: TextGenerationConfig,
     #[serde(default)]

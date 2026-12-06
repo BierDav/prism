@@ -1,10 +1,8 @@
 // The labels of the recent-chats strip (RecentChats.kt): one icon and one
 // word per conversation, which the text generation model picks once the
 // owner said what the chat is about (ChatLabels.kt says how it is asked).
-// The model is the one of the text generation profile (Phone › Profiles ›
-// Actions, placement's textGeneration) as placement ranks it now, and the
-// assistant's own when there is none or it fails (rate limited, down);
-// asked through the assistant's gateway with its key.
+// The model is the assistant's own (assistant_model), asked through the
+// assistant's gateway with its key.
 //
 // The labels are kept on this phone, by conversation ID (preferences
 // "chat_labels"); a chat that has none yet (started on another device, or
@@ -15,7 +13,6 @@ package at.quickme.prism.assistant
 import android.content.Context
 import android.util.Log
 import androidx.compose.runtime.mutableStateMapOf
-import at.quickme.prism.PrismApi
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.core.ChatLabel
 import at.quickme.prism.assistant.core.ChatLabels
@@ -46,8 +43,6 @@ object ChatLabeler {
     private const val KEEP = 300
     /** How long the label's own request may take. */
     private const val ASK_MS = 20_000L
-    /** How long it waits for placement before it takes the assistant's model. */
-    private const val PLACEMENT_MS = 2_000L
 
     /** Every label on this phone, by conversation ID; the strip reads it (Compose state). */
     private val labels = mutableStateMapOf<String, ChatLabel>()
@@ -85,7 +80,7 @@ object ChatLabeler {
         asking.add(id)
         val others = recent(System.currentTimeMillis()).filter { it.first != id }.map { it.second }
         scope.launch {
-            // The text generation model, else the assistant's (one rate limited or down is passed over).
+            // The assistant's model (a list, so another can be tried when one is rate limited or down).
             var label: ChatLabel? = null
             for (model in models(app)) {
                 label = try {
@@ -171,19 +166,8 @@ object ChatLabeler {
         return ChatLabels.parse(answer, all.toHashSet())
     }
 
-    /** The text generation profile's model now, then the assistant's. */
-    private suspend fun models(c: Context): List<String> {
-        val placement = try {
-            withTimeoutOrNull(PLACEMENT_MS) { PrismApi.call(c) { placement() } }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            null
-        }
-        val profile = placement?.effectiveTextGenerationProfile
-        val text = placement?.let { p -> profile?.let { AssistantModel.pick(p, it) } }
-        return listOfNotNull(text, AssistantModel.forTurn(c)).distinct()
-    }
+    /** The assistant's model (T3's text-generation profile places T3's own text only). */
+    private fun models(c: Context): List<String> = listOfNotNull(AssistantModel.forTurn(c))
 
     /** Every Material Symbols (Rounded) name (assets/material_symbols.txt, as the font has them). */
     suspend fun iconNames(c: Context): List<String> = names ?: withContext(Dispatchers.IO) {

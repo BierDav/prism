@@ -19,7 +19,7 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # these at once (test group), so the others and the idle-mesh tests keep
 # their share.
 [[profile.ci.overrides]]
-filter = "binary_id(rocky-prism-ffi::api) | binary_id(rocky-prism::enroll) | binary_id(rocky-prism::dial_only) | binary_id(rocky-prism-ffi::provisioned) | binary_id(rocky-prism-ffi::direct) | binary_id(rocky-prism::placement) | binary_id(rocky-prism::app_host_sync)"
+filter = "binary_id(rocky-prism-ffi::api) | binary_id(rocky-prism::enroll) | binary_id(rocky-prism::dial_only) | binary_id(rocky-prism-ffi::provisioned) | binary_id(rocky-prism-ffi::direct) | binary_id(rocky-prism::app_host_sync)"
 priority = 50
 test-group = "replica-sync"
 

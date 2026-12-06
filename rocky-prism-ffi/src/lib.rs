@@ -10,19 +10,15 @@
 //! coroutine aborts the task.
 //!
 //! Structured values cross as JSON in the HTTP API's shapes
-//! (`docs/prism-api.md`): the placement view is `GET /v1/placement`'s body,
-//! and each edit takes the body its `PUT` takes. `shared/` already models
-//! those (`Api.kt`), so the apps decode them with the serializers they use
-//! for the server, and keep one model while both paths exist.
+//! (`docs/prism-api.md`). `shared/` already models those (`Api.kt`), so the
+//! apps decode them with the serializers they use for the server, and keep
+//! one model while both paths exist.
 
 use rocky_prism::automations::AutomationRow;
 use rocky_prism::micro_apps::{MicroAppKind, MicroAppSpaceState, RegisteredMicroApp};
 use rocky_prism::space_threads::SpaceThreadView;
 use rocky_prism::spaces::SpaceRow;
-use rocky_prism::{
-    PlacementPolicy, PrismClient, PrismError, PutPlacementProfileRequest,
-    SetPlacementActionsRequest,
-};
+use rocky_prism::{PrismClient, PrismError};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
@@ -52,7 +48,7 @@ static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 #[uniffi(flat_error)]
 pub enum ReplicaError {
-    /// The input was refused (an invalid profile id, a policy out of range).
+    /// The input was refused.
     #[error("{0}")]
     InvalidInput(String),
     #[error("{0}")]
@@ -473,67 +469,6 @@ impl Replica {
             closed
         })
         .await
-    }
-
-    /// The placement view, as `GET /v1/placement`'s JSON body.
-    /// `cluster_machine` is the T3 host whose models count as the cluster's.
-    pub async fn placement(&self, cluster_machine: String) -> Result<String, ReplicaError> {
-        let client = self.client().await?;
-        on_runtime(async move {
-            let view = client.placement_view(cluster_machine, now_unix()).await?;
-            Ok(serde_json::to_string(&view)?)
-        })
-        .await
-    }
-
-    /// Creates or replaces profile `id`; `request` is `PUT
-    /// /v1/placement/profiles/<id>`'s JSON body (`label`, `entries`).
-    pub async fn put_placement_profile(
-        &self,
-        id: String,
-        request: String,
-    ) -> Result<(), ReplicaError> {
-        let request: PutPlacementProfileRequest = serde_json::from_str(&request)?;
-        let client = self.client().await?;
-        on_runtime(async move {
-            retrying(|| client.put_placement_profile(id.clone(), request.clone(), now_unix())).await
-        })
-        .await
-    }
-
-    pub async fn delete_placement_profile(&self, id: String) -> Result<(), ReplicaError> {
-        let client = self.client().await?;
-        on_runtime(async move { retrying(|| client.delete_placement_profile(id.clone())).await })
-            .await
-    }
-
-    /// Orders the profiles as `ids` lists them.
-    pub async fn order_placement_profiles(&self, ids: Vec<String>) -> Result<(), ReplicaError> {
-        let client = self.client().await?;
-        on_runtime(async move { retrying(|| client.order_placement_profiles(ids.clone())).await })
-            .await
-    }
-
-    pub async fn set_alert_fix_profile(&self, profile: String) -> Result<(), ReplicaError> {
-        let client = self.client().await?;
-        on_runtime(async move { retrying(|| client.set_alert_fix_profile(profile.clone())).await })
-            .await
-    }
-
-    /// `request` is `PUT /v1/placement/actions`'s JSON body.
-    pub async fn set_placement_actions(&self, request: String) -> Result<(), ReplicaError> {
-        let request: SetPlacementActionsRequest = serde_json::from_str(&request)?;
-        let client = self.client().await?;
-        on_runtime(async move { retrying(|| client.set_placement_actions(request.clone())).await })
-            .await
-    }
-
-    /// `policy` is `PUT /v1/placement/policy`'s JSON body.
-    pub async fn set_placement_policy(&self, policy: String) -> Result<(), ReplicaError> {
-        let policy: PlacementPolicy = serde_json::from_str(&policy)?;
-        let client = self.client().await?;
-        on_runtime(async move { retrying(|| client.set_placement_policy(policy.clone())).await })
-            .await
     }
 
     /// Lists all automations with their parsed micro-app card metadata, as JSON.
