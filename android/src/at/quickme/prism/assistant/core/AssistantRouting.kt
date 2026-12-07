@@ -16,12 +16,6 @@ sealed interface LocalRouteResult {
 sealed class LocalActionResult {
     data class Done(val text: String, val disambiguation: Boolean = false) : LocalActionResult()
 
-    /**
-     * The owner explicitly declined consent (e.g., Google Home permission screen).
-     * Terminal for this request: surfaced cleanly to the owner without falling back to Quick.
-     */
-    data class Denied(val text: String) : LocalActionResult()
-
     data class Fallback(val reason: String, val error: Boolean = false) : LocalActionResult()
 }
 
@@ -56,8 +50,6 @@ object LocalExecution {
                             execute(cap) { call = it }
                         } catch (e: CancellationException) {
                             throw e
-                        } catch (e: HomeConsentDeniedException) {
-                            LocalActionResult.Denied(e.message ?: HomeConsent.DENIED_MESSAGE)
                         } catch (e: Exception) {
                             onError(cap, e)
                             LocalActionResult.Fallback("error:${e.javaClass.simpleName}", error = true)
@@ -79,7 +71,6 @@ object LocalExecution {
         val terminal = executions.mapNotNull { execution ->
             when (val r = execution.result) {
                 is LocalActionResult.Done -> Triple(execution.capability, r.text, r.disambiguation)
-                is LocalActionResult.Denied -> Triple(execution.capability, r.text, false)
                 is LocalActionResult.Fallback -> null
             }
         }

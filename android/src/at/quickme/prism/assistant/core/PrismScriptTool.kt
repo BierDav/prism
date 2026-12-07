@@ -65,7 +65,6 @@ object PrismSdkAliases {
         // Smart home
         "home.devices" to Tools.HOME_DEVICES,
         "home.control" to Tools.HOME_CONTROL,
-        "home.command" to Tools.HOME_COMMAND,
         // T3
         "t3.start" to Tools.START_T3,
         "t3.list" to Tools.LIST_T3,

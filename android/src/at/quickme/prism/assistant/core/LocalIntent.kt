@@ -155,10 +155,10 @@ object JevProtocol {
         add(JevQuestion.Choice("home_action", "What smart home action?", linkedMapOf(
             "on" to "Turn on", "off" to "Turn off", "dim" to "Make dimmer", "brighten" to "Make brighter", "other" to "Anything else",
         )))
+        // Google Home through the gateway changes only lights, plugs and switches; anything else goes to the Quick tier.
         add(JevQuestion.Choice("home_kind", "What kind of smart home device?", linkedMapOf(
             "light" to "A light or lamp", "plug" to "A smart plug or socket", "switch" to "A wall switch",
-            "thermostat" to "Heating or a thermostat", "speaker" to "A speaker", "tv" to "A TV",
-            "blinds" to "Blinds or shutters", "all" to "Every kind of device",
+            "other" to "Something else (heating, a thermostat, a speaker, a TV, blinds, a lock)", "all" to "Every kind of device",
         )))
         add(JevQuestion.Bool("home_whole_home", "Does this apply to the whole home or all rooms?"))
         if (candidates.isNotEmpty()) {

@@ -122,8 +122,8 @@ internal sealed interface HomeAuthorization<out W : HomeWrite> {
  * Who has a tool act: the model in a turn, with the owner's tap on a surface
  * that started the turn if one did ([turn]), or the owner by hand on a card
  * ([BY_HAND]). During a call the model's call_phone and media_control's play,
- * next and previous need that tap (CallGuard); smart-home writes (home_control
- * and home_command) always require a trusted owner tap (HomeGuard). One tap
+ * next and previous need that tap (CallGuard); smart-home writes (home_control)
+ * always require a trusted owner tap (HomeGuard). One tap
  * confirms one action.
  */
 internal class TurnGuard private constructor(private var tap: OwnerTap?, private val byHand: Boolean) {

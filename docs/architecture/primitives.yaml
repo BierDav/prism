@@ -21,7 +21,7 @@ primitives:
   - id: android-app
     group: clients
     name: Android app
-    summary: Native Android client (Rocky replica, voice, approvals, questions, notifications; the owner's accounts, Matrix included, through the MCP gateway).
+    summary: Native Android client (Rocky replica, voice, approvals, questions, notifications; the owner's accounts, Matrix and Google Home included, through the MCP gateway).
     code:
       - android/
     docs:

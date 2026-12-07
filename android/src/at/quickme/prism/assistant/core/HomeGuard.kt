@@ -1,18 +1,18 @@
-// Owner authorization gate for smart-home writes (home_control, home_command):
-// Quick turns can read untrusted emails, web pages, and screenshots, so a model
-// must not trigger smart-home state changes or arbitrary "Ok Google" commands
-// without an explicit owner tap on a tool-generated trusted confirmation card.
-// home_devices stays read-only.
+// Owner authorization gate for smart-home writes (home_control): Quick turns
+// can read untrusted emails, web pages, and screenshots, so a model must not
+// trigger smart-home state changes without an explicit owner tap on a
+// tool-generated trusted confirmation card. home_devices stays read-only.
+// Locks are never changed (GatewayHome.target refuses them, and the gateway's
+// ghome only changes lights, outlets and switches).
 //
 // Like CallGuard, authorization comes only from the session's recorded OwnerTap
 // (never conversation text), and additionally requires `tap.trusted == true` so
 // a model-composed show_ui surface can never spoof a confirmation button's label.
 // One tap confirms one exact canonicalized write. No Android here (tested on a
-// plain JVM: android/test/HomeSecurityAndConsentTest.kt).
+// plain JVM: android/test/HomeSecurityTest.kt).
 
 package at.quickme.prism.assistant.core
 
-import java.util.Locale
 import java.util.UUID
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -37,14 +37,13 @@ sealed interface HomeWrite {
         val color: SmartHome.Rgb? = null,
         val colorLabel: String? = null,
         val kelvin: Int? = null,
-        val temperature: Double? = null,
-        val mode: String? = null,
-        val volume: Int? = null,
-        val mute: Boolean? = null,
     ) : HomeWrite {
         override val tool: String get() = Tools.HOME_CONTROL
         override val sdkName: String get() = "home.control"
         override val title: String get() = "Confirm Google Home change"
+
+        /** The change for the gateway's ghome. */
+        val change: GatewayHome.Change get() = GatewayHome.Change(on = on, brightness = brightness, kelvin = kelvin, color = color)
 
         override fun describe(): String {
             val where = if (kind != null) "$target ($kind)" else target
@@ -53,10 +52,6 @@ sealed interface HomeWrite {
             brightness?.let { parts.add("brightness $it%") }
             color?.let { parts.add("color ${colorLabel ?: it.hex}") }
             kelvin?.let { parts.add("color temperature $it K") }
-            temperature?.let { parts.add("temperature ${SmartHome.degrees(it)}") }
-            mode?.let { parts.add("mode ${it.replace('_', ' ')}") }
-            volume?.let { parts.add("volume $it%") }
-            mute?.let { parts.add(if (it) "mute" else "unmute") }
             return "$where: ${parts.joinToString(", ")}"
         }
 
@@ -68,49 +63,9 @@ sealed interface HomeWrite {
             brightness?.let { put("brightness", it.toString()) }
             color?.let { put("color", it.hex) }
             kelvin?.let { put("color_temperature", it.toString()) }
-            temperature?.let { put("temperature", SmartHome.centi(it).toString()) }
-            mode?.let { put("mode", it) }
-            volume?.let { put("volume", it.toString()) }
-            mute?.let { put("mute", it.toString()) }
         }
 
-        override fun actionContext(): JsonObject = JsonObject(buildMap {
-            put("tool", JsonPrimitive(Tools.HOME_CONTROL))
-            put("target", JsonPrimitive(target))
-            kind?.let { put("kind", JsonPrimitive(it)) }
-            on?.let { put("on", JsonPrimitive(it.toString())) }
-            brightness?.let { put("brightness", JsonPrimitive(it.toString())) }
-            color?.let { put("color", JsonPrimitive(it.hex)) }
-            kelvin?.let { put("color_temperature", JsonPrimitive(it.toString())) }
-            temperature?.let { put("temperature", JsonPrimitive(formatTemperature(it))) }
-            mode?.let { put("mode", JsonPrimitive(it)) }
-            volume?.let { put("volume", JsonPrimitive(it.toString())) }
-            mute?.let { put("mute", JsonPrimitive(it.toString())) }
-        })
-    }
-
-    data class Command(
-        val command: String,
-        val speaker: String? = null,
-    ) : HomeWrite {
-        override val tool: String get() = Tools.HOME_COMMAND
-        override val sdkName: String get() = "home.command"
-        override val title: String get() = "Confirm Google Home command"
-
-        override fun describe(): String =
-            if (speaker != null) "Run \"$command\" on $speaker" else "Run \"$command\" on Google Home"
-
-        override fun canonical(): Map<String, String> = buildMap {
-            put("tool", Tools.HOME_COMMAND)
-            put("command", command)
-            speaker?.let { put("speaker", it) }
-        }
-
-        override fun actionContext(): JsonObject = JsonObject(buildMap {
-            put("tool", JsonPrimitive(Tools.HOME_COMMAND))
-            put("command", JsonPrimitive(command))
-            speaker?.let { put("speaker", JsonPrimitive(it)) }
-        })
+        override fun actionContext(): JsonObject = JsonObject(canonical().mapValues { JsonPrimitive(it.value) })
     }
 }
 
@@ -121,11 +76,7 @@ object HomeGuard {
     /** The event a trusted home confirmation card's Cancel button sends. */
     const val CANCEL = "cancel_home_action"
 
-    private val CONTROL_KEYS = setOf(
-        "tool", "target", "kind", "on", "brightness", "color",
-        "color_temperature", "temperature", "mode", "volume", "mute",
-    )
-    private val COMMAND_KEYS = setOf("tool", "command", "speaker")
+    private val CONTROL_KEYS = setOf("tool", "target", "kind", "on", "brightness", "color", "color_temperature")
 
     sealed interface Verdict {
         /** Read-only or unguarded tool: go ahead. */
@@ -144,7 +95,6 @@ object HomeGuard {
     /** Parses and validates [args] for a guarded smart-home write tool. */
     fun parse(tool: String, args: Args): HomeWrite = when (tool) {
         Tools.HOME_CONTROL -> parseControl(args)
-        Tools.HOME_COMMAND -> parseCommand(args)
         else -> throw ToolArgumentException("not a guarded home write tool: $tool")
     }
 
@@ -164,23 +114,8 @@ object HomeGuard {
         val color = rawColor?.let {
             SmartHome.color(it) ?: throw ToolArgumentException("\"$it\" isn't a color I know; give a common name or #rrggbb")
         }
-        val kelvin = args.optInt("color_temperature")?.also {
-            if (it !in 1500..10000) throw ToolArgumentException("color_temperature is in kelvin, 1500 to 10000")
-        }
-        val temperature = args.optDouble("temperature")?.also {
-            if (it !in 4.0..35.0) throw ToolArgumentException("temperature is in °C, 4 to 35")
-        }?.let { SmartHome.celsius(SmartHome.centi(it)) }
-        val mode = args.optChoice("mode", SmartHome.MODES)
-        val volume = args.optInt("volume")?.also {
-            if (it !in 0..100) throw ToolArgumentException("volume is 0 to 100")
-        }
-        val mute = args.optBoolean("mute")
-        if (on == null && brightness == null && color == null && kelvin == null &&
-            temperature == null && mode == null && volume == null && mute == null
-        ) {
-            throw ToolArgumentException("give a change: on, brightness, color, color_temperature, temperature, mode, volume or mute")
-        }
-        return HomeWrite.Control(
+        val kelvin = args.optInt("color_temperature")
+        val write = HomeWrite.Control(
             target = target,
             kind = kind,
             on = on,
@@ -188,17 +123,9 @@ object HomeGuard {
             color = color,
             colorLabel = rawColor,
             kelvin = kelvin,
-            temperature = temperature,
-            mode = mode,
-            volume = volume,
-            mute = mute,
         )
-    }
-
-    fun parseCommand(args: Args): HomeWrite.Command {
-        val command = args.string("command").trim()
-        val speaker = args.optString("speaker")?.trim()?.takeIf { it.isNotBlank() }
-        return HomeWrite.Command(command = command, speaker = speaker)
+        write.change.check()
+        return write
     }
 
     /**
@@ -211,7 +138,7 @@ object HomeGuard {
         tap: OwnerTap?,
         newSurfaceId: () -> String = ::defaultSurfaceId,
     ): Verdict {
-        if (tool != Tools.HOME_CONTROL && tool != Tools.HOME_COMMAND) return Verdict.Free
+        if (tool != Tools.HOME_CONTROL) return Verdict.Free
         return check(parse(tool, args), tap, newSurfaceId)
     }
 
@@ -233,18 +160,14 @@ object HomeGuard {
     /**
      * Returns the exact [HomeWrite] authorized by [tap] only when [tap] came from
      * a trusted tool surface, carries [CONFIRM], names the same tool, contains
-     * only expected keys, and matches [write] with exact trimmed target/command/speaker
-     * and identical canonical parameters; otherwise returns null.
+     * only expected keys, and matches [write] with exact trimmed target and
+     * identical canonical parameters; otherwise returns null.
      */
     fun authorized(tap: OwnerTap, write: HomeWrite): HomeWrite? {
         if (!tap.trusted || tap.name != CONFIRM) return null
         val tapTool = tap.context["tool"] ?: return null
         if (tapTool != write.tool) return null
-        val allowed = when (write) {
-            is HomeWrite.Control -> CONTROL_KEYS
-            is HomeWrite.Command -> COMMAND_KEYS
-        }
-        if (!tap.context.keys.all { it in allowed }) return null
+        if (!tap.context.keys.all { it in CONTROL_KEYS }) return null
         val tapArgs = Args(JsonObject((tap.context - "tool").mapValues { JsonPrimitive(it.value) }))
         val parsedTap = runCatching { parse(tapTool, tapArgs) }.getOrNull() ?: return null
         return parsedTap.takeIf { it.canonical() == write.canonical() }
@@ -253,7 +176,7 @@ object HomeGuard {
     /**
      * True only when [tap] came from a trusted tool surface, carries [CONFIRM],
      * names the same tool, contains only expected keys, and matches [write]
-     * without lossy folding on executed target/command/speaker strings.
+     * without lossy folding on the executed target.
      */
     fun confirms(tap: OwnerTap, write: HomeWrite): Boolean = authorized(tap, write) != null
 
@@ -338,15 +261,4 @@ object HomeGuard {
     private fun defaultSurfaceId(): String = Transcript.TOOL_SURFACE + "home-confirm-" + UUID.randomUUID()
 
     private fun obj(vararg pairs: Pair<String, JsonElement>): JsonObject = JsonObject(pairs.toMap())
-}
-
-private fun formatTemperature(celsius: Double): String {
-    val centi = SmartHome.centi(celsius)
-    val whole = centi / 100
-    val frac = kotlin.math.abs(centi % 100)
-    return when {
-        frac == 0 -> whole.toString()
-        frac % 10 == 0 -> "$whole.${frac / 10}"
-        else -> String.format(Locale.ROOT, "%.2f", centi / 100.0)
-    }
 }

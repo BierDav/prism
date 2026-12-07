@@ -32,7 +32,7 @@ object Toggles {
                 *listOfNotNull(card.title.takeIf { it != "Media" }?.let { "app" to JsonPrimitive(it) }).toTypedArray(),
             )
             "volume" -> stream(card)?.let { Tools.VOLUME to args("stream" to JsonPrimitive(it), "change" to JsonPrimitive(if (on) "unmute" else "mute")) }
-            // A Google Home device (HomeTools' home_control), by its ID when the card has it.
+            // A Google Home device (HomeTools' home_control, the gateway's ghome_device_set), by its ID when the card has it.
             "home" -> Tools.HOME_CONTROL to args("target" to JsonPrimitive(card.ref.ifEmpty { card.title }), "on" to JsonPrimitive(on))
             else -> null
         }
