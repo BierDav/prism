@@ -154,7 +154,7 @@ class AssistantSession(
         },
         save = ::save,
         storeNow = { store(now = true) },
-        localRoute = { text, source, hasAssistant -> LocalRouter(app, from = { context }).tryHandle(text, source, hasAssistant) },
+        localRoute = { text, source, hasAssistant -> LocalRouter(app).tryHandle(text, source, hasAssistant) },
         newHandoff = ::newHandoff,
         startThread = ::startThread,
         sendToThread = ::sendToThread,
@@ -208,7 +208,7 @@ class AssistantSession(
         val m = matrix.also { matrixClient = it }
         val guard = TurnGuard.turn(turn.tap)
         val phone = phoneTools(context, turnCapture, guard)
-        val home = homeTools(app, guard) { context }
+        val home = homeTools(app, guard)
         val chat = matrixTools(m)
         val tools = if (turn.background) {
             val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + t3Tools(app) + webTools(app) +
@@ -221,8 +221,8 @@ class AssistantSession(
                 // The smart home is the quick tier's too: a request the local
                 // router hands over ("no_smarthome_devices", a target it can't
                 // place) would otherwise get "I can't control devices".
-                // home.devices stays read-only; home.control and home.command
-                // require explicit owner tap confirmation via HomeGuard.
+                // home.devices stays read-only; home.control requires
+                // explicit owner tap confirmation via HomeGuard.
                 home + webTools(app)
             listOfNotNull(
                 prismRunTool(delegates),
@@ -520,7 +520,7 @@ class AssistantSession(
         if (card.on == on) return null
         val (name, args) = Toggles.call(card, on) ?: return "This switch can't be changed from here."
         // The owner's own hand: nothing to confirm.
-        val tool = (phoneTools(context, capture, TurnGuard.BY_HAND) + homeTools(app, TurnGuard.BY_HAND) { context }).firstOrNull { it.name == name } ?: return "This switch can't be changed from here."
+        val tool = (phoneTools(context, capture, TurnGuard.BY_HAND) + homeTools(app, TurnGuard.BY_HAND)).firstOrNull { it.name == name } ?: return "This switch can't be changed from here."
         val mine = conversationId
         return try {
             val output = tool.run(Args(args))

@@ -419,10 +419,5 @@ jobs:
           cp "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
             "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a/librocky_prism_ffi.so"
 
-      # Google's Home APIs SDK, which android/ needs, into the local Maven
-      # repository (build.py does this for a build).
-      - name: Home APIs SDK
-        run: python3 -I android/home_sdk.py
-
       - name: Test
         run: ./kotlin test

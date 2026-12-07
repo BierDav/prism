@@ -11,6 +11,7 @@ Prism had its own integrations with the owner's accounts:
 - **Mail:** IMAP, SMTP and JMAP accounts, used by the phone's mail tools, the SDK's `mail.search` and new-mail waits and subscriptions.
 - **Google Contacts:** read and written through the People API, by the worker (`prism contacts`) and by the phone.
 - **FH OÖ Moodle:** connected through the mobile app's sign-in, with its own assistant tools.
+- **Google Home:** the phone used Google's Home APIs for Android SDK (not on a Maven server; `android/home_sdk.py` put it into the local Maven repository for every build) with the Google account signed in on the phone, after the owner let Prism in on Google's consent screen, which needed an OAuth client in a Google Cloud project. It never worked reliably.
 - **Matrix:** the phone signed in through MAS (OAuth with PKCE in a Custom Tab), kept its own session and device, and used the Matrix Rust SDK for end-to-end encrypted rooms (device verification, key backup recovery). The assistant's Matrix tools, the lookup of a contact's chats, the fast local router's replies and the SDK's `prism.messages.send` all sent through that session.
 
 Each needed its own sign-in, token handling, settings and UI, and each was written again for every client.
@@ -21,10 +22,11 @@ The owner's CLIProxyAPI gateway (https://ai.quickme.at) now serves an MCP gatewa
 - mailbox-mcp for the other mail accounts.
 - Matrix.
 - Moodle.
+- Google Home (the `googlehome` upstream: ghome, github.com/piekstra/google-home-cli, over the Google Home app's own API).
 
 ## Decision
 
-Prism no longer owns these integrations. QuickMe, mail, Google Contacts' People API code and Moodle are removed from the worker, the FFI, the CLI, the SDK and the apps. So are the phone's Matrix sign-in, its session and the Matrix Rust SDK (with Custom Tabs, which only that sign-in used).
+Prism no longer owns these integrations. QuickMe, mail, Google Contacts' People API code and Moodle are removed from the worker, the FFI, the CLI, the SDK and the apps. So are the phone's Matrix sign-in, its session and the Matrix Rust SDK (with Custom Tabs, which only that sign-in used), and the Home APIs SDK with its consent screen, its build step and the local Maven repository it needed.
 
 The phone's assistant reaches the owner's accounts through the gateway:
 
@@ -40,12 +42,19 @@ The phone's assistant reaches the owner's accounts through the gateway:
 
   The gateway's device decrypts end-to-end encrypted rooms when it is cross-signed (`matrix__verify_status`); keys and verification are managed there, not on the phone.
 
+- **Google Home:** the assistant's home tools go through the gateway's `googlehome` server (ghome's `ghome mcp`, tools `googlehome__*`; `assistant/core/GatewayHome.kt`, `HomeClient`):
+  - `home_devices` lists the devices room by room with `ghome_devices` and reads a device's or a room's state with `ghome_device_state`;
+  - `home_control` switches one device or sets a light's brightness, color or color temperature with `ghome_device_set`, and a room's lights with `ghome_room_lights`; "all lights" or the whole home is `ghome_room_lights` for each room that has lights. It still needs the owner's tap on a trusted confirmation card (HomeGuard), and a device card's switch sets that device;
+  - the fast local router switches and dims through the same client.
+
+  ghome changes only lights, outlets and switches, so the thermostat, speaker volume and mute, scenes and "Ok Google" commands (`home_command`, routines) are gone, and locks are never changed. Without googlehome tools on the gateway the assistant says that Google Home isn't connected there; nothing falls back to the phone.
+
 ## Consequences
 
 - One place connects an account, and every MCP client gets it: T3 agents, the phone and others.
 - New-mail waits and subscriptions are gone until the gateway offers new-mail events. That contract is being designed on the CLIProxy side; Prism adds the triggers back against it.
 - The gateway's Google server must fill in the owner's address (`user_google_email`) itself. The phone doesn't know it.
-- Prism depends on the gateway's tool names (`<upstream>__<tool>`). Contacts match by suffix (`__list_contacts`), Matrix by `matrix__<tool>`, and both rely on the JSON or text their tools answer with. Everything else goes through the model, which searches the tools before each use.
+- Prism depends on the gateway's tool names (`<upstream>__<tool>`). Contacts match by suffix (`__list_contacts`), Matrix by `matrix__<tool>`, Google Home by `googlehome__<tool>`, and all rely on the JSON or text their tools answer with. Everything else goes through the model, which searches the tools before each use.
 - Matrix's send takes no transaction ID, so at most one send of an approved SDK message rests on the phone's own sent record (as it already did for encrypted rooms). A room list that comes back empty is treated as the gateway still syncing, never as "no such recipient".
 - The gateway's Matrix server renders a text it sends as Markdown (`formatted_body`); the plain `body` stays as written.
 - Supersedes the `mail.*` and `moodle.*` names of ADR 0003's `prism_run` surface; `integrations.tools` and `integrations.call` replace them.

@@ -310,27 +310,7 @@ wakes Messages when the bridge says the phone doesn't answer and asks the
 owner to pair again when it was unpaired (`Gmessages.kt`,
 `docs/gmessages-bridge.md`).
 
-**Google Home.** The assistant lists and controls the owner's Google Home
-devices (home_devices, home_control: lights, plugs, speakers, TVs, the
-thermostat, scenes) and runs their Google Home routines as "Ok Google"
-commands on a Google speaker (home_command), through Google's Home APIs for
-Android with the Google account signed in on the phone
-(`assistant/GoogleHome.kt`, `assistant/HomeTools.kt`). The first call opens
-Google's own screen, where the owner picks the account and the home once
-(`HomeConsentActivity.kt`). Google shows it only to an app with an OAuth
-client, which the owner sets up once in a Google Cloud project:
-
-1. OAuth consent screen: External, publishing status Testing, the owner's
-   Google account added as a test user (no scopes needed).
-2. Credentials › Create OAuth client ID › Android: package `at.quickme.prism`
-   and the release key's SHA-1,
-   `A9:C7:28:5A:9A:82:5A:A0:C0:1F:45:34:92:9D:94:B8:A0:98:E2:AF` (the tool
-   says it too when Google refuses).
-
-No client ID goes into the app: Google finds the client by the package and
-the certificate. The SDK isn't on a Maven server; `android/home_sdk.py`
-(which `build.py` runs; run it once before a `./kotlin build` or `test` of
-your own) puts it into the local Maven repository, checked by its SHA-256.
+**Google Home.** The assistant lists the owner's Google Home devices and switches their lights, plugs and switches (home_devices, home_control) through the CLIProxy MCP gateway's `googlehome` server, so Google Home is connected there, not on the phone (ADR 0004, `assistant/core/GatewayHome.kt`).
 
 The calls, their objects and the push stream are `shared/`'s
 (`PrismReplica.client`, `PrismClient`, `Api.kt`, `RelayStream`), as on the
