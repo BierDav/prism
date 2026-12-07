@@ -2,7 +2,8 @@
 // decision proxy (selfhosted-platform manifests/decisions), which forwards to
 // TypeSafe Jev. The proxy holds the TypeSafe key, logs each call and admits
 // only the owner's NetBird devices.
-// - Call 1 (router): the raw utterance and one choice question; for `multi`,
+// - Call 1 (router): the utterance (after the exchange just before it, when
+//   there was one: JevProtocol.state) and one choice question; for `multi`,
 //   a second call with the six capability yes/no questions.
 // - Call 2 (branch-specific, only when needed): smart home or device setting details.
 
@@ -29,17 +30,19 @@ internal class JevClient(
     constructor(c: Context) : this()
 
     /**
-     * Call 1 (router): sends only the raw utterance as `state` with the
-     * `route` choice question; a `multi` answer asks the capability
-     * questions too. [record] gets the router call only.
+     * Call 1 (router): sends the utterance as `state`, after [earlier] (the
+     * exchange just before it, or ""), with the `route` choice question; a
+     * `multi` answer asks the capability questions too. [record] gets the
+     * router call only.
      */
-    suspend fun route(utterance: String, record: (JevCall) -> Unit): RouteDecision {
+    suspend fun route(utterance: String, earlier: String = "", record: (JevCall) -> Unit): RouteDecision {
         val trimmed = utterance.trim()
         if (trimmed.isEmpty()) return RouteDecision.Fallback("empty_utterance")
+        val state = JevProtocol.state(trimmed, earlier)
         return try {
-            val response = ask(trimmed, JevProtocol.ROUTER_QUESTIONS, record)
+            val response = ask(state, JevProtocol.ROUTER_QUESTIONS, record)
             JevProtocol.route(response)
-                ?: JevProtocol.routeMulti(ask(trimmed, JevProtocol.MULTI_QUESTIONS) {})
+                ?: JevProtocol.routeMulti(ask(state, JevProtocol.MULTI_QUESTIONS) {})
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -49,17 +52,17 @@ internal class JevClient(
     }
 
     /**
-     * Call 2 (Branch-specific): asks [questions] against [utterance].
+     * Asks [questions] against [state] (JevProtocol.state).
      */
     private suspend fun ask(
-        utterance: String,
+        state: String,
         questions: List<JevQuestion>,
         record: (JevCall) -> Unit,
     ): JevResponse {
         val start = TimeSource.Monotonic.markNow()
         var response: JevResponse? = null
         try {
-            val body = JevProtocol.encodeRequest(state = utterance, questions = questions)
+            val body = JevProtocol.encodeRequest(state = state, questions = questions)
             val headers = mapOf("Accept" to "application/json")
             val raw = transport("${baseUrl.trimEnd('/')}/v1/systemone", body, headers)
             return JevProtocol.decodeResponse(raw).also { response = it }
@@ -73,12 +76,12 @@ internal class JevClient(
     }
 
     /** Call 2 for smart home: action, kind, whole-home, and optional target choice. */
-    suspend fun classifySmartHome(utterance: String, candidates: List<String>, record: (JevCall) -> Unit): JevResponse =
-        ask(utterance, JevProtocol.smartHomeQuestions(candidates), record)
+    suspend fun classifySmartHome(utterance: String, candidates: List<String>, earlier: String = "", record: (JevCall) -> Unit): JevResponse =
+        ask(JevProtocol.state(utterance, earlier), JevProtocol.smartHomeQuestions(candidates), record)
 
     /** Call 2 for device settings: setting_kind and setting_on. */
-    suspend fun classifyDeviceSetting(utterance: String, record: (JevCall) -> Unit): JevResponse =
-        ask(utterance, JevProtocol.DEVICE_SETTING_QUESTIONS, record)
+    suspend fun classifyDeviceSetting(utterance: String, earlier: String = "", record: (JevCall) -> Unit): JevResponse =
+        ask(JevProtocol.state(utterance, earlier), JevProtocol.DEVICE_SETTING_QUESTIONS, record)
 
     companion object {
         /** The decision proxy, reachable only over NetBird. */

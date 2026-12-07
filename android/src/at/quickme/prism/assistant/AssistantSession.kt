@@ -154,7 +154,9 @@ class AssistantSession(
         },
         save = ::save,
         storeNow = { store(now = true) },
-        localRoute = { text, source, hasAssistant -> LocalRouter(app).tryHandle(text, source, hasAssistant) },
+        localRoute = { text, source, hasAssistant, earlier, conversation ->
+            LocalRouter(app).tryHandle(text, source, hasAssistant, earlier, conversation)
+        },
         newHandoff = ::newHandoff,
         startThread = ::startThread,
         sendToThread = ::sendToThread,
@@ -180,6 +182,8 @@ class AssistantSession(
             }
         },
         onLocalError = { e -> Log.w(TAG, "Level 1 failed (${e.javaClass.simpleName}); the next level takes it") },
+        // A Koog turn running meanwhile ends with its own history, without this exchange.
+        onLocalAnswer = { said, answer -> history = Harness.withLocalExchange(history, said, answer) },
     )
     private val turns get() = coordinator.turns
 

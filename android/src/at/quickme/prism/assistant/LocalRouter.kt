@@ -20,20 +20,27 @@ internal class LocalRouter(
     private val executor: LocalActionExecutor = LocalActionExecutor(app, jev),
 ) {
     /**
-     * Attempts to route and execute [utterance] locally via Jev.
+     * Attempts to route and execute [utterance] locally via Jev, reading it
+     * after [earlier] (the exchange just before it in [conversation], or "").
      * Unhandled actions and execution errors fall through to the next tier.
      */
-    suspend fun tryHandle(utterance: String, source: AssistantRouteSource, koogConfigured: Boolean): LocalRouteResult {
+    suspend fun tryHandle(
+        utterance: String,
+        source: AssistantRouteSource,
+        koogConfigured: Boolean,
+        earlier: String = "",
+        conversation: String = "",
+    ): LocalRouteResult {
         val tsMs = System.currentTimeMillis()
         val start = TimeSource.Monotonic.markNow()
         val trimmed = utterance.trim()
         var call1: JevCall? = null
-        val decision = jev.route(trimmed) { call1 = it }
+        val decision = jev.route(trimmed, earlier) { call1 = it }
         val summary = LocalExecution.run<JevCall>(
             decision = decision,
             koogConfigured = koogConfigured,
             call1Failed = call1?.let { it.response == null } == true,
-            execute = { cap, record -> executor.execute(cap, trimmed, record) },
+            execute = { cap, record -> executor.execute(cap, trimmed, record, earlier, conversation) },
             onError = { cap, e -> Log.w(TAG, "Local execution failed for ${cap.id}: ${e.message}") },
         )
         AssistantRouteTelemetry.post(app, AssistantRouteRecord(

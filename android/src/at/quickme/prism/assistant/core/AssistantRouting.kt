@@ -103,6 +103,27 @@ object LocalExecution {
     }
 }
 
+/**
+ * What Level 1 reads before a message: the last exchange of the transcript
+ * ("Owner: …" and "Prism: …" lines, oldest first), so a follow-up such as
+ * "and off again" is read as the request it continues.
+ */
+object Level1Context {
+    /** The most transcript lines it takes. */
+    const val LINES = 4
+
+    /** The most characters of each. */
+    const val CHARS = 300
+
+    fun of(transcript: Transcript): String = transcript.entries.mapNotNull { entry ->
+        when (entry) {
+            is Entry.User -> "Owner: " + entry.text.trim().take(CHARS)
+            is Entry.Answer -> "Prism: " + entry.text.trim().take(CHARS)
+            else -> null
+        }
+    }.filter { it.substringAfter(": ").isNotBlank() }.takeLast(LINES).joinToString("\n")
+}
+
 internal sealed interface AssistantRoute {
     data class Thread(val entryId: String, val handoff: HandoffCard) : AssistantRoute
     data class Local(val answer: String) : AssistantRoute

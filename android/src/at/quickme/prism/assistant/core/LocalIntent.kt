@@ -175,6 +175,16 @@ object JevProtocol {
         JevQuestion.Bool("setting_on", "Should the setting be turned on?"),
     )
 
+    /**
+     * The `state` System One reads: the owner's words, after the exchange just
+     * before them ([earlier], "Owner: …" and "Prism: …" lines), so a follow-up
+     * such as "and off again" is read as what it continues. With the context,
+     * unrelated requests still route by their own words.
+     */
+    fun state(utterance: String, earlier: String = ""): String =
+        if (earlier.isBlank()) utterance
+        else "Earlier in this conversation:\n${earlier.trim()}\n\nThe owner now says: $utterance"
+
     /** A System One request: `questions` maps each id to a `noul` or a `choice` with `criteria`. */
     fun encodeRequest(state: String, questions: List<JevQuestion>, model: String = MODEL): String =
         buildJsonObject {

@@ -9,6 +9,7 @@ import at.quickme.prism.assistant.core.AttachmentSummary
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Event
 import at.quickme.prism.assistant.core.HandoffCard
+import at.quickme.prism.assistant.core.Level1Context
 import at.quickme.prism.assistant.core.LocalRouteResult
 import at.quickme.prism.assistant.core.T3AssistantPrompt
 import at.quickme.prism.assistant.core.Transcript
@@ -35,7 +36,14 @@ internal class AssistantLevelCoordinator(
     private val onActivity: () -> Unit,
     private val save: () -> Unit,
     private val storeNow: () -> Unit,
-    private val localRoute: suspend (text: String, source: AssistantRouteSource, configured: Boolean) -> LocalRouteResult,
+    /** Level 1: the message, after [earlier] (the exchange just before it, Level1Context) in [conversation]. */
+    private val localRoute: suspend (
+        text: String,
+        source: AssistantRouteSource,
+        configured: Boolean,
+        earlier: String,
+        conversation: String,
+    ) -> LocalRouteResult,
     private val newHandoff: (request: String, requestId: String, title: String, pendingPictures: Boolean) -> HandoffCard,
     private val startThread: suspend (conversation: String, entryId: String, card: HandoffCard) -> String?,
     private val sendToThread: suspend (
@@ -51,6 +59,8 @@ internal class AssistantLevelCoordinator(
     private val runKoog: suspend (turn: Turns.Turn, screen: String) -> Unit,
     private val onTurnError: (conversation: String, error: Throwable) -> Unit,
     private val onLocalError: (Throwable) -> Unit = {},
+    /** Level 1 answered [said] with [answer]: Koog's history gets the exchange too, so a turn after it knows it. */
+    private val onLocalAnswer: (said: String, answer: String) -> Unit = { _, _ -> },
 ) {
     /**
      * A turn is handing this conversation to a new T3 thread (its transfer
@@ -103,7 +113,7 @@ internal class AssistantLevelCoordinator(
         val source = m.source ?: return null
         if (m.attachments.isNotEmpty() || m.text.isBlank()) return null
         return try {
-            localRoute(m.text, source, configured())
+            localRoute(m.text, source, configured(), Level1Context.of(transcript()), conversation)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -118,6 +128,7 @@ internal class AssistantLevelCoordinator(
         if (conversation != conversationId()) return
         applyEvent(Event.Said(m.shown ?: m.text))
         applyEvent(Event.Answer(answer))
+        onLocalAnswer(m.text, answer)
         if (!turnRunning) setTranscript(transcript().settled())
         save()
         storeNow()
