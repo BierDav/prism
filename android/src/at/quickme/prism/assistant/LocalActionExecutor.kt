@@ -15,6 +15,8 @@ import android.net.Uri
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.core.GatewayHome
 import at.quickme.prism.assistant.core.HomeClient
+import at.quickme.prism.assistant.core.HomeDevices
+import at.quickme.prism.assistant.core.HomeFollowUp
 import at.quickme.prism.assistant.core.JevProtocol
 import at.quickme.prism.assistant.core.LocalActionResult
 import at.quickme.prism.assistant.core.LocalCapability
@@ -44,13 +46,24 @@ internal class LocalActionExecutor(
     private val app: Context,
     private val jev: JevClient = JevClient(app),
 ) {
-    suspend fun execute(capability: LocalCapability, utterance: String, record: (JevCall) -> Unit): LocalActionResult = when (capability) {
+    /**
+     * Runs [capability] for [utterance]. [earlier] is the exchange just before
+     * it (JevProtocol.state), [conversation] the conversation it was said in
+     * (a smart-home follow-up goes where the last change went).
+     */
+    suspend fun execute(
+        capability: LocalCapability,
+        utterance: String,
+        record: (JevCall) -> Unit,
+        earlier: String = "",
+        conversation: String = "",
+    ): LocalActionResult = when (capability) {
         LocalCapability.CALL -> executeCall(utterance)
         LocalCapability.MESSAGE -> executeMessage(utterance)
-        LocalCapability.SMARTHOME -> executeSmartHome(utterance, record)
+        LocalCapability.SMARTHOME -> executeSmartHome(utterance, earlier, conversation, record)
         LocalCapability.WEATHER -> executeWeather(utterance)
         LocalCapability.OPEN_APP -> executeOpenApp(utterance)
-        LocalCapability.DEVICE_SETTING -> executeDeviceSetting(utterance, record)
+        LocalCapability.DEVICE_SETTING -> executeDeviceSetting(utterance, earlier, record)
     }
 
     // -------------------------------------------------------------------------
@@ -90,18 +103,25 @@ internal class LocalActionExecutor(
     // Smart Home (is_smarthome > 0.7)
     // -------------------------------------------------------------------------
     // Through the gateway's googlehome tools, as home_control does (HomeTools.kt).
-    private suspend fun executeSmartHome(utterance: String, record: (JevCall) -> Unit): LocalActionResult {
+    private suspend fun executeSmartHome(utterance: String, earlier: String, conversation: String, record: (JevCall) -> Unit): LocalActionResult {
         val home = googleHome(app)
         return try {
-            smartHome(home, utterance, record)
+            smartHome(home, utterance, earlier, conversation, record)
         } catch (e: GatewayHome.NotConnected) {
             // Nothing else reaches Google Home: say so instead of handing over.
             LocalActionResult.Done(e.message ?: GatewayHome.NOT_CONNECTED)
         }
     }
 
-    private suspend fun smartHome(home: HomeClient, utterance: String, record: (JevCall) -> Unit): LocalActionResult {
-        val devices = home.devices()
+    private suspend fun smartHome(
+        home: HomeClient,
+        utterance: String,
+        earlier: String,
+        conversation: String,
+        record: (JevCall) -> Unit,
+    ): LocalActionResult {
+        // The list last read (names and rooms rarely change): reading it costs a second and a half.
+        var devices = home.devices(HomeDevices.FRESH_MS)
         if (devices.isEmpty()) return LocalActionResult.Fallback("no_smarthome_devices")
 
         val rooms = devices.map { it.room }.filter { it.isNotEmpty() }.distinct()
@@ -109,12 +129,14 @@ internal class LocalActionExecutor(
         val localWhole = SmartHome.wholeHome(utterance)
         val candidates = if (!localMatch && !localWhole) (rooms + devices.map { it.name }).distinct().take(24) else emptyList()
 
-        val details = jev.classifySmartHome(utterance, candidates, record)
+        val details = jev.classifySmartHome(utterance, candidates, earlier, record)
         val action = details.choice("home_action")?.lowercase()
         val kind = details.choice("home_kind")?.lowercase()
         if (kind == "other") return LocalActionResult.Fallback("unsupported_home_kind")
-        val wholeHome = details.boolean("home_whole_home") == true || localWhole
+        val whole = details.probability("home_whole_home") ?: 0.0
+        // A choice always names an option: only a confident one is the target.
         val jevTarget = details.choice("home_target")
+            ?.takeIf { (details.probability("home_target") ?: 0.0) >= JevProtocol.CHOICE_THRESHOLD }
 
         val change = when (action) {
             "on" -> GatewayHome.Change(on = true)
@@ -123,24 +145,36 @@ internal class LocalActionExecutor(
             "brighten" -> GatewayHome.Change(on = true, brightness = 100)
             else -> return LocalActionResult.Fallback("unsupported_home_action:$action")
         }
-        val query = when {
-            wholeHome -> "all"
-            localMatch -> utterance
-            !jevTarget.isNullOrBlank() -> jevTarget
+        // A follow-up that names nothing ("and off again") goes where this conversation's last change went.
+        val previous = HomeFollowUp.shared.recall(conversation, System.currentTimeMillis())
+        val (query, kindFor) = when {
+            localWhole -> "all" to kind
+            localMatch -> utterance to kind
+            !jevTarget.isNullOrBlank() -> jevTarget to kind
+            whole >= JevProtocol.CAPABILITY_THRESHOLD -> "all" to kind
+            previous != null -> previous.query to (kind?.takeIf { it != "all" } ?: previous.kind)
+            whole > 0.5 -> "all" to kind
             else -> return LocalActionResult.Fallback("no_matching_smarthome_targets")
         }
-        val target = try {
-            GatewayHome.target(devices, query, kind)
+        fun resolve(list: List<SmartHome.Device>): GatewayHome.Target? = try {
+            GatewayHome.target(list, query, kindFor).takeIf { t ->
+                when (t) {
+                    is GatewayHome.Target.Devices -> t.devices.isNotEmpty()
+                    is GatewayHome.Target.Rooms -> t.rooms.isNotEmpty()
+                }
+            }
         } catch (e: ToolArgumentException) {
             // Several devices of one name, or one ghome can't change: the Quick tier asks.
-            return LocalActionResult.Fallback("no_matching_smarthome_targets")
+            null
         }
-        val empty = when (target) {
-            is GatewayHome.Target.Devices -> target.devices.isEmpty()
-            is GatewayHome.Target.Rooms -> target.rooms.isEmpty()
-        }
-        if (empty) return LocalActionResult.Fallback("no_matching_smarthome_targets")
-        return LocalActionResult.Done(GatewayHome.summary(home.control(target, change)))
+        // Not in the list kept: a device added since, so read it again once.
+        val target = resolve(devices) ?: run {
+            devices = home.devices()
+            resolve(devices)
+        } ?: return LocalActionResult.Fallback("no_matching_smarthome_targets")
+        val done = home.control(target, change)
+        HomeFollowUp.shared.remember(conversation, target, kindFor, System.currentTimeMillis())
+        return LocalActionResult.Done(GatewayHome.summary(done))
     }
 
     // -------------------------------------------------------------------------
@@ -195,8 +229,8 @@ internal class LocalActionExecutor(
     // -------------------------------------------------------------------------
     // Device Setting (is_device_setting > 0.7)
     // -------------------------------------------------------------------------
-    private suspend fun executeDeviceSetting(utterance: String, record: (JevCall) -> Unit): LocalActionResult {
-        val details = jev.classifyDeviceSetting(utterance, record)
+    private suspend fun executeDeviceSetting(utterance: String, earlier: String, record: (JevCall) -> Unit): LocalActionResult {
+        val details = jev.classifyDeviceSetting(utterance, earlier, record)
         val kind = details.choice("setting_kind")?.lowercase()
             ?: return LocalActionResult.Fallback("unknown_setting_kind")
         val on = details.boolean("setting_on") ?: true

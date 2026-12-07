@@ -12,6 +12,39 @@ import kotlinx.serialization.json.jsonPrimitive
 
 class LocalIntentTest {
     @Test
+    fun aFollowUpIsReadAfterTheExchangeBeforeIt() {
+        assertEquals("Turn all the lights on.", JevProtocol.state("Turn all the lights on.", ""))
+        assertEquals("Turn all the lights on.", JevProtocol.state("Turn all the lights on.", "  \n"))
+        assertEquals(
+            "Earlier in this conversation:\nOwner: Turn all the lights on.\nPrism: Dresser on.\n\nThe owner now says: And off again.",
+            JevProtocol.state("And off again.", "Owner: Turn all the lights on.\nPrism: Dresser on.\n"),
+        )
+        val body = Json.parseToJsonElement(
+            JevProtocol.encodeRequest(JevProtocol.state("And off again.", "Owner: Lights on."), JevProtocol.ROUTER_QUESTIONS),
+        ).jsonObject
+        assertTrue("Owner: Lights on." in body["state"]!!.jsonPrimitive.content, "the context goes to System One as state")
+    }
+
+    @Test
+    fun level1ReadsTheLastExchangeOfTheTranscript() {
+        var t = at.quickme.prism.assistant.core.Transcript()
+        assertEquals("", at.quickme.prism.assistant.core.Level1Context.of(t))
+        for (e in listOf(
+            at.quickme.prism.assistant.core.Event.Said("What is the weather?"),
+            at.quickme.prism.assistant.core.Event.Answer("Sunny."),
+            at.quickme.prism.assistant.core.Event.Said("Turn all the lights on."),
+            at.quickme.prism.assistant.core.Event.Answer("Living Room: Dresser on. " + "x".repeat(400)),
+            at.quickme.prism.assistant.core.Event.Said("Thanks"),
+        )) t = t.after(e)
+        val context = at.quickme.prism.assistant.core.Level1Context.of(t)
+        val lines = context.lines()
+        assertEquals(at.quickme.prism.assistant.core.Level1Context.LINES, lines.size, context)
+        assertEquals("Prism: Sunny.", lines.first())
+        assertEquals("Owner: Thanks", lines.last())
+        assertTrue(lines[2].length <= "Prism: ".length + at.quickme.prism.assistant.core.Level1Context.CHARS, "each line is cut")
+    }
+
+    @Test
     fun deicticGateMatchesEnglishAndGermanCues() {
         assertTrue(ScreenContext.isDeictic("Summarize this page"))
         assertTrue(ScreenContext.isDeictic("What is on the screen?"))

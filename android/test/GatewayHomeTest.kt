@@ -9,6 +9,8 @@
 
 import at.quickme.prism.assistant.core.GatewayHome
 import at.quickme.prism.assistant.core.HomeClient
+import at.quickme.prism.assistant.core.HomeDevices
+import at.quickme.prism.assistant.core.HomeFollowUp
 import at.quickme.prism.assistant.core.LocalActionResult
 import at.quickme.prism.assistant.core.LocalCapability
 import at.quickme.prism.assistant.core.LocalExecution
@@ -187,6 +189,35 @@ internal fun gatewayHomeChecks() = runBlocking {
         execute = { _, _ -> LocalActionResult.Fallback("no_matching_smarthome_targets") },
     )
     check(handedOver.routeTaken == "koog", "a target the router can't place goes to the Quick tier")
+
+    // --- The device list the fast local router keeps ---
+    var clock = 1_000L
+    val reads = mutableListOf<String>()
+    val keeping = HomeClient(HomeDevices(), { clock }) { t, a -> synchronized(reads) { reads.add(t) }; pages(t, a) ?: error("unexpected $t") }
+    check(keeping.devices(HomeDevices.FRESH_MS) == home && reads.size == 2, "nothing kept yet: read (both pages)")
+    clock += HomeDevices.FRESH_MS - 1
+    check(keeping.devices(HomeDevices.FRESH_MS) == home && reads.size == 2, "a list read less than ten minutes ago: no read")
+    check(keeping.devices() == home && reads.size == 4, "asked for afresh (home_devices): read, and kept")
+    clock += HomeDevices.FRESH_MS
+    keeping.devices(HomeDevices.FRESH_MS)
+    check(reads.size == 6, "a list too old: read again")
+    val emptyKept = HomeDevices()
+    HomeClient(emptyKept, { clock }) { _, _ -> """{"items":[],"returned":0}""" }.devices()
+    check(emptyKept.get(clock, HomeDevices.FRESH_MS) == null, "an empty list isn't kept")
+
+    // --- A follow-up goes where the conversation's last change went ---
+    val followUp = HomeFollowUp()
+    followUp.remember("c1", all, null, 1_000L)
+    check(followUp.recall("c1", 2_000L)?.query == "all", "the whole home is remembered as all")
+    followUp.remember("c1", lamp, "light", 3_000L)
+    check(followUp.recall("c1", 4_000L) == HomeFollowUp.Last("Desk lamp", "light", 3_000L), "one device by its name, with the kind")
+    followUp.remember("c1", kitchen, null, 5_000L)
+    check(followUp.recall("c1", 6_000L)?.query == "Kitchen", "a room by its name")
+    check(GatewayHome.target(home, followUp.recall("c1", 6_000L)!!.query) == kitchen, "and it names the same target again")
+    check(followUp.recall("c2", 6_000L) == null, "another conversation has its own")
+    check(followUp.recall("c1", 5_000L + HomeFollowUp.KEEP_MS) == null, "half an hour later it's forgotten")
+    followUp.remember("", all, null, 1_000L)
+    check(followUp.recall("", 2_000L) == null, "a message without a conversation leaves nothing")
 
     check(failed == 0, "gateway home: all passed")
     if (failed > 0) error("$failed gateway home checks failed")

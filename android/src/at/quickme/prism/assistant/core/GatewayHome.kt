@@ -298,11 +298,68 @@ object GatewayHome {
 }
 
 /**
+ * The device list last read, shared by every [HomeClient] (one account). The
+ * fast local router takes names, rooms and kinds from it instead of asking
+ * Google each time (a read takes about 1.5 s); home_devices reads afresh and
+ * updates it.
+ */
+class HomeDevices {
+    @Volatile
+    private var kept: Pair<List<SmartHome.Device>, Long>? = null
+
+    /** The devices read less than [maxAgeMs] before [now], or null. */
+    fun get(now: Long, maxAgeMs: Long): List<SmartHome.Device>? = kept?.takeIf { now - it.second in 0 until maxAgeMs }?.first
+
+    fun put(devices: List<SmartHome.Device>, now: Long) {
+        kept = devices to now
+    }
+
+    companion object {
+        /** How long the fast local router goes by a device list. */
+        const val FRESH_MS = 10 * 60_000L
+
+        val shared = HomeDevices()
+    }
+}
+
+/**
+ * What the fast local router last changed in each conversation (a device or
+ * room by name, or "all"), so a follow-up that names nothing ("and off
+ * again") goes to the same place.
+ */
+class HomeFollowUp {
+    data class Last(val query: String, val kind: String?, val at: Long)
+
+    private val last = HashMap<String, Last>()
+
+    @Synchronized
+    fun remember(conversation: String, target: GatewayHome.Target, kind: String?, now: Long) {
+        if (conversation.isEmpty()) return
+        val query = if (target is GatewayHome.Target.Rooms && target.where == "the home") "all" else target.where
+        last[conversation] = Last(query, kind, now)
+    }
+
+    /** What [conversation] last changed, if that was less than [KEEP_MS] before [now]. */
+    @Synchronized
+    fun recall(conversation: String, now: Long): Last? = last[conversation]?.takeIf { now - it.at in 0 until KEEP_MS }
+
+    companion object {
+        const val KEEP_MS = 30 * 60_000L
+
+        val shared = HomeFollowUp()
+    }
+}
+
+/**
  * The owner's Google Home over [call], which runs one of the gateway's
  * googlehome tools by its ghome name ([GatewayHome.DEVICES], …) and returns
  * its text; it throws [GatewayHome.NotConnected] when the gateway has none.
  */
-class HomeClient(private val call: suspend (tool: String, arguments: JsonObject) -> String) {
+class HomeClient(
+    private val kept: HomeDevices = HomeDevices.shared,
+    private val now: () -> Long = System::currentTimeMillis,
+    private val call: suspend (tool: String, arguments: JsonObject) -> String,
+) {
     private suspend fun run(tool: String, arguments: JsonObject): String = try {
         call(tool, arguments)
     } catch (e: CancellationException) {
@@ -314,8 +371,9 @@ class HomeClient(private val call: suspend (tool: String, arguments: JsonObject)
         throw e
     }
 
-    /** Every device, all pages. */
-    suspend fun devices(): List<SmartHome.Device> {
+    /** Every device, all pages: the list read less than [maxAgeMs] ago, if there is one, else read now. */
+    suspend fun devices(maxAgeMs: Long = 0): List<SmartHome.Device> {
+        if (maxAgeMs > 0) kept.get(now(), maxAgeMs)?.let { return it }
         val all = ArrayList<SmartHome.Device>()
         var cursor: String? = null
         do {
@@ -323,6 +381,7 @@ class HomeClient(private val call: suspend (tool: String, arguments: JsonObject)
             all += page.devices
             cursor = page.next
         } while (cursor != null && all.size < 2_000)
+        if (all.isNotEmpty()) kept.put(all, now())
         return all
     }
 
