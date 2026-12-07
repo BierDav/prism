@@ -5,6 +5,8 @@
 // stop with steering queued, and whose screen a turn sees.
 
 import at.quickme.prism.assistant.AssistAttachment
+import at.quickme.prism.assistant.AssistantRouteSource
+import at.quickme.prism.assistant.core.LocalRouteResult
 import at.quickme.prism.assistant.SessionRegistry
 import at.quickme.prism.assistant.Steering
 import at.quickme.prism.assistant.Turns
@@ -126,6 +128,37 @@ class TurnsTest {
         found.complete(null)
         withTimeout(5_000) { sent.join() }
         assertEquals(emptyList<String>(), log.turns)
+    }
+
+    @Test
+    fun level1AnswersWithoutWaitingForTheCaptureOrLookup() = runBlocking<Unit> {
+        // "Turn all the lights on." took seconds more than Level 1 did: it waited for the
+        // screenshot and the lookup, which it doesn't read.
+        val log = Log()
+        val answered = CompletableDeferred<String>()
+        val heard = mutableListOf<String>()
+        val t = Turns(
+            scope, main, { "a" }, {}, { turn -> synchronized(log) { log.turns += turn.message.text } },
+            decide = { _, m ->
+                synchronized(heard) { heard += m.text }
+                if (m.text == "lights on") LocalRouteResult.Handled("On.") else LocalRouteResult.Fallback("other")
+            },
+            onLocal = { _, m -> answered.complete((m.level1 as LocalRouteResult.Handled).text) },
+        )
+        val lookupDone = CompletableDeferred<String?>()
+        onMain { t.post(Steering("lights on", source = AssistantRouteSource.OVERLAY), lookup = { lookupDone.await() }) }
+        assertEquals("On.", withTimeout(5_000) { answered.await() }, "answered while the lookup still runs")
+        assertTrue(lookupDone.isActive, "the lookup was never waited for")
+
+        // A message for a model still gets what the lookup found.
+        val found = CompletableDeferred<String?>()
+        val sent = onMain { t.post(Steering("explain this", source = AssistantRouteSource.OVERLAY), lookup = { found.await() }) }
+        withTimeout(5_000) { while (synchronized(heard) { "explain this" !in heard }) delay(5) }
+        assertEquals(emptyList<String>(), synchronized(log) { log.turns.toList() }, "Level 1 decided, the turn waits for the lookup")
+        found.complete("Anna: +43 664")
+        withTimeout(5_000) { while (synchronized(log) { log.turns.isEmpty() }) delay(5) }
+        assertEquals("Anna: +43 664", sent.message.found)
+        lookupDone.complete(null)
     }
 
     @Test

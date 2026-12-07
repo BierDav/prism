@@ -19,10 +19,11 @@
 //
 // Until the conversation is handed off to a T3 thread, Level 1 (System One:
 // LocalRouter, through [decide]) looks at every message the owner sends, as
-// the last step of its preparation and one message at a time in send order,
-// before it steers or starts anything. A message it answers locally is
-// answered at once ([onLocal]), running turn or not, and starts and steers
-// nothing. One it hands to Koog steers the running turn like any other; one
+// part of its preparation and one message at a time in send order, before it
+// steers or starts anything. It reads only the words, so it decides while the
+// screen capture and lookup run; a message it answers locally waits for
+// neither and is answered at once ([onLocal]), running turn or not, and
+// starts and steers nothing. One it hands to Koog steers the running turn like any other; one
 // it hands to a T3 thread waits for the running turn to end and starts the
 // next ([Steering.level1]).
 //
@@ -102,9 +103,9 @@ class Turns(
     /** Called when capture or lookup exceeds [prepareTimeoutMs] and its IO thread may remain blocked. */
     private val onPrepareTimeout: (String) -> Unit = {},
     /**
-     * Level 1's look at a message of a conversation, the last step of its
-     * preparation (never for a background one), in send order; null when
-     * it doesn't look (the conversation was handed off, say).
+     * Level 1's look at a message of a conversation, while its capture and
+     * lookup run (never for a background one), in send order; null when it
+     * doesn't look (the conversation was handed off, say).
      */
     private val decide: (suspend (conversation: String, Steering) -> LocalRouteResult?)? = null,
     /** Main thread: a message Level 1 answered ([LocalRouteResult.Handled]), in its turn in the order, instead of steering or starting one. */
@@ -339,12 +340,9 @@ class Turns(
             // They run in the turns' scope, not this job's: a Stop that cancels
             // this job before the bounded waits start must cancel them too.
             try {
-                val (shot, found) = coroutineScope {
-                    val c = shotDeferred?.let { async { awaitBounded(it, "capture") } }
-                    val f = foundDeferred?.let { async { awaitBounded(it, "lookup") } }
-                    (message.screenshot ?: c?.await()) to (message.found ?: f?.await())
-                }
-                var ready = message.copy(found = found, screenshot = shot)
+                // Level 1 reads only the words (not the screenshot or what the
+                // lookup finds): it decides while they are taken, not after.
+                var verdict: LocalRouteResult? = null
                 if (decides != null) {
                     // One at a time, in send order: Level 1 acts (it may call
                     // or switch a light). Once an earlier message in the same
@@ -354,15 +352,25 @@ class Turns(
                     previous?.join()
                     if (!hasQueuedHandoffBefore(s)) {
                         // Level 1 failing hands the message on, as its fallback does.
-                        val verdict = try {
-                            decides(s.conversation, ready)
+                        verdict = try {
+                            decides(s.conversation, message)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
                             null
                         }
-                        ready = ready.copy(level1 = verdict)
                     }
+                }
+                val ready = if (verdict is LocalRouteResult.Handled) {
+                    // Answered here: nothing goes to a model, so neither is waited for.
+                    message.copy(level1 = verdict)
+                } else {
+                    val (shot, found) = coroutineScope {
+                        val c = shotDeferred?.let { async { awaitBounded(it, "capture") } }
+                        val f = foundDeferred?.let { async { awaitBounded(it, "lookup") } }
+                        (message.screenshot ?: c?.await()) to (message.found ?: f?.await())
+                    }
+                    message.copy(found = found, screenshot = shot, level1 = verdict)
                 }
                 withContext(main) { prepared(s, ready) }
             } finally {
