@@ -13,8 +13,8 @@ import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
 import at.quickme.prism.Settings
-import at.quickme.prism.assistant.core.HomeConsent
-import at.quickme.prism.assistant.core.HomeConsentDeniedException
+import at.quickme.prism.assistant.core.GatewayHome
+import at.quickme.prism.assistant.core.HomeClient
 import at.quickme.prism.assistant.core.JevProtocol
 import at.quickme.prism.assistant.core.LocalActionResult
 import at.quickme.prism.assistant.core.LocalCapability
@@ -42,7 +42,6 @@ import kotlinx.serialization.json.put
 
 internal class LocalActionExecutor(
     private val app: Context,
-    private val from: () -> Context = { app },
     private val jev: JevClient = JevClient(app),
 ) {
     suspend fun execute(capability: LocalCapability, utterance: String, record: (JevCall) -> Unit): LocalActionResult = when (capability) {
@@ -90,69 +89,58 @@ internal class LocalActionExecutor(
     // -------------------------------------------------------------------------
     // Smart Home (is_smarthome > 0.7)
     // -------------------------------------------------------------------------
+    // Through the gateway's googlehome tools, as home_control does (HomeTools.kt).
     private suspend fun executeSmartHome(utterance: String, record: (JevCall) -> Unit): LocalActionResult {
-        val client = try {
-            GoogleHome.ready(app, from())
-        } catch (e: HomeConsentDeniedException) {
-            return LocalActionResult.Denied(e.message ?: HomeConsent.DENIED_MESSAGE)
+        val home = googleHome(app)
+        return try {
+            smartHome(home, utterance, record)
+        } catch (e: GatewayHome.NotConnected) {
+            // Nothing else reaches Google Home: say so instead of handing over.
+            LocalActionResult.Done(e.message ?: GatewayHome.NOT_CONNECTED)
         }
-        val things = GoogleHome.things(client)
-        if (things.isEmpty()) return LocalActionResult.Fallback("no_smarthome_devices")
+    }
 
-        val rooms = things.map { it.info.room }.filter { it.isNotEmpty() }.distinct()
-        val localDevices = SmartHome.find(utterance, things.map { it.info })
-        val localRoom = SmartHome.room(utterance, rooms)
-        val localMiss = localDevices.isEmpty() && localRoom == null && !SmartHome.wholeHome(utterance)
+    private suspend fun smartHome(home: HomeClient, utterance: String, record: (JevCall) -> Unit): LocalActionResult {
+        val devices = home.devices()
+        if (devices.isEmpty()) return LocalActionResult.Fallback("no_smarthome_devices")
 
-        val candidates = if (localMiss) {
-            (rooms + things.map { it.info.name }).distinct().take(24)
-        } else emptyList()
+        val rooms = devices.map { it.room }.filter { it.isNotEmpty() }.distinct()
+        val localMatch = SmartHome.find(utterance, devices).isNotEmpty() || SmartHome.room(utterance, rooms) != null
+        val localWhole = SmartHome.wholeHome(utterance)
+        val candidates = if (!localMatch && !localWhole) (rooms + devices.map { it.name }).distinct().take(24) else emptyList()
 
         val details = jev.classifySmartHome(utterance, candidates, record)
         val action = details.choice("home_action")?.lowercase()
-        val kind = details.choice("home_kind")?.lowercase()?.takeIf { it != "all" }
-        val wholeHome = details.boolean("home_whole_home") == true || SmartHome.wholeHome(utterance)
+        val kind = details.choice("home_kind")?.lowercase()
+        if (kind == "other") return LocalActionResult.Fallback("unsupported_home_kind")
+        val wholeHome = details.boolean("home_whole_home") == true || localWhole
         val jevTarget = details.choice("home_target")
 
         val change = when (action) {
-            "on" -> GoogleHome.Change(on = true)
-            "off" -> GoogleHome.Change(on = false)
-            "dim" -> GoogleHome.Change(on = true, brightness = 30)
-            "brighten" -> GoogleHome.Change(on = true, brightness = 100)
+            "on" -> GatewayHome.Change(on = true)
+            "off" -> GatewayHome.Change(on = false)
+            "dim" -> GatewayHome.Change(on = true, brightness = 30)
+            "brighten" -> GatewayHome.Change(on = true, brightness = 100)
             else -> return LocalActionResult.Fallback("unsupported_home_action:$action")
         }
-
-        fun ofKind(list: List<GoogleHome.Thing>, k: String?) =
-            if (k == null || k == "all") list else list.filter { SmartHome.group(it.info.kind) == k }
-
-        val targetThings = when {
-            wholeHome -> ofKind(things, kind)
-            localDevices.isNotEmpty() -> {
-                val found = things.filter { t -> localDevices.any { it.id == t.info.id } }
-                ofKind(found, kind).ifEmpty { found }
-            }
-            localRoom != null -> ofKind(things.filter { it.info.room == localRoom }, kind)
-            !jevTarget.isNullOrBlank() -> {
-                val byRoom = things.filter { it.info.room.equals(jevTarget, ignoreCase = true) }
-                if (byRoom.isNotEmpty()) ofKind(byRoom, kind)
-                else things.filter { it.info.name.equals(jevTarget, ignoreCase = true) }
-            }
-            else -> emptyList()
-        }.filter { it.online && GoogleHome.can(it, change) }
-
-        if (targetThings.isEmpty()) return LocalActionResult.Fallback("no_matching_smarthome_targets")
-
-        coroutineScope {
-            targetThings.map { t -> async { GoogleHome.apply(t, change) } }.awaitAll()
+        val query = when {
+            wholeHome -> "all"
+            localMatch -> utterance
+            !jevTarget.isNullOrBlank() -> jevTarget
+            else -> return LocalActionResult.Fallback("no_matching_smarthome_targets")
         }
-        val names = targetThings.joinToString(", ") { it.info.name }
-        val verb = when (action) {
-            "on" -> "Turned on"
-            "off" -> "Turned off"
-            "dim" -> "Dimmed"
-            else -> "Brightened"
+        val target = try {
+            GatewayHome.target(devices, query, kind)
+        } catch (e: ToolArgumentException) {
+            // Several devices of one name, or one ghome can't change: the Quick tier asks.
+            return LocalActionResult.Fallback("no_matching_smarthome_targets")
         }
-        return LocalActionResult.Done("$verb $names.")
+        val empty = when (target) {
+            is GatewayHome.Target.Devices -> target.devices.isEmpty()
+            is GatewayHome.Target.Rooms -> target.rooms.isEmpty()
+        }
+        if (empty) return LocalActionResult.Fallback("no_matching_smarthome_targets")
+        return LocalActionResult.Done(GatewayHome.summary(home.control(target, change)))
     }
 
     // -------------------------------------------------------------------------

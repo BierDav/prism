@@ -16,14 +16,12 @@ import kotlin.time.TimeSource
 
 internal class LocalRouter(
     private val app: Context,
-    private val from: () -> Context = { app },
     private val jev: JevClient = JevClient(app),
-    private val executor: LocalActionExecutor = LocalActionExecutor(app, from, jev),
+    private val executor: LocalActionExecutor = LocalActionExecutor(app, jev),
 ) {
     /**
      * Attempts to route and execute [utterance] locally via Jev.
-     * Unhandled actions and execution errors fall through to the next tier;
-     * explicit owner consent denials are terminal and do not fall back.
+     * Unhandled actions and execution errors fall through to the next tier.
      */
     suspend fun tryHandle(utterance: String, source: AssistantRouteSource, koogConfigured: Boolean): LocalRouteResult {
         val tsMs = System.currentTimeMillis()

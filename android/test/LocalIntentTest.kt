@@ -121,6 +121,17 @@ class LocalIntentTest {
     }
 
     @Test
+    fun smartHomeKindsAreWhatTheGatewayCanChange() {
+        val questions = JevProtocol.smartHomeQuestions(listOf("Kitchen", "Desk lamp"))
+        val kind = questions.filterIsInstance<JevQuestion.Choice>().single { it.id == "home_kind" }
+        // Google Home through the gateway (ghome) changes lights, plugs and switches; anything else is "other".
+        assertEquals(listOf("light", "plug", "switch", "other", "all"), kind.criteria.keys.toList())
+        val target = questions.filterIsInstance<JevQuestion.Choice>().single { it.id == "home_target" }
+        assertEquals(listOf("Kitchen", "Desk lamp"), target.criteria.keys.toList())
+        assertTrue(JevProtocol.smartHomeQuestions().none { it.id == "home_target" })
+    }
+
+    @Test
     fun parseWeatherDayHandlesEnglishAndGerman() {
         assertEquals(WeatherDay.NOW, JevProtocol.parseWeatherDay("Wie ist das Wetter?"))
         assertEquals(WeatherDay.TODAY, JevProtocol.parseWeatherDay("Wetter heute"))
