@@ -51,6 +51,19 @@ class AssistantRoutingTest {
     }
 
     @Test
+    fun koogsHistoryKeepsWhatLevel1Answered() {
+        val before = listOf<Message>(Message.Assistant("Hello.", ResponseMetaInfo.Empty))
+        val after = Harness.withLocalExchange(before, "Turn all the lights on.", "Living Room: Dresser on.")
+        assertEquals(3, after.size)
+        val said = assertIs<Message.User>(after[1])
+        assertEquals("Turn all the lights on.", said.parts.filterIsInstance<MessagePart.Text>().single().text)
+        val answer = assertIs<Message.Assistant>(after[2])
+        assertEquals("Living Room: Dresser on.", answer.parts.filterIsInstance<MessagePart.Text>().single().text)
+        // It survives the round trip through the stored conversation.
+        assertEquals(3, Harness.decode(Harness.encode(after)).size)
+    }
+
+    @Test
     fun tier3WhenJevSaysNeedsAgent() = runBlocking<Unit> {
         assertEquals(AssistantRoute.StartThread, assistantRoute(Transcript(), koogConfigured = true, level1 = fallback(needsAgent = true)))
     }

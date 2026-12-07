@@ -42,6 +42,10 @@ class AssistantLevelsTest {
         var transcript = Transcript()
         var configured = true
         var deciding = false
+        /** What Level 1 read before each message: (conversation, earlier). */
+        val level1Context = mutableListOf<Pair<String, String>>()
+        /** The exchanges Level 1 answered that went into Koog's history. */
+        val localExchanges = mutableListOf<Pair<String, String>>()
 
         val coordinator: AssistantLevelCoordinator = AssistantLevelCoordinator(
             scope = scope,
@@ -63,8 +67,9 @@ class AssistantLevelsTest {
             onActivity = {},
             save = {},
             storeNow = {},
-            localRoute = { text, source, _ ->
+            localRoute = { text, source, _, earlier, conversation ->
                 log.add("L1:$text")
+                level1Context.add(conversation to earlier)
                 level1(text, source)
             },
             newHandoff = { request, requestId, title, pendingPictures ->
@@ -102,6 +107,7 @@ class AssistantLevelsTest {
                     log.add("failed:${e.message}")
                 }
             },
+            onLocalAnswer = { said, answer -> localExchanges.add(said to answer) },
         )
 
         suspend fun <T> onMain(block: () -> T): T = withContext(main) { block() }
@@ -146,6 +152,40 @@ class AssistantLevelsTest {
 
     private fun sampleImage(name: String, screenshot: Boolean = false) =
         AssistAttachment(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte()), "image/jpeg", name, screenshot)
+
+    @Test
+    fun aFollowUpReachesLevel1AfterTheExchangeBeforeItAndKoogKeepsLevel1sAnswers() {
+        withHarness(
+            level1 = { text, _ ->
+                when (text) {
+                    "Turn all the lights on." -> LocalRouteResult.Handled("Living Room: Dresser on.")
+                    "And off again." -> LocalRouteResult.Handled("Living Room: Dresser off.")
+                    else -> LocalRouteResult.Fallback("no_match")
+                }
+            },
+        ) { h ->
+            h.post("Turn all the lights on.")
+            h.awaitUntil { h.log.contains("answer:Living Room: Dresser on.") && !h.deciding }
+            h.post("And off again.")
+            h.awaitUntil { h.log.contains("answer:Living Room: Dresser off.") && !h.deciding }
+
+            val contexts = h.onMain { h.level1Context.toList() }
+            assertEquals("c1" to "", contexts[0], "the first message has nothing before it")
+            assertEquals(
+                "c1" to "Owner: Turn all the lights on.\nPrism: Living Room: Dresser on.",
+                contexts[1],
+                "the follow-up is read after the exchange it continues",
+            )
+            assertEquals(
+                listOf(
+                    "Turn all the lights on." to "Living Room: Dresser on.",
+                    "And off again." to "Living Room: Dresser off.",
+                ),
+                h.onMain { h.localExchanges.toList() },
+                "Koog's history gets what Level 1 answered",
+            )
+        }
+    }
 
     @Test
     fun aSteerLevel1HandlesRunsImmediatelyWithoutWakingKoog() {

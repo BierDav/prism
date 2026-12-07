@@ -43,6 +43,8 @@ import ai.koog.prompt.message.AttachmentContent
 import ai.koog.prompt.message.AttachmentSource
 import ai.koog.prompt.message.Message
 import ai.koog.prompt.message.MessagePart
+import ai.koog.prompt.message.RequestMetaInfo
+import ai.koog.prompt.message.ResponseMetaInfo
 import ai.koog.serialization.JSONElement
 import ai.koog.serialization.JSONObject
 import ai.koog.serialization.JSONPrimitive
@@ -564,6 +566,17 @@ class Harness(
             }
             return sanitize(light)
         }
+
+        /**
+         * [history] with an exchange the fast local router (Level 1) answered
+         * on its own: what the owner said and what it did, so the next turn
+         * knows it ("and off again" after "turn the lights on").
+         */
+        fun withLocalExchange(history: List<Message>, said: String, answer: String): List<Message> = sanitize(
+            history +
+                Message.User(MessagePart.Text(said), RequestMetaInfo.Empty) +
+                Message.Assistant(answer, ResponseMetaInfo.Empty),
+        )
 
         fun decode(text: String): List<Message> =
             runCatching { sanitize(json.decodeFromString(listSerializer, text)) }.getOrDefault(emptyList())
