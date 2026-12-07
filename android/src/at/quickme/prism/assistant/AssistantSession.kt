@@ -33,6 +33,7 @@ import at.quickme.prism.PrismPush
 import at.quickme.prism.Settings
 import at.quickme.prism.T3Activity
 import at.quickme.prism.assistant.a2ui.SurfaceHost
+import at.quickme.prism.assistant.core.HomeDevices
 import at.quickme.prism.assistant.core.HomeGuard
 import at.quickme.prism.assistant.core.OwnerTap
 import at.quickme.prism.assistant.core.PrismScriptRunner
@@ -189,6 +190,17 @@ class AssistantSession(
 
     init {
         hold(null)
+        // The smart home's devices, for Level 1, while the owner speaks: a list read in the
+        // last ten minutes is kept, else this reads it (and the gateway's tools) ahead.
+        turnScope.launch(Dispatchers.IO) {
+            try {
+                googleHome(app).devices(HomeDevices.FRESH_MS)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Not connected, offline: Level 1 finds out when it needs them.
+            }
+        }
     }
 
     private val matrix get() = PhoneIndex.matrixClient(app)
