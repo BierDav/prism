@@ -1288,8 +1288,15 @@ impl PrismClient {
     }
 
     /// Reads what a leader depends on: the alert numbers and the alerts.
-    /// Fails with `is_incomplete` while this replica can't serve them.
+    /// Fails with `is_incomplete` while this replica can't serve them, and
+    /// with [`PrismError::HistoryFull`] while it refuses writes: a write was
+    /// refused for full history within [`crate::HISTORY_FULL_HOLD`].
     pub async fn leader_ready(&self) -> Result<(), PrismError> {
+        if self.db.history_full(std::time::Instant::now()) {
+            return Err(PrismError::HistoryFull(
+                "this replica's retained history is full, so it refuses writes until an admin seals and it installs the newer checkpoint or compacts".into(),
+            ));
+        }
         for sql in [
             "SELECT number FROM alert_numbers LIMIT 1",
             "SELECT state FROM alerts LIMIT 1",

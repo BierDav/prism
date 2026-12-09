@@ -190,6 +190,9 @@ impl From<PrismError> for ApiError {
                 code: BUSY,
                 message: format!("The replica is still applying synced changes; try again. ({m})"),
             },
+            PrismError::HistoryFull(m) => Self::unavailable(format!(
+                "The replica's history is full; writes resume once an admin seals and it catches up. ({m})"
+            )),
         }
     }
 }
