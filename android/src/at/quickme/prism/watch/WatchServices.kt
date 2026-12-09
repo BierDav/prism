@@ -132,11 +132,11 @@ class WatchAdbService : Service() {
 
 /**
  * Wi-Fi for wireless debugging, only while the cluster has no way in: after
- * a reboot adbd listens on neither TCP 5555 nor wireless debugging (which
- * needs Wi-Fi, and Signal turns on once there is Wi-Fi), and the watch keeps
- * Wi-Fi off while the phone is near. So Prism asks for Wi-Fi then, for at
- * most [HOLD_MS], until the cluster started the shell server (and with it
- * `adb tcpip 5555`): at the process's start in the first [AFTER_BOOT_MS] after a boot, and while the watch charges
+ * a reboot adbd doesn't listen for wireless debugging (which needs Wi-Fi,
+ * and Signal turns on once there is Wi-Fi), and the watch keeps Wi-Fi off
+ * while the phone is near. So Prism asks for Wi-Fi then, for at most
+ * [HOLD_MS], until the cluster started the shell server: at the process's
+ * start in the first [AFTER_BOOT_MS] after a boot, and while the watch charges
  * (WatchWifiJob, every few hours). Without a known network nothing happens.
  */
 object WatchWifi {
@@ -165,7 +165,7 @@ object WatchWifi {
                 )
             }
         }
-        // Only just after a reboot (adbd on neither port since): a process
+        // Only just after a reboot (no wireless debugging since): a process
         // that Play services woke later finds the shell server's state as it
         // was, and the charging job covers the rest. A server that is coming
         // up gets its moment first.
@@ -176,7 +176,7 @@ object WatchWifi {
 
     /** Off the main thread: asks for Wi-Fi if the cluster can't reach adbd. */
     fun requestIfNeeded(why: String) {
-        if (Shell.available() || WatchAdb.tcpListening()) return
+        if (Shell.available()) return
         main.post { request(why) }
     }
 
