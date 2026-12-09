@@ -28,6 +28,14 @@ pub enum PrismError {
     /// Rocky found an interrupted enrollment and no installed database.
     #[error("storage error: {0}")]
     JoinUnfinished(String),
+    /// Rocky refused a write because this device's retained history reached
+    /// `RetentionLimits::hard_bytes` (`ErrorKind::HistoryFull`). Rocky calls
+    /// it retryable, but it lasts until an admin seals and this device
+    /// installs the newer checkpoint or compacts, so nothing retries it at
+    /// once (`retry_unavailable`); a worker whose replica refuses writes
+    /// gives up the lease ([`crate::PrismClient::leader_ready`]).
+    #[error("storage full: {0}")]
+    HistoryFull(String),
 }
 
 /// Whether Rocky says this replica is inconsistent for good, so it has to be
@@ -74,6 +82,8 @@ impl From<rocky_sdk::Error> for PrismError {
             PrismError::SchemaMismatch(err.to_string())
         } else if matches!(err.kind(), rocky_sdk::ErrorKind::JoinUnfinished) {
             PrismError::JoinUnfinished(err.to_string())
+        } else if matches!(err.kind(), rocky_sdk::ErrorKind::HistoryFull) {
+            PrismError::HistoryFull(err.to_string())
         } else if err.retryable() {
             PrismError::Unavailable(err.to_string())
         } else {

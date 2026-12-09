@@ -414,20 +414,43 @@ private struct CodeBox: View {
 struct EventRow: View {
     let event: SubscriptionEvent
     let subscription: PrismSubscription?
+    /// Dismisses it (the Inbox); nil where it can't be.
+    var dismiss: (() -> Void)? = nil
     @State private var hovering = false
 
     private var url: URL? { PrismStore.openableURL(event.url) }
 
     var body: some View {
-        if let url {
-            Button { NSWorkspace.shared.open(url) } label: { row.contentShape(Rectangle()) }
-                .buttonStyle(.plain)
-                .background(hovering ? Color.primary.opacity(0.05) : .clear)
-                .onHover { hovering = $0 }
-                .help("Open \(visibleShort(event.url, 120))")
-        } else {
-            row
+        Group {
+            if let url {
+                Button { NSWorkspace.shared.open(url) } label: { row.contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
+                    .background(hovering ? Color.primary.opacity(0.05) : .clear)
+                    .help("Open \(visibleShort(event.url, 120))")
+            } else {
+                row
+            }
         }
+        .onHover { hovering = $0 }
+        .overlay(alignment: .topTrailing) {
+            if let dismiss, hovering {
+                Button(action: dismiss) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .background(Circle().fill(.background))
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 2)
+                .padding(.trailing, 8)
+                .help("Dismiss")
+                .accessibilityLabel("Dismiss")
+            }
+        }
+        .contextMenu {
+            if let dismiss { Button("Dismiss", action: dismiss) }
+        }
+        .accessibilityAction(named: "Dismiss") { dismiss?() }
     }
 
     private var row: some View {

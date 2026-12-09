@@ -723,6 +723,7 @@ urgency. Rocky tables: `subscriptions` (what devices write),
 | `PUT /v1/subscriptions/{id}/enabled` | `{"enabled": bool}`: pauses or resumes it. `{"subscription"}`. |
 | `POST /v1/subscriptions/{id}/run` | Runs it at the leader's next tick, as its schedule would. `{"subscription"}`. |
 | `DELETE /v1/subscriptions/{id}` | Deletes it. Its sent notifications stay until they are a week old. |
+| `POST /v1/subscriptions/events/dismiss` | Body `{"ids": [eventId]}` (at most 200): dismisses those notifications, subscriptions' and machines' alike. They leave the Inbox on every device, and the leader no longer posts one it hasn't yet. Answers `{"dismissed": n}`, the number there were; an id with none is no error. |
 | `POST /v1/subscriptions/test` | Body `{"script", "requestId", "state"?}`: a dry run on the leader, from `state` (default `{}`). Nothing is sent and no state is kept. Answers `{"test": {"done", "ok", "error", "logs", "notifications", "state", "durationMs"}}` once the leader ran it, or `202` with `"done": false` (call again with the same `requestId`). |
 
 Machines notify the owner the same way, without a subscription: `prism

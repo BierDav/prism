@@ -455,6 +455,29 @@ final class PrismStore: ObservableObject {
         }
     }
 
+    /// Dismisses notifications (subscriptions' and machines'): they leave the
+    /// Inbox here at once and on every device as the replica syncs, and this
+    /// Mac's own notification for each goes too.
+    func dismissNotifications(_ ids: [String]) {
+        guard let client, !ids.isEmpty else { return }
+        let gone = Set(ids)
+        if let list = subscriptions {
+            subscriptions = SubscriptionList(
+                subscriptions: list.subscriptions, events: list.events.filter { !gone.contains($0.id) })
+        }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(
+            withIdentifiers: ids.map { PushKt.subscriptionNotificationTag(eventId: $0) })
+        subscriptionActionError = nil
+        Task {
+            do {
+                _ = try await client.dismissNotifications(eventIds: ids)
+            } catch {
+                subscriptionActionError = error.text
+            }
+            await loadSubscriptions(client)
+        }
+    }
+
     /// Saves it again with another urgency (the same id replaces it; its state stays).
     func setSubscriptionUrgency(_ subscription: PrismSubscription, _ urgency: String) {
         guard urgency != subscription.urgency else { return }

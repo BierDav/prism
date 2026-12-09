@@ -212,6 +212,7 @@ private fun Home(
                 Tab.Alerts -> AlertsTab(
                     alerts, padding, show, onOpen = nav::openAlert, selected = nav.alert,
                     notifications = subscriptions.list,
+                    onDismiss = { ids -> scope.launch { subscriptions.dismiss(context, ids, show) } },
                 )
                 Tab.Assistant -> AssistantTab(threads, padding, show)
                 Tab.Machines -> {
