@@ -965,6 +965,23 @@ async fn subscriptions_are_saved_changed_tested_and_deleted() {
     let (_, list) = call(&replica, "GET", "/v1/subscriptions", None).await;
     assert_eq!(list["subscriptions"].as_array().unwrap().len(), 1);
     assert_eq!(list["events"], json!([]));
+    // Dismissing notifications names them; one that isn't there is no error.
+    let (status, body) = call(
+        &replica,
+        "POST",
+        "/v1/subscriptions/events/dismiss",
+        Some(json!({"ids": ["e-gone"]})),
+    )
+    .await;
+    assert_eq!((status, body), (200, json!({"dismissed": 0})));
+    let (status, body) = call(
+        &replica,
+        "POST",
+        "/v1/subscriptions/events/dismiss",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
 
     // Bad drafts are refused with the reason.
     for (field, value, says) in [

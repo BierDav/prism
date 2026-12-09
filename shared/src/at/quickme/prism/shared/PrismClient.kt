@@ -22,6 +22,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -445,6 +446,21 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
     @Throws(Exception::class)
     suspend fun deleteSubscription(id: String) {
         send("DELETE", "/v1/subscriptions/${T3Links.encode(id)}")
+    }
+
+    /**
+     * Dismisses the notifications [eventIds] names (subscriptions' and machines'): they leave the
+     * Inbox on every device. Returns how many there were.
+     */
+    @Throws(Exception::class)
+    suspend fun dismissNotifications(eventIds: List<String>): Int {
+        if (eventIds.isEmpty()) return 0
+        val answer = send(
+            "POST",
+            "/v1/subscriptions/events/dismiss",
+            buildJsonObject { put("ids", JsonArray(eventIds.map { JsonPrimitive(it) })) },
+        )
+        return json.parseToJsonElement(answer).jsonObject["dismissed"]?.jsonPrimitive?.intOrNull ?: 0
     }
 
     /**

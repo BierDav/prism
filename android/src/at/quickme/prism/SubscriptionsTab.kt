@@ -77,6 +77,7 @@ import at.quickme.prism.shared.SpaceThread
 import at.quickme.prism.shared.Subscription
 import at.quickme.prism.shared.SubscriptionDraft
 import at.quickme.prism.shared.SubscriptionEvent
+import at.quickme.prism.shared.subscriptionNotificationTag
 import at.quickme.prism.shared.SubscriptionList
 import at.quickme.prism.shared.Urgency
 import at.quickme.prism.ui.CodeStyle
@@ -172,6 +173,25 @@ class SubscriptionsState {
         act(c, s, show, null) {
             saveSubscription(SubscriptionDraft(s.id, s.title, s.description, s.script, s.schedule, s.timezone, urgency, s.enabled))
         }
+
+    /**
+     * Dismisses the notifications [ids]: they leave the Inbox here at once and on the other devices
+     * as the replica syncs, and the phone's own notification for each goes too. On a failure they
+     * come back and [show] says why.
+     */
+    suspend fun dismiss(c: Context, ids: List<String>, show: (String) -> Unit) {
+        if (ids.isEmpty()) return
+        val gone = ids.toSet()
+        val before = list
+        list = before?.copy(events = before.events.filter { it.id !in gone })
+        for (id in gone) Ringer.stop(c, subscriptionNotificationTag(id))
+        try {
+            PrismApi.call(c) { dismissNotifications(ids) }
+        } catch (e: PrismError) {
+            list = list?.let { now -> now.copy(events = (now.events + before?.events.orEmpty().filter { it.id in gone }).distinctBy { it.id }.sortedByDescending { it.at }) }
+            show(e.message ?: "Could not dismiss that.")
+        }
+    }
 
     suspend fun delete(c: Context, s: Subscription, show: (String) -> Unit) =
         act(c, s, show, "Deleted \"${s.displayTitle}\"") {

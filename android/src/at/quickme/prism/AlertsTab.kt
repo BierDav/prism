@@ -1,12 +1,23 @@
 // The Inbox (ADR 0002): Prism's open alerts and machine events, grouped by
 // category, then the notifications automations sent (subscriptions' and
 // machines'). Tapping an alert opens it (AlertScreen): beside the list where
-// there is room; tapping a notification opens its link.
+// there is room; tapping a notification opens its link. A notification is
+// dismissed by a swipe (or all at once, Clear); an alert only ends by itself.
 
 package at.quickme.prism
 
 import android.content.Context
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.background
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.rememberSwipeToDismissBoxState
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -104,6 +115,8 @@ fun AlertsTab(
     enrolled: Boolean = PrismApi.enrolled(LocalContext.current),
     /** The automations' recent notifications (and their rules' names), newest first. */
     notifications: SubscriptionList? = null,
+    /** Dismisses the notifications these ids name; null when they can't be. */
+    onDismiss: ((List<String>) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     // No pull to refresh: Home reloads on resume, on every push and every 30 s.
@@ -154,15 +167,56 @@ fun AlertsTab(
                     SectionHeader("Notifications", Modifier.padding(start = 4.dp, top = 16.dp)) {
                         Text("${events.size}", style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (onDismiss != null) {
+                            TextButton(onClick = { onDismiss(events.map { it.id }) }, Modifier.padding(start = 4.dp)) {
+                                Text("Clear")
+                            }
+                        }
                     }
                 }
                 itemsIndexed(events, key = { _, e -> "e-" + e.id }) { i, e ->
                     val from = names[e.subscriptionId] ?: e.source.takeIf { it.isNotEmpty() }?.let { "from $it" }
-                    EventRow(e, from, segmentShape(i, events.size), now) { openLink(context, e.url, show) }
+                    val shape = segmentShape(i, events.size)
+                    if (onDismiss != null) {
+                        Dismissible(shape, onDismiss = { onDismiss(listOf(e.id)) }) {
+                            EventRow(e, from, shape, now) { openLink(context, e.url, show) }
+                        }
+                    } else {
+                        EventRow(e, from, shape, now) { openLink(context, e.url, show) }
+                    }
                 }
             }
         }
     }
+}
+
+/**
+ * [content] that a swipe either way dismisses, revealing what it does underneath; screen readers get
+ * the same as a "Dismiss" action.
+ */
+@Composable
+private fun Dismissible(shape: Shape, onDismiss: () -> Unit, content: @Composable () -> Unit) {
+    val state = rememberSwipeToDismissBoxState()
+    SwipeToDismissBox(
+        state,
+        backgroundContent = {
+            val c = MaterialTheme.colorScheme
+            val start = state.dismissDirection == SwipeToDismissBoxValue.StartToEnd
+            Row(
+                Modifier.fillMaxSize().clip(shape).background(c.surfaceContainerHighest).padding(horizontal = 24.dp),
+                horizontalArrangement = if (start) Arrangement.Start else Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.Close, null, tint = c.onSurfaceVariant)
+                Text("Dismiss", style = MaterialTheme.typography.labelLarge, color = c.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 8.dp))
+            }
+        },
+        modifier = Modifier.semantics {
+            customActions = listOf(CustomAccessibilityAction("Dismiss") { onDismiss(); true })
+        },
+        onDismiss = { onDismiss() },
+    ) { content() }
 }
 
 /** Expressive list grouping: big corners outside a group, small ones between its items. */
