@@ -36,13 +36,11 @@ pub(crate) enum SurfacePermission {
     /// upload token (`device:<name>.<sig>`). It attaches nothing by itself;
     /// the returned worker-signed reference binds it to the agent.
     DeviceUpload,
-    EdgeConfig,
 }
 
 pub(crate) struct AuthorizationContext<'a> {
     state: &'a AppState,
     headers: &'a HeaderMap,
-    edge_token: Option<&'a str>,
 }
 
 #[derive(Clone)]
@@ -67,11 +65,7 @@ pub(crate) fn authorize(
     permission: SurfacePermission,
 ) -> Result<Grant, Response> {
     use SurfacePermission as Permission;
-    let AuthorizationContext {
-        state,
-        headers,
-        edge_token,
-    } = ctx;
+    let AuthorizationContext { state, headers } = ctx;
     let key = state.event_key.as_deref().filter(|key| !key.is_empty());
     let bearer = headers
         .get(header::AUTHORIZATION)
@@ -82,11 +76,10 @@ pub(crate) fn authorize(
         Permission::None => Ok(Grant::Allowed),
         Permission::Machine | Permission::DevHost => {
             let name = machine_bearer(state, key, bearer)?;
-            if permission == Permission::DevHost && !state.cfg.publish.machines.contains_key(&name)
-            {
+            if permission == Permission::DevHost && !state.cfg.dev_hosts.contains_key(&name) {
                 return Err(error(
                     StatusCode::FORBIDDEN,
-                    format!("{name} may not use this API: only dev hosts (publish.machines) may"),
+                    format!("{name} may not use this API: only dev hosts (dev_hosts) may"),
                     "forbidden",
                 ));
             }
@@ -132,10 +125,10 @@ pub(crate) fn authorize(
                 return Ok(Grant::Machine(MachineIdentity(format!("automation:{id}"))));
             }
             let name = machine_bearer(state, key, bearer)?;
-            if !state.cfg.publish.machines.contains_key(&name) {
+            if !state.cfg.dev_hosts.contains_key(&name) {
                 return Err(error(
                     StatusCode::FORBIDDEN,
-                    format!("{name} may not use this API: only dev hosts (publish.machines) may"),
+                    format!("{name} may not use this API: only dev hosts (dev_hosts) may"),
                     "forbidden",
                 ));
             }
@@ -239,17 +232,6 @@ pub(crate) fn authorize(
                 "unauthorized",
             ))
         }
-        Permission::EdgeConfig => {
-            let denied = || {
-                error(
-                    StatusCode::UNAUTHORIZED,
-                    "GET /traefik needs the edge's token (PRISM_HOST_TRAEFIK_TOKEN).",
-                    "traefik_token",
-                )
-            };
-            let expected = edge_token.ok_or_else(denied)?;
-            require_bearer(bearer, expected, denied)
-        }
     }
 }
 
@@ -302,7 +284,6 @@ fn same_secret(given: &str, expected: &str) -> bool {
 pub(crate) struct HttpRoutes {
     router: Router<AppState>,
     state: Arc<AppState>,
-    edge_token: Option<Arc<str>>,
     replays: Option<Replays>,
 }
 
@@ -311,14 +292,8 @@ impl HttpRoutes {
         Self {
             router: Router::new(),
             state: Arc::new(state),
-            edge_token: None,
             replays: None,
         }
-    }
-
-    pub(crate) fn with_edge_token(mut self, token: Option<Arc<str>>) -> Self {
-        self.edge_token = token;
-        self
     }
 
     pub(crate) fn dedupe_posts(mut self) -> Self {
@@ -332,7 +307,7 @@ impl HttpRoutes {
         permission: SurfacePermission,
         methods: MethodRouter<AppState>,
     ) -> Self {
-        let state = (Arc::clone(&self.state), permission, self.edge_token.clone());
+        let state = (Arc::clone(&self.state), permission);
         let methods = match &self.replays {
             Some(replays) => methods.route_layer(middleware::from_fn_with_state(
                 replays.clone(),
@@ -353,18 +328,13 @@ impl HttpRoutes {
 }
 
 async fn enforce(
-    State((state, permission, edge_token)): State<(
-        Arc<AppState>,
-        SurfacePermission,
-        Option<Arc<str>>,
-    )>,
+    State((state, permission)): State<(Arc<AppState>, SurfacePermission)>,
     mut request: Request,
     next: Next,
 ) -> Response {
     let ctx = AuthorizationContext {
         state: &state,
         headers: request.headers(),
-        edge_token: edge_token.as_deref(),
     };
     match authorize(ctx, permission) {
         Ok(Grant::Allowed) => {}
@@ -418,7 +388,6 @@ mod tests {
                 AuthorizationContext {
                     state,
                     headers: &headers,
-                    edge_token: None,
                 },
                 permission,
             )
@@ -484,7 +453,6 @@ mod tests {
                 AuthorizationContext {
                     state: &state,
                     headers: &headers,
-                    edge_token: Some("edge-secret"),
                 },
                 permission,
             )
@@ -507,7 +475,6 @@ mod tests {
             P::ReleasePublisher,
             P::SettingsPublisher,
             P::DeviceUpload,
-            P::EdgeConfig,
         ] {
             assert!(
                 matches!(check(denied, &auto), Err(StatusCode::UNAUTHORIZED)),
@@ -553,7 +520,6 @@ mod tests {
                 AuthorizationContext {
                     state: s,
                     headers: &headers,
-                    edge_token: Some("edge-secret"),
                 },
                 permission,
             )
@@ -606,7 +572,6 @@ mod tests {
             P::MemoryRead,
             P::MemoryWrite,
             P::ProxyFetch,
-            P::EdgeConfig,
         ] {
             assert!(
                 matches!(

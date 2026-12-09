@@ -688,7 +688,10 @@ Settled decisions from reviewing Kody's architecture and adapting what fits Pris
 3. **One authorization gate on every surface.** Every HTTP route, SDK operation, and capability declares its required permission at definition time and passes through a single `authorize()` check.
 4. **Strict vendor-agnostic platform rule.** No provider-named types, branches, or handlers (e.g. `github-*`, `google-*`) in Prism's core platform code. Provider differences are expressed as generic configuration/presets over the credential proxy and SDK (see [ADR 0001](../decisions/0001-vendor-agnostic-platform.md)).
 5. **Space isolation (Slice 4, P8).** Spaces enforce a strict **credential & filesystem denylist** (`~/.ssh`, `~/.gnupg`, `sops`/admin keys, `prism-root.key`, and other Spaces' worktrees are never accessible). Named host escape-hatch capabilities are not included for now.
-6. **Micro-App Exposure primitive (replaces `prism publish`).** Every project a Space owns defines how it exposes itself as a micro-app in a config file using Prism's exposure primitives:
+6. **Micro-App Exposure primitive (replaces `prism publish`).** *Update
+   2026-12-09: `prism publish` and the micro apps were removed without a
+   replacement in Prism; T3's share serves links now. The text below and
+   the publication rows further down describe the retired design.* Every project a Space owns defines how it exposes itself as a micro-app in a config file using Prism's exposure primitives:
    - PR previews launch a Space *without* an agent and start its micro-app.
    - Temporary orchestrator dashboards and status views are just temporary projects with the same micro-app exposure definition.
    - `prism publish` is dropped and unified into this primitive.

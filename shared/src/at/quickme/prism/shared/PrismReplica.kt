@@ -100,7 +100,7 @@ class PrismReplica private constructor(private val replica: Replica, private val
         }
     }
 
-    /** Lists all automations with their micro-app card metadata. */
+    /** Lists all automations with their card metadata (`microApp`). */
     @Throws(Exception::class)
     suspend fun listAutomations(): List<Automation> =
         json.decodeFromString(ListSerializer(Automation.serializer()), replica.listAutomations())
@@ -110,12 +110,7 @@ class PrismReplica private constructor(private val replica: Replica, private val
     suspend fun setAutomationEnabled(id: String, enabled: Boolean): Automation =
         json.decodeFromString(Automation.serializer(), replica.setAutomationEnabled(id, enabled))
 
-    /** Lists all registered micro-apps with their card metadata and Space state. */
-    @Throws(Exception::class)
-    suspend fun listMicroApps(): List<MicroApp> =
-        json.decodeFromString(ListSerializer(MicroApp.serializer()), replica.listMicroApps())
-
-    /** Lists all active Spaces with their micro-app URL and attached T3 threads. */
+    /** Lists all active Spaces with their attached T3 threads. */
     @Throws(Exception::class)
     suspend fun listSpaces(): List<SpaceOverview> =
         json.decodeFromString(ListSerializer(SpaceOverview.serializer()), replica.listSpaces())

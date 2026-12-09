@@ -121,33 +121,6 @@ object PrismIcons {
         }
     }
 
-    /** Behind a sign-in (a publication only the owner reaches). */
-    val Lock = icon("Lock") {
-        stroke { roundRect(5f, 10.5f, 19f, 20.5f, 2.5f) }
-        stroke { moveTo(8f, 10.5f); lineTo(8f, 7.5f); curveTo(8f, 5.3f, 9.8f, 3.5f, 12f, 3.5f); curveTo(14.2f, 3.5f, 16f, 5.3f, 16f, 7.5f); lineTo(16f, 10.5f) }
-        fill { circle(12f, 15.5f, 1.5f) }
-    }
-
-    /** A QR code: three finder squares and a few modules. */
-    val QrCode = icon("QrCode") {
-        stroke { roundRect(4f, 4f, 10f, 10f, 1.5f); roundRect(14f, 4f, 20f, 10f, 1.5f); roundRect(4f, 14f, 10f, 20f, 1.5f) }
-        fill {
-            roundRect(6f, 6f, 8f, 8f, 0.4f); roundRect(16f, 6f, 18f, 8f, 0.4f); roundRect(6f, 16f, 8f, 18f, 0.4f)
-            roundRect(13f, 13f, 16f, 16f, 0.5f); roundRect(17f, 17f, 20f, 20f, 0.5f); roundRect(17f, 13f, 20f, 15f, 0.5f)
-            roundRect(13f, 17f, 15f, 20f, 0.5f)
-        }
-    }
-
-    /** A published link: a globe. */
-    val Globe = icon("Globe") {
-        stroke { circle(12f, 12f, 9f) }
-        stroke(1.6f) {
-            moveTo(3f, 12f); lineTo(21f, 12f)
-            moveTo(12f, 3f); curveTo(9.5f, 5.5f, 8.5f, 8.7f, 8.5f, 12f); curveTo(8.5f, 15.3f, 9.5f, 18.5f, 12f, 21f)
-            moveTo(12f, 3f); curveTo(14.5f, 5.5f, 15.5f, 8.7f, 15.5f, 12f); curveTo(15.5f, 15.3f, 14.5f, 18.5f, 12f, 21f)
-        }
-    }
-
     val Bolt = icon("Bolt") {
         fill { moveTo(13.4f, 2.4f); lineTo(5.2f, 13.4f); lineTo(11.2f, 13.4f); lineTo(10.4f, 21.6f); lineTo(18.8f, 10.4f); lineTo(12.8f, 10.4f); close() }
     }

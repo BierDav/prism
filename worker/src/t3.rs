@@ -1116,14 +1116,14 @@ impl T3Hub {
         )
     }
 
-    /// Whether a thread running on `host` has the Prism SDK (`publish.machines`).
+    /// Whether a thread running on `host` has the Prism SDK (`dev_hosts`).
     pub fn is_dev_host(&self, host: &str) -> bool {
         let host = if host.is_empty() {
             self.cfg.cluster_machine.as_str()
         } else {
             host
         };
-        !host.is_empty() && self.cfg.publish.machines.contains_key(host)
+        !host.is_empty() && self.cfg.dev_hosts.contains_key(host)
     }
 
     /// Whether a T3 agent started for `target_name` runs on a dev host.

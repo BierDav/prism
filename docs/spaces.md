@@ -86,11 +86,7 @@ Garden (ADR 0002) lists each Space's attached threads through
 `running_threads` (the scans' view), Prism's `agents`, the hosts' reported
 `threads`, the leader's `thread_finishes` and
 the `hosts`' T3 environments for each thread's title, status and
-`t3-thread://v2/<env>/<thread>` link. A Space's micro-app is the HTTP app its
-own host registered for its id (`micro_apps.machine` = `spaces.host` and
-`config.space_id` = `spaces.space_id`); names never match. Its URL is
-`https://<app>.<domain>/` with the domain the leader publishes as
-`publish.links` (the worker's `publish.domain`).
+`t3-thread://v2/<env>/<thread>` link.
 
 Rocky schema version 13 adds `space_threads`. Follow the
 [schema rollout procedure](worker.md#schema-changes) before deploying hosts,

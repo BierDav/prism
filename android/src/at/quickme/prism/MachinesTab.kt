@@ -2,9 +2,7 @@
 // every fleet host and cluster node, with the last two hours of CPU and memory,
 // from the Prism server (GET /v1/machines/metrics, docs/prism-api.md). It
 // reloads every 15 seconds while it is on screen and the app in front; tap a
-// host for its load, swap and memory history. Above them, while a dev host
-// publishes a service or one ended in the last day, what is published
-// (Published.kt), from the replica and reloaded when it changes.
+// host for its load, swap and memory history.
 
 package at.quickme.prism
 
@@ -74,7 +72,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import at.quickme.prism.shared.HostMetrics
 import at.quickme.prism.shared.PrismError
-import at.quickme.prism.shared.Publication
 
 /** What the Machines tab shows: loaded from the API, kept across tab switches. */
 class MachinesState {
@@ -82,15 +79,10 @@ class MachinesState {
     var time by mutableStateOf(0L)
     var error by mutableStateOf<String?>(null)
     var loading by mutableStateOf(false)
-    /** Live first, then those that ended in the last day; empty: no section. */
-    var publications by mutableStateOf<List<Publication>>(emptyList())
-    /** The publications a Stop is under way for. */
-    var stopping by mutableStateOf<Set<String>>(emptySet())
 
     suspend fun load(c: Context) {
         if (loading || !PrismApi.enrolled(c)) return
         loading = true
-        loadPublications(c)
         error = try {
             val metrics = PrismApi.call(c) { hostMetrics() }
             hosts = metrics.hosts
@@ -102,44 +94,17 @@ class MachinesState {
             loading = false
         }
     }
-
-    /** From the replica; a failure keeps the last list, and the next change repairs it. */
-    suspend fun loadPublications(c: Context) {
-        if (!PrismApi.enrolled(c)) return
-        try {
-            publications = PrismApi.call(c) { publications() }
-        } catch (e: PrismError) {
-            // Kept as it was.
-        }
-    }
-
-    /** Stops [p]; what went wrong, or null. */
-    suspend fun stop(c: Context, p: Publication): String? {
-        stopping = stopping + p.publicationId
-        return try {
-            PrismApi.call(c) { stopPublication(p.publicationId) }
-            loadPublications(c)
-            null
-        } catch (e: PrismError) {
-            e.message ?: "Prism could not stop it."
-        } finally {
-            stopping = stopping - p.publicationId
-        }
-    }
 }
 
 /**
  * Fresh numbers while the tab is on screen and the app in front; the server
- * caches for 15 seconds. The publications also when the replica changes
- * (PrismPush). Home runs it beside the tab.
+ * caches for 15 seconds. Home runs it beside the tab.
  */
 @Composable
 fun MachinesPoll(state: MachinesState) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     LifecycleResumeEffect(Unit) {
-        val reload = Runnable { scope.launch { state.loadPublications(context) } }
-        PrismPush.listen(reload)
         val poll = scope.launch {
             while (true) {
                 state.load(context)
@@ -147,7 +112,6 @@ fun MachinesPoll(state: MachinesState) {
             }
         }
         onPauseOrDispose {
-            PrismPush.unlisten(reload)
             poll.cancel()
         }
     }
@@ -156,7 +120,6 @@ fun MachinesPoll(state: MachinesState) {
 @Composable
 fun MachinesTab(state: MachinesState, padding: PaddingValues, enrolled: Boolean = PrismApi.enrolled(LocalContext.current)) {
     // One column on a phone; side by side, as many as fit, where the window is wide.
-    val context = LocalContext.current
     BoxWithConstraints(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding())) {
         val inner = listPadding(padding, top = 8.dp, bottom = padding.calculateBottomPadding() + 24.dp)
         val direction = LocalLayoutDirection.current
@@ -174,22 +137,6 @@ fun MachinesTab(state: MachinesState, padding: PaddingValues, enrolled: Boolean 
                     EmptyState(PrismIcons.Server, "Connect to Prism", "Connect on the Alerts tab to see your machines.")
                 }
                 return@LazyVerticalStaggeredGrid
-            }
-            val published = state.publications
-            if (published.isNotEmpty()) {
-                item(key = "h-published", span = StaggeredGridItemSpan.FullLine) {
-                    SectionHeader("Published", Modifier.padding(top = 12.dp, start = 4.dp)) {
-                        Text("${published.count { it.live }}", style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                itemsIndexed(published, key = { _, p -> "p-" + p.publicationId }) { i, p ->
-                    PublicationCard(
-                        p, if (columns == 1) segmentShape(i, published.size) else MaterialTheme.shapes.large,
-                        stopping = p.publicationId in state.stopping,
-                        onStop = { state.stop(context, it) },
-                    )
-                }
             }
             state.error?.let { err -> item(span = StaggeredGridItemSpan.FullLine) { ErrorCard(err) } }
             val hosts = state.hosts

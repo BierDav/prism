@@ -403,10 +403,7 @@ fn a_post_that_may_have_arrived_is_never_sent_again() {
         "never to another URL"
     );
 
-    for (path, body) in [
-        ("/v1/notify", json!({"id": "n-1", "title": "t"})),
-        ("/v1/publications", json!({"name": "x"})),
-    ] {
+    for (path, body) in [("/v1/notify", json!({"id": "n-1", "title": "t"}))] {
         slow_seen.lock().unwrap().clear();
         let err = client.send("POST", path, Some(&body)).unwrap_err();
         assert!(err.contains("not sent again"), "{path}: {err}");
