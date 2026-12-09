@@ -30,7 +30,7 @@ const MAX_BODY: usize = 64 << 10;
 /// The settings the server may hand a phone: every key of the app's
 /// res/xml/app_restrictions.xml except how the phone reaches this server and
 /// NetBird's enrollment, which only enrollment over USB sets.
-const SETTING_KEYS: [&str; 18] = [
+const SETTING_KEYS: [&str; 19] = [
     "relay_url",
     "relay_token",
     "t3_url",
@@ -51,6 +51,9 @@ const SETTING_KEYS: [&str; 18] = [
     // Exa's web search for the assistant (web_search, web_fetch); unset, Exa's free tier.
     "exa_api_key",
     "call_mac",
+    // The cluster's adb public keys for the shell server's NetBird adb
+    // endpoint (android/shizuku/README.md): public, and a rotation is a push.
+    "adb_keys",
 ];
 
 /// A device's settings as the phone reads them (Go's `AndroidSettings`).

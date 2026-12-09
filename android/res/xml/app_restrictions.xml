@@ -59,4 +59,6 @@
         android:defaultValue="de" />
     <restriction android:key="call_mac" android:restrictionType="string"
         android:title="@string/call_mac" android:description="@string/call_mac_about" />
+    <restriction android:key="adb_keys" android:restrictionType="string"
+        android:title="@string/adb_keys" android:description="@string/adb_keys_about" />
 </restrictions>
