@@ -179,17 +179,19 @@ Prism forwards each connection to the watch over a Data Layer channel
 
 | The phone's port | On the watch |
 |---|---|
-| 5556 | adbd on 127.0.0.1:5555 (after `adb tcpip 5555`) |
 | 5557 | its wireless-debugging port, as its Signal found it |
 | 5558 | its pairing port, while the owner pairs |
 
-So for the watch, the cluster (shizuku-bootstrap's container "watch")
-connects on 5556 in place of 5555 and on 5557 in place of the reported
-`adb_port`, pairs on 5558 in place of `pair_port`, and runs the starter
-from `lib/arm/` (the watch's userspace is 32-bit). The watch says "down"
-every 30 minutes, not every 5. After a reboot it asks for Wi-Fi (for
-wireless debugging) for up to 10 minutes, at its start and while it
-charges, until the server runs.
+The phone listens on these ports on its NetBird address only (never on
+every interface), follows that address when NetBird reconnects, and doesn't
+listen while NetBird is down. There is no port for the watch's plain adbd on
+5555: the cluster reaches the watch over TLS only. So for the watch, the
+cluster (shizuku-bootstrap's container "watch") connects on 5557 in place
+of the reported `adb_port` (serial `david-watch:5557`), pairs on 5558 in
+place of `pair_port`, and runs the starter from `lib/arm/` (the watch's
+userspace is 32-bit). The watch says "down" every 30 minutes, not every 5.
+After a reboot it asks for Wi-Fi (for wireless debugging) for up to 10
+minutes, at its start and while it charges, until the server runs.
 
 ## Shizuku's API for other apps
 

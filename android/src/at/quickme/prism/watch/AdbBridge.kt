@@ -5,16 +5,18 @@
 // channel (Bluetooth, or Wi-Fi when Play services picks it for a busy
 // channel), where WatchAdb connects it to the watch's own adbd on loopback:
 //
-//   david-pixel.netbird.cloud:5556  →  the watch's 127.0.0.1:5555 (adbd after `adb tcpip 5555`)
-//   david-pixel.netbird.cloud:5557  →  its wireless-debugging port (TLS; Signal finds it by mDNS)
+//   david-pixel.netbird.cloud:5557  →  the watch's wireless-debugging port (TLS; Signal finds it by mDNS)
 //   david-pixel.netbird.cloud:5558  →  its pairing port, while the owner pairs (Pairing.kt)
 //
-// The cluster (shizuku-bootstrap) uses them as it uses the phone's 5555 and
-// wireless-debugging port: the watch's Signal reports "down" on the relay as
-// the phone's does (phone: david-watch), the cluster connects to 5557 (5556
-// once adbd listens on TCP), starts the shell server and runs `adb tcpip
-// 5555`, which holds until the watch reboots. adbd still asks for the
-// cluster's adb key: these ports give no more than the phone's own 5555.
+// The listeners are bound to the phone's NetBird address only (never every
+// interface: not the Wi-Fi's neighbours, not mobile data), follow it when
+// NetBird reconnects and listen not at all while NetBird is down. The cluster
+// (shizuku-bootstrap) uses them as it uses the phone's wireless-debugging
+// port: the watch's Signal reports "down" on the relay as the phone's does
+// (phone: david-watch), the cluster connects to 5557 (serial
+// david-watch:5557) and starts the shell server. adbd still asks for the
+// cluster's adb key, over TLS. There is no path to the watch's plain adbd on
+// 5555 any more.
 //
 // Nothing runs while nobody connects: the phone's listeners block in accept,
 // and the watch sleeps until a channel opens, which the phone does only once
@@ -35,19 +37,29 @@ import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /** The phone's listeners (see above). */
 object AdbBridge {
     private const val TAG = "PrismAdbBridge"
 
     /** The phone's port → the watch's target (WatchAdb.target). */
-    val PORTS: Map<Int, String> = linkedMapOf(5556 to "tcp", 5557 to "tls", 5558 to "pair")
+    val PORTS: Map<Int, String> = linkedMapOf(5557 to "tls", 5558 to "pair")
 
     @Volatile private var started = false
+
+    private val lock = ReentrantLock()
+    private val changed = lock.newCondition()
+    /** Where to listen: the phone's NetBird address while its tunnel is up, else "". */
+    private var address = "" // guarded by lock
+    /** Each port's listener, with the address it is bound to. */
+    private val bound = HashMap<Int, Pair<String, ServerSocket>>() // guarded by lock
 
     /** Starts the listeners once per process (phone only; not on a TV, which has no watch). */
     @JvmStatic
@@ -56,45 +68,60 @@ object AdbBridge {
         if (started || Watch.on(c) || at.quickme.prism.DeviceKey.tv(c)) return
         started = true
         val app = c.applicationContext
+        at.quickme.prism.netbird.Netbird.listen(Runnable { follow() })
+        follow()
         for ((port, target) in PORTS) {
             Thread({ listen(app, port, target) }, "prism-adb-bridge-$port").apply { isDaemon = true }.start()
         }
     }
 
+    /** NetBird changed: listeners on an address that is no longer NetBird's close, and wait for the new one. */
+    private fun follow() {
+        val nb = at.quickme.prism.netbird.Netbird
+        val now = if (nb.tunnelUp()) nb.ip() else ""
+        val stale = lock.withLock {
+            address = now
+            changed.signalAll()
+            bound.values.filter { it.first != now }.map { it.second }
+        }
+        stale.forEach(::closeQuietly)
+    }
+
+    /** Listens on the NetBird address only, never on every interface; nothing while NetBird is down. */
     private fun listen(app: Context, port: Int, target: String) {
         var backoff = 5_000L
         while (true) {
+            val ip = lock.withLock {
+                while (address.isEmpty()) changed.await()
+                address
+            }
+            val server = ServerSocket()
             try {
-                ServerSocket().use { server ->
-                    server.reuseAddress = true
-                    server.bind(InetSocketAddress(port))
-                    backoff = 5_000L
-                    while (true) {
-                        val s = server.accept()
-                        // NetBird only: not the Wi-Fi's neighbours, not mobile data.
-                        if (!netbird(s)) {
-                            s.close()
-                            continue
-                        }
-                        Thread({ forward(app, s, target) }, "prism-adb-bridge-$port-conn").apply { isDaemon = true }.start()
-                    }
+                server.reuseAddress = true
+                server.bind(InetSocketAddress(InetAddress.getByName(ip), port))
+                lock.withLock {
+                    if (address != ip) throw IOException("NetBird moved")
+                    bound[port] = ip to server
+                }
+                Log.i(TAG, "listening on $ip:$port")
+                backoff = 5_000L
+                while (true) {
+                    val s = server.accept()
+                    Thread({ forward(app, s, target) }, "prism-adb-bridge-$port-conn").apply { isDaemon = true }.start()
                 }
             } catch (e: IOException) {
-                Log.w(TAG, "listening on $port: ${e.message}")
+                val moved = lock.withLock {
+                    if (bound[port]?.second === server) bound.remove(port)
+                    address != ip
+                }
+                closeQuietly(server)
+                if (!moved) {
+                    Log.w(TAG, "listening on $ip:$port: ${e.message}")
+                    lock.withLock { changed.await(backoff, TimeUnit.MILLISECONDS) } // or until NetBird changes
+                    backoff = minOf(backoff * 2, 5 * 60_000L)
+                }
             }
-            Thread.sleep(backoff)
-            backoff = minOf(backoff * 2, 5 * 60_000L)
         }
-    }
-
-    /**
-     * Whether the connection came in on the phone's own NetBird address, not
-     * another 100.64.0.0/10 one (a carrier's CGNAT, a Wi-Fi's).
-     */
-    private fun netbird(s: Socket): Boolean {
-        val a = s.localAddress
-        val ip = at.quickme.prism.netbird.Netbird.ip()
-        return a is Inet4Address && ip.isNotEmpty() && a.hostAddress == ip
     }
 
     private fun forward(app: Context, s: Socket, target: String) {
@@ -144,7 +171,6 @@ object WatchAdb {
 
     /** The port a channel's target means on the watch, if it listens. */
     private fun port(target: String): Int? = when (target) {
-        "tcp" -> 5555
         "tls" -> tlsPort()
         "pair" -> at.quickme.prism.shell.Pairing.pairingPort()
         else -> null
@@ -172,7 +198,7 @@ object WatchAdb {
         WatchWifi.start(c.applicationContext)
     }
 
-    /** Whether adbd listens on TCP 5555 (`adb tcpip 5555` since the last boot). */
+    /** Whether adbd listens on TCP 5555 (`adb tcpip 5555` since the last boot): shown on the watch, not used. */
     fun tcpListening(): Boolean = try {
         Socket().use { it.connect(InetSocketAddress("127.0.0.1", 5555), 500) }
         true
