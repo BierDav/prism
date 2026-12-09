@@ -18,7 +18,9 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// (rocky-prism/src/running_threads.rs). Version 13 adds `space_threads`,
 /// which T3 thread belongs to which Space. Version 14 adds `agent_status`
 /// and `outbound_messages`, what T3 threads publish through the Prism SDK
-/// (rocky-prism/src/agent_status.rs). All are
+/// (rocky-prism/src/agent_status.rs). `publications` (`prism publish`)
+/// and `micro_apps`/`micro_app_spaces` are retired: nothing reads or writes
+/// them, and they stay defined only so live replicas still open. All are
 /// additive changes, which the first issuer opening with them publishes as a
 /// `continue` seal and every other replica follows (docs/worker.md,
 /// "Schema changes").
@@ -612,11 +614,9 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 .column(Column::new("updated_at", Affinity::Integer).required()),
         )
         .table(
-            // A service a machine publishes while `prism publish` runs there
-            // (rocky-prism/src/publications.rs): one row per publication,
-            // replaced on every renewal, stop or end. Edge Traefik routes
-            // `<name>.<domain>` and `<short host>/<code>` to `address:port`
-            // while it is live (worker/src/publications.rs).
+            // Retired with `prism publish` (T3's share replaces it): nothing
+            // reads or writes it. Kept so live replicas still open; a later
+            // schema version may drop it.
             Table::replayed("publications")
                 .column(Column::new("publication_id", Affinity::Text).required())
                 .column(Column::new("machine", Affinity::Text).required())
@@ -975,6 +975,8 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 .column(Column::new("created_at", Affinity::Integer).required())
                 .column(Column::new("updated_at", Affinity::Integer).required()),
         )
+        // `micro_apps` and `micro_app_spaces`: retired with micro-apps;
+        // nothing reads or writes them. Kept so live replicas still open.
         .table(
             Table::replayed("micro_apps")
                 .column(Column::new("name", Affinity::Text).required())

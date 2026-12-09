@@ -99,19 +99,6 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
     suspend fun agents(state: String): List<Agent> =
         decode(send("GET", "/v1/agents?state=${T3Links.encode(state)}"), AgentList.serializer()).agents
 
-    /** The publications (`prism publish`): live ones first, newest first,
-     *  then those that ended in the last 24 hours. */
-    @Throws(Exception::class)
-    suspend fun publications(): List<Publication> =
-        decode(send("GET", "/v1/publications"), PublicationList.serializer()).publications
-
-    /** Ends a publication (`prism publish`): the edge stops routing it, and
-     *  its process ends at its next renewal. */
-    @Throws(Exception::class)
-    suspend fun stopPublication(id: String) {
-        send("POST", "/v1/publications/${T3Links.encode(id)}/stop", buildJsonObject {})
-    }
-
     /** Asks T3 to stop a Prism agent, without removing its thread. */
     @Throws(Exception::class)
     suspend fun stopAgent(id: String, requestId: String) {
@@ -564,9 +551,6 @@ private class AlertList(val alerts: List<Alert> = emptyList())
 
 @Serializable
 private class AgentList(val agents: List<Agent> = emptyList())
-
-@Serializable
-private class PublicationList(val publications: List<Publication> = emptyList())
 
 @Serializable
 private class AgentAnswer(val agent: Agent)

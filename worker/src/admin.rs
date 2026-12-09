@@ -1185,11 +1185,7 @@ mod tests {
             now_fn: Arc::new(|| NOW),
             ..state
         };
-        (
-            router(state.clone()),
-            crate::publications::edge_router(state),
-            client,
-        )
+        (router(state.clone()), super::internal_router(state), client)
     }
 
     async fn call(
@@ -1718,7 +1714,7 @@ mod tests {
         let state = AppState::new(Arc::clone(&pod0), Some(KEY.to_vec()))
             .with_config(Arc::new(Config::parse("{}").expect("config")))
             .with_secrets(Arc::new(|_: &str| None));
-        let app = crate::publications::edge_router(state);
+        let app = super::internal_router(state);
         let token = admin_token(KEY).expect("token");
 
         // Promote the old one before its replacement joins, as the v72 rollout

@@ -97,8 +97,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         return decoded.isEmpty ? nil : decoded
     }
 
-    /// A notification about an agent opens its thread in T3 Code; one about
-    /// a publication opens its https link. A subscription's stops its ringing
+    /// A notification about an agent opens its thread in T3 Code. A
+    /// subscription's stops its ringing
     /// and opens its link (http/https only), else the Inbox;
     /// dismissing a ringing one stops it too.
     nonisolated func userNotificationCenter(

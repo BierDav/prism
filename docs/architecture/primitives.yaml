@@ -208,17 +208,6 @@ primitives:
       - docs/proposals/lobby-and-scheduler.md
     adrs: []
 
-  - id: micro-apps
-    group: runtime
-    name: Micro-app exposure
-    summary: Project-defined NetBird endpoints, HTTPS edge routes, and wake requests for suspended Spaces.
-    code:
-      - worker/src/micro_apps.rs
-      - rocky-prism/src/micro_apps.rs
-    docs:
-      - docs/micro-apps.md
-    adrs: []
-
   - id: rocky-prism
     group: sync
     name: Rocky Prism core

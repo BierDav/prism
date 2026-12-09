@@ -1,6 +1,6 @@
 //! The agents' shared memory over HTTP (rocky-prism/src/memories.rs): what
 //! one agent learned that the next should know, on any machine, in any
-//! harness or thread. Only the dev hosts (`publish.machines`) may read or
+//! harness or thread. Only the dev hosts (`dev_hosts`) may read or
 //! change it, with their machine token: it is the owner's.
 //!
 //! - `GET /v1/memories[?q=…]`: the memories holding all of `q`'s words in

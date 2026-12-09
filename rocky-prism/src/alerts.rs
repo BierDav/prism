@@ -759,14 +759,9 @@ pub struct Notification {
     /// app.settings: the device whose settings changed.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub device: String,
-    /// publication.*: the publication, its address and its short link;
-    /// subscription.fired: `url` is the link to open.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub publication_id: String,
+    /// subscription.fired: the link to open.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub short_url: String,
     /// subscription.fired: the subscription and the notification's urgency
     /// (`url` is the link to open, `host` the machine that sent it).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -805,7 +800,7 @@ impl Notification {
             ("alert.firing", "warning") | ("agent.question", _) => 4,
             (
                 "alert.ended" | "agent.started" | "app.release" | "app.settings"
-                | "question.closed" | "publication.ended",
+                | "question.closed",
                 _,
             ) => 1,
             _ => 3,

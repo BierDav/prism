@@ -10,7 +10,6 @@
 mod client;
 mod devices;
 mod flags;
-mod publish;
 mod run;
 mod token;
 
@@ -36,16 +35,6 @@ const USAGE: &str = r#"Usage:
       prism notify --urgency ring: ring the owner's phone.
   prism ping
       Check that the Prism server accepts this machine's token.
-  prism publish [--name NAME] [--title TEXT] [--for DURATION] [--keep-host] [--authenticated] [--json] [HOST:]PORT
-      Publish a local service at https://NAME.quickme.at/ and the short
-      link https://quickme.at/<code> for as long as this process runs
-      (NAME defaults to the working directory's name). The phone is told
-      once the edge reaches it. Ctrl-C, SIGTERM or the owner in Prism end
-      it; --for ends it after a while (90s, 45m, 8h, 2d; at most 7 days).
-      --keep-host passes the visitor's Host header on instead of the
-      forwarder's address. --authenticated lets only the owner through,
-      signed in with QuickMe. It keeps trying without the network and takes
-      a lapsed publication back. Only the dev hosts may publish.
   prism host [check]
       Run this dev host's part of the Prism mesh until stopped: a replica of
       Prism's database with a listener on NetBird, which runs the requests
@@ -76,8 +65,7 @@ const USAGE: &str = r#"Usage:
 Settings come from /etc/prism/client.json ({"urls": […], "token_file": …}).
 The old single "url" still works. PRISM_CLIENT_CONFIG, PRISM_URL,
 PRISM_TOKEN and PRISM_TOKEN_FILE override the file or its values.
-The client tries URLs in order on connection failures. Publish uses the
-local host API (default http://127.0.0.1:7412).
+The client tries URLs in order on connection failures.
 Severity is info, warning (default) or critical.
 
 pair and machines need PRISM_EVENT_KEY (or
@@ -132,10 +120,6 @@ fn dispatch(argv: &[String], env: Env) -> i32 {
                 Err(err) => fail(err),
             }
         }
-        "publish" => match Client::publish_from_env(env) {
-            Ok(client) => publish::run(args, client),
-            Err(err) => fail(err),
-        },
         "token" => {
             let key = token::secret("PRISM_EVENT_KEY", env);
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();

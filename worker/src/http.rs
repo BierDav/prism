@@ -203,43 +203,6 @@ pub fn api_routes(state: AppState) -> Router {
         )
         .route("/v1/ping", Permission::Machine, get(ping))
         .route(
-            "/v1/publications",
-            Permission::Machine,
-            post(crate::publications::post_publication),
-        )
-        .route(
-            "/v1/publications/{id}",
-            Permission::Machine,
-            put(crate::publications::put_publication)
-                .delete(crate::publications::delete_publication),
-        )
-        .route(
-            "/v1/micro-apps",
-            Permission::Machine,
-            get(crate::micro_apps::list),
-        )
-        .route(
-            "/v1/micro-apps",
-            Permission::DevHost,
-            post(crate::micro_apps::register)
-                .layer(DefaultBodyLimit::max(crate::micro_apps::MAX_CONFIG_BYTES)),
-        )
-        .route(
-            "/v1/micro-apps/{name}",
-            Permission::Machine,
-            axum::routing::delete(crate::micro_apps::delete),
-        )
-        .route(
-            "/v1/micro-apps/spaces/{id}",
-            Permission::DevHost,
-            put(crate::micro_apps::set_space),
-        )
-        .route(
-            "/v1/micro-app-wakes",
-            Permission::Machine,
-            get(crate::micro_apps::list_wakes),
-        )
-        .route(
             "/v1/spaces",
             Permission::Machine,
             get(crate::spaces::list_spaces).post(crate::spaces::create_space),

@@ -23,7 +23,6 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import at.quickme.prism.shared.Automation
-import at.quickme.prism.shared.MicroApp
 import at.quickme.prism.shared.Rule
 import at.quickme.prism.shared.Rules
 import at.quickme.prism.shared.SpaceOverview
@@ -35,12 +34,11 @@ import at.quickme.prism.ui.dpadStop
 
 /**
  * Adds Garden's **Spaces** to a [LazyListScope]: each Space shows its name,
- * host, status badge, its own micro-app (registered by its host for its id)
- * and the T3 threads attached to it, which [onOpenThread] opens in T3.
+ * host, status badge and the T3 threads attached to it, which [onOpenThread]
+ * opens in T3.
  */
 internal fun LazyListScope.spacesItems(
     spaces: List<SpaceOverview>,
-    onOpenUrl: (String) -> Unit,
     onOpenThread: (SpaceThread) -> Unit,
 ) {
     if (spaces.isEmpty()) return
@@ -59,7 +57,6 @@ internal fun LazyListScope.spacesItems(
         SpaceCard(
             space = space,
             shape = segmentShape(i, spaces.size),
-            onOpenUrl = onOpenUrl,
             onOpenThread = onOpenThread,
         )
     }
@@ -69,7 +66,6 @@ internal fun LazyListScope.spacesItems(
 private fun SpaceCard(
     space: SpaceOverview,
     shape: Shape,
-    onOpenUrl: (String) -> Unit,
     onOpenThread: (SpaceThread) -> Unit,
 ) {
     Surface(
@@ -106,14 +102,6 @@ private fun SpaceCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-            }
-            if (space.microAppUrl.isNotBlank()) {
-                TextButton(
-                    onClick = { onOpenUrl(space.microAppUrl) },
-                    modifier = Modifier.align(Alignment.Start),
-                ) {
-                    Text(space.microAppUrl, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
             }
             if (space.threads.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -193,32 +181,6 @@ internal fun LazyListScope.rulesItems(
                 onOpenUrl = onOpenUrl,
             )
         }
-    }
-}
-
-/** Adds the micro-apps no Space shows as its own (**Apps**): not rules, so not under Automations. */
-internal fun LazyListScope.appsItems(
-    apps: List<MicroApp>,
-    onOpenUrl: (String) -> Unit,
-) {
-    if (apps.isEmpty()) return
-
-    item(key = "h-apps") {
-        SectionHeader("Apps", Modifier.padding(start = 4.dp, top = 12.dp)) {
-            Text(
-                "${apps.size}",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-
-    itemsIndexed(apps, key = { _, app -> "app-" + app.name }) { i, app ->
-        MicroAppListCard(
-            app = app,
-            shape = segmentShape(i, apps.size),
-            onOpenUrl = onOpenUrl,
-        )
     }
 }
 
@@ -308,56 +270,6 @@ private fun AutomationCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun MicroAppListCard(
-    app: MicroApp,
-    shape: Shape,
-    onOpenUrl: (String) -> Unit,
-) {
-    Surface(
-        shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth().dpadStop(),
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    app.displayTitle,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                StatusBadge(status = app.state.ifBlank { "active" }, enabled = app.state != "suspended")
-            }
-            if (app.displaySubtitle.isNotBlank()) {
-                Text(
-                    app.displaySubtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (app.url.isNotBlank()) {
-                TextButton(
-                    onClick = { onOpenUrl(app.url) },
-                    modifier = Modifier.align(Alignment.Start),
-                ) {
-                    Text(app.url, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
             }
         }
     }
