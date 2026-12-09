@@ -22,9 +22,9 @@
 // sets them (7 days without a connection by default): earlier versions
 // turned the expiry off, and Prism undoes that once (restoreAuthorizationTimeout).
 //
-// Each message also says whether adbd listens on TCP 5555 (`adb_tcp`): the
-// cluster runs `adb tcpip 5555` after it started the server, which holds
-// until the next reboot.
+// Each message also says whether adbd listens on TCP 5555 (`adb_tcp`), which
+// it shouldn't: the cluster reaches the running server on its own NetBird
+// adb endpoint (port 15555, shell/adb/AdbEndpoint.kt), not with `adb tcpip`.
 //
 // Pair: once, when the owner pairs the cluster's adb key from the Shell
 // access screen (Pairing.kt), a `pair` message with the pairing port and the

@@ -409,6 +409,45 @@ object Shell {
         app = context
         ShellApps.createChannel(context)
         Signal.init(context)
+        // The NetBird adb endpoint follows NetBird's address and the setting adb_keys.
+        at.quickme.prism.netbird.Netbird.listen(Runnable { pushAdb() })
+        context.registerReceiver(
+            object : android.content.BroadcastReceiver() {
+                override fun onReceive(c: Context, intent: android.content.Intent) = pushAdb()
+            },
+            at.quickme.prism.Settings.changedFilter(),
+            Context.RECEIVER_NOT_EXPORTED,
+        )
+    }
+
+    /** The adb endpoint's configuration: the setting adb_keys, and the NetBird address while the tunnel is up. */
+    private fun adbConfig(c: Context): Pair<String, String> {
+        val nb = at.quickme.prism.netbird.Netbird
+        return at.quickme.prism.Settings.value(c, "adb_keys") to (if (nb.tunnelUp()) nb.ip() else "")
+    }
+
+    private var adbSent: Pair<String, String>? = null // main thread
+
+    /** Hands the server the endpoint's configuration when it changed (main thread). */
+    private fun pushAdb() {
+        val c = app ?: return
+        val s = server ?: return
+        val now = adbConfig(c)
+        if (now == adbSent) return
+        try {
+            val data = Parcel.obtain()
+            try {
+                data.writeInterfaceToken(Protocol.DESCRIPTOR)
+                data.writeString(now.first)
+                data.writeString(now.second)
+                s.transact(Protocol.PRISM_SET_ADB, data, null, IBinder.FLAG_ONEWAY)
+            } finally {
+                data.recycle()
+            }
+            adbSent = now
+        } catch (e: RemoteException) {
+            Log.w(TAG, "setAdb", e)
+        }
     }
 
     /**
@@ -459,7 +498,11 @@ object Shell {
         }
         changed()
         val d = ShellApps.decisions(context)
+        val adb = adbConfig(context)
+        main.post { adbSent = adb }
         return Bundle().apply {
+            putString(Protocol.RESULT_ADB_KEYS, adb.first)
+            putString(Protocol.RESULT_ADB_ADDRESS, adb.second)
             putBinder(Protocol.RESULT_TOKEN, TOKEN)
             putStringArray(Protocol.RESULT_ALLOWED, d.filterValues { it == Protocol.DECISION_ALLOWED }.keys.toTypedArray())
             putStringArray(Protocol.RESULT_DENIED, d.filterValues { it == Protocol.DECISION_DENIED }.keys.toTypedArray())

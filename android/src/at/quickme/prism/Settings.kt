@@ -31,7 +31,7 @@ object Settings {
         "telemetry_url", "telemetry_user", "telemetry_password", "upload_token", "netbird_setup_key", "netbird_management_url",
         "background_restricted", "background_charging_only", "activity_recognition_denied", "background_exempt", "hotspot_key",
         "assistant_url", "assistant_api_key", "assistant_model", "dictation_model", "dictation_language",
-        "call_mac", "watch_name",
+        "call_mac", "watch_name", "adb_keys",
     )
 
     /** Sent inside the app after provisioned settings changed. */
