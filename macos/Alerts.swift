@@ -151,13 +151,6 @@ final class PrismStore: ObservableObject {
     @Published private(set) var metricsTime: Date?
     @Published private(set) var loadingMetrics = false
     @Published private(set) var metricsError: String?
-    /// What the dev hosts publish (`prism publish`): live first, then those
-    /// that ended in the last day, for the Machines tab.
-    @Published private(set) var publications: [Publication] = []
-    /// The publications a Stop is under way for.
-    @Published private(set) var stoppingPublications: Set<String> = []
-    /// The last Stop that failed, for the Published section.
-    @Published var publicationError: String?
 
     /// The Assistant tab: every top-level T3 thread running on every host, nil until loaded.
     @Published private(set) var threads: [RunningThread]?
@@ -172,10 +165,9 @@ final class PrismStore: ObservableObject {
     /// Subscriptions with an action on the way.
     @Published private(set) var subscriptionBusy: Set<String> = []
     @Published var subscriptionActionError: String?
-    /// Active Spaces, background automations, and exposed micro-apps from the local replica.
+    /// Active Spaces and background automations from the local replica.
     @Published private(set) var spaces: [SpaceOverview] = []
     @Published private(set) var automations: [Automation] = []
-    @Published private(set) var microApps: [MicroApp] = []
     @Published private(set) var automationBusy: Set<String> = []
     @Published var automationActionError: String?
     /// A `ring` notification repeats its sound until clicked or the popout opens.
@@ -312,8 +304,8 @@ final class PrismStore: ObservableObject {
     /// The replica's tables the popout shows (rocky-prism's schema).
     private static let shownTables = [
         "alerts", "alert_actions", "agents", "approvals", "machines", "settings", "hosts",
-        "subscriptions", "subscription_state", "subscription_events", "publications",
-        "automations", "micro_apps", "micro_app_spaces", "running_threads", "project_icons",
+        "subscriptions", "subscription_state", "subscription_events",
+        "automations", "running_threads", "project_icons",
         "spaces", "space_threads",
     ]
 
@@ -382,7 +374,6 @@ final class PrismStore: ObservableObject {
                     AppDelegate.approver?.syncRemote(approvals, client: client)
                 }
                 // From the replica too; a failure keeps the last list.
-                if let fresh = try? await client.publications() { publications = fresh }
                 if let fresh = try? await client.threads() { threads = fresh }
                 updated = Date()
                 connection = .connected
@@ -402,9 +393,6 @@ final class PrismStore: ObservableObject {
         }
         if let freshAutomations = try? await replica.listAutomations() {
             automations = freshAutomations
-        }
-        if let freshApps = try? await replica.listMicroApps() {
-            microApps = freshApps
         }
     }
 
@@ -612,24 +600,6 @@ final class PrismStore: ObservableObject {
         }
     }
 
-    /// Ends a publication (POST /v1/publications/{id}/stop): the edge stops
-    /// routing it, and its `prism publish` ends at its next renewal.
-    func stopPublication(_ publication: Publication) {
-        let id = publication.publicationId
-        guard let client, !stoppingPublications.contains(id) else { return }
-        stoppingPublications.insert(id)
-        publicationError = nil
-        Task {
-            defer { stoppingPublications.remove(id) }
-            do {
-                try await client.stopPublication(id: id)
-            } catch {
-                publicationError = "Could not stop \(publication.host): \(error.text)"
-            }
-            refresh()
-        }
-    }
-
     // MARK: - Push
 
     /// prism-events on the relay (shared/'s RelayStream): a message refreshes
@@ -701,15 +671,6 @@ final class PrismStore: ObservableObject {
             }
         case "notice":
             if fresh { notify(id: tag, message, loud: false, link: nil) }
-        case "publication.live":
-            // A dev host publishes a service (`prism publish`); click opens
-            // it, and its QR code shows for a phone to scan.
-            if fresh {
-                notify(id: tag, message, loud: false, link: message.url,
-                       attachments: message.url.isEmpty ? [] : [QR.attachment(message.url, identifier: "qr")].compactMap { $0 })
-            }
-        case "publication.ended":
-            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [tag])
         case "subscription.fired":
             if fresh { notifySubscription(id: tag, message) }
         default:
@@ -908,24 +869,6 @@ final class PrismStore: ObservableObject {
             thread("t2", "david-server", "fleet", "Fix #412 KubeNodeNotReady", "waiting", since: 15,
                    icon: ProjectIcon(kind: "emoji", emoji: "🛠️", text: "", name: "", color: "")),
             thread("t3", "david-tp", "", "Weather tomorrow in Linz", "running", since: 30),
-        ]
-        func publication(_ id: String, _ machine: String, _ name: String, _ code: String, _ target: String, _ title: String,
-                         since minutes: Double, authenticated: Bool = false, deadline: Double = 0, endedMinutesAgo: Double = 0,
-                         endReason: String = "") -> Publication {
-            let ended = endedMinutesAgo > 0
-            return Publication(
-                publicationId: id, machine: machine, name: name, code: code, url: "https://\(name).quickme.at/",
-                shortUrl: "https://quickme.at/\(code)", target: target, title: title, authenticated: authenticated,
-                state: ended ? "ended" : "live", endReason: endReason, createdAt: ago(minutes),
-                expiresAt: ended ? ago(endedMinutesAgo) : now + 90, deadline: deadline > 0 ? now + Int64(deadline * 60) : 0,
-                verifiedAt: ago(minutes) + 4, endedAt: ended ? ago(endedMinutesAgo) : 0)
-        }
-        store.publications = [
-            publication("pub-shop", "david-mm", "shop", "4821", "localhost:5173", "Shop redesign, Vite dev server",
-                        since: 25, authenticated: true, deadline: 215),
-            publication("pub-prism", "david-server", "prism-docs", "1907", "localhost:8000", "", since: 51 * 60),
-            publication("pub-demo", "david-mm", "demo", "3362", "127.0.0.1:3000", "Demo for Anna",
-                        since: 300, endedMinutesAgo: 120, endReason: "closed"),
         ]
         store.connection = .connected
         store.serverHealth = .reachable

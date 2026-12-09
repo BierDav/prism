@@ -9,7 +9,7 @@ workers behind them and the `prism` CLI machines report with.
 
 | Path | What |
 |---|---|
-| `cli/` | The `prism` CLI (Rust): `prism run`/`report`/`ping` on every fleet host, `prism publish` on the dev hosts (a local service at `https://<name>.quickme.at/` and `https://quickme.at/<code>` while it runs; `docs/worker.md`, "Publications"), `prism host [check]` on the dev hosts (the host's replica of Prism's database, which runs the requests addressed to it through its own T3, with or without the cluster; `docs/worker.md`, "prism host"), `register-t3*` on every T3 host, `prism pair`/`machines` on a dev host or in a worker pod (`docs/worker.md`); `packages.<system>.prism` |
+| `cli/` | The `prism` CLI (Rust): `prism run`/`report`/`ping` on every fleet host, `prism host [check]` on the dev hosts (the host's replica of Prism's database, which runs the requests addressed to it through its own T3, with or without the cluster; `docs/worker.md`, "prism host"), `register-t3*` on every T3 host, `prism pair`/`machines` on a dev host or in a worker pod (`docs/worker.md`); `packages.<system>.prism` |
 | `worker/` | The prism worker (Rust): Prism's server, a StatefulSet in the cluster serving `prism.quickme.at`, each pod a replica of Prism's Rocky database (`docs/worker.md`). `worker/Dockerfile` builds the image `ghcr.io/bierdav/prism-worker`, which also carries `prism` |
 | `rocky-prism/`, `rocky-prism-ffi/`, `uniffi-bindgen/` | Prism's Rocky schema and client API, shared by the worker and the apps, and the apps' bindings to it |
 | `deploy/` | The Kubernetes manifests Argo CD deploys (`apps/prism.yaml` in selfhosted-platform); CI pins the image here |
@@ -593,10 +593,7 @@ machine and shows on the Subscriptions tab's recent notifications.
   retries for 429 and 5xx. The old single `url` still works. `PRISM_URL`
   selects one endpoint. `PRISM_CLIENT_CONFIG`, `PRISM_TOKEN` and
   `PRISM_TOKEN_FILE` override the file path or its credentials.
-- `prism publish` uses the first loopback URL in `urls`, defaulting to
-  `http://127.0.0.1:7412`. During rollout a legacy `url` is a fallback if
-  the local API cannot be reached. `PRISM_URL` can select an explicit
-  endpoint. `prism pair` and `machines` use the loopback
+- `prism pair` and `machines` use the loopback
   address on a dev host with the new config. Worker pods retain their
   existing admin defaults. Fleet installs the CLI, configuration and machine
   token through the `prism-client` trait.

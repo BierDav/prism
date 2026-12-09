@@ -164,26 +164,10 @@ impl Client {
     }
 
     pub fn from_env(env: Env) -> Result<Self, String> {
-        Self::configured(env, false)
-    }
-
-    pub fn publish_from_env(env: Env) -> Result<Self, String> {
-        Self::configured(env, true)
-    }
-
-    fn configured(env: Env, publish: bool) -> Result<Self, String> {
         let (path, cfg) = client_config(env)?;
         let var = |name: &str| env(name).filter(|v| !v.is_empty());
         let urls = if let Some(url) = var("PRISM_URL") {
             vec![url]
-        } else if publish {
-            let mut urls = vec![cfg.loopback_url().to_string()];
-            // Keep publishing through the workers on machines with the
-            // legacy config until their own API is available.
-            if cfg.urls.is_empty() && !cfg.url.is_empty() && cfg.url != urls[0] {
-                urls.push(cfg.url);
-            }
-            urls
         } else if cfg.urls.is_empty() {
             vec![cfg.url]
         } else {
@@ -234,17 +218,6 @@ impl Client {
         Ok(client)
     }
 
-    /// The ports of the loopback URLs this client calls: the local Prism
-    /// API, which `prism publish` must never publish.
-    pub fn local_ports(&self) -> Vec<u16> {
-        self.urls
-            .iter()
-            .filter_map(|url| reqwest::Url::parse(url).ok())
-            .filter(is_loopback_url)
-            .filter_map(|url| url.port_or_known_default())
-            .collect()
-    }
-
     /// Sends a request and returns the answer's body.
     pub fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Vec<u8>, String> {
         self.send_to(method, path, body, None)
@@ -263,7 +236,7 @@ impl Client {
     /// connection, an answer of 429 or 5xx) the request may have been taken,
     /// so it is resent only to that same server, and only when a resend is
     /// harmless: GET, HEAD, PUT and DELETE. A POST (a report, a
-    /// notification, a publication) is never sent again once any byte of it
+    /// notification) is never sent again once any byte of it
     /// may have arrived, `Idempotency-Key` or not: behind the workers'
     /// ingress a resend can reach another pod, whose replay cache never saw
     /// the first, and older servers ignore the key. Only 429, which Prism
@@ -603,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn publish_and_admin_use_the_local_api() {
+    fn the_admin_client_uses_the_local_api() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("client.json");
         let vars = [
@@ -624,24 +597,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(Client::from_env(&read).unwrap().urls, [remote, local]);
-        assert_eq!(Client::publish_from_env(&read).unwrap().urls, [local]);
         assert_eq!(Client::admin_from_env(&read).unwrap().urls, [local]);
 
         std::fs::write(&config, serde_json::json!({"urls": [remote]}).to_string()).unwrap();
-        assert_eq!(
-            Client::publish_from_env(&read).unwrap().urls,
-            [LOCAL_HOST_API]
-        );
         assert_eq!(
             Client::admin_from_env(&read).unwrap().urls,
             [LOCAL_HOST_API]
         );
 
         std::fs::write(&config, serde_json::json!({"url": legacy}).to_string()).unwrap();
-        assert_eq!(
-            Client::publish_from_env(&read).unwrap().urls,
-            [LOCAL_HOST_API, legacy]
-        );
         assert_eq!(Client::admin_from_env(&read).unwrap().urls, [legacy]);
     }
 

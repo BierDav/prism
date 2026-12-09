@@ -92,11 +92,6 @@ const MODEL_SETTING: &str = "model";
 const ANDROID_SETTINGS: &str = "android.settings.";
 /// The `settings` key the leader names the cluster machine with.
 const CLUSTER_MACHINE_SETTING: &str = "cluster_machine";
-/// Ended publications the list still shows for this long.
-const PUBLICATION_RECENT_SECS: i64 = 24 * 60 * 60;
-/// The links' domain and short host while the leader has written none
-/// (`publish.links`, worker/src/publications.rs).
-pub(crate) const PUBLISH_DOMAIN: &str = "quickme.at";
 
 struct Reply {
     status: i32,
@@ -629,22 +624,6 @@ impl Api {
                 })
                 .await?;
                 ok(json!({"message": message_json(&row, now_unix())}))
-            }
-            ("GET", ["v1", "publications"]) => self.publications().await,
-            ("POST", ["v1", "publications", id, "stop"]) => {
-                // The owner ends a publication (worker/src/publications.rs);
-                // its `prism publish` sees it at its next renewal and stops.
-                let (c, id) = (&self.client, id.to_string());
-                let by = if self.device.is_empty() {
-                    "device"
-                } else {
-                    self.device.as_str()
-                };
-                let row = retrying(|| {
-                    c.end_publication(&id, None, rocky_prism::END_STOPPED, by, now_unix())
-                })
-                .await?;
-                ok(json!({"ok": true, "state": row.state_at(now_unix())}))
             }
             ("PUT", ["v1", "presence"]) => {
                 // Whether the owner is at this Mac (rocky-prism's presence.rs).
@@ -1636,66 +1615,6 @@ impl Api {
         )))
     }
 
-    // --- Publications ---------------------------------------------------------
-
-    /// `GET /v1/publications`: the live ones, newest first, then those that
-    /// ended within [`PUBLICATION_RECENT_SECS`], most recently ended first.
-    async fn publications(&self) -> Result<Reply, ApiError> {
-        let links = self
-            .client
-            .get_setting(prism_worker::publications::PUBLISH_LINKS_SETTING)
-            .await?
-            .map(|s| parse(&s))
-            .unwrap_or(Value::Null);
-        let host = |key: &str| match links[key].as_str() {
-            Some(h) if !h.is_empty() => h.to_string(),
-            _ => PUBLISH_DOMAIN.to_string(),
-        };
-        let (domain, short_host) = (host("domain"), host("shortHost"));
-        let now = now_unix();
-        let (mut live, mut ended): (Vec<_>, Vec<_>) = self
-            .client
-            .list_publications()
-            .await?
-            .into_iter()
-            .partition(|p| p.live_at(now));
-        // A lapsed one that `prism publish` took back (same machine, name and
-        // code) is that live one, not another entry.
-        ended.retain(|p| {
-            publication_ended_at(p) >= now - PUBLICATION_RECENT_SECS
-                && !live
-                    .iter()
-                    .any(|l| l.machine == p.machine && l.name == p.name && l.code == p.code)
-        });
-        live.sort_by_key(|p| std::cmp::Reverse(p.created_at));
-        ended.sort_by_key(|p| std::cmp::Reverse(publication_ended_at(p)));
-        let out: Vec<Value> = live
-            .iter()
-            .chain(&ended)
-            .map(|p| {
-                json!({
-                    "publicationId": p.publication_id,
-                    "machine": p.machine,
-                    "name": p.name,
-                    "code": p.code,
-                    "url": format!("https://{}.{domain}/", p.name),
-                    "shortUrl": format!("https://{short_host}/{}", p.code),
-                    "target": p.target,
-                    "title": p.title,
-                    "authenticated": p.authenticated(),
-                    "state": p.state_at(now),
-                    "endReason": p.end_reason_at(now),
-                    "createdAt": p.created_at,
-                    "expiresAt": p.expires_at,
-                    "deadline": p.deadline,
-                    "verifiedAt": p.verified_at,
-                    "endedAt": if p.live_at(now) { 0 } else { publication_ended_at(p) },
-                })
-            })
-            .collect();
-        ok(json!({"publications": out}))
-    }
-
     // --- Model and reasoning --------------------------------------------------
 
     async fn default_model(&self) -> Result<Option<Value>, ApiError> {
@@ -1864,18 +1783,6 @@ fn pending_detail(reply: Reply, unreachable: &Option<String>) -> Reply {
     Reply {
         body: detailed(reply.body, unreachable),
         ..reply
-    }
-}
-
-/// When a publication that is no longer live ended: when it was marked
-/// ended, or, until the leader marks it, when its lease or deadline passed.
-fn publication_ended_at(p: &rocky_prism::PublicationRow) -> i64 {
-    if p.ended_at > 0 {
-        p.ended_at
-    } else if p.deadline > 0 {
-        p.deadline.min(p.expires_at)
-    } else {
-        p.expires_at
     }
 }
 

@@ -152,7 +152,7 @@ its current status, which the phone draws with the thread's activity
 (`GET /v1/agents/{id}/activity` answers it as `statusSurface`,
 docs/prism-api.md). Each call replaces the status; the thread chooses the
 layout and changes it whenever its task changes. A thread Prism starts on
-a dev host (a machine in the worker's `publish.machines`) is told so in
+a dev host (a machine in the worker's `dev_hosts`) is told so in
 its first message (`SDK_PROMPT_NOTE`, worker/src/agent_status.rs); threads
 it starts elsewhere are not, since the SDK is installed only on dev hosts.
 Fleet tells other T3 threads only in its `full` agent-instructions
@@ -243,7 +243,7 @@ with an uncertain delivery outcome. A late confirmation can still record
 the actual outcome.
 
 **Trust boundary:** `POST /v1/outbound-messages` requires
-`Permission::DevHost` (a host's machine token from `publish.machines`),
+`Permission::DevHost` (a host's machine token from `dev_hosts`),
 assigns one designated sender phone deterministically
 (`outbound.sender_device` setting, else the lexicographically first device in
 `cfg.devices`), and keys the row deterministically by `(machine, requestId)`

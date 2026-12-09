@@ -4,11 +4,9 @@
 
 import at.quickme.prism.core.Schedule
 import at.quickme.prism.shared.Automation
-import at.quickme.prism.shared.MicroApp
 import at.quickme.prism.shared.MicroAppCard
 import at.quickme.prism.shared.Rule
 import at.quickme.prism.shared.Rules
-import at.quickme.prism.shared.SpaceOverview
 import at.quickme.prism.shared.SpaceThread
 import at.quickme.prism.shared.Subscription
 
@@ -85,9 +83,6 @@ internal fun subscriptionsChecks() {
     check(Rules.automationTrigger(Automation("a1", triggerKind = "interval", intervalSecs = 300)) == "Every 5 min", "interval trigger")
     check(Rules.automationTrigger(Automation("a2")) == "Always on", "daemon trigger")
     check(rules.first { it.key == "a-a2" }.action == "Run script · serve Dashboard", "automation action names its micro-app")
-    val spaces = listOf(SpaceOverview("sp-1", name = "preview", microAppName = "preview-app"))
-    val apps = listOf(MicroApp("preview-app"), MicroApp("solo"))
-    check(Rules.standaloneApps(apps, spaces).map { it.name } == listOf("solo"), "a Space's own app is not listed again")
     check(SpaceThread("thr-1", environmentId = "env a").appLink == "t3code://threads/env%20a/thr-1", "a Space thread opens in T3")
     check(SpaceThread("thr-1").appLink == null, "no environment, no T3 link")
 

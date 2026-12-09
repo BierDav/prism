@@ -69,16 +69,6 @@ private fun objectTests() {
         """{"id":"t4","projectId":"repo:x/prism","projectIcon":{"kind":"emoji","emoji":"🚀"},"projectFavicon":"rev-1"}""",
     ).projectLook
     check(chosen != null && !chosen.usesFavicon && chosen.icon?.emoji == "🚀") { "chosen icon wins: $chosen" }
-    // GET /v1/publications' objects (rocky-prism-ffi's api.rs).
-    val publication = json.decodeFromString(
-        Publication.serializer(),
-        """{"publicationId":"p-1","machine":"david-mm","name":"demo","code":"4821","url":"https://demo.quickme.at/",
-           "shortUrl":"https://quickme.at/4821","target":"localhost:5173","title":"","authenticated":true,
-           "state":"ended","endReason":"expired","createdAt":100,"expiresAt":220,"deadline":0,"verifiedAt":110,"endedAt":220}""",
-    )
-    check(publication.host == "demo.quickme.at" && publication.shortLink == "quickme.at/4821") { "links: $publication" }
-    check(!publication.live && publication.about == "localhost:5173" && publication.authenticated) { "publication: $publication" }
-    check(publication.endText == "Lost touch with david-mm") { "end: ${publication.endText}" }
     check(json.decodeFromString(Alert.serializer(), """{"id":1,"name":"","alertname":"X","agents":null}""").title == "X")
 
     val groups = groupAlerts(

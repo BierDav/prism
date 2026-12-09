@@ -142,8 +142,6 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   read; both in docs/direct-fix.md), `prism.launch.<table>.<request_id>#…`
   (a request's launch record, one row per attempt, state and writer,
   "Launch records").
-- `publications(...)`: services the dev hosts publish while `prism publish`
-  runs ("Publications").
 - `android_releases(package, version_code, version_name, sha256, size, uploaded_at, uploaded_by, stored_on)`:
   the published Android release per package. The APK (up to 200 MiB) stays
   off Rocky so it does not bloat phone and Mac replicas: the worker that
@@ -350,7 +348,7 @@ Switch-on order:
 The same leader loop numbers alerts, reconciles them with Alertmanager,
 posts ntfy pushes,
 handles requests and `auto` picks, watches
-Fork Kit and CI, runs subscriptions, expires and announces publications, and
+Fork Kit and CI, runs subscriptions, and
 publishes `t3.config`. The leader writes `prism.leader` with `holder`, `node`
 and `since` when the holder or its Rocky node changes (bypassing the 60 s
 anti-oscillation cooldown on a genuine leadership acquisition). Probes and
@@ -790,11 +788,9 @@ The worker keeps the paths that outside callers use:
   finished), never the image, and the worker verifies the signature against
   the agent ID before handing the raw ID to `t3_thread_send_attachments`. See
   `docs/prism-api.md`.
-- `POST /v1/publications`, `PUT|DELETE /v1/publications/{id}`: `prism
-  publish` creates, renews and ends a publication (machine token, "Publications")
 - `GET /v1/memories[?q=]`, `GET|PUT|DELETE /v1/memories/{key}`: the
   agents' shared memory (machine token of a dev host, one in
-  `publish.machines`; worker/src/memories.rs, rocky-prism/src/memories.rs,
+  `dev_hosts`; worker/src/memories.rs, rocky-prism/src/memories.rs,
   table `memories`). It is the owner's, tied to no chat thread or harness
   session. A key is letters, digits, `.`, `_`, `-` and `:` (at most 128
   bytes). `GET ?q=` keeps the memories whose key, content or tags hold all
@@ -1257,7 +1253,8 @@ device's own person are never demoted.
 Making or ending an admin takes the database's root key (the 24-word phrase
 in the `prism-root.key` of the replica that created the database), and only
 an admin replica can ask Rocky to do it. The worker serves two routes for this on its internal edge port (8081,
-`PRISM_WORKER_EDGE_BIND`), which no ingress exposes, so the root key never
+`PRISM_WORKER_EDGE_BIND`), which no Service or ingress exposes (the job
+reaches it by the pod's name in the headless `prism-worker` Service), so the root key never
 passes through prism.quickme.at. They take the admin token, derived from
 `PRISM_EVENT_KEY`; the root key is the real gate.
 
@@ -1325,7 +1322,6 @@ settings are environment variables:
 | `PRISM_HOST_NETBIRD_ADDRESS` | Override the detected NetBird IPv4 address for the default binds and advertised addresses. |
 | `PRISM_HOST_ADVERTISE` | The contact's address (default `tcp://<NetBird address>:<port>`, an address so no peer depends on NetBird's DNS). |
 | `PRISM_HOST_HEALTH_BIND` | HTTP API listeners, including `GET /health` (default: this host's NetBird address and `127.0.0.1`, port 7412). Accepts a comma-separated list. An explicit wildcard binds every interface, logs a warning, and always serves `/health` only. |
-| `PRISM_HOST_TRAEFIK_TOKEN(_FILE)` | Shared-secret bearer token required for `GET /traefik` on every listener. Without it, `GET /traefik` returns 401. |
 | `PRISM_HOST_APK_STORE` | Where uploaded APKs are stored: `relay` (default during rollout, passes uploads to `PRISM_HOST_CLUSTER_URL` so `stored_on` names a worker pod) or `local` (stored on this host once every serving worker can relay from hosts). |
 | `PRISM_HOST_CONFIG` | The HTTP API settings file (default `/etc/prism/config.json`). Its `machines.<name>.prism_url` entries are the only addresses this host fetches other hosts' APKs from. |
 | `PRISM_EVENT_KEY(_FILE)` | The worker event key from fleet. Machine tokens and admin tokens work on both servers. |
@@ -1370,12 +1366,7 @@ same admin token is required for pairing, machines, account limits, Rocky
 contact, invitations, peers, members, unlink, link requests, link approval and
 admin promotion. Run these commands on a dev host using
 `http://127.0.0.1:7412`, or keep using the worker pod during rollout. An admin
-request to the NetBird listener gets 403. `prism publish` rejects the local
-Prism API's own ports as a target.
-
-`GET /traefik` requires the bearer token configured in
-`PRISM_HOST_TRAEFIK_TOKEN(_FILE)` on every listener, loopback included.
-Without a configured token it answers 401 to everyone.
+request to the NetBird listener gets 403.
 
 Fleet provides the event key (`PRISM_EVENT_KEY_FILE`) and `/etc/prism/config.json`
 using the same JSON schema as the worker's `/config/config.json`, with URLs
@@ -1390,17 +1381,7 @@ reachable from the dev hosts:
     "david-server": { "aliases": ["server"], "t3_url": "http://100.64.x.x:3773", "t3_token": "T3_TOKEN_DAVID_SERVER" },
     "david-mm-linz": { "prism_url": "http://100.64.x.y:7412" }
   },
-  "publish": {
-    "machines": { "david-tp": "100.64.x.x" },
-    "domain": "quickme.at",
-    "short_host": "quickme.at",
-    "port_min": 47000,
-    "port_max": 47099,
-    "max_seconds": 604800,
-    "reserved": ["prism", "auth"],
-    "auth_url": "http://100.64.x.x:4180",
-    "sign_in_url": "https://auth.quickme.at/"
-  },
+  "dev_hosts": { "david-tp": "100.64.x.x" },
   "android_publishers": ["github-actions", "david-mm-linz"],
   "devices": { "phone": { "key": "ssh-ed25519 ..." } },
   "metrics_url": "https://clickhouse.quickme.at",
@@ -1411,13 +1392,22 @@ reachable from the dev hosts:
 }
 ```
 
-It keeps publication, machine and publisher settings aligned with the workers;
+It keeps dev-host, machine and publisher settings aligned with the workers;
 omit optional URLs (`metrics_url`, `placement_log_url`, `run_records_url`,
 `telemetry_url`) when not enabled. Only local fleet config is trusted: the host
-never loads publisher allowlists, publication policy or server connections from
+never loads publisher allowlists, dev hosts or server connections from
 replicated Rocky settings. Without `/etc/prism/config.json`, those features stay
 off (safe defaults) and the host logs it once at startup until fleet renders the
 file and the host restarts.
+
+`dev_hosts` names the dev hosts and their NetBird addresses (100.64.0.0/10):
+the machines whose agents may use the dev-host routes (the SDK's memory,
+status and messages). It replaces the retired `publish` block. A config that
+still has `publish` loads: its `publish.machines` stands in for `dev_hosts`
+while `dev_hosts` is absent, and its other keys are ignored. The config the
+leader publishes mirrors `dev_hosts` into `publish.machines`, so a worker or
+host that predates the rename keeps reading it. Remove the fallback once no
+config carries `publish`.
 
 APK files live under `PRISM_HOST_DATA`. A server missing a file fetches it once
 and verifies the size and SHA-256 against the release row before caching it.
@@ -1492,7 +1482,7 @@ readers) and
 
 `prism` tries the next URL only when the connection to one failed before
 any byte of the request was sent (refused, unreachable, no DNS, connect
-timeout). A POST (`prism run`'s report, `prism notify`, a publication) is
+timeout). A POST (`prism run`'s report, `prism notify`) is
 never sent again once it may have arrived: a timeout after sending is
 reported as an error, because behind the workers' ingress a resend can reach
 another pod, and the `Idempotency-Key` it carries is deduplicated only in one
@@ -1505,7 +1495,7 @@ DELETE are retried on the server that may have taken them, after a 5xx too.
 
 The legacy single `"url"` key still works. T3 no longer syncs placement
 with Prism (docs/placement.md). The pod leader continues
-to push the alerts opened or ended by hosts. Health probes and Traefik polls
+to push the alerts opened or ended by hosts. Health probes
 perform no replicated writes.
 
 ### The replica and the mesh
@@ -1993,99 +1983,24 @@ hour per project and only when T3's `fileRevision` changed, into
 `project_icons` (base64). A file over 48 KiB is not kept: Rocky's frames are
 small, and the apps then draw their own icon.
 
-## Publications
+## Publications (retired)
 
-`prism publish [--name NAME] [HOST:]PORT` on a dev host publishes a local
-service at `https://<name>.quickme.at/` and the short link
-`https://quickme.at/<code>` (four digits) for as long as that process runs,
-for showing a project from abroad. It is never for lasting exposure: the
-route exists only while the process holds the publication's lease, and the
-process is the forwarder the edge reaches.
-
-1. The process listens on the machine's NetBird address, on a port in
-   `publish.port_min..=port_max` (default 47000-47099, which fleet opens on
-   the dev hosts' NetBird interface), and forwards each connection to the
-   service. It answers everything under `/.well-known/prism-publish/` itself
-   (its nonce, or 404) and closes the connection, never forwarding it.
-2. It asks its local Prism host for the publication over loopback
-   (`POST /v1/publications`, machine token).
-   Only the machines in `publish.machines` may publish, each from the
-   NetBird address configured there (100.64.0.0/10 only, so a publication
-   can never route into the cluster), and never a name in `publish.reserved`
-   or the worker's own list, or one that is live already. The worker picks a
-   code no publication of the last week used, so an old short link never
-   leads to someone else's service. Without `--name` the process takes the
-   working directory's name, or the next free `<name>-2`... It ends after
-   `--for` or `publish.max_seconds` (default 7 days) regardless.
-3. Edge Traefik polls `GET /traefik` on the workers' internal port
-   (`PRISM_WORKER_EDGE_BIND`, default `:8081`, the `prism-worker-edge`
-   Service; no Ingress routes it) every 5 seconds, its HTTP provider
-   (selfhosted-platform's `values/traefik.yaml`). Each host also serves
-   the same `GET /traefik` document on port 7412 for the later edge cutover.
-   The edge routes `Host(<name>.<domain>)`
-   at priority 2, so every Ingress of the cluster outranks a publication and a
-   name that belongs to a service just doesn't reach the process. The short
-   link is a 302 at priority 1000 on `short_host` (`Path(/<code>)`), above the
-   homepage. TLS is the edge's wildcard certificate. Responses carry
-   `X-Robots-Tag: noindex`. By default the service sees the forwarder's
-   address as `Host` (dev servers such as Vite accept IP addresses), and the
-   public name in `X-Forwarded-Host`; `--keep-host` passes the public `Host`.
-   The answer is never empty (a placeholder router), because Traefik keeps a
-   provider's last configuration when the next one is empty.
-4. The process fetches its probe through the public URL until its forwarder
-   answers (a name that belongs to a cluster service never does; the process
-   keeps waiting and says so), then renews with `verified`: only then does the leader push
-   `publication.live`, which the phone keeps in the shade with Open, Copy
-   link and Stop. Both apps list the live ones, and those that ended in the
-   last day, at the top of their Machines tab with each link's QR code
-   (`GET /v1/publications` in the replica, docs/prism-api.md).
-5. It renews the lease (120 seconds) every 30 seconds
-   (`PUT /v1/publications/{id}`). Ctrl-C, SIGTERM or SIGHUP end it
-   (`DELETE`, reason `closed`). Stop on the phone or `POST
-   /v1/publications/{id}/stop` in the replica ends it as `stopped`; the next
-   renewal answers `state: ended` and the process exits (code 3). A process
-   that is killed outright stops renewing: the route lapses with the lease
-   and the leader marks it `expired`. Every end pushes `publication.ended`.
-6. The process never gives up on its own. Without the service, NetBird, the
-   network or the workers it waits and keeps trying (backing off to 30
-   seconds, one line per change of state). A renewal that answers `expired`
-   (offline for longer than the lease, a laptop that slept) makes it ask
-   again with `resumes`: the worker gives a publication of the same machine
-   whose lease lapsed its name, code and deadline back, never one that was
-   stopped, closed or ran out of time, and the phone is told it is live
-   again. Only Ctrl-C/SIGTERM/SIGHUP, Stop, the deadline or a refusal that
-   trying again can't change (403, 400) end it.
-
-`--authenticated` lets only the owner through, signed in with QuickMe. The
-row's flags say so (`PUBLICATION_AUTHENTICATED`, in the `keep_host` column),
-written with the publication itself, so no worker ever sees the route
-without it. A worker routes it only when `publish.auth_url` names the
-sign-in, selfhosted-platform's `publish-auth` oauth2-proxy
-(`manifests/auth-pilot/publish-auth.yaml`, Logto client `quickmepublish`,
-whose redirect URI is `https://*.quickme.at/oauth2/callback`): its main
-router gets the proxy as forwardAuth, `/oauth2/` on that host goes to the
-proxy, and the probe gets a router and a service of its own without the
-sign-in. That service's connections carry only probes, which the forwarder
-answers and closes, so nothing on them reaches the service. The session is a
-`__Host-` cookie of that one host. The process checks, before it reports the
-publication and with every check after, that an anonymous request is sent to
-`publish.sign_in_url` (or refused); if one ever reaches the service, it ends
-the publication and exits. A worker that doesn't know the flag answers
-without `authenticated`, and the process ends what it got at once.
-
-`publications(publication_id, machine, name, code, address, port, target, title, keep_host, created_at, renewed_at, expires_at, deadline, verified_at, ended_at, end_reason, ended_by, updated_at)`
-holds one row per publication, replaced on every write; reads merge the rows
-a race between workers can leave, and an ended row always wins, so a
-renewal can't bring a stopped publication back. Ended rows stay a week. While
-no worker answers Traefik keeps its last routes, but a publication whose
-process stopped has no forwarder left to reach.
+`prism publish` and the micro apps are gone; T3's share replaces them. The
+`publications` and `micro_apps` tables stay in the Rocky schema, unused, so
+live replicas still open, until a later schema version drops them. `GET
+/traefik`, edge Traefik's HTTP provider for both, is gone from the hosts and
+the workers' internal port (which keeps the admin promotion), and so are
+`PRISM_HOST_TRAEFIK_TOKEN` and the `prism-worker-edge` Service. Traefik keeps a provider's last configuration
+when the provider fails, so the edge's provider for it must go too
+(selfhosted-platform), or its last routes to the dev hosts' ports
+47000-47099 stay.
 
 ## Deploying mesh leadership
 
 Fleet supplies `/etc/prism/config.json` on dev hosts. `PRISM_CONFIG`
 overrides the path. A host without either file can still sync and run its
 own requests. A host with a file leads once `mesh.leader` names it.
-Distribute the machine, workspace and publication configuration to every
+Distribute the machine, workspace and dev-host configuration to every
 host that may be named so it can publish the same device config and take
 over requests.
 

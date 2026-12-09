@@ -62,11 +62,7 @@ async fn the_host_serves_the_api_to_everyone_and_admin_to_loopback_only() {
         "",
         env(&vars),
     );
-    let app = host_router(
-        state,
-        HealthAnswer::shared("david-mb"),
-        TraefikAccess::with_token("edge-token"),
-    );
+    let app = host_router(state, HealthAnswer::shared("david-mb"));
     let machine = machine_token(KEY, "david-tp").expect("token");
     let admin = admin_token(KEY).expect("admin");
     let netbird = Some(false);
@@ -88,47 +84,14 @@ async fn the_host_serves_the_api_to_everyone_and_admin_to_loopback_only() {
         call(&app, "GET", "/v1/health", None, netbird).await,
         (StatusCode::OK, json!({"ok": true}))
     );
-    // /traefik names every publication and its backend: requires the edge's
-    // bearer token on every listener (including loopback; a machine token is
-    // not it).
-    for (token, peer) in [
-        (None, netbird),
-        (Some(machine.as_str()), netbird),
-        (Some("edge-token-not"), netbird),
-        (None, local),
-        (Some(machine.as_str()), local),
-    ] {
-        let (status, body) = call(&app, "GET", "/traefik", token, peer).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{token:?} {peer:?}");
-        assert_eq!(body["code"], "traefik_token");
-    }
-    for (token, peer) in [(Some("edge-token"), netbird), (Some("edge-token"), local)] {
-        let (status, traefik) = call(&app, "GET", "/traefik", token, peer).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(traefik["http"]["routers"].is_object(), "{traefik}");
-    }
-    let unconfigured = host_router(
-        host_state(
-            Arc::clone(&client),
-            "david-mb",
-            dir.path(),
-            Config::parse("{}").expect("cfg"),
-            "",
-            env(&vars),
-        ),
-        HealthAnswer::shared("david-mb"),
-        TraefikAccess::default(),
-    );
+    // /traefik, edge Traefik's provider for `prism publish` and the micro
+    // apps, is gone with them.
     for peer in [netbird, local] {
         assert_eq!(
-            call(&unconfigured, "GET", "/traefik", Some("anything"), peer)
-                .await
-                .0,
-            StatusCode::UNAUTHORIZED,
-            "without a configured token /traefik is refused on every listener"
+            call(&app, "GET", "/traefik", None, peer).await.0,
+            StatusCode::NOT_FOUND
         );
     }
-    drop(unconfigured);
 
     // Admin routes: refused to a NetBird peer even with the admin token, and
     // to a request that carries no peer; answered on loopback.
@@ -219,7 +182,6 @@ async fn a_host_takes_its_own_machine_token_without_the_event_key() {
                 env(vars),
             ),
             HealthAnswer::shared("david-mb"),
-            TraefikAccess::default(),
         )
     };
     let local = Some(true);
@@ -286,7 +248,7 @@ async fn a_host_takes_its_own_machine_token_without_the_event_key() {
 
 /// Review finding 1: only fleet's local file configures a host. A config
 /// some replica published in `settings` (it could name any publisher or
-/// publication policy) is never read: without the file every configured
+/// dev host) is never read: without the file every configured
 /// feature is off, and an APK upload with a machine token the replicated
 /// config would allow is refused.
 #[tokio::test]
@@ -318,14 +280,14 @@ async fn the_host_reads_its_config_from_fleet_only() {
     let (cfg, source) = host_config(env(&vars)).expect("file");
     assert_eq!(source, ConfigSource::File(file.display().to_string()));
     assert_eq!(cfg.metrics_url, "https://clickhouse.quickme.at");
-    assert!(cfg.publish.machines.is_empty() && cfg.android_publishers.is_empty());
+    assert!(cfg.dev_hosts.is_empty() && cfg.android_publishers.is_empty());
     let vars = [("PRISM_HOST_CONFIG", "/nonexistent/config.json".to_string())];
     assert!(host_config(env(&vars)).is_err());
     if !Path::new(DEFAULT_HOST_CONFIG).exists() {
         let (cfg, source) = host_config(env(&[])).expect("defaults");
         assert_eq!(source, ConfigSource::Defaults);
         assert!(cfg.android_publishers.is_empty() && cfg.devices.is_empty());
-        assert!(cfg.publish.machines.is_empty() && cfg.metrics_url.is_empty());
+        assert!(cfg.dev_hosts.is_empty() && cfg.metrics_url.is_empty());
     }
 
     // A host without the file: david-tp's upload is refused, although the
@@ -342,7 +304,6 @@ async fn the_host_reads_its_config_from_fleet_only() {
             env(&key_vars),
         ),
         HealthAnswer::shared("david-mm-linz"),
-        TraefikAccess::default(),
     );
     let tp = machine_token(KEY, "david-tp").expect("token");
     let (status, _) = call(
@@ -506,7 +467,7 @@ async fn a_host_takes_the_machines_checks_and_the_leader_pushes_them() {
     let answer = HealthAnswer::shared("david-mb");
     let served = serve_api(
         &binds,
-        host_router(state, answer.clone(), TraefikAccess::default()),
+        host_router(state, answer.clone()),
         health_router(answer),
     )
     .await
@@ -647,7 +608,6 @@ async fn a_host_takes_the_machines_checks_and_the_leader_pushes_them() {
         for (method, path) in [
             (reqwest::Method::GET, "/v1/machines"),
             (reqwest::Method::POST, "/v1/rocky/invite"),
-            (reqwest::Method::GET, "/traefik"),
         ] {
             let res = http
                 .request(method.clone(), format!("{remote}{path}"))
@@ -657,19 +617,13 @@ async fn a_host_takes_the_machines_checks_and_the_leader_pushes_them() {
                 .send()
                 .await
                 .expect("admin call");
-            assert!(
-                matches!(
-                    res.status(),
-                    reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::UNAUTHORIZED
-                ),
-                "{method} {path}: {}",
-                res.status()
+            assert_eq!(
+                res.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "{method} {path}"
             );
             let body: Value = res.json().await.expect("json");
-            assert!(
-                body["code"] == "loopback_only" || body["code"] == "traefik_token",
-                "{method} {path}: {body}"
-            );
+            assert_eq!(body["code"], "loopback_only", "{method} {path}: {body}");
         }
         eprintln!("checked: admin routes refused over {remote} on a real socket");
     }

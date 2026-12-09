@@ -2,9 +2,6 @@
 // of every fleet host and cluster node, with the last two hours of CPU, from
 // the Prism server (GET /v1/machines/metrics). It reloads every 30 seconds
 // while the popout shows it; click a host for memory history, load and swap.
-// Above them, while a dev host publishes a service (`prism publish`) or one
-// ended in the last day, what is published, from the replica: open, copy,
-// show as a QR code or stop each.
 
 import AppKit
 import PrismShared
@@ -56,10 +53,7 @@ struct MachinesView: View {
         case .connecting where store.hostMetrics == nil:
             EmptyState(title: "Waiting for Prism's replica…", detail: nil, loading: true)
         default:
-            if !store.publications.isEmpty {
-                // The publications come from the replica: shown whatever the metrics do.
-                list(store.hostMetrics ?? [])
-            } else if let hosts = store.hostMetrics {
+            if let hosts = store.hostMetrics {
                 if hosts.isEmpty {
                     EmptyState(symbol: "server.rack", title: "No metrics", detail: "No machine has reported metrics in the last week.")
                 } else {
@@ -88,19 +82,6 @@ struct MachinesView: View {
         ].filter { !$0.1.isEmpty }
         return PopoutScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                if !store.publications.isEmpty {
-                    PublishedSection(store: store)
-                    if store.hostMetrics == nil && store.metricsError == nil {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text("Loading metrics…")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 14)
-                        .padding(.top, 10)
-                    }
-                }
                 if let error = store.metricsError {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
@@ -327,172 +308,6 @@ private struct HostRow: View {
             Text(value).monospacedDigit()
         }
         .font(.caption)
-    }
-}
-
-/// The publications: live ones with their actions, ended ones dimmed.
-private struct PublishedSection: View {
-    @ObservedObject var store: PrismStore
-
-    var body: some View {
-        let list = store.publications
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                SectionLabel("Published")
-                Text("\(list.filter(\.live).count)")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 3)
-            if let error = store.publicationError {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 4)
-            }
-            ForEach(list, id: \.publicationId) { p in
-                PublicationRow(publication: p, stopping: store.stoppingPublications.contains(p.publicationId)) {
-                    store.stopPublication(p)
-                }
-            }
-        }
-    }
-}
-
-private struct PublicationRow: View {
-    let publication: Publication
-    let stopping: Bool
-    let stop: () -> Void
-    @State private var showsQR = false
-    @State private var confirmsStop = false
-    @State private var copied = false
-
-    var body: some View {
-        let p = publication
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Image(systemName: "globe")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(p.live ? Color.accentColor : .secondary)
-                Text(visible(p.host))
-                    .font(.callout.weight(.semibold))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if p.authenticated {
-                    Image(systemName: "lock.fill")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.secondary)
-                        .help("QuickMe sign-in: only you get through")
-                        .accessibilityLabel("QuickMe sign-in")
-                }
-                Spacer(minLength: 4)
-                HostBadge(host: p.machine)
-            }
-            if !p.about.isEmpty {
-                Text(visible(p.about))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            Text(timeLine)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            if p.live { actions }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .opacity(p.live ? 1 : 0.55)
-        .confirmationDialog("Stop publishing \(p.host)?", isPresented: $confirmsStop) {
-            Button("Stop", role: .destructive, action: stop)
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("\(p.host) and \(p.shortLink) stop working at once, and prism publish on \(p.machine) ends.")
-        }
-    }
-
-    private var actions: some View {
-        let p = publication
-        return HStack(spacing: 6) {
-            Button {
-                if let url = URL(string: p.url) { NSWorkspace.shared.open(url) }
-            } label: {
-                Label("Open", systemImage: "arrow.up.right.square")
-            }
-            Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(p.url, forType: .string)
-                copied = true
-                Task {
-                    try? await Task.sleep(for: .seconds(1.5))
-                    copied = false
-                }
-            } label: {
-                Label(copied ? "Copied" : "Copy link", systemImage: copied ? "checkmark" : "doc.on.doc")
-            }
-            Button {
-                showsQR.toggle()
-            } label: {
-                Label("QR", systemImage: "qrcode")
-            }
-            .popover(isPresented: $showsQR, arrowEdge: .bottom) {
-                PublicationQR(publication: p)
-            }
-            Spacer(minLength: 4)
-            Button(stopping ? "Stopping…" : "Stop") { confirmsStop = true }
-                .disabled(stopping)
-        }
-        .controlSize(.small)
-        .labelStyle(.titleAndIcon)
-    }
-
-    /// "since 25 min ago · ends in 3 h 35 min · quickme.at/4821", or why and when it ended.
-    private var timeLine: String {
-        let p = publication
-        let now = Date()
-        func relative(_ epoch: Int64) -> String {
-            Date(epoch: epoch).formatted(.relative(presentation: .numeric, unitsStyle: .abbreviated))
-        }
-        if p.live {
-            var parts = ["since " + relative(p.createdAt)]
-            if p.deadline > 0 {
-                parts.append("ends in " + HostText.duration(Date(epoch: p.deadline).timeIntervalSince(now)))
-            }
-            if !p.shortLink.isEmpty { parts.append(p.shortLink) }
-            return parts.joined(separator: " · ")
-        }
-        return ([p.endText] + (p.endedAt > 0 ? [relative(p.endedAt)] : [])).joined(separator: " · ")
-    }
-}
-
-/// A publication's QR code, large, with its short link to type underneath.
-private struct PublicationQR: View {
-    let publication: Publication
-
-    var body: some View {
-        VStack(spacing: 10) {
-            Text(visible(publication.host))
-                .font(.headline)
-            if let image = QR.image(publication.url) {
-                Image(decorative: image, scale: 1)
-                    .interpolation(.none)
-                    .resizable()
-                    .frame(width: 240, height: 240)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .accessibilityLabel("QR code of \(publication.url)")
-            }
-            Text(publication.shortLink)
-                .font(.system(.title3, design: .monospaced).weight(.semibold))
-                .textSelection(.enabled)
-            Text(publication.url)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-        }
-        .padding(16)
     }
 }
 

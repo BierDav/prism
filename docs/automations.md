@@ -34,7 +34,7 @@ Automations are stored in the `automations` table in Rocky (introduced in schema
 
 ## HTTP API
 
-All routes require a dev-host machine bearer token (`publish.machines`):
+All routes require a dev-host machine bearer token (`dev_hosts`):
 
 - `GET /v1/automations` — list all automations with parsed `microApp` cards and live `running` state
 - `GET /v1/automations/{id}` — get a single automation

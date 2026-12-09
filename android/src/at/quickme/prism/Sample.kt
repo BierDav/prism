@@ -32,7 +32,6 @@ import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismRequest
 import at.quickme.prism.shared.PrismResponse
 import at.quickme.prism.shared.PrismTransport
-import at.quickme.prism.shared.Publication
 import at.quickme.prism.shared.ProfileChoice
 import at.quickme.prism.shared.CatalogProject
 import at.quickme.prism.shared.ProjectCatalog
@@ -258,39 +257,6 @@ object Sample {
         )
     }
 
-    /** The publications stopped in sample mode, and when. */
-    private val stoppedPublications = mutableMapOf<String, Long>()
-
-    private fun publication(
-        id: String, machine: String, name: String, code: String, target: String, title: String,
-        since: Long, authenticated: Boolean = false, deadlineIn: Long = 0, endedAgo: Long = 0, endReason: String = "",
-    ): Publication {
-        val now = now()
-        val stopped = stoppedPublications[id]
-        val ended = stopped != null || endedAgo > 0
-        return Publication(
-            id, machine, name, code, "https://$name.quickme.at/", "https://quickme.at/$code", target, title,
-            authenticated = authenticated,
-            state = if (ended) "ended" else "live",
-            endReason = if (stopped != null) "stopped" else endReason,
-            createdAt = now - since,
-            expiresAt = if (ended) now - endedAgo else now + 90,
-            deadline = if (deadlineIn > 0) now + deadlineIn else 0,
-            verifiedAt = now - since + 4,
-            endedAt = stopped ?: if (endedAgo > 0) now - endedAgo else 0,
-        )
-    }
-
-    /** Live ones first, newest first, then those that ended (GET /v1/publications). */
-    internal fun publications(): List<Publication> = listOf(
-        publication("pub-shop", "david-mm", "shop", "4821", "localhost:5173", "Shop redesign, Vite dev server",
-            since = 25 * 60, authenticated = true, deadlineIn = 3 * 3600 + 35 * 60),
-        publication("pub-prism", "david-server", "prism-docs", "1907", "localhost:8000", "",
-            since = 2 * 86400 + 3 * 3600),
-        publication("pub-demo", "david-mm", "demo", "3362", "127.0.0.1:3000", "Demo for Anna",
-            since = 5 * 3600, endedAgo = 2 * 3600, endReason = "closed"),
-    ).sortedWith(compareBy<Publication> { !it.live }.thenByDescending { if (it.live) it.createdAt else it.endedAt })
-
     private val answered = mutableSetOf<String>()
 
     private fun ask(header: String, question: String, multi: Boolean, vararg options: Pair<String, String>) =
@@ -510,15 +476,6 @@ state.open = open;"""
                 }
                 r.method == "DELETE" && path.startsWith("/v1/subscriptions/") -> {
                     if (subscriptionsNow().removeAll { it.id == subscriptionId(path) }) buildJsonObject { put("ok", true) } else null
-                }
-                r.method == "GET" && path == "/v1/publications" -> buildJsonObject { put("publications", encode(publications())) }
-                r.method == "POST" && path.startsWith("/v1/publications/") && path.endsWith("/stop") -> {
-                    val id = java.net.URLDecoder.decode(path.split("/")[3], "UTF-8")
-                    if (publications().none { it.publicationId == id }) null
-                    else {
-                        stoppedPublications.getOrPut(id) { now() }
-                        buildJsonObject { put("ok", true); put("state", "ended") }
-                    }
                 }
                 r.method == "GET" && path == "/v1/questions" -> buildJsonObject { put("questions", encode(questions())) }
                 r.method == "GET" && path == "/v1/threads" -> buildJsonObject { put("threads", encode(runningThreads())) }

@@ -30,52 +30,29 @@ pub struct TextGenerationConfig {
     pub(crate) requires_key: bool,
 }
 
-/// Publications (`prism publish`, worker/src/publications.rs).
+/// The retired `publish` block (`prism publish`, removed): only its
+/// `machines` are read, as [`Config::dev_hosts`] for configs that predate
+/// that field; every other key in it is ignored. The config the leader
+/// hands the hosts ([`crate::direct::leader_config`]) still carries the dev
+/// hosts here too, for hosts that read only this. Remove once every config
+/// says `dev_hosts` and every host reads it.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct PublishConfig {
-    /// The machines that may publish, each with the NetBird address edge
-    /// Traefik reaches it at. A machine not named here can't publish.
-    #[serde(default)]
+pub struct LegacyPublish {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub machines: BTreeMap<String, String>,
-    /// Publications are `https://<name>.<domain>/` (default quickme.at).
-    #[serde(default)]
-    pub domain: String,
-    /// Short links are `https://<short_host>/<code>` (default: the domain).
-    #[serde(default)]
-    pub short_host: String,
-    /// The ports a machine may publish from (default 47000-47099), which
-    /// fleet opens on the dev hosts' NetBird interface.
-    #[serde(default)]
-    pub port_min: u16,
-    #[serde(default)]
-    pub port_max: u16,
-    /// The longest a publication lives, however its process renews it
-    /// (default 7 days).
-    #[serde(default)]
-    pub max_seconds: i64,
-    /// Names a publication may never take (the cluster's own hosts).
-    #[serde(default)]
-    pub reserved: Vec<String>,
-    /// The oauth2-proxy that signs the owner in with QuickMe for
-    /// `prism publish --authenticated` (its origin, as edge Traefik reaches
-    /// it); empty: such publications are refused.
-    #[serde(default)]
-    pub auth_url: String,
-    /// Where that proxy sends a visitor who is not signed in (default
-    /// https://auth.quickme.at/): `prism publish` checks an anonymous request
-    /// goes there before it says the publication is up.
-    #[serde(default)]
-    pub sign_in_url: String,
 }
 
-impl PublishConfig {
-    pub fn url(&self, name: &str) -> String {
-        format!("https://{name}.{}/", self.domain)
+impl LegacyPublish {
+    fn is_empty(&self) -> bool {
+        self.machines.is_empty()
     }
+}
 
-    pub fn short_url(&self, code: &str) -> String {
-        format!("https://{}/{code}", self.short_host)
-    }
+/// Whether `address` is an IPv4 address in NetBird's 100.64.0.0/10.
+pub fn netbird_address(address: &str) -> bool {
+    address
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 0x40)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -200,8 +177,15 @@ pub struct Config {
     pub android_publishers: Vec<String>,
     #[serde(default)]
     pub devices: BTreeMap<String, DeviceConfig>,
+    /// The dev hosts, each with its NetBird address: the machines that may
+    /// use the dev-host APIs (the Prism SDK's memory, status and messages)
+    /// and whose T3 threads get the Prism SDK. Formerly `publish.machines`,
+    /// which is still read when this is absent.
     #[serde(default)]
-    pub publish: PublishConfig,
+    pub dev_hosts: BTreeMap<String, String>,
+    /// The retired `publish` block; see [`LegacyPublish`].
+    #[serde(default, skip_serializing_if = "LegacyPublish::is_empty")]
+    pub publish: LegacyPublish,
     /// Set only in the config the leader publishes to the hosts and devices
     /// ([`crate::direct::leader_config`]), by a leader that leaves each
     /// host's T3 to its `prism host` (P10 step 6): that leader's identity,
@@ -269,22 +253,12 @@ impl Config {
         if self.telemetry_user.is_empty() {
             self.telemetry_user = "prism_phone".into();
         }
-        let p = &mut self.publish;
-        if p.domain.is_empty() {
-            p.domain = "quickme.at".into();
+        // A config from before `dev_hosts` names them in `publish.machines`.
+        if self.dev_hosts.is_empty() {
+            self.dev_hosts = std::mem::take(&mut self.publish.machines);
         }
-        if p.short_host.is_empty() {
-            p.short_host = p.domain.clone();
-        }
-        if p.port_min == 0 && p.port_max == 0 {
-            (p.port_min, p.port_max) = (47000, 47099);
-        }
-        if p.sign_in_url.is_empty() {
-            p.sign_in_url = "https://auth.quickme.at/".into();
-        }
-        if p.max_seconds == 0 {
-            p.max_seconds = 7 * 24 * 60 * 60;
-        }
+        // Mirrored for hosts that read only `publish.machines`.
+        self.publish.machines = self.dev_hosts.clone();
     }
 
     pub fn load_host() -> Result<Option<Self>, String> {
@@ -331,20 +305,15 @@ impl Config {
                 }
             }
         }
-        for (name, address) in &self.publish.machines {
+        for (name, address) in &self.dev_hosts {
             if !is_valid_machine_name(name) {
-                return Err(format!("publish: invalid machine name {name:?}"));
+                return Err(format!("dev_hosts: invalid machine name {name:?}"));
             }
-            // Only NetBird's addresses: a publication must never route into
-            // the cluster or the nodes' own networks.
-            if !crate::publications::netbird_address(address) {
+            if !netbird_address(address) {
                 return Err(format!(
-                    "publish: {name}'s address {address:?} is not a NetBird IPv4 address (100.64.0.0/10)"
+                    "dev_hosts: {name}'s address {address:?} is not a NetBird IPv4 address (100.64.0.0/10)"
                 ));
             }
-        }
-        if self.publish.port_min == 0 || self.publish.port_min > self.publish.port_max {
-            return Err("publish: port_min must be at least 1 and at most port_max".into());
         }
         if !self.cluster_machine.is_empty()
             && !self
@@ -455,6 +424,60 @@ mod tests {
             r#"{"machines": {"a": {"prism_url": "http://100.64.0.5:7412/v1"}}}"#,
             r#"{"machines": {"a": {"prism_url": "http://x@100.64.0.5:7412"}}}"#,
             r#"{"machines": {"a": {"prism_url": "file:///etc/passwd"}}}"#,
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The fleet's and the cluster's configs still have a `publish` block
+    /// while `prism publish` goes away; a parallel change removes it. Both
+    /// must load, in either order.
+    #[test]
+    fn the_retired_publish_block_loads_and_names_the_dev_hosts() {
+        let legacy = Config::parse(
+            r#"{"publish": {"machines": {"david-mm": "100.64.0.10", "david-server": "100.64.0.11"},
+                "domain": "quickme.at", "short_host": "quickme.at", "port_min": 47000, "port_max": 47099,
+                "max_seconds": 604800, "reserved": ["gitea"], "auth_url": "http://100.64.1.2:4180",
+                "sign_in_url": "https://auth.quickme.at/", "links": {"x": 1}}}"#,
+        )
+        .expect("a config with the old publish block");
+        assert_eq!(
+            legacy.dev_hosts.keys().collect::<Vec<_>>(),
+            ["david-mm", "david-server"]
+        );
+
+        let without = Config::parse(r#"{"machines": {}}"#).expect("a config without publish");
+        assert!(without.dev_hosts.is_empty());
+
+        let new =
+            Config::parse(r#"{"dev_hosts": {"david-tp": "100.64.0.12"}}"#).expect("dev_hosts");
+        assert_eq!(new.dev_hosts.keys().collect::<Vec<_>>(), ["david-tp"]);
+
+        // dev_hosts wins over a leftover publish block.
+        let both = Config::parse(
+            r#"{"dev_hosts": {"david-tp": "100.64.0.12"}, "publish": {"machines": {"old": "100.64.0.9"}, "port_min": 1}}"#,
+        )
+        .expect("both");
+        assert_eq!(both.dev_hosts.keys().collect::<Vec<_>>(), ["david-tp"]);
+
+        // What the leader hands the hosts keeps `publish.machines` for hosts
+        // that read only that, and nothing else of the old block.
+        let out: serde_json::Value = serde_json::to_value(&both).expect("serialize");
+        assert_eq!(
+            out["publish"],
+            serde_json::json!({"machines": {"david-tp": "100.64.0.12"}})
+        );
+        assert_eq!(
+            out["dev_hosts"],
+            serde_json::json!({"david-tp": "100.64.0.12"})
+        );
+        let again = Config::parse(&out.to_string()).expect("round trip");
+        assert_eq!(again.dev_hosts, both.dev_hosts);
+
+        for bad in [
+            r#"{"dev_hosts": {"a": "10.0.0.1"}}"#,
+            r#"{"publish": {"machines": {"a": "192.168.1.2"}}}"#,
+            r#"{"dev_hosts": {"Not A Name": "100.64.0.1"}}"#,
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }

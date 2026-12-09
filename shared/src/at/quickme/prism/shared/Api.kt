@@ -467,63 +467,6 @@ internal data class CallRequestList(
     val requests: List<CallRequest> = emptyList(),
 )
 
-/**
- * A service a dev host publishes for a while (`prism publish`, docs/worker.md
- * "Publications"), from GET /v1/publications: live ones first, newest first,
- * then those that ended in the last 24 hours.
- */
-@Serializable
-data class Publication(
-    val publicationId: String,
-    /** The machine that publishes it. */
-    val machine: String = "",
-    /** The DNS label: `https://<name>.quickme.at/`. */
-    val name: String = "",
-    /** The short link's four digits. */
-    val code: String = "",
-    val url: String = "",
-    val shortUrl: String = "",
-    /** What the machine forwards to (`localhost:5173`). */
-    val target: String = "",
-    /** A few words about it; may be empty. */
-    val title: String = "",
-    /** Only the owner, signed in with QuickMe, gets through. */
-    val authenticated: Boolean = false,
-    /** `live` or `ended`. */
-    val state: String = "",
-    /** `closed`, `stopped`, `expired` or `deadline`; empty while live. */
-    val endReason: String = "",
-    val createdAt: Long = 0,
-    val expiresAt: Long = 0,
-    /** When it ends regardless; 0: none. */
-    val deadline: Long = 0,
-    /** When the edge first reached it; 0: not yet. */
-    val verifiedAt: Long = 0,
-    /** 0 while live. */
-    val endedAt: Long = 0,
-) {
-    val live: Boolean get() = state == "live"
-
-    /** `demo.quickme.at`. */
-    val host: String get() = url.removePrefix("https://").removePrefix("http://").trimEnd('/')
-
-    /** `quickme.at/4821`. */
-    val shortLink: String get() = shortUrl.removePrefix("https://").removePrefix("http://")
-
-    /** What is published: its title, or what it forwards to. */
-    val about: String get() = title.ifEmpty { target }
-
-    /** Why it ended, in words. */
-    val endText: String get() = when (endReason) {
-        "closed" -> "Closed on $machine"
-        "stopped" -> "Stopped"
-        "expired" -> "Lost touch with $machine"
-        "deadline" -> "Ran out of time"
-        "" -> "Ended"
-        else -> endReason.replaceFirstChar { it.uppercase() }
-    }
-}
-
 /** Links into T3 Code (docs/prism-api.md, "Open the thread"). */
 /** GET /v1/threads. */
 @Serializable

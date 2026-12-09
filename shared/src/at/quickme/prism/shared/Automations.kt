@@ -2,7 +2,7 @@ package at.quickme.prism.shared
 
 import kotlinx.serialization.Serializable
 
-/** Optional micro-app card metadata attached to an automation or registered micro-app. */
+/** Optional card metadata attached to an automation (its `microApp`). */
 @Serializable
 data class MicroAppCard(
     val title: String = "",
@@ -40,27 +40,6 @@ data class Automation(
         get() = microApp?.url?.trim().orEmpty()
 }
 
-/** A project micro-app exposed through Prism. */
-@Serializable
-data class MicroApp(
-    val name: String,
-    val machine: String = "",
-    val kind: String = "http",
-    val port: Int = 0,
-    val auth: String = "owner",
-    val card: MicroAppCard = MicroAppCard(),
-    val spaceId: String? = null,
-    val ephemeral: Boolean = false,
-    val state: String = "active",
-    val url: String = "",
-) {
-    val displayTitle: String
-        get() = card.title.ifBlank { name }
-
-    val displaySubtitle: String
-        get() = card.subtitle.ifBlank { machine }
-}
-
 /**
  * A T3 thread attached to a Space (rocky-prism's `space_threads`). [host]
  * and [environmentId] open it in T3 (`T3Links.app`, a `t3-thread://` link).
@@ -83,10 +62,7 @@ data class SpaceThread(
         get() = T3Links.app(environmentId, threadId)
 }
 
-/**
- * A Space with its own micro-app (registered by the Space's host for its
- * id) and the T3 threads attached to it.
- */
+/** A Space and the T3 threads attached to it. */
 @Serializable
 data class SpaceOverview(
     val id: String,
@@ -96,8 +72,6 @@ data class SpaceOverview(
     val workPath: String = "",
     val repoUrl: String = "",
     val branch: String = "",
-    val microAppName: String = "",
-    val microAppUrl: String = "",
     val threads: List<SpaceThread> = emptyList(),
     val updatedAt: Long = 0,
 ) {
@@ -170,10 +144,4 @@ object Rules {
     fun of(subscriptions: List<Subscription>, automations: List<Automation>): List<Rule> =
         (subscriptions.map { Rule.Watch(it) } + automations.map { Rule.Run(it) })
             .sortedWith(compareBy<Rule>({ !it.enabled }, { it.title.lowercase() }))
-
-    /** The micro-apps no Space shows as its own: Garden lists them apart, never as automations. */
-    fun standaloneApps(apps: List<MicroApp>, spaces: List<SpaceOverview>): List<MicroApp> {
-        val shown = spaces.mapNotNull { it.microAppName.ifBlank { null } }.toSet()
-        return apps.filter { it.name !in shown }
-    }
 }

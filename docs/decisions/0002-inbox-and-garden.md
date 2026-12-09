@@ -2,6 +2,10 @@
 
 - **Status:** accepted
 - **Date:** 2026-12-03
+- **Amended:** 2026-12-09: `prism publish` and the micro apps were removed
+  (T3's share replaces them). Garden has no Apps list and a Space no app URL;
+  the micro-app rules below describe the retired design. An automation's
+  status card (`MicroAppCard`) stays.
 
 ## Context
 

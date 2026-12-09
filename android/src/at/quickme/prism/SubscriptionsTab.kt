@@ -68,7 +68,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import at.quickme.prism.core.Schedule
 import at.quickme.prism.shared.Automation
-import at.quickme.prism.shared.MicroApp
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.Rules
@@ -105,7 +104,6 @@ class SubscriptionsState {
 
     var spaces by mutableStateOf<List<SpaceOverview>>(emptyList())
     var automations by mutableStateOf<List<Automation>>(emptyList())
-    var microApps by mutableStateOf<List<MicroApp>>(emptyList())
     var automationBusy by mutableStateOf<String?>(null)
 
     /** Active subscriptions whose last run failed: the tab's badge. */
@@ -126,7 +124,6 @@ class SubscriptionsState {
             val replica = PrismApi.replica(c) ?: return@runCatching
             spaces = replica.listSpaces()
             automations = replica.listAutomations()
-            microApps = replica.listMicroApps()
         }
     }
 
@@ -216,7 +213,6 @@ fun SubscriptionsTab(
         onOpen = { open = it.id },
         spaces = state.spaces,
         automations = state.automations,
-        microApps = state.microApps,
         automationBusy = state.automationBusy,
         onToggleAutomation = { a, on -> scope.launch { state.setAutomationEnabled(context, a, on, show) } },
         onOpenUrl = { url -> openLink(context, url, show) },
@@ -290,7 +286,6 @@ internal fun SubscriptionsContent(
     onOpen: (Subscription) -> Unit,
     spaces: List<SpaceOverview> = emptyList(),
     automations: List<Automation> = emptyList(),
-    microApps: List<MicroApp> = emptyList(),
     automationBusy: String? = null,
     onToggleAutomation: (Automation, Boolean) -> Unit = { _, _ -> },
     onOpenUrl: (String) -> Unit = {},
@@ -310,19 +305,17 @@ internal fun SubscriptionsContent(
         error?.let { item { ErrorCard(it) } }
         spacesItems(
             spaces = spaces,
-            onOpenUrl = onOpenUrl,
             onOpenThread = onOpenThread,
         )
         val subs = list?.subscriptions
         val rules = Rules.of(subs.orEmpty(), automations)
-        val apps = Rules.standaloneApps(microApps, spaces)
         when {
             list == null && loading && rules.isEmpty() -> item {
                 Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) {
                     ContainedLoadingIndicator(Modifier.size(72.dp))
                 }
             }
-            rules.isEmpty() && spaces.isEmpty() && apps.isEmpty() && list != null -> item {
+            rules.isEmpty() && spaces.isEmpty() && list != null -> item {
                 EmptyState(
                     PrismIcons.Bell, "Nothing growing yet",
                     "Ask the assistant to keep an eye on something: “Notify me when Theo updates t3skills”, " +
@@ -350,7 +343,6 @@ internal fun SubscriptionsContent(
                 }
             }
         }
-        appsItems(apps = apps, onOpenUrl = onOpenUrl)
     }
 }
 
