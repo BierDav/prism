@@ -51,5 +51,7 @@
     <string name="dictation_language">Dictation language</string>
     <string name="dictation_language_about">The language Claude\'s dictation listens for when you speak to the assistant (default de, which also takes English)</string>
     <string name="call_mac">Mac for calls</string>
+    <string name="adb_keys">adb keys</string>
+    <string name="adb_keys_about">The adb public keys (adbkey.pub lines) the shell server\'s NetBird adb endpoint on port 15555 lets in; unset, it doesn\'t listen</string>
     <string name="call_mac_about">The host name (and :port) of the Mac whose Prism takes this phone\'s calls (docs/calls.md), with the hotspot key shared with it; unset, calls stay on the phone</string>
 </resources>

@@ -36,6 +36,7 @@ class AppTest {
     @Test fun gatewayMatrix() = gatewayMatrixChecks()
     @Test fun gatewayHome() = gatewayHomeChecks()
     @Test fun markdown() = markdownChecks()
+    @Test fun adbWire() = adbWireChecks()
 
     /** The remote-write body, decoded by the reference snappy too (remote_write_decode.py) where python3 has it. */
     @Test

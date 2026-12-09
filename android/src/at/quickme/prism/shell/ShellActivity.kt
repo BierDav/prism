@@ -1,5 +1,6 @@
 // Shell access: whether the shell server runs, whether adbd listens on TCP
-// 5555, pairing the cluster's adb key (Pairing.kt), which apps may use the
+// 5555 (which it shouldn't: the cluster uses the server's NetBird adb
+// endpoint on 15555, shell/adb/), pairing the cluster's adb key (Pairing.kt), which apps may use the
 // server through Shizuku's API (and taking that back), what the owner must
 // keep set for the cluster to start it, and a test. Opened with
 // Shell.openSetup(), from the Phone tab; with Pairing.EXTRA_PAIR (the pairing
@@ -119,7 +120,8 @@ private val STEPS = listOf(
         "network, turn it on once and allow the network.",
     "Wi-Fi and NetBird connected.",
     "After a reboot, unlock the phone once on an allowed Wi-Fi; the server is back within a minute or two, and the " +
-        "cluster turns on adb over TCP 5555 (until the next reboot). Prism keeps asking the cluster until it runs.",
+        "cluster connects to the server's adb endpoint on NetBird port 15555 (TLS, the cluster's key only). Prism keeps " +
+        "asking the cluster until it runs.",
     "Only once (and after a reset): \"Pair with the cluster\" above. In Wireless debugging, tap \"Pair device with " +
         "pairing code\" and type the code into Prism's notification, without leaving the dialog.",
     "Agents use the cluster's adb server (phone-adb), so the cluster's key is the only one to allow. If the phone " +
@@ -236,9 +238,9 @@ internal fun ShellContent(
                 Panel(Modifier.dpadStop()) {
                     val (adbDetail, adbHealth) = when {
                         adb.tcp5555 == true ->
-                            "On over TCP 5555 until reboot: adb connect david-pixel.netbird.cloud:5555" to Health.Good
+                            "adbd also listens on TCP 5555, on every network, until the next reboot" to Health.Bad
                         adb.wireless == true ->
-                            "Wireless debugging on; TCP 5555 turns on after the server starts" to Health.Good
+                            "Wireless debugging on; the cluster uses the server's endpoint on NetBird port 15555" to Health.Good
                         adb.wireless == false ->
                             "Off: turn on Wireless or USB debugging so the cluster can reach adb" to Health.Bad
                         else -> "Unknown" to Health.Off
