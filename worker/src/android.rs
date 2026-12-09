@@ -1156,7 +1156,6 @@ mod tests {
                 .with_host_api(&ingress)
                 .with_apk_store(ApkStore::Local),
             crate::host::HealthAnswer::shared("david-mm-linz"),
-            crate::host_api::TraefikAccess::default(),
         );
         tokio::spawn({
             let host = host.clone();
@@ -1332,7 +1331,6 @@ mod tests {
         let host = crate::host_api::host_router(
             host_state,
             crate::host::HealthAnswer::shared("david-mm-linz"),
-            crate::host_api::TraefikAccess::default(),
         );
 
         let v10 = apk("from the host");
@@ -1396,7 +1394,6 @@ mod tests {
                 },
             ),
             crate::host::HealthAnswer::shared("david-mm-linz"),
-            crate::host_api::TraefikAccess::default(),
         );
         let data = apk("relay");
         let q = format!("versionCode=10&sha256={}", sha(&data));

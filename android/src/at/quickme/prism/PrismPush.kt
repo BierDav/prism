@@ -38,9 +38,9 @@ object PrismPush {
     private val REFRESH_TABLES = listOf(
         "alerts", "alert_actions", "agents", "agent_activity", "questions", "approvals", "machines", "projects",
         "profiles", "profile_entries", "actions", "policy", "settings", "call_requests",
-        "subscriptions", "subscription_state", "subscription_events", "publications", "running_threads",
-        // Garden's Spaces, their threads and micro-apps, and the automations.
-        "spaces", "space_threads", "micro_apps", "micro_app_spaces", "automations",
+        "subscriptions", "subscription_state", "subscription_events", "running_threads",
+        // Garden's Spaces, their threads, and the automations.
+        "spaces", "space_threads", "automations",
         // What T3 threads publish with the Prism SDK: their status, and messages to send as the owner.
         "agent_status", "outbound_messages",
     )
@@ -115,7 +115,9 @@ object PrismPush {
         subRing.enableVibration(false)
         subRing.setBypassDnd(true) // kept only with Do Not Disturb access (Ringer.ensureAccess)
         subRing.lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-        nm.createNotificationChannels(listOf(critical, alerts, agents, quiet, threads, subSilent, subNormal, subUrgent, subRing, Publications.channel()))
+        nm.createNotificationChannels(listOf(critical, alerts, agents, quiet, threads, subSilent, subNormal, subUrgent, subRing))
+        // The retired "Published services" channel (`prism publish`, removed).
+        nm.deleteNotificationChannel("publications")
     }
 
     /** Drops the connection to make a new one at once (new network, new settings). */
@@ -266,9 +268,6 @@ object PrismPush {
                         .build(),
                 )
             }
-            // A dev host publishes a service while `prism publish` runs (Publications.kt).
-            "publication.live" -> Publications.live(c, m)
-            "publication.ended" -> Publications.ended(c, m)
             // Ended, or answered here, in T3 or elsewhere: its notification goes.
             "alert.ended", "question.closed" -> nm.cancel(tag, 0)
             "notice" -> nm.notify(tag, 0, builder(c, CHANNEL_QUIET, title, text, home).build())

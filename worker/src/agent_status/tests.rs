@@ -591,11 +591,9 @@ async fn sdk_prompt_note_is_conditional_and_gated_to_dev_hosts() {
         cluster_machine: "david-server".into(),
         ..Default::default()
     };
-    cfg.publish
-        .machines
+    cfg.dev_hosts
         .insert("david-mm".into(), "100.64.0.10".into());
-    cfg.publish
-        .machines
+    cfg.dev_hosts
         .insert("david-server".into(), "100.64.0.11".into());
     let hub = crate::t3::T3Hub::new(Arc::new(cfg), Arc::new(|_| None));
     assert!(hub.target_is_dev_host("david-mm"));

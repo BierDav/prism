@@ -190,19 +190,6 @@ impl LeaderWork {
         {
             eprintln!("prism-worker: finished threads failed; retrying: {err}");
         }
-        // Publications that went live or ended; failing must not hold up
-        // the alerts' pushes below.
-        if let Err(err) = crate::publications::tick(
-            &self.client,
-            &self.cfg,
-            &self.pusher,
-            &self.worker,
-            (self.now)(),
-        )
-        .await
-        {
-            eprintln!("prism-worker: publications failed; retrying: {err}");
-        }
         Ok(())
     }
 

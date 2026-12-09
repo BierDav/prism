@@ -63,11 +63,11 @@ async fn writes_read_back_and_survive_reopening() {
 }
 
 #[tokio::test]
-async fn automations_and_micro_apps_round_trip() {
+async fn automations_round_trip() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("prism").to_string_lossy().into_owned();
 
-    // Seed an automation and a registered micro-app via rocky-prism directly.
+    // Seed an automation via rocky-prism directly.
     {
         let client = rocky_prism::PrismClient::open_or_create(path.clone(), None)
             .await
@@ -94,26 +94,6 @@ async fn automations_and_micro_apps_round_trip() {
             )
             .await
             .expect("upsert automation");
-        client
-            .register_micro_app(
-                "david-mb",
-                &rocky_prism::micro_apps::MicroAppConfig {
-                    name: "dash".into(),
-                    kind: rocky_prism::micro_apps::MicroAppKind::Http,
-                    port: 8080,
-                    command: None,
-                    auth: rocky_prism::micro_apps::MicroAppAuth::Owner,
-                    card: rocky_prism::micro_apps::MicroAppCard {
-                        title: "Ops Dashboard".into(),
-                        subtitle: "Cluster metrics".into(),
-                        icon: "chart.bar".into(),
-                    },
-                    space_id: Some("ops".into()),
-                    ephemeral: false,
-                },
-            )
-            .await
-            .expect("register micro-app");
         client.close().await.expect("close rocky-prism");
     }
 
@@ -145,34 +125,7 @@ async fn automations_and_micro_apps_round_trip() {
         Err(ReplicaError::NotFound)
     ));
 
-    let micro_apps: serde_json::Value =
-        serde_json::from_str(&replica.list_micro_apps().await.expect("list micro apps"))
-            .expect("micro apps json");
-    let apps = micro_apps.as_array().expect("apps array");
-    assert_eq!(apps.len(), 1);
-    assert_eq!(apps[0]["name"], "dash");
-    assert_eq!(apps[0]["card"]["title"], "Ops Dashboard");
-    assert_eq!(apps[0]["state"], "active");
-    assert_eq!(apps[0]["url"], "https://dash.quickme.at/");
-
     replica.shutdown().await.expect("shutdown");
-}
-
-fn http_app(name: &str, space_id: Option<&str>) -> rocky_prism::micro_apps::MicroAppConfig {
-    rocky_prism::micro_apps::MicroAppConfig {
-        name: name.into(),
-        kind: rocky_prism::micro_apps::MicroAppKind::Http,
-        port: 3000,
-        command: None,
-        auth: rocky_prism::micro_apps::MicroAppAuth::Owner,
-        card: rocky_prism::micro_apps::MicroAppCard {
-            title: name.into(),
-            subtitle: String::new(),
-            icon: String::new(),
-        },
-        space_id: space_id.map(str::to_owned),
-        ephemeral: false,
-    }
 }
 
 async fn running_space(client: &rocky_prism::PrismClient, id: &str, name: &str, host: &str) {
@@ -198,10 +151,9 @@ async fn running_space(client: &rocky_prism::PrismClient, id: &str, name: &str, 
 }
 
 /// Garden's Spaces: threads by the explicit `space_threads` association
-/// (written the way `POST /v1/spaces/{id}/threads` writes it), micro-apps
-/// by registering machine and `space_id`, URLs under the configured domain.
+/// (written the way `POST /v1/spaces/{id}/threads` writes it).
 #[tokio::test]
-async fn spaces_list_with_micro_app_and_threads() {
+async fn spaces_list_with_threads() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("prism").to_string_lossy().into_owned();
 
@@ -213,30 +165,6 @@ async fn spaces_list_with_micro_app_and_threads() {
         running_space(&client, "sp-preview-api", "preview-api", "dev-a").await;
         running_space(&client, "sp-gone", "gone", "dev-a").await;
         running_space(&client, "sp-other", "other", "dev-a").await;
-        client
-            .set_setting(
-                prism_worker::publications::PUBLISH_LINKS_SETTING,
-                r#"{"domain":"apps.example.org","shortHost":"example.org"}"#,
-                1000,
-            )
-            .await
-            .expect("publish links");
-
-        // `preview`'s own app, registered by its host for its id.
-        client
-            .register_micro_app("dev-a", &http_app("preview-app", Some("sp-preview")))
-            .await
-            .expect("register preview app");
-        // Another machine's app for the same id: not `preview`'s.
-        client
-            .register_micro_app("dev-b", &http_app("intruder", Some("sp-preview-api")))
-            .await
-            .expect("register dev-b app");
-        // An app named like a Space but for a deleted Space.
-        client
-            .register_micro_app("dev-a", &http_app("other", Some("sp-gone")))
-            .await
-            .expect("register gone app");
         client.delete_space("sp-gone", 1015).await.expect("delete");
 
         // Prism launched this one: the launcher's agent row names the
@@ -333,10 +261,9 @@ async fn spaces_list_with_micro_app_and_threads() {
     assert_eq!(preview["status"], "running");
     assert_eq!(preview["workPath"], "/work/preview");
     assert_eq!(preview["branch"], "main");
-    assert_eq!(preview["microAppName"], "preview-app");
-    assert_eq!(
-        preview["microAppUrl"],
-        "https://preview-app.apps.example.org/"
+    assert!(
+        preview.get("microAppUrl").is_none(),
+        "no micro-apps: {preview}"
     );
     let threads = preview["threads"].as_array().expect("threads array");
     assert_eq!(threads.len(), 1, "{threads:?}");
@@ -347,7 +274,6 @@ async fn spaces_list_with_micro_app_and_threads() {
     assert_eq!(threads[0]["environmentId"], "env-a");
 
     let api = by_name("preview-api");
-    assert_eq!(api["microAppUrl"], "", "dev-b's app is not dev-a's Space's");
     let threads = api["threads"].as_array().expect("threads array");
     assert_eq!(threads.len(), 1, "{threads:?}");
     assert_eq!(threads[0]["threadId"], "thr-42");
@@ -356,22 +282,7 @@ async fn spaces_list_with_micro_app_and_threads() {
     assert_eq!(threads[0]["environmentId"], "env-a");
 
     let other = by_name("other");
-    assert_eq!(other["microAppUrl"], "", "no match by name");
     assert!(other["threads"].as_array().expect("threads").is_empty());
-
-    let apps: serde_json::Value =
-        serde_json::from_str(&replica.list_micro_apps().await.expect("micro-apps"))
-            .expect("apps json");
-    let urls: Vec<&str> = apps
-        .as_array()
-        .expect("apps")
-        .iter()
-        .filter_map(|a| a["url"].as_str())
-        .collect();
-    assert!(
-        urls.contains(&"https://preview-app.apps.example.org/"),
-        "{urls:?}"
-    );
 
     replica.shutdown().await.expect("shutdown");
 }

@@ -641,35 +641,6 @@ From the replica, `hosts` are the metrics the leader stored in each
 `machines` row and `time` is when it last stored them; a host without
 metrics is left out.
 
-### Publications
-
-`GET /v1/publications` answers `{"publications": [...]}`, from the replica:
-the services the dev hosts publish (`prism publish`, docs/worker.md
-"Publications"), the live ones first (newest first), then those that ended
-in the last 24 hours (most recently ended first). The apps show them at the
-top of their Machines tab, with each link's QR code.
-
-```json
-{"publicationId": "8f1c…", "machine": "david-mm", "name": "shop", "code": "4821",
- "url": "https://shop.quickme.at/", "shortUrl": "https://quickme.at/4821",
- "target": "localhost:5173", "title": "Shop redesign", "authenticated": true,
- "state": "live", "endReason": "", "createdAt": 1764500000, "expiresAt": 1764501620,
- "deadline": 0, "verifiedAt": 1764500004, "endedAt": 0}
-```
-
-`url` and `shortUrl` are built from the `publish.links` setting the leader
-writes (`{"domain", "shortHost"}`; `quickme.at` until it has). `state` is
-`live` or `ended`; `endReason` is `closed`, `stopped`, `expired` or
-`deadline`, and `endedAt` is when it ended (for one the leader hasn't marked
-yet, when its lease or deadline passed). `authenticated`: only the owner,
-signed in with QuickMe, gets through. `deadline` 0: none.
-`POST /v1/publications/{id}/stop` ends one (`{"ok": true, "state": "ended"}`).
-
-The apps draw each link's QR code themselves: rocky-prism-ffi's
-`qr_modules(text)` (`QrCode.of` in `shared/`) on Android, CoreImage's
-`CIQRCodeGenerator` on the Mac, which also attaches it to the
-`publication.live` notification.
-
 ## Model and reasoning
 
 `GET /v1/settings/model` returns:
@@ -826,7 +797,7 @@ The ntfy message's `message` field is a JSON string:
 The server also sets ntfy's `title`, `priority` and `tags`, so a stock ntfy
 client shows something useful. Priority: 5 for a critical `alert.firing`, 4 for
 a warning one and for `agent.question`, 1 for `alert.ended`,
-`agent.started`, `app.release`, `app.settings`, `publication.ended` and `question.closed`, 3 for everything else. The apps build their
+`agent.started`, `app.release`, `app.settings` and `question.closed`, 3 for everything else. The apps build their
 own notification from the JSON.
 
 | `type` | When | Extra fields | Suggested handling |
@@ -838,8 +809,6 @@ own notification from the JSON.
 | `question.closed` | A question was answered (in the app or in T3) or is no longer pending | `questionId`, `host`, `environmentId`, `threadId` | Remove the notification whose `agent.question` had this `questionId` and refresh the questions. Don't notify. |
 | `agent.finished` | A turn ended | `agentId`, `alertId`, `state` (`finished`/`failed`), `host`, `environmentId`, `threadId` | Notify quietly. `body` is the start of `lastMessage`. Tap opens the thread. |
 | `thread.finished` | A T3 thread Prism did not start finished a turn while the owner was away from their Macs (see "Presence") | `state` (`finished`/`failed`), `host`, `environmentId`, `threadId` | The phone notifies (one notification per thread, the newest turn's); a Mac ignores it. `title` is "Finished: <thread title> · <host>", `body` the turn's final message. Tap opens the thread. |
-| `publication.live` | A dev host publishes a service (`prism publish`) and the edge reaches it | `publicationId`, `url`, `shortUrl`, `host` | Notify. The phone keeps it in the shade while it is live, with Open, Copy link and Stop (`POST /v1/publications/{id}/stop`); tap opens `url`. The Mac's notification carries the link's QR code. |
-| `publication.ended` | That publication ended (its process stopped, Stop, its lease lapsed or its time ran out) | `publicationId`, `url`, `shortUrl`, `host` | Remove its notification; the phone shows a quiet note for ten minutes. |
 | `app.settings` | A phone's settings changed | `device` | The phone with that name applies its settings. Don't notify. No values in the push. |
 | `notice` | Something the owner should do (e.g. a T3 session expires soon) | — | Notify quietly. |
 | `app.release` | A new version of an Android package is published | `package`, `versionCode` | The app with that package checks for its update. Don't notify. |

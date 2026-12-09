@@ -768,18 +768,6 @@ impl HostWork {
         }
     }
 
-    /// Polls and consumes pending micro-app wake requests for Spaces hosted on
-    /// this machine, invoking [`crate::spaces::SpaceLifecycle::wake`].
-    pub async fn consume_space_wakes(&self) -> Result<Vec<String>, String> {
-        crate::spaces::consume_pending_wakes(
-            &self.client,
-            &self.machine,
-            &self.space_lifecycle,
-            (self.now)(),
-        )
-        .await
-    }
-
     /// The claim this host's requests carry.
     pub fn claim(&self) -> String {
         host_claim(&self.machine)
@@ -2498,9 +2486,8 @@ pub async fn main() -> Result<(), Failure> {
     )
     .with_apk_store(apk_store)
     .with_local_t3(&settings.machine, settings.t3.clone());
-    let traefik = crate::host_api::TraefikAccess::from_env(env);
     eprintln!(
-        "prism-worker: host API on {:?} (admin routes on loopback only), {source}{}{}; {}; {}",
+        "prism-worker: host API on {:?} (admin routes on loopback only), {source}{}{}; {}",
         settings.health_binds,
         match (&state.event_key, &state.host_token) {
             (None, None) => {
@@ -2518,11 +2505,6 @@ pub async fn main() -> Result<(), Failure> {
         } else {
             ""
         },
-        if traefik.configured() {
-            "GET /traefik requires PRISM_HOST_TRAEFIK_TOKEN"
-        } else {
-            "GET /traefik disabled (no PRISM_HOST_TRAEFIK_TOKEN(_FILE))"
-        },
         apk_store,
     );
     let host_event_key = state.event_key.clone();
@@ -2531,7 +2513,6 @@ pub async fn main() -> Result<(), Failure> {
     let api_router = crate::host_api::host_router_with_mesh(
         state.with_eligibility(eligible),
         Arc::clone(&advertised),
-        traefik,
         mesh_health.clone(),
     );
     let wildcard_router = host_health_router(Arc::clone(&advertised), mesh_health);
@@ -2673,9 +2654,6 @@ async fn run_requests(work: Arc<HostWork>) {
                 last_wait = err;
             }
             Err(_) => {}
-        }
-        if let Err(err) = work.consume_space_wakes().await {
-            eprintln!("prism-worker: host space wakes: {err}");
         }
     }
 }

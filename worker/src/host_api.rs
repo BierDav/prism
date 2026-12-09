@@ -3,11 +3,8 @@
 //!
 //! The worker's machine and device API shares the host's health listeners
 //! (the NetBird address and loopback; a wildcard bind serves `/health`
-//! alone). Admin requests must connect over loopback. Edge Traefik reads
-//! the exposure routes at `GET /traefik` with its token ([`TraefikAccess`]),
-//! on loopback too.
+//! alone). Admin requests must connect over loopback.
 
-use crate::authorize::{HttpRoutes, SurfacePermission};
 use crate::config::Config;
 use crate::host::{SharedHealth, host_health_router};
 use crate::http::AppState;
@@ -17,7 +14,6 @@ use axum::{
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
     serve::IncomingStream,
 };
 use rocky_prism::PrismClient;
@@ -47,7 +43,7 @@ impl std::fmt::Display for ConfigSource {
             ConfigSource::Defaults => write!(
                 f,
                 "NO fleet config ({DEFAULT_HOST_CONFIG} is missing, PRISM_HOST_CONFIG unset): \
-                 publications, APK uploads, T3 session registrations, the devices' routes and \
+                 the dev hosts, APK uploads, T3 session registrations, the devices' routes and \
                  every server connection (ClickHouse, telemetry, ntfy) are off until fleet \
                  renders it and the host restarts"
             ),
@@ -62,7 +58,7 @@ impl std::fmt::Display for ConfigSource {
 /// Only fleet's local file counts. The workers' config replicated for the
 /// devices (`crate::direct::CONFIG_SETTING`) is never read here: any
 /// enrolled replica that may write `settings` could otherwise widen the
-/// publisher allowlists, the publication policy or the server connections
+/// publisher allowlists, the dev hosts or the server connections
 /// this host enforces.
 pub fn host_config(env: impl Fn(&str) -> Option<String>) -> Result<(Config, ConfigSource), String> {
     if let Some(path) = env("PRISM_HOST_CONFIG").filter(|p| !p.trim().is_empty()) {
@@ -120,40 +116,9 @@ pub(crate) fn host_token(machine: &str, env: impl Fn(&str) -> Option<String>) ->
     Some(Arc::from(token))
 }
 
-/// Who may read `GET /traefik` on a host: only a request with
-/// `Authorization: Bearer <token>`, the secret in
-/// `PRISM_HOST_TRAEFIK_TOKEN(_FILE)` that fleet gives the host and edge
-/// Traefik's HTTP provider (its `headers`), on loopback as over NetBird.
-/// Without the secret the route answers 401 to everyone. The document names
-/// every live publication, its short code and its backend address, so it
-/// is not for anyone who reaches the listener.
-#[derive(Clone, Default)]
-pub struct TraefikAccess {
-    token: Option<Arc<str>>,
-}
-
-impl TraefikAccess {
-    pub fn from_env(env: impl Fn(&str) -> Option<String>) -> Self {
-        Self {
-            token: crate::auth::secret_from("PRISM_HOST_TRAEFIK_TOKEN", env).map(Arc::from),
-        }
-    }
-
-    pub fn configured(&self) -> bool {
-        self.token.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_token(token: &str) -> Self {
-        Self {
-            token: Some(Arc::from(token)),
-        }
-    }
-}
-
 /// The host's health, machine and device routes, and loopback admin API.
-pub fn host_router(state: AppState, answer: SharedHealth, traefik: TraefikAccess) -> Router {
-    host_router_with_mesh(state, answer, traefik, None)
+pub fn host_router(state: AppState, answer: SharedHealth) -> Router {
+    host_router_with_mesh(state, answer, None)
 }
 
 /// [`host_router`] whose `/health` answers the mesh election's view
@@ -161,26 +126,14 @@ pub fn host_router(state: AppState, answer: SharedHealth, traefik: TraefikAccess
 pub fn host_router_with_mesh(
     state: AppState,
     answer: SharedHealth,
-    traefik: TraefikAccess,
     mesh_health: Option<crate::mesh::Health>,
 ) -> Router {
-    let edge = HttpRoutes::new(state.clone())
-        .with_edge_token(traefik.token)
-        .route(
-            "/traefik",
-            SurfacePermission::EdgeConfig,
-            get(crate::publications::get_traefik),
-        )
-        .into_router();
     let public = crate::http::api_routes(state.clone());
-    let holding = crate::micro_apps::holding_route().with_state(state.clone());
     let admin = crate::http::admin_routes(state.clone())
         .merge(crate::admin::internal_router(state))
         .route_layer(middleware::from_fn(loopback_only));
     host_health_router(answer, mesh_health)
         .merge(public)
-        .merge(edge)
-        .merge(holding)
         .merge(admin)
 }
 

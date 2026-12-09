@@ -8,8 +8,8 @@ use prism_worker::{
     push::Pusher,
 };
 use rocky_prism::{
-    AGENT_STOP, AgentRow, AlertActionOutcome, ApprovalRow, MachineRow, NewPublication,
-    PUBLICATION_AUTHENTICATED, PrismClient, ProjectIconRow, QuestionRow, RunningThreadRow,
+    AGENT_STOP, AgentRow, AlertActionOutcome, ApprovalRow, MachineRow, PrismClient, ProjectIconRow,
+    QuestionRow, RunningThreadRow,
 };
 use rocky_prism_ffi::{ApiRequest, Replica, open_provisioned_replica};
 use rocky_sdk::Network;
@@ -629,178 +629,6 @@ async fn the_phone_reads_and_acts_through_its_replica() {
     attach_w.close().await;
 }
 
-fn publication(id: &str, name: &str, code: &str, flags: i64) -> NewPublication {
-    NewPublication {
-        publication_id: id.into(),
-        machine: "david-mm".into(),
-        name: name.into(),
-        code: code.into(),
-        address: "100.64.0.7".into(),
-        port: 47000,
-        target: "localhost:5173".into(),
-        title: format!("{name} dev server"),
-        flags,
-        // Long enough that only an end or a renewal changes it.
-        lease_secs: 7 * 24 * 3600,
-        deadline: 0,
-        resumes: String::new(),
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_phone_lists_publications_and_stops_one() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let attach_w = rocky_tcp::Options::new(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .websocket()
-        .start()
-        .await
-        .expect("worker attachment");
-    let worker = Arc::new(
-        PrismClient::open_or_create(
-            dir.path().join("w").display().to_string(),
-            Some(Network::Borrowed(attach_w.transport())),
-        )
-        .await
-        .expect("worker"),
-    );
-    let phone_inv = worker
-        .invite(Some("david-pixel"))
-        .await
-        .expect("invite phone");
-
-    // Two live (the newer first), one that ended an hour ago, one two days ago.
-    let t = now();
-    for (p, at) in [
-        (publication("p-old", "old", "1111", 0), t - 3 * 24 * 3600),
-        (publication("p-ended", "ended", "2222", 0), t - 7200),
-        (publication("p-demo", "demo", "3333", 0), t - 600),
-        (
-            publication("p-shop", "shop", "4444", PUBLICATION_AUTHENTICATED),
-            t - 60,
-        ),
-    ] {
-        worker.create_publication(&p, at).await.expect("publish");
-    }
-    worker
-        .end_publication("p-old", None, "closed", "david-mm", t - 2 * 24 * 3600)
-        .await
-        .expect("end old");
-    worker
-        .end_publication("p-ended", None, "closed", "david-mm", t - 3600)
-        .await
-        .expect("end");
-    for id in ["p-demo", "p-shop"] {
-        worker
-            .renew_publication(id, "david-mm", 3600, true, t)
-            .await
-            .expect("renew");
-    }
-    worker
-        .set_setting(
-            "publish.links",
-            &json!({"domain": "example.org", "shortHost": "ex.org"}).to_string(),
-            t,
-        )
-        .await
-        .expect("links");
-
-    let on_phone = open_provisioned_replica(
-        dir.path().join("phone").display().to_string(),
-        phone_inv,
-        Vec::new(),
-    )
-    .await
-    .expect("open provisioned");
-    let ids = |b: &Value| -> Vec<String> {
-        b["publications"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|p| p["publicationId"].as_str().unwrap_or_default().to_string())
-            .collect()
-    };
-    let body = eventually(&on_phone, "/v1/publications", |b| {
-        ids(b) == ["p-shop", "p-demo", "p-ended"]
-            && b["publications"][0]["url"] != "https://shop.quickme.at/"
-    })
-    .await;
-    let shop = &body["publications"][0];
-    assert_eq!(shop["url"], "https://shop.example.org/", "{shop}");
-    assert_eq!(shop["shortUrl"], "https://ex.org/4444");
-    assert_eq!(
-        (&shop["state"], &shop["authenticated"], &shop["machine"]),
-        (&json!("live"), &json!(true), &json!("david-mm"))
-    );
-    assert_eq!(
-        (
-            &shop["target"],
-            &shop["title"],
-            &shop["endReason"],
-            &shop["endedAt"]
-        ),
-        (
-            &json!("localhost:5173"),
-            &json!("shop dev server"),
-            &json!(""),
-            &json!(0)
-        )
-    );
-    assert_eq!(shop["verifiedAt"], json!(t));
-    assert_eq!(shop["expiresAt"], json!(t + 3600));
-    assert_eq!(body["publications"][1]["authenticated"], json!(false));
-    let ended = &body["publications"][2];
-    assert_eq!(
-        (&ended["state"], &ended["endReason"], &ended["endedAt"]),
-        (&json!("ended"), &json!("closed"), &json!(t - 3600))
-    );
-
-    // Stopped on the phone: it ends at once, and lists after the live one.
-    let (status, stopped) = call(&on_phone, "POST", "/v1/publications/p-demo/stop", None).await;
-    assert_eq!(
-        (status, &stopped["state"]),
-        (200, &json!("ended")),
-        "{stopped}"
-    );
-    let (status, body) = call(&on_phone, "GET", "/v1/publications", None).await;
-    assert_eq!(status, 200);
-    assert_eq!(ids(&body), ["p-shop", "p-demo", "p-ended"]);
-    assert_eq!(body["publications"][1]["state"], "ended");
-    assert_eq!(body["publications"][1]["endReason"], "stopped");
-    // The worker hears of it by sync.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while worker
-        .publication("p-demo")
-        .await
-        .expect("read")
-        .is_none_or(|p| p.end_reason != "stopped")
-    {
-        assert!(
-            Instant::now() < deadline,
-            "the stop never reached the worker"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-
-    on_phone.shutdown().await.expect("shutdown phone");
-    Arc::try_unwrap(worker)
-        .ok()
-        .expect("worker unshared")
-        .close()
-        .await
-        .expect("close worker");
-    attach_w.close().await;
-}
-
-#[test]
-fn links_get_qr_codes() {
-    let qr = rocky_prism_ffi::qr_modules("https://demo.quickme.at/".into()).expect("qr");
-    // Version 2 at level M: 25 modules a side, row by row.
-    assert_eq!(qr.size, 25);
-    assert_eq!(qr.modules.len(), 25 * 25);
-    // The finder pattern's corner, dark; the separator beside it, light.
-    assert!(qr.modules[0] && qr.modules[6] && !qr.modules[7]);
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_requests_get_the_servers_errors() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -812,7 +640,6 @@ async fn bad_requests_get_the_servers_errors() {
         ("GET", "/v1/alerts?state=soon", None, 400, "invalid"),
         ("GET", "/v1/nope", None, 404, "not_found"),
         ("GET", "/v1/android/settings", None, 404, "not_found"),
-        ("POST", "/v1/publications/p-9/stop", None, 404, "not_found"),
         (
             "POST",
             "/v1/agents",
@@ -897,8 +724,6 @@ async fn bad_requests_get_the_servers_errors() {
         body["model"],
         json!({"instanceId": "codex", "provider": "Codex", "model": "gpt-6"})
     );
-    let (status, body) = call(&replica, "GET", "/v1/publications", None).await;
-    assert_eq!((status, body), (200, json!({"publications": []})));
     replica.shutdown().await.expect("shutdown");
 }
 

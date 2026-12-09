@@ -1,12 +1,12 @@
-// The popout's Garden tab (ADR 0002): the Spaces with their own micro-app
-// and attached T3 threads, then one list of trigger → action rules. A
+// The popout's Garden tab (ADR 0002): the Spaces with their attached T3
+// threads, then one list of trigger → action rules. A
 // subscription is a rule whose action notifies: the small scripts the
 // phone's assistant writes, which the leading worker runs on a cron schedule
 // (docs/prism-api.md, "Subscriptions"; shared/: Subscriptions.kt). An
 // automation runs a script. Click a subscription for its description,
 // schedule, urgency (changeable), last log and error, and its script; pause
 // or resume it, run it now, or delete it. What rules send is the Inbox's
-// (AlertsView). Micro-apps no Space owns are listed apart, as Apps.
+// (AlertsView).
 
 import AppKit
 import PrismShared
@@ -43,12 +43,12 @@ struct SubscriptionsView: View {
             EmptyState(title: "Waiting for Prism's replica…", detail: nil, loading: true)
         default:
             if let list = store.subscriptions {
-                if list.subscriptions.isEmpty && store.spaces.isEmpty && store.automations.isEmpty && store.microApps.isEmpty {
+                if list.subscriptions.isEmpty && store.spaces.isEmpty && store.automations.isEmpty {
                     emptyState
                 } else {
                     self.list(list)
                 }
-            } else if !store.spaces.isEmpty || !store.automations.isEmpty || !store.microApps.isEmpty {
+            } else if !store.spaces.isEmpty || !store.automations.isEmpty {
                 self.list(SubscriptionList(subscriptions: [], events: []))
             } else if let error = store.subscriptionsError {
                 EmptyState(symbol: "exclamationmark.icloud", title: "No rules", detail: error, tint: .orange)
@@ -66,7 +66,6 @@ struct SubscriptionsView: View {
 
     private func list(_ list: SubscriptionList) -> some View {
         let rules = Rules.shared.of(subscriptions: list.subscriptions, automations: store.automations)
-        let apps = Rules.shared.standaloneApps(apps: store.microApps, spaces: store.spaces)
         return PopoutScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 if let error = store.automationActionError ?? store.subscriptionActionError ?? store.subscriptionsError {
@@ -102,12 +101,6 @@ struct SubscriptionsView: View {
                         ) { enabled in
                             store.setAutomationEnabled(run.automation, enabled)
                         }
-                    }
-                }
-                if !apps.isEmpty {
-                    heading("Apps", count: apps.count)
-                    ForEach(apps, id: \.name) { app in
-                        MicroAppCardRow(app: app)
                     }
                 }
             }
@@ -679,16 +672,6 @@ private struct SpaceCardRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            if let url = PrismStore.openableURL(space.microAppUrl) {
-                Button {
-                    NSWorkspace.shared.open(url)
-                } label: {
-                    Label(space.microAppUrl, systemImage: "arrow.up.right.square")
-                        .font(.caption)
-                        .lineLimit(1)
-                }
-                .buttonStyle(.link)
-            }
             if !space.threads.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(space.threads, id: \.threadId) { thread in
@@ -773,42 +756,6 @@ private struct AutomationCardRow: View {
                     .font(.caption2)
                     .foregroundStyle(.red)
                     .lineLimit(2)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-    }
-}
-
-private struct MicroAppCardRow: View {
-    let app: MicroApp
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Text(app.displayTitle)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                StatusPill(
-                    text: app.state.isEmpty ? "active" : app.state,
-                    enabled: app.state != "suspended"
-                )
-            }
-            if !app.displaySubtitle.isEmpty {
-                Text(app.displaySubtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            if let url = PrismStore.openableURL(app.url) {
-                Button {
-                    NSWorkspace.shared.open(url)
-                } label: {
-                    Label(app.url, systemImage: "arrow.up.right.square")
-                        .font(.caption)
-                        .lineLimit(1)
-                }
-                .buttonStyle(.link)
             }
         }
         .padding(.horizontal, 14)

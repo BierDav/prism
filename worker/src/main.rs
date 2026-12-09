@@ -52,8 +52,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let http_bind: SocketAddr = std::env::var("PRISM_WORKER_HTTP_BIND")
         .unwrap_or_else(|_| "0.0.0.0:8080".into())
         .parse()?;
-    // The internal port edge Traefik polls for the publications' routes;
-    // the cluster's Service exposes it, no Ingress routes it.
+    // The internal port (the root holder's admin promotion); the cluster's
+    // Service exposes it, no Ingress routes it.
     let edge_bind: SocketAddr = std::env::var("PRISM_WORKER_EDGE_BIND")
         .unwrap_or_else(|_| "0.0.0.0:8081".into())
         .parse()?;
@@ -150,7 +150,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Arc::new(|| chrono::Utc::now().timestamp()),
     ));
     let edge_listener = TcpListener::bind(edge_bind).await?;
-    let edge = prism_worker::publications::edge_router(state.clone());
+    let edge = prism_worker::admin::internal_router(state.clone());
     tokio::spawn(async move {
         if let Err(err) = axum::serve(edge_listener, edge).await {
             eprintln!("prism-worker: the edge port stopped: {err}");
