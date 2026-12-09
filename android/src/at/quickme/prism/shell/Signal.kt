@@ -18,9 +18,9 @@
 // a Wi-Fi network. Like Shizuku's start on boot, Prism turns it back on when
 // it is down and on Wi-Fi, with WRITE_SECURE_SETTINGS, which enrollment
 // grants (enroll.py, `pm grant`; the network must have been allowed once with
-// "Always allow on this network"). It also turns off the expiry of adb
-// authorizations, as Shizuku does, so the cluster's key stays valid however
-// long the phone runs without a reboot.
+// "Always allow on this network"). adb authorizations expire as Android
+// sets them (7 days without a connection by default): earlier versions
+// turned the expiry off, and Prism undoes that once (restoreAuthorizationTimeout).
 //
 // Each message also says whether adbd listens on TCP 5555 (`adb_tcp`): the
 // cluster runs `adb tcpip 5555` after it started the server, which holds
@@ -80,6 +80,8 @@ internal object Signal {
     private var lastAsked = 0L // handler thread only
     private const val DISCOVERY_MS = 2 * 60_000L
     private const val ALARM = "at.quickme.prism.shell.KEEPALIVE"
+    private const val PREFS = "shell_signal"
+    private const val AUTH_TIMEOUT_RESTORED = "auth_timeout_restored"
 
     /** The cluster nodes, by their NetBird addresses; the fixed ones if DNS has none. */
     private const val WAKE_HOST = "telemetry.quickme.at"
@@ -175,7 +177,7 @@ internal object Signal {
             netbird = now
         })
 
-        handler.post { keepAuthorizations() }
+        handler.post { restoreAuthorizationTimeout() }
         handler.postDelayed({
             if (Shell.available()) return@postDelayed
             val reason = firstReason()
@@ -196,7 +198,6 @@ internal object Signal {
             stopDiscovery()
             keepalive?.let { app.getSystemService(AlarmManager::class.java).cancel(it) }
             publish("up", "started")
-            keepAuthorizations()
         }
     }
 
@@ -297,16 +298,20 @@ internal object Signal {
     private fun maySetSecureSettings(): Boolean =
         app.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
 
-    /** adb authorizations don't expire (Developer options › "Disable adb authorization timeout"). */
-    private fun keepAuthorizations() {
-        if (!maySetSecureSettings()) {
-            Log.w(TAG, "no WRITE_SECURE_SETTINGS (enrollment grants it): Wireless debugging stays as it is")
-            return
-        }
+    /**
+     * Earlier versions set `adb_allowed_connection_time` = 0, so adb
+     * authorizations never expired. Once per install, put Android's default
+     * back if it is still 0; a value the owner chooses later stays.
+     */
+    private fun restoreAuthorizationTimeout() {
+        val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(AUTH_TIMEOUT_RESTORED, false) || !maySetSecureSettings()) return
         try {
-            if (Settings.Global.getLong(app.contentResolver, "adb_allowed_connection_time", -1L) != 0L) {
-                Settings.Global.putLong(app.contentResolver, "adb_allowed_connection_time", 0L)
+            if (Settings.Global.getLong(app.contentResolver, "adb_allowed_connection_time", -1L) == 0L) {
+                Settings.Global.putString(app.contentResolver, "adb_allowed_connection_time", null)
+                Log.i(TAG, "adb authorizations expire again (Android's default)")
             }
+            prefs.edit().putBoolean(AUTH_TIMEOUT_RESTORED, true).apply()
         } catch (e: RuntimeException) {
             Log.w(TAG, "adb_allowed_connection_time", e)
         }

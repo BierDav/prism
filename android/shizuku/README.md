@@ -162,9 +162,12 @@ leaves the Wi-Fi network. As Shizuku's start-on-boot does, Prism turns it back
 on (`adb_wifi_enabled` = 1) when the server is down and the phone is on Wi-Fi,
 with `WRITE_SECURE_SETTINGS`, which enrollment grants (`android/enroll.py`,
 `pm grant`). Android re-enables it only on networks allowed once with "Always
-allow on this network". Prism also sets `adb_allowed_connection_time` = 0
-(Developer options › "Disable adb authorization timeout"), so the cluster's
-key doesn't expire while the phone runs for weeks without a reboot.
+allow on this network". adb authorizations expire as Android sets them
+(`adb_allowed_connection_time`, 7 days without a connection by default):
+earlier versions of Prism set it to 0 ("Disable adb authorization timeout"),
+and Prism puts the default back once if it still reads 0. Each connection
+the cluster makes over Wireless debugging renews its key; after a week
+without one, pair again.
 
 ### The watch
 
