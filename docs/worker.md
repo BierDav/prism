@@ -281,8 +281,16 @@ Only a worker whose replica can do that work campaigns (`worker/src/health.rs`).
 Every 5 s it reads `alert_numbers` and `alerts`. When Rocky refuses them as
 incomplete (the replica is still importing, or its node's author log forked),
 it releases the lease at once, never takes it, and answers 503 on `/ready`,
-the readiness probe, so Alertmanager's webhooks reach another worker. It
-counts as ready again after three good reads in a row. A busy database
+the readiness probe, so Alertmanager's webhooks reach another worker. The
+same goes for a replica that refuses writes: once its retained history
+reaches Rocky's `RetentionLimits::hard_bytes`, Rocky refuses every new row
+(`HistoryFull`) until an admin seals and the replica installs the newer
+checkpoint or compacts, while reads still work. A write refused so in the
+last 2 minutes fails the probe (`PrismClient::leader_ready`), so a worker
+whose replica still takes writes leads instead. A full leader used to keep
+the lease, and nothing it wrote landed, such as resolving a CI alert whose
+workflow had passed again. It counts as ready again after three good reads
+in a row. A busy database
 (Preempted, Timeout) changes nothing. Until its first verdict a worker takes
 a free lease only once it has been left for another 15 s past its expiry, so
 a worker known to be ready gets it first. `/health` stays the liveness probe

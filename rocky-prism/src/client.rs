@@ -183,7 +183,8 @@ fn missing_before_join(err: &rocky_sdk::Error, directory: &Path) -> bool {
 }
 
 pub struct PrismClient {
-    pub(crate) db: Arc<Database>,
+    /// The database, noting what its writes found ([`crate::replica`]).
+    pub(crate) db: Arc<crate::replica::Replica>,
     /// Serialises this process's alert writes (webhooks, reconciliation, actions).
     pub(crate) alerts_lock: tokio::sync::Mutex<()>,
     /// Serialises this process's machine event reports (`record_host_event`).
@@ -575,7 +576,7 @@ impl PrismClient {
 
     fn from_database(db: Database) -> Self {
         Self {
-            db: Arc::new(db),
+            db: Arc::new(crate::replica::Replica::new(db)),
             alerts_lock: tokio::sync::Mutex::new(()),
             events_lock: tokio::sync::Mutex::new(()),
             assistant_lock: tokio::sync::Mutex::new(()),

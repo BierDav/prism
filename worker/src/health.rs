@@ -3,8 +3,11 @@
 //!
 //! A probe that Rocky refuses as incomplete makes the replica `Incomplete` at
 //! once: it then neither leads nor takes webhooks until `RECOVER_AFTER` probes
-//! in a row succeed. A busy database (Preempted, Timeout, a slow read) says
-//! nothing about completeness and keeps the last verdict.
+//! in a row succeed. So does a replica whose writes Rocky refuses for full
+//! history (`PrismError::HistoryFull`): it can't do the leader's work either,
+//! and another worker's replica may still take writes. A busy database
+//! (Preempted, Timeout, a slow read) says nothing about completeness and keeps
+//! the last verdict.
 
 use rocky_prism::PrismError;
 use std::future::Future;
@@ -41,7 +44,13 @@ fn next(
                 current
             }
         }
-        Some(Err(err)) if err.is_incomplete() || matches!(err, PrismError::SchemaMismatch(_)) => {
+        Some(Err(err))
+            if err.is_incomplete()
+                || matches!(
+                    err,
+                    PrismError::SchemaMismatch(_) | PrismError::HistoryFull(_)
+                ) =>
+        {
             *successes = 0;
             Eligibility::Incomplete
         }
@@ -136,6 +145,22 @@ mod tests {
                 Some(Err(PrismError::SchemaMismatch(
                     "v3 declared, v2 installed".into()
                 )))
+            ),
+            Eligibility::Incomplete,
+        );
+    }
+
+    /// Alert #45: a leader whose replica refused every write (its history
+    /// full) kept the lease, so nothing it wrote, such as a resolved CI
+    /// alert, ever landed. Such a replica gives the lease up.
+    #[test]
+    fn a_worker_whose_replica_refuses_writes_is_not_ready() {
+        let mut successes = 0;
+        assert_eq!(
+            next(
+                Eligibility::Ready,
+                &mut successes,
+                Some(Err(PrismError::HistoryFull("hard_bytes".into())))
             ),
             Eligibility::Incomplete,
         );
