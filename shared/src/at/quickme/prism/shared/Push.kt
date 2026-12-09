@@ -88,6 +88,15 @@ data class PushMessage(
     }
 }
 
+
+/**
+ * The [PushMessage.notificationTag] of the push that announced notification [eventId]
+ * (`subscription.fired`, whose key the leader makes `subscription.fired:<eventId>`): dismissing
+ * the notification in the Inbox removes it from the shade too.
+ */
+fun subscriptionNotificationTag(eventId: String): String =
+    PushMessage(type = "subscription.fired", key = "subscription.fired:$eventId").notificationTag
+
 /** The keys of the messages already handled, at most [limit]; [onChange]
  *  keeps them (newest last) across restarts. */
 class SeenKeys(initial: List<String>, private val limit: Int, private val onChange: (List<String>) -> Unit) {

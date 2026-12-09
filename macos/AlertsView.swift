@@ -1,7 +1,9 @@
 // The popout's Alerts tab: the open alerts and machine events grouped by
 // category (most severe groups first), each with its severity, the agents it
 // started (Open in T3), and the quick actions: fix and a free-text
-// instruction. An alert leaves the list only when its condition clears.
+// instruction. An alert leaves the list only when its condition clears; the
+// notifications automations sent below them are dismissed (× on hover, the
+// context menu, or Clear for all), on every device.
 
 import AppKit
 import PrismShared
@@ -125,12 +127,18 @@ struct AlertsView: View {
                         Text("\(notifications.count)")
                             .font(.caption2.weight(.semibold).monospacedDigit())
                             .foregroundStyle(.tertiary)
+                        Spacer()
+                        Button("Clear") { store.dismissNotifications(notifications.map(\.id)) }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                            .help("Dismiss these notifications on every device")
                     }
                     .padding(.horizontal, 14)
                     .padding(.top, 10)
                     .padding(.bottom, 3)
                     ForEach(notifications) { event in
-                        EventRow(event: event, subscription: rules[event.subscriptionId])
+                        EventRow(event: event, subscription: rules[event.subscriptionId],
+                                 dismiss: { store.dismissNotifications([event.id]) })
                     }
                 }
             }

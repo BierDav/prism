@@ -190,6 +190,9 @@ impl From<PrismError> for ApiError {
                 code: BUSY,
                 message: format!("The replica is still applying synced changes; try again. ({m})"),
             },
+            PrismError::HistoryFull(m) => Self::unavailable(format!(
+                "The replica's history is full; writes resume once an admin seals and it catches up. ({m})"
+            )),
         }
     }
 }
@@ -521,6 +524,20 @@ impl Api {
             ("GET", ["v1", "subscriptions"]) => self.subscriptions().await,
             ("POST", ["v1", "subscriptions"]) => self.save_subscription(&body).await,
             ("POST", ["v1", "subscriptions", "test"]) => self.test_subscription(&body).await,
+            ("POST", ["v1", "subscriptions", "events", "dismiss"]) => {
+                let Some(ids) = body.get("ids").and_then(Value::as_array) else {
+                    return Err(ApiError::invalid(
+                        "Name the notifications to dismiss (ids).",
+                    ));
+                };
+                let ids: Vec<String> = ids
+                    .iter()
+                    .filter_map(|id| id.as_str().map(str::to_owned))
+                    .collect();
+                let c = &self.client;
+                let dismissed = retrying(|| c.dismiss_subscription_events(&ids)).await?;
+                ok(json!({"dismissed": dismissed}))
+            }
             ("PUT", ["v1", "subscriptions", id, "enabled"]) => {
                 let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
                     return Err(ApiError::invalid(

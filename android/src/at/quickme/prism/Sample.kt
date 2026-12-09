@@ -58,6 +58,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -417,7 +418,11 @@ state.open = open;"""
         )
     }
 
-    internal fun subscriptionList(): SubscriptionList = SubscriptionList(subscriptionsNow().toList(), initialEvents())
+    /** The notifications dismissed in this sample session. */
+    private val dismissedEvents = mutableSetOf<String>()
+
+    internal fun subscriptionList(): SubscriptionList =
+        SubscriptionList(subscriptionsNow().toList(), initialEvents().filter { it.id !in dismissedEvents })
 
     /** A dry run as the leader would answer it: the script's first line logged, and one notification if it calls notify(). */
     private fun subscriptionTest(script: String): SubscriptionTest = SubscriptionTest(
@@ -467,6 +472,13 @@ state.open = open;"""
                     }
                 }
                 r.method == "GET" && path == "/v1/subscriptions" -> encode(subscriptionList())
+                r.method == "POST" && path == "/v1/subscriptions/events/dismiss" -> {
+                    val ids = body?.get("ids")?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
+                    val shown = initialEvents().map { it.id }.filter { it !in dismissedEvents }.toSet()
+                    val dismissed = ids.toSet().count { it in shown }
+                    dismissedEvents.addAll(ids)
+                    buildJsonObject { put("dismissed", dismissed) }
+                }
                 r.method == "POST" && path == "/v1/subscriptions/test" ->
                     buildJsonObject { put("test", encode(subscriptionTest(field("script")))) }
                 r.method == "POST" && path == "/v1/subscriptions" -> {
