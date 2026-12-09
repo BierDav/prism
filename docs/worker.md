@@ -250,6 +250,17 @@ application against an older schema cannot serve requests and is marked
 unready. If that happens during a rollout, pin the last compatible worker
 image until the issuer publishes and replicates the new schema.
 
+A Rocky release that changes its bundled SQLite (beta.33: 3.53.2 to 3.54.1)
+changes the replay engine the tip names, which works like a schema change
+with the same tables. A replica on the new engine refuses writes until the
+owner (pod 0) opens on it and publishes a tip naming the new engine; Rocky
+does that at open, but not while the followed tip still has a seal waiting
+to finalize, so pod 0 may need a second restart once that seal finalizes.
+After the publish, replicas still on the old engine (the phone, the Macs,
+`prism host`s not yet repinned) follow read-only until they upgrade. Roll
+pod 0 first, then pods 2 and 1, then let fleet repin the dev hosts and
+publish the apps.
+
 ## Workers scaling out
 
 Work that must happen once runs only on the leader: numbering alerts,
