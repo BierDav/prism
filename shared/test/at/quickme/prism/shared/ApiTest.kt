@@ -137,6 +137,8 @@ private fun objectTests() {
     val pushed = PushMessage.parse("""{"v":1,"type":"agent.question","key":"q:1","threadId":"t","agentId":"","time":1000,"package":"p"}""")
     check(pushed != null && pushed.notificationTag == "agent-t" && pushed.packageName == "p" && pushed.fresh(1000 + 60) && !pushed.fresh(1000 + 3600)) { "push: $pushed" }
     check(PushMessage.parse("""{"v":2,"type":"x"}""") == null && PushMessage.parse("nope") == null)
+    val fired = PushMessage.parse("""{"v":1,"type":"subscription.fired","key":"subscription.fired:e-1"}""")
+    check(fired?.notificationTag == subscriptionNotificationTag("e-1")) { "subscription tag: ${fired?.notificationTag}" }
 
     // A T3 profile picked as the launch's model: T3 resolves the id or label.
     check(ProfileChoice("review").model == ModelChoice("placement", "placement", "review")) { "profile launch: ${ProfileChoice("review").model}" }

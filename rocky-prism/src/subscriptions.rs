@@ -7,13 +7,14 @@
 //!   replaces it; a delete leaves a tombstone, so a late save from another
 //!   replica can't bring it back).
 //! - `subscription_state`: what the leader keeps of its runs.
-//! - `subscription_events`: the notifications they sent (a week).
+//! - `subscription_events`: the notifications they sent (a week), until the
+//!   owner dismisses them.
 //! - `subscription_tests`: dry runs a device asks for (a day).
 
 use crate::client::{PrismClient, storage_err};
 use crate::types::PrismError;
 use chrono::{DateTime, TimeZone, Utc};
-use rocky_sdk::{Row, params};
+use rocky_sdk::{Row, SqlValue, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -22,6 +23,9 @@ pub const URGENCY_NORMAL: &str = "normal";
 pub const URGENCY_URGENT: &str = "urgent";
 pub const URGENCY_RING: &str = "ring";
 pub const URGENCIES: [&str; 4] = [URGENCY_SILENT, URGENCY_NORMAL, URGENCY_URGENT, URGENCY_RING];
+
+/// The most notifications one dismissal names.
+pub const MAX_DISMISS_EVENTS: usize = 200;
 
 /// The longest script a subscription may have.
 pub const MAX_SCRIPT_BYTES: usize = 64 * 1024;
@@ -565,6 +569,60 @@ impl PrismClient {
         Ok(out)
     }
 
+    /// Dismisses the notifications `event_ids` names (subscriptions' and
+    /// machines'): they leave the Inbox on every device, and the leader no
+    /// longer posts one it hasn't yet. Returns how many there were; an id
+    /// with none (dismissed already, or older than a week) is no error.
+    pub async fn dismiss_subscription_events(
+        &self,
+        event_ids: &[String],
+    ) -> Result<usize, PrismError> {
+        if event_ids.len() > MAX_DISMISS_EVENTS {
+            return Err(PrismError::InvalidInput(format!(
+                "Dismiss at most {MAX_DISMISS_EVENTS} notifications at once."
+            )));
+        }
+        let ids: Vec<String> = event_ids
+            .iter()
+            .filter(|id| !id.is_empty())
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let marks = vec!["?"; ids.len()].join(", ");
+        // Several workers may have written the same event: every copy goes.
+        let mut rows = self
+            .db
+            .query(
+                &format!(
+                    "SELECT COUNT(DISTINCT event_id) AS n FROM subscription_events WHERE event_id IN ({marks})"
+                ),
+                ids.iter().cloned().map(SqlValue::Text).collect(),
+            )
+            .await
+            .map_err(storage_err)?;
+        let found = match rows.next().await.map_err(storage_err)? {
+            Some(r) => col_i64(&r, "n"),
+            None => 0,
+        };
+        drop(rows);
+        if found == 0 {
+            return Ok(0);
+        }
+        let sql = format!("DELETE FROM subscription_events WHERE event_id IN ({marks})");
+        self.db
+            .write(async move |tx| {
+                tx.execute(&sql, ids.into_iter().map(SqlValue::Text).collect())
+                    .await
+            })
+            .await
+            .map_err(storage_err)?;
+        Ok(found as usize)
+    }
+
     /// Records a notification a machine sends (`prism notify`): once per
     /// event id, at most [`MACHINE_NOTIFY_PER_HOUR`] an hour per machine.
     /// False when this id was recorded already.
@@ -839,5 +897,61 @@ mod tests {
         assert_eq!(row.urgency, "ring");
         row.urgency = "loud".into();
         assert!(check_subscription(&mut row).is_err());
+    }
+
+    #[tokio::test]
+    async fn dismissed_notifications_leave_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .unwrap();
+        let at = 1_796_800_000;
+        for (id, offset) in [("e1", 0), ("e2", 1), ("e3", 2)] {
+            let event = SubscriptionEventRow {
+                id: id.into(),
+                title: format!("Build {id} done"),
+                urgency: URGENCY_NORMAL.into(),
+                source: "david-server".into(),
+                at: at + offset,
+                ..Default::default()
+            };
+            assert!(client.record_machine_notification(&event).await.unwrap());
+        }
+        let ids = |events: Vec<SubscriptionEventRow>| -> Vec<String> {
+            events.into_iter().map(|e| e.id).collect()
+        };
+        assert_eq!(
+            client
+                .dismiss_subscription_events(&["e2".into(), "e2".into(), "gone".into(), "".into()])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            ids(client.subscription_events(0, 10).await.unwrap()),
+            ["e3", "e1"]
+        );
+        // Dismissed already, or nothing named: nothing to do.
+        assert_eq!(
+            client
+                .dismiss_subscription_events(&["e2".into()])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(client.dismiss_subscription_events(&[]).await.unwrap(), 0);
+        assert_eq!(
+            client
+                .dismiss_subscription_events(&["e1".into(), "e3".into()])
+                .await
+                .unwrap(),
+            2
+        );
+        assert!(client.subscription_events(0, 10).await.unwrap().is_empty());
+        let too_many = vec!["x".to_string(); MAX_DISMISS_EVENTS + 1];
+        assert!(matches!(
+            client.dismiss_subscription_events(&too_many).await,
+            Err(PrismError::InvalidInput(_))
+        ));
     }
 }
