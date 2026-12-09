@@ -160,10 +160,11 @@ sends its battery metrics to the phone.
 4. Pair the cluster's adb key: in Prism on the watch, "Pair with the
    cluster", then Wireless debugging › Pair new device, and type the code
    into Prism's notification. The cluster reaches the watch through the
-   phone (`david-pixel` ports 5556-5558, `AdbBridge.kt`), starts the shell
-   server there (battery stats per app) and runs `adb tcpip 5555`. After a
-   reboot the watch turns Wi-Fi on for up to 10 minutes (at the start, and
-   while it charges) until the cluster has done that again. Agents reach it
+   phone (`david-pixel` ports 5557-5558 on its NetBird address,
+   `AdbBridge.kt`) over wireless debugging and starts the shell server there
+   (battery stats per app). After a reboot the watch turns Wi-Fi on for up to
+   10 minutes (at the start, and while it charges) until the cluster has done
+   that again. Agents reach it
    as `adb -s david-watch` (fleet's adb, through shizuku-bootstrap's container
    "watch").
 

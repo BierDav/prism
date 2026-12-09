@@ -135,7 +135,7 @@ class WatchActivity : ComponentActivity() {
                 item { ListHeader { Text("This watch") } }
                 item { Line("Phone: " + if (status.phone) "connected" else "not connected", small = true) }
                 item { Line("Shell: " + status.shell, small = true) }
-                item { Line("Cluster adb: " + if (status.adbTcp) "reachable through the phone" else "after a pairing or on Wi-Fi", small = true) }
+                item { Line("Cluster adb: over wireless debugging, through the phone" + if (status.adbTcp) "; adbd also on TCP 5555 until reboot" else "", small = true) }
                 item { Line("Metrics: " + status.metrics, small = true) }
                 item {
                     OutlinedButton(
