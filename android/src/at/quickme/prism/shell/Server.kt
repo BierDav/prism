@@ -24,6 +24,8 @@
 package at.quickme.prism.shell
 
 import android.content.ComponentName
+import at.quickme.prism.shell.adb.AdbEndpoint
+import at.quickme.prism.shell.adb.AdbWire
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
@@ -194,6 +196,22 @@ class Server private constructor() : Binder() {
 
     internal val userServices = UserServices(this)
 
+    /** The adb endpoint on NetBird (shell/adb/AdbEndpoint.kt), made once Prism hands over keys. */
+    private var adb: AdbEndpoint? = null // guarded by this
+
+    @Synchronized
+    private fun configureAdb(keys: String, address: String) {
+        if (keys.isBlank() && adb == null) return
+        val endpoint = adb ?: AdbEndpoint(
+            AdbWire.banner(
+                Hidden.getProperty("ro.product.name", "") ?: "",
+                Hidden.getProperty("ro.product.model", "") ?: "",
+                Hidden.getProperty("ro.product.device", "") ?: "",
+            ),
+        ).also { adb = it }
+        endpoint.configure(keys, address)
+    }
+
     init {
         attachInterface(null, Protocol.DESCRIPTOR)
         Log.i(TAG, "starting as uid " + Process.myUid() + " from " + apk + " for " + prismPackage)
@@ -253,6 +271,7 @@ class Server private constructor() : Binder() {
             token.linkToDeath({ worker.post(::prismDied) }, 0)
             prismToken = token
             setDecisions(reply.getStringArray(Protocol.RESULT_ALLOWED), reply.getStringArray(Protocol.RESULT_DENIED))
+            configureAdb(reply.getString(Protocol.RESULT_ADB_KEYS) ?: "", reply.getString(Protocol.RESULT_ADB_ADDRESS) ?: "")
             ok = true
             retryDelay = 1_000
             Log.i(TAG, "handed the binder to Prism (uid $prismUid)")
@@ -565,6 +584,10 @@ class Server private constructor() : Binder() {
             Protocol.PRISM_SET_DECISION -> {
                 enforcePrism("setDecision")
                 setDecision(data.readString() ?: "", data.readInt())
+            }
+            Protocol.PRISM_SET_ADB -> {
+                enforcePrism("setAdb")
+                configureAdb(data.readString() ?: "", data.readString() ?: "")
             }
             Protocol.PRISM_LIST_APPS -> {
                 enforcePrism("listApps")
