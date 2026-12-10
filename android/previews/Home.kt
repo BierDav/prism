@@ -26,8 +26,6 @@ import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import at.quickme.prism.AlertsState
-import at.quickme.prism.AssistantContent
-import at.quickme.prism.AssistantState
 import at.quickme.prism.AlertsTab
 import at.quickme.prism.AssistComposer
 import at.quickme.prism.AttachActions
@@ -59,16 +57,14 @@ internal fun SampleHome(
     questions: QuestionsState = remember { QuestionsState() },
     enrolled: Boolean = true,
     subscriptions: SubscriptionsState = remember { sampleSubscriptions() },
-    threads: AssistantState = remember { AssistantState().apply { this.threads = Sample.runningThreads() } },
 ) {
     val machines = remember { sampleMachines() }
     val nav = remember { HomeNav(HomeNav.start(tab)).apply { alert?.let(::openAlert) } }
     HomeScaffold(
         nav, alerts, pending, questions,
         subscriptions = subscriptions,
-        threads = threads,
         snackbar = remember { SnackbarHostState() },
-        tabContent = { t, padding -> SampleTab(t, padding, alerts, machines, subscriptions, threads, enrolled, nav.alert) },
+        tabContent = { t, padding -> SampleTab(t, padding, alerts, machines, subscriptions, enrolled, nav.alert) },
         alertContent = { id -> SampleAlert(id) },
     )
 }
@@ -80,7 +76,6 @@ private fun SampleTab(
     alerts: AlertsState,
     machines: MachinesState,
     subscriptions: SubscriptionsState,
-    threads: AssistantState,
     enrolled: Boolean,
     alert: Long?,
 ) {
@@ -88,10 +83,6 @@ private fun SampleTab(
         Tab.Alerts -> AlertsTab(
             alerts, padding, show = {}, onOpen = {}, selected = alert, enrolled = enrolled,
             notifications = subscriptions.list,
-        )
-        Tab.Assistant -> AssistantContent(
-            threads.threads, threads.error, loading = false, enrolled = enrolled, padding = padding,
-            draft = "", onDraft = {}, sending = false, onSend = {}, onOpen = {},
         )
         Tab.Machines -> MachinesTab(machines, padding, enrolled = enrolled)
         Tab.Subscriptions -> SubscriptionsContent(
@@ -123,11 +114,6 @@ private fun AlertsTabPreview() = Themed { SampleHome(Tab.Alerts) }
 @Preview(name = "not-connected", device = PHONE)
 @Composable
 private fun AlertsTabNotConnectedPreview() = Themed { SampleHome(Tab.Alerts, alerts = remember { AlertsState() }, enrolled = false) }
-
-@ScreenPreviews
-@WholePreview
-@Composable
-private fun AssistantTabPreview() = Themed { SampleHome(Tab.Assistant) }
 
 @ScreenPreviews
 @WholePreview

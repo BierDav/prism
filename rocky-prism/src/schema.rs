@@ -994,8 +994,8 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 .column(Column::new("wake_requested", Affinity::Integer).required()),
         )
         .table(
-            // The top-level T3 threads running on every host, for the apps'
-            // Assistant page (rocky-prism/src/running_threads.rs): one row per
+            // The top-level T3 threads running on every host, for the phone's
+            // assistant overlay (rocky-prism/src/running_threads.rs): one row per
             // thread, written by the scans (worker/src/threads.rs) when what
             // the apps show changes or every few minutes to confirm it.
             Table::replayed("running_threads")

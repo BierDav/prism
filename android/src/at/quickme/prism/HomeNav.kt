@@ -164,7 +164,6 @@ internal fun HomeScaffold(
     pending: List<Approval>,
     questions: QuestionsState,
     subscriptions: SubscriptionsState,
-    threads: AssistantState,
     snackbar: SnackbarHostState,
     tabContent: @Composable (Tab, PaddingValues) -> Unit,
     alertContent: @Composable (Long) -> Unit,
@@ -173,7 +172,6 @@ internal fun HomeScaffold(
         val badge: (Tab) -> Int = { t ->
             when (t) {
                 Tab.Alerts -> alerts.criticalCount()
-                Tab.Assistant -> threads.waitingCount()
                 Tab.Subscriptions -> subscriptions.failingCount()
                 Tab.Machines, Tab.Phone -> 0
             }
