@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     @MainActor static var store: PrismStore!
     @MainActor static var hotspot: Hotspot!
     @MainActor static var calls: PhoneCalls!
+    @MainActor static var clickNLoad: ClickNLoad!
     /// True for `prism preview --menu-bar`: sample data in a second menu-bar
     /// icon, without opening Rocky, Bluetooth, Wi-Fi switching, or calls.
     @MainActor static var previewMode = false
@@ -62,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             DispatchQueue.main.async { calls.hotspotChanged() }
         }
         calls.start()
+        Self.clickNLoad.start()
         registerDefaultPhoneHandlers()
         let trackpad = TrackpadGestures()
         trackpad.start()
