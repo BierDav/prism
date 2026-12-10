@@ -2201,7 +2201,7 @@ dependencies = [
 [[package]]
 name = "rocky-core"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.36#bdbcdd94026edeb9533c10fba269c6bc03b78a7f"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.38#a430939f79ef87c844ed858f63c57d053bd3f758"
 dependencies = [
  "serde",
  "serde_bytes",
@@ -2213,7 +2213,7 @@ dependencies = [
 [[package]]
 name = "rocky-credentials"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.36#bdbcdd94026edeb9533c10fba269c6bc03b78a7f"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.38#a430939f79ef87c844ed858f63c57d053bd3f758"
 dependencies = [
  "bip39",
  "chacha20poly1305",
@@ -2232,7 +2232,7 @@ dependencies = [
 [[package]]
 name = "rocky-platform"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.36#bdbcdd94026edeb9533c10fba269c6bc03b78a7f"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.38#a430939f79ef87c844ed858f63c57d053bd3f758"
 dependencies = [
  "futures-util",
  "getrandom 0.4.3",
@@ -2292,7 +2292,7 @@ dependencies = [
 [[package]]
 name = "rocky-sdk"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.36#bdbcdd94026edeb9533c10fba269c6bc03b78a7f"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.38#a430939f79ef87c844ed858f63c57d053bd3f758"
 dependencies = [
  "data-encoding",
  "futures-core",
@@ -2314,7 +2314,7 @@ dependencies = [
 [[package]]
 name = "rocky-secure"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.36#bdbcdd94026edeb9533c10fba269c6bc03b78a7f"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.38#a430939f79ef87c844ed858f63c57d053bd3f758"
 dependencies = [
  "chacha20poly1305",
  "p2panda-core",
@@ -2335,7 +2335,7 @@ dependencies = [
 [[package]]
 name = "rocky-sqlite"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.36#bdbcdd94026edeb9533c10fba269c6bc03b78a7f"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.38#a430939f79ef87c844ed858f63c57d053bd3f758"
 dependencies = [
  "cc",
  "js-sys",
@@ -2348,7 +2348,7 @@ dependencies = [
 [[package]]
 name = "rocky-sqlite-opfs"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.36#bdbcdd94026edeb9533c10fba269c6bc03b78a7f"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.38#a430939f79ef87c844ed858f63c57d053bd3f758"
 dependencies = [
  "js-sys",
  "rsqlite-vfs",
@@ -2362,7 +2362,7 @@ dependencies = [
 [[package]]
 name = "rocky-storage"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.36#bdbcdd94026edeb9533c10fba269c6bc03b78a7f"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.38#a430939f79ef87c844ed858f63c57d053bd3f758"
 dependencies = [
  "rocky-core",
  "rocky-platform",
@@ -2376,7 +2376,7 @@ dependencies = [
 [[package]]
 name = "rocky-tcp"
 version = "0.1.0"
-source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.36#bdbcdd94026edeb9533c10fba269c6bc03b78a7f"
+source = "git+https://github.com/BierDav/rocky?tag=v0.1.0-beta.38#a430939f79ef87c844ed858f63c57d053bd3f758"
 dependencies = [
  "futures-util",
  "rocky-core",
