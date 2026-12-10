@@ -55,6 +55,7 @@ func usage() -> Never {
                prism sign -n NAMESPACE [FILE|-]
                prism hotspot-uuid [--release] [KEYHEX WINDOW]
                prism wifi-status
+               prism click-n-load --config FILE
                prism presence-status
                prism trackpad-status | trackpad-record FILE [SECONDS] | trackpad-replay FILE... | trackpad-train [--dry-run] FILE... | trackpad-haptic [WAVEFORM[:A:B]...]
                prism preview [--menu-bar] [--dark|--light] [--approval|--machines|--subscriptions|--wifi] [--expand N] [--live --config FILE] [--snapshot PNG]
@@ -167,8 +168,23 @@ case nil, "--config":
             config: config.rocky, device: config.host, relayURL: config.relayUrl, relayTokenFile: config.relayTokenFile)
         AppDelegate.hotspot = Hotspot(keyFile: config.hotspotKeyFile)
         AppDelegate.calls = PhoneCalls(keyFile: config.calls == true ? config.hotspotKeyFile : nil)
+        AppDelegate.clickNLoad = ClickNLoad(config: config.ferry)
     }
     PrismApp.main()
+
+case "click-n-load":
+    // Only the Click'n'Load listener, in the foreground (for testing next to
+    // a running Prism without one).
+    guard arguments.count == 3, arguments[1] == "--config" else { usage() }
+    do {
+        let config = try Config.load(arguments[2])
+        guard config.ferry != nil else { fail("no ferry in \(arguments[2])") }
+        let clickNLoad = ClickNLoad(config: config.ferry)
+        clickNLoad.start()
+        withExtendedLifetime(clickNLoad) { dispatchMain() }
+    } catch {
+        fail("cannot read the configuration: \(error.localizedDescription)")
+    }
 
 case "preview":
     MainActor.assumeIsolated { Preview.run(Array(arguments.dropFirst())) }

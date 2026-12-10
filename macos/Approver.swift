@@ -33,6 +33,9 @@ struct Config: Decodable {
     /// This Mac's replica of Prism's database, for the popout's alerts and
     /// the approvals (none: not connected).
     let rocky: RockyConfig?
+    /// Click'n'Load into Ferry (ClickNLoad.swift; none: port 9666 stays
+    /// closed).
+    var ferry: FerryConfig?
 
     static func load(_ path: String) throws -> Config {
         try JSONDecoder().decode(Config.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
