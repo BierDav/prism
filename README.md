@@ -86,6 +86,12 @@ The menu-bar popout's tabs:
   phone; add the current, a nearby, a known or a typed network, or remove one
   (docs/hotspot.md).
 
+**Click'n'Load** (`macos/ClickNLoad.swift`, docs/click-n-load.md): on
+127.0.0.1:9666 Prism answers link sites' Click'n'Load buttons the way
+JDownloader does. It hands the links to Ferry, the owner's downloader, which
+adds them as a package right away, and a notification says what Ferry made
+of them. It is on where fleet sets `fleet.prism.clickNLoad`.
+
 Approvals are generic (`shared/`: `Approvals.kt`): something asks, with a
 title, its source, a summary, details and optionally the T3 thread that asks,
 and the dialog shows it until it expires; the menu-bar glyph is filled while
