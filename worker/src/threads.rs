@@ -421,7 +421,7 @@ pub async fn track_thread_finishes(
     Ok(())
 }
 
-/// A T3 project as the Assistant page shows it.
+/// A T3 project as the phone's assistant overlay shows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProjectInfo {
     /// Prism's project ID: `repo:<canonical key>`, else `host:<machine>/<T3 ID>`.

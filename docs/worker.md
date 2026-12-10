@@ -110,8 +110,8 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
 - `thread_finishes(thread_id, environment_id, host, client, via, title, run_id, state, status, body, finished_at, updated_at)`:
   the T3 threads the leader may tell the phone about ("Finished threads").
 - `running_threads(thread_id, environment_id, host, client, via, project_id, project_name, project_icon, title, status, created_at, updated_at, seen_at)`:
-  every top-level T3 thread running on every host, for the apps' Assistant
-  page, and `project_icons(project_id, revision, mime, data, checked_at)`:
+  every top-level T3 thread running on every host, for the phone's
+  assistant overlay, and `project_icons(project_id, revision, mime, data, checked_at)`:
   their projects' favicons ("Running threads").
 - `subscriptions(subscription_id, title, description, script, schedule, timezone, urgency, enabled, created_by, created_at, updated_at, run_requested_at, deleted)`:
   the owner's subscriptions, which devices write (a save replaces the row;
@@ -1956,7 +1956,7 @@ held. Rows stay a week.
 ## Running threads
 
 The same scans keep `running_threads` (`worker/src/threads.rs`,
-`rocky-prism/src/running_threads.rs`) for the apps' Assistant page
+`rocky-prism/src/running_threads.rs`) for the phone's assistant overlay
 (`GET /v1/threads`, docs/prism-api.md): one row per top-level thread listed
 active (running, about to, or waiting for the owner), Prism's agents
 included, subagents and delegated work not. The leader writes the threads
