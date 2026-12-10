@@ -262,13 +262,13 @@ object Sample {
     private fun ask(header: String, question: String, multi: Boolean, vararg options: Pair<String, String>) =
         QuestionItem(header.lowercase(), header, question, multi, options.map { (l, d) -> QuestionOption(l, d) })
 
-    /** Threads running on the dev hosts (the Assistant tab). */
+    /** Threads running on the dev hosts (GET /v1/threads; the overlay reads their project icons). */
     internal fun runningThreads(): List<RunningThread> {
         val now = now()
         return listOf(
             RunningThread(
                 "sample-t1", "sample-env", "david-mb", "repo:gitea.quickme.at/david/prism", "prism",
-                title = "Assistant page lists every running thread", status = "running", createdAt = now - 240, updatedAt = now - 5,
+                title = "Inbox groups alerts by host", status = "running", createdAt = now - 240, updatedAt = now - 5,
             ),
             RunningThread(
                 "sample-a1", "sample-env", "david-server", "repo:gitea.quickme.at/david/fleet", "fleet",

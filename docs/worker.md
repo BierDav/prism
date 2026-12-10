@@ -1956,7 +1956,7 @@ held. Rows stay a week.
 ## Running threads
 
 The same scans keep `running_threads` (`worker/src/threads.rs`,
-`rocky-prism/src/running_threads.rs`) for the apps' Assistant page
+`rocky-prism/src/running_threads.rs`) for the phone's assistant overlay
 (`GET /v1/threads`, docs/prism-api.md): one row per top-level thread listed
 active (running, about to, or waiting for the owner), Prism's agents
 included, subagents and delegated work not. The leader writes the threads

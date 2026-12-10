@@ -195,14 +195,12 @@ primitives:
 
   - id: running-threads
     group: runtime
-    name: Running threads (Assistant page)
-    summary: Every top-level T3 thread running on every dev host, with its project and T3's project icon, replicated for the apps' Assistant page.
+    name: Running threads
+    summary: Every top-level T3 thread running on every dev host, with its project and T3's project icon, replicated for the phone's assistant overlay (project icons).
     code:
       - rocky-prism/src/running_threads.rs
       - worker/src/threads.rs
-      - android/src/at/quickme/prism/AssistantTab.kt
       - android/src/at/quickme/prism/ui/ProjectIconView.kt
-      - macos/AssistantView.swift
     docs:
       - docs/prism-api.md
       - docs/worker.md

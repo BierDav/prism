@@ -1,9 +1,7 @@
 // The app shell: an agent-only (LSUIElement) SwiftUI app whose one scene is
 // the menu-bar extra, Prism's glyph with the number of open critical alerts.
-// Its popout has five tabs: Alerts (AlertsView.swift, from the Prism
-// server), Assistant (AssistantView.swift): every T3 thread running on the
-// dev hosts and a field that starts one, Machines (MachinesView.swift),
-// Subscriptions (SubscriptionsView.swift): the assistant's scheduled scripts
+// Its popout has four tabs: Alerts (AlertsView.swift, from the Prism
+// server), Machines (MachinesView.swift), Subscriptions (SubscriptionsView.swift): the assistant's scheduled scripts
 // and what they sent, and Wi-Fi (WiFiView.swift): the reliable networks and
 // the phone's hotspot. Approvals come as the dialog (ApprovalPanel.swift);
 // this Mac's public key is in the header's menu (Copy Public Key).
@@ -249,14 +247,13 @@ enum PrismGlyph {
 
 struct PopoutView: View {
     enum Tab: String, CaseIterable, Identifiable {
-        case alerts, assistant, machines, subscriptions, wifi
+        case alerts, machines, subscriptions, wifi
 
         var id: String { rawValue }
 
         var title: String {
             switch self {
             case .alerts: "Inbox"
-            case .assistant: "Assistant"
             case .machines: "Machines"
             case .subscriptions: "Garden"
             case .wifi: "Wi-Fi"
@@ -266,7 +263,6 @@ struct PopoutView: View {
         func symbol(selected: Bool) -> String {
             switch self {
             case .alerts: selected ? "bell.fill" : "bell"
-            case .assistant: "sparkles"
             case .machines: "server.rack"
             case .subscriptions: "bell.and.waves.left.and.right"
             case .wifi: "wifi"
@@ -276,20 +272,18 @@ struct PopoutView: View {
         var shortcutKey: KeyEquivalent {
             switch self {
             case .alerts: "1"
-            case .assistant: "2"
-            case .machines: "3"
-            case .subscriptions: "4"
-            case .wifi: "5"
+            case .machines: "2"
+            case .subscriptions: "3"
+            case .wifi: "4"
             }
         }
 
         var shortcutNumber: Int {
             switch self {
             case .alerts: 1
-            case .assistant: 2
-            case .machines: 3
-            case .subscriptions: 4
-            case .wifi: 5
+            case .machines: 2
+            case .subscriptions: 3
+            case .wifi: 4
             }
         }
     }
@@ -343,7 +337,6 @@ struct PopoutView: View {
             Group {
                 switch tab {
                 case .alerts: AlertsView(store: store)
-                case .assistant: AssistantView(store: store)
                 case .machines: MachinesView(store: store)
                 case .subscriptions: SubscriptionsView(store: store)
                 case .wifi: WiFiView(hotspot: hotspot, wifi: hotspot.wifi, networks: hotspot.wifi.networks)
@@ -536,9 +529,6 @@ private struct PopoutTabBar: View {
                 return .dot(.accentColor)
             }
             return nil
-        case .assistant:
-            // A thread waits for the owner.
-            return store.threads?.contains { $0.waiting } == true ? .dot(.orange) : nil
         case .machines:
             return nil
         }
