@@ -1,5 +1,5 @@
 //! The top-level T3 threads running on every host (`running_threads`), for
-//! the apps' Assistant page (docs/prism-api.md, "Threads").
+//! the phone's assistant overlay (docs/prism-api.md, "Threads").
 //!
 //! The same scans that follow finished turns (`worker/src/threads.rs`) write
 //! them: the leader for the T3s no `prism host` scans, each `prism host` for
