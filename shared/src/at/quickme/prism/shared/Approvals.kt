@@ -150,7 +150,14 @@ class ApprovalQueue(
         val channel = channels.getAndUpdate { it - id }[id]
         historyState.update { (listOf(Decision(now, outcome, approval.title, approval.source)) + it).take(HISTORY_LENGTH) }
         onHistory(historyState.value)
-        if (channel != null) scope.launch { runCatching { channel.answer(approval, outcome, signature) } }
+        if (channel != null) {
+            scope.launch {
+                try {
+                    channel.answer(approval, outcome, signature)
+                } catch (_: Throwable) {
+                }
+            }
+        }
         return true
     }
 
