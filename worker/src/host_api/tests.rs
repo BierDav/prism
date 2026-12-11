@@ -374,7 +374,27 @@ fn round_trip(ip: Ipv4Addr) -> std::io::Result<()> {
     let mut client = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
     client.set_read_timeout(Some(Duration::from_secs(1)))?;
     client.set_write_timeout(Some(Duration::from_secs(1)))?;
-    let (mut server, _) = listener.accept()?;
+    // The connect can succeed while the connection never reaches the
+    // listener, so a blocking accept would wait forever: give it a deadline.
+    listener.set_nonblocking(true)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let mut server = loop {
+        match listener.accept() {
+            Ok((server, _)) => break server,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "connected, but the listener never accepted",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    server.set_nonblocking(false)?;
+    server.set_write_timeout(Some(Duration::from_secs(1)))?;
     std::io::Write::write_all(&mut server, b"ok")?;
     let mut buf = [0u8; 2];
     std::io::Read::read_exact(&mut client, &mut buf)?;
