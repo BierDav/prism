@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     @MainActor static var hotspot: Hotspot!
     @MainActor static var calls: PhoneCalls!
     @MainActor static var clickNLoad: ClickNLoad!
+    @MainActor static var ferryCaptchas: FerryCaptchas!
     /// True for `prism preview --menu-bar`: sample data in a second menu-bar
     /// icon, without opening Rocky, Bluetooth, Wi-Fi switching, or calls.
     @MainActor static var previewMode = false
@@ -62,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         calls.start()
         Self.clickNLoad.start()
+        Self.ferryCaptchas.start()
         registerDefaultPhoneHandlers()
         let trackpad = TrackpadGestures()
         trackpad.start()
@@ -106,6 +108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let info = response.notification.request.content.userInfo
+        if let id = info["ferryCaptcha"] as? String, response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            DispatchQueue.main.async { MainActor.assumeIsolated { AppDelegate.ferryCaptchas?.open(id: id) } }
+        }
         if let text = info["link"] as? String,
            let link = URL(string: text), link.scheme == "t3code" || link.scheme == "https" {
             DispatchQueue.main.async { NSWorkspace.shared.open(link) }

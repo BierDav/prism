@@ -59,7 +59,7 @@ primitives:
   - id: macos-app
     group: clients
     name: macOS app
-    summary: Native macOS client (Rocky replica, approvals, notifications, Click'n'Load into Ferry).
+    summary: Native macOS client (Rocky replica, approvals, notifications, Click'n'Load and captchas for Ferry).
     code:
       - macos/
     docs:

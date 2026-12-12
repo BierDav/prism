@@ -33,6 +33,7 @@
 //   trackpad-haptic [WAVEFORM[:A:B]…]
 //                           play the trackpad actuator's clicks, numbered
 
+import AppKit
 import CryptoKit
 import Foundation
 @preconcurrency import LocalAuthentication
@@ -56,6 +57,7 @@ func usage() -> Never {
                prism hotspot-uuid [--release] [KEYHEX WINDOW]
                prism wifi-status
                prism click-n-load --config FILE
+               prism ferry-captchas --config FILE
                prism presence-status
                prism trackpad-status | trackpad-record FILE [SECONDS] | trackpad-replay FILE... | trackpad-train [--dry-run] FILE... | trackpad-haptic [WAVEFORM[:A:B]...]
                prism preview [--menu-bar] [--dark|--light] [--approval|--machines|--subscriptions|--wifi] [--expand N] [--live --config FILE] [--snapshot PNG]
@@ -169,6 +171,7 @@ case nil, "--config":
         AppDelegate.hotspot = Hotspot(keyFile: config.hotspotKeyFile)
         AppDelegate.calls = PhoneCalls(keyFile: config.calls == true ? config.hotspotKeyFile : nil)
         AppDelegate.clickNLoad = ClickNLoad(config: config.ferry)
+        AppDelegate.ferryCaptchas = FerryCaptchas(config: config.ferry)
     }
     PrismApp.main()
 
@@ -182,6 +185,24 @@ case "click-n-load":
         let clickNLoad = ClickNLoad(config: config.ferry)
         clickNLoad.start()
         withExtendedLifetime(clickNLoad) { dispatchMain() }
+    } catch {
+        fail("cannot read the configuration: \(error.localizedDescription)")
+    }
+
+case "ferry-captchas":
+    // Only Ferry's captcha solver, in the foreground (for testing next to a
+    // running Prism): windows open for every captcha, notifications too.
+    guard arguments.count == 3, arguments[1] == "--config" else { usage() }
+    do {
+        let config = try Config.load(arguments[2])
+        guard config.ferry != nil else { fail("no ferry in \(arguments[2])") }
+        MainActor.assumeIsolated {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            let captchas = FerryCaptchas(config: config.ferry)
+            captchas.start()
+            withExtendedLifetime(captchas) { app.run() }
+        }
     } catch {
         fail("cannot read the configuration: \(error.localizedDescription)")
     }
