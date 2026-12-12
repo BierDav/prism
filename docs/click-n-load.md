@@ -46,6 +46,34 @@ else in Movies.
 
 A click opens Ferry.
 
+## Captchas for Ferry's accounts
+
+Ferry signs in to hoster accounts itself (Ferry's README, "Accounts"), and
+some sign-in forms carry a captcha, such as ddownload's Cloudflare
+Turnstile. As in JDownloader, a person solves it, here in Prism
+(`macos/FerryCaptcha.swift`):
+
+```
+Ferry ── captchas table ◄── GET /api/captchas?wait=50&known=… (long poll) ── Prism
+                                                                              │ window: the widget
+                                                                              │ on the hoster's origin
+Ferry ◄────────────── POST /api/captchas/<id> {token}  (closed: DELETE) ─────┘
+  └─► the hoster's sign-in form with the token, from Ferry's own address
+```
+
+- Prism renders the widget in a page loaded with the hoster's page as its
+  base URL, so the sitekey accepts the origin. If the widget reports an
+  error, the window loads the hoster's real page instead, takes the token
+  from its form and keeps the form from being sent.
+- A captcha the owner asked for on Ferry's page (Accounts, "Sign in") opens
+  its window at once. One that a download needs in the background comes as
+  a notification ("Ferry needs a captcha"), and a click opens the window.
+- A captcha solved on the other Mac, or withdrawn, closes its window.
+  Closing a window tells Ferry to give up on that sign-in.
+
+The same `ferry` configuration and token as Click'n'Load; the route skips
+oauth2-proxy the same way.
+
 ## Setup
 
 fleet's `fleet.prism.clickNLoad` (traits/prism/services/prism.nix) adds this to
@@ -62,8 +90,8 @@ is the only lock. The route still admits only the owner's NetBird devices.
 Without `ferry` in the configuration, port 9666 stays closed.
 
 Every site may post to the port, as with JDownloader: a page the owner opens
-can add downloads. Ferry downloads only links that Real-Debrid supports and
-that are online.
+can add downloads. Ferry downloads only links that are online and that one
+of its accounts can download.
 
 ## Testing
 
@@ -75,6 +103,9 @@ temporary directory with a configuration that has `ferry`. Then:
 curl http://127.0.0.1:9666/jdcheck.js
 curl -X POST http://127.0.0.1:9666/flash/add --data-urlencode 'urls=https://…'
 ```
+
+`Prism ferry-captchas --config FILE` runs only the captcha solver, in the
+foreground; it opens a window for each captcha Ferry queues.
 
 The log is on standard error (the app: `~/Library/Logs/Prism.log`, lines
 `click'n'load: …`).
