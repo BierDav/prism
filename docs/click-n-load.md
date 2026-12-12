@@ -90,9 +90,8 @@ is the only lock. The route still admits only the owner's NetBird devices.
 Without `ferry` in the configuration, port 9666 stays closed.
 
 Every site may post to the port, as with JDownloader: a page the owner opens
-can add downloads. Ferry downloads only links that one of its accounts can
-download and
-that are online.
+can add downloads. Ferry downloads only links that are online and that one
+of its accounts can download.
 
 ## Testing
 
