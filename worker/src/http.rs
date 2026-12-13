@@ -55,8 +55,6 @@ pub struct AppState {
     /// Where `GET /v1/machines/metrics` reads host metrics from ClickHouse,
     /// when configured.
     pub metrics: Option<Arc<crate::metrics::HostMetricsSource>>,
-    /// Manages background Bun/TS automation scripts on `prism host`.
-    pub automations: Arc<crate::automations::AutomationManager>,
     /// On `prism host`, this host's own machine name and local T3 config so
     /// attachment staging routes identically to `HostWork` (`thread_route`).
     pub local_t3: Option<(String, crate::host::HostT3)>,
@@ -85,10 +83,6 @@ impl AppState {
             eligible: watch::channel(Eligibility::Ready).1,
             mesh_health: Default::default(),
             metrics: None,
-            automations: Arc::new(crate::automations::AutomationManager::new(
-                PathBuf::from("./local/prism"),
-                "http://127.0.0.1:7412",
-            )),
             local_t3: None,
             attachment_limiter: crate::agent_attachments::AttachmentRateLimiter::default(),
         }
@@ -257,36 +251,12 @@ pub fn api_routes(state: AppState) -> Router {
                 .delete(crate::agent_status::delete_status),
         )
         .route(
-            "/v1/outbound-messages",
-            Permission::DevHost,
-            post(crate::agent_status::post_message),
-        )
-        .route(
-            "/v1/outbound-messages/{id}",
-            Permission::DevHost,
-            get(crate::agent_status::get_message),
-        )
-        .route(
-            "/v1/automations",
-            Permission::DevHost,
-            get(crate::automations::list_automations).put(crate::automations::upsert_automation),
-        )
-        .route(
-            "/v1/automations/{id}",
-            Permission::DevHost,
-            get(crate::automations::get_automation)
-                .put(crate::automations::put_automation)
-                .delete(crate::automations::delete_automation),
-        )
-        .route(
-            "/v1/automations/{id}/start",
-            Permission::DevHost,
-            post(crate::automations::start_automation),
-        )
-        .route(
-            "/v1/automations/{id}/stop",
-            Permission::DevHost,
-            post(crate::automations::stop_automation),
+            "/mcp",
+            Permission::Mcp,
+            post(crate::mcp::handle_post)
+                .delete(crate::mcp::handle_delete)
+                .get(crate::mcp::handle_get)
+                .layer(DefaultBodyLimit::max(crate::mcp::MAX_MCP_BODY_BYTES + 1)),
         )
         .route(
             "/v1/t3/client-session",
@@ -675,19 +645,90 @@ async fn post_event(
 }
 
 #[derive(Deserialize)]
-struct NotifyRequest {
+pub(crate) struct NotifyRequest {
     /// The sender's id for this notification: a retry with the same one
     /// sends nothing new.
     #[serde(default)]
-    id: String,
+    pub(crate) id: String,
     #[serde(default)]
-    title: String,
+    pub(crate) title: String,
     #[serde(default)]
-    body: String,
+    pub(crate) body: String,
     #[serde(default)]
-    url: String,
+    pub(crate) url: String,
     #[serde(default)]
-    urgency: String,
+    pub(crate) urgency: String,
+}
+
+pub(crate) struct RecordedNotification {
+    pub(crate) id: String,
+    pub(crate) urgency: String,
+}
+
+pub(crate) async fn record_notification(
+    state: &AppState,
+    source: &str,
+    req: NotifyRequest,
+    id_seed: &str,
+) -> Result<RecordedNotification, (StatusCode, String)> {
+    let (title, text, url) = (req.title.trim(), req.body.trim(), req.url.trim());
+    if title.is_empty() && text.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "give a title or a body".into()));
+    }
+    let urgency = match req.urgency.trim().to_ascii_lowercase() {
+        u if u.is_empty() => rocky_prism::URGENCY_NORMAL.to_string(),
+        u if rocky_prism::URGENCIES.contains(&u.as_str()) => u,
+        u => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "urgency {u:?} is not one of {}",
+                    rocky_prism::URGENCIES.join(", ")
+                ),
+            ));
+        }
+    };
+    if !url.is_empty() && !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err((StatusCode::BAD_REQUEST, "url must be http(s)".into()));
+    }
+    let id = req.id.trim();
+    if id.len() > 100
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err((StatusCode::BAD_REQUEST, "invalid id".into()));
+    }
+    let now = (state.now_fn)();
+    let id = if id.is_empty() {
+        format!(
+            "{now}-{}",
+            rocky_prism::sha256_hex(id_seed).get(..12).unwrap_or("")
+        )
+    } else {
+        id.to_string()
+    };
+    let event = rocky_prism::SubscriptionEventRow {
+        id: format!("notify-{source}-{id}"),
+        subscription_id: String::new(),
+        title: rocky_prism::truncate(if title.is_empty() { source } else { title }, 200),
+        body: rocky_prism::truncate(text, 1_000),
+        url: url.to_string(),
+        urgency: urgency.clone(),
+        source: source.to_string(),
+        at: now,
+    };
+    match state.client.record_machine_notification(&event).await {
+        Ok(_) => Ok(RecordedNotification {
+            id: event.id,
+            urgency,
+        }),
+        Err(rocky_prism::PrismError::Conflict(msg)) => Err((StatusCode::TOO_MANY_REQUESTS, msg)),
+        Err(err) => {
+            eprintln!("prism-worker: a notification from {source} failed: {err}");
+            Err((StatusCode::SERVICE_UNAVAILABLE, "try again".into()))
+        }
+    }
 }
 
 /// A machine notifies the owner (`prism notify`, `prism ring`): recorded as
@@ -706,69 +747,14 @@ async fn post_notify(
         Ok(r) => r,
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid JSON").into_response(),
     };
-    let (title, text, url) = (req.title.trim(), req.body.trim(), req.url.trim());
-    if title.is_empty() && text.is_empty() {
-        return (StatusCode::BAD_REQUEST, "give a title or a body").into_response();
-    }
-    let urgency = match req.urgency.trim().to_ascii_lowercase() {
-        u if u.is_empty() => rocky_prism::URGENCY_NORMAL.to_string(),
-        u if rocky_prism::URGENCIES.contains(&u.as_str()) => u,
-        u => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "urgency {u:?} is not one of {}",
-                    rocky_prism::URGENCIES.join(", ")
-                ),
-            )
-                .into_response();
-        }
-    };
-    if !url.is_empty() && !(url.starts_with("https://") || url.starts_with("http://")) {
-        return (StatusCode::BAD_REQUEST, "url must be http(s)").into_response();
-    }
-    let id = req.id.trim();
-    if id.len() > 100
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return (StatusCode::BAD_REQUEST, "invalid id").into_response();
-    }
-    let now = (state.now_fn)();
-    let id = if id.is_empty() {
-        format!(
-            "{now}-{}",
-            rocky_prism::sha256_hex(&String::from_utf8_lossy(&body))
-                .get(..12)
-                .unwrap_or("")
-        )
-    } else {
-        id.to_string()
-    };
-    let event = rocky_prism::SubscriptionEventRow {
-        id: format!("notify-{machine}-{id}"),
-        subscription_id: String::new(),
-        title: rocky_prism::truncate(if title.is_empty() { &machine } else { title }, 200),
-        body: rocky_prism::truncate(text, 1_000),
-        url: url.to_string(),
-        urgency: urgency.clone(),
-        source: machine.clone(),
-        at: now,
-    };
-    match state.client.record_machine_notification(&event).await {
-        Ok(_) => (
+    let seed = String::from_utf8_lossy(&body);
+    match record_notification(&state, &machine, req, &seed).await {
+        Ok(recorded) => (
             StatusCode::ACCEPTED,
-            Json(json!({ "machine": machine, "id": event.id, "urgency": urgency })),
+            Json(json!({ "machine": machine, "id": recorded.id, "urgency": recorded.urgency })),
         )
             .into_response(),
-        Err(rocky_prism::PrismError::Conflict(msg)) => {
-            (StatusCode::TOO_MANY_REQUESTS, msg).into_response()
-        }
-        Err(err) => {
-            eprintln!("prism-worker: a notification from {machine} failed: {err}");
-            (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response()
-        }
+        Err((status, msg)) => (status, msg).into_response(),
     }
 }
 

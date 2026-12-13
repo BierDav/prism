@@ -788,6 +788,12 @@ The worker keeps the paths that outside callers use:
   finished), never the image, and the worker verifies the signature against
   the agent ID before handing the raw ID to `t3_thread_send_attachments`. See
   `docs/prism-api.md`.
+- `POST|GET|DELETE /mcp`: Prism's own MCP server (docs/prism-mcp.md,
+  `worker/src/mcp.rs`, `SurfacePermission::Mcp`). Speaks both MCP Streamable
+  HTTP and stateless MCP `2026-07-28`. Accepts a dev-host machine bearer token
+  (full 12 tools: `subscriptions_*`, `notify`, `status_*`, `memory_*`) or a
+  configured device `upload_token` (`device:<name>.<sig>`, 10 tools without
+  `status_set` / `status_clear`).
 - `GET /v1/memories[?q=]`, `GET|PUT|DELETE /v1/memories/{key}`: the
   agents' shared memory (machine token of a dev host, one in
   `dev_hosts`; worker/src/memories.rs, rocky-prism/src/memories.rs,

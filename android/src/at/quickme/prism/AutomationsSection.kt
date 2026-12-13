@@ -12,19 +12,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import at.quickme.prism.shared.Automation
 import at.quickme.prism.shared.Rule
-import at.quickme.prism.shared.Rules
 import at.quickme.prism.shared.SpaceOverview
 import at.quickme.prism.shared.SpaceThread
 import at.quickme.prism.shared.Subscription
@@ -145,22 +141,17 @@ private fun SpaceThreadRow(
 }
 
 /**
- * Adds Garden's **Automations** to a [LazyListScope]: subscriptions and
- * automations as one list of trigger → action [Rule]s (ADR 0002). A
- * subscription renders through [watchRow] (its schedule → notify); an
- * automation through its card (its trigger → run script, with a switch).
+ * Adds Garden's **Subscriptions** to a [LazyListScope] as trigger → action
+ * [Rule]s (ADR 0002). Each subscription renders through [watchRow].
  */
 internal fun LazyListScope.rulesItems(
     rules: List<Rule>,
-    busyId: String?,
-    onToggleAutomation: (Automation, Boolean) -> Unit,
-    onOpenUrl: (String) -> Unit,
     watchRow: @Composable (Subscription, Shape) -> Unit,
 ) {
     if (rules.isEmpty()) return
 
     item(key = "h-automations") {
-        SectionHeader("Automations", Modifier.padding(start = 4.dp)) {
+        SectionHeader("Subscriptions", Modifier.padding(start = 4.dp)) {
             Text(
                 "${rules.size}",
                 style = MaterialTheme.typography.labelLarge,
@@ -173,18 +164,11 @@ internal fun LazyListScope.rulesItems(
         val shape = segmentShape(i, rules.size)
         when (rule) {
             is Rule.Watch -> watchRow(rule.subscription, shape)
-            is Rule.Run -> AutomationCard(
-                automation = rule.automation,
-                shape = shape,
-                busy = busyId == rule.automation.id,
-                onToggle = { enabled -> onToggleAutomation(rule.automation, enabled) },
-                onOpenUrl = onOpenUrl,
-            )
         }
     }
 }
 
-/** "Every 5 min → Run script": what starts a rule and what it does. */
+/** "Every 5 min → Notify": what starts a rule and what it does. */
 @Composable
 internal fun RuleLine(trigger: String, action: String) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -195,83 +179,6 @@ internal fun RuleLine(trigger: String, action: String) {
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-    }
-}
-
-@Composable
-private fun AutomationCard(
-    automation: Automation,
-    shape: Shape,
-    busy: Boolean,
-    onToggle: (Boolean) -> Unit,
-    onOpenUrl: (String) -> Unit,
-) {
-    val status = automation.displayStatus.ifBlank { if (automation.enabled) "running" else "stopped" }
-    val url = automation.displayUrl
-
-    Surface(
-        shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth().dpadStop(),
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            automation.displayTitle,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        StatusBadge(status = status, enabled = automation.enabled)
-                    }
-                    if (automation.displaySubtitle.isNotBlank()) {
-                        Text(
-                            automation.displaySubtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    RuleLine(Rules.automationTrigger(automation), Rules.automationAction(automation))
-                }
-                Switch(
-                    checked = automation.enabled,
-                    enabled = !busy,
-                    onCheckedChange = onToggle,
-                )
-            }
-            if (url.isNotEmpty()) {
-                TextButton(
-                    onClick = { onOpenUrl(url) },
-                    modifier = Modifier.align(Alignment.Start),
-                ) {
-                    Text(url, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            if (automation.lastError.isNotBlank()) {
-                Text(
-                    automation.lastError,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
     }
 }
 

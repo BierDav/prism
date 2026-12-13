@@ -36,7 +36,6 @@ package at.quickme.prism.watch
 
 import android.content.Context
 import android.content.pm.PackageManager
-import at.quickme.prism.assistant.core.Outbound
 import at.quickme.prism.shared.Approval
 import at.quickme.prism.shared.Question
 import kotlinx.serialization.Serializable
@@ -124,8 +123,6 @@ val WireJson = Json {
 data class Inbox(
     val approvals: List<Approval> = emptyList(),
     val questions: List<Question> = emptyList(),
-    /** Phone-local Matrix room names and mismatch warnings keyed by approval ID. */
-    val approvalRooms: Map<String, Outbound.LocalApprovalRoom> = emptyMap(),
 )
 
 /**

@@ -1,5 +1,5 @@
 // The status components of Prism's catalog (core/PrismCatalog.kt's status:
-// the JSON contract of docs/prism-sdk.md) for the renderer, in Material 3
+// the JSON contract of docs/prism-mcp.md) for the renderer, in Material 3
 // Expressive as the overlay's panel draws: a wavy linear progress bar (it
 // moves on its own while the thread can't tell how far it is), compact
 // metric tiles in their tone's container colours (light and dark alike;

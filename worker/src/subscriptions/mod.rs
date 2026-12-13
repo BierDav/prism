@@ -51,7 +51,7 @@ impl Host for WorkerHost {
 }
 
 /// Runs `script` from `state_json` on a blocking thread.
-async fn run_script(script: &str, state_json: &str, first: bool, now: i64) -> RunOutput {
+pub(crate) async fn run_script(script: &str, state_json: &str, first: bool, now: i64) -> RunOutput {
     let host = Arc::new(WorkerHost {
         runtime: tokio::runtime::Handle::current(),
     });

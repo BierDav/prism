@@ -10,6 +10,4 @@ worker/target/
 /android/jniLibs/
 .kotlin/
 
-# @prism/sdk (sdk/)
-/sdk/node_modules/
 /vendor/enriched-markdown/target/

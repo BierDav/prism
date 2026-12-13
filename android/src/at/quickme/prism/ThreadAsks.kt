@@ -194,9 +194,7 @@ fun InlineApproval(a: Approval, asks: ThreadAsks?, modifier: Modifier = Modifier
             HostBadge(visible(a.source))
         }
         if (a.summary.isNotBlank()) Text(visible(a.summary), style = MaterialTheme.typography.bodyLarge)
-        val localRoom = rememberLocalApprovalRoom(a)
-        LocalRoomWarning(localRoom)
-        if (a.details.isNotEmpty()) Details(a.details, localRoom)
+        if (a.details.isNotEmpty()) Details(a.details)
         for (option in a.options.filter { it.decision.startsWith("accept") }) {
             FilledTonalButton(onClick = { decision = option.decision }, modifier = Modifier.fillMaxWidth()) {
                 Text((if (decision == option.decision) "✓ " else "") + option.label)

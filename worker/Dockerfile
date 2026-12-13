@@ -9,10 +9,7 @@
 #   `prism-worker` and `prism` as the context. CI does this: it tests and
 #   builds natively on an x64 and an arm64 runner, outside Docker, with a
 #   cargo cache (.github/workflows/worker.yaml).
-FROM docker.io/oven/bun:1.4.4-debian@sha256:93d5032fe06d163427822dc1598f420363759bb18155c9cc90eb1be05a64a19e AS bun
-
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2 AS runtime
-COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 EXPOSE 7411 8080
 ENTRYPOINT ["/prism-worker"]
 

@@ -1140,8 +1140,8 @@ impl T3Hub {
     /// The first message of a fix thread: this run's facts; how to work
     /// lives in fleet's `prism` skill.
     pub fn agent_prompt(&self, t: &Target, task: &str, request: &str, row: &AlertRow) -> String {
-        let sdk_note = if self.is_dev_host(&t.host) {
-            format!("\n{}", crate::agent_status::SDK_PROMPT_NOTE)
+        let mcp_note = if self.is_dev_host(&t.host) {
+            format!("\n{}", crate::agent_status::MCP_PROMPT_NOTE)
         } else {
             String::new()
         };
@@ -1149,7 +1149,7 @@ impl T3Hub {
             "/prism\n\nPrism, the owner's alert and operations app, started you. \
              Follow the `prism` skill; its \"{task}\" section covers this task. \
              Without the skill: end every turn with a short, self-contained summary, which Prism shows the owner, \
-             and ask the owner with your ask-user-question tool when a decision is theirs.{sdk_note}\n\n"
+             and ask the owner with your ask-user-question tool when a decision is theirs.{mcp_note}\n\n"
         );
         s += &format!("Task: {task}\nTarget: {}\n", self.target_line(t));
         if !t.machine.description.is_empty() {

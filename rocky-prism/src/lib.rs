@@ -1,7 +1,6 @@
 pub mod agent_status;
 pub mod alerts;
 pub mod assistant;
-pub mod automations;
 pub mod client;
 pub mod enroll;
 pub mod events;
@@ -22,7 +21,6 @@ pub mod types;
 pub use agent_status::*;
 pub use alerts::*;
 pub use assistant::*;
-pub use automations::*;
 pub use client::{
     AdminStatus, LinkRequestView, Members, OwnerLink, PeerSync, PrismClient, Promotion,
     PromotionOutcome, RetentionPressure, RockyMember, RockyMemberDevice, Unlink, parse_root_key,
