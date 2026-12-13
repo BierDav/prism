@@ -36,6 +36,12 @@ object ClaudeSpeech {
     /** One frame of audio as the endpointer sees it: 100 ms of 16-bit samples. */
     const val FRAME_BYTES = SAMPLE_RATE / 10 * 2
 
+    /**
+     * The quiet that ends an utterance. One second cut the owner off when
+     * they paused to think mid-sentence; 1.5 s waits that pause out.
+     */
+    const val SILENCE_MS = 1500
+
     /** The Chat Completions request that asks for [pcm] (16 kHz mono 16-bit) to be written down. */
     fun body(pcm: ByteArray, language: String, keyterms: List<String>, model: String = MODEL): String = buildJsonObject {
         put("model", model)
@@ -173,7 +179,7 @@ object ClaudeSpeech {
      */
     class Endpointer(
         private val frameMs: Int = 100,
-        private val silenceMs: Int = 1000,
+        private val silenceMs: Int = SILENCE_MS,
         private val waitMs: Int = 8000,
         private val maxMs: Int = 120_000,
     ) {
