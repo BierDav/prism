@@ -111,6 +111,11 @@ private fun WakeWordScreen(onBack: () -> Unit) {
     var resumed by remember { mutableIntStateOf(0) }
     LifecycleResumeEffect(Unit) {
         resumed++
+        if (!WakeWord.enabled(context) &&
+            context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            WakeWord.setProblem(null)
+        }
         WakeWord.resume(context)
         onPauseOrDispose { }
     }

@@ -90,10 +90,10 @@ internal object Speaker {
     private suspend fun drain(app: Context) {
         while (true) {
             val (key, text) = synchronized(queue) { queue.removeFirstOrNull() } ?: break
-            speaking = true
             withContext(Dispatchers.Main) {
                 current = key
                 preparing = true
+                speaking = true
             }
             try {
                 play(app, Speech.pieces(Speech.spoken(text)))
