@@ -12,6 +12,7 @@ name = "prism"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 chrono.workspace = true
 hex = "0.4"
 hmac = "0.12"

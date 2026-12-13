@@ -101,3 +101,15 @@ session (`worker/src/memories.rs`, `rocky-prism/src/memories.rs`).
   `upload_token` alongside CLIProxy (`assistant_url/mcp`), exposing Prism's
   tools under `prism__<tool>` through `integration_tools` and
   `integration_call`.
+
+## Matrix attachments
+
+For a local file, run `prism matrix-send-file '<room-id>' '<path>'` on the
+machine that has the file. The command uses the host's `CLIPROXY_CLIENT_KEY`
+(or `CLIPROXY_CLIENT_KEY_FILE`) to call `matrix__send_file_bytes` through the
+gateway and prints the Matrix event ID. The gateway's 4 MiB request limit
+leaves room for just under 3 MiB of file data after base64 and JSON encoding.
+
+To share a contact, look it up and pass the name, phone numbers and emails
+to `matrix__send_contact`. It sends an importable `.vcf` attachment. Use the
+local-file command when you already have a vCard export.
