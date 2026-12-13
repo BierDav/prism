@@ -10,6 +10,7 @@
 mod client;
 mod devices;
 mod flags;
+mod matrix;
 mod run;
 mod token;
 
@@ -33,6 +34,9 @@ const USAGE: &str = r#"Usage:
       build is done" ends with prism notify "Build done" "…".
   prism ring [--url URL] <title> [body|-]
       prism notify --urgency ring: ring the owner's phone.
+  prism matrix-send-file <room-id> <path> [caption]
+      Send a local file as a Matrix attachment using CLIPROXY_CLIENT_KEY.
+      Prints the Matrix event ID on success.
   prism ping
       Check that the Prism server accepts this machine's token.
   prism host [check]
@@ -110,6 +114,13 @@ fn dispatch(argv: &[String], env: Env) -> i32 {
         "report" => report_command(args, env),
         "notify" => notify_command(args, env, None),
         "ring" => notify_command(args, env, Some("ring")),
+        "matrix-send-file" => match matrix::send_command(args, env) {
+            Ok(event_id) => {
+                println!("{event_id}");
+                0
+            }
+            Err(err) => fail(err),
+        },
         "ping" => {
             match Client::from_env(env).and_then(|c| {
                 let (url, machine) = c.ping()?;
