@@ -1,7 +1,5 @@
 use crate::admin::error;
-use crate::auth::{
-    verify_admin_token, verify_automation_token, verify_device_upload_token, verify_machine_token,
-};
+use crate::auth::{verify_admin_token, verify_device_upload_token, verify_machine_token};
 use crate::http::{AppState, Replays, dedupe_replays};
 use crate::telemetry::PASSWORD_SECRET;
 use axum::{
@@ -36,6 +34,11 @@ pub(crate) enum SurfacePermission {
     /// upload token (`device:<name>.<sig>`). It attaches nothing by itself;
     /// the returned worker-signed reference binds it to the agent.
     DeviceUpload,
+    /// Prism's MCP endpoint (`/mcp`, `mcp.rs`): a dev host's machine token
+    /// (`dev_hosts`, full tool set including `status_set`/`status_clear`) or a
+    /// configured device token (`devices`, scoped to notifications,
+    /// subscriptions, shared memory, and read-only status).
+    Mcp,
 }
 
 pub(crate) struct AuthorizationContext<'a> {
@@ -43,15 +46,16 @@ pub(crate) struct AuthorizationContext<'a> {
     headers: &'a HeaderMap,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct MachineIdentity(pub String);
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct DeviceIdentity(pub String);
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct TelemetryCredential(pub String);
 
+#[derive(Debug)]
 pub(crate) enum Grant {
     Allowed,
     Machine(MachineIdentity),
@@ -118,12 +122,6 @@ pub(crate) fn authorize(
             ))
         }
         Permission::MemoryRead | Permission::MemoryWrite => {
-            if let Some(id) = key
-                .zip(bearer)
-                .and_then(|(key, token)| verify_automation_token(key, token))
-            {
-                return Ok(Grant::Machine(MachineIdentity(format!("automation:{id}"))));
-            }
             let name = machine_bearer(state, key, bearer)?;
             if !state.cfg.dev_hosts.contains_key(&name) {
                 return Err(error(
@@ -135,35 +133,21 @@ pub(crate) fn authorize(
             Ok(Grant::Machine(MachineIdentity(name)))
         }
         Permission::ProxyFetch => {
-            let expected = (state.secrets)(PROXY_TOKEN_SECRET).filter(|secret| !secret.is_empty());
-            if expected.is_none() && key.is_none() {
+            let Some(expected) = (state.secrets)(PROXY_TOKEN_SECRET).filter(|secret| !secret.is_empty())
+            else {
                 return Err(error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "The credential proxy is unavailable.",
                     "unavailable",
                 ));
-            }
-            if let Some(id) = key
-                .zip(bearer)
-                .and_then(|(key, token)| verify_automation_token(key, token))
-            {
-                let _ = id;
-                return Ok(Grant::Allowed);
-            }
-            if let Some(expected) = expected {
-                return require_bearer(bearer, &expected, || {
-                    error(
-                        StatusCode::UNAUTHORIZED,
-                        "The credential proxy requires a valid bearer token.",
-                        "unauthorized",
-                    )
-                });
-            }
-            Err(error(
-                StatusCode::UNAUTHORIZED,
-                "The credential proxy requires a valid bearer token.",
-                "unauthorized",
-            ))
+            };
+            require_bearer(bearer, &expected, || {
+                error(
+                    StatusCode::UNAUTHORIZED,
+                    "The credential proxy requires a valid bearer token.",
+                    "unauthorized",
+                )
+            })
         }
         Permission::ClusterAlerts => match state.alerts_token.as_deref() {
             Some(expected) => require_bearer(bearer, expected, || {
@@ -229,6 +213,60 @@ pub(crate) fn authorize(
             Err(error(
                 StatusCode::UNAUTHORIZED,
                 "Uploading a picture needs a device upload token or the agent machine's token.",
+                "unauthorized",
+            ))
+        }
+        Permission::Mcp => {
+            if let Some(own) = state.host_token.as_deref()
+                && bearer.is_some_and(|given| same_secret(given, own))
+            {
+                let name = state.node.clone();
+                if !state.cfg.dev_hosts.contains_key(&name) {
+                    return Err(error(
+                        StatusCode::FORBIDDEN,
+                        format!("{name} may not use this API: only dev hosts (dev_hosts) may"),
+                        "forbidden",
+                    ));
+                }
+                return Ok(Grant::Machine(MachineIdentity(name)));
+            }
+            let Some(key) = key else {
+                if state.host_token.is_some() {
+                    return Err(error(
+                        StatusCode::UNAUTHORIZED,
+                        "Prism MCP requires a dev-host machine token or a configured device token.",
+                        "unauthorized",
+                    ));
+                }
+                return Err(error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Prism MCP is not configured on this worker.",
+                    "unavailable",
+                ));
+            };
+            if let Some(device) = bearer.and_then(|token| verify_device_upload_token(key, token)) {
+                if !state.cfg.devices.contains_key(&device) {
+                    return Err(error(
+                        StatusCode::FORBIDDEN,
+                        format!("{device} is not a configured Prism device."),
+                        "forbidden",
+                    ));
+                }
+                return Ok(Grant::Device(DeviceIdentity(device)));
+            }
+            if let Some(name) = bearer.and_then(|token| verify_machine_token(key, token)) {
+                if !state.cfg.dev_hosts.contains_key(&name) {
+                    return Err(error(
+                        StatusCode::FORBIDDEN,
+                        format!("{name} may not use this API: only dev hosts (dev_hosts) may"),
+                        "forbidden",
+                    ));
+                }
+                return Ok(Grant::Machine(MachineIdentity(name)));
+            }
+            Err(error(
+                StatusCode::UNAUTHORIZED,
+                "Prism MCP requires a dev-host machine token or a configured device token.",
                 "unauthorized",
             ))
         }
@@ -432,7 +470,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn automation_tokens_grant_sdk_permissions_and_never_admin() {
+    async fn mcp_permission_accepts_dev_hosts_and_configured_devices_only() {
         let dir = tempfile::tempdir().unwrap();
         let client = Arc::new(
             PrismClient::open_or_create(dir.path().display().to_string(), None)
@@ -440,51 +478,92 @@ mod tests {
                 .unwrap(),
         );
         let key = b"prism-test-event-key-0123456789abcdef";
-        let auto = crate::auth::automation_token(key, "nightly-sync").unwrap();
-        let state = AppState::new(client, Some(key.to_vec())).with_secrets(Arc::new(|_| None));
+        let dev = machine_token(key, "david-mm").unwrap();
+        let other = machine_token(key, "some-server").unwrap();
+        let phone = crate::auth::device_upload_token(key, "david-pixel").unwrap();
+        let stranger = crate::auth::device_upload_token(key, "stranger-phone").unwrap();
+        let admin = admin_token(key).unwrap();
+        let cfg = crate::config::Config::parse(
+            &serde_json::json!({
+                "devices": {"david-pixel": {"key": "k"}},
+                "publish": {"machines": {"david-mm": "100.64.0.1"}},
+                "telemetry_url": "http://127.0.0.1:1/write",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let worker_state = AppState::new(client.clone(), Some(key.to_vec()))
+            .with_secrets(Arc::new(|name| {
+                (name == PASSWORD_SECRET).then(|| "telemetry-secret".to_string())
+            }))
+            .with_config(Arc::new(cfg.clone()));
+        let mut host_state = AppState::new(client.clone(), None)
+            .with_node("david-mm")
+            .with_config(Arc::new(cfg));
+        host_state.host_token = Some(Arc::from(dev.as_str()));
+        let unconfigured = AppState::new(client, None);
 
-        let check = |permission, token: &str| {
+        let check = |s: &AppState, auth: Option<&str>| {
             let mut headers = HeaderMap::new();
-            headers.insert(
-                header::AUTHORIZATION,
-                format!("Bearer {token}").parse().unwrap(),
-            );
+            if let Some(auth) = auth {
+                headers.insert(header::AUTHORIZATION, auth.parse().unwrap());
+            }
             authorize(
                 AuthorizationContext {
-                    state: &state,
+                    state: s,
                     headers: &headers,
                 },
-                permission,
+                SurfacePermission::Mcp,
             )
-            .map_err(|response| response.status())
+            .map_err(|r| r.status())
         };
 
-        use SurfacePermission as P;
-        for sdk_perm in [P::MemoryRead, P::MemoryWrite] {
-            let Ok(Grant::Machine(MachineIdentity(id))) = check(sdk_perm, &auto) else {
-                panic!("automation token must be allowed for {sdk_perm:?}");
-            };
-            assert_eq!(id, "automation:nightly-sync");
-        }
-        assert!(matches!(check(P::ProxyFetch, &auto), Ok(Grant::Allowed)));
-
-        for denied in [
-            P::Admin,
-            P::Machine,
-            P::DevHost,
-            P::ReleasePublisher,
-            P::SettingsPublisher,
-            P::DeviceUpload,
+        // Dev host machine token works on worker and via host_token on `prism host`.
+        assert!(matches!(
+            check(&worker_state, Some(&format!("Bearer {dev}"))),
+            Ok(Grant::Machine(MachineIdentity(ref m))) if m == "david-mm"
+        ));
+        assert!(matches!(
+            check(&host_state, Some(&format!("Bearer {dev}"))),
+            Ok(Grant::Machine(MachineIdentity(ref m))) if m == "david-mm"
+        ));
+        // Configured device token works on worker, yielding DeviceIdentity.
+        assert!(matches!(
+            check(&worker_state, Some(&format!("Bearer {phone}"))),
+            Ok(Grant::Device(DeviceIdentity(ref d))) if d == "david-pixel"
+        ));
+        // Non-dev-host machine and unconfigured device are 403.
+        assert_eq!(
+            check(&worker_state, Some(&format!("Bearer {other}"))).unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            check(&worker_state, Some(&format!("Bearer {stranger}"))).unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        // Admin, missing, wrong, and Basic auth are 401.
+        let basic = format!("Basic {}", BASE64.encode(b"prism_phone:telemetry-secret"));
+        for bad in [
+            None,
+            Some("Bearer wrong"),
+            Some(basic.as_str()),
         ] {
-            assert!(
-                matches!(check(denied, &auto), Err(StatusCode::UNAUTHORIZED)),
-                "automation token must be rejected on {denied:?}"
-            );
+            assert_eq!(check(&worker_state, bad).unwrap_err(), StatusCode::UNAUTHORIZED);
+            assert_eq!(check(&host_state, bad).unwrap_err(), StatusCode::UNAUTHORIZED);
         }
+        assert_eq!(
+            check(&worker_state, Some(&format!("Bearer {admin}"))).unwrap_err(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Unconfigured worker without key or host_token answers 503.
+        assert_eq!(
+            check(&unconfigured, Some(&format!("Bearer {dev}"))).unwrap_err(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[tokio::test]
-    async fn device_upload_tokens_are_scoped_to_uploads_and_reject_telemetry_basic_auth() {
+    async fn device_upload_tokens_are_scoped_to_uploads_and_mcp_and_reject_telemetry_basic_auth() {
         let dir = tempfile::tempdir().unwrap();
         let client = Arc::new(
             PrismClient::open_or_create(dir.path().display().to_string(), None)
@@ -503,8 +582,10 @@ mod tests {
         )
         .unwrap();
         let state = AppState::new(client.clone(), Some(key.to_vec()))
-            .with_secrets(Arc::new(|name| {
-                (name == PASSWORD_SECRET).then(|| "telemetry-secret".to_string())
+            .with_secrets(Arc::new(|name| match name {
+                PASSWORD_SECRET => Some("telemetry-secret".to_string()),
+                PROXY_TOKEN_SECRET => Some("proxy-secret".to_string()),
+                _ => None,
             }))
             .with_config(Arc::new(cfg));
         let unconfigured = AppState::new(client.clone(), None);
@@ -527,40 +608,50 @@ mod tests {
         };
 
         use SurfacePermission as P;
-        // Device upload token is accepted for DeviceUpload and yields DeviceIdentity.
+        // Device upload token is accepted for DeviceUpload and Mcp and yields DeviceIdentity.
         let bearer_phone = format!("Bearer {phone}");
-        let Ok(Grant::Device(DeviceIdentity(dev))) =
-            check_header(&state, P::DeviceUpload, Some(&bearer_phone))
-        else {
-            panic!("configured device upload token must grant DeviceIdentity");
-        };
-        assert_eq!(dev, "david-pixel");
+        for allowed in [P::DeviceUpload, P::Mcp] {
+            let Ok(Grant::Device(DeviceIdentity(dev))) =
+                check_header(&state, allowed, Some(&bearer_phone))
+            else {
+                panic!("configured device upload token must grant DeviceIdentity on {allowed:?}");
+            };
+            assert_eq!(dev, "david-pixel");
+        }
 
         // Unknown device rejected when cfg.devices is populated.
         let bearer_unknown = format!("Bearer {unknown}");
-        assert!(matches!(
-            check_header(&state, P::DeviceUpload, Some(&bearer_unknown)),
-            Err(StatusCode::FORBIDDEN)
-        ));
+        for allowed in [P::DeviceUpload, P::Mcp] {
+            assert!(matches!(
+                check_header(&state, allowed, Some(&bearer_unknown)),
+                Err(StatusCode::FORBIDDEN)
+            ));
+        }
 
         // A worker without configured devices refuses every device token.
-        assert!(matches!(
-            check_header(&no_devices, P::DeviceUpload, Some(&bearer_phone)),
-            Err(StatusCode::FORBIDDEN)
-        ));
+        for allowed in [P::DeviceUpload, P::Mcp] {
+            assert!(matches!(
+                check_header(&no_devices, allowed, Some(&bearer_phone)),
+                Err(StatusCode::FORBIDDEN)
+            ));
+        }
 
-        // Shared telemetry Basic auth must NEVER be accepted for DeviceUpload.
+        // Shared telemetry Basic auth must NEVER be accepted for DeviceUpload or Mcp.
         let telemetry_basic = format!("Basic {}", BASE64.encode(b"prism_phone:telemetry-secret"));
-        assert!(matches!(
-            check_header(&state, P::DeviceUpload, Some(&telemetry_basic)),
-            Err(StatusCode::UNAUTHORIZED)
-        ));
+        for allowed in [P::DeviceUpload, P::Mcp] {
+            assert!(matches!(
+                check_header(&state, allowed, Some(&telemetry_basic)),
+                Err(StatusCode::UNAUTHORIZED)
+            ));
+        }
 
         // Unconfigured worker (no PRISM_EVENT_KEY) answers 503.
-        assert!(matches!(
-            check_header(&unconfigured, P::DeviceUpload, Some(&bearer_phone)),
-            Err(StatusCode::SERVICE_UNAVAILABLE)
-        ));
+        for allowed in [P::DeviceUpload, P::Mcp] {
+            assert!(matches!(
+                check_header(&unconfigured, allowed, Some(&bearer_phone)),
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            ));
+        }
 
         // Device upload token is rejected on every other permission.
         for denied in [

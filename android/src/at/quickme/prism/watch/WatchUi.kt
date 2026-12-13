@@ -46,7 +46,6 @@ import androidx.wear.compose.material3.Text
 import androidx.wear.input.RemoteInputIntentHelper
 import at.quickme.prism.DeviceKey
 import at.quickme.prism.Metrics
-import at.quickme.prism.assistant.core.Outbound
 import at.quickme.prism.shared.Approval
 import at.quickme.prism.shared.Approvals
 import at.quickme.prism.shared.QuestionItem
@@ -205,17 +204,11 @@ class WatchApproveActivity : ComponentActivity() {
                     item { Line("This approval is no longer pending.") }
                     return@WatchScreen
                 }
-                // A message's room as the phone itself knows it (Outbound.localApprovalRoom).
-                val room = inbox.approvalRooms[approval.id]
                 item { Line(at.quickme.prism.core.Text.visible(approval.title)) }
-                room?.warning?.takeIf { it.isNotBlank() }?.let { item { Line("⚠ " + at.quickme.prism.core.Text.visible(it)) } }
                 if (approval.source.isNotBlank()) item { Line(at.quickme.prism.core.Text.visible(approval.source), small = true) }
                 if (approval.summary.isNotBlank()) item { Line(at.quickme.prism.core.Text.visible(approval.summary), small = true) }
                 for (d in approval.details) {
                     item { Line(d.label + ": " + at.quickme.prism.core.Text.visible(d.value, lines = d.lines), small = true) }
-                    if (d.label == Outbound.ROOM_ID_LABEL && room != null) item {
-                        Line("On the phone: " + at.quickme.prism.core.Text.visible(room.localName.ifBlank { "no room by that ID" }), small = true)
-                    }
                 }
                 notice?.let { item { Line(it, small = true) } }
                 item {

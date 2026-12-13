@@ -48,7 +48,7 @@ async fn writes_read_back_and_survive_reopening() {
     drop(changes);
     replica.shutdown().await.expect("shutdown");
     assert!(matches!(
-        replica.list_automations().await,
+        replica.list_spaces().await,
         Err(ReplicaError::Closed)
     ));
 
@@ -60,72 +60,6 @@ async fn writes_read_back_and_survive_reopening() {
         model.body
     );
     reopened.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test]
-async fn automations_round_trip() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let path = dir.path().join("prism").to_string_lossy().into_owned();
-
-    // Seed an automation via rocky-prism directly.
-    {
-        let client = rocky_prism::PrismClient::open_or_create(path.clone(), None)
-            .await
-            .expect("open rocky-prism");
-        client
-            .upsert_automation(
-                &rocky_prism::automations::UpsertAutomation {
-                    id: "pr-digest".into(),
-                    name: "PR Digest".into(),
-                    description: "Hourly PR summary".into(),
-                    source: "console.log('hi')".into(),
-                    trigger_kind: rocky_prism::automations::TRIGGER_INTERVAL.into(),
-                    interval_secs: 3600,
-                    micro_app: Some(rocky_prism::automations::MicroAppCard {
-                        title: "PR Digest".into(),
-                        subtitle: "Hourly summary".into(),
-                        url: "https://pr-digest.quickme.at".into(),
-                        status: "running".into(),
-                    }),
-                    enabled: true,
-                    host: "david-mb".into(),
-                },
-                1000,
-            )
-            .await
-            .expect("upsert automation");
-        client.close().await.expect("close rocky-prism");
-    }
-
-    let replica = open_replica(path, false).await.expect("open ffi replica");
-
-    let automations: serde_json::Value =
-        serde_json::from_str(&replica.list_automations().await.expect("list automations"))
-            .expect("automations json");
-    let list = automations.as_array().expect("array");
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0]["id"], "pr-digest");
-    assert_eq!(list[0]["enabled"], true);
-    assert_eq!(list[0]["microApp"]["title"], "PR Digest");
-    assert_eq!(list[0]["microApp"]["url"], "https://pr-digest.quickme.at");
-
-    let toggled: serde_json::Value = serde_json::from_str(
-        &replica
-            .set_automation_enabled("pr-digest".into(), false)
-            .await
-            .expect("disable automation"),
-    )
-    .expect("toggled json");
-    assert_eq!(toggled["enabled"], false);
-
-    assert!(matches!(
-        replica
-            .set_automation_enabled("does-not-exist".into(), true)
-            .await,
-        Err(ReplicaError::NotFound)
-    ));
-
-    replica.shutdown().await.expect("shutdown");
 }
 
 async fn running_space(client: &rocky_prism::PrismClient, id: &str, name: &str, host: &str) {

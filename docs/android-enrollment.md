@@ -25,8 +25,9 @@ contact for it (an old `127.0.0.1:9` entry in `PEERS` is skipped).
 
 Every value comes from fleet (`hosts/prism-phone.nix` and sops). None is ever
 on a command line, in logcat or in a file on the phone.
-`docs/prism-api.md` ("The Android app") has the endpoints. For staging
-assistant follow-up pictures on the workers, give the phone a per-device
+`docs/prism-api.md` ("The Android app") has the endpoints. For Prism MCP
+(`https://prism.quickme.at/mcp`, docs/prism-mcp.md) and staging assistant
+follow-up pictures on the workers, give the phone a per-device
 `upload_token` minted with `prism token --device david-pixel` (never the
 telemetry password). It reaches the phone through the replicated
 `android.settings.david-pixel` row, so anyone who can read Rocky's `settings`

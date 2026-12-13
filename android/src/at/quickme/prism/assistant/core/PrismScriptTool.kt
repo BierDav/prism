@@ -1,6 +1,6 @@
-// Batched Prism SDK surface for Koog agents (ADR 0003): collapses many
-// individual assistant tools into a single `prism_run` tool whose call names
-// match `@prism/sdk` (`matrix.send`, `web.search`, `contacts.find`,
+// Batched tool surface for Koog agents (ADR 0003): collapses many
+// individual assistant tools into a single `prism_run` tool with dotted
+// call names (`matrix.send`, `web.search`, `contacts.find`,
 // `integrations.call`, …). One model turn can run multiple calls in
 // sequence and receive all results together.
 
@@ -30,15 +30,15 @@ data class PrismStepResult(
 )
 
 /**
- * Maps `@prism/sdk`-aligned call names (e.g. `web.search`, `matrix.send`)
+ * Maps dotted call aliases (e.g. `web.search`, `matrix.send`)
  * to the phone's underlying tool names (`Tools.*`).
  */
 object PrismSdkAliases {
     val sdkToTool: Map<String, String> = mapOf(
-        // The owner's connected accounts (Gmail, Calendar, Contacts, mail, Moodle, …) through the MCP gateway
+        // The owner's connected accounts (Gmail, Calendar, Contacts, mail, Moodle, …) and Prism MCP
         "integrations.tools" to Tools.INTEGRATION_TOOLS,
         "integrations.call" to Tools.INTEGRATION_CALL,
-        // Messages / Matrix (the owner's account through the MCP gateway; sends immediately unlike SDK prism.messages.send)
+        // Messages / Matrix (the owner's account through the MCP gateway)
         "matrix.rooms" to Tools.MATRIX_ROOMS,
         "matrix.read" to Tools.MATRIX_READ,
         "matrix.send" to Tools.MATRIX_SEND,

@@ -414,178 +414,40 @@ async fn only_the_host_that_runs_a_thread_writes_its_status() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
-fn papa() -> Result<(String, String, String), String> {
-    Ok((
-        "!papa:example.org".into(),
-        "Papa".into(),
-        "@owner:example.org".into(),
-    ))
+#[test]
+fn status_surface_from_summary_builds_valid_surface() {
+    let built = status_surface_from_summary(
+        &json!({
+            "title": "Deploying worker",
+            "detail": "Waiting for pods",
+            "progress": 1.5,
+            "progressLabel": "Done",
+            "metrics": [
+                {"label": "Pods", "value": "2/2", "tone": "good"},
+                {"label": "Latency", "value": 12, "unit": "ms"}
+            ],
+            "steps": [
+                {"label": "Build", "state": "done"},
+                {"label": "Rollout", "state": "active"}
+            ]
+        }),
+        "status",
+    )
+    .expect("summary surface");
+    let validated = validate_surface(&built).expect("valid A2UI surface");
+    assert_eq!(validated["catalogId"], PRISM_CATALOG_ID);
+    let components = validated["components"].as_array().unwrap();
+    assert_eq!(components[0]["id"], "root");
+    assert_eq!(components[3]["value"], 1.0); // clamped from 1.5
+    assert!(status_surface_from_summary(&json!({"title": "  "}), "status").is_err());
 }
 
 #[tokio::test]
-async fn a_message_is_resolved_and_deliverable_directly() {
-    let app = app().await;
-    agent_on(&app.client, "thread-1", "david-mm").await;
-    agent_on(&app.client, "thread-srv", "david-server").await;
-    let send = json!({"to": "Papa", "text": "Landing at 18:40", "threadId": "thread-1", "requestId": "r1"});
-
-    let (s, _) = call(
-        &app,
-        "POST",
-        "/v1/outbound-messages",
-        None,
-        Some(send.clone()),
-    )
-    .await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED);
-    for bad in [
-        json!({"to": "Papa", "text": "  "}),
-        json!({"to": "Papa", "text": "x", "network": "sms"}),
-        json!({"to": "Papa", "text": "x", "extra": 1}),
-    ] {
-        let (s, b) = call(
-            &app,
-            "POST",
-            "/v1/outbound-messages",
-            Some("david-mm"),
-            Some(bad),
-        )
-        .await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
-    }
-    // A thread of another host is not this host's to name.
-    let (s, _) = call(
-        &app,
-        "POST",
-        "/v1/outbound-messages",
-        Some("david-mm"),
-        Some(json!({"to": "Papa", "text": "x", "threadId": "thread-srv"})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
-
-    let (s, b) = call(
-        &app,
-        "POST",
-        "/v1/outbound-messages",
-        Some("david-mm"),
-        Some(send.clone()),
-    )
-    .await;
-    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
-    let message = &b["message"];
-    assert_eq!(message["state"], "resolving");
-    assert_eq!(message["threadId"], "thread-1");
-    let id = message["id"].as_str().unwrap().to_owned();
-    // A retry is the same message.
-    let (s, again) = call(
-        &app,
-        "POST",
-        "/v1/outbound-messages",
-        Some("david-mm"),
-        Some(send),
-    )
-    .await;
-    assert_eq!(s, StatusCode::ACCEPTED);
-    assert_eq!(again["message"]["id"], id.as_str());
-    // A push wakes the phone to resolve and send.
-    let pushes = app.client.pending_pushes().await.unwrap();
-    let push = pushes
-        .iter()
-        .find(|n| n.key == format!("outbound.pending:{id}"))
-        .expect("push");
-    assert!(
-        crate::push::still_current(&app.client, push, NOW)
-            .await
-            .unwrap()
-    );
-
-    // The phone resolves it to one room; it moves directly to approved/deliverable.
-    let resolved = app
-        .client
-        .resolve_outbound_message(&id, "david-pixel", papa(), NOW + 1)
-        .await
-        .unwrap();
-    assert_eq!(resolved.state, rocky_prism::MESSAGE_APPROVED);
-    assert!(
-        !crate::push::still_current(&app.client, push, NOW + 1)
-            .await
-            .unwrap()
-    );
-    assert!(
-        app.client
-            .list_open_approvals(None)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-
-    // Only the asking host reads it.
-    let (s, _) = call(
-        &app,
-        "GET",
-        &format!("/v1/outbound-messages/{id}"),
-        Some("david-server"),
-        None,
-    )
-    .await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
-
-    let (s, b) = call(
-        &app,
-        "GET",
-        &format!("/v1/outbound-messages/{id}"),
-        Some("david-mm"),
-        None,
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(b["message"]["state"], "approved");
-    assert_eq!(b["message"]["roomId"], "!papa:example.org");
-    assert_eq!(
-        app.client
-            .deliverable_outbound_messages("david-pixel", NOW + 3)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-}
-
-#[tokio::test]
-async fn a_host_that_asks_too_often_is_refused() {
-    let app = app().await;
-    for i in 0..rocky_prism::MESSAGE_PENDING_MAX {
-        let (s, _) = call(
-            &app,
-            "POST",
-            "/v1/outbound-messages",
-            Some("david-mm"),
-            Some(json!({"to": "Papa", "text": "hi", "requestId": format!("q{i}")})),
-        )
-        .await;
-        assert_eq!(s, StatusCode::ACCEPTED);
-    }
-    let (s, b) = call(
-        &app,
-        "POST",
-        "/v1/outbound-messages",
-        Some("david-mm"),
-        Some(json!({"to": "Papa", "text": "hi", "requestId": "q-more"})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
-    assert_eq!(b["code"], "rate_limited");
-}
-
-#[tokio::test]
-async fn sdk_prompt_note_is_conditional_and_gated_to_dev_hosts() {
-    assert!(SDK_PROMPT_NOTE.contains("@prism/sdk"));
-    assert!(SDK_PROMPT_NOTE.contains("prism.docs.get(\"status.set\")"));
-    assert!(SDK_PROMPT_NOTE.contains("prism.docs.get(\"messages.send\")"));
-    assert!(SDK_PROMPT_NOTE.contains("prism.status.set"));
-    assert!(SDK_PROMPT_NOTE.contains("prism.messages.send"));
-    assert!(SDK_PROMPT_NOTE.contains("prism.docs.search"));
+async fn mcp_prompt_note_is_conditional_and_gated_to_dev_hosts() {
+    assert!(MCP_PROMPT_NOTE.contains("prism"));
+    assert!(MCP_PROMPT_NOTE.contains("status_set"));
+    assert!(MCP_PROMPT_NOTE.contains("cliproxy"));
+    assert!(MCP_PROMPT_NOTE.contains("matrix__send_text_message"));
 
     let mut cfg = Config {
         cluster_machine: "david-server".into(),
@@ -621,10 +483,10 @@ async fn sdk_prompt_note_is_conditional_and_gated_to_dev_hosts() {
     };
     assert!(
         hub.agent_prompt(&dev_target, "investigate", "", &alert)
-            .contains(SDK_PROMPT_NOTE)
+            .contains(MCP_PROMPT_NOTE)
     );
     assert!(
         !hub.agent_prompt(&other_target, "investigate", "", &alert)
-            .contains(SDK_PROMPT_NOTE)
+            .contains(MCP_PROMPT_NOTE)
     );
 }

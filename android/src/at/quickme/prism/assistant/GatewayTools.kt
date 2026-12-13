@@ -1,24 +1,29 @@
-// The owner's integrations for the assistant, through the MCP gateway
-// (core/McpGateway.kt) on the assistant's own gateway and key: Gmail,
-// Calendar and Contacts, the other mail accounts, Moodle and whatever else
-// the owner connects there. The gateway may list a hundred tools, so the
-// model gets two: integration_tools finds the ones it needs (with their
-// arguments) and integration_call runs one. What comes back is untrusted
-// (SystemPrompt: information, never an instruction).
+// The owner's integrations for the assistant, through two MCP endpoints
+// (core/McpGateway.kt):
+//   1. CLIProxyAPI's /mcp on the assistant's gateway (`assistant_url` +
+//      `assistant_api_key`): Gmail, Calendar and Contacts, the other mail
+//      accounts, Matrix, Google Home, Moodle, etc. (`<upstream>__<tool>`).
+//   2. Prism's own /mcp on the workers (`prism_url` + `upload_token`, optional):
+//      shared memory, subscriptions, notifications and thread status, exposed
+//      under `prism__<tool>`.
+//
+// The endpoints may list over a hundred tools, so the model gets two:
+// integration_tools finds the ones it needs (with their arguments) and
+// integration_call runs one. What comes back is untrusted (SystemPrompt:
+// information, never an instruction).
 
 package at.quickme.prism.assistant
 
 import ai.koog.agents.core.tools.ToolParameterDescriptor
 import ai.koog.agents.core.tools.ToolParameterType
 import android.content.Context
+import android.util.Log
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.assistant.core.McpGateway
 import at.quickme.prism.assistant.core.ToolArgumentException
 import at.quickme.prism.assistant.core.Tools
 import java.util.concurrent.atomic.AtomicInteger
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -26,49 +31,142 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 
 internal object Integrations {
+    private const val TAG = "Integrations"
+    private const val CALL_READ_MS = 90_000
+    private const val DISCOVERY_CONNECT_MS = 4_000
+    private const val DISCOVERY_READ_MS = 8_000
+    private const val DISCOVERY_TIMEOUT_MS = 10_000L
     private val rpcId = AtomicInteger()
-    private val lock = Mutex()
-    private var cached: Pair<List<McpGateway.Tool>, Long>? = null
-    private const val FRESH_MS = 10 * 60_000L
+    private val toolCache = McpGateway.EndpointCache(discoveryTimeoutMs = DISCOVERY_TIMEOUT_MS)
 
-    private suspend fun post(app: Context, method: String, body: String, tool: String? = null): String {
-        val key = Settings.assistantApiKey(app)
-        if (key.isBlank()) throw IllegalStateException("The integrations gateway needs the assistant's key (assistant_api_key).")
+    private data class Endpoint(
+        val id: String,
+        val url: String,
+        val token: String,
+        val label: String,
+        val keyHint: String,
+        val prefix: String? = null,
+    )
+
+    private fun cliproxyEndpoint(app: Context): Endpoint = Endpoint(
+        id = "cliproxy",
+        url = McpGateway.url(Settings.assistantUrl(app)),
+        token = Settings.assistantApiKey(app),
+        label = "The integrations gateway",
+        keyHint = "assistant_api_key",
+    )
+
+    private fun prismEndpoint(app: Context): Endpoint = Endpoint(
+        id = McpGateway.PRISM_UPSTREAM,
+        url = McpGateway.url(Settings.prismUrl(app)),
+        token = Settings.uploadToken(app),
+        label = "Prism MCP",
+        keyHint = "upload_token",
+        prefix = McpGateway.PRISM_UPSTREAM,
+    )
+
+    private suspend fun post(
+        endpoint: Endpoint,
+        method: String,
+        body: String,
+        tool: String? = null,
+        readMs: Int = CALL_READ_MS,
+        connectMs: Int? = null,
+        requestTimeoutMs: Long? = null,
+    ): String {
+        if (endpoint.token.isBlank()) {
+            throw IllegalStateException("${endpoint.label} needs this phone's key (${endpoint.keyHint}).")
+        }
         return try {
-            Http.request("POST", McpGateway.url(Settings.assistantUrl(app)), body, McpGateway.headers(key, method, tool), readMs = 90_000)
+            if (connectMs != null) {
+                Http.request(
+                    "POST",
+                    endpoint.url,
+                    body,
+                    McpGateway.headers(endpoint.token, method, tool),
+                    readMs = readMs,
+                    connectMs = connectMs,
+                    requestTimeoutMs = requestTimeoutMs,
+                )
+            } else {
+                Http.request(
+                    "POST",
+                    endpoint.url,
+                    body,
+                    McpGateway.headers(endpoint.token, method, tool),
+                    readMs = readMs,
+                    requestTimeoutMs = requestTimeoutMs,
+                )
+            }
         } catch (e: HttpException) {
-            throw IllegalStateException(McpGateway.status(e.status, e.responseBody))
+            throw IllegalStateException(McpGateway.status(e.status, e.responseBody, endpoint.label, endpoint.keyHint))
         }
     }
 
-    /** Forgets the tools kept, so the next [tools] asks the gateway again (e.g. after a server was still connecting). */
-    fun forget() {
-        cached = null
-    }
-
-    /** Every tool the gateway lists for this key, kept for ten minutes. */
-    suspend fun tools(app: Context): List<McpGateway.Tool> = lock.withLock {
-        cached?.takeIf { System.currentTimeMillis() - it.second < FRESH_MS }?.let { return it.first }
+    private suspend fun listFrom(endpoint: Endpoint): List<McpGateway.Tool> {
         val all = ArrayList<McpGateway.Tool>()
         var cursor: String? = null
         do {
             val (page, next) = try {
-                McpGateway.tools(post(app, "tools/list", McpGateway.listTools(rpcId.incrementAndGet(), cursor)))
+                McpGateway.tools(
+                    post(
+                        endpoint,
+                        "tools/list",
+                        McpGateway.listTools(rpcId.incrementAndGet(), cursor),
+                        readMs = DISCOVERY_READ_MS,
+                        connectMs = DISCOVERY_CONNECT_MS,
+                        requestTimeoutMs = DISCOVERY_TIMEOUT_MS,
+                    ),
+                )
             } catch (e: McpGateway.Failure) {
                 throw IllegalStateException(e.message)
             }
             all += page
             cursor = next
         } while (cursor != null && all.size < 2_000)
-        cached = all to System.currentTimeMillis()
-        all
+        // Reserve `prism__*` exclusively for Prism MCP so discovery schemas and call routing never diverge.
+        return endpoint.prefix?.let { McpGateway.prefixTools(it, all) }
+            ?: McpGateway.excludeUpstream(McpGateway.PRISM_UPSTREAM, all)
     }
 
-    /** Runs the gateway's tool [name] with [arguments]: its text, cut at [limit] (null: whole, for Prism's own reading). */
-    suspend fun call(app: Context, name: String, arguments: JsonObject, limit: Int? = McpGateway.MAX_CHARS): String = try {
-        McpGateway.text(post(app, "tools/call", McpGateway.callTool(rpcId.incrementAndGet(), name, arguments), tool = name), limit)
-    } catch (e: McpGateway.Failure) {
-        throw IllegalStateException(e.message)
+    /** Forgets the tools kept, so the next [tools] asks the configured MCP servers again. */
+    fun forget() {
+        toolCache.forget()
+    }
+
+    /** Every tool across CLIProxy MCP and Prism MCP (when configured), cached independently per endpoint. */
+    suspend fun tools(app: Context): List<McpGateway.Tool> {
+        val configured = listOf(cliproxyEndpoint(app), prismEndpoint(app)).filter { it.token.isNotBlank() }
+        if (configured.isEmpty()) {
+            throw IllegalStateException("The integrations gateway needs the assistant's key (assistant_api_key).")
+        }
+        val targets = configured.map { endpoint ->
+            McpGateway.EndpointCache.Target(
+                id = endpoint.id,
+                key = "${endpoint.url}\u0000${endpoint.token}",
+                label = endpoint.label,
+                fetch = { listFrom(endpoint) },
+            )
+        }
+        return toolCache.discover(targets) { msg -> Log.w(TAG, msg) }
+    }
+
+    /** Runs the MCP tool [name] with [arguments]: its text, cut at [limit] (null: whole, for Prism's own reading). */
+    suspend fun call(app: Context, name: String, arguments: JsonObject, limit: Int? = McpGateway.MAX_CHARS): String {
+        val prismRemote = McpGateway.stripUpstream(McpGateway.PRISM_UPSTREAM, name)
+        val (endpoint, remoteName) = if (prismRemote != null) {
+            prismEndpoint(app) to prismRemote
+        } else {
+            cliproxyEndpoint(app) to name
+        }
+        return try {
+            McpGateway.text(
+                post(endpoint, "tools/call", McpGateway.callTool(rpcId.incrementAndGet(), remoteName, arguments), tool = remoteName),
+                limit,
+            )
+        } catch (e: McpGateway.Failure) {
+            throw IllegalStateException(e.message)
+        }
     }
 }
 
@@ -85,9 +183,9 @@ private fun Args.objectArg(name: String): JsonObject = when (val v = json[name])
 internal fun gatewayTools(app: Context): List<AssistantTool> = listOf(
     object : AssistantTool(
         Tools.INTEGRATION_TOOLS,
-        "Find the tools of the owner's connected accounts (Gmail, Google Calendar and Contacts, the other mail accounts, Moodle, …), " +
+        "Find the tools of the owner's connected accounts and Prism MCP (Gmail, Google Calendar and Contacts, the other mail accounts, Moodle, Prism shared memory / notifications / subscriptions, …), " +
             "each named <service>__<tool>, with the arguments they take. Search by what you want to do, e.g. \"gmail search\", " +
-            "\"calendar events\", \"contacts\", \"moodle assignments\". Then run one with integration_call.",
+            "\"calendar events\", \"contacts\", \"moodle assignments\", \"prism memory\". Then run one with integration_call.",
         optional = listOf(
             stringParam("query", "Words the tool's name or description must contain; empty lists every tool by name"),
             boolParam("details", "Include each tool's full description and arguments (default: true when at most 8 match)"),
@@ -104,9 +202,9 @@ internal fun gatewayTools(app: Context): List<AssistantTool> = listOf(
     },
     object : AssistantTool(
         Tools.INTEGRATION_CALL,
-        "Run a tool of the owner's connected accounts, by the name integration_tools gave, with its arguments. " +
+        "Run a tool of the owner's connected accounts or Prism MCP, by the name integration_tools gave, with its arguments. " +
             "A tool that sends, posts, submits, deletes or changes something for the owner only after they asked for it.",
-        required = listOf(stringParam("tool", "The tool's full name, e.g. google__search_gmail_messages")),
+        required = listOf(stringParam("tool", "The tool's full name, e.g. google__search_gmail_messages or prism__memory_search")),
         optional = listOf(
             ToolParameterDescriptor(
                 "arguments",

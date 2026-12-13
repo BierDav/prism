@@ -109,11 +109,7 @@
           # Rocky's SQLite (libsqlite3-sys) generates its bindings with bindgen.
           nativeBuildInputs = [
             pkgs.rustPlatform.bindgenHook
-            pkgs.makeWrapper
           ];
-          postInstall = ''
-            wrapProgram "$out/bin/prism-worker" --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.bun ]}
-          '';
           # Rocky needs its bundled SQLite (built with the preupdate hook);
           # nixpkgs' cargo hook would link the system one instead.
           preBuild = ''

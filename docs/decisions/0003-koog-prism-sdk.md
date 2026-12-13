@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-12-04
-- **Superseded in part by:** [ADR 0004](0004-integrations-through-mcp-gateway.md): the `mail.*` and `moodle.*` calls are gone; `integrations.tools` and `integrations.call` reach the owner's accounts through the MCP gateway.
+- **Superseded in part by:** [ADR 0004](0004-integrations-through-mcp-gateway.md) (`mail.*` and `moodle.*` replaced by `integrations.tools` / `integrations.call`) and [ADR 0005](0005-prism-mcp-replaces-sdk.md) (`@prism/sdk` retired in favor of Prism MCP; `prism_run` keeps its dotted aliases for local Koog turns).
 
 ## Context
 
