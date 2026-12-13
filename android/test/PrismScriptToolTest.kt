@@ -160,12 +160,50 @@ class PrismScriptToolTest {
     @Test
     fun prismRunClassifiesEveryAliasedDelegate() {
         for ((toolName, sdkName) in PrismSdkAliases.toolToSdk) {
-            val expectedProducer = toolName !in at.quickme.prism.assistant.PRISM_RUN_TEXT_ONLY_TOOLS
+            val expectedProducer = toolName !in at.quickme.prism.assistant.PRISM_RUN_TEXT_ONLY_TOOLS &&
+                toolName !in at.quickme.prism.assistant.PRISM_RUN_LOOKUP_TOOLS
             assertEquals(expectedProducer, at.quickme.prism.assistant.isPrismRunProducer(sdkName), "classification mismatch for $sdkName")
             assertEquals(expectedProducer, at.quickme.prism.assistant.isPrismRunProducer(toolName), "classification mismatch for $toolName")
         }
         assertFalse(at.quickme.prism.assistant.isPrismRunProducer("integrations.call"))
+        assertFalse(at.quickme.prism.assistant.isPrismRunProducer("contacts.find"))
+        assertFalse(at.quickme.prism.assistant.isPrismRunProducer("calendar.events"))
         assertTrue(at.quickme.prism.assistant.isPrismRunProducer("matrix.send"))
         assertTrue(at.quickme.prism.assistant.isPrismRunProducer("phone.call"))
+    }
+
+    @Test
+    fun quickPromptCreatesEventsAndSendsEmailThroughTheGateway() {
+        val prompt = SystemPrompt.quickAnswer(SystemPrompt.Context(now = "Sunday", timeZone = "Europe/Vienna", device = "pixel"))
+        assertTrue("integrations.tools" in prompt && "integrations.call" in prompt, prompt)
+        assertTrue("send emails right away" in prompt.lowercase(), prompt)
+    }
+
+    /** The batch the quick tier sent on 2026-12-13 ("Termin morgen um 13 Uhr und schicke Papa eine E-Mail"). */
+    @Test
+    fun prismRunBatchesLookupsWithOneProducerWhoseCardWins() = runBlocking<Unit> {
+        fun tool(name: String, card: Card) = object : at.quickme.prism.assistant.AssistantTool(name, name) {
+            override suspend fun run(args: Args) = at.quickme.prism.assistant.ToolOutput("ran $name", card = card)
+        }
+        val contacts = ContactsCard(emptyList())
+        val events = EventsCard(emptyList())
+        val call = CallCard("Papa", "+4369912201020")
+        val run = at.quickme.prism.assistant.buildPrismRunTool(
+            listOf(tool(Tools.FIND_CONTACTS, contacts), tool(Tools.CALENDAR, events), tool(Tools.CALL, call)),
+        )
+        fun args(batch: String) = Args(kotlinx.serialization.json.buildJsonObject {
+            put("calls", kotlinx.serialization.json.JsonPrimitive(batch))
+        })
+
+        val lookups = run.run(args("""[{"call":"contacts.find","args":{"query":"Papa"}},{"call":"calendar.events","args":{"days":2}}]"""))
+        assertTrue("ran find_contacts" in lookups.text && "ran calendar_events" in lookups.text, lookups.text)
+        assertEquals(contacts, lookups.card, "the first lookup's card when no producer ran")
+
+        val withCall = run.run(args("""[{"call":"contacts.find","args":{"query":"Papa"}},{"call":"phone.call","args":{}},{"call":"calendar.events"}]"""))
+        assertEquals(call, withCall.card, "the producer's card wins over the lookups'")
+
+        assertFailsWith<ToolArgumentException> {
+            run.run(args("""[{"call":"phone.call"},{"call":"phone.call"}]"""))
+        }
     }
 }

@@ -239,7 +239,11 @@ class AssistantSession(
                 // place) would otherwise get "I can't control devices".
                 // home.devices stays read-only; home.control requires
                 // explicit owner tap confirmation via HomeGuard.
-                home + webTools(app)
+                home + webTools(app) +
+                // The owner's accounts through CLIProxy MCP: "make me an
+                // appointment and email Papa" is the quick tier's to do,
+                // not something to refuse as read-only.
+                gatewayTools(app)
             listOfNotNull(
                 prismRunTool(delegates),
                 phone.firstOrNull { it.name == Tools.SCREENSHOT && turnCapture != ScreenCapture.None },
@@ -1021,8 +1025,23 @@ internal val PRISM_RUN_TEXT_ONLY_TOOLS = setOf(
     Tools.INTEGRATION_CALL,
 )
 
+/**
+ * Read-only lookups whose card is an optional extra: they change nothing, so
+ * any number of them may share a batch with each other and with one
+ * producer, whose card wins over theirs. Without them, "find Papa and read
+ * my calendar" was refused as two card producers.
+ */
+internal val PRISM_RUN_LOOKUP_TOOLS = setOf(
+    Tools.WEATHER,
+    Tools.FIND_CONTACTS,
+    Tools.CALENDAR,
+    Tools.MATRIX_ROOMS,
+    Tools.MATRIX_READ,
+    Tools.HOME_DEVICES,
+)
+
 internal fun isPrismRunProducer(callName: String): Boolean =
-    PrismSdkAliases.resolveToolName(callName) !in PRISM_RUN_TEXT_ONLY_TOOLS
+    PrismSdkAliases.resolveToolName(callName).let { it !in PRISM_RUN_TEXT_ONLY_TOOLS && it !in PRISM_RUN_LOOKUP_TOOLS }
 
 internal fun buildPrismRunTool(delegates: List<AssistantTool>): AssistantTool {
     val byName = delegates.associateBy { it.name }
@@ -1052,7 +1071,8 @@ internal fun buildPrismRunTool(delegates: List<AssistantTool>): AssistantTool {
                 val target = byName[toolName]
                     ?: throw at.quickme.prism.assistant.core.ToolArgumentException("Unknown or unavailable call: $toolName")
                 val out = target.run(Args(stepArgs))
-                if (out.card != null && card == null) card = out.card
+                // The producer's card wins over a lookup's, which is only an extra.
+                if (out.card != null && (card == null || isPrismRunProducer(toolName))) card = out.card
                 if (out.image != null && image == null) image = out.image
                 if (out.ui != null && ui == null) ui = out.ui
                 if (out.stopBatch) {
