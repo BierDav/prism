@@ -233,6 +233,9 @@ pub async fn pick_project(
         .first()
         .map(|c| c.message.content.as_str())
         .unwrap_or("");
+    if answer.trim().is_empty() {
+        return Err("The request did not tell which project it is about. Choose a project.".into());
+    }
 
     let words: Vec<&str> = answer
         .split([' ', '\t', '\r', '\n', '`', '"', '\'', ',', ';'])
@@ -343,5 +346,6 @@ mod tests {
     async fn an_answer_naming_no_project_is_scratch() {
         assert_eq!(pick_with_answer("none").await, Ok(String::new()));
         assert_eq!(pick_with_answer("No project fits.").await, Ok(String::new()));
+        assert!(pick_with_answer(" ").await.is_err(), "no answer still fails");
     }
 }
