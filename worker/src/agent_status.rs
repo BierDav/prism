@@ -1,21 +1,13 @@
-//! What a T3 thread publishes through the Prism SDK (docs/prism-sdk.md),
-//! on the dev hosts' `prism host` and the workers, with the dev host's
-//! machine token (`SurfacePermission::DevHost`):
+//! What a T3 thread publishes through Prism MCP (docs/prism-mcp.md) or the
+//! REST status endpoint, on the dev hosts' `prism host` and the workers, with
+//! the dev host's machine token (`SurfacePermission::DevHost` / `Mcp`):
 //!
-//! - `PUT /v1/threads/{id}/status` `{surface}`: the thread's own status, an
-//!   A2UI v1.0 surface in Prism's catalog, display-only
-//!   ([`validate_surface`]). The apps show it on the agent's activity
-//!   (`GET /v1/agents/{id}/activity`, `statusSurface`). `GET` reads it back,
-//!   `DELETE` clears it. Only the host that runs the thread may change it.
-//! - `POST /v1/outbound-messages` `{to, text, network?, threadId?,
-//!   requestId?}`: a message to send as the owner (rocky-prism's
-//!   agent_status.rs has its states). The owner's phone resolves `to` to
-//!   one Matrix room and opens the approval [`message_approval`], which
-//!   names that room's ID, the sending account, the exact text and the
-//!   deadline; the owner's signed answer approves it
-//!   ([`answer_message_approval`], checked like T3's); the phone sends only
-//!   what its own key signed. `GET /v1/outbound-messages/{id}` says how far
-//!   it got.
+//! - `PUT /v1/threads/{id}/status` `{surface}` (and MCP `status_set`): the
+//!   thread's own status, an A2UI v1.0 surface in Prism's catalog,
+//!   display-only ([`validate_surface`]). The apps show it on the agent's
+//!   activity (`GET /v1/agents/{id}/activity`, `statusSurface`). `GET`
+//!   (`status_get`) reads it back, `DELETE` (`status_clear`) clears it. Only
+//!   the host that runs the thread may change it.
 
 use crate::admin::error;
 use crate::authorize::MachineIdentity;
@@ -29,23 +21,19 @@ use axum::{
 };
 use rocky_prism::{
     AGENT_STATUS_MAX_BYTES, AGENT_STATUS_MIN_INTERVAL_SECS, AGENT_STATUS_THREAD_MAX,
-    AgentStatusRow, MESSAGE_APPROVAL_SECS, MESSAGE_NETWORKS, MESSAGE_TEXT_MAX_CHARS,
-    MESSAGE_TO_MAX_CHARS, MessageCreated, Notification, OutboundMessageRow, PrismError,
-    StatusWrite, sha256_hex, truncate,
+    AgentStatusRow, PrismError, StatusWrite,
 };
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
-/// What threads Prism starts on dev hosts are told about the SDK, after the
-/// first line of their prompt (crate::agents, crate::t3::T3Hub::agent_prompt).
-pub const SDK_PROMPT_NOTE: &str = "The owner follows you on their phone. If `@prism/sdk` is available on this host \
-(`import { prism } from \"@prism/sdk\"` in a Bun script), check what this Prism version supports first: \
-if `prism.docs.get(\"status.set\")` succeeds, call `prism.status.set(surface)` with an A2UI surface \
-(progress, metrics, a checklist, text) when you start, and again whenever your task or progress changes; \
-if `prism.docs.get(\"messages.send\")` succeeds, you can send Matrix messages (`prism.messages.send`) as the owner — \
-before sending a Matrix message on the owner's behalf, ask the owner with a T3 question showing recipients and text, unless the owner asked for that exact send. \
-Use `prism.docs.search(\"status\")` and `prism.docs.search(\"messages\")` for examples.";
+/// What threads Prism starts on dev hosts are told about Prism and CLIProxy
+/// MCP tools, after the first line of their prompt (crate::agents,
+/// crate::t3::T3Hub::agent_prompt).
+pub const MCP_PROMPT_NOTE: &str = "The owner follows you on their phone. If the `prism` MCP server is available, \
+call `status_set` with your T3 thread ID (a summary with title, detail, progress, metrics, steps, or an A2UI surface) \
+when you start and whenever your task or progress changes; you can also use `notify`, `subscriptions_*`, and `memory_*`. \
+If the `cliproxy` MCP server is available, you can send Matrix messages (`matrix__send_text_message`) — \
+before sending a Matrix message on the owner's behalf, ask the owner with a T3 question showing recipients and text, unless the owner asked for that exact send.";
 
 /// Prism's A2UI catalog (android/…/assistant/core/PrismCatalog.kt).
 pub const PRISM_CATALOG_ID: &str = "https://prism.quickme.at/a2ui/catalog/v1";
@@ -782,20 +770,169 @@ fn storage(err: PrismError) -> Response {
     }
 }
 
-fn valid_thread_id(id: &str) -> bool {
+/// Builds an A2UI v1.0 status surface in Prism's catalog from high-level
+/// summary fields (`title`, optional `detail`, `progress`, `progressLabel`,
+/// `metrics`, `steps`). The returned surface is still validated with
+/// [`validate_surface`] before storage.
+pub(crate) fn status_surface_from_summary(
+    summary: &Value,
+    surface_id: &str,
+) -> Result<Value, String> {
+    let Some(obj) = summary.as_object() else {
+        return Err("status summary must be an object".into());
+    };
+    let title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "\"title\" must be a non-empty string".to_string())?;
+    let mut components: Vec<Value> = Vec::new();
+    let mut children: Vec<String> = Vec::new();
+    let add = |children: &mut Vec<String>, components: &mut Vec<Value>, id: &str, component: Value| {
+        children.push(id.to_owned());
+        components.push(component);
+    };
+    add(
+        &mut children,
+        &mut components,
+        "title",
+        json!({"id": "title", "component": "Text", "text": title, "variant": "h3"}),
+    );
+    if let Some(detail) = obj
+        .get("detail")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        add(
+            &mut children,
+            &mut components,
+            "detail",
+            json!({"id": "detail", "component": "Text", "text": detail}),
+        );
+    }
+    if let Some(progress_val) = obj.get("progress")
+        && !progress_val.is_null()
+    {
+        let raw = progress_val
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| "\"progress\" must be a finite number between 0 and 1".to_string())?;
+        let value = raw.clamp(0.0, 1.0);
+        let mut comp = Map::new();
+        comp.insert("id".into(), json!("progress"));
+        comp.insert("component".into(), json!("Progress"));
+        comp.insert("value".into(), json!(value));
+        if let Some(label) = obj
+            .get("progressLabel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            comp.insert("label".into(), json!(label));
+        }
+        add(&mut children, &mut components, "progress", Value::Object(comp));
+    }
+    if let Some(metrics_val) = obj.get("metrics")
+        && !metrics_val.is_null()
+    {
+        let list = metrics_val
+            .as_array()
+            .ok_or_else(|| "\"metrics\" must be an array of {label, value, unit?, caption?, tone?}".to_string())?;
+        if !list.is_empty() {
+            let mut tile_ids = Vec::with_capacity(list.len());
+            let mut tiles = Vec::with_capacity(list.len());
+            for (i, item) in list.iter().enumerate() {
+                let Some(m) = item.as_object() else {
+                    return Err(format!("metrics[{i}] must be an object"));
+                };
+                let label = m
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| format!("metrics[{i}] needs a non-empty \"label\""))?;
+                let value = m
+                    .get("value")
+                    .filter(|v| v.is_string() || v.as_f64().is_some_and(f64::is_finite))
+                    .ok_or_else(|| format!("metrics[{i}] needs a string or numeric \"value\""))?;
+                let id = format!("metric{i}");
+                let mut tile = Map::new();
+                tile.insert("id".into(), json!(id));
+                tile.insert("component".into(), json!("Metric"));
+                tile.insert("label".into(), json!(label));
+                tile.insert("value".into(), value.clone());
+                for opt in ["unit", "caption", "tone"] {
+                    if let Some(v) = m.get(opt)
+                        && !v.is_null()
+                    {
+                        tile.insert(opt.into(), v.clone());
+                    }
+                }
+                tile_ids.push(id);
+                tiles.push(Value::Object(tile));
+            }
+            add(
+                &mut children,
+                &mut components,
+                "metrics",
+                json!({"id": "metrics", "component": "Row", "children": tile_ids}),
+            );
+            components.extend(tiles);
+        }
+    }
+    if let Some(steps_val) = obj.get("steps")
+        && !steps_val.is_null()
+    {
+        let list = steps_val
+            .as_array()
+            .ok_or_else(|| "\"steps\" must be an array of {label, state}".to_string())?;
+        if !list.is_empty() {
+            let mut items = Vec::with_capacity(list.len());
+            for (i, item) in list.iter().enumerate() {
+                let Some(s) = item.as_object() else {
+                    return Err(format!("steps[{i}] must be an object {{label, state}}"));
+                };
+                let label = s
+                    .get("label")
+                    .cloned()
+                    .ok_or_else(|| format!("steps[{i}] needs \"label\""))?;
+                let state = s
+                    .get("state")
+                    .cloned()
+                    .ok_or_else(|| format!("steps[{i}] needs \"state\""))?;
+                items.push(json!({"label": label, "state": state}));
+            }
+            add(
+                &mut children,
+                &mut components,
+                "steps",
+                json!({"id": "steps", "component": "Checklist", "items": items}),
+            );
+        }
+    }
+    let mut all = Vec::with_capacity(components.len() + 1);
+    all.push(json!({"id": "root", "component": "Column", "children": children}));
+    all.extend(components);
+    Ok(json!({
+        "surfaceId": if surface_id.trim().is_empty() { "status" } else { surface_id.trim() },
+        "catalogId": PRISM_CATALOG_ID,
+        "components": all,
+        "dataModel": {},
+    }))
+}
+
+pub(crate) fn valid_thread_id(id: &str) -> bool {
     !id.trim().is_empty()
         && id.len() <= AGENT_STATUS_THREAD_MAX
         && !id.chars().any(char::is_control)
 }
 
-/// What Prism knows of a T3 thread: the machine that runs it, its T3
-/// environment and its title, from T3's scans (`running_threads`), else
-/// from Prism's agents, which are registered with their host when Prism
-/// launches them. None: Prism hasn't seen it.
+/// What Prism knows of a T3 thread: the machine that runs it, from T3's
+/// scans (`running_threads`), else from Prism's agents, which are registered
+/// with their host when Prism launches them. None: Prism hasn't seen it.
 pub(crate) struct KnownThread {
     pub host: String,
-    pub environment_id: String,
-    pub title: String,
 }
 
 pub(crate) async fn known_thread(
@@ -807,11 +944,7 @@ pub(crate) async fn known_thread(
         .running_thread_for_owner(id, (state.now_fn)())
         .await?
     {
-        return Ok(Some(KnownThread {
-            host: t.host,
-            environment_id: t.environment_id,
-            title: t.title,
-        }));
+        return Ok(Some(KnownThread { host: t.host }));
     }
     let Some(agent) = client.get_agent(id).await? else {
         return Ok(None);
@@ -823,16 +956,40 @@ pub(crate) async fn known_thread(
     } else {
         state.cfg.cluster_machine.clone()
     };
-    let environment = crate::threads::environment_from_link(&agent.link);
-    Ok(Some(KnownThread {
-        host,
-        environment_id: if environment.is_empty() {
-            agent.environment_id
-        } else {
-            environment
-        },
-        title: agent.title,
-    }))
+    Ok(Some(KnownThread { host }))
+}
+
+pub(crate) enum OwnedThreadError {
+    Forbidden(String),
+    NotFound(String),
+    Storage(PrismError),
+}
+
+/// Checks whether thread `id` affirmatively runs on `machine`; refuses other
+/// hosts and threads Prism hasn't seen.
+pub(crate) async fn check_owned_thread(
+    state: &AppState,
+    id: &str,
+    machine: &str,
+) -> Result<KnownThread, OwnedThreadError> {
+    match known_thread(state, id).await {
+        Ok(Some(t)) if !t.host.is_empty() && t.host == machine => Ok(t),
+        Ok(Some(t)) => Err(OwnedThreadError::Forbidden(format!(
+            "Thread {} runs on {}, not {machine}: only its own host may publish for it.",
+            clip(id, 80),
+            if t.host.is_empty() {
+                "an unknown host"
+            } else {
+                t.host.as_str()
+            }
+        ))),
+        Ok(None) => Err(OwnedThreadError::NotFound(format!(
+            "Prism hasn't seen thread {} yet: it knows the threads it launched and, within a minute, every top-level T3 thread. Try again shortly.",
+            clip(id, 80)
+        ))),
+        Err(PrismError::Conflict(msg)) => Err(OwnedThreadError::Forbidden(msg)),
+        Err(e) => Err(OwnedThreadError::Storage(e)),
+    }
 }
 
 /// The thread, when it affirmatively runs on `machine`; a refusal
@@ -841,35 +998,14 @@ pub(crate) async fn known_thread(
 /// credential would need T3 to hand each thread its own.
 #[allow(clippy::result_large_err)]
 async fn owned_thread(state: &AppState, id: &str, machine: &str) -> Result<KnownThread, Response> {
-    match known_thread(state, id).await {
-        Ok(Some(t)) if !t.host.is_empty() && t.host == machine => Ok(t),
-        Ok(Some(t)) => Err(error(
-            StatusCode::FORBIDDEN,
-            format!(
-                "Thread {} runs on {}, not {machine}: only its own host may publish for it.",
-                clip(id, 80),
-                if t.host.is_empty() {
-                    "an unknown host"
-                } else {
-                    t.host.as_str()
-                }
-            ),
-            "forbidden",
-        )),
-        Ok(None) => Err(error(
-            StatusCode::NOT_FOUND,
-            format!(
-                "Prism hasn't seen thread {} yet: it knows the threads it launched and, within a minute, every top-level T3 thread. Try again shortly.",
-                clip(id, 80)
-            ),
-            "not_found",
-        )),
-        Err(PrismError::Conflict(msg)) => Err(error(StatusCode::FORBIDDEN, msg, "forbidden")),
-        Err(e) => Err(storage(e)),
-    }
+    check_owned_thread(state, id, machine).await.map_err(|err| match err {
+        OwnedThreadError::Forbidden(msg) => error(StatusCode::FORBIDDEN, msg, "forbidden"),
+        OwnedThreadError::NotFound(msg) => error(StatusCode::NOT_FOUND, msg, "not_found"),
+        OwnedThreadError::Storage(e) => storage(e),
+    })
 }
 
-fn status_json(row: &AgentStatusRow) -> Value {
+pub(crate) fn status_json(row: &AgentStatusRow) -> Value {
     json!({
         "threadId": row.thread_id,
         "machine": row.machine,
@@ -965,209 +1101,6 @@ pub(crate) async fn delete_status(
     }
     match state.client.clear_agent_status(&id).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => storage(e),
-    }
-}
-
-// --- Outbound messages -------------------------------------------------------
-
-/// The push that wakes the phone to resolve a new message's recipient.
-pub(crate) const MESSAGE_PENDING_PUSH: &str = "outbound.pending";
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SendMessage {
-    to: String,
-    text: String,
-    #[serde(default)]
-    network: Option<String>,
-    #[serde(default)]
-    thread_id: Option<String>,
-    #[serde(default)]
-    request_id: Option<String>,
-}
-
-pub fn message_json(m: &OutboundMessageRow, now: i64) -> Value {
-    let mut v = json!({
-        "id": m.message_id,
-        "network": m.network,
-        "to": m.recipient,
-        "text": m.text,
-        "state": m.state_at(now),
-        "threadId": m.thread_id,
-        "machine": m.machine,
-        "createdAt": m.created_at,
-        "updatedAt": m.updated_at,
-        "expiresAt": m.expires_at,
-    });
-    for (key, value) in [
-        ("roomId", m.room_id.clone()),
-        ("room", m.room_name.clone()),
-        ("account", m.account.clone()),
-        ("decidedBy", m.decided_by.clone()),
-        ("deliveredBy", m.delivered_by.clone()),
-        ("eventId", m.event_id.clone()),
-        ("error", m.error_at(now)),
-    ] {
-        if !value.is_empty() {
-            v[key] = json!(value);
-        }
-    }
-    v
-}
-
-pub(crate) async fn post_message(
-    State(state): State<AppState>,
-    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
-    body: Bytes,
-) -> Response {
-    if body.len() > 16 << 10 {
-        return invalid("The request is too large.");
-    }
-    let req: SendMessage = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return invalid(format!("invalid request: {e}")),
-    };
-    let to = req.to.trim();
-    let text = req.text.trim();
-    if to.is_empty() || to.chars().count() > MESSAGE_TO_MAX_CHARS {
-        return invalid(format!(
-            "Say whom to send it to (\"to\": a contact's or room's name, or a room ID; at most {MESSAGE_TO_MAX_CHARS} characters)."
-        ));
-    }
-    if text.is_empty() || text.chars().count() > MESSAGE_TEXT_MAX_CHARS {
-        return invalid(format!(
-            "\"text\" must hold 1 to {MESSAGE_TEXT_MAX_CHARS} characters."
-        ));
-    }
-    let network = req
-        .network
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .unwrap_or("matrix")
-        .to_ascii_lowercase();
-    if !MESSAGE_NETWORKS.contains(&network.as_str()) {
-        return invalid(format!(
-            "Messages go over {} only.",
-            MESSAGE_NETWORKS.join(", ")
-        ));
-    }
-    let asked_thread = req.thread_id.as_deref().map(str::trim).unwrap_or("");
-    if !asked_thread.is_empty() && !valid_thread_id(asked_thread) {
-        return invalid("Invalid thread ID.");
-    }
-    let request_id = req.request_id.as_deref().map(str::trim).unwrap_or("");
-    if request_id.len() > 200 {
-        return invalid("requestId is too long.");
-    }
-    // The owner sees the asking thread only when it runs on this host; a
-    // thread of another host is refused, one Prism hasn't seen is left out.
-    let (thread_id, thread_title, environment_id) = if asked_thread.is_empty() {
-        Default::default()
-    } else {
-        match known_thread(&state, asked_thread).await {
-            Ok(Some(t)) if t.host == machine => {
-                (asked_thread.to_owned(), t.title, t.environment_id)
-            }
-            Ok(Some(_)) => {
-                return error(
-                    StatusCode::FORBIDDEN,
-                    format!(
-                        "Thread {} doesn't run on {machine}.",
-                        clip(asked_thread, 80)
-                    ),
-                    "forbidden",
-                );
-            }
-            Ok(None) => Default::default(),
-            Err(PrismError::Conflict(msg)) => {
-                return error(StatusCode::FORBIDDEN, msg, "forbidden");
-            }
-            Err(e) => return storage(e),
-        }
-    };
-    let now = (state.now_fn)();
-    let seed = if request_id.is_empty() {
-        format!("{machine}\0{asked_thread}\0{to}\0{text}\0{now}")
-    } else {
-        format!("{machine}\0{request_id}")
-    };
-    let message_id = format!("msg-{}", &sha256_hex(&seed)[..24]);
-    // Pick one designated sender phone deterministically so two phones never
-    // race to resolve and send the same message. Fail closed if no delivery
-    // device is configured instead of leaving `resolved_by` empty.
-    let sender_device = match state.client.get_setting("outbound.sender_device").await {
-        Ok(Some(v)) if !v.trim().is_empty() => v.trim().to_owned(),
-        _ => {
-            let mut devices: Vec<&String> = state.cfg.devices.keys().collect();
-            devices.sort();
-            match devices.first() {
-                Some(d) => (*d).clone(),
-                None => {
-                    return error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "No phone is configured to deliver Matrix messages.",
-                        "unavailable",
-                    );
-                }
-            }
-        }
-    };
-    let row = OutboundMessageRow {
-        message_id: message_id.clone(),
-        machine: machine.clone(),
-        thread_id,
-        thread_title: truncate(&thread_title, 200),
-        environment_id,
-        network,
-        recipient: to.to_owned(),
-        text: text.to_owned(),
-        approval_id: String::new(),
-        resolved_by: sender_device,
-        created_at: now,
-        updated_at: now,
-        expires_at: now + MESSAGE_APPROVAL_SECS,
-        ..OutboundMessageRow::default()
-    };
-    let stored = match state.client.create_outbound_message(&row).await {
-        Ok(MessageCreated::New(m)) => {
-            // Wakes the phone to resolve the recipient; the leader posts it
-            // while the message still waits for that (crate::push).
-            let push = Notification {
-                kind: MESSAGE_PENDING_PUSH.into(),
-                key: format!("{MESSAGE_PENDING_PUSH}:{message_id}"),
-                time: now,
-                title: "An agent asks to send a message".into(),
-                host: machine.clone(),
-                ..Notification::default()
-            };
-            if let Err(e) = state.client.queue_push(&push, now).await {
-                eprintln!("prism-worker: queueing the push for {message_id} failed: {e}");
-            }
-            m
-        }
-        Ok(MessageCreated::Existing(m)) => m,
-        Ok(MessageCreated::Limited(why)) => return too_many(why, 60),
-        Err(e) => return storage(e),
-    };
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({"message": message_json(&stored, now)})),
-    )
-        .into_response()
-}
-
-pub(crate) async fn get_message(
-    State(state): State<AppState>,
-    Extension(MachineIdentity(machine)): Extension<MachineIdentity>,
-    Path(id): Path<String>,
-) -> Response {
-    match state.client.get_outbound_message(&id).await {
-        Ok(Some(m)) if m.machine == machine => {
-            Json(json!({"message": message_json(&m, (state.now_fn)())})).into_response()
-        }
-        Ok(_) => error(StatusCode::NOT_FOUND, "No such message.", "not_found"),
         Err(e) => storage(e),
     }
 }

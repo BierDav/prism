@@ -403,14 +403,13 @@ fn a_post_that_may_have_arrived_is_never_sent_again() {
         "never to another URL"
     );
 
-    for (path, body) in [("/v1/notify", json!({"id": "n-1", "title": "t"}))] {
-        slow_seen.lock().unwrap().clear();
-        let err = client.send("POST", path, Some(&body)).unwrap_err();
-        assert!(err.contains("not sent again"), "{path}: {err}");
-        std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(slow_seen.lock().unwrap().len(), 1, "{path}: one POST");
-        assert!(backup_seen.lock().unwrap().is_empty(), "{path}");
-    }
+    let (path, body) = ("/v1/notify", json!({"id": "n-1", "title": "t"}));
+    slow_seen.lock().unwrap().clear();
+    let err = client.send("POST", path, Some(&body)).unwrap_err();
+    assert!(err.contains("not sent again"), "{path}: {err}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(slow_seen.lock().unwrap().len(), 1, "{path}: one POST");
+    assert!(backup_seen.lock().unwrap().is_empty(), "{path}");
     let err = client
         .notify(&json!({"id": "n-2", "title": "t"}))
         .unwrap_err();

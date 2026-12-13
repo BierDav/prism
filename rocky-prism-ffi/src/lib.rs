@@ -14,7 +14,6 @@
 //! apps decode them with the serializers they use for the server, and keep
 //! one model while both paths exist.
 
-use rocky_prism::automations::AutomationRow;
 use rocky_prism::space_threads::SpaceThreadView;
 use rocky_prism::spaces::SpaceRow;
 use rocky_prism::{PrismClient, PrismError};
@@ -144,23 +143,6 @@ fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or_default()
-}
-
-fn automation_json(row: AutomationRow) -> serde_json::Value {
-    let micro_app = row.micro_app();
-    serde_json::json!({
-        "id": row.id,
-        "name": row.name,
-        "description": row.description,
-        "triggerKind": row.trigger_kind,
-        "intervalSecs": row.interval_secs,
-        "microApp": micro_app,
-        "enabled": row.enabled,
-        "host": row.host,
-        "status": row.status,
-        "lastError": row.last_error,
-        "updatedAt": row.updated_at,
-    })
 }
 
 fn space_overview_json(space: &SpaceRow, threads: &[SpaceThreadView]) -> serde_json::Value {
@@ -379,31 +361,6 @@ impl Replica {
                 attachment.close().await;
             }
             closed
-        })
-        .await
-    }
-
-    /// Lists all automations with their parsed card metadata (`microApp`), as JSON.
-    pub async fn list_automations(&self) -> Result<String, ReplicaError> {
-        let client = self.client().await?;
-        on_runtime(async move {
-            let rows = client.list_automations().await?;
-            let views: Vec<serde_json::Value> = rows.into_iter().map(automation_json).collect();
-            Ok(serde_json::to_string(&views)?)
-        })
-        .await
-    }
-
-    /// Enables or disables an automation by `id`, returning the updated automation as JSON.
-    pub async fn set_automation_enabled(
-        &self,
-        id: String,
-        enabled: bool,
-    ) -> Result<String, ReplicaError> {
-        let client = self.client().await?;
-        on_runtime(async move {
-            let row = retrying(|| client.set_automation_enabled(&id, enabled, now_unix())).await?;
-            Ok(serde_json::to_string(&automation_json(row))?)
         })
         .await
     }

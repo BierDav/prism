@@ -67,7 +67,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import at.quickme.prism.core.Schedule
-import at.quickme.prism.shared.Automation
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.Rules
@@ -103,8 +102,6 @@ class SubscriptionsState {
     var busy by mutableStateOf<String?>(null)
 
     var spaces by mutableStateOf<List<SpaceOverview>>(emptyList())
-    var automations by mutableStateOf<List<Automation>>(emptyList())
-    var automationBusy by mutableStateOf<String?>(null)
 
     /** Active subscriptions whose last run failed: the tab's badge. */
     fun failingCount() = list?.subscriptions?.count { it.enabled && it.failing } ?: 0
@@ -123,21 +120,6 @@ class SubscriptionsState {
         runCatching {
             val replica = PrismApi.replica(c) ?: return@runCatching
             spaces = replica.listSpaces()
-            automations = replica.listAutomations()
-        }
-    }
-
-    suspend fun setAutomationEnabled(c: Context, a: Automation, on: Boolean, show: (String) -> Unit) {
-        if (automationBusy != null) return
-        automationBusy = a.id
-        try {
-            val replica = PrismApi.replica(c) ?: return
-            val updated = replica.setAutomationEnabled(a.id, on)
-            automations = automations.map { if (it.id == a.id) updated else it }
-        } catch (e: Exception) {
-            show(e.message ?: "Could not update automation.")
-        } finally {
-            automationBusy = null
         }
     }
 
@@ -212,10 +194,6 @@ fun SubscriptionsTab(
         state.list, state.error, state.loading, enrolled, padding,
         onOpen = { open = it.id },
         spaces = state.spaces,
-        automations = state.automations,
-        automationBusy = state.automationBusy,
-        onToggleAutomation = { a, on -> scope.launch { state.setAutomationEnabled(context, a, on, show) } },
-        onOpenUrl = { url -> openLink(context, url, show) },
         onOpenThread = { t -> openThread(context, t, show) },
     )
     val s = open?.let { id -> state.list?.subscriptions?.firstOrNull { it.id == id } }
@@ -272,9 +250,9 @@ internal fun openThread(c: Context, t: SpaceThread, show: (String) -> Unit = {})
 }
 
 /**
- * Garden as it shows [list]: Spaces, then subscriptions and automations as
- * one list of rules, then the apps no Space owns. Notifications are the
- * Inbox's (AlertsTab). The live tab and the previews pass it in.
+ * Garden as it shows [list]: Spaces, then subscriptions as rules.
+ * Notifications are the Inbox's (AlertsTab). The live tab and the previews
+ * pass it in.
  */
 @Composable
 internal fun SubscriptionsContent(
@@ -285,10 +263,6 @@ internal fun SubscriptionsContent(
     padding: PaddingValues,
     onOpen: (Subscription) -> Unit,
     spaces: List<SpaceOverview> = emptyList(),
-    automations: List<Automation> = emptyList(),
-    automationBusy: String? = null,
-    onToggleAutomation: (Automation, Boolean) -> Unit = { _, _ -> },
-    onOpenUrl: (String) -> Unit = {},
     onOpenThread: (SpaceThread) -> Unit = {},
 ) {
     val now = System.currentTimeMillis() / 1000
@@ -308,7 +282,7 @@ internal fun SubscriptionsContent(
             onOpenThread = onOpenThread,
         )
         val subs = list?.subscriptions
-        val rules = Rules.of(subs.orEmpty(), automations)
+        val rules = Rules.of(subs.orEmpty())
         when {
             list == null && loading && rules.isEmpty() -> item {
                 Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) {
@@ -320,15 +294,12 @@ internal fun SubscriptionsContent(
                     PrismIcons.Bell, "Nothing growing yet",
                     "Ask the assistant to keep an eye on something: “Notify me when Theo updates t3skills”, " +
                         "“Ring my phone when Alexander's email arrives”. It writes a rule that Prism runs " +
-                        "on a schedule, and it shows up here with your Spaces and automations.",
+                        "on a schedule, and it shows up here with your Spaces.",
                 )
             }
             else -> {
                 rulesItems(
                     rules = rules,
-                    busyId = automationBusy,
-                    onToggleAutomation = onToggleAutomation,
-                    onOpenUrl = onOpenUrl,
                     watchRow = { s, shape -> SubscriptionRow(s, shape, now) { onOpen(s) } },
                 )
                 if (rules.isNotEmpty()) {

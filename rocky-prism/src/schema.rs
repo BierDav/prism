@@ -9,21 +9,20 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// 6 added the subscriptions' tables (`subscriptions`, `subscription_state`,
 /// `subscription_events`, `subscription_tests`); version 7 added `memories`,
 /// the agents' shared memory (rocky-prism/src/memories.rs). Version 8 added
-/// `saved_tools` and `saved_tool_revisions`. Version 9 added `automations`,
-/// background Bun/TS scripts with optional micro-app cards. Version 10
-/// added `spaces` for isolated worktrees. Version 11 added `micro_apps`
-/// and `micro_app_spaces` for registrations and wake requests. Version 12
-/// added `running_threads`, the top-level T3 threads running on every host,
-/// and `project_icons`, their projects' favicons
+/// `saved_tools` and `saved_tool_revisions`. Version 9 added `automations`.
+/// Version 10 added `spaces` for isolated worktrees. Version 11 added
+/// `micro_apps` and `micro_app_spaces` for registrations and wake requests.
+/// Version 12 added `running_threads`, the top-level T3 threads running on
+/// every host, and `project_icons`, their projects' favicons
 /// (rocky-prism/src/running_threads.rs). Version 13 adds `space_threads`,
 /// which T3 thread belongs to which Space. Version 14 adds `agent_status`
-/// and `outbound_messages`, what T3 threads publish through the Prism SDK
-/// (rocky-prism/src/agent_status.rs). `publications` (`prism publish`)
-/// and `micro_apps`/`micro_app_spaces` are retired: nothing reads or writes
-/// them, and they stay defined only so live replicas still open. All are
-/// additive changes, which the first issuer opening with them publishes as a
-/// `continue` seal and every other replica follows (docs/worker.md,
-/// "Schema changes").
+/// (what T3 threads publish through Prism MCP, rocky-prism/src/agent_status.rs)
+/// and `outbound_messages`. `publications` (`prism publish`),
+/// `micro_apps`/`micro_app_spaces`, `automations`, and `outbound_messages` are
+/// retired: nothing reads or writes them, and they stay defined only so live
+/// replicas still open. All are additive changes, which the first issuer
+/// opening with them publishes as a `continue` seal and every other replica
+/// follows (docs/worker.md, "Schema changes").
 pub const SCHEMA_VERSION: u32 = 14;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
@@ -906,9 +905,8 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 ),
         )
         .table(
-            // Background Bun/TS automation scripts with optional micro-app cards
-            // (rocky-prism/src/automations.rs). One row per `id`, replaced on
-            // every write; reads keep the newest `updated_at`.
+            // Retired with automations: nothing reads or writes it. Kept so
+            // live replicas still open; a later schema version may drop it.
             Table::replayed("automations")
                 .column(Column::new("automation_id", Affinity::Text).required())
                 .column(Column::new("name", Affinity::Text).required())
@@ -1081,8 +1079,8 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 .column(Column::new("updated_at", Affinity::Integer).required()),
         )
         .table(
-            // A T3 thread's own status, an A2UI surface it publishes with the
-            // Prism SDK (rocky-prism/src/agent_status.rs): one row per thread,
+            // A T3 thread's own status, an A2UI surface it publishes with
+            // Prism MCP (rocky-prism/src/agent_status.rs): one row per thread,
             // replaced on every change.
             Table::replayed("agent_status")
                 .column(Column::new("thread_id", Affinity::Text).required())
@@ -1095,9 +1093,9 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 .column(Column::new("updated_at", Affinity::Integer).required()),
         )
         .table(
-            // A message an agent asks to send as the owner, which waits for
-            // the owner's approval and is sent by the phone
-            // (rocky-prism/src/agent_status.rs).
+            // Retired with `@prism/sdk` (CLIProxy's Matrix MCP replaces it):
+            // nothing reads or writes it. Kept so live replicas still open; a
+            // later schema version may drop it.
             Table::replayed("outbound_messages")
                 .column(Column::new("message_id", Affinity::Text).required())
                 .column(

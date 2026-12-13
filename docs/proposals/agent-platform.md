@@ -683,7 +683,11 @@ chosen without one.
 
 Settled decisions from reviewing Kody's architecture and adapting what fits Prism's owner-only, local-first model:
 
-1. **Scripting-first Prism SDK + on-demand API docs.** Instead of a large static MCP tool catalog or a remote MCP `execute` sandbox, Prism exposes a typed TypeScript SDK (`@prism/sdk`) and progressive on-demand API docs discovery. Agents write and run normal scripts in their native shell/runtime. The SDK and its HTTP contract: [docs/prism-sdk.md](../prism-sdk.md).
+1. **Scripting-first Prism SDK + on-demand API docs.** *Update 2026-12-13:
+   `@prism/sdk` was retired and replaced by Prism's own MCP server (`/mcp`,
+   [docs/prism-mcp.md](../prism-mcp.md), [ADR 0005](../decisions/0005-prism-mcp-replaces-sdk.md))
+   alongside CLIProxy's MCP gateway ([ADR 0004](../decisions/0004-integrations-through-mcp-gateway.md)).*
+   Instead of a large static MCP tool catalog or a remote MCP `execute` sandbox, Prism originally proposed a typed TypeScript SDK (`@prism/sdk`) and progressive on-demand API docs discovery.
 2. **Zero-secret-exposure credential proxy.** Raw OAuth tokens and API keys never enter agent prompts or Space filesystems. Outbound credentialed requests go through Prism's authenticated proxy, which injects secrets server-side and enforces a strict **per-integration host allowlist** to prevent token exfiltration.
 3. **One authorization gate on every surface.** Every HTTP route, SDK operation, and capability declares its required permission at definition time and passes through a single `authorize()` check.
 4. **Strict vendor-agnostic platform rule.** No provider-named types, branches, or handlers (e.g. `github-*`, `google-*`) in Prism's core platform code. Provider differences are expressed as generic configuration/presets over the credential proxy and SDK (see [ADR 0001](../decisions/0001-vendor-agnostic-platform.md)).
@@ -696,7 +700,9 @@ Settled decisions from reviewing Kody's architecture and adapting what fits Pris
    - Temporary orchestrator dashboards and status views are just temporary projects with the same micro-app exposure definition.
    - `prism publish` is dropped and unified into this primitive.
 7. **Saved Tools was intentionally removed.** The owner controls Prism and adds shared capabilities by changing Prism directly.
-8. **Automation Layer.** A collection of background scripts with access to the Prism SDK that can also carry the same micro-app definition (e.g. to receive webhooks or render a status card). All automations are listed in Prism clients with their micro-app cards. Explicitly *"flexible, temporary Kubernetes"*: anything that needs long-term stability and reliability graduates to real Kubernetes.
+8. **Automation Layer.** *Update 2026-12-13: Retired alongside `@prism/sdk`
+   ([ADR 0005](../decisions/0005-prism-mcp-replaces-sdk.md)); scheduled
+   "notify me when" watchers remain in `subscriptions`.* A collection of background scripts with access to the Prism SDK that can also carry the same micro-app definition (e.g. to receive webhooks or render a status card). All automations are listed in Prism clients with their micro-app cards. Explicitly *"flexible, temporary Kubernetes"*: anything that needs long-term stability and reliability graduates to real Kubernetes.
 9. **Observability & Memory.**
    - **Unified Run Records + side-effect-safe retries** stored in ClickHouse (tracking outbound non-idempotent writes so a step that fails after a side effect never silently retries and double-sends).
    - **Shared cross-agent memory (verify-first)** decoupled from individual chat threads or harness sessions.

@@ -502,7 +502,7 @@ async fn plan_first(
     let prompt = if t3.target_is_dev_host(target_name) {
         format!(
             "{LAUNCH_PROMPT_PREFIX}\n{}\n\n{}",
-            crate::agent_status::SDK_PROMPT_NOTE,
+            crate::agent_status::MCP_PROMPT_NOTE,
             req.request_text
         )
     } else {

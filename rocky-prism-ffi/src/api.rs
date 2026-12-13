@@ -22,7 +22,6 @@
 //! request, `call` answers `202` at once with the reason: it waits for them.
 
 use crate::{ReplicaError, now_unix, retrying};
-use prism_worker::agent_status::message_json;
 use rocky_prism::{
     ACTION_FIX, ASSISTANT_DELETED, AgentRow, AlertActionRequest, AlertFilter, AlertView,
     AssistantConversationRow, AssistantEntry, PrismClient, PrismError, QuestionRow, RequestOutcome,
@@ -470,14 +469,6 @@ async fn workers_reachable(url: &str) -> bool {
 }
 
 impl Api {
-    /// This device's name, which a claim or an outcome is recorded under.
-    fn sender(&self) -> Result<String, ApiError> {
-        if self.device.trim().is_empty() {
-            return Err(ApiError::invalid("This device has no name."));
-        }
-        Ok(self.device.clone())
-    }
-
     async fn route(&self, request: &ApiRequest) -> Result<Reply, ApiError> {
         let (segments, q) = split(&request.path);
         let body = match request.body.as_deref().map(str::trim) {
@@ -601,29 +592,6 @@ impl Api {
                 let (c, id) = (&self.client, request_id.to_string());
                 retrying(|| c.finish_call_request(&id, now_unix(), err.as_deref())).await?;
                 ok(json!({"ok": true}))
-            }
-            // Messages agents asked to send as the owner
-            // (worker/src/agent_status.rs, android's OutboundMessages.kt).
-            ("POST", ["v1", "outbound-messages", "sweep"]) => self.sweep_messages().await,
-            ("POST", ["v1", "outbound-messages", id, "resolved"]) => {
-                self.resolved_message(id, &body).await
-            }
-            ("POST", ["v1", "outbound-messages", id, "claim"]) => {
-                self.claim_message(id, &body).await
-            }
-            ("POST", ["v1", "outbound-messages", id, "done"]) => {
-                let error = str_field(&body, "error").trim().to_string();
-                let outcome = if error.is_empty() {
-                    Ok(str_field(&body, "eventId"))
-                } else {
-                    Err(error)
-                };
-                let (c, id, device) = (&self.client, id.to_string(), self.sender()?);
-                let row = retrying(|| {
-                    c.finish_outbound_message(&id, &device, outcome.clone(), now_unix())
-                })
-                .await?;
-                ok(json!({"message": message_json(&row, now_unix())}))
             }
             ("PUT", ["v1", "presence"]) => {
                 // Whether the owner is at this Mac (rocky-prism's presence.rs).
@@ -974,8 +942,8 @@ impl Api {
         };
         let items = if items.is_array() { items } else { json!([]) };
         let mut out = json!({"agent": self.agent_view(&agent), "status": status, "items": items});
-        // The thread's own status, an A2UI surface it published with the
-        // Prism SDK (worker/src/agent_status.rs validated it).
+        // The thread's own status, an A2UI surface it published with
+        // Prism MCP (worker/src/agent_status.rs validated it).
         if let Some(surface) = self
             .client
             .get_agent_status(id)
@@ -1419,137 +1387,6 @@ impl Api {
             done_or_pending(done.is_some()),
             &unreachable,
         ))
-    }
-
-    // --- Outbound messages --------------------------------------------------
-
-    /// Verifies that `machine` is a registered Prism host (fail-closed) so
-    /// arbitrary paired devices cannot inject outbound Matrix messages.
-    async fn is_allowed_outbound_machine(&self, machine: &str) -> Result<bool, ApiError> {
-        if machine.trim().is_empty() {
-            return Ok(false);
-        }
-        let hosts = self.client.hosts().await?;
-        Ok(hosts
-            .iter()
-            .any(|h| h.machine == machine || h.aliases.iter().any(|a| a == machine)))
-    }
-
-    /// This device's work on the agents' outbound messages: lists messages
-    /// assigned to this device to resolve and messages it resolved to deliver,
-    /// filtering out any row whose `machine` is not a registered Prism host.
-    async fn sweep_messages(&self) -> Result<Reply, ApiError> {
-        let (c, device, now) = (&self.client, self.sender()?, now_unix());
-        let hosts = c.hosts().await?;
-        let allowed = |machine: &str| {
-            !machine.trim().is_empty()
-                && hosts
-                    .iter()
-                    .any(|h| h.machine == machine || h.aliases.iter().any(|a| a == machine))
-        };
-        let resolve: Vec<_> = c
-            .resolvable_outbound_messages(&device, now)
-            .await?
-            .into_iter()
-            .filter(|m| allowed(&m.machine))
-            .collect();
-        let deliver: Vec<_> = c
-            .deliverable_outbound_messages(&device, now)
-            .await?
-            .into_iter()
-            .filter(|m| allowed(&m.machine))
-            .collect();
-        let list = |rows: &[rocky_prism::OutboundMessageRow]| {
-            rows.iter()
-                .map(|m| message_json(m, now))
-                .collect::<Vec<_>>()
-        };
-        ok(json!({"resolve": list(&resolve), "deliver": list(&deliver)}))
-    }
-
-    /// The phone resolved a message's recipient to one room (`roomId`,
-    /// `roomName`, `account`: its Matrix user) or couldn't (`error`); a
-    /// resolved message is ready for immediate delivery without approval.
-    async fn resolved_message(&self, id: &str, body: &Value) -> Result<Reply, ApiError> {
-        let (c, id, device) = (&self.client, id.to_string(), self.sender()?);
-        let Some(existing) = c.get_outbound_message(&id).await? else {
-            return Err(ApiError::not_found());
-        };
-        if !self.is_allowed_outbound_machine(&existing.machine).await? {
-            return Err(ApiError::conflict(format!(
-                "Machine {} is not a registered Prism host.",
-                existing.machine
-            )));
-        }
-        if existing.resolved_by.is_empty() || existing.resolved_by != device {
-            return Err(ApiError::conflict(format!(
-                "Message {id} is assigned to {}: this device doesn't resolve it.",
-                if existing.resolved_by.is_empty() {
-                    "(unassigned)"
-                } else {
-                    &existing.resolved_by
-                }
-            )));
-        }
-        let error = str_field(body, "error").trim().to_string();
-        let outcome = if error.is_empty() {
-            Ok((
-                str_field(body, "roomId").trim().to_string(),
-                str_field(body, "roomName").trim().to_string(),
-                str_field(body, "account").trim().to_string(),
-            ))
-        } else {
-            Err(error)
-        };
-        let row =
-            retrying(|| c.resolve_outbound_message(&id, &device, outcome.clone(), now_unix()))
-                .await?;
-        ok(json!({"message": message_json(&row, now_unix())}))
-    }
-
-    /// Takes a resolved message to send it directly on the phone that resolved
-    /// its recipient (atomic single-use claim, no owner approval required).
-    async fn claim_message(&self, id: &str, _body: &Value) -> Result<Reply, ApiError> {
-        let (c, device, now) = (&self.client, self.sender()?, now_unix());
-        let Some(row) = c.get_outbound_message(id).await? else {
-            return Err(ApiError::not_found());
-        };
-        if !self.is_allowed_outbound_machine(&row.machine).await? {
-            return Err(ApiError::conflict(format!(
-                "Machine {} is not a registered Prism host.",
-                row.machine
-            )));
-        }
-        let state = row.state_at(now);
-        if state != rocky_prism::MESSAGE_APPROVED
-            || row.resolved_by != device
-            || row.network != "matrix"
-        {
-            return Err(ApiError::conflict(format!(
-                "Message {id} is {state}: this device doesn't send it."
-            )));
-        }
-        if row.room_id.is_empty()
-            || row.account.is_empty()
-            || row.recipient.is_empty()
-            || row.text.is_empty()
-        {
-            return Err(ApiError::conflict(
-                "The resolved message names no room, account, recipient or text.",
-            ));
-        }
-        let id = id.to_string();
-        let claimed = retrying(|| c.claim_outbound_message(&id, &device, now_unix())).await?;
-        ok(json!({
-            "message": message_json(&claimed, now),
-            "send": {
-                "roomId": row.room_id,
-                "account": row.account,
-                "to": row.recipient,
-                "text": row.text,
-                "txnId": claimed.txn_id,
-            },
-        }))
     }
 
     // --- Machines -----------------------------------------------------------

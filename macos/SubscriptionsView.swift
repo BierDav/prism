@@ -43,12 +43,12 @@ struct SubscriptionsView: View {
             EmptyState(title: "Waiting for Prism's replica…", detail: nil, loading: true)
         default:
             if let list = store.subscriptions {
-                if list.subscriptions.isEmpty && store.spaces.isEmpty && store.automations.isEmpty {
+                if list.subscriptions.isEmpty && store.spaces.isEmpty {
                     emptyState
                 } else {
                     self.list(list)
                 }
-            } else if !store.spaces.isEmpty || !store.automations.isEmpty {
+            } else if !store.spaces.isEmpty {
                 self.list(SubscriptionList(subscriptions: [], events: []))
             } else if let error = store.subscriptionsError {
                 EmptyState(symbol: "exclamationmark.icloud", title: "No rules", detail: error, tint: .orange)
@@ -65,10 +65,10 @@ struct SubscriptionsView: View {
     }
 
     private func list(_ list: SubscriptionList) -> some View {
-        let rules = Rules.shared.of(subscriptions: list.subscriptions, automations: store.automations)
+        let rules = Rules.shared.of(subscriptions: list.subscriptions)
         return PopoutScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                if let error = store.automationActionError ?? store.subscriptionActionError ?? store.subscriptionsError {
+                if let error = store.subscriptionActionError ?? store.subscriptionsError {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
@@ -82,7 +82,7 @@ struct SubscriptionsView: View {
                         SpaceCardRow(space: space)
                     }
                 }
-                heading("Automations", count: rules.count)
+                heading("Subscriptions", count: rules.count)
                 if rules.isEmpty {
                     emptyState
                 }
@@ -93,13 +93,6 @@ struct SubscriptionsView: View {
                             busy: store.subscriptionBusy.contains(watch.subscription.id)
                         ) {
                             toggle(watch.subscription.id)
-                        }
-                    } else if let run = rule as? RuleRun {
-                        AutomationCardRow(
-                            automation: run.automation,
-                            busy: store.automationBusy.contains(run.automation.id)
-                        ) { enabled in
-                            store.setAutomationEnabled(run.automation, enabled)
                         }
                     }
                 }
@@ -650,7 +643,7 @@ enum CronText {
 }
 
 
-// MARK: - Spaces, Automations & Apps
+// MARK: - Spaces
 
 private struct SpaceCardRow: View {
     let space: SpaceOverview
@@ -695,67 +688,6 @@ private struct SpaceCardRow: View {
                     }
                 }
                 .padding(.top, 2)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-    }
-}
-
-private struct AutomationCardRow: View {
-    let automation: Automation
-    let busy: Bool
-    let onToggle: (Bool) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .center, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(automation.displayTitle)
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                        StatusPill(
-                            text: automation.displayStatus.isEmpty ? (automation.enabled ? "running" : "stopped") : automation.displayStatus,
-                            enabled: automation.enabled
-                        )
-                    }
-                    if !automation.displaySubtitle.isEmpty {
-                        Text(automation.displaySubtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                    Text("\(Rules.shared.automationTrigger(a: automation)) → \(Rules.shared.automationAction(a: automation))")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                Toggle("", isOn: Binding(
-                    get: { automation.enabled },
-                    set: { onToggle($0) }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .disabled(busy)
-            }
-            if let url = PrismStore.openableURL(automation.displayUrl) {
-                Button {
-                    NSWorkspace.shared.open(url)
-                } label: {
-                    Label(automation.displayUrl, systemImage: "arrow.up.right.square")
-                        .font(.caption)
-                        .lineLimit(1)
-                }
-                .buttonStyle(.link)
-            }
-            if !automation.lastError.isEmpty {
-                Text(automation.lastError)
-                    .font(.caption2)
-                    .foregroundStyle(.red)
-                    .lineLimit(2)
             }
         }
         .padding(.horizontal, 14)

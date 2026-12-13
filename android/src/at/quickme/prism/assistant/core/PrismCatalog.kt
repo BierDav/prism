@@ -130,7 +130,7 @@ object PrismCatalog {
     val METRIC_TONES = listOf("neutral", "good", "warning", "bad")
 
     /**
-     * What a T3 thread's status shows (docs/prism-sdk.md, the worker's
+     * What a T3 thread's status shows (docs/prism-mcp.md, the worker's
      * validate_surface): display only, none of them acts. Also the model's
      * to use with show_ui.
      */

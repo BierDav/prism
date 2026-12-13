@@ -201,7 +201,7 @@ object ThreadStatus {
      * What a status surface may be built of: layout, text and the status
      * components (PrismCatalog.status: Progress, Metric, Checklist), nothing
      * that acts, loads or asks. The worker also lets Image and Tabs through
-     * (docs/prism-sdk.md); the overlay doesn't (an image would fetch an
+     * (docs/prism-mcp.md); the overlay doesn't (an image would fetch an
      * untrusted URL from the phone), and shows the fallback instead.
      */
     val DISPLAY_ONLY = setOf("Text", "Icon", "Row", "Column", "List", "Card", "Divider") + PrismCatalog.status.map { it.name }
