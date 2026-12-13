@@ -32,8 +32,9 @@ use std::collections::{HashMap, HashSet};
 pub const MCP_PROMPT_NOTE: &str = "The owner follows you on their phone. If the `prism` MCP server is available, \
 call `status_set` with your T3 thread ID (a summary with title, detail, progress, metrics, steps, or an A2UI surface) \
 when you start and whenever your task or progress changes; you can also use `notify`, `subscriptions_*`, and `memory_*`. \
-If the `cliproxy` MCP server is available, you can send Matrix messages (`matrix__send_text_message`) — \
-before sending a Matrix message on the owner's behalf, ask the owner with a T3 question showing recipients and text, unless the owner asked for that exact send.";
+If the `cliproxy` MCP server is available, use `matrix__send_text_message` for Matrix text, \
+`matrix__send_contact` for an importable vCard, and `prism matrix-send-file <room-id> <path> [caption]` for a file on this host. \
+Before sending on the owner's behalf, ask the owner with a T3 question showing the recipients and what you will send, unless the owner asked for that exact send.";
 
 /// Prism's A2UI catalog (android/…/assistant/core/PrismCatalog.kt).
 pub const PRISM_CATALOG_ID: &str = "https://prism.quickme.at/a2ui/catalog/v1";

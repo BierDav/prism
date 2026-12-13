@@ -94,6 +94,55 @@ fn env(vars: Vec<(&'static str, String)>) -> impl Fn(&str) -> Option<String> {
 const KEY: &str = "prism-test-event-key-0123456789abcdef";
 const TOKEN: &str = "david-mb.d6ed43973d8463ff02792f533d7462036fd62c2e8978a1eb5f6d1201ffff49f1";
 
+#[test]
+fn matrix_upload_passes_local_pdf_bytes_to_the_gateway() {
+    let (url, seen) = serve(Arc::new(|_| {
+        (
+            200,
+            concat!(
+                ": keep-alive\n\nevent: message\n",
+                "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"structuredContent\":{\"event_id\":\"$file\"}}}\n\n"
+            )
+            .into(),
+        )
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("group report.PDF");
+    let bytes = b"%PDF-1.7\n\xff\0\n%%EOF";
+    std::fs::write(&file, bytes).unwrap();
+    let url = format!("{url}/mcp");
+    assert_eq!(
+        matrix::send_file(&url, KEY, "!group:example.org", &file, Some("Report")).unwrap(),
+        "$file"
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let request = &seen[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/mcp");
+    assert_eq!(request.auth, format!("Bearer {KEY}"));
+    assert_eq!(request.body["params"]["name"], "matrix__send_file_bytes");
+    assert_eq!(
+        request.body["params"]["arguments"],
+        json!({
+            "room_id": "!group:example.org",
+            "filename": "group report.PDF",
+            "mime_type": "application/pdf",
+            "caption": "Report",
+            "body_base64": "JVBERi0xLjcK/wAKJSVFT0Y="
+        })
+    );
+}
+
+#[test]
+fn matrix_upload_checks_base64_and_json_size_before_requesting_the_gateway() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().set_len(3 * 1024 * 1024).unwrap();
+    let error =
+        matrix::send_file("unused", KEY, "!group:example.org", file.path(), None).unwrap_err();
+    assert!(error.contains("request size limit"), "{error}");
+}
+
 fn events(seen: &Seen) -> (u16, String) {
     if seen.auth != format!("Bearer {TOKEN}") {
         return (401, "invalid token".into());
