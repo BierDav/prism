@@ -95,8 +95,8 @@ internal class ClaudeVoice(
         fun closed()
     }
 
-    /** The quiet that ends the utterance. */
-    private val silenceMs = 1000
+    /** The quiet that ends the utterance: long enough for a pause to think mid-sentence. */
+    private val silenceMs = ClaudeSpeech.SILENCE_MS
 
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var recording = false

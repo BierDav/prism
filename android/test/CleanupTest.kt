@@ -77,7 +77,8 @@ internal fun cleanupChecks() {
     check(room.of(tone(20)) < 0.2f && room.of(tone(300)) == 1f, "the floor follows a quiet room down, so speech in it reaches the top")
     fun run(e: ClaudeSpeech.Endpointer, frames: List<Double>) = frames.mapNotNull { e.feed(it) }
     val quiet = List(5) { -70.0 }
-    check(run(ClaudeSpeech.Endpointer(), quiet + List(10) { -20.0 } + List(10) { -70.0 }) == listOf(ClaudeSpeech.Endpointer.Event.Speech, ClaudeSpeech.Endpointer.Event.End), "speech, then a second of quiet, ends")
+    check(run(ClaudeSpeech.Endpointer(), quiet + List(10) { -20.0 } + List(15) { -70.0 }) == listOf(ClaudeSpeech.Endpointer.Event.Speech, ClaudeSpeech.Endpointer.Event.End), "speech, then 1.5 s of quiet, ends")
+    check(run(ClaudeSpeech.Endpointer(), quiet + List(10) { -20.0 } + List(12) { -70.0 } + List(5) { -20.0 }) == listOf(ClaudeSpeech.Endpointer.Event.Speech), "a pause of over a second to think doesn't end it")
     check(run(ClaudeSpeech.Endpointer(), quiet + List(10) { -20.0 } + List(5) { -70.0 } + List(5) { -20.0 }) == listOf(ClaudeSpeech.Endpointer.Event.Speech), "a short pause doesn't end it")
     check(run(ClaudeSpeech.Endpointer(), quiet + listOf(-20.0) + quiet).isEmpty(), "one click isn't speech")
     check(run(ClaudeSpeech.Endpointer(waitMs = 1000), List(10) { -70.0 }) == listOf(ClaudeSpeech.Endpointer.Event.NothingSaid), "nothing said gives up")
