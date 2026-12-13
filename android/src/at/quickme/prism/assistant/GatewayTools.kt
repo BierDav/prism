@@ -192,7 +192,7 @@ internal fun gatewayTools(app: Context): List<AssistantTool> = listOf(
         ),
     ) {
         override suspend fun run(args: Args): ToolOutput {
-            val found = McpGateway.search(Integrations.tools(app), args.optString("query").orEmpty())
+            val found = McpGateway.search(Integrations.tools(app), args.optString("query").orEmpty()).filterNot { guardedHome(it.name) }
             if (found.isEmpty()) return ToolOutput("No connected tool matches. Search with fewer or other words, or leave the query empty to list them all.")
             val full = args.optBoolean("details") ?: (found.size <= 8)
             val shown = found.take(if (full) 12 else 200)
@@ -216,7 +216,16 @@ internal fun gatewayTools(app: Context): List<AssistantTool> = listOf(
         override suspend fun run(args: Args): ToolOutput {
             val tool = args.string("tool").trim()
             if (!tool.contains("__")) throw ToolArgumentException("\"tool\" must be a full name from integration_tools, like google__search_gmail_messages")
+            if (guardedHome(tool)) throw ToolArgumentException("Google Home goes through home_devices and home_control (which asks the owner to confirm), not integration_call")
             return ToolOutput(Integrations.call(app, tool, args.objectArg("arguments")))
         }
     },
 )
+
+/**
+ * The gateway's Google Home tools: only through home_devices and
+ * home_control, whose writes wait for the owner's tap (HomeGuard), never
+ * straight through integration_call.
+ */
+internal fun guardedHome(tool: String): Boolean =
+    tool.trim().startsWith("${at.quickme.prism.assistant.core.GatewayHome.UPSTREAM}__")
