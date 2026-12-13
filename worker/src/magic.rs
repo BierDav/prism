@@ -160,7 +160,9 @@ struct ChatMessage {
 }
 
 /// Asks the configured OpenAI-compatible text-generation model which project a
-/// request is about. Returns `Ok(project_id)` or `Ok("")` for scratch (`none`).
+/// request is about. Returns `Ok(project_id)`, or `Ok("")` for scratch: `none`,
+/// or an answer that names no project in the catalog (a task about no
+/// project is answered in many ways, such as "No project fits.").
 pub async fn pick_project(
     cfg: &Config,
     secrets: &Secrets,
@@ -231,6 +233,9 @@ pub async fn pick_project(
         .first()
         .map(|c| c.message.content.as_str())
         .unwrap_or("");
+    if answer.trim().is_empty() {
+        return Err("The request did not tell which project it is about. Choose a project.".into());
+    }
 
     let words: Vec<&str> = answer
         .split([' ', '\t', '\r', '\n', '`', '"', '\'', ',', ';'])
@@ -260,7 +265,7 @@ pub async fn pick_project(
             return Ok(p.project_id.clone());
         }
     }
-    Err("The request did not tell which project it is about. Choose a project.".into())
+    Ok(String::new())
 }
 
 #[cfg(test)]
@@ -298,13 +303,13 @@ mod tests {
         assert_eq!(pick_by_load(&hosts).as_deref(), Some("big-light"));
     }
 
-    #[tokio::test]
-    async fn picks_project_from_fake_llm() {
+    /// What `pick_project` makes of the model's `answer`, for a catalog of one.
+    async fn pick_with_answer(answer: &'static str) -> Result<String, String> {
         let app = Router::new().route(
             "/chat/completions",
-            post(|| async {
+            post(move || async move {
                 axum::Json(json!({
-                    "choices": [{"message": {"content": "repo:gitea.quickme.at/david/prism"}}]
+                    "choices": [{"message": {"content": answer}}]
                 }))
             }),
         );
@@ -326,9 +331,21 @@ mod tests {
             repository: true,
             updated_at: 100,
         }];
-        let picked = pick_project(&cfg, &secrets, &catalog, "fix prism worker")
-            .await
-            .expect("pick");
-        assert_eq!(picked, "repo:gitea.quickme.at/david/prism");
+        pick_project(&cfg, &secrets, &catalog, "fix prism worker").await
+    }
+
+    #[tokio::test]
+    async fn picks_project_from_fake_llm() {
+        assert_eq!(
+            pick_with_answer("repo:gitea.quickme.at/david/prism").await,
+            Ok("repo:gitea.quickme.at/david/prism".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_naming_no_project_is_scratch() {
+        assert_eq!(pick_with_answer("none").await, Ok(String::new()));
+        assert_eq!(pick_with_answer("No project fits.").await, Ok(String::new()));
+        assert!(pick_with_answer(" ").await.is_err(), "no answer still fails");
     }
 }
