@@ -72,6 +72,7 @@ class WakeWordService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         try {
             startForeground(ONGOING_ID, ongoing(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            promoted = true
         } catch (e: RuntimeException) {
             // From the background Android may refuse a microphone service.
             Log.w(TAG, "can't listen from here: $e")
@@ -96,6 +97,7 @@ class WakeWordService : Service() {
     }
 
     override fun onDestroy() {
+        promoted = false
         running = false
         worker?.join(1000)
         worker = null
@@ -139,12 +141,16 @@ class WakeWordService : Service() {
         var lastCheck = 0L
         try {
             record.startRecording()
+            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                fail("Microphone didn't start recording")
+                return
+            }
             WakeWord.setListening(WakeWord.Listening.On)
             Log.i(TAG, "listening")
             var recording = true
             while (running) {
-                // The assistant's overlay listens itself: the microphone is its own while it shows.
-                if (PrismAssistantSession.current != null) {
+                // The assistant's overlay listens itself, or Speaker reads an answer aloud: pause capture.
+                if (PrismAssistantSession.current != null || Speaker.speaking) {
                     if (recording) {
                         record.stop()
                         recording = false
@@ -155,12 +161,20 @@ class WakeWordService : Service() {
                 }
                 if (!recording) {
                     record.startRecording()
+                    if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                        fail("Microphone didn't resume recording")
+                        return
+                    }
                     recording = true
                     spotter.reset(stream)
                     lastSound = SystemClock.elapsedRealtime()
                 }
                 val n = record.read(pcm, 0, pcm.size)
-                if (n <= 0) continue
+                if (n < 0) {
+                    fail("Microphone read failed ($n)")
+                    return
+                }
+                if (n == 0) continue
                 var sum = 0.0
                 var zeros = true
                 for (i in 0 until n) {
@@ -219,11 +233,12 @@ class WakeWordService : Service() {
 
     /** Main thread. */
     private fun onDetected() {
+        if (!WakeWord.enabled(this)) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastDetection < COOLDOWN_MS) return
         lastDetection = now
         // The owner talks to the assistant, or it reads an answer aloud: its own word, not a call.
-        if (PrismAssistantSession.current != null || Speaker.current != null) return
+        if (PrismAssistantSession.current != null || Speaker.speaking) return
         if (WakeWord.tuning.value.vibrate) {
             getSystemService(VibratorManager::class.java)?.defaultVibrator
                 ?.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK))
@@ -248,6 +263,8 @@ class WakeWordService : Service() {
     }
 
     companion object {
+        @Volatile private var promoted = false
+
         private fun config(t: WakeTuning) = KeywordSpotterConfig(
             featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
             modelConfig = OnlineModelConfig(
@@ -270,7 +287,7 @@ class WakeWordService : Service() {
         }
 
         internal fun stop(c: Context) {
-            c.stopService(Intent(c, WakeWordService::class.java))
+            if (promoted) c.stopService(Intent(c, WakeWordService::class.java))
         }
     }
 }

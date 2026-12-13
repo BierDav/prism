@@ -90,8 +90,8 @@ internal data class WakeWordState(
 
 /** The Phone tab's line for the wake word. */
 internal fun wakeWordStatus(enabled: Boolean, listening: WakeWord.Listening, silenced: Boolean, problem: String?): Pair<Health, String> = when {
-    !enabled -> Health.Off to "Off"
     problem != null -> Health.Busy to problem
+    !enabled -> Health.Off to "Off"
     listening == WakeWord.Listening.On && silenced -> Health.Busy to "Listening, but Android gives it silence"
     listening == WakeWord.Listening.On -> Health.Good to "Listening for “Prism”"
     else -> Health.Busy to "Starting"
@@ -170,7 +170,7 @@ internal fun WakeWordContent(
             item {
                 SettingToggle(
                     title = "Listen for “Prism”",
-                    detail = "Saying “Prism” opens the assistant, hands-free. The word is heard on the phone; no audio leaves it.",
+                    detail = "Saying “Prism” opens the assistant, hands-free. The word is heard on the phone; no audio leaves it. Uses battery while on, so it is off by default.",
                     checked = s.enabled,
                     onCheckedChange = onEnabled,
                 )
