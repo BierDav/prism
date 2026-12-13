@@ -7,8 +7,6 @@ modules:
   - build-plugins/android-natives
   - build-plugins/support
   - build-plugins/uniffi
-  # A prototype, not part of Prism: prototypes/wakeword/README.md.
-  - prototypes/wakeword
   - shared
   - vendor/enriched-markdown
 plugins:

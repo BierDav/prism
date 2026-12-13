@@ -29,6 +29,7 @@ primitives:
       - docs/assistant-audio.md
       - docs/calls.md
       - docs/pixel-buds.md
+      - docs/wake-word.md
     adrs:
       - docs/decisions/0002-inbox-and-garden.md
       - docs/decisions/0003-koog-prism-sdk.md

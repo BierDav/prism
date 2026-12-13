@@ -1,0 +1,276 @@
+// Listens for "Prism" (WakeWord.kt, docs/wake-word.md): a microphone
+// foreground service (its ongoing notification, Android's green dot) that
+// reads 16 kHz mono from the microphone into sherpa-onnx's keyword spotter,
+// on the phone only. A detection opens Prism's assistant as a hold on Pixel
+// Buds does (PrismAssistantService.wake), hands-free: the overlay listens at
+// once and goes if nothing is said.
+//
+// Android lets a microphone service start only while Prism is in front, so
+// it starts from the wake word's page, when Prism opens, and tries after a
+// boot or an update; once running, it keeps listening in the background and
+// with the screen off.
+
+package at.quickme.prism.wake
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.VibratorManager
+import android.util.Log
+import at.quickme.prism.PrismAssistantService
+import at.quickme.prism.PrismAssistantSession
+import at.quickme.prism.R
+import at.quickme.prism.Speaker
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.KeywordSpotter
+import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import kotlin.math.sqrt
+
+private const val TAG = "PrismWake"
+private const val CHANNEL = "wake_word"
+private const val ONGOING_ID = 0x3a7e
+private const val SAMPLE_RATE = 16_000
+private const val CHUNK = 1600 // 100 ms
+
+/** After a detection, the next one counts only this much later (one "Prism" is often heard twice). */
+private const val COOLDOWN_MS = 2000L
+
+/** This long of nothing but zeros: Android gives the service silence. */
+private const val SILENT_MS = 3000L
+
+class WakeWordService : Service() {
+    @Volatile private var running = false
+    private var worker: Thread? = null
+    private val main = Handler(Looper.getMainLooper())
+    private var lastDetection = 0L
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        WakeWord.init(this)
+        val channel = NotificationChannel(CHANNEL, "Wake word", NotificationManager.IMPORTANCE_MIN)
+        channel.description = "Shows while Prism listens for its name"
+        channel.setShowBadge(false)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        try {
+            startForeground(ONGOING_ID, ongoing(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } catch (e: RuntimeException) {
+            // From the background Android may refuse a microphone service.
+            Log.w(TAG, "can't listen from here: $e")
+            WakeWord.setProblem("Starts when Prism next opens")
+            WakeWord.setListening(WakeWord.Listening.Off)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        // Switched off meanwhile (or a restart Android scheduled): in the
+        // foreground first all the same, as a startForegroundService asks.
+        if (!WakeWord.enabled(this) || !WakeWord.supported(this)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (!running) {
+            running = true
+            WakeWord.setProblem(null)
+            WakeWord.setListening(WakeWord.Listening.Starting)
+            worker = Thread(::listen, "wake-word").apply { start() }
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        running = false
+        worker?.join(1000)
+        worker = null
+        WakeWord.setListening(WakeWord.Listening.Off)
+        super.onDestroy()
+    }
+
+    @SuppressLint("MissingPermission") // checked first
+    private fun listen() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            fail("Prism may not use the microphone")
+            return
+        }
+        var tuning = WakeWord.tuning.value
+        val spotter = try {
+            KeywordSpotter(assets, config(tuning))
+        } catch (e: Throwable) { // UnsatisfiedLinkError without the engine, IllegalArgumentException for the model
+            Log.e(TAG, "no keyword spotter", e)
+            fail("The wake word's engine didn't load: ${e.message}")
+            return
+        }
+        var stream = spotter.createStream(WakeWord.keywords(tuning))
+        val record = try {
+            val min = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(min, CHUNK * 2 * 4),
+            ).also { check(it.state == AudioRecord.STATE_INITIALIZED) { "the microphone didn't open" } }
+        } catch (e: RuntimeException) {
+            stream.release()
+            spotter.release()
+            fail("No microphone: ${e.message}")
+            return
+        }
+        val pcm = ShortArray(CHUNK)
+        val samples = FloatArray(CHUNK)
+        var lastSound = SystemClock.elapsedRealtime()
+        var lastCheck = 0L
+        try {
+            record.startRecording()
+            WakeWord.setListening(WakeWord.Listening.On)
+            Log.i(TAG, "listening")
+            var recording = true
+            while (running) {
+                // The assistant's overlay listens itself: the microphone is its own while it shows.
+                if (PrismAssistantSession.current != null) {
+                    if (recording) {
+                        record.stop()
+                        recording = false
+                        WakeWord.setLevel(0f)
+                    }
+                    Thread.sleep(250)
+                    continue
+                }
+                if (!recording) {
+                    record.startRecording()
+                    recording = true
+                    spotter.reset(stream)
+                    lastSound = SystemClock.elapsedRealtime()
+                }
+                val n = record.read(pcm, 0, pcm.size)
+                if (n <= 0) continue
+                var sum = 0.0
+                var zeros = true
+                for (i in 0 until n) {
+                    val s = pcm[i] / 32768f
+                    if (pcm[i].toInt() != 0) zeros = false
+                    samples[i] = s
+                    sum += s * s
+                }
+                WakeWord.setLevel((sqrt(sum / n).toFloat() * 8f).coerceAtMost(1f))
+                val now = SystemClock.elapsedRealtime()
+                if (!zeros) lastSound = now
+                if (now - lastCheck > 1000) {
+                    lastCheck = now
+                    WakeWord.setSilenced(
+                        record.activeRecordingConfiguration?.isClientSilenced == true || now - lastSound > SILENT_MS,
+                    )
+                    // The owner moved a slider: a stream with the new keywords.
+                    val wanted = WakeWord.tuning.value
+                    if (wanted.threshold != tuning.threshold || wanted.boost != tuning.boost) {
+                        tuning = wanted
+                        stream.release()
+                        stream = spotter.createStream(WakeWord.keywords(tuning))
+                    }
+                }
+                stream.acceptWaveform(if (n == CHUNK) samples else samples.copyOf(n), SAMPLE_RATE)
+                while (spotter.isReady(stream)) {
+                    spotter.decode(stream)
+                    if (spotter.getResult(stream).keyword.isNotBlank()) {
+                        spotter.reset(stream)
+                        main.post(::onDetected)
+                    }
+                }
+            }
+        } catch (e: InterruptedException) {
+            Log.i(TAG, "stopped")
+        } catch (e: RuntimeException) {
+            Log.e(TAG, "listening failed", e)
+            fail("Listening failed: ${e.message}")
+        } finally {
+            runCatching { record.stop() }
+            record.release()
+            stream.release()
+            spotter.release()
+        }
+    }
+
+    private fun fail(problem: String) {
+        Log.w(TAG, problem)
+        WakeWord.setProblem(problem)
+        main.post {
+            running = false
+            WakeWord.setListening(WakeWord.Listening.Off)
+            stopSelf()
+        }
+    }
+
+    /** Main thread. */
+    private fun onDetected() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastDetection < COOLDOWN_MS) return
+        lastDetection = now
+        // The owner talks to the assistant, or it reads an answer aloud: its own word, not a call.
+        if (PrismAssistantSession.current != null || Speaker.current != null) return
+        if (WakeWord.tuning.value.vibrate) {
+            getSystemService(VibratorManager::class.java)?.defaultVibrator
+                ?.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK))
+        }
+        val opened = PrismAssistantService.wake()
+        Log.i(TAG, "heard: " + if (opened) "opened the assistant" else "Prism isn't the digital assistant")
+        WakeWord.detected(
+            this,
+            Detection(System.currentTimeMillis(), if (opened) "Opened the assistant" else "Prism isn't the digital assistant"),
+        )
+    }
+
+    private fun ongoing(): Notification {
+        val page = PendingIntent.getActivity(this, 0, WakeWordActivity.intent(this), PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_mic)
+            .setContentTitle("Listening for “Prism”")
+            .setContentText("On the phone only")
+            .setContentIntent(page)
+            .setOngoing(true)
+            .build()
+    }
+
+    companion object {
+        private fun config(t: WakeTuning) = KeywordSpotterConfig(
+            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+            modelConfig = OnlineModelConfig(
+                transducer = OnlineTransducerModelConfig(
+                    encoder = "kws/encoder.int8.onnx",
+                    decoder = "kws/decoder.onnx",
+                    joiner = "kws/joiner.int8.onnx",
+                ),
+                tokens = "kws/tokens.txt",
+                modelType = "zipformer2",
+                numThreads = 1,
+            ),
+            keywordsFile = "kws/keywords.txt",
+            keywordsScore = t.boost,
+            keywordsThreshold = t.threshold,
+        )
+
+        internal fun start(c: Context) {
+            c.startForegroundService(Intent(c, WakeWordService::class.java))
+        }
+
+        internal fun stop(c: Context) {
+            c.stopService(Intent(c, WakeWordService::class.java))
+        }
+    }
+}
