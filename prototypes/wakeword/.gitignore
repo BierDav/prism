@@ -1,0 +1,4 @@
+# fetch.py's output: sherpa-onnx's native libraries and the model.
+/jniLibs/
+/assets/kws/*.onnx
+/assets/kws/tokens.txt
