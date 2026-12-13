@@ -103,8 +103,10 @@ Body:
   the phone is offline.
 - **Wake**: just before every `down` (and its retries), Prism sends one UDP
   datagram (5 bytes, port 9) to each cluster node: the A records of
-  `telemetry.quickme.at` that are NetBird addresses (100.64.0.0/10), or, if
-  DNS gives none, 100.64.1.142, 100.64.1.148 and 100.64.1.29. NetBird's
+  `telemetry.quickme.at` that are NetBird addresses (100.64.0.0/10), unioned
+  with the fixed node list (`100.64.1.142`, `100.64.1.148`,
+  `100.64.1.29`, `100.64.1.46`, `100.64.1.210`, `100.64.1.171`) so
+  a node omitted from DNS is still woken. NetBird's
   lazy connections wake an idle tunnel only from the sending side, so this
   brings the phone↔node tunnels up for the cluster's adb connection. Nothing
   is sent while `up`.

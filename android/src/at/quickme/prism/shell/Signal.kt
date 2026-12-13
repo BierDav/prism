@@ -83,9 +83,16 @@ internal object Signal {
     private const val PREFS = "shell_signal"
     private const val AUTH_TIMEOUT_RESTORED = "auth_timeout_restored"
 
-    /** The cluster nodes, by their NetBird addresses; the fixed ones if DNS has none. */
+    /** The cluster nodes, by their NetBird addresses (DNS plus the fixed list, as DNS may omit a node). */
     private const val WAKE_HOST = "telemetry.quickme.at"
-    private val WAKE_FALLBACK = listOf("100.64.1.142", "100.64.1.148", "100.64.1.29")
+    private val WAKE_FALLBACK = listOf(
+        "100.64.1.142",   // cloud-node-1
+        "100.64.1.148", // cloud-node-2
+        "100.64.1.29",   // cloud-node-3
+        "100.64.1.46",  // cloud-node-4
+        "100.64.1.210", // edge-node-1
+        "100.64.1.171", // ccs-contabo-1
+    )
 
     /** discard: nothing listens, the node drops it. */
     private const val WAKE_PORT = 9
@@ -411,20 +418,18 @@ internal object Signal {
 
     /** One datagram to each cluster node through NetBird, so the tunnels to them are up. */
     private fun wakeNodes() {
-        val nodes = ArrayList<InetAddress>()
+        val nodes = LinkedHashSet<InetAddress>()
         try {
             InetAddress.getAllByName(WAKE_HOST).filterTo(nodes) { isNetbird(it) }
         } catch (e: Exception) {
             if (e !is IOException && e !is RuntimeException) throw e
-            // No DNS yet: the fixed addresses.
+            // No DNS yet: the fixed addresses below still run.
         }
-        if (nodes.isEmpty()) {
-            for (ip in WAKE_FALLBACK) {
-                try {
-                    nodes.add(InetAddress.getByName(ip)) // a literal: no lookup
-                } catch (e: IOException) {
-                    // Can't happen for a literal.
-                }
+        for (ip in WAKE_FALLBACK) {
+            try {
+                nodes.add(InetAddress.getByName(ip)) // a literal: no lookup
+            } catch (e: IOException) {
+                // Can't happen for a literal.
             }
         }
         try {
