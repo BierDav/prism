@@ -58,6 +58,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import at.quickme.prism.assistant.ScreenPrivacy
 import at.quickme.prism.assistant.core.ScreenExclusions
 import at.quickme.prism.netbird.Netbird
@@ -71,6 +72,9 @@ import at.quickme.prism.ui.SectionHeader
 import at.quickme.prism.ui.ShapedIcon
 import at.quickme.prism.ui.StatusRow
 import at.quickme.prism.ui.rememberChanges
+import at.quickme.prism.wake.WakeWord
+import at.quickme.prism.wake.WakeWordActivity
+import at.quickme.prism.wake.wakeWordStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -160,6 +164,11 @@ fun PhoneTab(padding: PaddingValues) {
             DeviceKeyStatus.failed("Unusable: ${e.message}")
         }
     }
+    val wakeOn by WakeWord.enabled.collectAsStateWithLifecycle()
+    val wakeListening by WakeWord.listening.collectAsStateWithLifecycle()
+    val wakeSilenced by WakeWord.silenced.collectAsStateWithLifecycle()
+    val wakeProblem by WakeWord.problem.collectAsStateWithLifecycle()
+    val wake = remember { WakeWord.init(context); WakeWord.supported(context) }
     var excludedApps by remember { mutableStateOf(ScreenPrivacy.excludedPackages(context)) }
     var editingExcludedApps by remember { mutableStateOf(false) }
     PhoneContent(
@@ -173,6 +182,8 @@ fun PhoneTab(padding: PaddingValues) {
         onCheckUpdates = { Updater.checkSoon(context) },
         onShell = { Shell.openSetup(context) },
         models = { ModelsSection() },
+        wakeWord = if (wake) wakeWordStatus(wakeOn, wakeListening, wakeSilenced, wakeProblem) else null,
+        onWakeWord = { context.startActivity(WakeWordActivity.intent(context)) },
         onRelease = {
             if (!Sample.on(context)) Dpc.release(context)
             released++
@@ -205,6 +216,9 @@ internal fun PhoneContent(
     onRelease: () -> Unit,
     /** The Assistant section (ModelsSection). */
     models: @Composable () -> Unit = {},
+    /** The wake word's line (wake/), null where it doesn't run (a TV, the watch). */
+    wakeWord: Pair<Health, String>? = null,
+    onWakeWord: () -> Unit = {},
     onShell: () -> Unit = {},
     onHotspot: () -> Unit = {},
     excludedAppsCount: Int = ScreenExclusions.DEFAULT_PACKAGES.size,
@@ -251,6 +265,17 @@ internal fun PhoneContent(
             }
         }
         item { models() }
+        if (wakeWord != null) {
+            item {
+                Panel {
+                    StatusRow(PrismIcons.Mic, "Wake word", wakeWord.second, wakeWord.first) {
+                        FilledTonalIconButton(onClick = onWakeWord) {
+                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Wake word settings")
+                        }
+                    }
+                }
+            }
+        }
         item { SectionHeader("Device", Modifier.padding(start = 4.dp, top = 8.dp)) }
         item {
             Panel {

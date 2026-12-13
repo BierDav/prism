@@ -117,6 +117,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         Shell.front()
+        // The wake word listens again if it should (Android lets it start only now, with Prism in front).
+        at.quickme.prism.wake.WakeWord.resume(this)
         // NetBird connects by itself; only the system's VPN consent needs the
         // owner, once (a Device Owner's always-on VPN never asks).
         val consent = if (Netbird.on(this)) Netbird.needsConsent(this) else null

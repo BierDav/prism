@@ -23,12 +23,32 @@ import at.quickme.prism.watch.WatchAssistActivity
 /** In showSession's args: a hold on Pixel Buds asks (BudsAssistant.kt). */
 private const val FROM_BUDS = "at.quickme.prism.FROM_BUDS"
 
+/** In showSession's args: the owner said "Prism" (wake/WakeWordService.kt). */
+private const val FROM_WAKE = "at.quickme.prism.FROM_WAKE"
+
 // Invocation values sent by SystemUI's AssistManager.
 private const val INVOCATION_TYPE_CORNER_SWIPE = 1
 
 class PrismAssistantService : VoiceInteractionService() {
+    companion object {
+        /** The service while Prism is the digital assistant and Android has it ready. Main thread. */
+        private var ready: PrismAssistantService? = null
+
+        /**
+         * The wake word heard "Prism": opens the assistant as a hold on Pixel
+         * Buds does (hands-free). False when Prism isn't the digital assistant.
+         * Main thread.
+         */
+        fun wake(): Boolean {
+            val service = ready ?: return false
+            service.showSession(Bundle().apply { putBoolean(FROM_WAKE, true) }, 0)
+            return true
+        }
+    }
+
     override fun onReady() {
         super.onReady()
+        ready = this
         // The app on the screen's view structure and AssistContent (what is
         // open under the overlay: core/ScreenContext.kt), which Android sends
         // with "Use text from screen" on (Android's default). Its screenshot
@@ -39,6 +59,8 @@ class PrismAssistantService : VoiceInteractionService() {
         setDisabledShowContext(0)
         enableInvocationEffect()
         buds.start()
+        // After a boot Android binds this service: the wake word tries to listen again.
+        at.quickme.prism.wake.WakeWord.resume(this)
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -47,6 +69,7 @@ class PrismAssistantService : VoiceInteractionService() {
     private val buds by lazy { BudsAssistant(this) { showSession(Bundle().apply { putBoolean(FROM_BUDS, true) }, 0) } }
 
     override fun onShutdown() {
+        if (ready === this) ready = null
         main.removeCallbacksAndMessages(null)
         buds.stop()
         super.onShutdown()
@@ -105,6 +128,10 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
 
     /** A hold on Pixel Buds began this invocation: the overlay goes if nothing is said. */
     var fromBuds = false
+        private set
+
+    /** The wake word began this invocation: hands-free as with the buds, but Prism sounds the mic itself. */
+    var fromWake = false
         private set
 
     /** Android's invocation screenshot as it arrived; [screenshot] says whether it may be used. */
@@ -228,6 +255,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
 
         current = this
         fromBuds = args?.getBoolean(FROM_BUDS) == true
+        fromWake = args?.getBoolean(FROM_WAKE) == true
         // Without a window animation, as Gemini starts its overlay (the Google
         // app's befc.d: NEW_TASK | NO_ANIMATION | NO_USER_ACTION): the window
         // is there at once and the glow fades in on it. With the default
