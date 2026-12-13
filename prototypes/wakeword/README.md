@@ -6,7 +6,7 @@ phone before any of it goes into Prism.
 
 - **Engine:** [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) keyword
   spotting (v2.0.3, Apache 2.0) with its English zipformer model
-  (GigaSpeech, 3.3M parameters, int8). Open vocabulary: the keyword is
+  (GigaSpeech, 3.3M parameters, int8; not its "-mobile" build, which aborts in current sherpa-onnx). Open vocabulary: the keyword is
   written as the model's BPE tokens, no training. "Prism" is listened for as
   `▁P RI S M` and `▁P RI Z M` (said /ˈprɪzəm/), see `WakeWordService.kt`.
 - **On the device only:** no network permission; audio never leaves the

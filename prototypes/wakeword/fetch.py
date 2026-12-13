@@ -4,9 +4,10 @@
 - jniLibs/arm64-v8a/: sherpa-onnx's JNI library and ONNX Runtime, from
   sherpa-onnx's Android release (v2.0.3);
 - assets/kws/: the English keyword-spotting model (zipformer, GigaSpeech,
-  3.3M parameters, the mobile build: int8 encoder and joiner).
+  3.3M parameters; int8 encoder and joiner).
 
-Both are pinned by SHA-256. Idempotent: a file already in place is kept.
+Both are pinned by SHA-256. Idempotent: a file already in place is kept
+(--force fetches again).
 
   python3 -I prototypes/wakeword/fetch.py
 """
@@ -30,10 +31,13 @@ LIBS = (
     },
 )
 
-MODEL_DIR = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile/"
+# Not the "-mobile" build of the same model: its fixed shapes no longer fit
+# sherpa-onnx (an ONNX Runtime Reshape error in the encoder that aborts the
+# process at the first decode).
+MODEL_DIR = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/"
 MODEL = (
-    RELEASES + "kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile.tar.bz2",
-    "2e6ac2577310bfa2f4b6b5fab0478b868c9d0b2cb2c51b3e13b50581b588864d",
+    RELEASES + "kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2",
+    "f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a",
     {
         MODEL_DIR + "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx": "assets/kws/encoder.int8.onnx",
         MODEL_DIR + "decoder-epoch-12-avg-2-chunk-16-left-64.onnx": "assets/kws/decoder.onnx",
@@ -43,8 +47,8 @@ MODEL = (
 )
 
 
-def fetch(url, sha256, members):
-    if all(os.path.exists(os.path.join(HERE, dest)) for dest in members.values()):
+def fetch(url, sha256, members, force=False):
+    if not force and all(os.path.exists(os.path.join(HERE, dest)) for dest in members.values()):
         print("present:", url.rsplit("/", 1)[1])
         return
     with tempfile.TemporaryDirectory() as tmp:
@@ -71,5 +75,8 @@ def fetch(url, sha256, members):
 
 
 if __name__ == "__main__":
-    fetch(*LIBS)
-    fetch(*MODEL)
+    import sys
+
+    force = "--force" in sys.argv[1:]
+    fetch(*LIBS, force=force)
+    fetch(*MODEL, force=force)

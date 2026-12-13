@@ -13,9 +13,13 @@ data class Detection(val atMillis: Long, val keyword: String)
 /** What the owner tunes in the app; the service reads it while it listens. */
 data class Tuning(
     /** sherpa-onnx's keyword threshold: lower fires more easily (more false alarms). */
-    val threshold: Float = 0.20f,
-    /** sherpa-onnx's keyword boost: higher favours the keyword's path in the search. */
-    val boost: Float = 2.0f,
+    val threshold: Float = 0.25f,
+    /**
+     * sherpa-onnx's keyword boost: higher favours the keyword's path in the
+     * search. 1.5 with 0.25: no false alarms on "prison", "price", "Prisma"
+     * in synthesized tests, where 2.0 with 0.20 fired on them.
+     */
+    val boost: Float = 1.5f,
     /** Play a short tone on a detection. */
     val sound: Boolean = true,
     /** Open Prism's assistant (its ASSIST activity) on a detection. */
@@ -54,8 +58,8 @@ object WakeState {
         val p = context.applicationContext.getSharedPreferences("wake", Context.MODE_PRIVATE)
         prefs = p
         _tuning.value = Tuning(
-            threshold = p.getFloat("threshold", Tuning().threshold),
-            boost = p.getFloat("boost", Tuning().boost),
+            threshold = p.getFloat("kws_threshold", Tuning().threshold),
+            boost = p.getFloat("kws_boost", Tuning().boost),
             sound = p.getBoolean("sound", Tuning().sound),
             openAssistant = p.getBoolean("open_assistant", Tuning().openAssistant),
         )
@@ -71,8 +75,8 @@ object WakeState {
     fun setTuning(tuning: Tuning) {
         _tuning.value = tuning
         prefs?.edit()
-            ?.putFloat("threshold", tuning.threshold)
-            ?.putFloat("boost", tuning.boost)
+            ?.putFloat("kws_threshold", tuning.threshold)
+            ?.putFloat("kws_boost", tuning.boost)
             ?.putBoolean("sound", tuning.sound)
             ?.putBoolean("open_assistant", tuning.openAssistant)
             ?.apply()

@@ -164,7 +164,15 @@ private fun Screen(onStart: () -> Unit, onStop: () -> Unit) {
 
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Feinabstimmung", style = MaterialTheme.typography.titleMedium)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Feinabstimmung", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    val defaults = Tuning()
+                    if (tuning.threshold != defaults.threshold || tuning.boost != defaults.boost) {
+                        TextButton(onClick = {
+                            WakeState.setTuning(tuning.copy(threshold = defaults.threshold, boost = defaults.boost))
+                        }) { Text("Standard") }
+                    }
+                }
                 LabeledSlider(
                     label = "Schwelle",
                     hint = "niedriger = empfindlicher, aber mehr Fehlalarme",
