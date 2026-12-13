@@ -52,6 +52,11 @@ internal object Speaker {
     var preparing by mutableStateOf(false)
         private set
 
+    /** Thread-safe mirror of `current != null`, for background readers (WakeWordService). */
+    @Volatile
+    var speaking: Boolean = false
+        private set
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val queue = ArrayDeque<Pair<String, String>>() // guarded by itself
     private var worker: Job? = null // main thread
@@ -79,6 +84,7 @@ internal object Speaker {
         worker = null
         current = null
         preparing = false
+        speaking = false
     }
 
     private suspend fun drain(app: Context) {
@@ -87,6 +93,7 @@ internal object Speaker {
             withContext(Dispatchers.Main) {
                 current = key
                 preparing = true
+                speaking = true
             }
             try {
                 play(app, Speech.pieces(Speech.spoken(text)))
@@ -101,6 +108,7 @@ internal object Speaker {
                     if (current == key) {
                         current = null
                         preparing = false
+                        speaking = false
                     }
                 }
             }

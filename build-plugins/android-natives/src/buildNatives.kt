@@ -36,8 +36,9 @@ import kotlin.io.path.readBytes
  *   [crate]'s alone.
  *   Rust's standard library for each target comes from rustup (`rustup target add`); without rustup it must
  *   already be installed.
- * - every one of [prebuilts]: downloaded into [downloads] unless it is there with its hash, its `lib/<abi>/` libraries
- *   for [abis] and its `java/` sources.
+ * - every one of [prebuilts] (`<sha256> <url> [<abi>,…]`): downloaded into [downloads] unless it is there with its
+ *   hash, its `lib/<abi>/` libraries (an AAR's `jni/<abi>/`) for [abis], or only for the ABIs it names, and its
+ *   `java/` sources.
  *
  * It runs on every build that compiles the module: cargo decides what to rebuild, and an output file is only
  * written when it changed, so nothing downstream reruns for an unchanged library.
@@ -65,7 +66,11 @@ fun buildNatives(
     val root = Path(workspace)
     val staging = downloads.resolveSibling("staging")
     deleteTree(staging)
-    for (prebuilt in prebuilts) unpack(fetch(prebuilt, downloads), staging, abis)
+    for (prebuilt in prebuilts) {
+        val only = prebuilt.trim().split(Regex("\\s+")).getOrNull(2)?.split(',')?.filter { it.isNotEmpty() }
+        check(only == null || abis.containsAll(only)) { "prebuilt ABIs $only are not all in abis $abis" }
+        unpack(fetch(prebuilt, downloads), staging, only ?: abis)
+    }
     check(abis.containsAll(rustAbis)) { "rustAbis $rustAbis are not all in abis $abis" }
     buildRust(root, listOf("-p", crate), library, rustAbis, minSdk, ndkVersion, staging / "lib", cached = true)
     for (extra in crates) {
@@ -149,10 +154,10 @@ private fun buildRust(
     }
 }
 
-/** The archive `<sha256> <url>` in [downloads], fetched first unless it is already there with its hash. */
+/** The archive `<sha256> <url> [<abi>,…]` in [downloads], fetched first unless it is already there with its hash. */
 private fun fetch(prebuilt: String, downloads: Path): Path {
-    val (hash, url) = prebuilt.trim().split(Regex("\\s+"), limit = 2).also {
-        check(it.size == 2 && it[0].matches(Regex("[0-9a-f]{64}"))) { "a prebuilt is `<sha256> <url>`, not `$prebuilt`" }
+    val (hash, url) = prebuilt.trim().split(Regex("\\s+")).also {
+        check(it.size in 2..3 && it[0].matches(Regex("[0-9a-f]{64}"))) { "a prebuilt is `<sha256> <url> [<abi>,…]`, not `$prebuilt`" }
     }
     val file = downloads / "$hash.zip"
     if (file.isRegularFile() && sha256(file.readBytes()) == hash) return file
@@ -166,17 +171,21 @@ private fun fetch(prebuilt: String, downloads: Path): Path {
     return file
 }
 
-/** The archive's lib/<abi>/ for [abis] and its java/ into [staging]; a file in two archives fails the build. */
+/**
+ * The archive's lib/<abi>/ (an AAR's jni/<abi>/) for [abis] and its java/ into [staging]; a file in two archives fails
+ * the build.
+ */
 private fun unpack(archive: Path, staging: Path, abis: List<String>) {
     ZipInputStream(Files.newInputStream(archive)).use { zip ->
         generateSequence { zip.nextEntry }.filter { !it.isDirectory }.forEach { entry ->
             val name = entry.name
             check(!name.startsWith("/") && ".." !in name.split('/')) { "$archive: bad entry $name" }
             val parts = name.split('/')
-            val wanted = (parts.first() == "lib" && parts.size == 3 && parts[1] in abis && name.endsWith(".so")) ||
-                (parts.first() == "java" && name.endsWith(".java"))
+            val library = (parts.first() == "lib" || parts.first() == "jni") && parts.size == 3 && parts[1] in abis &&
+                name.endsWith(".so")
+            val wanted = library || (parts.first() == "java" && name.endsWith(".java"))
             if (!wanted) return@forEach
-            val target = staging / name
+            val target = staging / if (library) "lib/${parts[1]}/${parts[2]}" else name
             check(!Files.exists(target)) { "$name is in more than one prebuilt archive" }
             target.parent.createDirectories()
             Files.copy(zip, target)

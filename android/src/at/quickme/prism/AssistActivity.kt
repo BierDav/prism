@@ -294,6 +294,7 @@ class AssistActivity : ComponentActivity() {
                     capture = capture,
                     onExternal = { awaitingResult = it },
                     fromBuds = active?.fromBuds == true,
+                    fromWake = active?.fromWake == true,
                 )
                 }
             }
@@ -485,7 +486,10 @@ private fun Assist(
     onExternal: (Boolean) -> Unit,
     /** A hold on Pixel Buds opened it (BudsAssistant.kt). */
     fromBuds: Boolean = false,
+    /** The owner said "Prism" (wake/WakeWordService.kt): hands-free, as from the buds. */
+    fromWake: Boolean = false,
 ) {
+    val handsFree = fromBuds || fromWake
     // Milliseconds since the overlay appeared, to the glow's end.
     val clock = remember { Animatable(if (reducedMotion) GLOW_MS else 0f) }
     // Dismissed: the window is on its way out.
@@ -880,13 +884,13 @@ private fun Assist(
     }
 
     /** Listens, and meanwhile opens the connection to the gateway, so what is heard goes out at once. */
-    fun startListening(onNothing: (() -> Unit)? = null) {
+    fun startListening(onNothing: (() -> Unit)? = null, chimed: Boolean = false) {
         // The owner speaks: the assistant stops reading aloud.
         Speaker.stop()
         session.warm()
         // Music pauses while the owner speaks; another app taking focus stops the listening.
         AssistFocus.take(context) { voice.cancel() }
-        voice.start(::heard, onNothing, chimed = onNothing != null)
+        voice.start(::heard, onNothing, chimed)
         if (!voice.active) AssistFocus.release()
     }
 
@@ -911,16 +915,19 @@ private fun Assist(
     // Not over a kept draft (the owner was typing; what is heard would go
     // out on its own, the draft staying), and
     // only with the microphone already allowed (no prompt on every open).
-    // Opened by a hold on Pixel Buds, which chimed for the mic themselves:
-    // if nothing is said, the overlay goes, as Gemini does on headphones.
+    // Opened hands-free (a hold on Pixel Buds, which chimed for the mic
+    // themselves, or the wake word, after which Prism sounds it): if nothing
+    // is said, the overlay goes, as Gemini does on headphones.
     LaunchedEffect(Unit) {
-        if (callLine == null && text.isEmpty() && voice.permitted()) startListening(if (fromBuds) ::close else null)
+        if (callLine == null && text.isEmpty() && voice.permitted()) {
+            startListening(if (handsFree) ::close else null, chimed = fromBuds)
+        }
     }
 
-    // Opened by a hold on Pixel Buds: the T3 thread's answers are read aloud
-    // as they come (Speaker.kt). Never when the power button opened it; nor
-    // during a call (CallGuard.kt): it would sound into the call.
-    if (fromBuds && callLine == null) {
+    // Opened hands-free (the buds, the wake word): the T3 thread's answers
+    // are read aloud as they come (Speaker.kt). Never when the power button
+    // opened it; nor during a call (CallGuard.kt): it would sound into the call.
+    if (handsFree && callLine == null) {
         val answers = remember(session) { session.transcript.spokenAnswers(running = false).keys.toMutableSet() }
         LaunchedEffect(session.transcript, session.running) {
             session.transcript.spokenAnswers(session.running).forEach { (id, answer) ->

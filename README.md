@@ -193,7 +193,9 @@ the press and springs back (SystemUI's invocation effect, which Prism asks
 for as the Google app does), Gemini's edge glow plays once round the
 display (`EdgeGlow.kt`, its shader unchanged), and a swipe up on the
 overlay or Back takes it away. A touch and hold on Pixel Buds brings it up
-too, in place of Gemini (`BudsAssistant.kt`, `docs/pixel-buds.md`). The mic
+too, in place of Gemini (`BudsAssistant.kt`, `docs/pixel-buds.md`), and so
+does saying "Prism" with the wake word on (Phone tab › Wake word,
+`wake/`, `docs/wake-word.md`). The mic
 opening and closing and a request going out sound as in Gemini, on the phone
 and on headphones (not on a Bluetooth speaker or in the car, which get the
 phone's): Gemini's own sounds, played from the Google app (`Earcons.kt`).

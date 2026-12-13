@@ -16,6 +16,11 @@
 # Shizuku apps unparcel it by this name (moe/shizuku/api/BinderContainer.kt).
 -keep class moe.shizuku.api.BinderContainer { *; }
 
+# The wake word's engine (wake/): libsherpa-onnx-jni binds its Kotlin API's
+# external functions by name, reads its config classes field by field and
+# makes KeywordSpotterResult by its constructor.
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+
 # NetBird's gobind bindings: Go calls into them, and into the app's
 # implementations of their interfaces, through JNI.
 -keep class go.** { *; }

@@ -44,12 +44,12 @@ import zipfile
 
 PACKAGE = "at.quickme.prism"
 
-# name: (channel, ABIs, libraries left out)
+# name: (channel, ABIs, libraries left out, asset prefixes left out)
 VARIANTS = {
-    "phone": (PACKAGE + ".phone", ["arm64-v8a"], []),
-    "tv": (PACKAGE + ".tv", ["armeabi-v7a"], []),
-    "watch": (PACKAGE + ".watch", ["armeabi-v7a"], ["libgojni.so", "librocky_prism_ffi.so"]),
-    "universal": (PACKAGE, ["arm64-v8a", "armeabi-v7a"], []),
+    "phone": (PACKAGE + ".phone", ["arm64-v8a"], [], ()),
+    "tv": (PACKAGE + ".tv", ["armeabi-v7a"], [], ("assets/kws/",)),
+    "watch": (PACKAGE + ".watch", ["armeabi-v7a"], ["libgojni.so", "librocky_prism_ffi.so"], ("assets/kws/",)),
+    "universal": (PACKAGE, ["arm64-v8a", "armeabi-v7a"], [], ()),
 }
 
 
@@ -76,7 +76,9 @@ def zipalign():
     raise SystemExit("android-variants: no zipalign on PATH or in the Android SDK (ANDROID_HOME)")
 
 
-def wanted(name, abis, left_out):
+def wanted(name, abis, left_out, dropped_assets=()):
+    if any(name.startswith(prefix) for prefix in dropped_assets):
+        return False
     parts = name.split("/")
     if parts[0] == "lib" and len(parts) == 3:
         return parts[1] in abis and parts[2] not in left_out
@@ -86,7 +88,7 @@ def wanted(name, abis, left_out):
 def cut(source, variant, out, libs=None):
     """Writes [variant] of the unsigned APK [source] to [out], each entry of [libs] ({"lib/ABI/FILE": path})
     replaced by that file."""
-    _, abis, left_out = VARIANTS[variant]
+    _, abis, left_out, dropped_assets = VARIANTS[variant]
     libs = libs or {}
     with zipfile.ZipFile(source) as src:
         missing = sorted(set(libs) - set(src.namelist()))
@@ -96,7 +98,7 @@ def cut(source, variant, out, libs=None):
         unaligned = os.path.join(tmp, "unaligned.apk")
         with zipfile.ZipFile(source) as src, zipfile.ZipFile(unaligned, "w") as dst:
             for info in src.infolist():
-                if not wanted(info.filename, abis, left_out):
+                if not wanted(info.filename, abis, left_out, dropped_assets):
                     continue
                 entry = zipfile.ZipInfo(info.filename, date_time=info.date_time)
                 entry.external_attr = info.external_attr

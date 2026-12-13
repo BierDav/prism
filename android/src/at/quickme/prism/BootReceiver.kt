@@ -1,7 +1,8 @@
 // Starts the relay connection and NetBird after a boot or an app update, so
 // requests reach the phone without opening the app first; as the Device
 // Owner, grants a new version's permissions, and schedules the update check;
-// applies the hotspot's mode (Hotspot.kt). On the watch, only the watch's
+// applies the hotspot's mode (Hotspot.kt) and starts the wake word's
+// listening (wake/WakeWord.kt). On the watch, only the watch's
 // part (watch/WatchSide.kt) and the update check.
 
 package at.quickme.prism
@@ -29,6 +30,8 @@ class BootReceiver : BroadcastReceiver() {
         at.quickme.prism.watch.AdbBridge.start(context)
         // Normal mode's hotspot comes back after a reboot; instant mode's scan resumes.
         Hotspot.apply(context)
+        // The wake word, if Android lets its microphone service start from here; else when Prism opens.
+        at.quickme.prism.wake.WakeWord.resume(context)
         if (action == Intent.ACTION_MY_PACKAGE_REPLACED) Updater.installed(context) else Updater.checkSoon(context)
     }
 }
