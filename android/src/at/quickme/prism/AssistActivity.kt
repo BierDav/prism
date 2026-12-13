@@ -112,6 +112,7 @@ import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
@@ -1348,7 +1349,9 @@ private fun Assist(
             // the chips follow the card's margin as it moves instead, so they
             // slide to the new one (wider with a chat, back in Gemini's
             // margins without).
-            if (stripShown) Box(Modifier.fillMaxWidth().atMargin(targetMargin - margin).chipEnter(0)) { strip() }
+            // The chips sit close under the panel (4 dp) and further from the
+            // card (16 dp): they belong to the chat above, not the composer.
+            if (stripShown) Box(Modifier.fillMaxWidth().offset(y = (-4).dp).padding(bottom = 8.dp).atMargin(targetMargin - margin).chipEnter(0)) { strip() }
         }
         val transition: FiniteAnimationSpec<androidx.compose.ui.geometry.Rect> =
             if (reducedMotion) snap() else tween(FULL_MS, easing = EmphasizedEasing)
@@ -1445,7 +1448,6 @@ private fun Assist(
                     selectors = {
                         Column(
                             (if (ghost) Modifier else if (leaving) others else others.placedAtRest(this@SharedTransitionLayout)).fillMaxWidth().atMargin(margin - targetMargin),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) { selectors() }
                     },
                     flat = false,
