@@ -24,11 +24,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
@@ -82,8 +84,19 @@ fun AssistantMarkdown(markdown: String, modifier: Modifier = Modifier, streaming
     val open by rememberUpdatedState { url: String -> AssistantLinks.web(url)?.let { runCatching { uriHandler.openUri(it) } } }
     val reject by rememberUpdatedState { text: String -> if (text.isNotEmpty() && text == markdown) rejected = text }
     val style = remember(colors, typography) { assistantMarkdownStyle(colors, typography) }
+    // The height the view last measured at, read by the lookahead pass (the
+    // overlay's SharedTransitionLayout): a render that lands later calls the
+    // view's requestLayout, which remeasures only the main pass, so without it
+    // a lazy list there (its state is the lookahead's) kept the answer's
+    // height from before its first render (0) and cut the rest off.
+    val measured = remember { mutableIntStateOf(0) }
     AndroidView(
-        modifier = modifier,
+        modifier = modifier.layout { measurable, constraints ->
+            if (isLookingAhead) measured.intValue // read: its change remeasures this pass
+            val p = measurable.measure(constraints)
+            if (!isLookingAhead) measured.intValue = p.height
+            layout(p.width, p.height) { p.place(0, 0) }
+        },
         factory = { context ->
             EnrichedMarkdown(context).apply {
                 setPlugins(PLUGINS)
