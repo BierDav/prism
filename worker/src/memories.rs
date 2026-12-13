@@ -32,7 +32,7 @@ fn refuse(status: StatusCode, code: &str, msg: impl Into<String>) -> Response {
     (status, Json(json!({"error": msg.into(), "code": code}))).into_response()
 }
 
-fn memory_json(m: &MemoryRow) -> Value {
+pub(crate) fn memory_json(m: &MemoryRow) -> Value {
     json!({
         "key": m.key,
         "content": m.content,
@@ -70,8 +70,8 @@ async fn conflict(state: &AppState, key: &str, msg: String) -> Response {
         .into_response()
 }
 
-/// Who wrote it: the machine, then the agent it names.
-fn source(machine: &str, agent: Option<&str>) -> String {
+/// Who wrote it: the machine (or device), then the agent it names.
+pub(crate) fn source(machine: &str, agent: Option<&str>) -> String {
     match agent.map(str::trim).filter(|a| !a.is_empty()) {
         Some(a) => format!("{machine}/{a}"),
         None => machine.to_owned(),

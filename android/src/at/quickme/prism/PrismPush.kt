@@ -19,7 +19,6 @@ import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
-import at.quickme.prism.assistant.OutboundMessages
 import at.quickme.prism.assistant.Waiter
 import at.quickme.prism.shared.PushMessage
 import at.quickme.prism.shared.RelayStream
@@ -39,10 +38,10 @@ object PrismPush {
         "alerts", "alert_actions", "agents", "agent_activity", "questions", "approvals", "machines", "projects",
         "profiles", "profile_entries", "actions", "policy", "settings", "call_requests",
         "subscriptions", "subscription_state", "subscription_events", "running_threads",
-        // Garden's Spaces, their threads, and the automations.
-        "spaces", "space_threads", "automations",
-        // What T3 threads publish with the Prism SDK: their status, and messages to send as the owner.
-        "agent_status", "outbound_messages",
+        // Garden's Spaces and their threads.
+        "spaces", "space_threads",
+        // What T3 threads publish through Prism MCP: their status.
+        "agent_status",
     )
 
     const val CHANNEL_CRITICAL = "alerts-critical"
@@ -157,7 +156,6 @@ object PrismPush {
                     if (PrismApi.wanted(c)) {
                         Approver.load(c)
                         syncQuestions(c)
-                        OutboundMessages.deliver(c)
                     }
                 }
             }
@@ -174,7 +172,6 @@ object PrismPush {
                 if ("questions" in tables) syncQuestions(c)
                 if ("settings" in tables) Updater.checkSoon(c) // published settings, maybe this phone's
                 if ("call_requests" in tables) Calls.handleDialRequests(c)
-                if ("outbound_messages" in tables) OutboundMessages.deliver(c)
                 if ("agents" in tables) {
                     Waiter.onAgents(c)
                     at.quickme.prism.watch.PhoneHub.agentsChanged(c)
@@ -188,13 +185,12 @@ object PrismPush {
                 // text, and the screens catch up when the screen comes on
                 // (PrismApi), so it doesn't open the replica (tens of pushes
                 // an hour while agents work).
-                if (m.type.startsWith("approval.") || m.type == "outbound.pending") {
+                if (m.type.startsWith("approval.")) {
                     PrismApi.warm(c, 2 * PrismApi.CALL_HOLD_MS)
                 }
                 if (seen.firstTime(m.key)) {
                     handle(c, m)
                     if (m.type == "approval.pending" || m.type == "approval.closed") Approver.load(c)
-                    if (m.type == "outbound.pending") OutboundMessages.deliver(c)
                 }
             }
         }

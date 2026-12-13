@@ -21,7 +21,7 @@ primitives:
   - id: android-app
     group: clients
     name: Android app
-    summary: Native Android client (Rocky replica, voice, approvals, questions, notifications; the owner's accounts, Matrix and Google Home included, through the MCP gateway).
+    summary: Native Android client (Rocky replica, voice, approvals, questions, notifications; external accounts via CLIProxy MCP and Prism features via Prism MCP).
     code:
       - android/
     docs:
@@ -33,6 +33,7 @@ primitives:
       - docs/decisions/0002-inbox-and-garden.md
       - docs/decisions/0003-koog-prism-sdk.md
       - docs/decisions/0004-integrations-through-mcp-gateway.md
+      - docs/decisions/0005-prism-mcp-replaces-sdk.md
 
   - id: android-shell
     group: clients
@@ -101,25 +102,26 @@ primitives:
       - docs/placement.md
     adrs: []
 
-  - id: prism-sdk
+  - id: prism-mcp
     group: runtime
-    name: Prism SDK (@prism/sdk)
-    summary: Scripting-first TypeScript SDK on Bun with credential proxy fetch, on-demand docs discovery, shared memory, a thread's status surface, and outbound Matrix messages the owner approves on their phone, sent through the MCP gateway.
+    name: Prism MCP server (/mcp)
+    summary: Native MCP server on prism-worker and prism host exposing subscriptions, notifications, A2UI thread status surfaces, and verify-first shared memory.
     code:
-      - sdk/
+      - worker/src/mcp.rs
       - worker/src/agent_status.rs
       - rocky-prism/src/agent_status.rs
       - rocky-prism-ffi/src/api.rs
-      - android/src/at/quickme/prism/assistant/OutboundMessages.kt
+      - android/src/at/quickme/prism/assistant/GatewayTools.kt
+      - android/src/at/quickme/prism/assistant/core/McpGateway.kt
       - android/src/at/quickme/prism/assistant/core/GatewayMatrix.kt
       - android/src/at/quickme/prism/assistant/core/PrismScriptTool.kt
     docs:
-      - docs/prism-sdk.md
+      - docs/prism-mcp.md
       - docs/proposals/agent-platform.md
     adrs:
       - docs/decisions/0001-vendor-agnostic-platform.md
-      - docs/decisions/0003-koog-prism-sdk.md
       - docs/decisions/0004-integrations-through-mcp-gateway.md
+      - docs/decisions/0005-prism-mcp-replaces-sdk.md
 
   - id: run-records
     group: runtime
@@ -238,15 +240,3 @@ primitives:
     docs:
       - docs/worker.md
     adrs: []
-
-  - id: automations
-    group: runtime
-    name: Automation Layer
-    summary: Background Bun/TS scripts with @prism/sdk access and optional micro-app cards ("flexible temporary Kubernetes").
-    code:
-      - rocky-prism/src/automations.rs
-      - worker/src/automations.rs
-    docs:
-      - docs/automations.md
-    adrs:
-      - docs/decisions/0002-inbox-and-garden.md

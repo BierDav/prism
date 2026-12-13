@@ -12,6 +12,18 @@
 
 package at.quickme.prism.assistant.core
 
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -24,6 +36,9 @@ import kotlinx.serialization.json.put
 
 object McpGateway {
     const val PROTOCOL = "2026-07-28"
+
+    /** Upstream prefix for Prism's own MCP server (`/mcp` on `prism_url`). */
+    const val PRISM_UPSTREAM = "prism"
 
     /** What one call may put into the conversation. */
     const val MAX_CHARS = 16_000
@@ -137,14 +152,173 @@ object McpGateway {
         else "- ${t.name}: ${t.description.trim().lineSequence().firstOrNull().orEmpty().take(200)}"
     }
 
+    /** Prefixes every tool name from an unprefixed MCP server with `<upstream>__` (idempotent if already prefixed). */
+    fun prefixTools(upstream: String, tools: List<Tool>): List<Tool> {
+        val prefix = "${upstream}__"
+        return tools.map { t -> if (t.name.startsWith(prefix)) t else t.copy(name = prefix + t.name) }
+    }
+
+    /** If [name] targets [upstream] (`<upstream>__<remote>`), returns `<remote>`; otherwise null. */
+    fun stripUpstream(upstream: String, name: String): String? {
+        val prefix = "${upstream}__"
+        if (!name.startsWith(prefix)) return null
+        return name.removePrefix(prefix).takeIf { it.isNotEmpty() }
+    }
+
+    /** Drops any tool belonging to a reserved [upstream] (`<upstream>__*`) from another MCP server's list. */
+    fun excludeUpstream(upstream: String, tools: List<Tool>): List<Tool> {
+        val prefix = "${upstream}__"
+        return tools.filterNot { it.name.startsWith(prefix) }
+    }
+
+    /** Merges tool lists from multiple MCP servers, keeping the first occurrence of each name. */
+    fun mergeTools(vararg lists: List<Tool>): List<Tool> {
+        val seen = HashSet<String>()
+        val out = ArrayList<Tool>()
+        for (list in lists) {
+            for (tool in list) {
+                if (seen.add(tool.name)) out += tool
+            }
+        }
+        return out
+    }
+
+    /**
+     * Independent per-endpoint discovery cache with parallel fetch, per-endpoint deadline,
+     * and short failure cooldown when another endpoint succeeded.
+     */
+    class EndpointCache(
+        private val freshMs: Long = 10 * 60_000L,
+        private val failureCooldownMs: Long = 30_000L,
+        private val discoveryTimeoutMs: Long = 10_000L,
+        private val clock: () -> Long = System::currentTimeMillis,
+    ) {
+        data class Target(
+            val id: String,
+            val key: String,
+            val label: String,
+            val fetch: suspend () -> List<Tool>,
+        )
+
+        private data class CachedList(val key: String, val tools: List<Tool>, val at: Long)
+        private data class FailedAttempt(val key: String, val at: Long, val error: Exception)
+
+        private class Slot {
+            val lock = Mutex()
+            @Volatile var cached: CachedList? = null
+            @Volatile var failed: FailedAttempt? = null
+        }
+
+        private sealed interface Outcome {
+            data class Hit(val tools: List<Tool>) : Outcome
+            data class Cooldown(val slot: Slot, val error: Exception) : Outcome
+            data class FreshError(val slot: Slot, val key: String, val error: Exception) : Outcome
+        }
+
+        private val slots = ConcurrentHashMap<String, Slot>()
+        private val generation = AtomicInteger(0)
+
+        fun forget() {
+            generation.incrementAndGet()
+            slots.values.forEach { slot ->
+                slot.cached = null
+                slot.failed = null
+            }
+        }
+
+        suspend fun discover(targets: List<Target>, onWarning: (String) -> Unit = {}): List<Tool> {
+            require(targets.isNotEmpty()) { "At least one MCP target is required." }
+            val gen = generation.get()
+            val outcomes = coroutineScope {
+                targets.map { target ->
+                    async {
+                        val slot = slots.computeIfAbsent(target.id) { Slot() }
+                        discoverOne(slot, target, gen, onWarning)
+                    }
+                }.awaitAll()
+            }
+            val hits = outcomes.filterIsInstance<Outcome.Hit>()
+            if (hits.isEmpty()) {
+                // If every endpoint failed, clear failure cooldowns so an immediate retry can succeed.
+                outcomes.forEach { outcome ->
+                    val slot = when (outcome) {
+                        is Outcome.Cooldown -> outcome.slot
+                        is Outcome.FreshError -> outcome.slot
+                        is Outcome.Hit -> null
+                    }
+                    slot?.lock?.withLock { slot.failed = null }
+                }
+                val firstError = outcomes.firstNotNullOfOrNull { outcome ->
+                    when (outcome) {
+                        is Outcome.FreshError -> outcome.error
+                        is Outcome.Cooldown -> outcome.error
+                        is Outcome.Hit -> null
+                    }
+                }
+                throw firstError ?: IllegalStateException("No MCP server answered.")
+            }
+            // Partial success: record a short cooldown for endpoints that failed on this attempt
+            // so healthy cached endpoints aren't repeatedly stalled on subsequent lookups.
+            if (generation.get() == gen) {
+                val now = clock()
+                outcomes.filterIsInstance<Outcome.FreshError>().forEach { err ->
+                    err.slot.lock.withLock {
+                        if (generation.get() == gen && err.slot.cached?.let { it.key == err.key && now - it.at < freshMs } != true) {
+                            err.slot.failed = FailedAttempt(err.key, now, err.error)
+                        }
+                    }
+                }
+            }
+            return mergeTools(*hits.map { it.tools }.toTypedArray())
+        }
+
+        private suspend fun discoverOne(
+            slot: Slot,
+            target: Target,
+            gen: Int,
+            onWarning: (String) -> Unit,
+        ): Outcome = slot.lock.withLock {
+            val now = clock()
+            slot.cached?.takeIf { it.key == target.key && now - it.at < freshMs }?.let {
+                return Outcome.Hit(it.tools)
+            }
+            slot.failed?.takeIf { it.key == target.key && now - it.at < failureCooldownMs }?.let {
+                return Outcome.Cooldown(slot, it.error)
+            }
+            return try {
+                val tools = withTimeout(discoveryTimeoutMs) { target.fetch() }
+                if (generation.get() == gen) {
+                    slot.cached = CachedList(target.key, tools, clock())
+                    slot.failed = null
+                }
+                Outcome.Hit(tools)
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                val err = IllegalStateException("${target.label} timed out while listing tools.")
+                onWarning("${target.label} tools/list timed out")
+                Outcome.FreshError(slot, target.key, err)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onWarning("${target.label} tools/list failed: ${e.message}")
+                Outcome.FreshError(slot, target.key, e)
+            }
+        }
+    }
+
     /** Why an HTTP [status] with [body] failed, for the model: on a 4xx, the JSON-RPC error the gateway sent, if any. */
-    fun status(status: Int, body: String = ""): String {
-        if (status in 400..499) rpcError(body)?.let { return "The integrations gateway refused the request (HTTP $status): $it" }
+    fun status(
+        status: Int,
+        body: String = "",
+        serverLabel: String = "The integrations gateway",
+        keyHint: String = "assistant_api_key",
+    ): String {
+        if (status in 400..499) rpcError(body)?.let { return "$serverLabel refused the request (HTTP $status): $it" }
         return when (status) {
-            401, 403 -> "The integrations gateway refused this phone's key (assistant_api_key), or the key may not use /mcp."
-            404 -> "The integrations gateway isn't enabled on the assistant's gateway."
-            429 -> "The integrations gateway is rate limited right now."
-            else -> "The integrations gateway failed (HTTP $status)."
+            401, 403 -> "$serverLabel refused this phone's key ($keyHint), or the key may not use /mcp."
+            404 -> "$serverLabel isn't enabled on this endpoint."
+            429 -> "$serverLabel is rate limited right now."
+            else -> "$serverLabel failed (HTTP $status)."
         }
     }
 

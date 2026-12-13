@@ -1,5 +1,5 @@
 // The status components of Prism's catalog (PrismCatalog.status: Progress,
-// Metric, Checklist): their JSON as docs/prism-sdk.md and the worker's
+// Metric, Checklist): their JSON as docs/prism-mcp.md and the worker's
 // validate_surface define it, checked by PrismCatalog.validate and let
 // through the overlay's status check; and what they show (StatusParts).
 //
