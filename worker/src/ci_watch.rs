@@ -85,9 +85,6 @@ pub(crate) async fn lead(work: &LeaderWork) {
         // The watched repositories are public; the token (read again on each
         // pass) only lifts the anonymous rate limit.
         let token = (work.secrets)("PRISM_FORK_KIT_TOKEN");
-        if work.host && token.is_none() {
-            continue;
-        }
         let github = GitHub {
             http: &http,
             api: &api,

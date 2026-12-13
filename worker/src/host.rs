@@ -1212,30 +1212,9 @@ impl HostWork {
             .map_err(|e| e.to_string())
     }
 
-    /// Whether the current leader handed the hosts their scans: the
-    /// published config names it ([`Config::host_scans_by`]) and the
-    /// replica's leader mark names it too. A leader from before P10 step 6
-    /// scans every T3 and replaces the whole project catalogue; it never
-    /// names itself there, so a stale config from an earlier leader hands
-    /// nothing once the mark names another.
-    async fn scans_handed(&self, cfg: &Config) -> bool {
-        if cfg.host_scans_by.is_empty() {
-            return false;
-        }
-        match self.client.leader_mark().await {
-            Ok(Some(mark)) => {
-                crate::direct::scans_handed_by(&mark.worker, &mark.node) == cfg.host_scans_by
-            }
-            _ => false,
-        }
-    }
-
-    /// What this host scans itself when the leader `handed` it its scans:
-    /// its T3 with an MCP session, its approvals with a client session.
-    fn scans(&self, handed: bool) -> Vec<String> {
-        if !handed {
-            return Vec::new();
-        }
+    /// What this host scans itself: its T3 with an MCP session, its approvals
+    /// with a client session. Every `prism host` owns its own local T3 scans.
+    fn scans(&self) -> Vec<String> {
         let mut scans = Vec::new();
         if self.t3.mcp_token.is_some() {
             scans.push(rocky_prism::SCAN_T3.to_string());
@@ -1259,7 +1238,7 @@ impl HostWork {
                 return;
             }
         };
-        let scans = self.scans(self.scans_handed(&r.cfg).await);
+        let scans = self.scans();
         {
             let mut advertised = self
                 .advertised
@@ -2622,6 +2601,7 @@ async fn run(
         tokio::spawn(run_scans(Arc::clone(&work))),
         tokio::spawn(run_registration(Arc::clone(&work))),
         tokio::spawn(run_measuring(Arc::clone(&work))),
+        tokio::spawn(crate::shizuku::run(Arc::clone(&work))),
         tokio::spawn(watch_hosts(
             Arc::clone(&work.client),
             work.machine.clone(),

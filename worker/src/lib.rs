@@ -39,6 +39,7 @@ pub mod questions;
 pub mod rocky_route;
 pub mod rocky_status;
 pub mod run_records;
+pub mod shizuku;
 pub mod spaces;
 #[cfg(feature = "scripts")]
 pub mod subscriptions;
