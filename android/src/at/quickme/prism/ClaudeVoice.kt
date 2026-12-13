@@ -95,9 +95,6 @@ internal class ClaudeVoice(
         fun closed()
     }
 
-    /** The quiet that ends the utterance: long enough for a pause to think mid-sentence. */
-    private val silenceMs = ClaudeSpeech.SILENCE_MS
-
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var recording = false
     @Volatile private var cancelled = false
@@ -174,7 +171,7 @@ internal class ClaudeVoice(
         }
         try {
             post { events.ready() }
-            val endpointer = ClaudeSpeech.Endpointer(silenceMs = silenceMs)
+            val endpointer = ClaudeSpeech.Endpointer()
             // A little audio from before speech was detected, so its first sound isn't cut.
             val lead = ArrayDeque<ByteArray>()
             val utterance = ByteArrayOutputStream()
