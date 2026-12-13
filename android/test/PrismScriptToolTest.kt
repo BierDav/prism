@@ -173,10 +173,12 @@ class PrismScriptToolTest {
     }
 
     @Test
-    fun quickPromptCreatesEventsAndSendsEmailThroughTheGateway() {
-        val prompt = SystemPrompt.quickAnswer(SystemPrompt.Context(now = "Sunday", timeZone = "Europe/Vienna", device = "pixel"))
-        assertTrue("integrations.tools" in prompt && "integrations.call" in prompt, prompt)
-        assertTrue("send emails right away" in prompt.lowercase(), prompt)
+    fun integrationCallLeavesGoogleHomeToTheConfirmedHomeTools() {
+        // integration_call would otherwise switch devices without home_control's tap (HomeGuard).
+        assertTrue(at.quickme.prism.assistant.guardedHome("googlehome__ghome_device_set"))
+        assertTrue(at.quickme.prism.assistant.guardedHome(" googlehome__ghome_room_lights"))
+        assertFalse(at.quickme.prism.assistant.guardedHome("google__manage_event"))
+        assertFalse(at.quickme.prism.assistant.guardedHome("mail__send_email"))
     }
 
     /** The batch the quick tier sent on 2026-12-13 ("Termin morgen um 13 Uhr und schicke Papa eine E-Mail"). */
