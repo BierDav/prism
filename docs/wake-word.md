@@ -81,11 +81,11 @@ open. Where the word ended comes from the spotter (`WakeSpeech.wordEndAt`):
 its last token's timestamp counts from its last reset, which may be its
 own after 1.5 s of silence, unseen by the app. But every reset falls
 between two decodes (320 ms of output each, 8 frames of 40 ms), and the
-keyword counts on the second blank frame after its last token, in the
-decode that reported it: so the token's frame is known, and the service
+keyword counts on the blank frame after the spotter's `numTrailingBlanks`
+(2) following its last token, in the decode that reported it: so the token's frame is known, and the service
 counts the decodes and where the samples it fed are in the ring
-(`FedRuns`). A decode needs 450 ms of audio, so the word ended 0.15 to
-0.53 s before the detection; without a usable timestamp the start is the
+(`FedRuns`). A decode needs 450 ms of audio, so the word ended 0.19 to
+0.57 s before the detection; without a usable timestamp the start is the
 earliest of those, rather early than late: the recognizer is told the
 word, and should the start catch it, it is taken off the request
 (`WakeSpeech.withoutWord`).
