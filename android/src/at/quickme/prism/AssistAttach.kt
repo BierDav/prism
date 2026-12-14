@@ -82,6 +82,8 @@ internal class AttachActions(
     val camera: () -> Unit,
     val photos: () -> Unit,
     val files: () -> Unit,
+    /** Opens Circle to Attach over the frozen screen (CircleToAttach.kt). */
+    val circle: (() -> Unit)? = null,
     /** The camera, shown in the menu in place of the tiles while it is open (AssistCamera.kt); null: the tiles. */
     val cameraSheet: (@Composable () -> Unit)? = null,
 )
@@ -121,14 +123,17 @@ internal fun AttachMenu(actions: AttachActions, modifier: Modifier = Modifier) {
     ) {
         val sheet = actions.cameraSheet
         if (sheet != null) sheet() else Row(
-            // Three tiles, each exactly a third of what is between the sides.
+            // Evenly spaced tiles across the attach menu card.
             Modifier.fillMaxWidth().padding(start = MenuSide, end = MenuSide, top = 12.dp, bottom = 20.dp),
-            horizontalArrangement = Arrangement.spacedBy(TileGap),
+            horizontalArrangement = Arrangement.spacedBy(if (actions.circle != null) 8.dp else TileGap),
             verticalAlignment = Alignment.Top,
         ) {
             AttachTile(GeminiIcons.Camera, "Camera", colors, actions.camera, Modifier.weight(1f))
             AttachTile(GeminiIcons.Photo, "Photos", colors, actions.photos, Modifier.weight(1f))
             AttachTile(GeminiIcons.AttachFile, "Files", colors, actions.files, Modifier.weight(1f))
+            actions.circle?.let { onCircle ->
+                AttachTile(GeminiIcons.Circle, "Circle", colors, onCircle, Modifier.weight(1f))
+            }
         }
     }
 }
@@ -153,9 +158,9 @@ private fun AttachTile(icon: ImageVector, label: String, colors: AttachColors, o
                 label,
                 style = MaterialTheme.typography.bodyLarge.copy(fontSize = LabelStyleSize, lineHeight = LabelLineHeight),
                 textAlign = TextAlign.Center,
-                maxLines = 2,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 8.dp),
+                modifier = Modifier.padding(horizontal = 4.dp),
             )
         }
     }
