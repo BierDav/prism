@@ -14,6 +14,8 @@ class AppTest {
     @Test fun hotspot() = hotspotChecks()
     @Test fun clickNLoad() = clickNLoadChecks()
     @Test fun attachment() = attachmentChecks()
+    @Test fun circleSelect() = circleSelectChecks()
+    @Test fun composerControls() = composerControlsChecks()
     @Test fun callLink() = callLinkChecks()
     @Test fun cleanup() = cleanupChecks()
     @Test fun lookup() = lookupChecks()

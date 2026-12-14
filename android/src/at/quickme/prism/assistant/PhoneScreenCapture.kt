@@ -77,6 +77,19 @@ internal class PhoneScreenCapture(
     }
 
     /**
+     * The screen as a software bitmap the caller owns (and recycles), for
+     * circling on it (CircleToAttach.kt): the invocation screenshot when
+     * there is one (exactly what was on the screen as Prism opened), else a
+     * snapshot now; null when neither is there.
+     */
+    suspend fun frame(): Bitmap? {
+        atInvocation()?.let { shot ->
+            return withContext(Dispatchers.Default) { shot.copy(Bitmap.Config.ARGB_8888, false) }
+        }
+        return now()
+    }
+
+    /**
      * Snapshots the underlying task as uid 2000 without hiding the overlay,
      * or null if unavailable. The Binder call blocks and can't be
      * interrupted: it runs apart, and the caller waits for it at most

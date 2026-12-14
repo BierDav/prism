@@ -598,6 +598,10 @@ private fun Assist(
     // The camera in the + menu (AssistCamera.kt), open while the menu is.
     var cameraOpen by remember { mutableStateOf(false) }
     LaunchedEffect(menuOpen) { if (!menuOpen) cameraOpen = false }
+    // Frozen screen for Circle to Attach (CircleToAttach.kt); non-null while circling.
+    var circleFrame by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    // A capture for it under way: one at a time.
+    var circleCapturing by remember { mutableStateOf(false) }
 
     /**
      * Into or out of the full-screen chat. Each layout has its own card, so
@@ -669,6 +673,36 @@ private fun Assist(
             pick { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
         },
         files = { pick { filePicker.launch(arrayOf("*/*")) } },
+        circle = {
+            menuOpen = false
+            if (circleCapturing || circleFrame != null) {
+                // Already on its way.
+            } else if (attached.size >= AttachmentRules.MAX_ATTACHMENTS) {
+                sendError = AttachmentRules.tooMany()
+            } else if (!ScreenPrivacy.allowed(context)) {
+                // Locked, a policy ban, a secure window or an excluded app.
+                view.performHapticFeedback(HapticFeedbackConstants.REJECT)
+                sendError = "The screen can't be captured here."
+            } else {
+                keyboard?.hide()
+                voice.cancel()
+                sendError = null
+                circleCapturing = true
+                scope.launch {
+                    val frame = try {
+                        capture.frame()
+                    } finally {
+                        circleCapturing = false
+                    }
+                    if (frame != null) {
+                        circleFrame = frame
+                    } else {
+                        view.performHapticFeedback(HapticFeedbackConstants.REJECT)
+                        sendError = "Couldn't capture the screen."
+                    }
+                }
+            }
+        },
         cameraSheet = if (!cameraOpen) null else ({
             InlineCamera(
                 onPhoto = { uri ->
@@ -959,7 +993,7 @@ private fun Assist(
         val slide = backSlide
         snapshotFlow { progress() }.collect { view.translationY = slide * it }
     }
-    PredictiveBackHandler { progress ->
+    PredictiveBackHandler(enabled = circleFrame == null) { progress ->
         try {
             progress.collect { back.snapTo(Decelerate.transform(it.progress)) }
             close()
@@ -970,7 +1004,7 @@ private fun Assist(
     }
     // Full screen, Back takes the chat back into the card (HistoryChat, predictively).
     // With the + menu open, Back closes the menu first.
-    BackHandler(enabled = menuOpen) { menuOpen = false }
+    BackHandler(enabled = menuOpen && circleFrame == null) { menuOpen = false }
 
     val corners = rememberScreenCorners()
     // The glow in Gemini's colours: the primary's energy colour round the
@@ -1523,6 +1557,26 @@ private fun Assist(
                 }
             }
         } } }
+        circleFrame?.let { frame ->
+            CircleToAttach(
+                frame = frame,
+                reducedMotion = reducedMotion,
+                onAttach = { cropped ->
+                    circleFrame = null
+                    reading++
+                    scope.launch {
+                        try {
+                            attach(listOf(AttachmentReader.screenshot(cropped)))
+                        } finally {
+                            cropped.recycle()
+                            reading--
+                        }
+                    }
+                },
+                onDismiss = { circleFrame = null },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
     }
 }
 
@@ -1919,6 +1973,25 @@ private fun Composer(
         label = "send",
     )
     val sendShown = maxOf(sendWanted, keyboard)
+    // Only the keyboard this field raised; an app's under the overlay doesn't count.
+    // (A floating keyboard can show with no bottom inset.)
+    val imeVisible = (focused || ours[0]) && (imeNow > 0 || WindowInsets.isImeVisible)
+    val micWanted = at.quickme.prism.core.ComposerControls.showVoice(
+        hasMic = onMic != null,
+        sending = sending,
+        canStop = onStop != null,
+        text = text,
+        imeVisible = imeVisible,
+    )
+    val micAnimated by animateFloatAsState(
+        if (micWanted) 1f else 0f,
+        if (animate) tween(150, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)) else snap(),
+        label = "mic",
+    )
+    val micShown = if (micWanted) micAnimated else minOf(micAnimated, 1f - keyboard)
+    LaunchedEffect(text.isNotEmpty(), imeVisible) {
+        if ((text.isNotEmpty() || imeVisible) && voice?.active == true) voice.cancel()
+    }
     // No caret without the keyboard: the field lets go of the focus as it goes.
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val imeInsets = WindowInsets.ime
@@ -2135,13 +2208,30 @@ private fun Composer(
                         }
                     },
                 )
-                // At the card's end: the mic beside the send/stop slot; it stays the
-                // mic, pulsing, all the while it listens (also once speech is heard).
-                // Both stay reachable while a turn runs.
+                // At the card's end: the mic beside the send/stop slot; hidden
+                // as soon as there is text or the soft keyboard is up.
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    val mic = onMic?.takeIf { !sending || onStop != null }
-                    if (mic != null) Box(Modifier.then(parts.mic).size(48.dp), contentAlignment = Alignment.Center) {
-                        MicButton(onClick = mic, pulsing = voiceActive, animate = animate, sends = speaking)
+                    val mic = onMic
+                    if (mic != null && micShown > 0f) {
+                        Layout(
+                            modifier = Modifier.clipToBounds(),
+                            content = {
+                                Box(
+                                    Modifier.then(parts.mic).size(48.dp).graphicsLayer {
+                                        val s = 0.6f + 0.4f * micShown
+                                        scaleX = s
+                                        scaleY = s
+                                        alpha = micShown
+                                    },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    MicButton(onClick = mic, pulsing = voiceActive, animate = animate, sends = speaking, enabled = micWanted)
+                                }
+                            },
+                        ) { measurables, _ ->
+                            val button = measurables[0].measure(Constraints())
+                            layout((button.width * micShown.coerceAtMost(1f)).roundToInt(), button.height) { button.placeRelative(0, 0) }
+                        }
                     }
                     SendSlot(
                         shown = sendShown,
@@ -2228,24 +2318,22 @@ private fun SendSlot(shown: Float, sending: Boolean, canSend: Boolean, onSend: (
             },
             contentAlignment = Alignment.Center,
         ) {
-        when {
-            // Prism at work with nothing to send: stop, in send's place and look (Gemini's stop while it answers).
-            sending && onStop != null && !canSend -> Surface(
-                onClick = onStop,
-                shape = CircleShape,
-                color = sendFill(),
-                contentColor = colors.onPrimaryContainer,
+        when (at.quickme.prism.core.ComposerControls.action(sending = sending, canStop = onStop != null, canSend = canSend)) {
+            // Prism at work with nothing to send: plain stop without the circular highlight (steering keeps it).
+            at.quickme.prism.core.ComposerControls.Action.Stop -> IconButton(
+                onClick = onStop ?: {},
+                colors = IconButtonDefaults.iconButtonColors(contentColor = colors.onSurface),
                 modifier = Modifier.size(48.dp),
             ) {
-                Box(contentAlignment = Alignment.Center) { Icon(GeminiIcons.Stop, "Stop Prism", Modifier.size(24.dp)) }
+                Icon(GeminiIcons.Stop, "Stop Prism", Modifier.size(28.dp))
             }
-            sending && onStop == null -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+            at.quickme.prism.core.ComposerControls.Action.Progress -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(
                     Modifier.size(24.dp).semantics { contentDescription = "Sending" },
                     color = colors.onSurfaceVariant, strokeWidth = 2.dp,
                 )
             }
-            else -> Surface(
+            at.quickme.prism.core.ComposerControls.Action.Send -> Surface(
                 onClick = onSend,
                 enabled = canSend,
                 shape = CircleShape,
@@ -2374,7 +2462,7 @@ private fun listeningShown(on: Boolean, animate: Boolean): Float {
  * stroke. Once speech is heard ([sends]), a tap ends listening and sends.
  */
 @Composable
-internal fun MicButton(onClick: () -> Unit, pulsing: Boolean, animate: Boolean, modifier: Modifier = Modifier, sends: Boolean = false) {
+internal fun MicButton(onClick: () -> Unit, pulsing: Boolean, animate: Boolean, modifier: Modifier = Modifier, sends: Boolean = false, enabled: Boolean = true) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < 0.5f
     val fill = if (dark) colors.primaryContainer else colors.primaryFixedDim
@@ -2389,7 +2477,7 @@ internal fun MicButton(onClick: () -> Unit, pulsing: Boolean, animate: Boolean, 
                 drawCircle(fill.copy(alpha = fill.alpha * shown), r)
             }
             .clip(CircleShape)
-            .clickable(onClickLabel = if (sends) "Stop listening and send" else if (pulsing) "Stop listening" else "Speak to Prism", onClick = onClick),
+            .clickable(enabled = enabled, onClickLabel = if (sends) "Stop listening and send" else if (pulsing) "Stop listening" else "Speak to Prism", onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
