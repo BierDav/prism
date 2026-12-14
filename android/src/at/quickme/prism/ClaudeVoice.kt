@@ -14,6 +14,10 @@
 //
 // The audio is the phone's own mic, or another's: the watch streams its mic
 // to the phone (watch/WatchVoice.kt), which writes it down here the same way.
+// While the wake word's service records the phone's mic, it is read from
+// there (WakeWord.audio, core/MicShare.kt) and not opened twice; after
+// "Prism" from where the word ended, so the words said while the overlay
+// opened are in the utterance and none is lost.
 
 package at.quickme.prism
 
@@ -30,6 +34,8 @@ import android.os.SystemClock
 import android.util.Log
 import at.quickme.prism.core.ClaudeSpeech
 import at.quickme.prism.core.Cleanup
+import at.quickme.prism.core.MicShare
+import at.quickme.prism.wake.WakeWord
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -54,8 +60,8 @@ internal class ClaudeVoice(
         fun read(buf: ByteArray, off: Int, len: Int): Int
     }
 
-    /** The phone's mic. */
-    private class Mic(private val rec: AudioRecord) : Audio {
+    /** The phone's mic, opened here: the wake word's recording pauses meanwhile ([hold]). */
+    private class Mic(private val rec: AudioRecord, private val hold: java.io.Closeable) : Audio {
         override fun read(buf: ByteArray, off: Int, len: Int): Int = rec.read(buf, off, len).let { if (it < 0) -1 else it }
         override fun close() {
             try {
@@ -63,7 +69,15 @@ internal class ClaudeVoice(
             } catch (_: IllegalStateException) {
             }
             rec.release()
+            hold.close()
         }
+    }
+
+    /** The phone's mic as the wake word's service records it. */
+    private class Shared(private val tap: MicShare.Tap) : Audio {
+        // The service writes every 100 ms: three seconds without audio, it stalled, and the audio ends.
+        override fun read(buf: ByteArray, off: Int, len: Int): Int = tap.read(buf, off, len, waitMs = 3000).let { if (it == 0) -1 else it }
+        override fun close() = tap.close()
     }
 
     /** Another device's mic as a stream (the watch's, over the Data Layer). */
@@ -103,9 +117,13 @@ internal class ClaudeVoice(
     private var micDone = false
     private var closedSent = false
 
-    fun start(language: String) {
+    /**
+     * [from]: where in the wake word's shared recording to begin ("Prism"
+     * just said), when the phone's mic is the audio; null for now.
+     */
+    fun start(language: String, from: Long? = null) {
         recording = true
-        recorder = Thread({ record(language) }, "claude-voice-mic").also { it.start() }
+        recorder = Thread({ record(language, from) }, "claude-voice-mic").also { it.start() }
     }
 
     /** No more listening: what was said so far is still written down. */
@@ -124,13 +142,23 @@ internal class ClaudeVoice(
         main.post { if (!cancelled) block() }
     }
 
-    /** The phone's mic, recording; null (and failed) when Prism may not or it isn't there. */
+    /**
+     * The phone's mic, recording: the wake word's, from [from], while it
+     * records; else opened here. Null (and failed) when Prism may not or it
+     * isn't there.
+     */
     @SuppressLint("MissingPermission")
-    private fun mic(): Audio? {
+    private fun mic(from: Long?): Audio? {
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             post { events.failed("Prism may not use the microphone.") }
             return null
         }
+        WakeWord.audio.tap(from)?.let { tap ->
+            if (from != null) Log.i(TAG, "dictation from the wake word's recording, ${(tap.position.let { WakeWord.audio.position - it }) * 1000 / ClaudeSpeech.SAMPLE_RATE}ms back")
+            return Shared(tap)
+        }
+        // Not two recordings of one mic: the wake word's pauses until this one closes.
+        val hold = WakeWord.audio.hold()
         val min = AudioRecord.getMinBufferSize(ClaudeSpeech.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val rec = try {
             AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, ClaudeSpeech.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
@@ -140,6 +168,7 @@ internal class ClaudeVoice(
         }
         if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
             rec?.release()
+            hold.close()
             post { events.failed("The microphone is not available.") }
             return null
         }
@@ -147,15 +176,16 @@ internal class ClaudeVoice(
             rec.startRecording()
         } catch (e: IllegalStateException) {
             rec.release()
+            hold.close()
             post { events.failed("The microphone is not available.") }
             return null
         }
-        return Mic(rec)
+        return Mic(rec, hold)
     }
 
-    private fun record(language: String) {
+    private fun record(language: String, from: Long?) {
         val frame = ClaudeSpeech.FRAME_BYTES
-        val rec = (audio ?: ::mic)() ?: run {
+        val rec = (audio ?: { mic(from) })() ?: run {
             micEnded()
             return
         }

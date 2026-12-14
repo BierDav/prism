@@ -237,7 +237,11 @@ import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -254,6 +258,15 @@ class AssistActivity : ComponentActivity() {
 
     /** The overlay is actually visible (between onStart and onStop); false behind an opaque picker. */
     @Volatile private var visible = false
+
+    /** The overlay is open and visible (PrismAssistantSession asks before it has it listen again). */
+    internal val shown: Boolean get() = visible
+
+    /** Asks to listen while open ([relisten]), for the overlay's composition; the latest one only. */
+    private val relistens = Channel<Relisten>(Channel.CONFLATED)
+
+    /** Has the open overlay listen: "Prism" said again, the power button or the buds held. Main thread. */
+    internal fun relisten(r: Relisten): Boolean = !isFinishing && relistens.trySend(r).isSuccess
 
     /** The screen under the overlay, for "Screen" and the harness's screenshots. */
     private val capture = PhoneScreenCapture(
@@ -295,6 +308,8 @@ class AssistActivity : ComponentActivity() {
                     onExternal = { awaitingResult = it },
                     fromBuds = active?.fromBuds == true,
                     fromWake = active?.fromWake == true,
+                    wakeFrom = active?.wakeFrom,
+                    relistens = relistens.receiveAsFlow(),
                 )
                 }
             }
@@ -488,6 +503,10 @@ private fun Assist(
     fromBuds: Boolean = false,
     /** The owner said "Prism" (wake/WakeWordService.kt): hands-free, as from the buds. */
     fromWake: Boolean = false,
+    /** With [fromWake]: where "Prism" ended in the wake word's shared recording, for the dictation to start at. */
+    wakeFrom: Long? = null,
+    /** Asks to listen while the overlay is open (AssistActivity.relisten). */
+    relistens: Flow<Relisten> = emptyFlow(),
 ) {
     val handsFree = fromBuds || fromWake
     // Milliseconds since the overlay appeared, to the glow's end.
@@ -917,14 +936,18 @@ private fun Assist(
         send(spoken)
     }
 
-    /** Listens, and meanwhile opens the connection to the gateway, so what is heard goes out at once. */
-    fun startListening(onNothing: (() -> Unit)? = null, chimed: Boolean = false) {
+    /**
+     * Listens, and meanwhile opens the connection to the gateway, so what is
+     * heard goes out at once. [from]: where in the wake word's shared
+     * recording the dictation starts ("Prism" just said), null for now.
+     */
+    fun startListening(onNothing: (() -> Unit)? = null, chimed: Boolean = false, from: Long? = null) {
         // The owner speaks: the assistant stops reading aloud.
         Speaker.stop()
         session.warm()
         // Music pauses while the owner speaks; another app taking focus stops the listening.
         AssistFocus.take(context) { voice.cancel() }
-        voice.start(::heard, onNothing, chimed)
+        voice.start(::heard, onNothing, chimed, from)
         if (!voice.active) AssistFocus.release()
     }
 
@@ -952,9 +975,26 @@ private fun Assist(
     // Opened hands-free (a hold on Pixel Buds, which chimed for the mic
     // themselves, or the wake word, after which Prism sounds it): if nothing
     // is said, the overlay goes, as Gemini does on headphones.
+    // After "Prism" the dictation starts where the word ended, so what was
+    // said while the overlay opened is heard too (wake/WakeWordService.kt).
     LaunchedEffect(Unit) {
         if (callLine == null && text.isEmpty() && voice.permitted()) {
-            startListening(if (handsFree) ::close else null, chimed = fromBuds)
+            startListening(if (handsFree) ::close else null, chimed = fromBuds, from = wakeFrom.takeIf { fromWake })
+        }
+    }
+
+    // Open, it listens again when asked ("Prism" said again, the power
+    // button or the buds held), whatever is typed: the owner called it. Not
+    // while it listens already, nor on a call (it would hear the call).
+    LaunchedEffect(Unit) {
+        relistens.collect { r ->
+            if (leaving || voice.active || !voice.permitted()) return@collect
+            AudioContext.now(context).voiceOff()?.let {
+                sendError = it
+                return@collect
+            }
+            sendError = null
+            startListening(chimed = r.chimed, from = r.from)
         }
     }
 

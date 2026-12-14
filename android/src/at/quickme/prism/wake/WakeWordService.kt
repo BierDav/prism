@@ -3,7 +3,12 @@
 // reads 16 kHz mono from the microphone into sherpa-onnx's keyword spotter,
 // on the phone only. A detection opens Prism's assistant as a hold on Pixel
 // Buds does (PrismAssistantService.wake), hands-free: the overlay listens at
-// once and goes if nothing is said.
+// once and goes if nothing is said. With the overlay open it keeps listening,
+// and "Prism" has the overlay listen again.
+//
+// The service shares what it records (WakeWord.audio, core/MicShare.kt):
+// the overlay's dictation reads it instead of opening the mic, from where
+// "Prism" ended, so what was said right after the word is already there.
 //
 // Android lets a microphone service start only while Prism is in front, so
 // it starts from the wake word's page, when Prism opens, and tries after a
@@ -37,6 +42,7 @@ import at.quickme.prism.PrismAssistantService
 import at.quickme.prism.PrismAssistantSession
 import at.quickme.prism.R
 import at.quickme.prism.Speaker
+import at.quickme.prism.core.WakeSpeech
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.KeywordSpotter
 import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
@@ -137,6 +143,15 @@ class WakeWordService : Service() {
         }
         val pcm = ShortArray(CHUNK)
         val samples = FloatArray(CHUNK)
+        val shared = WakeWord.audio
+        // Whether the stream hears the mic now; where (in the shared
+        // recording) it was last reset; how many samples it was fed in all,
+        // and before that reset. The spotter's timestamps count either from
+        // the reset or from all it was fed (WakeSpeech.wordEnd tells which).
+        var spotting = false
+        var resetAt = 0L
+        var fed = 0L
+        var fedAtReset = 0L
         var lastSound = SystemClock.elapsedRealtime()
         var lastCheck = 0L
         try {
@@ -146,12 +161,17 @@ class WakeWordService : Service() {
                 return
             }
             WakeWord.setListening(WakeWord.Listening.On)
+            shared.setLive(true)
             Log.i(TAG, "listening")
             var recording = true
             while (running) {
-                // The assistant's overlay listens itself, or Speaker reads an answer aloud: pause capture.
-                if (PrismAssistantSession.current != null || Speaker.speaking) {
+                // Something records the mic itself (Google's recognizer), or
+                // Speaker reads an answer aloud with no overlay to listen
+                // after it: pause capture. With the overlay open it goes on,
+                // so the dictation reads it the moment Speaker stops.
+                if (shared.held || (Speaker.speaking && PrismAssistantSession.current == null)) {
                     if (recording) {
+                        shared.setLive(false)
                         record.stop()
                         recording = false
                         WakeWord.setLevel(0f)
@@ -166,8 +186,9 @@ class WakeWordService : Service() {
                         return
                     }
                     recording = true
-                    spotter.reset(stream)
+                    spotting = false
                     lastSound = SystemClock.elapsedRealtime()
+                    shared.setLive(true)
                 }
                 val n = record.read(pcm, 0, pcm.size)
                 if (n < 0) {
@@ -184,27 +205,51 @@ class WakeWordService : Service() {
                     sum += s * s
                 }
                 WakeWord.setLevel((sqrt(sum / n).toFloat() * 8f).coerceAtMost(1f))
+                val chunkStart = shared.position
+                shared.write(pcm, n)
+                val chunkEnd = chunkStart + n
                 val now = SystemClock.elapsedRealtime()
                 if (!zeros) lastSound = now
                 if (now - lastCheck > 1000) {
                     lastCheck = now
-                    WakeWord.setSilenced(
-                        record.activeRecordingConfiguration?.isClientSilenced == true || now - lastSound > SILENT_MS,
-                    )
+                    val silenced = record.activeRecordingConfiguration?.isClientSilenced == true || now - lastSound > SILENT_MS
+                    WakeWord.setSilenced(silenced)
+                    // Silence is no audio to share: the dictation opens the mic itself.
+                    shared.setLive(!silenced)
                     // The owner moved a slider: a stream with the new keywords.
                     val wanted = WakeWord.tuning.value
                     if (wanted.threshold != tuning.threshold || wanted.boost != tuning.boost) {
                         tuning = wanted
                         stream.release()
                         stream = spotter.createStream(WakeWord.keywords(tuning))
+                        fed = 0L
+                        spotting = false
                     }
                 }
+                // The dictation reads (the word there is no call), or an
+                // answer is read aloud (its own "Prism" neither): only shared.
+                if (shared.tapped || Speaker.speaking) {
+                    spotting = false
+                    continue
+                }
+                if (!spotting) {
+                    // Afresh: what it heard before the pause is no part of what comes.
+                    spotter.reset(stream)
+                    resetAt = chunkStart
+                    fedAtReset = fed
+                    spotting = true
+                }
                 stream.acceptWaveform(if (n == CHUNK) samples else samples.copyOf(n), SAMPLE_RATE)
+                fed += n
                 while (spotter.isReady(stream)) {
                     spotter.decode(stream)
-                    if (spotter.getResult(stream).keyword.isNotBlank()) {
+                    val result = spotter.getResult(stream)
+                    if (result.keyword.isNotBlank()) {
+                        val end = WakeSpeech.wordEnd(result.timestamps, listOf(resetAt, resetAt - fedAtReset), chunkEnd)
                         spotter.reset(stream)
-                        main.post(::onDetected)
+                        resetAt = chunkEnd
+                        fedAtReset = fed
+                        main.post { onDetected(end) }
                     }
                 }
             }
@@ -214,6 +259,7 @@ class WakeWordService : Service() {
             Log.e(TAG, "listening failed", e)
             fail("Listening failed: ${e.message}")
         } finally {
+            shared.setLive(false)
             runCatching { record.stop() }
             record.release()
             stream.release()
@@ -231,24 +277,28 @@ class WakeWordService : Service() {
         }
     }
 
-    /** Main thread. */
-    private fun onDetected() {
+    /** Main thread. [end]: where the word ended in the shared recording, for the dictation to start at. */
+    private fun onDetected(end: Long) {
         if (!WakeWord.enabled(this)) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastDetection < COOLDOWN_MS) return
+        // An answer read aloud: its own word, not a call.
+        if (Speaker.speaking) return
+        val woke = PrismAssistantService.wake(end)
+        // The overlay listens already, or isn't in front (a picker over it): not a call either.
+        if (woke == PrismAssistantService.Woke.Busy) return
         lastDetection = now
-        // The owner talks to the assistant, or it reads an answer aloud: its own word, not a call.
-        if (PrismAssistantSession.current != null || Speaker.speaking) return
         if (WakeWord.tuning.value.vibrate) {
             getSystemService(VibratorManager::class.java)?.defaultVibrator
                 ?.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK))
         }
-        val opened = PrismAssistantService.wake()
-        Log.i(TAG, "heard: " + if (opened) "opened the assistant" else "Prism isn't the digital assistant")
-        WakeWord.detected(
-            this,
-            Detection(System.currentTimeMillis(), if (opened) "Opened the assistant" else "Prism isn't the digital assistant"),
-        )
+        val outcome = when (woke) {
+            PrismAssistantService.Woke.Opened -> "Opened the assistant"
+            PrismAssistantService.Woke.Listening -> "The assistant listened again"
+            else -> "Prism isn't the digital assistant"
+        }
+        Log.i(TAG, "heard: $outcome")
+        WakeWord.detected(this, Detection(System.currentTimeMillis(), outcome))
     }
 
     private fun ongoing(): Notification {

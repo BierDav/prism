@@ -11,7 +11,8 @@ heard on the phone; no audio is kept or leaves it.
 | The switch, the tuning, the recent detections | `android/src/at/quickme/prism/wake/WakeWord.kt` |
 | The listening: a microphone foreground service | `wake/WakeWordService.kt` |
 | The page, from the Phone tab | `wake/WakeWordActivity.kt` |
-| Opening the assistant | `PrismAssistantService.wake` (`FROM_WAKE`), `AssistActivity` (`fromWake`) |
+| Opening the assistant, or having it listen again | `PrismAssistantService.wake` (`FROM_WAKE`, `Relisten`), `AssistActivity` (`fromWake`, `relisten`) |
+| The mic shared with the dictation, from where the word ended | `core/MicShare.kt` (`MicShare`, `WakeSpeech`), `ClaudeVoice` |
 | The engine's Kotlin API | `android/src/com/k2fsa/sherpa/onnx/KeywordSpotter.kt` |
 | The engine | `libsherpa-onnx-jni.so`, an android-natives prebuilt (`android/module.yaml`) |
 | The model | `android/assets/kws/` |
@@ -57,9 +58,29 @@ assistant service. Where Android refuses, it starts the next time Prism
 opens. Once running it listens in the background and with the screen off,
 with an ongoing notification and Android's green dot.
 
-It pauses while the assistant's overlay is open (the overlay listens itself)
-and ignores the word while an answer is read aloud. While another app
+With the assistant's overlay open it keeps listening: "Prism" said again
+has the overlay listen again, as the mic button would (and holding the power
+button or the buds over the open overlay does the same). It ignores the word
+while the overlay listens and while an answer is read aloud; with no overlay
+open it stops recording while an answer is read aloud. While another app
 records (a call, a voice note), Android gives it silence, and the page says
 so. A detection opens the assistant only while Prism is the phone's digital
 assistant; otherwise the page says that, and the detection is listed as
 such.
+
+## No gap between the word and the dictation
+
+The service shares what it records (`WakeWord.audio`,
+`core/MicShare.kt`): it keeps the last 10 seconds of the mic in a ring, and
+the assistant's dictation (`ClaudeVoice`, with the gateway's key) reads from
+that ring instead of opening the mic a second time. After "Prism" the
+dictation starts where the word ended, so "Prism, what's on today?" said
+in one breath reaches Claude whole, though the overlay took a moment to
+open. Where the word ended comes from the spotter's token timestamps
+(`WakeSpeech.wordEnd`); should the start still catch the word, it is taken
+off the request (`WakeSpeech.withoutWord`). With the overlay opened another
+way, the dictation reads the ring from that moment.
+
+Google's recognizer (no gateway key) records the mic itself: the service
+pauses while it listens, and hears only what comes. So does a dictation
+that opens the mic itself because the service isn't recording.
