@@ -21,13 +21,14 @@ primitives:
   - id: android-app
     group: clients
     name: Android app
-    summary: Native Android client (Rocky replica, voice, approvals, questions, notifications; external accounts via CLIProxy MCP and Prism features via Prism MCP).
+    summary: Native Android client (Rocky replica, voice, approvals, questions, notifications, Click'n'Load for Ferry; external accounts via CLIProxy MCP and Prism features via Prism MCP).
     code:
       - android/
     docs:
       - docs/android-enrollment.md
       - docs/assistant-audio.md
       - docs/calls.md
+      - docs/click-n-load.md
       - docs/pixel-buds.md
       - docs/wake-word.md
     adrs:

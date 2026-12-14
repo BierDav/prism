@@ -31,7 +31,7 @@ object Settings {
         "telemetry_url", "telemetry_user", "telemetry_password", "upload_token", "netbird_setup_key", "netbird_management_url",
         "background_restricted", "background_charging_only", "activity_recognition_denied", "background_exempt", "hotspot_key",
         "assistant_url", "assistant_api_key", "assistant_model", "dictation_model", "dictation_language",
-        "call_mac", "watch_name", "adb_keys",
+        "call_mac", "watch_name", "adb_keys", "ferry_url", "ferry_token",
     )
 
     /** Sent inside the app after provisioned settings changed. */
@@ -208,6 +208,17 @@ object Settings {
     /** Exa's API key for the assistant's web search (assistant/WebTools.kt); unset, Exa's free tier, which is rate limited. */
     @JvmStatic
     fun exaApiKey(c: Context): String = get(c, "exa_api_key")
+
+    /**
+     * Ferry, the owner's downloader, for Click'n'Load (ClickNLoad.kt,
+     * docs/click-n-load.md): its base URL, e.g. https://ferry.quickme.at, and
+     * its API token. Without both, port 9666 stays closed.
+     */
+    @JvmStatic
+    fun ferryUrl(c: Context): String = get(c, "ferry_url")
+
+    @JvmStatic
+    fun ferryToken(c: Context): String = get(c, "ferry_token")
 
     /** The models the owner picks on the phone (Phone tab, ModelsSection): for the assistant's turns, and for text and icons. */
     const val MODEL_ASSISTANT = "assistant"
