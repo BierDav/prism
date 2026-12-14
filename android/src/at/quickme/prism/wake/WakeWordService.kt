@@ -255,7 +255,7 @@ class WakeWordService : Service() {
                     decodes++
                     val result = spotter.getResult(stream)
                     if (result.keyword.isNotBlank()) {
-                        val end = WakeSpeech.wordEndAt(result.timestamps, decodes - 1, runs, chunkEnd)
+                        val end = WakeSpeech.wordEndAt(result.timestamps, decodes - 1, spotter.config.numTrailingBlanks + 1, runs, chunkEnd)
                         spotter.reset(stream)
                         main.post { onDetected(end) }
                     }

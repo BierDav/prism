@@ -84,23 +84,24 @@ internal fun micShareChecks() {
     check(!share.held, "all given back")
 
     // --- Where "Prism" ended ---
-    // Decode 10 makes output frames 80..87 (40 ms, 640 samples each); the keyword counts two frames
-    // after its last token, so that token is one of 78..85. The spotter reset itself at decode 7 (frame 56).
-    check(WakeSpeech.wordEnd(0.96f, 10) == 83L * 640, "a reset of its own: the token's frame within the decode, and its sound")
-    check(WakeSpeech.wordEnd(3.12f, 10) == 81L * 640, "the token in the decode before, near its end")
-    check(WakeSpeech.wordEnd(1.16f, 10) == 88L * 640, "the latest token this decode can confirm")
-    check(WakeSpeech.wordEnd(Float.NaN, 10) == null && WakeSpeech.wordEnd(-1f, 10) == null, "a broken timestamp: none")
+    // Decode 10 makes output frames 80..87 (40 ms, 640 samples each); the keyword counts three frames
+    // after its last token (numTrailingBlanks 2), so that token is one of 77..84. The spotter reset itself at decode 7 (frame 56).
+    check(WakeSpeech.wordEnd(0.96f, 10, 3) == 83L * 640, "a reset of its own: the token's frame within the decode, and its sound")
+    check(WakeSpeech.wordEnd(3.08f, 10, 3) == 80L * 640, "the token in the decode before, confirmed in this one's first frame")
+    check(WakeSpeech.wordEnd(1.12f, 10, 3) == 87L * 640, "the latest token this decode can confirm")
+    check(WakeSpeech.wordEnd(1.16f, 10, 3) == 80L * 640, "a token one frame later would have counted in the next decode: the one before")
+    check(WakeSpeech.wordEnd(Float.NaN, 10, 3) == null && WakeSpeech.wordEnd(-1f, 10, 3) == null, "a broken timestamp: none")
     val runs = at.quickme.prism.core.FedRuns()
     runs.begin(0, 1_000)
     runs.begin(16_000, 50_000)
     check(runs.position(100) == 1_100L && runs.position(16_050) == 50_050L, "the samples fed, in the recording, run by run")
     // Fed from 100 000 on; decode 10 needed 365 feature frames, there after 37 reads of 1600 samples.
     val fed = at.quickme.prism.core.FedRuns().apply { begin(0, 100_000) }
-    check(WakeSpeech.wordEndAt(floatArrayOf(0.5f, 0.96f), 10, fed, 159_200) == 153_120L, "in the recording: 380 ms before the detection")
-    check(WakeSpeech.wordEndAt(floatArrayOf(), 10, fed, 159_200) == 159_200L - 8_960, "no timestamps: the earliest the word can have ended")
-    check(WakeSpeech.wordEndAt(floatArrayOf(0.96f), 10, at.quickme.prism.core.FedRuns().apply { begin(0, 0) }, 159_200) == 159_200L - 8_960, "never further back than the spotter can be late")
+    check(WakeSpeech.wordEndAt(floatArrayOf(0.5f, 0.96f), 10, 3, fed, 159_200) == 153_120L, "in the recording: 380 ms before the detection")
+    check(WakeSpeech.wordEndAt(floatArrayOf(), 10, 3, fed, 159_200) == 159_200L - 9_600, "no timestamps: the earliest the word can have ended")
+    check(WakeSpeech.wordEndAt(floatArrayOf(0.96f), 10, 3, at.quickme.prism.core.FedRuns().apply { begin(0, 0) }, 159_200) == 159_200L - 9_600, "never further back than the spotter can be late")
     runs.clear()
-    check(runs.position(100) == null && WakeSpeech.wordEndAt(floatArrayOf(0.96f), 10, runs, 159_200) == 159_200L - 8_960, "nothing fed kept: the earliest")
+    check(runs.position(100) == null && WakeSpeech.wordEndAt(floatArrayOf(0.96f), 10, 3, runs, 159_200) == 159_200L - 9_600, "nothing fed kept: the earliest")
 
     // --- The word off what was said ---
     check(WakeSpeech.withoutWord("Prism, what's on today?") == "What's on today?", "the word and its comma go")
