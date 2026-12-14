@@ -66,6 +66,7 @@ on:
       # The assistant's Markdown engine (vendor/enriched-markdown).
       - vendor/**
       - .github/gradle/**
+      - .github/maven-retry.sh
       - .github/workflows/android.yaml
   workflow_dispatch:
 permissions:
@@ -219,6 +220,22 @@ jobs:
             "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a/librocky_prism_ffi.so"
 
       # Each Gradle task's time, printed after the build.
+      # Maven Central answers GitHub's runners with 429 when they fetch too
+      # much: the Kotlin Toolchain's dependencies (and Gradle's, for the APK)
+      # come from the cache, one for each job (the tests need more), and
+      # .github/maven-retry.sh tries again after a 429.
+      - name: Kotlin dependencies
+        id: deps
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/JetBrains/Kotlin/.m2.cache
+            ~/.gradle/caches/modules-2
+          key: kotlin-deps-${{ github.job }}-${{ runner.os }}-${{ hashFiles('libs.versions.toml', 'project.yaml', '**/module.yaml', 'kotlin', 'kotlin.module-template.yaml') }}
+          restore-keys: |
+            kotlin-deps-${{ github.job }}-${{ runner.os }}-
+            kotlin-deps-
+
       - name: Gradle init script
         run: mkdir -p ~/.gradle/init.d && cp .github/gradle/android-ci.gradle ~/.gradle/init.d/
 
@@ -226,7 +243,7 @@ jobs:
         id: apk
         run: |
           set -euo pipefail
-          mapfile -t out < <(python3 -I android/build.py)
+          mapfile -t out < <(.github/maven-retry.sh python3 -I android/build.py)
           mkdir -p apk
           mv "${out[0]}" apk/prism-release-unsigned.apk
           echo "version_code=${out[1]}" >> "$GITHUB_OUTPUT"
@@ -239,6 +256,16 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
+
+      # What this run fetched, for the next: only once it all resolved.
+      - name: Save Kotlin dependencies
+        if: success() && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/JetBrains/Kotlin/.m2.cache
+            ~/.gradle/caches/modules-2
+          key: ${{ steps.deps.outputs.cache-primary-key }}
 
       - name: Gradle task times
         if: always()
@@ -419,5 +446,31 @@ jobs:
           cp "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
             "$PRISM_ANDROID_NATIVES_CACHE/arm64-v8a/librocky_prism_ffi.so"
 
+      # Maven Central answers GitHub's runners with 429 when they fetch too
+      # much: the Kotlin Toolchain's dependencies (and Gradle's, for the APK)
+      # come from the cache, one for each job (the tests need more), and
+      # .github/maven-retry.sh tries again after a 429.
+      - name: Kotlin dependencies
+        id: deps
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/JetBrains/Kotlin/.m2.cache
+            ~/.gradle/caches/modules-2
+          key: kotlin-deps-${{ github.job }}-${{ runner.os }}-${{ hashFiles('libs.versions.toml', 'project.yaml', '**/module.yaml', 'kotlin', 'kotlin.module-template.yaml') }}
+          restore-keys: |
+            kotlin-deps-${{ github.job }}-${{ runner.os }}-
+            kotlin-deps-
+
       - name: Test
-        run: ./kotlin test
+        run: .github/maven-retry.sh ./kotlin test
+
+      # What this run fetched, for the next: only once it all resolved.
+      - name: Save Kotlin dependencies
+        if: success() && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/JetBrains/Kotlin/.m2.cache
+            ~/.gradle/caches/modules-2
+          key: ${{ steps.deps.outputs.cache-primary-key }}
