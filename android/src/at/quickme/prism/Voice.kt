@@ -109,6 +109,12 @@ internal class VoiceInput(private val context: Context) {
     /** Something else chimed as this listening began (the buds' hold): no sound of Prism's over it. */
     private var chimed = false
 
+    /** This listening began right after "Prism" (from its end): the word, if heard, is no part of the request. */
+    private var afterWake = false
+
+    /** Google's recognizer records the mic itself: the wake word's recording pauses meanwhile (core/MicShare.kt). */
+    private var micHold: java.io.Closeable? = null
+
     // For logcat's PrismLatency: when listening was asked for, and when
     // speech ended (the recognizer heard silence, or the mic was tapped).
     private var startedAt = 0L
@@ -121,17 +127,21 @@ internal class VoiceInput(private val context: Context) {
      * Starts listening; [onText] gets the whole utterance once speech ends,
      * [onNothing] the end of listening when nothing was said (not a cancel,
      * not an error). [chimed]: something else already sounded the mic opening.
+     * [from]: where in the wake word's shared recording to start, "Prism"
+     * just said (WakeWord.audio); Claude's dictation then hears what was said
+     * since, Google's recognizer only what comes.
      */
-    fun start(onText: (String) -> Unit, onNothing: (() -> Unit)? = null, chimed: Boolean = false) {
+    fun start(onText: (String) -> Unit, onNothing: (() -> Unit)? = null, chimed: Boolean = false, from: Long? = null) {
         if (active) return
         this.onNothing = onNothing
         this.chimed = chimed
+        afterWake = from != null
         error = null
         heard = ""
         level = 0f
         speaking = false
         if (Settings.assistantApiKey(context).isNotEmpty()) {
-            startClaude(onText)
+            startClaude(onText, from)
             return
         }
         val r = create() ?: run {
@@ -154,6 +164,7 @@ internal class VoiceInput(private val context: Context) {
         state = State.Starting
         startedAt = SystemClock.elapsedRealtime()
         endedAt = 0L
+        micHold = at.quickme.prism.wake.WakeWord.audio.hold()
         try {
             r.startListening(intent)
         } catch (e: RuntimeException) {
@@ -164,7 +175,7 @@ internal class VoiceInput(private val context: Context) {
     }
 
     /** One utterance with Claude's dictation: it ends after a moment of quiet, or at [stop]. */
-    private fun startClaude(onText: (String) -> Unit) {
+    private fun startClaude(onText: (String) -> Unit, from: Long?) {
         onFinal = onText
         state = State.Starting
         startedAt = SystemClock.elapsedRealtime()
@@ -185,7 +196,7 @@ internal class VoiceInput(private val context: Context) {
             }
             override fun partial(text: String) {
                 if (claude === voice) {
-                    heard = if (said.isEmpty()) text else "$said $text"
+                    heard = spoken(if (said.isEmpty()) text else "$said $text")
                     speaking = true
                 }
             }
@@ -196,7 +207,7 @@ internal class VoiceInput(private val context: Context) {
             }
             override fun utterance(text: String) {
                 said = if (said.isEmpty()) text else "$said $text"
-                heard = said
+                heard = spoken(said)
             }
             override fun failed(message: String) {
                 error = message
@@ -205,7 +216,8 @@ internal class VoiceInput(private val context: Context) {
                 if (claude !== voice) return
                 if (endedAt > 0) Log.i(LATENCY, "Claude's text ${SystemClock.elapsedRealtime() - endedAt}ms after the end of speech")
                 val deliver = onFinal
-                if (said.isEmpty()) {
+                val request = spoken(said)
+                if (request.isEmpty()) {
                     val nothing = onNothing.takeIf { error == null }
                     release()
                     nothing?.invoke()
@@ -213,9 +225,8 @@ internal class VoiceInput(private val context: Context) {
                 }
                 // Cleaned up as dictation (Dictation.kt) before it goes; cancelling meanwhile drops it.
                 state = State.Thinking
-                val spoken = said
                 Thread({
-                    val text = Dictation.tidy(context, spoken)
+                    val text = Dictation.tidy(context, request)
                     main.post {
                         if (claude !== voice) return@post
                         if (endedAt > 0) Log.i(LATENCY, "the message ${SystemClock.elapsedRealtime() - endedAt}ms after the end of speech")
@@ -229,8 +240,12 @@ internal class VoiceInput(private val context: Context) {
         val voice = ClaudeVoice(context, events)
         events.voice = voice
         claude = voice
-        voice.start(Settings.dictationLanguage(context))
+        voice.start(Settings.dictationLanguage(context), from)
     }
+
+    /** What was [said] as the request: after "Prism", without the word should the start have caught it. */
+    private fun spoken(said: String): String =
+        if (afterWake) at.quickme.prism.core.WakeSpeech.withoutWord(said).trim() else said
 
     /** Stops listening and takes what was heard. */
     fun stop() {
@@ -252,6 +267,9 @@ internal class VoiceInput(private val context: Context) {
     }
 
     private fun release() {
+        micHold?.close()
+        micHold = null
+        afterWake = false
         claude = null
         recognizer?.destroy()
         recognizer = null
