@@ -6,7 +6,8 @@
 // Prism's process running, so the service needs no notification of its own;
 // while it is down, it is a foreground service with one ("Connected to
 // Prism"), so pushes keep arriving. The same stream reads the Google
-// Messages bridge's topic (Gmessages.kt), which this service also starts.
+// Messages bridge's topic (Gmessages.kt), which this service also starts,
+// and Click'n'Load's listener (ClickNLoad.kt).
 //
 // It is in the foreground, too, while the assistant answers with no screen
 // (the watch's turns, a met wait's: [inForeground]): from Android 17, an app
@@ -132,7 +133,11 @@ class PushService : Service() {
             // New settings (provisioned, or from an MDM): reconnect with
             // them. Android sends these only to receivers registered at run time.
             val receiver = object : BroadcastReceiver() {
-                override fun onReceive(context: Context, intent: Intent) = PrismPush.reconnect()
+                override fun onReceive(context: Context, intent: Intent) {
+                    PrismPush.reconnect()
+                    // Ferry's settings came or went (ClickNLoad.kt).
+                    ClickNLoad.apply(context)
+                }
             }
             settingsChanged = receiver
             registerReceiver(receiver, Settings.changedFilter(), Context.RECEIVER_NOT_EXPORTED)
@@ -167,6 +172,8 @@ class PushService : Service() {
             AudioContext.start(this)
             // The Google Messages bridge's phone side (docs/gmessages-bridge.md).
             Gmessages.start(this)
+            // Click'n'Load into Ferry on 127.0.0.1:9666 (docs/click-n-load.md).
+            ClickNLoad.apply(this)
         }
         return START_STICKY
     }

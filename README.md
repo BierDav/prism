@@ -92,7 +92,9 @@ JDownloader does. It hands the links to Ferry, the owner's downloader, which
 adds them as a package right away, and a notification says what Ferry made
 of them. With it, Prism solves the captchas Ferry meets when it signs in to
 a hoster (`macos/FerryCaptcha.swift`), as JDownloader's browser solver does.
-It is on where fleet sets `fleet.prism.clickNLoad`.
+It is on where fleet sets `fleet.prism.clickNLoad`. Prism for Android does
+the same Click'n'Load on the phone (`ClickNLoad.kt`), with the settings
+`ferry_url` and `ferry_token`; the captchas stay on the Mac.
 
 Approvals are generic (`shared/`: `Approvals.kt`): something asks, with a
 title, its source, a summary, details and optionally the T3 thread that asks,
