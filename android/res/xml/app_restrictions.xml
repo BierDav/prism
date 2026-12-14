@@ -61,4 +61,8 @@
         android:title="@string/call_mac" android:description="@string/call_mac_about" />
     <restriction android:key="adb_keys" android:restrictionType="string"
         android:title="@string/adb_keys" android:description="@string/adb_keys_about" />
+    <restriction android:key="ferry_url" android:restrictionType="string"
+        android:title="@string/ferry_url" android:description="@string/ferry_url_about" />
+    <restriction android:key="ferry_token" android:restrictionType="string"
+        android:title="@string/ferry_token" android:description="@string/ferry_token_about" />
 </restrictions>
