@@ -58,7 +58,14 @@ internal fun listeningVoice(speaking: Boolean = true): VoiceInput {
 
 /** The overlay over the live app with the card at [margin] from the sides, dragged up [pull] dp. */
 @Composable
-private fun ComposerSample(text: String, margin: Int, voice: VoiceInput? = null, pull: Int = 0) = Themed {
+private fun ComposerSample(
+    text: String,
+    margin: Int,
+    voice: VoiceInput? = null,
+    pull: Int = 0,
+    sending: Boolean = false,
+    onStop: (() -> Unit)? = null,
+) = Themed {
     var card by remember { mutableStateOf(Rect.Zero) }
     Box(Modifier.fillMaxSize()) {
         SampleHome(Tab.Alerts)
@@ -78,7 +85,7 @@ private fun ComposerSample(text: String, margin: Int, voice: VoiceInput? = null,
         ) {
             at.quickme.prism.GeminiColors {
                 AssistComposer(
-                    text = text, onText = {}, canSend = true, sending = false, onSend = {}, animate = false,
+                    text = text, onText = {}, canSend = true, sending = sending, onSend = {}, onStop = onStop, animate = false,
                     onMic = {}, voice = voice, onCard = { card = it }, initialPull = pull.dp,
                     attach = remember { at.quickme.prism.AttachActions({}, {}, {}) },
                     selectors = {},
@@ -113,3 +120,13 @@ private fun ComposerWaitingPreview() = ComposerSample("", margin = 40, voice = l
 @DarkScreenPreview
 @Composable
 private fun ComposerDragPreview() = ComposerSample("", margin = 40, pull = 56)
+
+/** Running with an empty field: plain stop without a circular highlight, mic still visible. */
+@DarkScreenPreview
+@Composable
+private fun ComposerStopPreview() = ComposerSample("", margin = 40, sending = true, onStop = {})
+
+/** Running while steering: mic hidden, steer button keeps the circular highlight. */
+@DarkScreenPreview
+@Composable
+private fun ComposerSteerPreview() = ComposerSample("Check the logs on david-server first", margin = 8, sending = true, onStop = {})
