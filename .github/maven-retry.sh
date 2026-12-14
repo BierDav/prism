@@ -2,7 +2,8 @@
 # Runs a command (the Kotlin Toolchain's build or tests, android.yaml) again
 # when Maven Central turned it away: it answers GitHub's runners with HTTP
 # 429 (Too Many Requests) when they fetch too much at once, and the build
-# fails with "Unable to resolve dependency". What was fetched before the
+# fails with "Unable to resolve dependency" (with the 429, or without any
+# reason once it gave up on that file). What was fetched before the
 # 429 stays in the toolchain's cache, so each attempt has less to fetch;
 # between them the runner waits for Central's limit to ease. Any other
 # failure fails at once. Its output passes through unchanged (stdout too,
@@ -22,10 +23,10 @@ for attempt in 1 2 3; do
   status=$?
   wait # the tees have written all of it
   [ "$status" -eq 0 ] && exit 0
-  if [ "$attempt" -eq 3 ] || ! grep -q "actual: 429" "$log"; then
+  if [ "$attempt" -eq 3 ] || ! grep -qE "actual: 429|Unable to resolve dependenc" "$log"; then
     exit "$status"
   fi
   pause=${waits[$((attempt - 1))]}
-  echo "::warning::Maven Central answered 429 (attempt $attempt); trying again in ${pause}s." >&2
+  echo "::warning::Dependencies didn't resolve (Maven Central's 429s, attempt $attempt); trying again in ${pause}s." >&2
   sleep "$pause"
 done
