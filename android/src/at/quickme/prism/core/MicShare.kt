@@ -115,6 +115,13 @@ class MicShare(capacity: Int) {
         }
     }
 
+    /** The audio kept from [from] to [to] (16-bit little-endian), what of it is still there. */
+    fun copy(from: Long, to: Long): ByteArray = lock.withLock {
+        val a = from.coerceIn(ring.start, ring.end)
+        val b = to.coerceIn(a, ring.end)
+        ByteArray(((b - a) * 2).toInt()).also { ring.read(a, it, 0, (b - a).toInt()) }
+    }
+
     /**
      * A reader from position [from] (null, or one no longer kept or not yet
      * written: from now on); null while nothing records.
@@ -173,27 +180,34 @@ class MicShare(capacity: Int) {
 object WakeSpeech {
     /**
      * Where "Prism" ended, as a position in the recording, for a detection
-     * when the spotter had been fed up to [heardAt]. [timestamps] are its
-     * tokens' start times in seconds from the spotter stream's start, which
-     * is one of [bases] (sherpa-onnx's stream counts either from its reset
-     * or from its creation): the one that puts the word just before the
+     * when the spotter had been fed up to [heardAt]; rather early than late
+     * (a word caught at the start comes off the text, [withoutWord]; speech
+     * missed is lost).
+     *
+     * [timestamps] are its tokens' start times in seconds from the spotter's
+     * last reset. That is [resetAt] only if the spotter didn't reset itself
+     * since: sherpa-onnx's does after 1.5 s of silence, which comes before
+     * most "Prism"s, and then the timestamps put the word long before the
      * detection. The word's last sound lasts about [lastTokenMs] past its
-     * start. Without a plausible timestamp, [fallbackMs] before [heardAt].
+     * start, and the spotter hears a word at most [windowMs] after its end.
+     * Without a plausible timestamp, and never later than, [fallbackMs]
+     * before [heardAt]: the spotter decodes about a third of a second of
+     * audio at a time, so it hears the word up to half a second after it.
      */
     fun wordEnd(
         timestamps: FloatArray,
-        bases: List<Long>,
+        resetAt: Long,
         heardAt: Long,
         sampleRate: Int = ClaudeSpeech.SAMPLE_RATE,
         lastTokenMs: Int = 200,
         fallbackMs: Int = 400,
-        windowMs: Int = 3000,
+        windowMs: Int = 1500,
     ): Long {
         val fallback = heardAt - fallbackMs.toLong() * sampleRate / 1000
         val last = timestamps.lastOrNull()?.takeIf { it.isFinite() && it >= 0f } ?: return fallback
-        val offset = (last * sampleRate).toLong() + lastTokenMs.toLong() * sampleRate / 1000
+        val end = resetAt + (last * sampleRate).toLong() + lastTokenMs.toLong() * sampleRate / 1000
         val earliest = heardAt - windowMs.toLong() * sampleRate / 1000
-        return bases.map { it + offset }.firstOrNull { it in earliest..heardAt } ?: fallback
+        return if (end in earliest..fallback) end else fallback
     }
 
     private val Word = Regex("""^\s*(?:(?:hey|hi|ok(?:ay)?)\s*[,.]?\s+)?pri(?:s|z|ss)e?m\b[\s,.!?:;…-]*""", RegexOption.IGNORE_CASE)
