@@ -176,16 +176,22 @@ object ClaudeSpeech {
      * is a few frames well above the room's noise floor, which it follows
      * slowly; the utterance ends after [silenceMs] of quiet once speech was
      * heard, or gives up after [waitMs] without any.
+     *
+     * [floor]: the room's noise, when known from before the audio starts
+     * (the wake word's recording, [floorOf]); else the first frame's. Audio
+     * that starts mid-speech (right after "Prism") needs it: speech taken
+     * for the floor would never stand out of it.
      */
     class Endpointer(
         private val frameMs: Int = 100,
         private val silenceMs: Int = SILENCE_MS,
         private val waitMs: Int = 8000,
         private val maxMs: Int = 120_000,
+        floor: Double = Double.NaN,
     ) {
         enum class Event { Speech, End, NothingSaid, TooLong }
 
-        private var floor = Double.NaN
+        private var floor = minOf(floor, -45.0)
         private var loud = 0
         private var quietMs = 0
         private var elapsed = 0
@@ -213,6 +219,20 @@ object ClaudeSpeech {
             quietMs = if (voiced) 0 else quietMs + frameMs
             if (quietMs >= silenceMs) return Event.End
             return if (elapsed >= maxMs) Event.TooLong else null
+        }
+
+        companion object {
+            /** The room's noise in [pcm]: its quietest frame of [frameBytes]; NaN without a whole frame. */
+            fun floorOf(pcm: ByteArray, frameBytes: Int = FRAME_BYTES): Double {
+                var floor = Double.NaN
+                var at = 0
+                while (at + frameBytes <= pcm.size) {
+                    val db = dbfs(pcm, at, at + frameBytes)
+                    if (floor.isNaN() || db < floor) floor = db
+                    at += frameBytes
+                }
+                return floor
+            }
         }
     }
 }

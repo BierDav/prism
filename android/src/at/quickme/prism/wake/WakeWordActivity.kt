@@ -190,7 +190,8 @@ internal fun WakeWordContent(
                             when {
                                 s.silenced -> "Another app records (a call, a voice note), or Android started the listening " +
                                     "where it may not use the microphone: opening Prism starts it again."
-                                else -> "While the assistant is open it listens itself, and the wake word pauses."
+                                else -> "With the assistant open it keeps listening: “Prism” has it listen again. " +
+                                    "The assistant hears what you said right after the word."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
