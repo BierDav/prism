@@ -1974,7 +1974,8 @@ private fun Composer(
     )
     val sendShown = maxOf(sendWanted, keyboard)
     // Only the keyboard this field raised; an app's under the overlay doesn't count.
-    val imeVisible = (focused || ours[0]) && imeNow > 0
+    // (A floating keyboard can show with no bottom inset.)
+    val imeVisible = (focused || ours[0]) && (imeNow > 0 || WindowInsets.isImeVisible)
     val micWanted = at.quickme.prism.core.ComposerControls.showVoice(
         hasMic = onMic != null,
         sending = sending,

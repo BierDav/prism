@@ -83,6 +83,8 @@ internal fun circleSelectChecks() {
     // The smallest stroke box (160 px at 3x) has overlapping corner zones: its middle still moves it.
     val tiny = Box(430f, 420f, 590f, 580f)
     check(CircleSelect.grip(tiny, 510f, 500f, spec) == Grip.Center, "middle of a 160 px box moves it despite overlapping corners")
+    val exact = Box(400f, 400f, 592f, 592f) // exactly 2 × grabRadius: corner zones meet in the middle
+    check(CircleSelect.grip(exact, 496f, 496f, spec) == Grip.Center, "middle of a box exactly 2 × grabRadius still moves it")
 
     // --- Grab offset preservation, min 12 dp resize, and clamp-then-flip ---
     val s0 = CircleSelect.beginDrag(b, Grip.BottomRight, 820f, 1015f) // offset (+20, +15)
