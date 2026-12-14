@@ -63,6 +63,13 @@ object WakeWord {
     /** The spotter's keywords with [t]'s tuning, for KeywordSpotter.createStream. */
     fun keywords(t: WakeTuning): String = SPELLINGS.joinToString("/") { "$it :${t.boost} #${t.threshold} @PRISM" }
 
+    /**
+     * The listening service's microphone, shared (core/MicShare.kt): its
+     * last 10 seconds, which the assistant's dictation reads instead of
+     * opening the mic itself, from where "Prism" ended.
+     */
+    val audio = at.quickme.prism.core.MicShare(16_000 * 10)
+
     /** What the listening service is doing. */
     enum class Listening { Off, Starting, On }
 

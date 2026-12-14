@@ -3,7 +3,8 @@
 With the wake word on (Phone tab › Wake word), saying "Prism" anywhere opens
 Prism's assistant hands-free, as a touch and hold on Pixel Buds does
 (`docs/pixel-buds.md`): the overlay listens at once, with Prism's mic sound,
-goes again if nothing is said, and reads the answers aloud. The word is
+and reads the answers aloud. If nothing is said it only stops listening and
+stays open (the buds' hold closes it). The word is
 heard on the phone; no audio is kept or leaves it.
 
 | Part | Where |
@@ -11,7 +12,8 @@ heard on the phone; no audio is kept or leaves it.
 | The switch, the tuning, the recent detections | `android/src/at/quickme/prism/wake/WakeWord.kt` |
 | The listening: a microphone foreground service | `wake/WakeWordService.kt` |
 | The page, from the Phone tab | `wake/WakeWordActivity.kt` |
-| Opening the assistant | `PrismAssistantService.wake` (`FROM_WAKE`), `AssistActivity` (`fromWake`) |
+| Opening the assistant, or having it listen again | `PrismAssistantService.wake` (`FROM_WAKE`, `Relisten`), `AssistActivity` (`fromWake`, `relisten`) |
+| The mic shared with the dictation, from where the word ended | `core/MicShare.kt` (`MicShare`, `WakeSpeech`), `ClaudeVoice` |
 | The engine's Kotlin API | `android/src/com/k2fsa/sherpa/onnx/KeywordSpotter.kt` |
 | The engine | `libsherpa-onnx-jni.so`, an android-natives prebuilt (`android/module.yaml`) |
 | The model | `android/assets/kws/` |
@@ -57,9 +59,47 @@ assistant service. Where Android refuses, it starts the next time Prism
 opens. Once running it listens in the background and with the screen off,
 with an ongoing notification and Android's green dot.
 
-It pauses while the assistant's overlay is open (the overlay listens itself)
-and ignores the word while an answer is read aloud. While another app
+With the assistant's overlay open it keeps listening: "Prism" said again
+has the overlay listen again, as the mic button would (and holding the power
+button or the buds over the open overlay does the same). It ignores the word
+while the overlay listens and while an answer is read aloud; with no overlay
+open it stops recording while an answer is read aloud. While another app
 records (a call, a voice note), Android gives it silence, and the page says
 so. A detection opens the assistant only while Prism is the phone's digital
 assistant; otherwise the page says that, and the detection is listed as
 such.
+
+## No gap between the word and the dictation
+
+The service shares what it records (`WakeWord.audio`,
+`core/MicShare.kt`): it keeps the last 10 seconds of the mic in a ring, and
+the assistant's dictation (`ClaudeVoice`, with the gateway's key) reads from
+that ring instead of opening the mic a second time. After "Prism" the
+dictation starts where the word ended, so "Prism, what's on today?" said
+in one breath reaches Claude whole, though the overlay took a moment to
+open. Where the word ended comes from the spotter (`WakeSpeech.wordEndAt`):
+its last token's timestamp counts from its last reset, which may be its
+own after 1.5 s of silence, unseen by the app. But every reset falls
+between two decodes (320 ms of output each, 8 frames of 40 ms), and the
+keyword counts on the blank frame after the spotter's `numTrailingBlanks`
+(2) following its last token, in the decode that reported it: so the
+token's frame follows, as long as the keyword's path was already the
+spotter's best on that frame (it rarely overtakes later). The service
+counts the decodes and where the samples it fed are in the ring
+(`FedRuns`). A decode needs 450 ms of audio, so the word ended 0.19 to
+0.57 s before the detection, and the start is kept within that. Without a
+usable timestamp it is 0.6 s before the detection, rather early than
+late: the recognizer is told the word, and should the start catch it, it
+is taken off the request (`WakeSpeech.withoutWord`).
+With the overlay opened another way, the dictation reads the ring from that
+moment.
+
+Starting mid-speech, the dictation can't learn the room's noise from its
+first frame as it otherwise does (`ClaudeSpeech.Endpointer`): taken for the
+room, quiet speech would never stand out of it, and "Prism, weather
+tomorrow" was heard as nothing. The room comes from the ring instead: the
+quietest 100 ms of the 3 s before the start (`Endpointer.floorOf`).
+
+Google's recognizer (no gateway key) records the mic itself: the service
+pauses while it listens, and hears only what comes. So does a dictation
+that opens the mic itself because the service isn't recording.

@@ -26,6 +26,17 @@ private const val FROM_BUDS = "at.quickme.prism.FROM_BUDS"
 /** In showSession's args: the owner said "Prism" (wake/WakeWordService.kt). */
 private const val FROM_WAKE = "at.quickme.prism.FROM_WAKE"
 
+/** With [FROM_WAKE]: where the word ended in the wake word's shared recording (WakeWord.audio). */
+private const val WAKE_FROM = "at.quickme.prism.WAKE_FROM"
+
+/**
+ * The overlay, already open, is asked to listen (again): "Prism" said, the
+ * power button held, the buds held. [chimed]: something else sounded the
+ * mic opening (the buds). [from]: where in the wake word's shared recording
+ * the dictation starts (core/MicShare.kt), null for now.
+ */
+internal data class Relisten(val chimed: Boolean, val from: Long?)
+
 // Invocation values sent by SystemUI's AssistManager.
 private const val INVOCATION_TYPE_CORNER_SWIPE = 1
 
@@ -35,15 +46,34 @@ class PrismAssistantService : VoiceInteractionService() {
         private var ready: PrismAssistantService? = null
 
         /**
-         * The wake word heard "Prism": opens the assistant as a hold on Pixel
-         * Buds does (hands-free). False when Prism isn't the digital assistant.
-         * Main thread.
+         * The wake word heard "Prism", which ended at [from] in its shared
+         * recording: opens the assistant as a hold on Pixel Buds does
+         * (hands-free), the dictation starting right after the word; with
+         * the overlay open, it listens again. Main thread.
          */
-        fun wake(): Boolean {
-            val service = ready ?: return false
-            service.showSession(Bundle().apply { putBoolean(FROM_WAKE, true) }, 0)
-            return true
+        fun wake(from: Long?): Woke {
+            PrismAssistantSession.current?.let { session ->
+                // In process, not through showSession: no new invocation to
+                // wait for, and the screen the overlay opened over stays its context.
+                return if (session.relisten(Relisten(chimed = false, from = from))) Woke.Listening else Woke.Busy
+            }
+            val service = ready ?: return Woke.NotAssistant
+            service.showSession(Bundle().apply {
+                putBoolean(FROM_WAKE, true)
+                if (from != null) putLong(WAKE_FROM, from)
+            }, 0)
+            return Woke.Opened
         }
+    }
+
+    /** What [wake] did. */
+    enum class Woke {
+        Opened,
+        /** The overlay was open, and listens again. */
+        Listening,
+        /** The overlay listens already, or is open but not in front (a picker, the browser over it). */
+        Busy,
+        NotAssistant,
     }
 
     override fun onReady() {
@@ -134,6 +164,24 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     var fromWake = false
         private set
 
+    /** With [fromWake]: where "Prism" ended in the wake word's shared recording, for the dictation to start at. */
+    var wakeFrom: Long? = null
+        private set
+
+    /**
+     * This invocation came while the overlay was open and in front (the
+     * power button held again): the overlay listens, and the screen it was
+     * opened over stays its context; Android's new assist data and
+     * screenshot would be of the overlay itself.
+     */
+    private var reinvoked = false
+
+    /** The overlay if it is open and in front. */
+    private fun shownOverlay(): AssistActivity? = overlay?.takeIf { !it.isFinishing && it.shown }
+
+    /** Has the open overlay listen ([Relisten]); false when it isn't open and in front, or already listens. Main thread. */
+    fun relisten(r: Relisten): Boolean = shownOverlay()?.relisten(r) == true
+
     /** Android's invocation screenshot as it arrived; [screenshot] says whether it may be used. */
     @Volatile private var shot: Bitmap? = null
     @Volatile private var shotAt: Long = 0L
@@ -164,6 +212,8 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
 
     override fun onPrepareShow(args: Bundle?, showFlags: Int) {
         setUiEnabled(false) // The activity draws the overlay in the assistant layer.
+        reinvoked = shownOverlay() != null
+        if (reinvoked) return
         // A new invocation: the last one's screen is stale; this one's comes after onShow.
         shot = null
         shotAt = 0L
@@ -181,6 +231,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         }
 
     override fun onHandleAssist(state: AssistState) {
+        if (reinvoked) return
         // Every activity on the display shows in the invocation screenshot
         // (split screen, freeform): each decides whether it may be used.
         val reported = state.assistStructure
@@ -227,6 +278,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
+        if (reinvoked) return
         if (screenshot != null && (secure == true || locked())) return
         shot = screenshot
         shotAt = if (screenshot != null) android.os.SystemClock.elapsedRealtime() else 0L
@@ -252,10 +304,18 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
             visibleOverlay.close()
             return
         }
+        // Invoked again over the open overlay (the power button, the buds):
+        // it listens, as the mic button would have it.
+        val open = shownOverlay()
+        if (reinvoked && open != null) {
+            open.relisten(Relisten(chimed = args?.getBoolean(FROM_BUDS) == true, from = null))
+            return
+        }
 
         current = this
         fromBuds = args?.getBoolean(FROM_BUDS) == true
         fromWake = args?.getBoolean(FROM_WAKE) == true
+        wakeFrom = args?.takeIf { fromWake && it.containsKey(WAKE_FROM) }?.getLong(WAKE_FROM)
         // Without a window animation, as Gemini starts its overlay (the Google
         // app's befc.d: NEW_TASK | NO_ANIMATION | NO_USER_ACTION): the window
         // is there at once and the glow fades in on it. With the default
