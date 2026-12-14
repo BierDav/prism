@@ -177,37 +177,70 @@ class MicShare(capacity: Int) {
 }
 
 /** What the wake word's detection means for the dictation after it. */
+/**
+ * Where the samples fed to the wake word's spotter are in the shared
+ * recording: it is fed in runs (none while the dictation reads or an answer
+ * is read aloud), and counts them all since its stream's creation.
+ */
+class FedRuns {
+    private val runs = ArrayDeque<LongArray>()
+
+    /** A new stream: nothing fed yet. */
+    fun clear() = runs.clear()
+
+    /** A run begins: the stream's sample [fed] is at [position]. */
+    fun begin(fed: Long, position: Long) {
+        runs.addLast(longArrayOf(fed, position))
+        if (runs.size > 8) runs.removeFirst()
+    }
+
+    /** Where the stream's sample [fed] is; null before the runs kept. */
+    fun position(fed: Long): Long? = runs.lastOrNull { it[0] <= fed }?.let { it[1] + fed - it[0] }
+}
+
+/** What the wake word's detection means for the dictation after it. */
 object WakeSpeech {
+    /** The bundled spotter (kws/encoder: zipformer2, decode_chunk_len 32): an output frame is 40 ms, and a decode makes 8. */
+    private const val FRAME_SAMPLES = 640
+    private const val FRAMES_PER_DECODE = 8
+
+    /** sherpa-onnx's num_trailing_blanks (1): a keyword counts on the second blank frame after its last token. */
+    private const val CONFIRM_FRAMES = 2
+
     /**
-     * Where "Prism" ended, as a position in the recording, for a detection
-     * when the spotter had been fed up to [heardAt]; rather early than late
-     * (a word caught at the start comes off the text, [withoutWord]; speech
-     * missed is lost).
+     * Where "Prism" ended, as a count of the samples the spotter's stream
+     * was fed, for a detection in its decode number [decode] (from 0, since
+     * the stream's creation); null without a usable [lastToken].
      *
-     * [timestamps] are its tokens' start times in seconds from the spotter's
-     * last reset. That is [resetAt] only if the spotter didn't reset itself
-     * since: sherpa-onnx's does after 1.5 s of silence, which comes before
-     * most "Prism"s, and then the timestamps put the word long before the
-     * detection. The word's last sound lasts about [lastTokenMs] past its
-     * start, and the spotter hears a word at most [windowMs] after its end.
-     * Without a plausible timestamp, and never later than, [fallbackMs]
-     * before [heardAt]: the spotter decodes about a third of a second of
-     * audio at a time, so it hears the word up to half a second after it.
+     * [lastToken]: the start of the word's last token in seconds from the
+     * spotter's last reset, which may be its own after 1.5 s of silence,
+     * unseen here. But every reset falls between two decodes, so the
+     * token's frame within a decode is known, and the keyword counts
+     * [CONFIRM_FRAMES] after it, in this decode: in its last 8 frames less
+     * those two. The word's last sound ends about [tailFrames] after its start.
      */
-    fun wordEnd(
-        timestamps: FloatArray,
-        resetAt: Long,
-        heardAt: Long,
-        sampleRate: Int = ClaudeSpeech.SAMPLE_RATE,
-        lastTokenMs: Int = 200,
-        fallbackMs: Int = 400,
-        windowMs: Int = 1500,
-    ): Long {
-        val fallback = heardAt - fallbackMs.toLong() * sampleRate / 1000
-        val last = timestamps.lastOrNull()?.takeIf { it.isFinite() && it >= 0f } ?: return fallback
-        val end = resetAt + (last * sampleRate).toLong() + lastTokenMs.toLong() * sampleRate / 1000
-        val earliest = heardAt - windowMs.toLong() * sampleRate / 1000
-        return if (end in earliest..fallback) end else fallback
+    fun wordEnd(lastToken: Float, decode: Long, tailFrames: Int = 3): Long? {
+        if (!lastToken.isFinite() || lastToken < 0f) return null
+        val frame = Math.round(lastToken * 1000 / 40).toLong()
+        val earliest = decode * FRAMES_PER_DECODE - CONFIRM_FRAMES
+        val token = earliest + Math.floorMod(frame - earliest, FRAMES_PER_DECODE.toLong())
+        return (token + tailFrames) * FRAME_SAMPLES
+    }
+
+    /**
+     * Where "Prism" ended in the shared recording, for a detection in
+     * decode [decode] once the recording reached [heardAt] ([wordEnd]
+     * through [runs]). A decode needs 450 ms of audio and is read in 100 ms
+     * chunks: the word ended 0.15 to 0.53 s before [heardAt]. Without a
+     * usable timestamp, at the earliest of those, rather early than late (a
+     * word caught at the start comes off the text, [withoutWord]; speech
+     * missed is lost).
+     */
+    fun wordEndAt(timestamps: FloatArray, decode: Long, runs: FedRuns, heardAt: Long, sampleRate: Int = ClaudeSpeech.SAMPLE_RATE): Long {
+        val earliest = heardAt - 560L * sampleRate / 1000
+        val latest = heardAt - 100L * sampleRate / 1000
+        val end = timestamps.lastOrNull()?.let { wordEnd(it, decode) }?.let { runs.position(it) } ?: return earliest
+        return end.coerceIn(earliest, latest)
     }
 
     private val Word = Regex("""^\s*(?:(?:hey|hi|ok(?:ay)?)\s*[,.]?\s+)?pri(?:s|z|ss)e?m\b[\s,.!?:;…-]*""", RegexOption.IGNORE_CASE)

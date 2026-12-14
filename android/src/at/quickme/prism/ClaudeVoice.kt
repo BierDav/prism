@@ -159,9 +159,9 @@ internal class ClaudeVoice(
         val share = WakeWord.audio
         share.tap(from)?.let { tap ->
             val start = tap.position
-            // The room from the seconds before: after "Prism" the audio starts
-            // mid-speech, which the endpointer would otherwise take for the room.
-            val floor = ClaudeSpeech.Endpointer.floorOf(share.copy(start - FLOOR_SAMPLES, start))
+            // After "Prism" the audio starts mid-speech, which the endpointer
+            // would take for the room: the room from the seconds before.
+            val floor = if (from == null) Double.NaN else ClaudeSpeech.Endpointer.floorOf(share.copy(start - FLOOR_SAMPLES, start))
             Log.i(TAG, "dictation from the wake word's recording, ${(share.position - start) * 1000 / ClaudeSpeech.SAMPLE_RATE}ms back, room at ${if (floor.isNaN()) "?" else floor.toInt()} dBFS")
             return Shared(tap, floor)
         }

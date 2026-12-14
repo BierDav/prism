@@ -77,13 +77,18 @@ the assistant's dictation (`ClaudeVoice`, with the gateway's key) reads from
 that ring instead of opening the mic a second time. After "Prism" the
 dictation starts where the word ended, so "Prism, what's on today?" said
 in one breath reaches Claude whole, though the overlay took a moment to
-open. Where the word ended comes from the spotter's token timestamps
-(`WakeSpeech.wordEnd`), which count from its last reset; sherpa-onnx resets
-itself after 1.5 s of silence, which comes before most "Prism"s, so mostly
-the start is 0.4 s before the detection (the spotter decodes about a third
-of a second at a time and hears the word up to half a second after it). It
-is rather early than late: the recognizer is told the word, and should the
-start catch it, it is taken off the request (`WakeSpeech.withoutWord`).
+open. Where the word ended comes from the spotter (`WakeSpeech.wordEndAt`):
+its last token's timestamp counts from its last reset, which may be its
+own after 1.5 s of silence, unseen by the app. But every reset falls
+between two decodes (320 ms of output each, 8 frames of 40 ms), and the
+keyword counts on the second blank frame after its last token, in the
+decode that reported it: so the token's frame is known, and the service
+counts the decodes and where the samples it fed are in the ring
+(`FedRuns`). A decode needs 450 ms of audio, so the word ended 0.15 to
+0.53 s before the detection; without a usable timestamp the start is the
+earliest of those, rather early than late: the recognizer is told the
+word, and should the start catch it, it is taken off the request
+(`WakeSpeech.withoutWord`).
 With the overlay opened another way, the dictation reads the ring from that
 moment.
 

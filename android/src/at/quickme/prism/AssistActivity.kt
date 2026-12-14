@@ -241,6 +241,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
@@ -970,7 +971,7 @@ private fun Assist(
 
     // Gemini listens as soon as it opens: its mic pulses until speech begins.
     // Not over a kept draft (the owner was typing; what is heard would go
-    // out on its own, the draft staying), and
+    // out on its own, the draft staying) unless "Prism" asked for it, and
     // only with the microphone already allowed (no prompt on every open).
     // Opened by a hold on Pixel Buds (which chimed for the mic themselves):
     // if nothing is said, the overlay goes, as Gemini does on headphones.
@@ -979,7 +980,7 @@ private fun Assist(
     // After "Prism" the dictation starts where the word ended, so what was
     // said while the overlay opened is heard too (wake/WakeWordService.kt).
     LaunchedEffect(Unit) {
-        if (callLine == null && text.isEmpty() && voice.permitted()) {
+        if (callLine == null && (text.isEmpty() || fromWake) && voice.permitted()) {
             startListening(if (fromBuds) ::close else null, chimed = fromBuds, from = wakeFrom.takeIf { fromWake })
         }
     }
@@ -989,6 +990,8 @@ private fun Assist(
     // while it listens already, nor on a call (it would hear the call).
     LaunchedEffect(Unit) {
         relistens.collect { r ->
+            // Still writing down what was said: again once that went.
+            if (voice.state == VoiceInput.State.Thinking) snapshotFlow { voice.active }.first { !it }
             if (leaving || voice.active || !voice.permitted()) return@collect
             AudioContext.now(context).voiceOff()?.let {
                 sendError = it
