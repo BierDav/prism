@@ -220,6 +220,11 @@ object CircleSelect {
      */
     fun grip(b: Box, x: Float, y: Float, spec: Spec): Grip? {
         val r = spec.grabRadius
+        val inCenter = abs(x - b.centerX) <= b.width * spec.centerFraction &&
+            abs(y - b.centerY) <= b.height * spec.centerFraction
+        // A box so small that its corner zones overlap would have no middle
+        // left to move it by: there the middle wins.
+        if (inCenter && (b.width < 2f * r || b.height < 2f * r)) return Grip.Center
         val corners = arrayOf(
             Grip.TopLeft to (b.left to b.top),
             Grip.TopRight to (b.right to b.top),
@@ -241,11 +246,7 @@ object CircleSelect {
         }
         if (bestCorner != null) return bestCorner
 
-        if (abs(x - b.centerX) <= b.width * spec.centerFraction &&
-            abs(y - b.centerY) <= b.height * spec.centerFraction
-        ) {
-            return Grip.Center
-        }
+        if (inCenter) return Grip.Center
 
         if (x in (b.left - r)..(b.right + r) && y in (b.top - r)..(b.bottom + r)) {
             val edges = arrayOf(
@@ -312,10 +313,9 @@ object CircleSelect {
         when (grip) {
             Grip.TopLeft, Grip.BottomLeft, Grip.Left -> {
                 val target = x - ox
-                if (x > r && r + minW <= maxX) {
+                if (target > r && r + minW <= maxX) {
                     l = r
-                    r = x.coerceIn(l + minW, maxX)
-                    ox = 0f
+                    r = target.coerceIn(l + minW, maxX)
                     grip = flipX(grip)
                 } else {
                     l = target.coerceIn(mX, r - minW)
@@ -323,10 +323,9 @@ object CircleSelect {
             }
             Grip.TopRight, Grip.BottomRight, Grip.Right -> {
                 val target = x - ox
-                if (x < l && l - minW >= mX) {
+                if (target < l && l - minW >= mX) {
                     r = l
-                    l = x.coerceIn(mX, r - minW)
-                    ox = 0f
+                    l = target.coerceIn(mX, r - minW)
                     grip = flipX(grip)
                 } else {
                     r = target.coerceIn(l + minW, maxX)
@@ -339,10 +338,9 @@ object CircleSelect {
         when (grip) {
             Grip.TopLeft, Grip.TopRight, Grip.Top -> {
                 val target = y - oy
-                if (y > bo && bo + minH <= maxY) {
+                if (target > bo && bo + minH <= maxY) {
                     t = bo
-                    bo = y.coerceIn(t + minH, maxY)
-                    oy = 0f
+                    bo = target.coerceIn(t + minH, maxY)
                     grip = flipY(grip)
                 } else {
                     t = target.coerceIn(mY, bo - minH)
@@ -350,10 +348,9 @@ object CircleSelect {
             }
             Grip.BottomLeft, Grip.BottomRight, Grip.Bottom -> {
                 val target = y - oy
-                if (y < t && t - minH >= mY) {
+                if (target < t && t - minH >= mY) {
                     bo = t
-                    t = y.coerceIn(mY, bo - minH)
-                    oy = 0f
+                    t = target.coerceIn(mY, bo - minH)
                     grip = flipY(grip)
                 } else {
                     bo = target.coerceIn(t + minH, maxY)

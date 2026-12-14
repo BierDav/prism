@@ -600,6 +600,8 @@ private fun Assist(
     LaunchedEffect(menuOpen) { if (!menuOpen) cameraOpen = false }
     // Frozen screen for Circle to Attach (CircleToAttach.kt); non-null while circling.
     var circleFrame by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    // A capture for it under way: one at a time.
+    var circleCapturing by remember { mutableStateOf(false) }
 
     /**
      * Into or out of the full-screen chat. Each layout has its own card, so
@@ -673,14 +675,25 @@ private fun Assist(
         files = { pick { filePicker.launch(arrayOf("*/*")) } },
         circle = {
             menuOpen = false
-            if (attached.size >= AttachmentRules.MAX_ATTACHMENTS) {
+            if (circleCapturing || circleFrame != null) {
+                // Already on its way.
+            } else if (attached.size >= AttachmentRules.MAX_ATTACHMENTS) {
                 sendError = AttachmentRules.tooMany()
+            } else if (!ScreenPrivacy.allowed(context)) {
+                // Locked, a policy ban, a secure window or an excluded app.
+                view.performHapticFeedback(HapticFeedbackConstants.REJECT)
+                sendError = "The screen can't be captured here."
             } else {
                 keyboard?.hide()
                 voice.cancel()
                 sendError = null
+                circleCapturing = true
                 scope.launch {
-                    val frame = capture.frame()
+                    val frame = try {
+                        capture.frame()
+                    } finally {
+                        circleCapturing = false
+                    }
                     if (frame != null) {
                         circleFrame = frame
                     } else {
@@ -1960,7 +1973,8 @@ private fun Composer(
         label = "send",
     )
     val sendShown = maxOf(sendWanted, keyboard)
-    val imeVisible = WindowInsets.isImeVisible || imeNow > 0
+    // Only the keyboard this field raised; an app's under the overlay doesn't count.
+    val imeVisible = (focused || ours[0]) && imeNow > 0
     val micWanted = at.quickme.prism.core.ComposerControls.showVoice(
         hasMic = onMic != null,
         sending = sending,
