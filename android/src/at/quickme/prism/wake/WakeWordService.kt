@@ -144,11 +144,14 @@ class WakeWordService : Service() {
         val pcm = ShortArray(CHUNK)
         val samples = FloatArray(CHUNK)
         val shared = WakeWord.audio
-        // Whether the stream hears the mic now, and where (in the shared
-        // recording) it was last reset: its timestamps count from there,
-        // unless it reset itself since (WakeSpeech.wordEnd).
+        // Whether the stream hears the mic now; how many samples it was fed
+        // and where they are in the shared recording; how many decodes it
+        // made. Where the word ended comes from them (WakeSpeech.wordEndAt).
         var spotting = false
-        var resetAt = 0L
+        var fed = 0L
+        val runs = at.quickme.prism.core.FedRuns()
+        var decodes = 0L
+        var live = true
         var lastSound = SystemClock.elapsedRealtime()
         var lastCheck = 0L
         try {
@@ -169,6 +172,7 @@ class WakeWordService : Service() {
                 if (shared.held || (Speaker.speaking && PrismAssistantSession.current == null)) {
                     if (recording) {
                         shared.setLive(false)
+                        live = false
                         record.stop()
                         recording = false
                         WakeWord.setLevel(0f)
@@ -186,6 +190,7 @@ class WakeWordService : Service() {
                     spotting = false
                     lastSound = SystemClock.elapsedRealtime()
                     shared.setLive(true)
+                    live = true
                 }
                 val n = record.read(pcm, 0, pcm.size)
                 if (n < 0) {
@@ -207,18 +212,27 @@ class WakeWordService : Service() {
                 val chunkEnd = chunkStart + n
                 val now = SystemClock.elapsedRealtime()
                 if (!zeros) lastSound = now
+                // Sound again after Android's silence: shared at once, before the spotter may hear "Prism" in it.
+                if (!zeros && !live) {
+                    shared.setLive(true)
+                    live = true
+                }
                 if (now - lastCheck > 1000) {
                     lastCheck = now
                     val silenced = record.activeRecordingConfiguration?.isClientSilenced == true || now - lastSound > SILENT_MS
                     WakeWord.setSilenced(silenced)
                     // Silence is no audio to share: the dictation opens the mic itself.
                     shared.setLive(!silenced)
+                    live = !silenced
                     // The owner moved a slider: a stream with the new keywords.
                     val wanted = WakeWord.tuning.value
                     if (wanted.threshold != tuning.threshold || wanted.boost != tuning.boost) {
                         tuning = wanted
                         stream.release()
                         stream = spotter.createStream(WakeWord.keywords(tuning))
+                        fed = 0L
+                        runs.clear()
+                        decodes = 0L
                         spotting = false
                     }
                 }
@@ -231,17 +245,18 @@ class WakeWordService : Service() {
                 if (!spotting) {
                     // Afresh: what it heard before the pause is no part of what comes.
                     spotter.reset(stream)
-                    resetAt = chunkStart
+                    runs.begin(fed, chunkStart)
                     spotting = true
                 }
                 stream.acceptWaveform(if (n == CHUNK) samples else samples.copyOf(n), SAMPLE_RATE)
+                fed += n
                 while (spotter.isReady(stream)) {
                     spotter.decode(stream)
+                    decodes++
                     val result = spotter.getResult(stream)
                     if (result.keyword.isNotBlank()) {
-                        val end = WakeSpeech.wordEnd(result.timestamps, resetAt, chunkEnd)
+                        val end = WakeSpeech.wordEndAt(result.timestamps, decodes - 1, runs, chunkEnd)
                         spotter.reset(stream)
-                        resetAt = chunkEnd
                         main.post { onDetected(end) }
                     }
                 }
