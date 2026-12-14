@@ -8,6 +8,8 @@ package at.quickme.prism.ui
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.unit.dp
@@ -61,6 +63,36 @@ internal object GeminiIcons {
         "Close",
         "M680.46,721.5L480,521.04L279.54,721.5q-8.85,8.85-20.52,8.85T238.5,721.5t-8.85-20.52t8.85-20.52L438.96,480L238.5,279.54q-8.85-8.85-8.85-20.52t8.85-20.52t20.52-8.85t20.52,8.85L480,438.96L680.46,238.5q8.85-8.85 20.52-8.85t20.52,8.85t8.85,20.52t-8.85,20.52L521.04,480L721.5,680.46q8.85,8.85 8.85,20.52T721.5,721.5t-20.52,8.85t-20.52-8.85Z",
     )
+
+    /** Circle to attach (drawing-detect loop + sparkle, matching gs_drawing_detect_vd_20 and + menu weight). */
+    val Circle: ImageVector =
+        ImageVector.Builder("Circle", 28.dp, 28.dp, 960f, 960f)
+            .addPath(
+                // 300-degree rounded circle arc centered at (480, 480) r=305, leaving an opening at top-right for the sparkle.
+                addPathNodes("M775,400A305,305 0 1,1 560,185"),
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 54f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            )
+            .addPath(
+                // 4-point Gemini sparkle centered at (716, 244).
+                addPathNodes("M716,120Q728,224 840,244Q728,264 716,368Q704,264 592,244Q704,224 716,120Z"),
+                fill = SolidColor(Color.White),
+            )
+            .build()
+
+    /** Confirm checkmark for the Circle to Attach action pill. */
+    val Check: ImageVector =
+        ImageVector.Builder("Check", 28.dp, 28.dp, 960f, 960f)
+            .addPath(
+                addPathNodes("M220,495L395,670L745,320"),
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 64f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            )
+            .build()
 
     /** The inline camera's flip (assistant_robin_inline_camera_flip: two arrows round, 24 dp on a 56 grid). */
     val FlipCamera: ImageVector =
