@@ -90,7 +90,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -301,7 +300,8 @@ internal fun CircleToAttachOverlay(
         }
     }
 
-    BackHandler(enabled = !exiting) {
+    // Back stays ours until the overlay is gone (a second Back mid-exit is a no-op).
+    BackHandler {
         triggerExit(onDismiss)
     }
 
@@ -312,7 +312,11 @@ internal fun CircleToAttachOverlay(
     Box(
         modifier
             .fillMaxSize()
-            .onSizeChanged { screenSize = it }
+            .onSizeChanged {
+                // Rotated or resized: the frozen frame no longer fits the screen.
+                if (screenSize != IntSize.Zero && it != screenSize) triggerExit(onDismiss)
+                screenSize = it
+            }
             .graphicsLayer { alpha = exitAlpha.value }
             .semantics { contentDescription = "Circle to attach" },
     ) {
@@ -353,7 +357,7 @@ internal fun CircleToAttachOverlay(
                                 while (true) {
                                     val event = awaitPointerEvent()
                                     val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                    if (!change.pressed || event.type == PointerEventType.Release) {
+                                    if (!change.pressed) {
                                         change.consume()
                                         break
                                     }
@@ -414,7 +418,9 @@ internal fun CircleToAttachOverlay(
                                             haptics?.onStrokeStart()
                                         }
                                     }
-                                    if (!change.pressed || event.type == PointerEventType.Release) {
+                                    if (!change.pressed) {
+                                        // Compose cancels a gesture with a consumed up.
+                                        cancelled = change.isConsumed
                                         change.consume()
                                         break
                                     }

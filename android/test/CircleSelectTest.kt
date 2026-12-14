@@ -80,6 +80,9 @@ internal fun circleSelectChecks() {
     // Small box: corner priority beats center and edge
     val small = Box(400f, 400f, 500f, 500f)
     check(CircleSelect.grip(small, 410f, 410f, spec) == Grip.TopLeft, "corner takes priority over center/edge on small box")
+    // The smallest stroke box (160 px at 3x) has overlapping corner zones: its middle still moves it.
+    val tiny = Box(430f, 420f, 590f, 580f)
+    check(CircleSelect.grip(tiny, 510f, 500f, spec) == Grip.Center, "middle of a 160 px box moves it despite overlapping corners")
 
     // --- Grab offset preservation, min 12 dp resize, and clamp-then-flip ---
     val s0 = CircleSelect.beginDrag(b, Grip.BottomRight, 820f, 1015f) // offset (+20, +15)
@@ -102,6 +105,15 @@ internal fun circleSelectChecks() {
     val leftStart = CircleSelect.beginDrag(b, Grip.Left, 200f, 700f)
     val leftFlipped = CircleSelect.dragStep(leftStart, 880f, 700f, spec, W, H)
     check(leftFlipped.grip == Grip.Right && leftFlipped.box == Box(800f, 400f, 880f, 1000f), "dragging Left edge past Right flips to Right")
+
+    // A flip waits for the grabbed edge itself (finger minus grab offset) to cross.
+    val offStart = CircleSelect.beginDrag(b, Grip.Left, 220f, 700f) // offset +20
+    val offNear = CircleSelect.dragStep(offStart, 810f, 700f, spec, W, H)
+    check(offNear.grip == Grip.Left && offNear.box == Box(764f, 400f, 800f, 1000f), "finger past the right edge but grabbed edge not: clamp, no flip")
+    val offFlip = CircleSelect.dragStep(offNear, 900f, 700f, spec, W, H)
+    check(offFlip.grip == Grip.Right && offFlip.box == Box(800f, 400f, 880f, 1000f), "grabbed edge past the right edge: flips, keeping the offset")
+    val offOn = CircleSelect.dragStep(offFlip, 950f, 700f, spec, W, H)
+    check(offOn.box == Box(800f, 400f, 930f, 1000f), "after the flip the edge keeps its grab offset")
 
     // Center move stays inside 4 dp margin
     val moveStart = CircleSelect.beginDrag(b, Grip.Center, 500f, 700f)

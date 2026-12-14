@@ -304,6 +304,15 @@ internal class CircleEffectsRenderer(private val density: Float) {
         exitAlpha: Float,
     ) {
         val a = exitAlpha.coerceIn(0f, 1f)
+        val hasCutout = cutout != null && scrimProgress > 0f && cutout.width > 0f && cutout.height > 0f
+        // Everything stays clear of the selection, the header scrim too.
+        canvas.save()
+        if (hasCutout) {
+            fallbackPath.reset()
+            tmpRect.set(cutout.left, cutout.top, cutout.right, cutout.bottom)
+            fallbackPath.addRoundRect(tmpRect, cutout.cutoutRadius, cutout.cutoutRadius, Path.Direction.CW)
+            canvas.clipOutPath(fallbackPath)
+        }
         // Top header scrim: 0.30 alpha over 64 dp, smooth fade over next 60 dp.
         val h1 = 64f * density
         val h2 = h1 + 60f * density
@@ -336,15 +345,11 @@ internal class CircleEffectsRenderer(private val density: Float) {
             fallbackGlowPaint.shader = null
         }
 
-        if (cutout == null || scrimProgress <= 0f || cutout.width <= 0f || cutout.height <= 0f) return
+        if (!hasCutout) {
+            canvas.restore()
+            return
+        }
         val sp = scrimProgress.coerceIn(0f, 1f) * a
-
-        // Punch out exact rounded-rect cutout so selected content stays 100% untouched.
-        fallbackPath.reset()
-        tmpRect.set(cutout.left, cutout.top, cutout.right, cutout.bottom)
-        fallbackPath.addRoundRect(tmpRect, cutout.cutoutRadius, cutout.cutoutRadius, Path.Direction.CW)
-        canvas.save()
-        canvas.clipOutPath(fallbackPath)
 
         // Selection scrim (#99000000 = 0.60 alpha).
         fallbackScrimPaint.color = ((255f * CIRCLE_SELECTION_SCRIM_ALPHA * sp).toInt() shl 24)
@@ -455,7 +460,7 @@ uniform float in_a3;
 uniform float in_a4;
 uniform float in_circleCenters[18];
 uniform float in_circleRadii[9];
-uniform float in_circleColors[27];
+uniform float3 in_circleColors[9];
 uniform float in_angleThresholds[8];
 uniform float in_angleOffset;
 uniform float in_radialAmount;
@@ -504,16 +509,12 @@ float valueNoise(float2 p) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-float3 circleColor(int i) {
-    return float3(in_circleColors[i * 3], in_circleColors[i * 3 + 1], in_circleColors[i * 3 + 2]);
-}
-
 float3 radialBrandColor(float theta) {
-    float3 col = circleColor(0);
+    float3 col = in_circleColors[0];
     for (int i = 0; i < 8; i++) {
         float edge = in_angleThresholds[i];
         float w = smoothstep(edge - 0.35, edge + 0.35, theta);
-        col = mix(col, circleColor(i + 1), w);
+        col = mix(col, in_circleColors[i + 1], w);
     }
     return col;
 }
@@ -589,11 +590,11 @@ half4 main(float2 coord) {
             float2 c = float2(in_circleCenters[i * 2], in_circleCenters[i * 2 + 1]);
             float r = max(1.0, in_circleRadii[i]);
             float w = smoothstep(r, 0.0, length(coord - c));
-            float3 col = circleColor(i);
+            float3 col = in_circleColors[i];
             sumSq += w * (col * col);
             sumW += w;
         }
-        float3 circlesRgb = (sumW > 0.0001) ? sqrt(sumSq / sumW) : circleColor(6);
+        float3 circlesRgb = (sumW > 0.0001) ? sqrt(sumSq / sumW) : in_circleColors[6];
         float2 rel = coord - in_size * 0.5;
         float theta = mod(atan(rel.y, rel.x) + TWO_PI + in_angleOffset, TWO_PI);
         float3 radialRgb = radialBrandColor(theta);

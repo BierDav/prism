@@ -12,6 +12,7 @@ import android.graphics.RectF
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -27,7 +28,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import at.quickme.prism.AssistComposer
 import at.quickme.prism.AttachActions
@@ -186,37 +186,39 @@ private fun CircleToAttachIdlePreview() = Themed {
 @ScreenPreviews
 @Composable
 private fun CircleToAttachDrawingPreview() = Themed {
-    val density = LocalDensity.current.density
-    val stroke = remember(density) {
-        val cx = 206f * density
-        val cy = 260f * density
-        val rx = 148f * density
-        val ry = 104f * density
-        List(44) { i ->
-            val angle = (-0.25 + (i / 43.0) * 1.65) * PI
-            Offset(cx + (cos(angle) * rx).toFloat(), cy + (sin(angle) * ry).toFloat())
+    // In the sample screen's 412 × 915 units, stretched to the screen as the overlay does.
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val sx = constraints.maxWidth / 412f
+        val sy = constraints.maxHeight / 915f
+        val stroke = remember(sx, sy) {
+            List(44) { i ->
+                val angle = (-0.25 + (i / 43.0) * 1.65) * PI
+                Offset((206f + cos(angle).toFloat() * 148f) * sx, (256f + sin(angle).toFloat() * 104f) * sy)
+            }
         }
+        CircleToAttachOverlay(
+            image = rememberSampleScreen(),
+            animate = false,
+            previewStroke = stroke,
+            previewAgeMs = 1200f,
+        )
     }
-    CircleToAttachOverlay(
-        image = rememberSampleScreen(),
-        animate = false,
-        previewStroke = stroke,
-        previewAgeMs = 1200f,
-    )
 }
 
 /** Circle to Attach: settled selection box with 0.60 scrim, 12 dp cutout, 4 white corner brackets, and Attach pill. */
 @ScreenPreviews
 @Composable
 private fun CircleToAttachSelectedPreview() = Themed {
-    val density = LocalDensity.current.density
-    val box = remember(density) {
-        CircleSelect.Box(36f * density, 152f * density, 376f * density, 360f * density)
+    // The hero photo, in the sample screen's 412 × 915 units stretched to the screen.
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val sx = constraints.maxWidth / 412f
+        val sy = constraints.maxHeight / 915f
+        val box = remember(sx, sy) { CircleSelect.Box(36f * sx, 152f * sy, 376f * sx, 360f * sy) }
+        CircleToAttachOverlay(
+            image = rememberSampleScreen(),
+            animate = false,
+            initialBox = box,
+            previewAgeMs = 1400f,
+        )
     }
-    CircleToAttachOverlay(
-        image = rememberSampleScreen(),
-        animate = false,
-        initialBox = box,
-        previewAgeMs = 1400f,
-    )
 }

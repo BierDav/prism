@@ -1,6 +1,6 @@
 // The assistant composer's trailing controls (AssistActivity.kt) on a plain JVM:
 // when the voice button shows, and whether the send/stop slot is stop (plain),
-// progress, or send/steer (with the circular highlight).
+// progress, or send/steer (with the circular highlight; stop has none).
 
 package at.quickme.prism.core
 
@@ -17,7 +17,4 @@ object ComposerControls {
         sending && !canStop -> Action.Progress
         else -> Action.Send
     }
-
-    /** Send and steer carry the circular background highlight; stop does not. */
-    fun highlighted(action: Action): Boolean = action == Action.Send
 }

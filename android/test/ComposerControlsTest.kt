@@ -24,22 +24,18 @@ internal fun composerControlsChecks() {
     check(!ComposerControls.showVoice(hasMic = true, sending = true, canStop = false, text = "", imeVisible = false), "sending without stop hides voice")
     check(!ComposerControls.showVoice(hasMic = false, sending = false, canStop = false, text = "", imeVisible = false), "no mic callback: no voice")
 
-    // --- Stop vs steer/send slot and circular highlight ---
+    // --- Stop vs steer/send slot ---
     val stop = ComposerControls.action(sending = true, canStop = true, canSend = false)
     check(stop == Action.Stop, "running with nothing to send: stop")
-    check(!ComposerControls.highlighted(stop), "stop has no circular highlight")
 
     val steer = ComposerControls.action(sending = true, canStop = true, canSend = true)
     check(steer == Action.Send, "running with text to send: steer")
-    check(ComposerControls.highlighted(steer), "steer keeps the circular highlight")
 
     val send = ComposerControls.action(sending = false, canStop = false, canSend = true)
     check(send == Action.Send, "idle with text: send")
-    check(ComposerControls.highlighted(send), "send keeps the circular highlight")
 
     val progress = ComposerControls.action(sending = true, canStop = false, canSend = false)
     check(progress == Action.Progress, "sending without stop: progress")
-    check(!ComposerControls.highlighted(progress), "progress has no circular highlight")
 
     println(if (failed == 0) "all composer controls checks passed" else "$failed composer controls check(s) failed")
     kotlin.check(failed == 0) { "ComposerControls: $failed failed" }
