@@ -58,6 +58,9 @@ internal class ClaudeVoice(
     /** 16 kHz mono 16-bit PCM as it is said; [read] returns -1 once there is no more. */
     interface Audio : java.io.Closeable {
         fun read(buf: ByteArray, off: Int, len: Int): Int
+
+        /** The room's noise in dBFS, when known from before the audio starts (ClaudeSpeech.Endpointer). */
+        val floor: Double get() = Double.NaN
     }
 
     /** The phone's mic, opened here: the wake word's recording pauses meanwhile ([hold]). */
@@ -73,8 +76,8 @@ internal class ClaudeVoice(
         }
     }
 
-    /** The phone's mic as the wake word's service records it. */
-    private class Shared(private val tap: MicShare.Tap) : Audio {
+    /** The phone's mic as the wake word's service records it, and its noise just before. */
+    private class Shared(private val tap: MicShare.Tap, override val floor: Double) : Audio {
         // The service writes every 100 ms: three seconds without audio, it stalled, and the audio ends.
         override fun read(buf: ByteArray, off: Int, len: Int): Int = tap.read(buf, off, len, waitMs = 3000).let { if (it == 0) -1 else it }
         override fun close() = tap.close()
@@ -153,9 +156,14 @@ internal class ClaudeVoice(
             post { events.failed("Prism may not use the microphone.") }
             return null
         }
-        WakeWord.audio.tap(from)?.let { tap ->
-            if (from != null) Log.i(TAG, "dictation from the wake word's recording, ${(tap.position.let { WakeWord.audio.position - it }) * 1000 / ClaudeSpeech.SAMPLE_RATE}ms back")
-            return Shared(tap)
+        val share = WakeWord.audio
+        share.tap(from)?.let { tap ->
+            val start = tap.position
+            // The room from the seconds before: after "Prism" the audio starts
+            // mid-speech, which the endpointer would otherwise take for the room.
+            val floor = ClaudeSpeech.Endpointer.floorOf(share.copy(start - FLOOR_SAMPLES, start))
+            Log.i(TAG, "dictation from the wake word's recording, ${(share.position - start) * 1000 / ClaudeSpeech.SAMPLE_RATE}ms back, room at ${if (floor.isNaN()) "?" else floor.toInt()} dBFS")
+            return Shared(tap, floor)
         }
         // Not two recordings of one mic: the wake word's pauses until this one closes.
         val hold = WakeWord.audio.hold()
@@ -190,7 +198,8 @@ internal class ClaudeVoice(
             return
         }
         // The names come while the first words are said.
-        val lookup = java.util.concurrent.FutureTask { names(context) }
+        // After "Prism" the word may be at its start: the recognizer knows it, so it comes off (WakeSpeech.withoutWord).
+        val lookup = java.util.concurrent.FutureTask { (if (from != null) listOf("Prism") else emptyList()) + names(context) }
         Thread(lookup, "claude-voice-names").start()
         val keyterms = {
             try {
@@ -201,7 +210,7 @@ internal class ClaudeVoice(
         }
         try {
             post { events.ready() }
-            val endpointer = ClaudeSpeech.Endpointer()
+            val endpointer = ClaudeSpeech.Endpointer(floor = rec.floor)
             // A little audio from before speech was detected, so its first sound isn't cut.
             val lead = ArrayDeque<ByteArray>()
             val utterance = ByteArrayOutputStream()
@@ -401,6 +410,9 @@ internal class ClaudeVoice(
 
     companion object {
         private const val TAG = "PrismVoice"
+
+        /** How much of the shared recording before the dictation's start tells the room's noise: 3 s. */
+        private const val FLOOR_SAMPLES = ClaudeSpeech.SAMPLE_RATE * 3L
 
         /** How often a piece of the utterance being said goes up. */
         private const val PIECE_MS = 300L

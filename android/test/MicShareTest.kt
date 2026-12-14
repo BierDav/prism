@@ -71,6 +71,10 @@ internal fun micShareChecks() {
     past.close(); now.close(); waiting.close(); waiting.close()
     check(!share.tapped, "every reader closed, once each")
     check(past.read(out, 0, 2) == -1, "a closed reader reads nothing")
+    // The share wrote 51 samples in all and keeps the last 16 (35..50).
+    check(shorts(share.copy(40, 43), 6).toList() == listOf<Short>(40, 41, 42), "a stretch of the past as it was")
+    check(shorts(share.copy(0, 37), 4).toList() == listOf<Short>(35, 36), "what is gone of a stretch is left out")
+    check(share.copy(49, 99).size == 4 && share.copy(60, 70).isEmpty() && share.copy(45, 40).isEmpty(), "nothing past the newest, nor backwards")
     val hold = share.hold()
     val other = share.hold()
     check(share.held, "held by another recorder")
@@ -81,13 +85,13 @@ internal fun micShareChecks() {
 
     // --- Where "Prism" ended ---
     val rate = 16_000
-    // The spotter counted from its reset at 160 000 (10 s in); the word's last token began 0.5 s after it, heard at 11 s.
-    check(WakeSpeech.wordEnd(floatArrayOf(0.2f, 0.3f, 0.5f), listOf(160_000L, 0L), 176_000L) == 160_000L + 8_000 + 3_200, "from the reset: the last token's start and its length")
-    // Counted from the stream's creation instead: the reset's base would put it in the future.
-    check(WakeSpeech.wordEnd(floatArrayOf(10.5f), listOf(170_000L, 0L), 176_000L) == 168_000L + 3_200, "from the creation when the reset's makes no sense")
-    check(WakeSpeech.wordEnd(floatArrayOf(), listOf(0L), 176_000L) == 176_000L - 6_400, "no timestamps: a little before the detection")
-    check(WakeSpeech.wordEnd(floatArrayOf(1.0f), listOf(0L), 176_000L) == 176_000L - 6_400, "a word long before the detection: the fallback")
-    check(WakeSpeech.wordEnd(floatArrayOf(Float.NaN), listOf(0L), rate.toLong()) == rate - 6_400L, "a broken timestamp: the fallback")
+    // Reset at 160 000 (10 s in), the word's last token 0.5 s after it, heard 1.2 s after its end.
+    check(WakeSpeech.wordEnd(floatArrayOf(0.2f, 0.3f, 0.5f), 160_000L, 190_400L) == 160_000L + 8_000 + 3_200, "from the reset: the last token's start and its length")
+    // The spotter reset itself after a silence since: the timestamps put the word long before.
+    check(WakeSpeech.wordEnd(floatArrayOf(0.5f), 0L, 176_000L) == 176_000L - 6_400, "the spotter's own reset: the fallback")
+    check(WakeSpeech.wordEnd(floatArrayOf(0.5f), 160_000L, 172_800L) == 172_800L - 6_400, "never later than the fallback")
+    check(WakeSpeech.wordEnd(floatArrayOf(), 0L, 176_000L) == 176_000L - 6_400, "no timestamps: a little before the detection")
+    check(WakeSpeech.wordEnd(floatArrayOf(Float.NaN), 0L, rate.toLong()) == rate - 6_400L, "a broken timestamp: the fallback")
 
     // --- The word off what was said ---
     check(WakeSpeech.withoutWord("Prism, what's on today?") == "What's on today?", "the word and its comma go")

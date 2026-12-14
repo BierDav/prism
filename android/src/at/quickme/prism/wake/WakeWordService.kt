@@ -144,14 +144,11 @@ class WakeWordService : Service() {
         val pcm = ShortArray(CHUNK)
         val samples = FloatArray(CHUNK)
         val shared = WakeWord.audio
-        // Whether the stream hears the mic now; where (in the shared
-        // recording) it was last reset; how many samples it was fed in all,
-        // and before that reset. The spotter's timestamps count either from
-        // the reset or from all it was fed (WakeSpeech.wordEnd tells which).
+        // Whether the stream hears the mic now, and where (in the shared
+        // recording) it was last reset: its timestamps count from there,
+        // unless it reset itself since (WakeSpeech.wordEnd).
         var spotting = false
         var resetAt = 0L
-        var fed = 0L
-        var fedAtReset = 0L
         var lastSound = SystemClock.elapsedRealtime()
         var lastCheck = 0L
         try {
@@ -222,7 +219,6 @@ class WakeWordService : Service() {
                         tuning = wanted
                         stream.release()
                         stream = spotter.createStream(WakeWord.keywords(tuning))
-                        fed = 0L
                         spotting = false
                     }
                 }
@@ -236,19 +232,16 @@ class WakeWordService : Service() {
                     // Afresh: what it heard before the pause is no part of what comes.
                     spotter.reset(stream)
                     resetAt = chunkStart
-                    fedAtReset = fed
                     spotting = true
                 }
                 stream.acceptWaveform(if (n == CHUNK) samples else samples.copyOf(n), SAMPLE_RATE)
-                fed += n
                 while (spotter.isReady(stream)) {
                     spotter.decode(stream)
                     val result = spotter.getResult(stream)
                     if (result.keyword.isNotBlank()) {
-                        val end = WakeSpeech.wordEnd(result.timestamps, listOf(resetAt, resetAt - fedAtReset), chunkEnd)
+                        val end = WakeSpeech.wordEnd(result.timestamps, resetAt, chunkEnd)
                         spotter.reset(stream)
                         resetAt = chunkEnd
-                        fedAtReset = fed
                         main.post { onDetected(end) }
                     }
                 }

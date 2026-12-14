@@ -972,14 +972,15 @@ private fun Assist(
     // Not over a kept draft (the owner was typing; what is heard would go
     // out on its own, the draft staying), and
     // only with the microphone already allowed (no prompt on every open).
-    // Opened hands-free (a hold on Pixel Buds, which chimed for the mic
-    // themselves, or the wake word, after which Prism sounds it): if nothing
-    // is said, the overlay goes, as Gemini does on headphones.
+    // Opened by a hold on Pixel Buds (which chimed for the mic themselves):
+    // if nothing is said, the overlay goes, as Gemini does on headphones.
+    // After "Prism" it stays, only the listening stops: the owner may not
+    // have been heard, and taps the mic or says the word again.
     // After "Prism" the dictation starts where the word ended, so what was
     // said while the overlay opened is heard too (wake/WakeWordService.kt).
     LaunchedEffect(Unit) {
         if (callLine == null && text.isEmpty() && voice.permitted()) {
-            startListening(if (handsFree) ::close else null, chimed = fromBuds, from = wakeFrom.takeIf { fromWake })
+            startListening(if (fromBuds) ::close else null, chimed = fromBuds, from = wakeFrom.takeIf { fromWake })
         }
     }
 

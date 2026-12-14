@@ -3,7 +3,8 @@
 With the wake word on (Phone tab › Wake word), saying "Prism" anywhere opens
 Prism's assistant hands-free, as a touch and hold on Pixel Buds does
 (`docs/pixel-buds.md`): the overlay listens at once, with Prism's mic sound,
-goes again if nothing is said, and reads the answers aloud. The word is
+and reads the answers aloud. If nothing is said it only stops listening and
+stays open (the buds' hold closes it). The word is
 heard on the phone; no audio is kept or leaves it.
 
 | Part | Where |
@@ -77,9 +78,20 @@ that ring instead of opening the mic a second time. After "Prism" the
 dictation starts where the word ended, so "Prism, what's on today?" said
 in one breath reaches Claude whole, though the overlay took a moment to
 open. Where the word ended comes from the spotter's token timestamps
-(`WakeSpeech.wordEnd`); should the start still catch the word, it is taken
-off the request (`WakeSpeech.withoutWord`). With the overlay opened another
-way, the dictation reads the ring from that moment.
+(`WakeSpeech.wordEnd`), which count from its last reset; sherpa-onnx resets
+itself after 1.5 s of silence, which comes before most "Prism"s, so mostly
+the start is 0.4 s before the detection (the spotter decodes about a third
+of a second at a time and hears the word up to half a second after it). It
+is rather early than late: the recognizer is told the word, and should the
+start catch it, it is taken off the request (`WakeSpeech.withoutWord`).
+With the overlay opened another way, the dictation reads the ring from that
+moment.
+
+Starting mid-speech, the dictation can't learn the room's noise from its
+first frame as it otherwise does (`ClaudeSpeech.Endpointer`): taken for the
+room, quiet speech would never stand out of it, and "Prism, weather
+tomorrow" was heard as nothing. The room comes from the ring instead: the
+quietest 100 ms of the 3 s before the start (`Endpointer.floorOf`).
 
 Google's recognizer (no gateway key) records the mic itself: the service
 pauses while it listens, and hears only what comes. So does a dictation
