@@ -30,7 +30,7 @@ const MAX_BODY: usize = 64 << 10;
 /// The settings the server may hand a phone: every key of the app's
 /// res/xml/app_restrictions.xml except how the phone reaches this server and
 /// NetBird's enrollment, which only enrollment over USB sets.
-const SETTING_KEYS: [&str; 19] = [
+const SETTING_KEYS: [&str; 21] = [
     "relay_url",
     "relay_token",
     "t3_url",
@@ -54,6 +54,9 @@ const SETTING_KEYS: [&str; 19] = [
     // The cluster's adb public keys for the shell server's NetBird adb
     // endpoint (android/shizuku/README.md): public, and a rotation is a push.
     "adb_keys",
+    // Click'n'Load into Ferry on 127.0.0.1:9666 (docs/click-n-load.md).
+    "ferry_url",
+    "ferry_token",
 ];
 
 /// A device's settings as the phone reads them (Go's `AndroidSettings`).
@@ -202,6 +205,8 @@ mod tests {
             "assistant_api_key",
             "assistant_model",
             "exa_api_key",
+            "ferry_url",
+            "ferry_token",
         ] {
             let body = PutBody {
                 device: "david-pixel".into(),

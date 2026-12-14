@@ -12,6 +12,7 @@ class AppTest {
     @Test fun a2ui() = a2uiChecks()
     @Test fun outbox() = outboxChecks()
     @Test fun hotspot() = hotspotChecks()
+    @Test fun clickNLoad() = clickNLoadChecks()
     @Test fun attachment() = attachmentChecks()
     @Test fun callLink() = callLinkChecks()
     @Test fun cleanup() = cleanupChecks()

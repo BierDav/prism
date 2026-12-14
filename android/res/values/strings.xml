@@ -54,4 +54,8 @@
     <string name="adb_keys">adb keys</string>
     <string name="adb_keys_about">The adb public keys (adbkey.pub lines) the shell server\'s NetBird adb endpoint on port 15555 lets in; unset, it doesn\'t listen</string>
     <string name="call_mac_about">The host name (and :port) of the Mac whose Prism takes this phone\'s calls (docs/calls.md), with the hotspot key shared with it; unset, calls stay on the phone</string>
+    <string name="ferry_url">Ferry URL</string>
+    <string name="ferry_url_about">Ferry, the owner\'s downloader (e.g. https://ferry.quickme.at): links from a site\'s Click\'n\'Load button on 127.0.0.1:9666 go there (docs/click-n-load.md); unset, the port stays closed</string>
+    <string name="ferry_token">Ferry token</string>
+    <string name="ferry_token_about">Ferry\'s API token, for its Click\'n\'Load route (POST /api/cnl)</string>
 </resources>

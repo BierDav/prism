@@ -2,8 +2,9 @@
 
 Link sites with a Click'n'Load button hand their links to JDownloader on the
 computer the browser runs on, on `http://127.0.0.1:9666`. On the owner's Macs
-Prism answers there instead (`macos/ClickNLoad.swift`) and gives the links to
-Ferry, the owner's downloader (https://ferry.quickme.at,
+(`macos/ClickNLoad.swift`) and phone (`android/src/at/quickme/prism/ClickNLoad.kt`,
+its answers in `core/ClickNLoadHttp.kt`) Prism answers there instead and
+gives the links to Ferry, the owner's downloader (https://ferry.quickme.at,
 david-cluster-1/ferry, README "Click'n'Load"), which adds them as a package
 right away.
 
@@ -44,7 +45,40 @@ else in Movies.
   that none of the links is online, the token is wrong, or Ferry is
   unreachable.
 
-A click opens Ferry.
+A click opens Ferry. On the phone the notifications are in their own
+channel, "Ferry".
+
+## On the phone
+
+Prism for Android answers the same requests the same way, in a browser on
+the phone (Chrome, also with its local network access check). It listens
+as long as Prism's process runs, which PushService keeps alive (NetBird's
+VPN service, or its foreground notification), on the phone only: not on
+the watch or a TV.
+
+It needs two settings (`Settings.kt`), published to the phone like the
+others (`android-publish --settings-only`, or enrollment over USB):
+
+| Setting | Value |
+|---|---|
+| `ferry_url` | Ferry's base URL, `https://ferry.quickme.at` |
+| `ferry_token` | Ferry's `API_TOKEN`, the same value as the Macs' token file |
+
+Without both, port 9666 stays closed; when they come or go, the listener
+follows at once. Ferry's route admits only the owner's NetBird devices, so
+the phone's requests have to reach Ferry through NetBird, as the Macs' do.
+
+The phone doesn't solve Ferry's captchas: that stays on the Macs.
+
+Its log is in logcat, tag `PrismClickNLoad` (`adb logcat -s
+PrismClickNLoad`). To try it from a computer, forward a free port to the
+phone's 9666 (not 9666 itself, which the Mac's Prism may hold):
+
+```sh
+adb forward tcp:19666 tcp:9666
+curl http://127.0.0.1:19666/jdcheck.js
+curl -X POST http://127.0.0.1:19666/flash/add --data-urlencode 'urls=https://…'
+```
 
 ## Captchas for Ferry's accounts
 
