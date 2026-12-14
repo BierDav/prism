@@ -583,7 +583,9 @@ internal fun CircleToAttachOverlay(
                 Surface(
                     onClick = {
                         haptics?.onActionTap(view)
-                        triggerExit { onConfirmBox(settledBox, screenSize) }
+                        // The box with the size it was drawn on, whatever happens during the fade.
+                        val size = screenSize
+                        triggerExit { onConfirmBox(settledBox, size) }
                     },
                     shape = CircleShape,
                     color = Color.White,

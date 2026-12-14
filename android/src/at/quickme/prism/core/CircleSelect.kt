@@ -224,7 +224,7 @@ object CircleSelect {
             abs(y - b.centerY) <= b.height * spec.centerFraction
         // A box so small that its corner zones overlap would have no middle
         // left to move it by: there the middle wins.
-        if (inCenter && (b.width < 2f * r || b.height < 2f * r)) return Grip.Center
+        if (inCenter && (b.width <= 2f * r || b.height <= 2f * r)) return Grip.Center
         val corners = arrayOf(
             Grip.TopLeft to (b.left to b.top),
             Grip.TopRight to (b.right to b.top),
