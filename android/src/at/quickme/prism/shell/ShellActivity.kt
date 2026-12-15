@@ -1,8 +1,7 @@
-// Shell access: whether the shell server runs, whether adbd listens on TCP
-// 5555 (which it shouldn't: the cluster uses the server's NetBird adb
-// endpoint on 15555, shell/adb/), pairing the cluster's adb key (Pairing.kt), which apps may use the
-// server through Shizuku's API (and taking that back), what the owner must
-// keep set for the cluster to start it, and a test. Opened with
+// Shell access: whether the shell server runs, pairing the dev hosts' adb key
+// (Pairing.kt), which apps may use the server through Shizuku's API (and
+// taking that back), what the owner must keep set for the dev hosts' prism
+// host to start it, and a test. Opened with
 // Shell.openSetup(), from the Phone tab; with Pairing.EXTRA_PAIR (the pairing
 // notification's "Try again") it starts pairing at once.
 
@@ -111,21 +110,18 @@ class ShellActivity : ComponentActivity() {
     }
 }
 
-/** adb as the screen shows it: Wireless debugging, and adbd on TCP 5555; null where unknown. */
-internal data class AdbState(val wireless: Boolean?, val tcp5555: Boolean?)
-
 private val STEPS = listOf(
     "Settings › System › Developer options › Wireless debugging: on. Android turns it off when you leave the Wi-Fi " +
         "network; Prism turns it back on on networks you allowed with \"Always allow on this network\". On a new " +
         "network, turn it on once and allow the network.",
     "Wi-Fi and NetBird connected.",
-    "After a reboot, unlock the phone once on an allowed Wi-Fi; the server is back within a minute or two, and the " +
-        "cluster connects to the server's adb endpoint on NetBird port 15555 (TLS, the cluster's key only). Prism keeps " +
-        "asking the cluster until it runs.",
-    "Only once (and after a reset): \"Pair with the cluster\" above. In Wireless debugging, tap \"Pair device with " +
+    "After a reboot, unlock the phone once on an allowed Wi-Fi; a dev host starts the server within a minute or two. " +
+        "Off Wi-Fi the dev hosts reach adb through the server's endpoint on NetBird port 15555 (TLS, their keys only). " +
+        "Prism keeps asking them until it runs.",
+    "Only once (and after a reset): \"Pair with the dev hosts\" above. In Wireless debugging, tap \"Pair device with " +
         "pairing code\" and type the code into Prism's notification, without leaving the dialog.",
-    "Agents use the cluster's adb server (phone-adb), so the cluster's key is the only one to allow. If the phone " +
-        "asks to allow another computer, deny it.",
+    "Agents use their dev host's own adb (adb -s david-pixel), so the dev hosts' key is the only one to allow. If the " +
+        "phone asks to allow another computer, deny it.",
 )
 
 @Composable
@@ -134,7 +130,6 @@ private fun ShellScreen(onBack: () -> Unit) {
     val changes = rememberChanges(Shell::listen to Shell::unlisten)
     val sample = remember { Sample.on(context) }
     var reload by remember { mutableIntStateOf(0) }
-    var adb by remember { mutableStateOf(AdbState(null, null)) }
     var apps by remember { mutableStateOf<List<ShellApps.App>>(emptyList()) }
     val running = remember(changes) { sample || Shell.available() }
     val status = remember(changes) { if (sample) Sample.SHELL_STATUS else Shell.statusText() }
@@ -145,24 +140,14 @@ private fun ShellScreen(onBack: () -> Unit) {
     }
     LaunchedEffect(changes, reload) {
         if (sample) {
-            adb = AdbState(true, true)
             apps = Sample.shellApps()
             return@LaunchedEffect
         }
-        withContext(Dispatchers.IO) {
-            val wireless = try {
-                Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) != 0
-            } catch (e: RuntimeException) {
-                null
-            }
-            val tcp = Signal.adbTcp() != null
-            adb = AdbState(wireless, if (tcp || Shell.available()) tcp else null)
-            apps = ShellApps.list(context)
-        }
+        withContext(Dispatchers.IO) { apps = ShellApps.list(context) }
     }
     val scope = rememberCoroutineScope()
     ShellContent(
-        running, status, adb, apps, onBack,
+        running, status, apps, onBack,
         pairing = pairing,
         onAsk = { Shell.askCluster() },
         onPair = { if (!sample) (context as? android.app.Activity)?.let { Shell.pairCluster(it) } },
@@ -180,7 +165,6 @@ private fun ShellScreen(onBack: () -> Unit) {
 internal fun ShellContent(
     running: Boolean,
     status: String,
-    adb: AdbState,
     apps: List<ShellApps.App>,
     onBack: () -> Unit,
     pairing: Pairing.State = Pairing.State(Pairing.Phase.IDLE),
@@ -235,20 +219,6 @@ internal fun ShellContent(
                 }
             }
             item {
-                Panel(Modifier.dpadStop()) {
-                    val (adbDetail, adbHealth) = when {
-                        adb.tcp5555 == true ->
-                            "adbd also listens on TCP 5555, on every network, until the next reboot" to Health.Bad
-                        adb.wireless == true ->
-                            "Wireless debugging on; the cluster uses the server's endpoint on NetBird port 15555" to Health.Good
-                        adb.wireless == false ->
-                            "Off: turn on Wireless or USB debugging so the cluster can reach adb" to Health.Bad
-                        else -> "Unknown" to Health.Off
-                    }
-                    StatusRow(PrismIcons.Mesh, "adb", adbDetail, adbHealth)
-                }
-            }
-            item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = {
@@ -286,7 +256,7 @@ internal fun ShellContent(
                         ) {
                             Icon(Icons.Rounded.Refresh, null)
                             Spacer(Modifier.size(6.dp))
-                            Text(if (asked) "Asked" else "Ask the cluster now")
+                            Text(if (asked) "Asked" else "Ask the dev hosts now")
                         }
                     }
                 }
@@ -311,7 +281,7 @@ internal fun ShellContent(
                     Text(
                         "Prism runs commands as the adb shell user through its own shell server, derived from Shizuku, " +
                             "and offers it to apps built on Shizuku's API as Shizuku would; each app asks once. Android " +
-                            "ends the server at every reboot; the cluster starts it again over adb, through NetBird, " +
+                            "ends the server at every reboot; a dev host starts it again over adb, through NetBird, " +
                             "when Prism reports it down.",
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -339,27 +309,27 @@ internal fun ShellContent(
     }
 }
 
-/** Pairing the cluster's adb key from here (Pairing.kt): what is happening, and the button. */
+/** Pairing the dev hosts' adb key from here (Pairing.kt): what is happening, and the button. */
 @Composable
 private fun PairPanel(running: Boolean, pairing: Pairing.State, onPair: () -> Unit) {
     val busy = pairing.phase == Pairing.Phase.SENDING || pairing.phase == Pairing.Phase.SENT
     val (detail, health) = when (pairing.phase) {
-        Pairing.Phase.IDLE -> (if (running) "The cluster's adb key is paired; pair again only after a reset or a new key."
-            else "Once per phone, and after a reset: the cluster's adb key needs the phone's pairing code.") to Health.Off
+        Pairing.Phase.IDLE -> (if (running) "The dev hosts' adb key is paired; pair again only after a reset or a new key."
+            else "Once per phone, and after a reset: the dev hosts' adb key needs the phone's pairing code.") to Health.Off
         Pairing.Phase.WAITING -> pairing.text to Health.Busy
         Pairing.Phase.SENDING, Pairing.Phase.SENT -> pairing.text to Health.Busy
         Pairing.Phase.PAIRED -> pairing.text to Health.Good
         Pairing.Phase.FAILED -> pairing.text to Health.Bad
     }
     Panel {
-        StatusRow(PrismIcons.Mesh, "Pair with the cluster", detail, health)
+        StatusRow(PrismIcons.Mesh, "Pair with the dev hosts", detail, health)
         Row(Modifier.padding(start = 60.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             val label = when (pairing.phase) {
                 Pairing.Phase.WAITING -> "Open Wireless debugging"
                 Pairing.Phase.FAILED -> "Try again"
                 Pairing.Phase.SENDING -> "Sending…"
-                Pairing.Phase.SENT -> "Waiting for the cluster"
-                else -> if (running) "Pair again" else "Pair with the cluster"
+                Pairing.Phase.SENT -> "Waiting for the dev hosts"
+                else -> if (running) "Pair again" else "Pair with the dev hosts"
             }
             val content: @Composable () -> Unit = {
                 if (busy) LoadingIndicator(Modifier.size(20.dp)) else Icon(Icons.Rounded.SettingsIcon, null, Modifier.size(18.dp))
