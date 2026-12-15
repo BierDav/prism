@@ -65,6 +65,13 @@ const PAIR_MAX_AGE_SECS: i64 = 120;
 const RETRY_MIN_SECS: u64 = 60;
 const TOPIC: &str = "prism-shell";
 const PRISM_PACKAGE: &str = "at.quickme.prism";
+
+/// What a host tells Prism after `adb pair` succeeded (android/src/.../shell/Pairing.kt):
+/// the pairing screen has no other way to learn it while the server already runs.
+const PAIRED_BROADCAST: &str = "am broadcast -a at.quickme.prism.shell.PAIRED -p at.quickme.prism";
+
+/// How long after pairing a host keeps trying to tell Prism (its screen gives up after 90 s).
+const PAIRED_TELL_SECS: i64 = 90;
 /// This host's own adb server, with `PRISM_HOST_ADB_KEY_FILE`.
 const OWN_SERVER_PORT: u16 = 5038;
 /// The host's shared adb server (adb's default), without.
@@ -535,6 +542,8 @@ pub struct Keeper {
     pub failures: u32,
     /// When a full check last ran a command through each transport.
     pub last_probe: i64,
+    /// When this host paired, until it told Prism so.
+    pub paired_at: Option<i64>,
 }
 
 impl Keeper {
@@ -828,6 +837,27 @@ pub async fn check(adb: &impl AdbOps, device: &Device, keeper: &mut Keeper, prob
     keeper.status.checked = now;
 }
 
+/// Tells Prism's pairing screen that this host paired (`Keeper::paired_at`),
+/// through the transport it keeps: a broadcast as adb's shell user, which
+/// Prism's receiver requires. Gives up once the screen has.
+pub async fn tell_paired(adb: &impl AdbOps, keeper: &mut Keeper, now: i64) {
+    let Some(at) = keeper.paired_at else {
+        return;
+    };
+    if now - at > PAIRED_TELL_SECS {
+        keeper.paired_at = None;
+        return;
+    }
+    let Some(serial) = keeper.status.serial.clone() else {
+        return;
+    };
+    match adb.shell(&serial, PAIRED_BROADCAST, ADB_TIMEOUT).await {
+        Ok(out) if out.contains("Broadcast completed") => keeper.paired_at = None,
+        Ok(out) => eprintln!("prism-worker: adb: telling Prism it paired: {}", out.trim()),
+        Err(err) => eprintln!("prism-worker: adb: telling Prism it paired: {err}"),
+    }
+}
+
 // --- the host's loops ----------------------------------------------------------
 
 struct Shared {
@@ -851,6 +881,8 @@ struct Pending {
     adbd_port: Option<u16>,
     last_signal: Option<String>,
     last_pair: Option<String>,
+    /// When this host paired the device.
+    paired_at: Option<i64>,
 }
 
 impl Shared {
@@ -1025,6 +1057,7 @@ async fn keep_device(adb: Adb, shared: Arc<Shared>, index: usize) {
         }
         keeper.status.last_signal = pending.last_signal.or(keeper.status.last_signal.take());
         keeper.status.last_pair = pending.last_pair.or(keeper.status.last_pair.take());
+        keeper.paired_at = pending.paired_at.or(keeper.paired_at);
         keeper.pairing_port = *shared.pairing[index].lock().expect("pairing lock");
 
         let now = unix_now();
@@ -1036,6 +1069,7 @@ async fn keep_device(adb: Adb, shared: Arc<Shared>, index: usize) {
         if signaled || due || keeper.failures > 0 || !check_local(&adb, &mut keeper, now).await {
             check(&adb, &device, &mut keeper, due && !signaled, now).await;
         }
+        tell_paired(&adb, &mut keeper, unix_now()).await;
         if keeper.status.transport != before {
             eprintln!(
                 "prism-worker: adb: {}: {} ({})",
@@ -1046,7 +1080,10 @@ async fn keep_device(adb: Adb, shared: Arc<Shared>, index: usize) {
         }
         *shared.status[index].lock().expect("status lock") = keeper.status.clone();
         shared.write_status(now);
-        let wait = if keeper.failures == 0 && keeper.status.serial.is_some() {
+        let wait = if keeper.paired_at.is_some() {
+            // Prism's pairing screen is waiting to hear it.
+            Duration::from_secs(5)
+        } else if keeper.failures == 0 && keeper.status.serial.is_some() {
             keeper.wait(&device).min(LOCAL_POLL)
         } else {
             keeper.wait(&device)
@@ -1092,9 +1129,11 @@ async fn handle_signal(
             // pairing port closes for the rest.
             tokio::time::sleep(random_jitter(machine, now)).await;
             let target = format!("{}:{port}", device.address);
+            let mut paired = false;
             let result = match adb.pair(&target, &pair_code).await {
                 Ok(()) => {
                     eprintln!("prism-worker: adb: paired with {} ({target})", device.name);
+                    paired = true;
                     format!("paired at {now}")
                 }
                 Err(err) => {
@@ -1109,6 +1148,9 @@ async fn handle_signal(
             let mut p = shared.pending[index].lock().expect("pending lock");
             p.last_pair = Some(result);
             p.adbd_port = adb_port.or(p.adbd_port);
+            if paired {
+                p.paired_at = Some(unix_now());
+            }
         }
     }
     shared.wake[index].notify_one();
@@ -1482,6 +1524,13 @@ mod tests {
                     }
                 }
                 c if c.starts_with("pm path") => "package:/data/app/x/base.apk\n".into(),
+                PAIRED_BROADCAST => {
+                    self.log
+                        .lock()
+                        .unwrap()
+                        .push(format!("paired broadcast over {serial}"));
+                    "Broadcasting: Intent { act=at.quickme.prism.shell.PAIRED }\nBroadcast completed: result=0\n".into()
+                }
                 "getprop ro.product.cpu.abi" => "arm64-v8a\n".into(),
                 c if c.starts_with("cat /proc/net") => self.proc_net.clone(),
                 c if c.contains("libprism_starter.so") => {
@@ -1723,6 +1772,46 @@ mod tests {
         assert!(!check_local(&fake, &mut k, 4).await);
         // Nothing kept yet: always a full check.
         assert!(!check_local(&fake, &mut Keeper::default(), 5).await);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_paired_tells_prism_through_its_transport() {
+        // The server already runs: no new server attaches, so only the
+        // broadcast tells the pairing screen.
+        let fake = Fake {
+            endpoint: Some("p:15555".into()),
+            server: Mutex::new(true),
+            ..Fake::default()
+        };
+        let mut k = Keeper {
+            paired_at: Some(10),
+            ..Keeper::default()
+        };
+        // No transport yet: it waits.
+        tell_paired(&fake, &mut k, 11).await;
+        assert_eq!(k.paired_at, Some(10));
+        check(&fake, &phone(), &mut k, false, 12).await;
+        tell_paired(&fake, &mut k, 12).await;
+        assert_eq!(k.paired_at, None);
+        assert!(
+            fake.log()
+                .contains(&"paired broadcast over p:15555".to_string())
+        );
+        // After the screen gave up, nothing more is sent.
+        let mut late = Keeper {
+            paired_at: Some(10),
+            ..Keeper::default()
+        };
+        late.status.serial = Some("p:15555".into());
+        tell_paired(&fake, &mut late, 10 + PAIRED_TELL_SECS + 1).await;
+        assert_eq!(late.paired_at, None);
+        assert_eq!(
+            fake.log()
+                .iter()
+                .filter(|l| l.starts_with("paired broadcast"))
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]

@@ -122,9 +122,9 @@ object Shell {
     fun statusText(): String {
         if (available()) return "running as uid 2000 (pid $serverPid, $serverContext) since " + time(serverStarted)
         val what = if (Signal.hasWifi()) {
-            "the cluster starts it over adb"
+            "a dev host starts it over adb"
         } else {
-            "the cluster starts it once the phone is on Wi-Fi"
+            "a dev host starts it once the phone is on Wi-Fi"
         }
         if (changedAt == 0L) return "looking for the shell server…"
         return "not running" + (if (downReason.isEmpty()) "" else " ($downReason)") + " since " + time(changedAt) +
@@ -152,12 +152,12 @@ object Shell {
     @JvmStatic
     fun front() = Signal.front()
 
-    /** The owner asks: while the server is down, tell the cluster now (reason `request`). */
+    /** The owner asks: while the server is down, tell the dev hosts now (reason `request`). */
     @JvmStatic
     fun askCluster() = Signal.request()
 
     /**
-     * "Pair with the cluster" (Pairing.kt): opens Wireless debugging and asks
+     * "Pair with the dev hosts" (Pairing.kt): opens Wireless debugging and asks
      * for the pairing code in a notification. From an Activity.
      */
     @JvmStatic
