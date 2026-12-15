@@ -184,9 +184,10 @@ rings like an alarm, full screen over the lock screen and through Do Not
 Disturb, until dismissed, at most five minutes (`RingActivity.kt`), the
 phone's metrics, NetBird (with an exit node to pick on the Phone tab, for
 all of the phone's traffic) and the shell: a server running as the adb
-shell user, which the cluster starts over adb after each reboot (then
-turning on adb over TCP 5555 for agents, `adb connect
-david-pixel.netbird.cloud:5555`), and which apps built on Shizuku's API use
+shell user, which the dev hosts' `prism host` starts over wireless debugging
+after each reboot, and whose own adb endpoint on NetBird keeps agents'
+`adb -s david-pixel` working on cellular (never adb over TCP 5555), and
+which apps built on Shizuku's API use
 in place of Shizuku once the owner allowed them (Phone tab › Shell;
 `android/shizuku/README.md`). Set as the phone's digital assistant
 app, a long press on the power button (also on the lock screen) brings up

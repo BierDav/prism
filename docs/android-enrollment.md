@@ -87,8 +87,8 @@ Steps:
 7. Open Prism. Its replica opens and syncs (the Phone tab shows "replica
    open"), and the main screen shows "Owner: Prism is the Device Owner". "Check for updates" says "up to date".
 8. Shell access (`android/shizuku/README.md`), once; a reset phone no longer
-   trusts the cluster's adb key, and until it is paired again
-   `phone-adb status` says the phone does not accept the cluster's key:
+   trusts the hosts' adb key, and until it is paired again
+   `phone-adb status` says the phone has no transport:
    - Developer options › Wireless debugging: on, on the home Wi-Fi, and tick
      "Always allow on this network" (Prism turns it back on after every
      boot only on networks allowed this way).
@@ -96,23 +96,27 @@ Steps:
      at Wireless debugging: tap it, then "Pair device with pairing code",
      and type the six-digit code into Prism's notification ("Enter code",
      from the heads-up or the shade) while the dialog stays open. Prism
-     sends the code and the pairing port to the cluster, which pairs its
-     key (`android/shizuku/README.md`, "Pair"). No computer is needed; the
-     cluster's `pair` command (selfhosted-platform's shizuku-bootstrap
-     README) remains the fallback.
-   - Within a minute the cluster starts the shell server and turns on adb
-     over TCP 5555, and "Pair with the cluster" says "Paired". Phone tab › Shell › "Shell access" says "running as uid
-     2000" and "adb over TCP 5555: On"; "Test: run id" shows
-     `uid=2000(shell)`.
-   - That is the only key to approve: agents use the cluster's adb server
-     through `phone-adb` (fleet, on david-mb, david-server and david-tp:
-     `phone-adb shell`, `phone-adb logcat`, `phone-adb install x.apk`,
-     `phone-adb status`). Per-host `adb connect
+     sends the code and the pairing port to the dev hosts, and one of them
+     pairs the shared key (`android/shizuku/README.md`, "Pair"). No computer
+     is needed; `phone-adb pair <NetBird IP>:<pairing port>` on a dev host
+     remains the fallback.
+   - Within a minute a host starts the shell server and connects to the
+     phone over wireless debugging and on NetBird port 15555 (the shell
+     server's own endpoint, the way in on cellular), and "Pair with the
+     cluster" says "Paired". Phone tab › Shell › "Shell access" says
+     "running as uid 2000"; "Test: run id" shows `uid=2000(shell)`. Nothing
+     turns on adb over TCP 5555: if the screen says adbd listens on 5555,
+     reboot the phone.
+   - That is the only key to approve: agents use fleet's `adb -s
+     david-pixel` or `phone-adb` (`phone-adb shell`, `phone-adb logcat`,
+     `phone-adb install x.apk`, `phone-adb status`), through `prism host`'s
+     adb server on their host. Per-host `adb connect
      david-pixel.netbird.cloud:5555` is no longer the way; if the phone asks
      to allow another computer's key, deny it.
    After every reboot the owner only unlocks the phone once on an allowed
-   Wi-Fi with NetBird up; the cluster does the rest (TCP 5555 again
-   included). Prism keeps adb authorizations from expiring.
+   Wi-Fi with NetBird up; the hosts do the rest. A phone that reboots on
+   cellular has no adb until then. Prism keeps adb authorizations from
+   expiring.
 9. Add the accounts back. USB debugging can be turned off (Wireless
    debugging stays on).
 
