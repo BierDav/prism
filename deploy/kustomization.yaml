@@ -12,5 +12,5 @@ resources:
 images:
   - name: prism-worker
     newName: ghcr.io/bierdav/prism-worker
-    newTag: 025ec35681430ee3d1b0208883f8e0ac539052cf-49520908378
-    digest: sha256:0d77e16b33203fd4ab273cfa7546b960969201c586ed4cd44f01b7f19a29917a
+    newTag: cccf17dcd509234794b440d739d04513fefd1d7b-49556615799
+    digest: sha256:5962ee312ad77ac0c3a93f8bfcb3d088a1799ded9ea12a9299b2327164194ba1
