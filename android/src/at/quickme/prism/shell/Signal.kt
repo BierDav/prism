@@ -208,7 +208,7 @@ internal object Signal {
         }
     }
 
-    /** The owner tapped "Ask the cluster now": while the server is down, tell it at once. */
+    /** The owner tapped "Ask the dev hosts now": while the server is down, tell them at once. */
     fun request() {
         val handler = handler ?: return
         handler.post {
@@ -377,7 +377,7 @@ internal object Signal {
         val token = PrismSettings.relayToken(app)
         val phone = PrismSettings.deviceName(app)
         if (!PrismSettings.relayAllowed(base)) {
-            Log.w(TAG, "no relay configured; can't tell the cluster the shell server is $state")
+            Log.w(TAG, "no relay configured; can't tell the dev hosts the shell server is $state")
             return true // nothing to retry until the relay is configured
         }
         val port = if (state != "up") currentPort() else null
@@ -404,7 +404,7 @@ internal object Signal {
                 val code = http.responseCode
                 http.disconnect()
                 if (code / 100 == 2) {
-                    Log.i(TAG, if (cache) "told the cluster: $body" else "told the cluster: $state ($reason)")
+                    Log.i(TAG, if (cache) "told the dev hosts: $body" else "told the dev hosts: $state ($reason)")
                     return true
                 }
                 Log.w(TAG, "relay answered HTTP $code on $TOPIC")

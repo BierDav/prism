@@ -14,7 +14,6 @@ import at.quickme.prism.HotspotContent
 import at.quickme.prism.HotspotState
 import at.quickme.prism.NetbirdContent
 import at.quickme.prism.Sample
-import at.quickme.prism.shell.AdbState
 import at.quickme.prism.shell.Pairing
 import at.quickme.prism.shell.PermissionContent
 import at.quickme.prism.shell.ShellContent
@@ -100,37 +99,37 @@ private fun HotspotPreview() = Themed {
     )
 }
 
-/** Shell access with the server running, adb on TCP 5555 and three apps on Shizuku's API. */
+/** Shell access with the server running and three apps on Shizuku's API. */
 @ScreenPreviews
 @Composable
 private fun ShellPreview() = Themed {
-    ShellContent(running = true, status = Sample.SHELL_STATUS, adb = AdbState(true, true), apps = Sample.shellApps(), onBack = {})
+    ShellContent(running = true, status = Sample.SHELL_STATUS, apps = Sample.shellApps(), onBack = {})
 }
 
-/** After a reboot, before the cluster started the server. */
+/** After a reboot, before a dev host started the server. */
 @Preview(name = "not-running", device = PHONE)
 @Composable
 private fun ShellNotRunningPreview() = Themed {
-    ShellContent(running = false, status = "not running (boot) since 08:10: the cluster starts it over adb. Wireless debugging must stay on.",
-        adb = AdbState(true, null), apps = emptyList(), onBack = {})
+    ShellContent(running = false, status = "not running (boot) since 08:10: a dev host starts it over adb. Wireless debugging must stay on.",
+        apps = emptyList(), onBack = {})
 }
 
-/** Pairing the cluster's adb key: the code went out, the cluster pairs and starts the server. */
+/** Pairing the dev hosts' adb key: the code went out, a dev host pairs and starts the server. */
 @Preview(name = "pairing", device = PHONE)
 @Composable
 private fun ShellPairingPreview() = Themed {
-    ShellContent(running = false, status = "not running (no-server) since 08:10: the cluster starts it over adb. Wireless debugging must stay on.",
-        adb = AdbState(true, null), apps = emptyList(), onBack = {},
-        pairing = Pairing.State(Pairing.Phase.SENT, "Code sent at 08:12; the cluster pairs and starts the shell server.", 37123))
+    ShellContent(running = false, status = "not running (no-server) since 08:10: a dev host starts it over adb. Wireless debugging must stay on.",
+        apps = emptyList(), onBack = {},
+        pairing = Pairing.State(Pairing.Phase.SENT, "Code sent at 08:12; a dev host pairs and starts the shell server.", 37123))
 }
 
 /** Pairing didn't finish: the reason and Try again. */
 @Preview(name = "pairing-failed", device = PHONE)
 @Composable
 private fun ShellPairingFailedPreview() = Themed {
-    ShellContent(running = false, status = "not running (no-server) since 08:10: the cluster starts it over adb. Wireless debugging must stay on.",
-        adb = AdbState(true, null), apps = emptyList(), onBack = {},
-        pairing = Pairing.State(Pairing.Phase.FAILED, "The cluster didn't start the shell server within 90 s. The code may have been " +
+    ShellContent(running = false, status = "not running (no-server) since 08:10: a dev host starts it over adb. Wireless debugging must stay on.",
+        apps = emptyList(), onBack = {},
+        pairing = Pairing.State(Pairing.Phase.FAILED, "No dev host paired within 90 s. The code may have been " +
             "mistyped or the dialog closed; Wi-Fi and NetBird must be on."))
 }
 
