@@ -1377,21 +1377,23 @@ Each device in `PRISM_HOST_ADB_DEVICES` gets a keeper:
 | `pair`, `abi` | a fixed pairing port; the starter's ABI |
 | `check`, `retry_max` | seconds between checks while connected (default 900), and the longest wait while nothing answers (default 900) |
 
-It keeps wireless debugging (adbd over TLS) while the device has it, and the
-shell server's endpoint on 15555 beside it, which is the way in on cellular
-(`android/shizuku/README.md`). When the endpoint doesn't answer it starts
+It keeps one transport per device on the server, so that agent-device lists
+each device once: wireless debugging (adbd over TLS) while the device has it,
+else the shell server's endpoint on 15555, which is the way in on cellular
+(`android/shizuku/README.md`). Beside adbd the endpoint is only probed (CNXN →
+STLS), and connected only to find adbd's port. When the endpoint doesn't answer it starts
 the shell server over adbd, behind a lock on the device so that only one
 host runs the starter. It never runs `adb tcpip`, and it connects only to
 ports that answer adb's CNXN with STLS (or to the fixed `start` port). A
 `down` or `pair` on the relay topic `prism-shell` wakes the device's keeper
 at once; a `pair` is paired by the first host to get there. Every minute it
-looks for its transports on the local server only and reconnects one that is
+looks for its transport on the local server only and reconnects it when it is
 gone (an agent's `adb kill-server`); every `check` seconds it runs a command
-through each, since without keepalive a dead one would otherwise stay
+through it, since without keepalive a dead one would otherwise stay
 `device`, and looks for adbd's port again.
 
 `<PRISM_HOST_ADB_DIR>/status.json` has, per device, the serial to use
-(`serial`, and `transport`: `adbd`, `shizuku` or `start`), both transports,
+(`serial`, and `transport`: `adbd`, `shizuku` or `start`), adbd's serial, the endpoint's while it answers,
 adbd's port and the last start, pairing and signal. fleet's `adb` reads it to
 give the devices their names, and `phone-adb status` prints it.
 

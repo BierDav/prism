@@ -30,9 +30,13 @@
 //!
 //! Signals on the relay topic `prism-shell` (a `down` with the
 //! wireless-debugging port, a `pair` with the pairing port and code) wake the
-//! device's keeper at once. Every minute it looks for its transports on the
-//! local server and reconnects one that is gone; every `check` seconds it
-//! runs a command through each and looks for adbd's port again.
+//! device's keeper at once. Every minute it looks for its transport on the
+//! local server and reconnects it when it is gone; every `check` seconds it
+//! runs a command through it and looks for adbd's port again.
+//!
+//! The adb server holds one transport per device, so that tools that list
+//! devices (agent-device) see the phone once: while adbd answers, 15555 is
+//! only probed (CNXN → STLS), and connected only to find adbd's port.
 //! Several hosts may start a server at once: the start command takes a lock
 //! on the device, so only one runs the starter.
 //!
@@ -283,7 +287,8 @@ pub trait AdbOps {
         timeout: Duration,
     ) -> impl Future<Output = Result<String, String>> + Send;
     fn pair(&self, target: &str, code: &str) -> impl Future<Output = Result<(), String>> + Send;
-    /// Whether adbd's TLS server listens there: it answers CNXN with STLS.
+    /// Whether an adb TLS server listens there (adbd's, or the shell
+    /// server's endpoint): it answers CNXN with STLS.
     fn is_adbd_tls(&self, address: &str, port: u16) -> impl Future<Output = bool> + Send;
 }
 
@@ -507,7 +512,8 @@ pub struct DeviceStatus {
     pub transport: Option<Transport>,
     /// The adbd TLS transport, while it is up.
     pub adbd: Option<String>,
-    /// The endpoint's transport, while it is up.
+    /// The endpoint's serial, while it answers. It is on the adb server only
+    /// while it is the transport.
     pub shizuku: Option<String>,
     pub result: String,
     pub checked: i64,
@@ -645,29 +651,16 @@ async fn adbd_port(
     None
 }
 
-/// A quick check between full ones: whether the transports it keeps are still
-/// on the adb server, and reconnects one that is gone (an agent's `adb
-/// kill-server`). It asks only the local server unless one is gone, so it
+/// A quick check between full ones: whether the transport it keeps is still
+/// on the adb server, and reconnects it when it is gone (an agent's `adb
+/// kill-server`). It asks only the local server unless it is gone, so it
 /// costs the device's radio nothing. False when a full check is needed.
 pub async fn check_local(adb: &impl AdbOps, keeper: &mut Keeper, now: i64) -> bool {
-    let kept: Vec<String> = [
-        &keeper.status.serial,
-        &keeper.status.adbd,
-        &keeper.status.shizuku,
-    ]
-    .into_iter()
-    .flatten()
-    .cloned()
-    .collect::<std::collections::BTreeSet<_>>()
-    .into_iter()
-    .collect();
-    if kept.is_empty() || keeper.server_down {
+    let Some(serial) = keeper.status.serial.clone() else {
         return false;
-    }
-    for serial in &kept {
-        if ensure(adb, serial, false).await.is_err() {
-            return false;
-        }
+    };
+    if keeper.server_down || ensure(adb, &serial, false).await.is_err() {
+        return false;
     }
     keeper.status.checked = now;
     true
@@ -687,15 +680,6 @@ pub async fn check(adb: &impl AdbOps, device: &Device, keeper: &mut Keeper, prob
         adb.disconnect(serial).await;
     }
 
-    // The endpoint first: it answers on every network, and finds adbd's port.
-    let mut shizuku = match &shizuku_serial {
-        Some(serial) if !keeper.server_down => ensure(adb, serial, probe)
-            .await
-            .ok()
-            .map(|()| serial.clone()),
-        _ => None,
-    };
-
     // adbd over TLS: wireless debugging, the preferred transport.
     let mut adbd = None;
     if let Some(serial) = keeper.status.adbd.take() {
@@ -703,6 +687,21 @@ pub async fn check(adb: &impl AdbOps, device: &Device, keeper: &mut Keeper, prob
             adbd = Some(serial);
         } else {
             adb.disconnect(&serial).await;
+        }
+    }
+
+    // The endpoint answers on every network, and finds adbd's port. Beside a
+    // working adbd it is only probed: one transport per device on the server.
+    let mut shizuku = None;
+    let mut endpoint_up = false;
+    if let (Some(serial), Some(port)) = (&shizuku_serial, device.shizuku)
+        && !keeper.server_down
+    {
+        if adbd.is_some() {
+            endpoint_up = adb.is_adbd_tls(addr, port).await;
+        } else if ensure(adb, serial, probe).await.is_ok() {
+            shizuku = Some(serial.clone());
+            endpoint_up = true;
         }
     }
     if adbd.is_none()
@@ -721,7 +720,7 @@ pub async fn check(adb: &impl AdbOps, device: &Device, keeper: &mut Keeper, prob
     // The shell server: started over adbd (TLS, else the plain `start` port)
     // when its endpoint doesn't answer, so that it is there on cellular.
     let mut start = None;
-    let needs_server = shizuku.is_none();
+    let needs_server = !endpoint_up;
     if needs_server {
         let via = match (&adbd, device.start) {
             (Some(serial), _) => Some(serial.clone()),
@@ -748,10 +747,15 @@ pub async fn check(adb: &impl AdbOps, device: &Device, keeper: &mut Keeper, prob
                             device.name
                         );
                     }
-                    if let Some(serial) = &shizuku_serial {
+                    if let (Some(serial), Some(port)) = (&shizuku_serial, device.shizuku) {
                         for _ in 0..5 {
-                            if adb.connect(serial).await.is_ok() {
-                                shizuku = Some(serial.clone());
+                            endpoint_up = if adbd.is_some() {
+                                adb.is_adbd_tls(addr, port).await
+                            } else {
+                                adb.connect(serial).await.is_ok()
+                            };
+                            if endpoint_up {
+                                shizuku = adbd.is_none().then(|| serial.clone());
                                 break;
                             }
                             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -767,10 +771,18 @@ pub async fn check(adb: &impl AdbOps, device: &Device, keeper: &mut Keeper, prob
     }
     // Plain adbd only while the endpoint doesn't answer.
     if let Some(serial) = &start
-        && shizuku.is_some()
+        && endpoint_up
     {
         adb.disconnect(serial).await;
         start = None;
+    }
+    // The endpoint leaves the server once adbd is there (it found adbd's
+    // port, or an earlier check kept it).
+    if adbd.is_some()
+        && let Some(serial) = &shizuku_serial
+        && (shizuku.take().is_some() || adb.state(serial).await.is_some())
+    {
+        adb.disconnect(serial).await;
     }
 
     let (serial, transport) = if let Some(s) = &adbd {
@@ -801,7 +813,7 @@ pub async fn check(adb: &impl AdbOps, device: &Device, keeper: &mut Keeper, prob
     keeper.status.serial = serial;
     keeper.status.transport = transport;
     keeper.status.adbd = adbd;
-    keeper.status.shizuku = shizuku;
+    keeper.status.shizuku = shizuku_serial.filter(|_| endpoint_up);
     keeper.status.checked = now;
 }
 
@@ -1477,6 +1489,8 @@ mod tests {
         }
         async fn is_adbd_tls(&self, address: &str, port: u16) -> bool {
             self.tls.contains(&(address.to_string(), port))
+                || (self.endpoint.as_deref() == Some(&format!("{address}:{port}"))
+                    && *self.server.lock().unwrap())
         }
     }
 
@@ -1540,10 +1554,20 @@ mod tests {
         assert_eq!(k.status.shizuku.as_deref(), Some("p:15555"));
         assert!(fake.log().contains(&"start over p:41449".to_string()));
         assert!(!k.server_down);
-        assert_eq!(
-            fake.connected(),
-            ["p:15555".to_string(), "p:41449".to_string()].into()
-        );
+        // One transport on the server: agent-device lists the phone once.
+        assert_eq!(fake.connected(), ["p:41449".to_string()].into());
+
+        // A later check probes the endpoint without connecting it, and drops
+        // one an earlier check (or an older host) left on the server.
+        fake.connected.lock().unwrap().insert("p:15555".into());
+        fake.log.lock().unwrap().clear();
+        check(&fake, &phone(), &mut k, true, 2).await;
+        assert_eq!(k.status.transport, Some(Transport::Adbd));
+        assert_eq!(k.status.shizuku.as_deref(), Some("p:15555"));
+        assert_eq!(fake.log(), vec!["disconnect p:15555".to_string()]);
+        assert_eq!(fake.connected(), ["p:41449".to_string()].into());
+        assert!(check_local(&fake, &mut k, 3).await);
+        assert_eq!(fake.connected(), ["p:41449".to_string()].into());
     }
 
     #[tokio::test]
@@ -1578,6 +1602,9 @@ mod tests {
         check(&fake, &phone(), &mut k, true, 2).await;
         assert_eq!(k.status.transport, Some(Transport::Adbd));
         assert_eq!(k.status.adbd_port, Some(0xA1E9));
+        // The endpoint found the port, then left the server.
+        assert_eq!(fake.connected(), [format!("p:{}", 0xA1E9)].into());
+        assert_eq!(k.status.shizuku.as_deref(), Some("p:15555"));
     }
 
     #[tokio::test]
