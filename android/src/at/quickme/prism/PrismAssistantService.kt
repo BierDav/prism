@@ -23,14 +23,14 @@ import at.quickme.prism.watch.WatchAssistActivity
 /** In showSession's args: a hold on Pixel Buds asks (BudsAssistant.kt). */
 private const val FROM_BUDS = "at.quickme.prism.FROM_BUDS"
 
-/** In showSession's args: the owner said "Prism" (wake/WakeWordService.kt). */
+/** In showSession's args: the owner said "Sarah" (wake/WakeWordService.kt). */
 private const val FROM_WAKE = "at.quickme.prism.FROM_WAKE"
 
 /** With [FROM_WAKE]: where the word ended in the wake word's shared recording (WakeWord.audio). */
 private const val WAKE_FROM = "at.quickme.prism.WAKE_FROM"
 
 /**
- * The overlay, already open, is asked to listen (again): "Prism" said, the
+ * The overlay, already open, is asked to listen (again): "Sarah" said, the
  * power button held, the buds held. [chimed]: something else sounded the
  * mic opening (the buds). [from]: where in the wake word's shared recording
  * the dictation starts (core/MicShare.kt), null for now.
@@ -46,7 +46,7 @@ class PrismAssistantService : VoiceInteractionService() {
         private var ready: PrismAssistantService? = null
 
         /**
-         * The wake word heard "Prism", which ended at [from] in its shared
+         * The wake word heard "Sarah", which ended at [from] in its shared
          * recording: opens the assistant as a hold on Pixel Buds does
          * (hands-free), the dictation starting right after the word; with
          * the overlay open, it listens again. Main thread.
@@ -164,7 +164,7 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
     var fromWake = false
         private set
 
-    /** With [fromWake]: where "Prism" ended in the wake word's shared recording, for the dictation to start at. */
+    /** With [fromWake]: where "Sarah" ended in the wake word's shared recording, for the dictation to start at. */
     var wakeFrom: Long? = null
         private set
 

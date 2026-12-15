@@ -31,10 +31,6 @@ plugins:
       # `<sha256> <url>`: android/netbird and android/shizuku, built by
       # Nix (`nix build .#android-prebuilts`), published once per version.
       - 0144580bd02f2447ecea07fdbafa8003d43e1a6ce5b49e433d8c04ad01232466 https://github.com/BierDav/prism/releases/download/android-prebuilts-v1/prism-android-prebuilts.zip
-      # The wake word's engine (src/at/quickme/prism/wake/): sherpa-onnx's
-      # JNI library with ONNX Runtime linked in, from its AAR (jni/<abi>/),
-      # for the phone only. Its Kotlin API is src/com/k2fsa/sherpa/onnx/.
-      - 7744a3a8f08f017d59c2d8ed8d9b700345561f5abe9f4e06dc6eaef3a0b977b4 https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-static-link-onnxruntime-2.0.3.aar arm64-v8a
 
 dependencies:
   - ../shared
@@ -97,6 +93,10 @@ dependencies:
   - $libs.wear.compose.foundation
   - $libs.wear.input
   - $libs.sentry.android
+  # The wake word (src/at/quickme/prism/wake/WakeModel.kt): LiteRT runs
+  # openWakeWord's two shared models (assets/wake/). Only the phone's APK
+  # keeps its libraries (variants.py).
+  - $libs.litert
 
 settings:
   android:

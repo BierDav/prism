@@ -16,7 +16,7 @@
 // to the phone (watch/WatchVoice.kt), which writes it down here the same way.
 // While the wake word's service records the phone's mic, it is read from
 // there (WakeWord.audio, core/MicShare.kt) and not opened twice; after
-// "Prism" from where the word ended, so the words said while the overlay
+// "Sarah" from where the word ended, so the words said while the overlay
 // opened are in the utterance and none is lost.
 
 package at.quickme.prism
@@ -121,7 +121,7 @@ internal class ClaudeVoice(
     private var closedSent = false
 
     /**
-     * [from]: where in the wake word's shared recording to begin ("Prism"
+     * [from]: where in the wake word's shared recording to begin ("Sarah"
      * just said), when the phone's mic is the audio; null for now.
      */
     fun start(language: String, from: Long? = null) {
@@ -159,7 +159,7 @@ internal class ClaudeVoice(
         val share = WakeWord.audio
         share.tap(from)?.let { tap ->
             val start = tap.position
-            // After "Prism" the audio starts mid-speech, which the endpointer
+            // After "Sarah" the audio starts mid-speech, which the endpointer
             // would take for the room: the room from the seconds before.
             val floor = if (from == null) Double.NaN else ClaudeSpeech.Endpointer.floorOf(share.copy(start - FLOOR_SAMPLES, start))
             Log.i(TAG, "dictation from the wake word's recording, ${(share.position - start) * 1000 / ClaudeSpeech.SAMPLE_RATE}ms back, room at ${if (floor.isNaN()) "?" else floor.toInt()} dBFS")
@@ -198,8 +198,8 @@ internal class ClaudeVoice(
             return
         }
         // The names come while the first words are said.
-        // After "Prism" the word may be at its start: the recognizer knows it, so it comes off (WakeSpeech.withoutWord).
-        val lookup = java.util.concurrent.FutureTask { (if (from != null) listOf("Prism") else emptyList()) + names(context) }
+        // After "Sarah" the word may be at its start: the recognizer knows it, so it comes off (WakeSpeech.withoutWord).
+        val lookup = java.util.concurrent.FutureTask { (if (from != null) listOf("Sarah") else emptyList()) + names(context) }
         Thread(lookup, "claude-voice-names").start()
         val keyterms = {
             try {

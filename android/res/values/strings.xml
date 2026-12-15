@@ -58,4 +58,5 @@
     <string name="ferry_url_about">Ferry, the owner\'s downloader (e.g. https://ferry.quickme.at): links from a site\'s Click\'n\'Load button on 127.0.0.1:9666 go there (docs/click-n-load.md); unset, the port stays closed</string>
     <string name="ferry_token">Ferry token</string>
     <string name="ferry_token_about">Ferry\'s API token, for its Click\'n\'Load route (POST /api/cnl)</string>
+    <string name="mic_access_about">Lets Prism\'s wake word hear the microphone while other apps record, without taking it from them. It reads nothing on the screen and does nothing on it.</string>
 </resources>

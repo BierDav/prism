@@ -82,7 +82,7 @@ internal fun cleanupChecks() {
     check(run(ClaudeSpeech.Endpointer(), quiet + listOf(-20.0) + quiet).isEmpty(), "one click isn't speech")
     check(run(ClaudeSpeech.Endpointer(waitMs = 1000), List(10) { -70.0 }) == listOf(ClaudeSpeech.Endpointer.Event.NothingSaid), "nothing said gives up")
     check(run(ClaudeSpeech.Endpointer(), List(20) { -35.0 } + List(5) { -12.0 }).firstOrNull() == ClaudeSpeech.Endpointer.Event.Speech, "speech over steady noise")
-    // After "Prism" the audio starts mid-speech ("…weather tomorrow", at -38 dBFS in a -65 dBFS room).
+    // After "Sarah" the audio starts mid-speech ("…weather tomorrow", at -38 dBFS in a -65 dBFS room).
     val afterWord = List(8) { -38.0 } + List(80) { -65.0 }
     check(run(ClaudeSpeech.Endpointer(), afterWord).firstOrNull() == ClaudeSpeech.Endpointer.Event.NothingSaid, "mid-speech, the first frame taken for the room hides the speech")
     check(run(ClaudeSpeech.Endpointer(floor = -65.0), afterWord).take(2) == listOf(ClaudeSpeech.Endpointer.Event.Speech, ClaudeSpeech.Endpointer.Event.End), "the room known from before: the speech is heard")

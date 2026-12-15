@@ -1,6 +1,6 @@
 // The mic shared between the wake word and the dictation on a plain JVM
 // (core/MicShare.kt): the ring and its positions, a reader from the past,
-// the recorder's pausing, where "Prism" ended, and the word taken off what
+// the recorder's pausing, where "Sarah" ended, and the word taken off what
 // was said after it.
 //
 //   ./kotlin test -m android (AppTest.kt)
@@ -83,35 +83,20 @@ internal fun micShareChecks() {
     other.close()
     check(!share.held, "all given back")
 
-    // --- Where "Prism" ended ---
-    // Decode 10 makes output frames 80..87 (40 ms, 640 samples each); the keyword counts three frames
-    // after its last token (numTrailingBlanks 2), so that token is one of 77..84. The spotter reset itself at decode 7 (frame 56).
-    check(WakeSpeech.wordEnd(0.96f, 10, 3) == 83L * 640, "a reset of its own: the token's frame within the decode, and its sound")
-    check(WakeSpeech.wordEnd(3.08f, 10, 3) == 80L * 640, "the token in the decode before, confirmed in this one's first frame")
-    check(WakeSpeech.wordEnd(1.12f, 10, 3) == 87L * 640, "the latest token this decode can confirm")
-    check(WakeSpeech.wordEnd(1.16f, 10, 3) == 80L * 640, "a token one frame later would have counted in the next decode: the one before")
-    check(WakeSpeech.wordEnd(Float.NaN, 10, 3) == null && WakeSpeech.wordEnd(-1f, 10, 3) == null, "a broken timestamp: none")
-    val runs = at.quickme.prism.core.FedRuns()
-    runs.begin(0, 1_000)
-    runs.begin(16_000, 50_000)
-    check(runs.position(100) == 1_100L && runs.position(16_050) == 50_050L, "the samples fed, in the recording, run by run")
-    // Fed from 100 000 on; decode 10 needed 365 feature frames, there after 37 reads of 1600 samples.
-    val fed = at.quickme.prism.core.FedRuns().apply { begin(0, 100_000) }
-    check(WakeSpeech.wordEndAt(floatArrayOf(0.5f, 0.96f), 10, 3, fed, 159_200) == 153_120L, "in the recording: 380 ms before the detection")
-    check(WakeSpeech.wordEndAt(floatArrayOf(), 10, 3, fed, 159_200) == 159_200L - 9_600, "no timestamps: the earliest the word can have ended")
-    check(WakeSpeech.wordEndAt(floatArrayOf(0.96f), 10, 3, at.quickme.prism.core.FedRuns().apply { begin(0, 0) }, 159_200) == 159_200L - 9_600, "never further back than the spotter can be late")
-    runs.clear()
-    check(runs.position(100) == null && WakeSpeech.wordEndAt(floatArrayOf(0.96f), 10, 3, runs, 159_200) == 159_200L - 9_600, "nothing fed kept: the earliest")
+    // --- Where "Sarah" ended ---
+    check(WakeSpeech.wordEndAt(160_000) == 160_000L - WakeSpeech.LAG_MS * 16, "the word's end: the detection less the model's lag")
+    check(WakeSpeech.LAG_MS in 300L..500L, "the lag covers where the model is surest of the word, rather early than late")
 
     // --- The word off what was said ---
-    check(WakeSpeech.withoutWord("Prism, what's on today?") == "What's on today?", "the word and its comma go")
-    check(WakeSpeech.withoutWord("prism. wie spät ist es") == "Wie spät ist es", "lower case, a full stop")
-    check(WakeSpeech.withoutWord("Hey Prism turn the lights off") == "Turn the lights off", "with a greeting")
-    check(WakeSpeech.withoutWord("Prizm call mum") == "Call mum", "as heard with a z")
-    check(WakeSpeech.withoutWord("Prism") == "", "only the word: nothing")
-    check(WakeSpeech.withoutWord("Prisma, das ist super") == "Prisma, das ist super", "Prisma is another word")
-    check(WakeSpeech.withoutWord("Prisons are full") == "Prisons are full", "prison is another word")
-    check(WakeSpeech.withoutWord("Open Prism settings") == "Open Prism settings", "the word later on stays")
+    check(WakeSpeech.withoutWord("Sarah, what's on today?") == "What's on today?", "the word and its comma go")
+    check(WakeSpeech.withoutWord("sarah. wie spät ist es") == "Wie spät ist es", "lower case, a full stop")
+    check(WakeSpeech.withoutWord("Hey Sarah turn the lights off") == "Turn the lights off", "with a greeting")
+    check(WakeSpeech.withoutWord("Hallo Sara, mach das Licht an") == "Mach das Licht an", "a German greeting, written Sara")
+    check(WakeSpeech.withoutWord("Zara wie wird das Wetter") == "Wie wird das Wetter", "as German Sarah is heard, with a Z")
+    check(WakeSpeech.withoutWord("Sarah") == "", "only the word: nothing")
+    check(WakeSpeech.withoutWord("Saraj, das ist super") == "Saraj, das ist super", "another word that begins the same")
+    check(WakeSpeech.withoutWord("Sorry, what?") == "Sorry, what?", "sorry is another word")
+    check(WakeSpeech.withoutWord("Text Sarah that I'm late") == "Text Sarah that I'm late", "the word later on stays")
 
     if (failed > 0) error("$failed mic share check(s) failed")
 }

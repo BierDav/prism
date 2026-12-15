@@ -109,7 +109,7 @@ internal class VoiceInput(private val context: Context) {
     /** Something else chimed as this listening began (the buds' hold): no sound of Prism's over it. */
     private var chimed = false
 
-    /** This listening began right after "Prism" (from its end): the word, if heard, is no part of the request. */
+    /** This listening began right after "Sarah" (from its end): the word, if heard, is no part of the request. */
     private var afterWake = false
 
     /** Google's recognizer records the mic itself: the wake word's recording pauses meanwhile (core/MicShare.kt). */
@@ -127,7 +127,7 @@ internal class VoiceInput(private val context: Context) {
      * Starts listening; [onText] gets the whole utterance once speech ends,
      * [onNothing] the end of listening when nothing was said (not a cancel,
      * not an error). [chimed]: something else already sounded the mic opening.
-     * [from]: where in the wake word's shared recording to start, "Prism"
+     * [from]: where in the wake word's shared recording to start, "Sarah"
      * just said (WakeWord.audio); Claude's dictation then hears what was said
      * since, Google's recognizer only what comes.
      */
@@ -243,7 +243,7 @@ internal class VoiceInput(private val context: Context) {
         voice.start(Settings.dictationLanguage(context), from)
     }
 
-    /** What was [said] as the request: after "Prism", without the word should the start have caught it. */
+    /** What was [said] as the request: after "Sarah", without the word should the start have caught it. */
     private fun spoken(said: String): String =
         if (afterWake) at.quickme.prism.core.WakeSpeech.withoutWord(said).trim() else said
 
