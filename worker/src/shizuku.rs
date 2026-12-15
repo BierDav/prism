@@ -776,6 +776,17 @@ pub async fn check(adb: &impl AdbOps, device: &Device, keeper: &mut Keeper, prob
         adb.disconnect(serial).await;
         start = None;
     }
+    // A plain transport an earlier check (or an earlier host) kept goes too,
+    // once something better answers.
+    if start.is_none()
+        && (adbd.is_some() || endpoint_up)
+        && let Some(port) = device.start
+    {
+        let serial = format!("{addr}:{port}");
+        if adbd.as_deref() != Some(serial.as_str()) && adb.state(&serial).await.is_some() {
+            adb.disconnect(&serial).await;
+        }
+    }
     // The endpoint leaves the server once adbd is there (it found adbd's
     // port, or an earlier check kept it).
     if adbd.is_some()
@@ -1660,6 +1671,16 @@ mod tests {
         assert_eq!(k.status.transport, Some(Transport::Start));
         assert_eq!(k.status.serial.as_deref(), Some("t:5555"));
         assert_eq!(k.failures, 1);
+
+        // adb_keys arrives: the endpoint listens, and a later check drops 5555.
+        let fake = Fake {
+            endpoint: Some("t:15555".into()),
+            ..fake
+        };
+        check(&fake, &tv, &mut k, false, 2).await;
+        assert_eq!(k.status.transport, Some(Transport::Shizuku));
+        assert!(fake.log().contains(&"disconnect t:5555".to_string()));
+        assert_eq!(fake.connected(), ["t:15555".to_string()].into());
     }
 
     #[tokio::test]
