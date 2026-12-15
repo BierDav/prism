@@ -45,6 +45,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -112,6 +113,8 @@ private fun WakeWordScreen(onBack: () -> Unit) {
     val detections by WakeWord.detections.collectAsStateWithLifecycle()
     // Whether Prism is the assistant and the notification hidden, read again whenever the page comes back (from Android's settings).
     var resumed by remember { mutableIntStateOf(0) }
+    // Android's notification page opened from here (Hide, Show).
+    var toSettings by remember { mutableStateOf(false) }
     LifecycleResumeEffect(Unit) {
         resumed++
         if (!WakeWord.enabled(context) &&
@@ -120,8 +123,12 @@ private fun WakeWordScreen(onBack: () -> Unit) {
             WakeWord.setProblem(null)
         }
         WakeWord.resume(context)
-        // Back from Android's page with the notification on again.
-        WakeWord.reshowNotification(context)
+        // Back from Android's page with the notification on again (only
+        // then: from Android 14 the owner may swipe it away).
+        if (toSettings) {
+            toSettings = false
+            WakeWord.reshowNotification(context)
+        }
         onPauseOrDispose { }
     }
     val assistant = remember(resumed) {
@@ -143,7 +150,10 @@ private fun WakeWordScreen(onBack: () -> Unit) {
         onTuning = { WakeWord.setTuning(context, it) },
         onClear = { WakeWord.clearDetections(context) },
         onAssistantSettings = { context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) },
-        onNotificationSettings = { context.startActivity(WakeWord.notificationSettings(context)) },
+        onNotificationSettings = {
+            toSettings = true
+            context.startActivity(WakeWord.notificationSettings(context))
+        },
         onBack = onBack,
     )
 }
