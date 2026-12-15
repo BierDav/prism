@@ -120,6 +120,8 @@ private fun WakeWordScreen(onBack: () -> Unit) {
             WakeWord.setProblem(null)
         }
         WakeWord.resume(context)
+        // Back from Android's page with the notification on again.
+        WakeWord.reshowNotification(context)
         onPauseOrDispose { }
     }
     val assistant = remember(resumed) {
@@ -217,12 +219,12 @@ internal fun WakeWordContent(
                         }
                         Text(
                             if (s.notificationHidden) {
-                                "Prism listens without it: Quick Settings lists it under active apps, and Android's " +
-                                    "green dot shows while it listens."
+                                "Prism listens without it. Android's green dot shows while it listens, and from " +
+                                    "Android 13 Quick Settings lists it under active apps."
                             } else {
                                 "Android keeps the listening only with a notification. Turn off “Wake word” on the " +
-                                    "page Hide opens: the notification goes, and Prism listens on (Quick Settings " +
-                                    "lists it under active apps). Android's green dot stays."
+                                    "page Hide opens: the notification goes, and Prism listens on. Android's green " +
+                                    "dot stays."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,

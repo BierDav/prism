@@ -113,8 +113,8 @@ object WakeWord {
      * Android keeps a microphone service only with a notification, and
      * raises its channel to "low" when the app made it "min" or "none": Prism
      * can't hide it. The owner can, by turning the channel off (the page's
-     * Hide), once it has shown: the listening goes on, under Quick Settings'
-     * active apps, with the green dot.
+     * Hide), once it has shown: the listening goes on, with the green dot
+     * (and, from Android 13, under Quick Settings' active apps).
      */
     internal fun createChannel(c: Context) {
         val channel = NotificationChannel(CHANNEL, "Wake word", NotificationManager.IMPORTANCE_MIN)
@@ -129,12 +129,29 @@ object WakeWord {
         return !nm.areNotificationsEnabled() || nm.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
     }
 
-    /** Android's page for the listening's notification, its switch on top. */
+    /**
+     * Android's page for the listening's notification, its switch on top;
+     * with all of Prism's notifications off, Prism's page (the channel's
+     * can't turn them on).
+     */
     fun notificationSettings(c: Context): Intent {
         createChannel(c)
+        if (!c.getSystemService(NotificationManager::class.java).areNotificationsEnabled()) {
+            return Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, c.packageName)
+        }
         return Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
             .putExtra(Settings.EXTRA_APP_PACKAGE, c.packageName)
             .putExtra(Settings.EXTRA_CHANNEL_ID, CHANNEL)
+    }
+
+    /**
+     * The channel turned on again while listening: Android doesn't post the
+     * running service's notification again by itself, so the service does
+     * (its listening goes on as it was). From the page, Prism in front.
+     */
+    fun reshowNotification(c: Context) {
+        if (!supported(c) || !enabled(c) || _listening.value != Listening.On || notificationHidden(c)) return
+        start(c)
     }
 
     /** The phone only: the engine is in the arm64 APK alone (module.yaml), and a TV or the watch has no use for it. */
