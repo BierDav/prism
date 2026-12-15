@@ -70,3 +70,5 @@ wear-compose-material3 = { module = "androidx.wear.compose:compose-material3", v
 wear-compose-foundation = { module = "androidx.wear.compose:compose-foundation", version = "1.7.2" }
 wear-input = { module = "androidx.wear:wear-input", version = "1.2.0" }
 sentry-android = { module = "io.sentry:sentry-android", version = "8.67.0" }
+# The wake word's two shared models (android/src/at/quickme/prism/wake/WakeModel.kt).
+litert = { module = "com.google.ai.edge.litert:litert", version = "2.4.2" }

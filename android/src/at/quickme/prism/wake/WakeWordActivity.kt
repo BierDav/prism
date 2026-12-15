@@ -1,7 +1,7 @@
 // The wake word's page (WakeWord.kt, docs/wake-word.md), from the Phone
 // tab: the switch, what the listening does now (the microphone's level, why
 // it hears nothing), its notification (hidden by the owner, or shown), the
-// spotter's tuning, and the recent detections.
+// model's threshold, and the recent detections.
 
 package at.quickme.prism.wake
 
@@ -83,6 +83,10 @@ internal data class WakeWordState(
     val listening: WakeWord.Listening,
     val level: Float,
     val silenced: Boolean,
+    /** Another app records: the listening left it the microphone. */
+    val yielding: Boolean,
+    /** Android lets the listening record alongside other apps (MicAccess.kt). */
+    val sharing: Boolean,
     val problem: String?,
     /** Prism is the digital assistant: a detection can open it. */
     val assistant: Boolean,
@@ -93,11 +97,12 @@ internal data class WakeWordState(
 )
 
 /** The Phone tab's line for the wake word. */
-internal fun wakeWordStatus(enabled: Boolean, listening: WakeWord.Listening, silenced: Boolean, problem: String?): Pair<Health, String> = when {
+internal fun wakeWordStatus(enabled: Boolean, listening: WakeWord.Listening, silenced: Boolean, yielding: Boolean, problem: String?): Pair<Health, String> = when {
     problem != null -> Health.Busy to problem
     !enabled -> Health.Off to "Off"
+    listening == WakeWord.Listening.On && yielding -> Health.Busy to "Paused: another app uses the microphone"
     listening == WakeWord.Listening.On && silenced -> Health.Busy to "Listening, but Android gives it silence"
-    listening == WakeWord.Listening.On -> Health.Good to "Listening for “Prism”"
+    listening == WakeWord.Listening.On -> Health.Good to "Listening for “Sarah”"
     else -> Health.Busy to "Starting"
 }
 
@@ -108,6 +113,8 @@ private fun WakeWordScreen(onBack: () -> Unit) {
     val listening by WakeWord.listening.collectAsStateWithLifecycle()
     val level by WakeWord.level.collectAsStateWithLifecycle()
     val silenced by WakeWord.silenced.collectAsStateWithLifecycle()
+    val yielding by WakeWord.yielding.collectAsStateWithLifecycle()
+    val sharing by MicAccess.active.collectAsStateWithLifecycle()
     val problem by WakeWord.problem.collectAsStateWithLifecycle()
     val tuning by WakeWord.tuning.collectAsStateWithLifecycle()
     val detections by WakeWord.detections.collectAsStateWithLifecycle()
@@ -140,13 +147,19 @@ private fun WakeWordScreen(onBack: () -> Unit) {
         if (granted) WakeWord.setEnabled(context, true) else WakeWord.setProblem("Prism may not use the microphone")
     }
     WakeWordContent(
-        WakeWordState(enabled, listening, level, silenced, problem, assistant, notificationHidden, tuning, detections),
+        WakeWordState(enabled, listening, level, silenced, yielding, sharing, problem, assistant, notificationHidden, tuning, detections),
         onEnabled = { on ->
             if (on && context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 mic.launch(Manifest.permission.RECORD_AUDIO)
             } else {
                 WakeWord.setEnabled(context, on)
             }
+        },
+        onSharing = { on ->
+            // The shell writes Android's setting; with no shell the owner switches it there.
+            Thread({
+                if (!MicAccess.switchByShell(context, on)) context.mainExecutor.execute { context.startActivity(MicAccess.settings(context)) }
+            }, "mic-access").start()
         },
         onTuning = { WakeWord.setTuning(context, it) },
         onClear = { WakeWord.clearDetections(context) },
@@ -163,13 +176,14 @@ private fun WakeWordScreen(onBack: () -> Unit) {
 internal fun WakeWordContent(
     s: WakeWordState,
     onEnabled: (Boolean) -> Unit,
+    onSharing: (Boolean) -> Unit,
     onTuning: (WakeTuning) -> Unit,
     onClear: () -> Unit,
     onAssistantSettings: () -> Unit,
     onNotificationSettings: () -> Unit,
     onBack: () -> Unit,
 ) {
-    val status = wakeWordStatus(s.enabled, s.listening, s.silenced, s.problem)
+    val status = wakeWordStatus(s.enabled, s.listening, s.silenced, s.yielding, s.problem)
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
@@ -193,8 +207,8 @@ internal fun WakeWordContent(
         ) {
             item {
                 SettingToggle(
-                    title = "Listen for “Prism”",
-                    detail = "Saying “Prism” opens the assistant, hands-free. The word is heard on the phone; no audio leaves it. Uses battery while on, so it is off by default.",
+                    title = "Listen for “Sarah”",
+                    detail = "Saying “Sarah” opens the assistant, hands-free. The word is heard on the phone; no audio leaves it. Uses battery while on, so it is off by default.",
                     checked = s.enabled,
                     onCheckedChange = onEnabled,
                 )
@@ -207,9 +221,13 @@ internal fun WakeWordContent(
                         LinearProgressIndicator(progress = { shown }, modifier = Modifier.fillMaxWidth())
                         Text(
                             when {
+                                s.yielding -> "Another app records (voice typing, a voice note, a call): it has the microphone " +
+                                    "to itself, and the listening goes on 10 seconds after it's done."
+                                s.silenced && s.sharing -> "A call or a video recording has the microphone to itself, or Android " +
+                                    "started the listening where it may not use the microphone: opening Prism starts it again."
                                 s.silenced -> "Another app records (a call, a voice note), or Android started the listening " +
                                     "where it may not use the microphone: opening Prism starts it again."
-                                else -> "With the assistant open it keeps listening: “Prism” has it listen again. " +
+                                else -> "With the assistant open it keeps listening: “Sarah” has it listen again. " +
                                     "The assistant hears what you said right after the word."
                             },
                             style = MaterialTheme.typography.bodySmall,
@@ -243,6 +261,24 @@ internal fun WakeWordContent(
                     }
                 }
             }
+            if (s.enabled) {
+                item {
+                    SettingToggle(
+                        title = "Share the microphone",
+                        detail = if (s.sharing) {
+                            "Other apps and the listening both hear the microphone: “Sarah” works while another app " +
+                                "records, and the listening never takes the microphone from it. Android lists this as " +
+                                "the accessibility service “Prism microphone sharing”; it reads nothing on the screen."
+                        } else {
+                            "Off, the listening pauses while another app records. On, Android lets it record alongside " +
+                                "other apps, as an accessibility service that reads nothing on the screen. " +
+                                "Some banking apps warn about or refuse to run with such a service on."
+                        },
+                        checked = s.sharing,
+                        onCheckedChange = onSharing,
+                    )
+                }
+            }
             if (!s.assistant) {
                 item {
                     Panel {
@@ -257,9 +293,7 @@ internal fun WakeWordContent(
                 SectionHeader("Tuning", Modifier.padding(start = 4.dp, top = 8.dp)) {
                     if (!s.tuning.isDefault) {
                         TextButton(
-                            onClick = {
-                                onTuning(s.tuning.copy(threshold = WakeTuning.DEFAULT_THRESHOLD, boost = WakeTuning.DEFAULT_BOOST))
-                            },
+                            onClick = { onTuning(s.tuning.copy(threshold = WakeTuning.DEFAULT_THRESHOLD)) },
                             shapes = ButtonDefaults.shapes(),
                         ) { Text("Defaults") }
                     }
@@ -269,16 +303,11 @@ internal fun WakeWordContent(
                 Panel {
                     TuningSlider(
                         "Threshold",
-                        "Lower hears “Prism” more easily, and also what only sounds like it",
+                        "How sure it must be that it heard “Sarah”: lower hears it more easily, in noise too, " +
+                            "and also what only sounds like it. Each detection below shows how sure it was.",
                         s.tuning.threshold,
                         WakeTuning.THRESHOLDS,
                     ) { onTuning(s.tuning.copy(threshold = it)) }
-                    TuningSlider(
-                        "Boost",
-                        "Higher favours “Prism” over other words",
-                        s.tuning.boost,
-                        WakeTuning.BOOSTS,
-                    ) { onTuning(s.tuning.copy(boost = it)) }
                 }
             }
             item {
@@ -310,11 +339,11 @@ internal fun WakeWordContent(
     }
 }
 
-/** A slider that saves where it's let go, in steps of 0.05. */
+/** A slider that saves where it's let go, in steps of 0.01. */
 @Composable
 private fun TuningSlider(label: String, about: String, value: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) {
     var dragged by remember(value) { mutableFloatStateOf(value) }
-    val steps = ((range.endInclusive - range.start) / 0.05f).roundToInt() - 1
+    val steps = ((range.endInclusive - range.start) / 0.01f).roundToInt() - 1
     Column {
         Row {
             Text(label, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
@@ -324,7 +353,7 @@ private fun TuningSlider(label: String, about: String, value: Float, range: Clos
         @Suppress("DEPRECATION")
         Slider(
             value = dragged,
-            onValueChange = { dragged = (it * 20).roundToInt() / 20f },
+            onValueChange = { dragged = (it * 100).roundToInt() / 100f },
             onValueChangeFinished = { onChange(dragged) },
             valueRange = range,
             steps = steps,
@@ -342,6 +371,7 @@ private fun DetectionRow(d: Detection) {
             style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.weight(1f),
         )
-        Text(d.outcome, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        val sure = if (d.score.isNaN()) "" else " · %.2f".format(d.score)
+        Text(d.outcome + sure, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }

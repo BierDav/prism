@@ -1,15 +1,20 @@
-// Listens for "Prism" (WakeWord.kt, docs/wake-word.md): a microphone
+// Listens for "Sarah" (WakeWord.kt, docs/wake-word.md): a microphone
 // foreground service (its ongoing notification, which the owner can turn
-// off, and Android's green dot) that
-// reads 16 kHz mono from the microphone into sherpa-onnx's keyword spotter,
-// on the phone only. A detection opens Prism's assistant as a hold on Pixel
-// Buds does (PrismAssistantService.wake), hands-free: the overlay listens at
-// once and goes if nothing is said. With the overlay open it keeps listening,
-// and "Prism" has the overlay listen again.
+// off, and Android's green dot) that reads 16 kHz mono from the microphone
+// into the wake word's model (WakeModel.kt), on the phone only. A detection
+// opens Prism's assistant as a hold on Pixel Buds does
+// (PrismAssistantService.wake), hands-free: the overlay listens at once and
+// goes if nothing is said. With the overlay open it keeps listening, and
+// "Sarah" has the overlay listen again.
 //
 // The service shares what it records (WakeWord.audio, core/MicShare.kt):
 // the overlay's dictation reads it instead of opening the mic, from where
-// "Prism" ended, so what was said right after the word is already there.
+// "Sarah" ended, so what was said right after the word is already there.
+//
+// It never takes the microphone from another app that records. With the
+// owner's "Share the microphone" on (MicAccess.kt), Android lets it record
+// alongside them, so "Sarah" works meanwhile; otherwise it steps aside
+// (MicYield.kt): it stops recording while another app does, and for 10 s after.
 //
 // Android lets a microphone service start only while Prism is in front, so
 // it starts from the wake word's page, when Prism opens, and tries after a
@@ -28,7 +33,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.os.Handler
 import android.os.IBinder
@@ -42,20 +49,19 @@ import at.quickme.prism.PrismAssistantSession
 import at.quickme.prism.R
 import at.quickme.prism.Speaker
 import at.quickme.prism.core.WakeSpeech
-import com.k2fsa.sherpa.onnx.FeatureConfig
-import com.k2fsa.sherpa.onnx.KeywordSpotter
-import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
-import com.k2fsa.sherpa.onnx.OnlineModelConfig
-import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import kotlin.math.sqrt
 
 private const val TAG = "PrismWake"
 private const val ONGOING_ID = 0x3a7e
 private const val SAMPLE_RATE = 16_000
-private const val CHUNK = 1600 // 100 ms
+private const val CHUNK = WakeFeatures.STEP // 80 ms, the model's step
 
-/** After a detection, the next one counts only this much later (one "Prism" is often heard twice). */
+/** After a detection, the next one counts only this much later (the word scores high for a few steps). */
 private const val COOLDOWN_MS = 2000L
+private const val COOLDOWN_STEPS = (COOLDOWN_MS * SAMPLE_RATE / 1000 / CHUNK).toInt()
+
+/** After the dictation or an answer read aloud, a word counts once it ended after them: it scores up to 0.3 s after it ended. */
+private const val QUIET_AFTER_STEPS = 5
 
 /** This long of nothing but zeros: Android gives the service silence. */
 private const val SILENT_MS = 3000L
@@ -112,15 +118,13 @@ class WakeWordService : Service() {
             fail("Prism may not use the microphone")
             return
         }
-        var tuning = WakeWord.tuning.value
-        val spotter = try {
-            KeywordSpotter(assets, config(tuning))
-        } catch (e: Throwable) { // UnsatisfiedLinkError without the engine, IllegalArgumentException for the model
-            Log.e(TAG, "no keyword spotter", e)
-            fail("The wake word's engine didn't load: ${e.message}")
+        val model = try {
+            WakeModel(assets)
+        } catch (e: Throwable) { // UnsatisfiedLinkError without LiteRT, IOException or IllegalArgumentException for the models
+            Log.e(TAG, "no wake word model", e)
+            fail("The wake word's model didn't load: ${e.message}")
             return
         }
-        var stream = spotter.createStream(WakeWord.keywords(tuning))
         val record = try {
             val min = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             AudioRecord(
@@ -131,21 +135,29 @@ class WakeWordService : Service() {
                 maxOf(min, CHUNK * 2 * 4),
             ).also { check(it.state == AudioRecord.STATE_INITIALIZED) { "the microphone didn't open" } }
         } catch (e: RuntimeException) {
-            stream.release()
-            spotter.release()
+            model.close()
             fail("No microphone: ${e.message}")
             return
         }
+        // Other apps' recordings of the mic (ours is the one of our session): step aside for them.
+        val audioManager = getSystemService(AudioManager::class.java)
+        val yielding = MicYield()
+        fun others(configs: List<AudioRecordingConfiguration>) = configs.count {
+            it.clientAudioSessionId != record.audioSessionId && it.clientAudioSource in MicYield.MIC_SOURCES
+        }
+        val recordings = object : AudioManager.AudioRecordingCallback() {
+            override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
+                yielding.seen(others(configs), SystemClock.elapsedRealtime())
+            }
+        }
+        audioManager.registerAudioRecordingCallback(recordings, main)
+        yielding.seen(others(audioManager.activeRecordingConfigurations), SystemClock.elapsedRealtime())
         val pcm = ShortArray(CHUNK)
-        val samples = FloatArray(CHUNK)
+        var filled = 0
         val shared = WakeWord.audio
-        // Whether the stream hears the mic now; how many samples it was fed
-        // and where they are in the shared recording; how many decodes it
-        // made. Where the word ended comes from them (WakeSpeech.wordEndAt).
-        var spotting = false
-        var fed = 0L
-        val runs = at.quickme.prism.core.FedRuns()
-        var decodes = 0L
+        // Steps the model made, and the first at which a detection counts again.
+        var steps = 0L
+        var quietUntil = 0L
         var live = true
         var lastSound = SystemClock.elapsedRealtime()
         var lastCheck = 0L
@@ -160,11 +172,14 @@ class WakeWordService : Service() {
             Log.i(TAG, "listening")
             var recording = true
             while (running) {
-                // Something records the mic itself (Google's recognizer), or
-                // Speaker reads an answer aloud with no overlay to listen
-                // after it: pause capture. With the overlay open it goes on,
-                // so the dictation reads it the moment Speaker stops.
-                if (shared.held || (Speaker.speaking && PrismAssistantSession.current == null)) {
+                // Something records the mic itself (Google's recognizer,
+                // another app) and Android doesn't let us share it, or Speaker
+                // reads an answer aloud with no overlay to listen after it:
+                // pause capture. With the overlay open it goes on, so the
+                // dictation reads it the moment Speaker stops.
+                val aside = !MicAccess.active.value && yielding.yielding(SystemClock.elapsedRealtime())
+                WakeWord.setYielding(aside)
+                if (aside || shared.held || (Speaker.speaking && PrismAssistantSession.current == null)) {
                     if (recording) {
                         shared.setLive(false)
                         live = false
@@ -182,32 +197,34 @@ class WakeWordService : Service() {
                         return
                     }
                     recording = true
-                    spotting = false
+                    // Afresh: what it heard before the pause is no part of what comes.
+                    model.reset()
+                    filled = 0
                     lastSound = SystemClock.elapsedRealtime()
                     shared.setLive(true)
                     live = true
                 }
-                val n = record.read(pcm, 0, pcm.size)
+                val n = record.read(pcm, filled, CHUNK - filled)
                 if (n < 0) {
                     fail("Microphone read failed ($n)")
                     return
                 }
-                if (n == 0) continue
+                filled += n
+                if (filled < CHUNK) continue
+                filled = 0
                 var sum = 0.0
                 var zeros = true
-                for (i in 0 until n) {
+                for (i in 0 until CHUNK) {
                     val s = pcm[i] / 32768f
                     if (pcm[i].toInt() != 0) zeros = false
-                    samples[i] = s
                     sum += s * s
                 }
-                WakeWord.setLevel((sqrt(sum / n).toFloat() * 8f).coerceAtMost(1f))
-                val chunkStart = shared.position
-                shared.write(pcm, n)
-                val chunkEnd = chunkStart + n
+                WakeWord.setLevel((sqrt(sum / CHUNK).toFloat() * 8f).coerceAtMost(1f))
+                shared.write(pcm, CHUNK)
+                val chunkEnd = shared.position
                 val now = SystemClock.elapsedRealtime()
                 if (!zeros) lastSound = now
-                // Sound again after Android's silence: shared at once, before the spotter may hear "Prism" in it.
+                // Sound again after Android's silence: shared at once, before the model may hear "Sarah" in it.
                 if (!zeros && !live) {
                     shared.setLive(true)
                     live = true
@@ -219,41 +236,22 @@ class WakeWordService : Service() {
                     // Silence is no audio to share: the dictation opens the mic itself.
                     shared.setLive(!silenced)
                     live = !silenced
-                    // The owner moved a slider: a stream with the new keywords.
-                    val wanted = WakeWord.tuning.value
-                    if (wanted.threshold != tuning.threshold || wanted.boost != tuning.boost) {
-                        tuning = wanted
-                        stream.release()
-                        stream = spotter.createStream(WakeWord.keywords(tuning))
-                        fed = 0L
-                        runs.clear()
-                        decodes = 0L
-                        spotting = false
-                    }
                 }
+                // The model hears all that is recorded, so it knows the last
+                // seconds whenever a detection counts again.
+                val score = model.step(pcm) ?: continue
+                steps++
                 // The dictation reads (the word there is no call), or an
-                // answer is read aloud (its own "Prism" neither): only shared.
+                // answer is read aloud (its own "Sarah" neither).
+                // Nor a word that ended meanwhile, still in the model's last steps.
                 if (shared.tapped || Speaker.speaking) {
-                    spotting = false
+                    quietUntil = steps + QUIET_AFTER_STEPS
                     continue
                 }
-                if (!spotting) {
-                    // Afresh: what it heard before the pause is no part of what comes.
-                    spotter.reset(stream)
-                    runs.begin(fed, chunkStart)
-                    spotting = true
-                }
-                stream.acceptWaveform(if (n == CHUNK) samples else samples.copyOf(n), SAMPLE_RATE)
-                fed += n
-                while (spotter.isReady(stream)) {
-                    spotter.decode(stream)
-                    decodes++
-                    val result = spotter.getResult(stream)
-                    if (result.keyword.isNotBlank()) {
-                        val end = WakeSpeech.wordEndAt(result.timestamps, decodes - 1, spotter.config.numTrailingBlanks + 1, runs, chunkEnd)
-                        spotter.reset(stream)
-                        main.post { onDetected(end) }
-                    }
+                if (score >= WakeWord.tuning.value.threshold && steps >= quietUntil) {
+                    quietUntil = steps + COOLDOWN_STEPS
+                    val end = WakeSpeech.wordEndAt(chunkEnd)
+                    main.post { onDetected(end, score) }
                 }
             }
         } catch (e: InterruptedException) {
@@ -262,11 +260,12 @@ class WakeWordService : Service() {
             Log.e(TAG, "listening failed", e)
             fail("Listening failed: ${e.message}")
         } finally {
+            audioManager.unregisterAudioRecordingCallback(recordings)
+            WakeWord.setYielding(false)
             shared.setLive(false)
             runCatching { record.stop() }
             record.release()
-            stream.release()
-            spotter.release()
+            model.close()
         }
     }
 
@@ -280,8 +279,8 @@ class WakeWordService : Service() {
         }
     }
 
-    /** Main thread. [end]: where the word ended in the shared recording, for the dictation to start at. */
-    private fun onDetected(end: Long) {
+    /** Main thread. [end]: where the word ended in the shared recording, for the dictation to start at; [score]: the model's. */
+    private fun onDetected(end: Long, score: Float) {
         if (!WakeWord.enabled(this)) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastDetection < COOLDOWN_MS) return
@@ -300,15 +299,15 @@ class WakeWordService : Service() {
             PrismAssistantService.Woke.Listening -> "The assistant listened again"
             else -> "Prism isn't the digital assistant"
         }
-        Log.i(TAG, "heard: $outcome")
-        WakeWord.detected(this, Detection(System.currentTimeMillis(), outcome))
+        Log.i(TAG, "heard (%.2f): %s".format(score, outcome))
+        WakeWord.detected(this, Detection(System.currentTimeMillis(), outcome, score))
     }
 
     private fun ongoing(): Notification {
         val page = PendingIntent.getActivity(this, 0, WakeWordActivity.intent(this), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, WakeWord.CHANNEL)
             .setSmallIcon(R.drawable.ic_mic)
-            .setContentTitle("Listening for “Prism”")
+            .setContentTitle("Listening for “Sarah”")
             .setContentText("On the phone only")
             .setContentIntent(page)
             .setOngoing(true)
@@ -320,23 +319,6 @@ class WakeWordService : Service() {
 
     companion object {
         @Volatile private var promoted = false
-
-        private fun config(t: WakeTuning) = KeywordSpotterConfig(
-            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
-            modelConfig = OnlineModelConfig(
-                transducer = OnlineTransducerModelConfig(
-                    encoder = "kws/encoder.int8.onnx",
-                    decoder = "kws/decoder.onnx",
-                    joiner = "kws/joiner.int8.onnx",
-                ),
-                tokens = "kws/tokens.txt",
-                modelType = "zipformer2",
-                numThreads = 1,
-            ),
-            keywordsFile = "kws/keywords.txt",
-            keywordsScore = t.boost,
-            keywordsThreshold = t.threshold,
-        )
 
         internal fun start(c: Context) {
             c.startForegroundService(Intent(c, WakeWordService::class.java))
