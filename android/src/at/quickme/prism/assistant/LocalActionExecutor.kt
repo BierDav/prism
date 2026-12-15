@@ -18,6 +18,7 @@ import at.quickme.prism.assistant.core.GatewayHome
 import at.quickme.prism.assistant.core.HomeClient
 import at.quickme.prism.assistant.core.HomeDevices
 import at.quickme.prism.assistant.core.HomeFollowUp
+import at.quickme.prism.assistant.core.HomeRequest
 import at.quickme.prism.assistant.core.JevProtocol
 import at.quickme.prism.assistant.core.LocalActionResult
 import at.quickme.prism.assistant.core.LocalCapability
@@ -135,6 +136,9 @@ internal class LocalActionExecutor(
         var devices = home.devices(HomeDevices.FRESH_MS)
         if (devices.isEmpty()) return LocalActionResult.Fallback("no_smarthome_devices")
 
+        // Said in words read here ("Turn LED off and main light on"): no second call to System One.
+        HomeRequest.plan(utterance, devices)?.let { return runPlan(home, it, conversation) }
+
         val rooms = devices.map { it.room }.filter { it.isNotEmpty() }.distinct()
         val localMatch = SmartHome.find(utterance, devices).isNotEmpty() || SmartHome.room(utterance, rooms) != null
         val localWhole = SmartHome.wholeHome(utterance)
@@ -150,10 +154,10 @@ internal class LocalActionExecutor(
             ?.takeIf { (details.probability("home_target") ?: 0.0) >= JevProtocol.CHOICE_THRESHOLD }
 
         val change = when (action) {
-            "on" -> GatewayHome.Change(on = true)
-            "off" -> GatewayHome.Change(on = false)
-            "dim" -> GatewayHome.Change(on = true, brightness = 30)
-            "brighten" -> GatewayHome.Change(on = true, brightness = 100)
+            "on" -> HomeRequest.change(HomeRequest.Action.ON)
+            "off" -> HomeRequest.change(HomeRequest.Action.OFF)
+            "dim" -> HomeRequest.change(HomeRequest.Action.DIM)
+            "brighten" -> HomeRequest.change(HomeRequest.Action.BRIGHTEN)
             else -> return LocalActionResult.Fallback("unsupported_home_action:$action")
         }
         // A follow-up that names nothing ("and off again") goes where this conversation's last change went.
@@ -185,6 +189,14 @@ internal class LocalActionExecutor(
         } ?: return LocalActionResult.Fallback("no_matching_smarthome_targets")
         val done = home.control(target, change)
         HomeFollowUp.shared.remember(conversation, target, kindFor, System.currentTimeMillis())
+        // Device by device, as Google Home reads them back: never "on" for one that didn't change.
+        return LocalActionResult.Done(GatewayHome.summary(done))
+    }
+
+    /** Each step of a request read here, in order; a follow-up goes where the last went. */
+    private suspend fun runPlan(home: HomeClient, steps: List<HomeRequest.Step>, conversation: String): LocalActionResult {
+        val done = home.control(steps.map { it.target to it.change })
+        HomeFollowUp.shared.remember(conversation, steps.last().target, null, System.currentTimeMillis())
         return LocalActionResult.Done(GatewayHome.summary(done))
     }
 

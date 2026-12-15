@@ -323,7 +323,7 @@ wakes Messages when the bridge says the phone doesn't answer and asks the
 owner to pair again when it was unpaired (`Gmessages.kt`,
 `docs/gmessages-bridge.md`).
 
-**Google Home.** The assistant lists the owner's Google Home devices and switches their lights, plugs and switches (home_devices, home_control) through the CLIProxy MCP gateway's `googlehome` server, so Google Home is connected there, not on the phone (ADR 0004, `assistant/core/GatewayHome.kt`).
+**Google Home.** The assistant lists the owner's Google Home devices and switches their lights, plugs and switches (home_devices, home_control) through the CLIProxy MCP gateway's `googlehome` server, so Google Home is connected there, not on the phone (ADR 0004, `assistant/core/GatewayHome.kt`). A plain request ("Turn LED off and main light on", "alle Lichter an") runs on the phone without a model (`assistant/core/HomeRequest.kt`), and every answer says device by device what Google Home confirms, never "on" for a light that didn't change.
 
 The calls, their objects and the push stream are `shared/`'s
 (`PrismReplica.client`, `PrismClient`, `Api.kt`, `RelayStream`), as on the
