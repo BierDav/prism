@@ -65,14 +65,15 @@ sh -c 'l=/data/local/tmp/prism-start.lock; if ! mkdir "$l" 2>/dev/null; then if 
   9 an old server can't be killed.
 - Check: `pidof prism_shell` (exit 0 = running). A host counts the start
   as done when the starter prints `info: prism_shell pid is <pid>`.
-- Each host keeps, on an adb server of its own (loopback port 5038, no USB,
-  the shared key only), the best transport there is: wireless debugging
+- Each host keeps, on its own adb server (127.0.0.1:5037, so `agent-device`,
+  T3's device panel and the agents see the phone as they see a USB device;
+  fleet gives it the shared key), the best transport there is: wireless debugging
   (adbd over TLS) while the phone has it, and the server's own adb endpoint,
   `<NetBird IP>:15555` (below), always, which is the way in on cellular.
   While the server runs the hosts find wireless debugging's port through it
   (adbd's listening sockets, uid 2000, in `/proc/net/tcp`), and connect only
-  to a port that answers adb's CNXN with STLS. USB stays with each host's own
-  adb server; fleet's `adb` prefers it. Nobody runs `adb tcpip 5555`: plain
+  to a port that answers adb's CNXN with STLS. A USB connection is there as
+  well when the phone is plugged in; fleet's `adb -s david-pixel` prefers it. Nobody runs `adb tcpip 5555`: plain
   adb on every interface is how the phone caught THost9. If the phone asks to
   allow a computer's key, deny it: the hosts' key is paired, and neither
   wireless debugging nor 15555 asks.
@@ -189,7 +190,9 @@ as narrow as adbd's wireless debugging, or narrower:
   endpoint stops listening and ends its connections. Connections must come from
   100.64.0.0/10.
 - **Who**: the setting `adb_keys` (fleet's `hosts/david-pixel/default.nix`,
-  pushed by the workers like the other settings): one or more `adbkey.pub` lines.
+  pushed by the workers like the other settings): one or more `adbkey.pub` lines:
+  the shared key and each dev host's own (the endpoint names no key it wants,
+  so adb offers its server's own key).
   Without it the endpoint doesn't listen. A rotation is a settings change; a
   connection whose key is no longer listed ends.
 - **How**: as wireless debugging does. The host's CNXN is answered with STLS, and
@@ -328,7 +331,8 @@ Once, when fleet gives the dev hosts the shared adb key (`prism host`):
    notification (pull the shade down, or the heads-up; "Enter code"),
    leaving the dialog open. The fallback without Prism, on a dev host:
    `phone-adb pair <NetBird IP>:<pairing port>` (fleet), which pairs the
-   shared key on `prism host`'s adb server.
+   shared key through a short-lived adb server of its own, as `prism host`
+   does.
 4. A host pairs, starts the server within a minute and connects to it over
    wireless debugging and on NetBird port 15555. "Pair with the cluster" says
    "Paired". Prism's "Shell access" screen then says "running as uid 2000";

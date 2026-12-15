@@ -1340,18 +1340,24 @@ settings are environment variables:
 | `PRISM_HOST_T3_CLIENT_TOKEN_EXPIRES_AT` | Optional Unix expiry timestamp for the host's client credential, for expiry reminders. |
 | `PRISM_HOST_COMPACT_PERCENT`, `PRISM_HOST_RETENTION_BYTES`, `PRISM_HOST_RETENTION_HANDLES` | When the replica counts as under retention pressure: its files at 75% (default) of 64 MiB (default; 65,536 handles), Rocky's limits. |
 | `PRISM_ROCKY_STATUS_EVERY` | As for a worker ("Rocky's own status"). |
-| `PRISM_HOST_ADB_KEY_FILE`, `PRISM_HOST_ADB_DEVICES` | adb to the owner's devices (below): the shared adb private key (`<file>.pub` beside it is copied too) and the devices, a JSON list. Without both, the host runs no adb. |
-| `PRISM_HOST_ADB`, `PRISM_HOST_ADB_PORT`, `PRISM_HOST_ADB_DIR` | The adb binary (default `adb` on `PATH`), its server's loopback port (default 5038) and its directory (default `<PRISM_HOST_DATA>/../adb`: the key under `home/.android/`, and `status.json`). |
+| `PRISM_HOST_ADB_DEVICES` | adb to the owner's devices (below): the devices, a JSON list. Without it, the host keeps no adb. |
+| `PRISM_HOST_ADB`, `PRISM_HOST_ADB_PORT`, `PRISM_HOST_ADB_DIR` | The adb binary (default `adb` on `PATH`), the adb server's loopback port (default 5037, the host's own; 5038 with a key of its own) and the directory for `status.json` (default `<PRISM_HOST_DATA>/../adb`). |
+| `PRISM_HOST_ADB_KEY_FILE`, `PRISM_HOST_ADB_SERVER` | The devices' key, copied to `<PRISM_HOST_ADB_DIR>/home/.android/`: pairing pairs it through a short-lived adb server on port 5039 (the host's shared server would pair its own key). With `PRISM_HOST_ADB_SERVER=own`, the host runs an adb server of its own with it (port 5038, no USB) in place of the shared one. |
 | `PRISM_HOST_SHIZUKU_RELAY_TOKEN(_FILE)` | The relay token that reads the topic `prism-shell` (the user `shizuku-bootstrap`). Without it, the devices are checked on a timer only. The relay's URL comes from a device's settings (`relay_url`), else `PRISM_HOST_SHIZUKU_RELAY_URL`. |
 
 ### adb to the owner's devices
 
-`prism host` keeps the owner's Android devices on an adb server of its own
-(`worker/src/shizuku.rs`), so fleet's `adb` reaches them from any dev host
-without the cluster. The server listens on `127.0.0.1:5038` with no USB, no
-emulators, no mDNS connections and no TCP keepalive, and its only key is the
-shared one (`PRISM_HOST_ADB_KEY_FILE`), which the phone has paired and the TV
-has allowed. USB stays with the host's own adb server.
+`prism host` keeps the owner's Android devices connected on the host's own
+adb server (`worker/src/shizuku.rs`, `127.0.0.1:5037`), so every tool on the
+host sees them as it sees a USB device: fleet's `adb`, `agent-device` and
+T3's device panel, the agents and the owner alike, from wherever the host
+is. fleet gives that server the shared key (`ADB_VENDOR_KEYS`), which the
+phone has paired and the TV has allowed, and no TCP keepalive, which would
+keep the phone's radio awake; the devices' `adb_keys` list each host's own
+key as well, since the shell server's endpoint asks for no particular key and
+adb then offers the host's own. With `PRISM_HOST_ADB_SERVER=own` it runs an
+adb server of its own instead (port 5038, no USB, no emulators, no mDNS
+connections, the key only).
 
 Each device in `PRISM_HOST_ADB_DEVICES` gets a keeper:
 
@@ -1378,9 +1384,11 @@ the shell server over adbd, behind a lock on the device so that only one
 host runs the starter. It never runs `adb tcpip`, and it connects only to
 ports that answer adb's CNXN with STLS (or to the fixed `start` port). A
 `down` or `pair` on the relay topic `prism-shell` wakes the device's keeper
-at once; a `pair` is paired by the first host to get there. A timed check
-runs a command through each transport, since without keepalive a dead one
-would otherwise stay `device`.
+at once; a `pair` is paired by the first host to get there. Every minute it
+looks for its transports on the local server only and reconnects one that is
+gone (an agent's `adb kill-server`); every `check` seconds it runs a command
+through each, since without keepalive a dead one would otherwise stay
+`device`, and looks for adbd's port again.
 
 `<PRISM_HOST_ADB_DIR>/status.json` has, per device, the serial to use
 (`serial`, and `transport`: `adbd`, `shizuku` or `start`), both transports,

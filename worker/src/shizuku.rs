@@ -2,11 +2,14 @@
 //! server (`prism_shell`, Shizuku's API; `android/shizuku/README.md`) as the
 //! way in when nothing else is.
 //!
-//! The host runs an adb server of its own on loopback (`PRISM_HOST_ADB_PORT`,
-//! 5038): no USB, no emulators, no mDNS connections, no TCP keepalive, and
-//! the devices' key (`PRISM_HOST_ADB_KEY_FILE`) as its only key. USB stays
-//! with the host's own adb server on 5037; fleet's `adb` prefers a device's
-//! USB transport over this server's.
+//! The host keeps the devices connected on its own adb server
+//! (`127.0.0.1:5037`), so every tool on it sees them as it sees a USB device:
+//! fleet's `adb`, `agent-device`, T3's device panel. The host gives that
+//! server the devices' key (ADB_VENDOR_KEYS) and no TCP keepalive. Pairing
+//! goes through a short-lived server with that key alone
+//! (`PRISM_HOST_ADB_KEY_FILE`), since adb pairs its server's own key. With
+//! `PRISM_HOST_ADB_SERVER=own` it runs an adb server of its own instead (port
+//! 5038, no USB, no emulators, no mDNS connections, that key only).
 //!
 //! For each device (`PRISM_HOST_ADB_DEVICES`) it keeps, in this order of
 //! preference:
@@ -16,8 +19,8 @@
 //!    (adbd's listening sockets in `/proc/net/tcp`), or a fixed one (the
 //!    watch's, through the phone's bridge). Only a port that answers adb's
 //!    CNXN with STLS is connected to.
-//! 2. **the shell server's adb endpoint** on NetBird port 15555 (TLS, this
-//!    key only, NetBird only): the way in on cellular, where wireless
+//! 2. **the shell server's adb endpoint** on NetBird port 15555 (TLS, the
+//!    keys in the device's `adb_keys` only, NetBird only): the way in on cellular, where wireless
 //!    debugging is off.
 //!
 //! When neither answers it starts the shell server over adbd (TLS, or a
@@ -27,7 +30,9 @@
 //!
 //! Signals on the relay topic `prism-shell` (a `down` with the
 //! wireless-debugging port, a `pair` with the pairing port and code) wake the
-//! device's keeper at once; without them it checks every `check` seconds.
+//! device's keeper at once. Every minute it looks for its transports on the
+//! local server and reconnects one that is gone; every `check` seconds it
+//! runs a command through each and looks for adbd's port again.
 //! Several hosts may start a server at once: the start command takes a lock
 //! on the device, so only one runs the starter.
 //!
@@ -56,7 +61,12 @@ const PAIR_MAX_AGE_SECS: i64 = 120;
 const RETRY_MIN_SECS: u64 = 60;
 const TOPIC: &str = "prism-shell";
 const PRISM_PACKAGE: &str = "at.quickme.prism";
-const DEFAULT_SERVER_PORT: u16 = 5038;
+/// This host's own adb server, with `PRISM_HOST_ADB_KEY_FILE`.
+const OWN_SERVER_PORT: u16 = 5038;
+/// The host's shared adb server (adb's default), without.
+const SHARED_SERVER_PORT: u16 = 5037;
+/// The short-lived server that pairs the devices' key with the shared server.
+const PAIR_SERVER_PORT: u16 = 5039;
 const SHELL_UID: u32 = 2000;
 
 /// adb's CNXN and STLS commands (little-endian ASCII).
@@ -281,8 +291,14 @@ pub trait AdbOps {
 #[derive(Clone, Debug)]
 pub struct Adb {
     bin: String,
-    home: PathBuf,
+    /// The HOME of this host's own server, which holds its key; `None` with
+    /// the host's shared server, which has its keys already.
+    home: Option<PathBuf>,
     port: u16,
+    /// With the shared server: a HOME holding the devices' key, which
+    /// pairing uses through a short-lived server of its own (the shared
+    /// server would pair its own key instead).
+    pair_home: Option<PathBuf>,
 }
 
 impl Adb {
@@ -292,9 +308,11 @@ impl Adb {
             // An address adb treats as remote: a client never starts a server
             // of its own, only [`run_server`] does.
             .env("ADB_SERVER_SOCKET", format!("tcp:127.0.0.1:{}", self.port))
-            .env("HOME", &self.home)
             .stdin(Stdio::null())
             .kill_on_drop(true);
+        if let Some(home) = &self.home {
+            cmd.env("HOME", home);
+        }
         cmd
     }
 
@@ -327,6 +345,19 @@ impl Adb {
         } else {
             let stderr = String::from_utf8_lossy(&out.stderr);
             Err(format!("{stdout}{stderr}").trim().to_string())
+        }
+    }
+}
+
+impl Adb {
+    /// `adb pair` on this server, which pairs the server's own key. The code
+    /// goes on stdin, not on the command line.
+    async fn pair_on_server(&self, target: &str, code: &str) -> Result<(), String> {
+        let out = self.run(&["pair", target], Some(code), ADB_TIMEOUT).await?;
+        if out.contains("Successfully paired") {
+            Ok(())
+        } else {
+            Err(out.trim().to_string())
         }
     }
 }
@@ -373,18 +404,53 @@ impl AdbOps for Adb {
     }
 
     async fn pair(&self, target: &str, code: &str) -> Result<(), String> {
-        // The code goes on stdin, not on the command line.
-        let out = self.run(&["pair", target], Some(code), ADB_TIMEOUT).await?;
-        if out.contains("Successfully paired") {
-            Ok(())
-        } else {
-            Err(out.trim().to_string())
+        if let (None, Some(home)) = (&self.home, &self.pair_home) {
+            return pair_with_key(&self.bin, home, target, code).await;
         }
+        self.pair_on_server(target, code).await
     }
 
     async fn is_adbd_tls(&self, address: &str, port: u16) -> bool {
         is_adbd_tls(address, port).await
     }
+}
+
+/// Pairs the key in `home` through a short-lived adb server of its own on
+/// [`PAIR_SERVER_PORT`] (no USB, no emulators): adb pairs its server's key.
+async fn pair_with_key(bin: &str, home: &Path, target: &str, code: &str) -> Result<(), String> {
+    let adb = Adb {
+        bin: bin.into(),
+        home: Some(home.to_path_buf()),
+        port: PAIR_SERVER_PORT,
+        pair_home: None,
+    };
+    let listen = format!("tcp:localhost:{PAIR_SERVER_PORT}");
+    let mut cmd = adb.command(&["-L", &listen, "nodaemon", "server"]);
+    cmd.env_remove("ADB_SERVER_SOCKET")
+        .env("ADB_USB", "0")
+        .env("ADB_EMU", "0")
+        .env("ADB_MDNS_AUTO_CONNECT", "0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Killed when it goes out of scope.
+    let _server = cmd
+        .spawn()
+        .map_err(|err| format!("adb server for pairing: {err}"))?;
+    let mut up = false;
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", PAIR_SERVER_PORT))
+            .await
+            .is_ok()
+        {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !up {
+        return Err("the adb server for pairing didn't start".into());
+    }
+    adb.pair_on_server(target, code).await
 }
 
 /// CNXN, as adb's host sends it first: version, max payload, "host::".
@@ -461,6 +527,8 @@ pub struct Keeper {
     /// The pairing port in use, never probed.
     pub pairing_port: Option<u16>,
     pub failures: u32,
+    /// When a full check last ran a command through each transport.
+    pub last_probe: i64,
 }
 
 impl Keeper {
@@ -577,10 +645,41 @@ async fn adbd_port(
     None
 }
 
+/// A quick check between full ones: whether the transports it keeps are still
+/// on the adb server, and reconnects one that is gone (an agent's `adb
+/// kill-server`). It asks only the local server unless one is gone, so it
+/// costs the device's radio nothing. False when a full check is needed.
+pub async fn check_local(adb: &impl AdbOps, keeper: &mut Keeper, now: i64) -> bool {
+    let kept: Vec<String> = [
+        &keeper.status.serial,
+        &keeper.status.adbd,
+        &keeper.status.shizuku,
+    ]
+    .into_iter()
+    .flatten()
+    .cloned()
+    .collect::<std::collections::BTreeSet<_>>()
+    .into_iter()
+    .collect();
+    if kept.is_empty() || keeper.server_down {
+        return false;
+    }
+    for serial in &kept {
+        if ensure(adb, serial, false).await.is_err() {
+            return false;
+        }
+    }
+    keeper.status.checked = now;
+    true
+}
+
 /// One check of a device: keeps the best transport there is and starts the
 /// shell server when its endpoint doesn't answer.
 pub async fn check(adb: &impl AdbOps, device: &Device, keeper: &mut Keeper, probe: bool, now: i64) {
     let addr = &device.address;
+    if probe {
+        keeper.last_probe = now;
+    }
     let shizuku_serial = device.shizuku.map(|p| format!("{addr}:{p}"));
     if keeper.server_down
         && let Some(serial) = &shizuku_serial
@@ -883,12 +982,16 @@ async fn run_server(adb: Adb, shared: Arc<Shared>) {
     }
 }
 
+/// How often the transports are looked for on the local adb server between
+/// full checks.
+const LOCAL_POLL: Duration = Duration::from_secs(60);
+
 async fn keep_device(adb: Adb, shared: Arc<Shared>, index: usize) {
     let device = shared.devices[index].clone();
     let mut keeper = Keeper::default();
     // Let the server come up.
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let mut probe = false;
+    let mut signaled = true;
     loop {
         let pending = std::mem::take(&mut *shared.pending[index].lock().expect("pending lock"));
         if let Some(down) = pending.server_down {
@@ -903,7 +1006,13 @@ async fn keep_device(adb: Adb, shared: Arc<Shared>, index: usize) {
 
         let now = unix_now();
         let before = keeper.status.transport;
-        check(&adb, &device, &mut keeper, probe, now).await;
+        // A full check when a signal came, when the last one failed, or every
+        // `check` seconds (then with a command through each transport);
+        // between them only the local server is asked.
+        let due = now - keeper.last_probe >= device.check.max(RETRY_MIN_SECS) as i64;
+        if signaled || due || keeper.failures > 0 || !check_local(&adb, &mut keeper, now).await {
+            check(&adb, &device, &mut keeper, due && !signaled, now).await;
+        }
         if keeper.status.transport != before {
             eprintln!(
                 "prism-worker: adb: {}: {} ({})",
@@ -914,10 +1023,14 @@ async fn keep_device(adb: Adb, shared: Arc<Shared>, index: usize) {
         }
         *shared.status[index].lock().expect("status lock") = keeper.status.clone();
         shared.write_status(now);
-        // A timed check probes its transports; one a signal wakes doesn't.
-        probe = tokio::time::timeout(keeper.wait(&device), shared.wake[index].notified())
+        let wait = if keeper.failures == 0 && keeper.status.serial.is_some() {
+            keeper.wait(&device).min(LOCAL_POLL)
+        } else {
+            keeper.wait(&device)
+        };
+        signaled = tokio::time::timeout(wait, shared.wake[index].notified())
             .await
-            .is_err();
+            .is_ok();
     }
 }
 
@@ -1068,10 +1181,7 @@ fn env(name: &str) -> Option<String> {
 /// Runs the host's adb server, a keeper per device and the signal listener,
 /// when `PRISM_HOST_ADB_KEY_FILE` and `PRISM_HOST_ADB_DEVICES` are set.
 pub async fn run(work: Arc<HostWork>) {
-    let (Some(key_file), Some(devices)) = (
-        env("PRISM_HOST_ADB_KEY_FILE"),
-        env("PRISM_HOST_ADB_DEVICES"),
-    ) else {
+    let Some(devices) = env("PRISM_HOST_ADB_DEVICES") else {
         return;
     };
     let devices = match parse_devices(&devices) {
@@ -1084,18 +1194,43 @@ pub async fn run(work: Arc<HostWork>) {
     let dir = env("PRISM_HOST_ADB_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| work.data_dir.parent().unwrap_or(&work.data_dir).join("adb"));
-    let home = dir.join("home");
-    if let Err(err) = install_key(Path::new(&key_file), &home) {
-        eprintln!("prism-worker: adb: the key {key_file}: {err}");
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        eprintln!("prism-worker: adb: {}: {err}", dir.display());
+        return;
+    }
+    // The devices' key, if given, under `<dir>/home/.android/`. With
+    // PRISM_HOST_ADB_SERVER=own the host runs an adb server of its own with
+    // it; by default it uses the host's shared server (the one `adb`,
+    // `agent-device` and T3 use, which has the key as ADB_VENDOR_KEYS), and
+    // the key only pairs.
+    let own_server = env("PRISM_HOST_ADB_SERVER").as_deref() == Some("own");
+    let key_home = match env("PRISM_HOST_ADB_KEY_FILE") {
+        Some(key_file) => {
+            let home = dir.join("home");
+            if let Err(err) = install_key(Path::new(&key_file), &home) {
+                eprintln!("prism-worker: adb: the key {key_file}: {err}");
+                return;
+            }
+            Some(home)
+        }
+        None => None,
+    };
+    if own_server && key_home.is_none() {
+        eprintln!("prism-worker: adb: PRISM_HOST_ADB_SERVER=own needs PRISM_HOST_ADB_KEY_FILE");
         return;
     }
     let port = env("PRISM_HOST_ADB_PORT")
         .and_then(|p| p.parse().ok())
-        .unwrap_or(DEFAULT_SERVER_PORT);
+        .unwrap_or(if own_server {
+            OWN_SERVER_PORT
+        } else {
+            SHARED_SERVER_PORT
+        });
     let adb = Adb {
         bin: env("PRISM_HOST_ADB").unwrap_or_else(|| "adb".into()),
-        home,
+        home: key_home.clone().filter(|_| own_server),
         port,
+        pair_home: key_home.filter(|_| !own_server),
     };
     let shared = Arc::new(Shared {
         status: devices.iter().map(|_| Mutex::default()).collect(),
@@ -1106,14 +1241,14 @@ pub async fn run(work: Arc<HostWork>) {
         status_file: dir.join("status.json"),
         server_port: port,
     });
-    let mut tasks = vec![
-        tokio::spawn(run_server(adb.clone(), Arc::clone(&shared))),
-        tokio::spawn(watch_signals(
-            Arc::clone(&work),
-            adb.clone(),
-            Arc::clone(&shared),
-        )),
-    ];
+    let mut tasks = vec![tokio::spawn(watch_signals(
+        Arc::clone(&work),
+        adb.clone(),
+        Arc::clone(&shared),
+    ))];
+    if own_server {
+        tasks.push(tokio::spawn(run_server(adb.clone(), Arc::clone(&shared))));
+    }
     for index in 0..shared.devices.len() {
         tasks.push(tokio::spawn(keep_device(
             adb.clone(),
@@ -1355,8 +1490,9 @@ mod tests {
         let var = |name| std::env::var(name).unwrap_or_default();
         let adb = Adb {
             bin: "adb".into(),
-            home: PathBuf::from(var("PRISM_LIVE_HOME")),
+            home: Some(PathBuf::from(var("PRISM_LIVE_HOME"))),
             port: var("PRISM_LIVE_ADB_PORT").parse().unwrap(),
+            pair_home: None,
         };
         let device = parse_devices(&format!("[{}]", var("PRISM_LIVE_DEVICE")))
             .unwrap()
@@ -1515,6 +1651,30 @@ mod tests {
         assert_eq!(k.status.transport, Some(Transport::Adbd));
         assert!(fake.log().contains(&"start over p:5557".to_string()));
         assert_eq!(k.failures, 0);
+    }
+
+    #[tokio::test]
+    async fn the_local_check_reconnects_after_kill_server() {
+        let fake = Fake {
+            endpoint: Some("p:15555".into()),
+            server: Mutex::new(true),
+            ..Fake::default()
+        };
+        let mut k = Keeper::default();
+        check(&fake, &phone(), &mut k, false, 1).await;
+        assert!(check_local(&fake, &mut k, 2).await);
+        // Nothing but the local server was asked.
+        assert_eq!(fake.log(), vec!["connect p:15555".to_string()]);
+        // An agent's `adb kill-server`: the transport is gone, and comes back.
+        fake.connected.lock().unwrap().clear();
+        assert!(check_local(&fake, &mut k, 3).await);
+        assert_eq!(fake.connected(), ["p:15555".to_string()].into());
+        // The endpoint is gone too: a full check is due.
+        fake.connected.lock().unwrap().clear();
+        *fake.server.lock().unwrap() = false;
+        assert!(!check_local(&fake, &mut k, 4).await);
+        // Nothing kept yet: always a full check.
+        assert!(!check_local(&fake, &mut Keeper::default(), 5).await);
     }
 
     #[tokio::test]
