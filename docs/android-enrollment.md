@@ -92,7 +92,7 @@ Steps:
    - Developer options › Wireless debugging: on, on the home Wi-Fi, and tick
      "Always allow on this network" (Prism turns it back on after every
      boot only on networks allowed this way).
-   - Prism › Phone tab › Shell › "Pair with the cluster". Settings opens
+   - Prism › Phone tab › Shell › "Pair with the dev hosts". Settings opens
      at Wireless debugging: tap it, then "Pair device with pairing code",
      and type the six-digit code into Prism's notification ("Enter code",
      from the heads-up or the shade) while the dialog stays open. Prism
@@ -103,10 +103,10 @@ Steps:
    - Within a minute a host starts the shell server and connects to the
      phone over wireless debugging and on NetBird port 15555 (the shell
      server's own endpoint, the way in on cellular), and "Pair with the
-     cluster" says "Paired". Phone tab › Shell › "Shell access" says
+     dev hosts" says "Paired". Phone tab › Shell › "Shell access" says
      "running as uid 2000"; "Test: run id" shows `uid=2000(shell)`. Nothing
-     turns on adb over TCP 5555: if the screen says adbd listens on 5555,
-     reboot the phone.
+     turns on adb over TCP 5555: if `getprop service.adb.tcp.port` says
+     5555, reboot the phone.
    - That is the only key to approve: agents use fleet's `adb -s
      david-pixel` or `phone-adb` (`phone-adb shell`, `phone-adb logcat`,
      `phone-adb install x.apk`, `phone-adb status`), through `prism host`'s

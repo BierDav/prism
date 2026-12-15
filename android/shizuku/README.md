@@ -16,7 +16,7 @@ asks the owner when an app wants the shell.
 | API for Prism | `Shell.kt` | `Shell.available()`, `statusText()`, `run(argv…)`, `run(timeoutMs, argv…)`, `property(name)`, `listen/unlisten`, `openSetup(context)`, `askCluster()`, `pairCluster(activity)` |
 | Apps | `ShellApps.kt`, `PermissionActivity.kt` | the owner's decisions per package; the prompt |
 | Signal | `Signal.kt` | tells the cluster on the relay when the server is down |
-| Pairing | `Pairing.kt` | "Pair with the cluster": opens Wireless debugging, takes the pairing code in a notification, finds the pairing port and sends both to the cluster |
+| Pairing | `Pairing.kt` | "Pair with the dev hosts": opens Wireless debugging, takes the pairing code in a notification, finds the pairing port and sends both to the dev hosts |
 | Hand-over | `ShellProvider.kt` | provider `at.quickme.prism.shell`, reachable only with `INTERACT_ACROSS_USERS_FULL` and callable only by uid 2000 |
 | Screen | `ShellActivity.kt` | "Shell access", from the Phone tab's Shell row |
 | adb endpoint | `adb/` | adb's device side on NetBird port 15555, for the dev hosts' adb when wireless debugging is off (below) |
@@ -134,14 +134,14 @@ Body:
 
 ### Pair: `state` `pair`
 
-Once per phone, and after a reset: the owner taps "Pair with the cluster" on
+Once per phone, and after a reset: the owner taps "Pair with the dev hosts" on
 the Shell access screen, as Shizuku's manager pairs on Android 11+
 (`Pairing.kt`):
 
 1. Prism turns Wireless debugging on (`WRITE_SECURE_SETTINGS`, on Wi-Fi),
    opens Developer options at Wireless debugging
    (`:settings:fragment_args_key` `toggle_adb_wireless`) and posts a
-   notification (channel "Pairing with the cluster", high importance) with a
+   notification (channel "Pairing with the dev hosts", high importance) with a
    reply field, "Enter code".
 2. The owner taps "Pair device with pairing code". Prism finds the dialog's
    pairing service by mDNS (`_adb-tls-pairing._tcp`, this phone's own
@@ -149,7 +149,7 @@ the Shell access screen, as Shizuku's manager pairs on Android 11+
    notification shows up over the dialog. The owner types the six digits
    into it without leaving the dialog, which would end the code.
 3. Prism checks the code (six ASCII digits; spaces and dashes dropped), waits
-   up to 15 s for the port if it hasn't found it yet, wakes the cluster
+   up to 15 s for the port if it hasn't found it yet, wakes the relay's
    nodes (as for `down`) and sends
 
    ```json
@@ -160,16 +160,21 @@ the Shell access screen, as Shizuku's manager pairs on Android 11+
 
    with the header `Cache: no`: the relay passes it to the subscriber that is
    connected and keeps no copy, so it is never replayed. The code is never
-   logged (Prism logs only `told the cluster: pair (pair)`) nor stored; it
+   logged (Prism logs only `told the dev hosts: pair (pair)`) nor stored; it
    lives in the reply's Intent and in memory until it is sent.
 4. Every host with the phone takes it only live and at most 2 minutes old,
    with `pair_port` 1024..65535 and six digits; after a random wait of up to
    2.5 s each runs `adb pair <NetBird IP>:<pair_port>` with the code on stdin.
    The first pairs the shared key and the pairing port closes for the rest.
-   Then they connect and start the server as on `down`.
-5. Prism shows "Paired" (screen and notification) when a server attaches
-   after the code went out, or "Pairing with the cluster didn't finish" with
-   "Try again" after 90 s. Without a code for 10 minutes it gives up
+   Then they connect and start the server as on `down`; the one that paired
+   tells Prism through the transport it keeps, as adb's shell user:
+   `am broadcast -a at.quickme.prism.shell.PAIRED -p at.quickme.prism`
+   (Prism's receiver requires `WRITE_SECURE_SETTINGS`, which apps get only
+   from adb). It keeps trying for 90 s.
+5. Prism shows "Paired" (screen and notification) when that broadcast comes,
+   or a server attaches, after the code went out; the server usually runs
+   already, so the broadcast is what tells it. Otherwise "Pairing with the
+   dev hosts didn't finish" with "Try again" after 90 s. Without a code for 10 minutes it gives up
    quietly; Cancel on the notification ends it.
 
 ntfy ACL (in selfhosted-platform's ntfy-auth Sealed Secret, maintained by the
@@ -335,7 +340,7 @@ Once, when fleet gives the dev hosts the shared adb key (`prism host`):
    shared key through a short-lived adb server of its own, as `prism host`
    does.
 4. A host pairs, starts the server within a minute and connects to it over
-   wireless debugging and on NetBird port 15555. "Pair with the cluster" says
+   wireless debugging and on NetBird port 15555. "Pair with the dev hosts" says
    "Paired". Prism's "Shell access" screen then says "running as uid 2000";
    "Test: run id" shows `uid=2000(shell)`.
 5. Nothing per host: the shared key is the only one to approve. Agents
@@ -347,7 +352,7 @@ Once, when fleet gives the dev hosts the shared adb key (`prism host`):
 After every reboot: nothing but unlocking the phone once on an allowed Wi-Fi
 with NetBird up. Prism turns Wireless debugging on and reports down with the
 port; a host starts the server and connects again. If it isn't
-back after a few minutes: open "Shell access" and tap "Ask the cluster now";
+back after a few minutes: open "Shell access" and tap "Ask the dev hosts now";
 if Wireless debugging is still off there, turn it on by hand.
 
 On another Wi-Fi network: turn Wireless debugging on once there and tick
@@ -365,7 +370,7 @@ Shell.listen(runnable)    // on the main thread at every change; Shell.unlisten(
 Shell.statusText()        // one line for the screens
 Shell.openSetup(context)  // the "Shell access" screen
 Shell.askCluster()        // tell the cluster now, while the server is down
-Shell.pairCluster(activity) // "Pair with the cluster": Wireless debugging and the code's notification
+Shell.pairCluster(activity) // "Pair with the dev hosts": Wireless debugging and the code's notification
 ```
 
 `run` takes an argv (no shell; `"sh", "-c", "…"` for one), runs it in `/`

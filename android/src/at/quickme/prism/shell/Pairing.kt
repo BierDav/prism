@@ -1,6 +1,6 @@
-// Pairing the cluster's adb key from the phone, as Shizuku's manager pairs on
-// Android 11+ (its AdbPairingService), except that the cluster pairs, not
-// Prism: "Pair with the cluster" on the Shell access screen
+// Pairing the dev hosts' adb key from the phone, as Shizuku's manager pairs on
+// Android 11+ (its AdbPairingService), except that a dev host pairs, not
+// Prism: "Pair with the dev hosts" on the Shell access screen
 //
 //   1. turns Wireless debugging on (WRITE_SECURE_SETTINGS) and opens
 //      Developer options at it;
@@ -9,15 +9,17 @@
 //      pairing code" dialog (leaving it closes it, and the code with it);
 //   3. finds the dialog's pairing port with mDNS (_adb-tls-pairing._tcp, this
 //      phone's own addresses only) and alerts again when it appears;
-//   4. sends port and code to the cluster in a `pair` message on the relay
-//      (Signal.pair); the cluster's shizuku-bootstrap pairs, connects and
-//      starts the shell server;
-//   5. counts the next server that attaches as success, or gives up after
-//      RESULT_MS with "Try again".
+//   4. sends port and code to the dev hosts in a `pair` message on the relay
+//      (Signal.pair); the first prism host to get it pairs the shared key
+//      (prism's worker/src/shizuku.rs) and starts the shell server unless it
+//      runs;
+//   5. counts as success the host's ACTION_PAIRED broadcast (sent as adb's
+//      shell user, through the transport it keeps, once `adb pair` succeeded)
+//      or a server that attaches, or gives up after RESULT_MS with "Try again".
 //
 // The code lives only in the reply's Intent and in memory until it is sent:
-// never in logcat, preferences or a file. Nothing comes back from the
-// cluster but the server's start, so a failure can't say more than that.
+// never in logcat, preferences or a file. Nothing comes back from the hosts
+// but that broadcast and the server's start, so a failure can't say more.
 
 package at.quickme.prism.shell
 
@@ -50,6 +52,13 @@ internal object Pairing {
     private const val ACTION_CODE = "at.quickme.prism.shell.PAIR_CODE"
     private const val ACTION_CANCEL = "at.quickme.prism.shell.PAIR_CANCEL"
 
+    /**
+     * A prism host paired: `am broadcast -a <this> -p at.quickme.prism`, as adb's
+     * shell user. Only a sender with WRITE_SECURE_SETTINGS gets through (shell
+     * has it; an app gets it only from adb).
+     */
+    const val ACTION_PAIRED = "at.quickme.prism.shell.PAIRED"
+
     /** ShellActivity starts pairing when its Intent has this (the notification's "Try again"). */
     const val EXTRA_PAIR = "at.quickme.prism.shell.PAIR"
 
@@ -59,7 +68,7 @@ internal object Pairing {
     /** A code typed before the pairing service was found waits this long for it. */
     private const val PORT_WAIT_MS = 15_000L
 
-    /** After the code went out, the server must attach within this. */
+    /** After the code went out, a host must say it paired (or the server attach) within this. */
     const val RESULT_MS = 90_000L
 
     enum class Phase { IDLE, WAITING, SENDING, SENT, PAIRED, FAILED }
@@ -79,16 +88,17 @@ internal object Pairing {
     private var resolving = false
     private var port: Int? = null
 
-    /** The pairing dialog's port, once found: the watch's adb bridge connects the cluster to it (watch/WatchAdb.kt). */
+    /** The pairing dialog's port, once found: the watch's adb bridge connects the dev hosts to it (watch/WatchAdb.kt). */
     internal fun pairingPort(): Int? = port
     private var service: String? = null
     private var pendingCode: String? = null // typed before the port was found; memory only
+    private var pairedReceiver: BroadcastReceiver? = null
 
     private val GIVE_UP = Runnable { if (state.phase == Phase.WAITING) stop(Phase.IDLE, "") }
     private val NO_RESULT = Runnable {
         if (state.phase == Phase.SENT || state.phase == Phase.SENDING) {
             fail(
-                "The cluster didn't start the shell server within ${RESULT_MS / 1000} s. The code may have been " +
+                "No dev host paired within ${RESULT_MS / 1000} s. The code may have been " +
                     "mistyped or the dialog closed; Wi-Fi and NetBird must be on.",
             )
         }
@@ -101,7 +111,7 @@ internal object Pairing {
         }
     }
 
-    /** "Pair with the cluster" (the screen, or "Try again"): from an Activity, on the main thread. */
+    /** "Pair with the dev hosts" (the screen, or "Try again"): from an Activity, on the main thread. */
     fun start(c: Context) {
         app = c.applicationContext
         createChannel()
@@ -138,14 +148,20 @@ internal object Pairing {
     /** The owner cancelled from the notification. */
     fun cancel() = stop(Phase.IDLE, "")
 
-    /** A shell server attached (Shell.attach): after the code went out, that is the cluster's doing. */
-    fun serverUp() {
+    /** A shell server attached (Shell.attach): after the code went out, that is a dev host's doing. */
+    fun serverUp() = succeeded("Paired at ${time()}: a dev host started the shell server.")
+
+    /** A host's ACTION_PAIRED: it paired, and the server runs (the broadcast came through it). */
+    private fun hostPaired() = succeeded("Paired at ${time()}: the dev hosts can reach adb.")
+
+    private fun succeeded(text: String) {
         main.post {
             if (state.phase != Phase.SENT && state.phase != Phase.SENDING) return@post
             main.removeCallbacks(NO_RESULT)
-            set(Phase.PAIRED, "Paired at ${time()}: the cluster started the shell server.")
+            unlistenPaired()
+            set(Phase.PAIRED, text)
             val n = builder()
-                .setContentTitle("Paired with the cluster")
+                .setContentTitle("Paired with the dev hosts")
                 .setContentText("The shell server runs as uid 2000.")
                 .setContentIntent(openScreen(false))
                 .setAutoCancel(true)
@@ -187,18 +203,46 @@ internal object Pairing {
         main.removeCallbacks(NO_PORT)
         main.removeCallbacks(GIVE_UP)
         stopDiscovery()
-        set(Phase.SENDING, "Sending the code to the cluster…", p)
+        set(Phase.SENDING, "Sending the code to the dev hosts…", p)
         notifySent()
+        listenPaired() // before it goes out: a host may answer within a second
         Signal.pair(p, code) { error ->
             main.post {
                 if (state.phase != Phase.SENDING) return@post
-                if (error != null) return@post fail("The code didn't reach the cluster: $error.")
-                Log.i(TAG, "pairing: sent the code for port $p to the cluster")
-                set(Phase.SENT, "Code sent at ${time()}; the cluster pairs and starts the shell server.", p)
+                if (error != null) return@post fail("The code didn't reach the dev hosts: $error.")
+                Log.i(TAG, "pairing: sent the code for port $p to the dev hosts")
+                set(Phase.SENT, "Code sent at ${time()}; a dev host pairs and starts the shell server.", p)
                 notifySent()
                 main.removeCallbacks(NO_RESULT)
                 main.postDelayed(NO_RESULT, RESULT_MS)
             }
+        }
+    }
+
+    // --- The host's answer ---
+
+    private fun listenPaired() {
+        if (pairedReceiver != null) return
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, intent: Intent) {
+                Log.i(TAG, "pairing: a dev host paired")
+                hostPaired()
+            }
+        }
+        pairedReceiver = r
+        app.registerReceiver(
+            r, android.content.IntentFilter(ACTION_PAIRED),
+            android.Manifest.permission.WRITE_SECURE_SETTINGS, null, Context.RECEIVER_EXPORTED,
+        )
+    }
+
+    private fun unlistenPaired() {
+        val r = pairedReceiver ?: return
+        pairedReceiver = null
+        try {
+            app.unregisterReceiver(r)
+        } catch (e: IllegalArgumentException) {
+            // Not registered.
         }
     }
 
@@ -312,7 +356,7 @@ internal object Pairing {
         stop(Phase.FAILED, text)
         if (!notify) return
         val n = builder()
-            .setContentTitle("Pairing with the cluster didn't finish")
+            .setContentTitle("Pairing with the dev hosts didn't finish")
             .setContentText(text)
             .setStyle(Notification.BigTextStyle().bigText(text))
             .setContentIntent(openScreen(false))
@@ -328,6 +372,7 @@ internal object Pairing {
         main.removeCallbacks(NO_PORT)
         pendingCode = null
         if (::app.isInitialized) {
+            unlistenPaired()
             stopDiscovery()
             app.getSystemService(NotificationManager::class.java).cancel(NOTIFICATION)
         }
@@ -338,8 +383,8 @@ internal object Pairing {
         "In Wireless debugging, tap “Pair device with pairing code”, then type the code into Prism's notification."
 
     private fun createChannel() {
-        val channel = NotificationChannel(CHANNEL, "Pairing with the cluster", NotificationManager.IMPORTANCE_HIGH)
-        channel.description = "The pairing code for the cluster's adb key, typed while Settings shows it"
+        val channel = NotificationChannel(CHANNEL, "Pairing with the dev hosts", NotificationManager.IMPORTANCE_HIGH)
+        channel.description = "The pairing code for the dev hosts' adb key, typed while Settings shows it"
         channel.setSound(null, null)
         channel.setShowBadge(false)
         channel.lockscreenVisibility = Notification.VISIBILITY_PRIVATE
@@ -362,7 +407,7 @@ internal object Pairing {
         )
         val p = port
         val n = builder()
-            .setContentTitle(if (p != null) "Type the pairing code" else "Pair with the cluster")
+            .setContentTitle(if (p != null) "Type the pairing code" else "Pair with the dev hosts")
             .setContentText(state.text)
             .setStyle(Notification.BigTextStyle().bigText(state.text))
             .setContentIntent(openScreen(false))
@@ -383,7 +428,7 @@ internal object Pairing {
     /** Sending or sent: no reply field any more (this also ends the reply's spinner). */
     private fun notifySent() {
         val n = builder()
-            .setContentTitle("Pairing with the cluster")
+            .setContentTitle("Pairing with the dev hosts")
             .setContentText(state.text)
             .setStyle(Notification.BigTextStyle().bigText(state.text))
             .setContentIntent(openScreen(false))
