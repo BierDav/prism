@@ -67,9 +67,10 @@ sh -c 'l=/data/local/tmp/prism-start.lock; if ! mkdir "$l" 2>/dev/null; then if 
   as done when the starter prints `info: prism_shell pid is <pid>`.
 - Each host keeps, on its own adb server (127.0.0.1:5037, so `agent-device`,
   T3's device panel and the agents see the phone as they see a USB device;
-  fleet gives it the shared key), the best transport there is: wireless debugging
-  (adbd over TLS) while the phone has it, and the server's own adb endpoint,
-  `<NetBird IP>:15555` (below), always, which is the way in on cellular.
+  fleet gives it the shared key), one transport, the best there is: wireless
+  debugging (adbd over TLS) while the phone has it, else the server's own adb
+  endpoint, `<NetBird IP>:15555` (below), which is the way in on cellular.
+  Beside wireless debugging 15555 is only probed, so the phone is listed once.
   While the server runs the hosts find wireless debugging's port through it
   (adbd's listening sockets, uid 2000, in `/proc/net/tcp`), and connect only
   to a port that answers adb's CNXN with STLS. A USB connection is there as
@@ -226,8 +227,8 @@ is hung up (SIGHUP, then SIGKILL after 3 s) when the stream closes. The PTY come
 from `/dev/ptmx` without native code; `stty` sets its window size.
 
 The endpoint runs only while the server does: after a reboot or a Prism update a
-host starts the server over wireless debugging, then keeps 15555 as well, for when
-the phone leaves Wi-Fi. A phone that reboots on cellular has neither until it is on
+host starts the server over wireless debugging, and switches to 15555 when the
+phone leaves Wi-Fi. A phone that reboots on cellular has neither until it is on
 an allowed Wi-Fi once.
 
 ### Wireless debugging after a reboot
