@@ -59,6 +59,16 @@ assistant service. Where Android refuses, it starts the next time Prism
 opens. Once running it listens in the background and with the screen off,
 with an ongoing notification and Android's green dot.
 
+The notification can't go from Prism's side: Android keeps a microphone
+service only with one, and raises its channel to "low" when the app made
+it "min" or "none" (`NotificationManagerService`, for foreground services).
+The owner can hide it: the page's **Hide** opens Android's page for the
+"Wake word" channel, and with the channel off the notification goes while
+the listening goes on (Quick Settings lists Prism under active apps; the
+green dot stays). Android keeps a channel off only once it has shown a
+service's notification, so the service shows its notification at once
+(`FOREGROUND_SERVICE_IMMEDIATE`) rather than after Android's 10 s.
+
 With the assistant's overlay open it keeps listening: "Prism" said again
 has the overlay listen again, as the mic button would (and holding the power
 button or the buds over the open overlay does the same). It ignores the word
