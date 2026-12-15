@@ -197,7 +197,7 @@ for as the Google app does), Gemini's edge glow plays once round the
 display (`EdgeGlow.kt`, its shader unchanged), and a swipe up on the
 overlay or Back takes it away. A touch and hold on Pixel Buds brings it up
 too, in place of Gemini (`BudsAssistant.kt`, `docs/pixel-buds.md`), and so
-does saying "Prism" with the wake word on (Phone tab › Wake word,
+does saying "Sarah" with the wake word on (Phone tab › Wake word,
 `wake/`, `docs/wake-word.md`). The mic
 opening and closing and a request going out sound as in Gemini, on the phone
 and on headphones (not on a Bluetooth speaker or in the car, which get the

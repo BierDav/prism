@@ -1,7 +1,7 @@
 // One microphone shared in the app (docs/wake-word.md): the wake word's
 // service records it all the time and keeps the last seconds in a ring, and
 // the assistant's dictation reads from that ring instead of opening the mic
-// itself. A reader can start in the past: after "Prism" it starts where the
+// itself. A reader can start in the past: after "Sarah" it starts where the
 // word ended, so what was said right after it is already there when the
 // overlay opens, and nothing of it is lost to the overlay's start.
 //
@@ -177,76 +177,26 @@ class MicShare(capacity: Int) {
 }
 
 /** What the wake word's detection means for the dictation after it. */
-/**
- * Where the samples fed to the wake word's spotter are in the shared
- * recording: it is fed in runs (none while the dictation reads or an answer
- * is read aloud), and counts them all since its stream's creation.
- */
-class FedRuns {
-    private val runs = ArrayDeque<LongArray>()
-
-    /** A new stream: nothing fed yet. */
-    fun clear() = runs.clear()
-
-    /** A run begins: the stream's sample [fed] is at [position]. */
-    fun begin(fed: Long, position: Long) {
-        runs.addLast(longArrayOf(fed, position))
-        if (runs.size > 8) runs.removeFirst()
-    }
-
-    /** Where the stream's sample [fed] is; null before the runs kept. */
-    fun position(fed: Long): Long? = runs.lastOrNull { it[0] <= fed }?.let { it[1] + fed - it[0] }
-}
-
-/** What the wake word's detection means for the dictation after it. */
 object WakeSpeech {
-    /** The bundled spotter (kws/encoder: zipformer2, decode_chunk_len 32): an output frame is 40 ms, and a decode makes 8. */
-    private const val FRAME_SAMPLES = 640
-    private const val FRAMES_PER_DECODE = 8
-
     /**
-     * Where "Prism" ended, as a count of the samples the spotter's stream
-     * was fed, for a detection in its decode number [decode] (from 0, since
-     * the stream's creation); null without a usable [lastToken].
-     *
-     * [lastToken]: the start of the word's last token in seconds from the
-     * spotter's last reset, which may be its own after 1.5 s of silence,
-     * unseen here. But every reset falls between two decodes, so the
-     * token's frame within a decode is known, and the keyword counts
-     * [confirmFrames] after it (on the blank frame after the spotter's
-     * numTrailingBlanks), in this decode. The word's last sound ends about
-     * [tailFrames] after its start.
+     * How long before the detection the word ended: the model
+     * (wake/WakeModel.kt) is surest of "Sarah" right after its end, and a
+     * detection comes at the end of the 80 ms step whose score first reached
+     * the threshold, from 0.5 s before to 0.3 s after the word's end in the tests
+     * (docs/wake-word.md). Rather early than late: a word caught at the
+     * start comes off the text ([withoutWord]); speech missed is lost.
      */
-    fun wordEnd(lastToken: Float, decode: Long, confirmFrames: Int, tailFrames: Int = 3): Long? {
-        if (!lastToken.isFinite() || lastToken < 0f) return null
-        val frame = Math.round(lastToken * 1000 / 40).toLong()
-        val earliest = decode * FRAMES_PER_DECODE - confirmFrames
-        val token = earliest + Math.floorMod(frame - earliest, FRAMES_PER_DECODE.toLong())
-        return (token + tailFrames) * FRAME_SAMPLES
-    }
+    const val LAG_MS = 350L
+
+    /** Where "Sarah" ended in the shared recording, for a detection once the recording reached [heardAt]. */
+    fun wordEndAt(heardAt: Long, sampleRate: Int = ClaudeSpeech.SAMPLE_RATE): Long = heardAt - LAG_MS * sampleRate / 1000
+
+    /** "Sarah" as a recognizer may write it (as German "Sarah" is said too: Sara, Sahra, Zara), maybe after a greeting. */
+    private val Word = Regex("""^\s*(?:(?:hey|hi|hallo|ok(?:ay)?)\s*[,.]?\s+)?(?:sarah?|sahra|zarah?)\b[\s,.!?:;…-]*""", RegexOption.IGNORE_CASE)
 
     /**
-     * Where "Prism" ended in the shared recording, for a detection in
-     * decode [decode] once the recording reached [heardAt] ([wordEnd]
-     * through [runs]). A decode needs 450 ms of audio and is read in 100 ms
-     * chunks: with 3 [confirmFrames] the word ended 0.19 to 0.57 s before
-     * [heardAt]. Without a
-     * usable timestamp, at the earliest of those, rather early than late (a
-     * word caught at the start comes off the text, [withoutWord]; speech
-     * missed is lost).
-     */
-    fun wordEndAt(timestamps: FloatArray, decode: Long, confirmFrames: Int, runs: FedRuns, heardAt: Long, sampleRate: Int = ClaudeSpeech.SAMPLE_RATE): Long {
-        val earliest = heardAt - 600L * sampleRate / 1000
-        val latest = heardAt - 150L * sampleRate / 1000
-        val end = timestamps.lastOrNull()?.let { wordEnd(it, decode, confirmFrames) }?.let { runs.position(it) } ?: return earliest
-        return end.coerceIn(earliest, latest)
-    }
-
-    private val Word = Regex("""^\s*(?:(?:hey|hi|ok(?:ay)?)\s*[,.]?\s+)?pri(?:s|z|ss)e?m\b[\s,.!?:;…-]*""", RegexOption.IGNORE_CASE)
-
-    /**
-     * What was said after "Prism", should the dictation's start have caught
-     * the word itself ("Prism, what's on today?": "What's on today?").
+     * What was said after "Sarah", should the dictation's start have caught
+     * the word itself ("Sarah, what's on today?": "What's on today?").
      */
     fun withoutWord(text: String): String {
         val rest = Word.replaceFirst(text, "")

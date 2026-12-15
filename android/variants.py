@@ -44,11 +44,14 @@ import zipfile
 
 PACKAGE = "at.quickme.prism"
 
+# The wake word's runtime (LiteRT) and models: the phone alone listens (wake/WakeWord.supported).
+WAKE_WORD_LIBS = ["libLiteRt.so", "liblitert_jni.so"]
+
 # name: (channel, ABIs, libraries left out, asset prefixes left out)
 VARIANTS = {
     "phone": (PACKAGE + ".phone", ["arm64-v8a"], [], ()),
-    "tv": (PACKAGE + ".tv", ["armeabi-v7a"], [], ("assets/kws/",)),
-    "watch": (PACKAGE + ".watch", ["armeabi-v7a"], ["libgojni.so", "librocky_prism_ffi.so"], ("assets/kws/",)),
+    "tv": (PACKAGE + ".tv", ["armeabi-v7a"], WAKE_WORD_LIBS, ("assets/wake/",)),
+    "watch": (PACKAGE + ".watch", ["armeabi-v7a"], ["libgojni.so", "librocky_prism_ffi.so"] + WAKE_WORD_LIBS, ("assets/wake/",)),
     "universal": (PACKAGE, ["arm64-v8a", "armeabi-v7a"], [], ()),
 }
 

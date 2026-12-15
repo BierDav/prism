@@ -266,7 +266,7 @@ class AssistActivity : ComponentActivity() {
     /** Asks to listen while open ([relisten]), for the overlay's composition; the latest one only. */
     private val relistens = Channel<Relisten>(Channel.CONFLATED)
 
-    /** Has the open overlay listen: "Prism" said again, the power button or the buds held. Main thread. */
+    /** Has the open overlay listen: "Sarah" said again, the power button or the buds held. Main thread. */
     internal fun relisten(r: Relisten): Boolean = !isFinishing && relistens.trySend(r).isSuccess
 
     /** The screen under the overlay, for "Screen" and the harness's screenshots. */
@@ -502,9 +502,9 @@ private fun Assist(
     onExternal: (Boolean) -> Unit,
     /** A hold on Pixel Buds opened it (BudsAssistant.kt). */
     fromBuds: Boolean = false,
-    /** The owner said "Prism" (wake/WakeWordService.kt): hands-free, as from the buds. */
+    /** The owner said "Sarah" (wake/WakeWordService.kt): hands-free, as from the buds. */
     fromWake: Boolean = false,
-    /** With [fromWake]: where "Prism" ended in the wake word's shared recording, for the dictation to start at. */
+    /** With [fromWake]: where "Sarah" ended in the wake word's shared recording, for the dictation to start at. */
     wakeFrom: Long? = null,
     /** Asks to listen while the overlay is open (AssistActivity.relisten). */
     relistens: Flow<Relisten> = emptyFlow(),
@@ -940,7 +940,7 @@ private fun Assist(
     /**
      * Listens, and meanwhile opens the connection to the gateway, so what is
      * heard goes out at once. [from]: where in the wake word's shared
-     * recording the dictation starts ("Prism" just said), null for now.
+     * recording the dictation starts ("Sarah" just said), null for now.
      */
     fun startListening(onNothing: (() -> Unit)? = null, chimed: Boolean = false, from: Long? = null) {
         // The owner speaks: the assistant stops reading aloud.
@@ -971,13 +971,13 @@ private fun Assist(
 
     // Gemini listens as soon as it opens: its mic pulses until speech begins.
     // Not over a kept draft (the owner was typing; what is heard would go
-    // out on its own, the draft staying) unless "Prism" asked for it, and
+    // out on its own, the draft staying) unless "Sarah" asked for it, and
     // only with the microphone already allowed (no prompt on every open).
     // Opened by a hold on Pixel Buds (which chimed for the mic themselves):
     // if nothing is said, the overlay goes, as Gemini does on headphones.
-    // After "Prism" it stays, only the listening stops: the owner may not
+    // After "Sarah" it stays, only the listening stops: the owner may not
     // have been heard, and taps the mic or says the word again.
-    // After "Prism" the dictation starts where the word ended, so what was
+    // After "Sarah" the dictation starts where the word ended, so what was
     // said while the overlay opened is heard too (wake/WakeWordService.kt).
     LaunchedEffect(Unit) {
         if (callLine == null && (text.isEmpty() || fromWake) && voice.permitted()) {
@@ -985,7 +985,7 @@ private fun Assist(
         }
     }
 
-    // Open, it listens again when asked ("Prism" said again, the power
+    // Open, it listens again when asked ("Sarah" said again, the power
     // button or the buds held), whatever is typed: the owner called it. Not
     // while it listens already, nor on a call (it would hear the call).
     LaunchedEffect(Unit) {
