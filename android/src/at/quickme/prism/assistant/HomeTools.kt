@@ -84,7 +84,10 @@ internal fun homeTools(app: Context, guard: TurnGuard): List<AssistantTool> = li
         "Change Google Home lights, plugs and switches (requires the owner's tap on a confirmation card before executing): switch on or off, " +
             "a light's brightness, color or color temperature. `target` is a device's name (with its room when names repeat), a room for its lights " +
             "(\"turn off the kitchen lights\": target \"kitchen\"), or \"all\" for every room's lights; `kind` plug or switch for a room's or the home's " +
-            "plugs or switches instead. Switching off takes no other change; give a color or a color temperature, not both. " +
+            "plugs or switches instead. A room changes every light in it: for one light, give its name (\"main light\", \"Hauptlicht\" or \"Deckenlicht\" is " +
+            "a room's main light). Switching on needs no brightness; a light that only switches on and off gets switched on without it. " +
+            "Switching off takes no other change; give a color or a color temperature, not both. Different changes (one light off, another on) are separate calls. " +
+            "The result lists every device: one it says did not change, isn't confirmed, is offline or can't take it did NOT change, so tell the owner. " +
             "Thermostats, speakers, TVs, locks, scenes and routines can't be changed. Names come from home_devices when unsure.",
         required = listOf(stringParam("target", "A device's name, a room, or \"all\"")),
         optional = listOf(
@@ -96,22 +99,27 @@ internal fun homeTools(app: Context, guard: TurnGuard): List<AssistantTool> = li
         ),
     ) {
         override suspend fun run(args: Args): ToolOutput {
-            val write = when (val auth = guard.authorizeHome(HomeGuard.parseControl(args))) {
-                is HomeAuthorization.Blocked -> return auth.output
-                is HomeAuthorization.Allowed -> auth.write
-            }
+            val asked = HomeGuard.parseControl(args)
+            // What the target stands for comes first: the card names every device it changes, and an
+            // unknown or ambiguous target is said before the owner is asked to confirm anything.
             val home = googleHome(app)
             val devices = home.devices()
-            val target = GatewayHome.target(devices, write.target, write.kind)
-            val empty = when (target) {
-                is GatewayHome.Target.Devices -> target.devices.isEmpty()
-                is GatewayHome.Target.Rooms -> target.rooms.isEmpty()
+            val target = GatewayHome.target(devices, asked.target, asked.kind)
+            val covered = when (target) {
+                is GatewayHome.Target.Devices -> target.devices.map { it.name }
+                is GatewayHome.Target.Rooms -> devices.filter { it.room in target.rooms && it.controllable && SmartHome.group(it.kind) == "light" }.map { it.name }
             }
-            if (empty) throw ToolArgumentException("Nothing in ${target.where} can make that change (only lights, plugs and switches can).")
-            val done = home.control(target, write.change)
+            if (covered.isEmpty()) throw ToolArgumentException("Nothing in ${target.where} can make that change (only lights, plugs and switches can).")
+            when (val auth = guard.authorizeHome(asked.copy(covers = covered))) {
+                is HomeAuthorization.Blocked -> return auth.output
+                is HomeAuthorization.Allowed -> Unit
+            }
+            val report = home.control(target, asked.change)
+            // Nothing changed is an error the model can't read as success.
+            if (report.done.isEmpty()) throw IllegalStateException(GatewayHome.forModel(report))
             val single = (target as? GatewayHome.Target.Devices)?.devices?.singleOrNull()
-            val result = done.singleOrNull()?.second?.getOrNull() as? GatewayHome.Done
-            return ToolOutput(GatewayHome.summary(done), if (single != null && result != null) card(single, result.device.state) else null)
+            val state = report.outcomes.singleOrNull()?.state
+            return ToolOutput(GatewayHome.forModel(report), if (single != null && state != null) card(single, state) else null)
         }
     },
 )

@@ -95,6 +95,45 @@ object SmartHome {
 
     private val WHOLE = setOf("all", "everything", "home", "house", "the house", "the home", "whole home", "whole house", "everywhere", "alles", "überall")
 
+    /** The words a whole-home request is made of ("all the lights", "alle Lichter überall"). */
+    val WHOLE_WORDS: Set<String> = WHOLE.flatMap { it.split(' ') }.toSet() + setOf("every", "alle", "the", "my", "in", "of", "whole")
+
+    /** Each word of [text], lowercased, without punctuation. */
+    fun wordList(text: String): List<String> = norm(text).split(' ').filter { it.isNotEmpty() }
+
+    /** The words that name a group of devices ("lights", "Lampen", "Steckdosen"). */
+    val GROUP_WORD_SET: Set<String> get() = GROUP_WORDS.keys
+
+    // "the main light", "das Hauptlicht": the light a room is lit by, which the owner rarely calls by its name.
+    private val MAIN_PHRASES = listOf(
+        "main light", "main lamp", "main lights", "ceiling light", "ceiling lamp", "overhead light", "top light", "big light",
+        "hauptlicht", "hauptlampe", "deckenlicht", "deckenlampe", "deckenleuchte", "großes licht", "grosses licht",
+    )
+    private val MAIN_NAME_WORDS = setOf("main", "ceiling", "overhead", "haupt", "hauptlicht", "hauptlampe", "decke", "deckenlicht", "deckenlampe", "deckenleuchte")
+
+    /** The words a main-light request is made of. */
+    val MAIN_WORDS: Set<String> = MAIN_PHRASES.flatMap { it.split(' ') }.toSet()
+
+    /** Whether [query] asks for a room's main light ("main light", "Hauptlicht", "the bedroom ceiling light"). */
+    fun mainLightAsked(query: String): Boolean {
+        val q = " " + norm(query) + " "
+        return MAIN_PHRASES.any { " $it " in q }
+    }
+
+    /**
+     * The main light of [room] among [devices]: the one light named so
+     * ("Ceiling light", "Hauptlicht"), else the one named after the room
+     * ("Bedroom Light"); with [loose], also a room's only light. Null when
+     * none or several are.
+     */
+    fun mainLight(devices: List<Device>, room: String, loose: Boolean = false): Device? {
+        val lights = devices.filter { it.room == room && group(it.kind) == "light" }
+        lights.filter { d -> words(d.name).any { it in MAIN_NAME_WORDS } }.singleOrNull()?.let { return it }
+        val roomWords = words(room)
+        lights.filter { d -> (words(d.name) - GROUP_WORDS.keys).let { it.isEmpty() || it == roomWords } }.singleOrNull()?.let { return it }
+        return if (loose) lights.singleOrNull() else null
+    }
+
     /** A device for the model: "Ceiling light (light, Living room)". */
     fun label(d: Device): String = d.name + " (" + listOf(d.kind, d.room).filter { it.isNotEmpty() }.joinToString(", ") + ")"
 

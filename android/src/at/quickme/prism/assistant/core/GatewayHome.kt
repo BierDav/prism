@@ -207,10 +207,13 @@ object GatewayHome {
      * (a group of [SmartHome.GROUPS]; null: the one [query] names, else
      * lights): the whole home (every room's lights, or every device of the
      * kind), a room (its lights, or its devices of the kind) or one device
-     * by name. Several devices of one name go back to the model, which asks
-     * the owner; one ghome can't change (a lock, a thermostat) is refused.
+     * by name. "The main light" ("Hauptlicht", "Deckenlicht") is a room's
+     * main light ([SmartHome.mainLight]): the named room's, else the one room
+     * that has one, else the one in [near] (rooms the same request speaks
+     * of). Several devices of one name go back to the model, which asks the
+     * owner; one ghome can't change (a lock, a thermostat) is refused.
      */
-    fun target(devices: List<SmartHome.Device>, query: String, kind: String? = null): Target {
+    fun target(devices: List<SmartHome.Device>, query: String, kind: String? = null, near: Collection<String> = emptyList()): Target {
         val named = kind?.takeIf { it != "all" } ?: SmartHome.groupNamed(query)
         val rooms = devices.map { it.room }.filter { it.isNotEmpty() }.distinct()
         fun ofKind(list: List<SmartHome.Device>) = if (named == null) list else list.filter { SmartHome.group(it.kind) == named }
@@ -220,6 +223,7 @@ object GatewayHome {
         if (SmartHome.wholeHome(query)) return inRooms(rooms, "the home")
         val exactRoom = rooms.firstOrNull { it.equals(query.trim(), ignoreCase = true) }
         val found = SmartHome.find(query, devices)
+        if (exactRoom == null && found.isEmpty() && SmartHome.mainLightAsked(query)) return mainLight(devices, query, rooms, near)
         val ofKindFound = ofKind(found)
         // A device of another kind than asked for ("kitchen" the speaker for the kitchen lights) gives way to the room.
         if (exactRoom == null && found.isNotEmpty() && !(ofKindFound.isEmpty() && SmartHome.room(query, rooms) != null)) {
@@ -241,6 +245,26 @@ object GatewayHome {
             "No Google Home device or room is called \"$query\". Rooms: " + rooms.sorted().joinToString(", ").ifEmpty { "none" } +
                 ". Devices: " + devices.take(40).joinToString(", ") { SmartHome.label(it) } + ".",
         )
+    }
+
+    private fun mainLight(devices: List<SmartHome.Device>, query: String, rooms: List<String>, near: Collection<String>): Target {
+        val lights = devices.filter { SmartHome.group(it.kind) == "light" }
+        val room = SmartHome.room(query, rooms)
+        val one = if (room != null) {
+            SmartHome.mainLight(devices, room, loose = true) ?: throw ToolArgumentException(
+                "No light in $room is clearly its main light. Its lights: " +
+                    lights.filter { it.room == room }.joinToString(", ") { it.name }.ifEmpty { "none" } + ". Ask the owner which one.",
+            )
+        } else {
+            val all = rooms.mapNotNull { SmartHome.mainLight(devices, it) }
+            val pick = all.filter { it.room in near }.ifEmpty { all }
+            pick.singleOrNull() ?: throw ToolArgumentException(
+                if (pick.isEmpty()) "No light is clearly a room's main light. Lights: " + lights.joinToString(", ") { SmartHome.label(it) } + ". Ask the owner which one."
+                else "Which room's main light: " + pick.joinToString(", ") { SmartHome.label(it) } + "? Ask the owner.",
+            )
+        }
+        if (!one.controllable) throw ToolArgumentException("${SmartHome.label(one)} can't be changed through Google Home here.")
+        return Target.Devices(listOf(one), one.name)
     }
 
     /**
@@ -271,25 +295,132 @@ object GatewayHome {
         }
     }
 
-    /** What a change did, for the owner and the model: "Desk lamp: on, 60%." or "Kitchen: Ceiling light on; Spot off (not confirmed: …)". */
-    fun summary(done: List<Pair<String, Result<Any>>>): String = done.joinToString("\n") { (where, result) ->
-        result.fold(
-            onSuccess = { r ->
-                when (r) {
-                    is Done -> "$where: " + SmartHome.describe(r.device.state).ifEmpty { "done" } + unconfirmed(r.confirmed, r.note) + "."
-                    is RoomDone -> "${r.room.ifEmpty { where }}: " +
-                        r.lights.joinToString("; ") { "${it.device.name} " + SmartHome.describe(it.device.state).ifEmpty { "done" } }.ifEmpty { "no lights" } +
-                        (if (r.skipped.isEmpty()) "" else " (can't take it: ${r.skipped.joinToString(", ")})") +
-                        unconfirmed(r.confirmed, r.note) + "."
-                    else -> "$where: done."
-                }
-            },
-            onFailure = { e -> "$where: failed (${e.message?.lineSequence()?.firstOrNull() ?: e.javaClass.simpleName})." },
-        )
+    // ---- what a change did ------------------------------------------------------
+
+    /**
+     * What became of one device in a change: [CHANGED] (Google Home reads
+     * it back as asked), [UNCONFIRMED] (sent, but Google doesn't report it
+     * yet), [OFFLINE] (sent, and Google reports the device offline),
+     * [CANNOT] (not sent: it can't take the setting) or [FAILED].
+     */
+    enum class Status { CHANGED, UNCONFIRMED, OFFLINE, CANNOT, FAILED }
+
+    /**
+     * One device's part in a [change]: its [name] ("" for a whole room whose
+     * call failed), [room], what became of it, its state as read back, and
+     * [why] in words ("switched on only: it can't set brightness").
+     */
+    data class Outcome(
+        val name: String,
+        val room: String,
+        val status: Status,
+        val change: Change,
+        val state: SmartHome.State? = null,
+        val why: String? = null,
+    ) {
+        val done: Boolean get() = status == Status.CHANGED
     }
 
-    private fun unconfirmed(confirmed: Boolean, note: String?): String =
-        if (confirmed) "" else " (not confirmed yet" + (note?.let { ": $it" } ?: "") + ")"
+    /** What each device did in one or more changes. */
+    data class Report(val outcomes: List<Outcome>) {
+        val done: List<Outcome> get() = outcomes.filter { it.done }
+        val notDone: List<Outcome> get() = outcomes.filterNot { it.done }
+
+        operator fun plus(other: Report) = Report(outcomes + other.outcomes)
+    }
+
+    /** A write's device as read back: changed only when ghome confirmed it. */
+    fun outcome(done: Done, name: String, room: String, change: Change, why: String? = null): Outcome = Outcome(
+        name = done.device.name.ifEmpty { name },
+        room = done.device.room.ifEmpty { room },
+        status = when {
+            done.confirmed -> Status.CHANGED
+            done.device.state.online == false -> Status.OFFLINE
+            else -> Status.UNCONFIRMED
+        },
+        change = change,
+        state = done.device.state,
+        why = why,
+    )
+
+    /** The settings of [change] a device with [controls] lacks; none when its controls aren't known. */
+    fun missing(change: Change, controls: List<String>): List<String> = if (controls.isEmpty()) emptyList() else buildList {
+        if (change.on != null && "power" !in controls) add("power")
+        if (change.brightness != null && "brightness" !in controls) add("brightness")
+        if (change.kelvin != null && "color_temp_k" !in controls) add("color temperature")
+        if (change.color != null && "color" !in controls) add("color")
+    }
+
+    /** The settings of [change] besides switching ("brightness", "color"): what a light that only switches can't take. */
+    fun extras(change: Change): List<String> =
+        listOfNotNull(change.brightness?.let { "brightness" }, change.kelvin?.let { "color temperature" }, change.color?.let { "color" })
+
+    /**
+     * What a device that can't take all of [change] gets instead: switched on,
+     * when [change] switches on and the device can switch. Otherwise null.
+     */
+    fun switchOnly(change: Change, missing: List<String>): Change? =
+        if (change.on == true && "power" !in missing) Change(on = true) else null
+
+    /** Whether a failed room call's [message] says none of its lights can take the change (they only switch). */
+    fun noLightTakes(message: String?): Boolean = "no light that can take this" in message.orEmpty()
+
+    private fun firstLine(e: Throwable): String = e.message?.lineSequence()?.firstOrNull()?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+
+    /** A failed call's outcome: one device's, or a whole room's ([name] ""). */
+    fun failed(name: String, room: String, change: Change, e: Throwable): Outcome = Outcome(name, room, Status.FAILED, change, why = firstLine(e))
+
+    private fun verb(change: Change): String = when (change.on) {
+        true -> if (extras(change).isEmpty()) "turn on" else "change"
+        false -> "turn off"
+        null -> "change"
+    }
+
+    /** What became of [o], without its name: "on, 60%", "not confirmed to turn on: Google still reports it off". */
+    private fun phrase(o: Outcome): String {
+        val state = o.state?.let { SmartHome.describe(it) }.orEmpty()
+        val why = o.why?.let { " ($it)" }.orEmpty()
+        return when (o.status) {
+            Status.CHANGED -> state.ifEmpty { "done" } + why
+            Status.UNCONFIRMED -> "not confirmed to ${verb(o.change)}" +
+                (if (state.isNotEmpty()) ": Google still reports it $state" else ": its state couldn't be read") + why
+            Status.OFFLINE -> "offline: it didn't ${verb(o.change)}$why"
+            Status.CANNOT -> o.why ?: "can't take that"
+            Status.FAILED -> "failed (${o.why ?: "unknown error"})"
+        }
+    }
+
+    /**
+     * What a change did, for the owner, room by room and device by device,
+     * and only what Google Home confirms as done: "Desk lamp: off." or
+     * "Bedroom: Table Led on, 100%; Bedroom Light not confirmed to turn on: Google still reports it off."
+     */
+    fun summary(report: Report): String {
+        val o = report.outcomes
+        if (o.isEmpty()) return "Nothing to change."
+        o.singleOrNull()?.takeIf { it.name.isNotEmpty() }?.let { return "${it.name}: ${phrase(it)}." }
+        return o.groupBy { it.room }.entries.joinToString("\n") { (room, list) ->
+            val items = list.joinToString("; ") { if (it.name.isEmpty()) phrase(it) else "${it.name} ${phrase(it)}" }
+            (if (room.isEmpty()) "" else "$room: ") + items + "."
+        }
+    }
+
+    /**
+     * [summary] for the model, headed so that it can't take a device that
+     * didn't change for one that did.
+     */
+    fun forModel(report: Report): String {
+        val not = report.notDone
+        return when {
+            not.isEmpty() -> "Done: Google Home confirms every change.\n" + summary(report)
+            // The first line is what a card's switch shows the owner.
+            report.done.isEmpty() -> "Nothing changed: " + summary(report).replace("\n", " ") +
+                "\nNOTHING WAS CHANGED. Tell the owner it didn't work and why; never say it is done."
+            else -> "NOT ALL DONE: " + not.joinToString(", ") { it.name.ifEmpty { "${it.room} lights" } } +
+                " did not change (or Google doesn't confirm it). Tell the owner exactly which changed and which didn't; never say all is done.\n" +
+                summary(report)
+        }
+    }
 
     private fun JsonObject.arr(key: String) = this[key] as? JsonArray
     private fun JsonObject.str(key: String) = (this[key] as? JsonPrimitive)?.contentOrNull
@@ -393,30 +524,93 @@ class HomeClient(
     suspend fun roomLights(room: String, change: GatewayHome.Change): GatewayHome.RoomDone =
         GatewayHome.room(run(GatewayHome.ROOM, GatewayHome.roomArguments(room, change)))
 
+    /** One call's outcomes, and its error when the call failed as a whole. */
+    private class Attempt(val outcomes: List<GatewayHome.Outcome>, val error: Exception? = null)
+
     /**
-     * Makes [change] on [target]: each device or room at once. Returns what
-     * each did (where, and its [GatewayHome.Done] or [GatewayHome.RoomDone]
-     * or why it failed); throws when nothing could be changed at all.
+     * Makes [change] on [target]: each device or room at once. A light that
+     * only switches gets just switched on when [change] switches on with a
+     * brightness or color it can't take, and is reported so; otherwise it's
+     * left alone and reported as unable. Returns what each device did; throws
+     * when every call failed outright.
      */
-    suspend fun control(target: GatewayHome.Target, change: GatewayHome.Change): List<Pair<String, Result<Any>>> {
-        change.check()
-        val done: List<Pair<String, Result<Any>>> = coroutineScope {
-            when (target) {
-                is GatewayHome.Target.Devices -> target.devices.map { d -> async { d.name to attempt { set(d.ref, change) } } }
-                is GatewayHome.Target.Rooms -> target.rooms.map { r -> async { r to attempt { roomLights(r, change) } } }
-            }.awaitAll()
-        }
-        done.firstOrNull { it.second.isFailure }?.takeIf { done.all { it.second.isFailure } }?.let { throw it.second.exceptionOrNull()!! }
-        return done
+    suspend fun control(target: GatewayHome.Target, change: GatewayHome.Change): GatewayHome.Report {
+        val (report, error) = run(target, change)
+        if (error != null) throw error
+        return report
     }
 
-    private suspend fun attempt(block: suspend () -> Any): Result<Any> = try {
-        Result.success(block())
+    /**
+     * Several changes, one after another (a later one may change what an
+     * earlier one did): what each device did. Throws only when every call of
+     * every step failed outright.
+     */
+    suspend fun control(steps: List<Pair<GatewayHome.Target, GatewayHome.Change>>): GatewayHome.Report {
+        var report = GatewayHome.Report(emptyList())
+        val errors = ArrayList<Exception>()
+        for ((target, change) in steps) {
+            val (done, error) = run(target, change)
+            report += done
+            if (error != null) errors += error
+        }
+        if (steps.isNotEmpty() && errors.size == steps.size) throw errors.first()
+        return report
+    }
+
+    /** What [change] on [target] did, and the first error when every call failed outright. */
+    private suspend fun run(target: GatewayHome.Target, change: GatewayHome.Change): Pair<GatewayHome.Report, Exception?> {
+        change.check()
+        val attempts: List<Attempt> = coroutineScope {
+            when (target) {
+                is GatewayHome.Target.Devices -> target.devices.map { d -> async { device(d, change) } }
+                is GatewayHome.Target.Rooms -> target.rooms.map { r -> async { room(r, change) } }
+            }.awaitAll()
+        }
+        val error = attempts.takeIf { it.isNotEmpty() && it.all { a -> a.error != null } }?.first()?.error
+        return GatewayHome.Report(attempts.flatMap { it.outcomes }) to error
+    }
+
+    private suspend fun device(d: SmartHome.Device, change: GatewayHome.Change): Attempt {
+        val missing = GatewayHome.missing(change, d.controls)
+        val sent = if (missing.isEmpty()) change else GatewayHome.switchOnly(change, missing)
+            ?: return Attempt(listOf(GatewayHome.Outcome(d.name, d.room, GatewayHome.Status.CANNOT, change, why = "can't set " + missing.joinToString(" or "))))
+        val why = if (sent == change) null else "switched on only: it can't set " + missing.joinToString(" or ")
+        return attempt(d.name, d.room, change) { listOf(GatewayHome.outcome(set(d.ref, sent), d.name, d.room, change, why)) }
+    }
+
+    private suspend fun room(room: String, change: GatewayHome.Change): Attempt {
+        val extras = GatewayHome.extras(change)
+        val first = attempt("", room, change) {
+            val done = roomLights(room, change)
+            done.lights.map { GatewayHome.outcome(it, it.device.name, room, change) } + done.skipped.map { name -> skipped(name, room, change) }
+        }
+        // None of the room's lights dims or colors: switch them on, as asked.
+        val e = first.error ?: return first
+        if (change.on != true || extras.isEmpty() || !GatewayHome.noLightTakes(e.message)) return first
+        val why = "switched on only: it can't set " + extras.joinToString(" or ")
+        return attempt("", room, change) {
+            roomLights(room, GatewayHome.Change(on = true)).lights.map { GatewayHome.outcome(it, it.device.name, room, change, why) }
+        }
+    }
+
+    /** A light the room's change skipped (it can't take the setting): switched on if that was asked, else left. */
+    private suspend fun skipped(name: String, room: String, change: GatewayHome.Change): GatewayHome.Outcome {
+        val extras = GatewayHome.extras(change)
+        val what = extras.ifEmpty { listOf("that") }.joinToString(" or ")
+        if (change.on != true || extras.isEmpty()) return GatewayHome.Outcome(name, room, GatewayHome.Status.CANNOT, change, why = "can't set $what")
+        val r = attempt(name, room, change) {
+            listOf(GatewayHome.outcome(set(name, GatewayHome.Change(on = true)), name, room, change, "switched on only: it can't set $what"))
+        }
+        return r.outcomes.single()
+    }
+
+    private suspend fun attempt(name: String, room: String, change: GatewayHome.Change, block: suspend () -> List<GatewayHome.Outcome>): Attempt = try {
+        Attempt(block())
     } catch (e: CancellationException) {
         throw e
     } catch (e: GatewayHome.NotConnected) {
         throw e
     } catch (e: Exception) {
-        Result.failure(e)
+        Attempt(listOf(GatewayHome.failed(name, room, change, e)), e)
     }
 }
