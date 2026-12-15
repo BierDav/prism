@@ -2,6 +2,8 @@
 // classification (JevClient) and deterministic local action execution
 // (LocalActionExecutor).
 //
+// - A smart-home request whose every word is read locally (HomeRequest) runs
+//   at once, without System One.
 // - The router picks one local action, `multi` (several, each run when its
 //   probability is `> 0.7`), `agent` (a T3 thread) or `other` (Koog).
 
@@ -9,8 +11,12 @@ package at.quickme.prism.assistant
 
 import android.content.Context
 import android.util.Log
+import at.quickme.prism.assistant.core.HomeDevices
+import at.quickme.prism.assistant.core.HomeRequest
+import at.quickme.prism.assistant.core.LocalCapability
 import at.quickme.prism.assistant.core.LocalExecution
 import at.quickme.prism.assistant.core.LocalRouteResult
+import at.quickme.prism.assistant.core.RouteDecision
 import at.quickme.prism.assistant.core.ScreenContext
 import kotlin.time.TimeSource
 
@@ -35,7 +41,11 @@ internal class LocalRouter(
         val start = TimeSource.Monotonic.markNow()
         val trimmed = utterance.trim()
         var call1: JevCall? = null
-        val decision = jev.route(trimmed, earlier) { call1 = it }
+        // A smart-home request in words read here, naming devices of the list kept ("LED an"):
+        // System One may take it for chit-chat, and it needs no model to place.
+        val kept = HomeDevices.shared.get(System.currentTimeMillis(), HomeDevices.FRESH_MS)
+        val decision = if (kept != null && HomeRequest.plan(trimmed, kept) != null) RouteDecision.Local(listOf(LocalCapability.SMARTHOME))
+        else jev.route(trimmed, earlier) { call1 = it }
         val summary = LocalExecution.run<JevCall>(
             decision = decision,
             koogConfigured = koogConfigured,

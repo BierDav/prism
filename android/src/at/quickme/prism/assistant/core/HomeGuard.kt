@@ -37,6 +37,8 @@ sealed interface HomeWrite {
         val color: SmartHome.Rgb? = null,
         val colorLabel: String? = null,
         val kelvin: Int? = null,
+        /** The devices [target] stands for, shown on the card ("Bedroom Light, Table Led"); not part of what a tap confirms. */
+        val covers: List<String> = emptyList(),
     ) : HomeWrite {
         override val tool: String get() = Tools.HOME_CONTROL
         override val sdkName: String get() = "home.control"
@@ -46,7 +48,9 @@ sealed interface HomeWrite {
         val change: GatewayHome.Change get() = GatewayHome.Change(on = on, brightness = brightness, kelvin = kelvin, color = color)
 
         override fun describe(): String {
-            val where = if (kind != null) "$target ($kind)" else target
+            val named = if (kind != null) "$target ($kind)" else target
+            val where = if (covers.isEmpty() || covers == listOf(target)) named
+            else "$named → " + covers.take(COVERS_SHOWN).joinToString(", ") + (if (covers.size > COVERS_SHOWN) " and ${covers.size - COVERS_SHOWN} more" else "")
             val parts = ArrayList<String>()
             on?.let { parts.add(if (it) "turn on" else "turn off") }
             brightness?.let { parts.add("brightness $it%") }
@@ -66,6 +70,10 @@ sealed interface HomeWrite {
         }
 
         override fun actionContext(): JsonObject = JsonObject(canonical().mapValues { JsonPrimitive(it.value) })
+
+        private companion object {
+            const val COVERS_SHOWN = 6
+        }
     }
 }
 

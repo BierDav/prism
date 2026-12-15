@@ -327,6 +327,20 @@ class HomeSecurityTest {
     }
 
     @Test
+    fun theCardNamesEveryDeviceARoomTargetChangesWithoutChangingWhatATapConfirms() {
+        val bare = HomeGuard.parseControl(argsOf("target" to "Bedroom", "kind" to "light", "on" to true, "brightness" to 100))
+        val shown = bare.copy(covers = listOf("Bedroom Light", "Table Led"))
+        assertEquals("Bedroom (light) → Bedroom Light, Table Led: turn on, brightness 100%", shown.describe())
+        assertEquals(bare.canonical(), shown.canonical(), "the devices shown aren't part of what a tap confirms")
+        val ask = assertIs<HomeGuard.Verdict.Ask>(HomeGuard.check(shown, tap = null))
+        assertTrue("Bedroom Light, Table Led" in ask.why)
+        val tap = OwnerTap.of(simulateButtonTap(ask.surface, "confirm"), trusted = true)
+        assertIs<HomeGuard.Verdict.Confirmed>(HomeGuard.check(shown, tap))
+        // One device named: the card doesn't repeat it.
+        assertEquals("Table Led: turn off", bare.copy(target = "Table Led", kind = null, on = false, brightness = null, covers = listOf("Table Led")).describe())
+    }
+
+    @Test
     fun systemPromptsDescribeHomeWriteConfirmationAndTheGateway() {
         val ctx = SystemPrompt.Context(now = "Saturday", timeZone = "Europe/Vienna", device = "pixel")
         for ((prompt, devices, control) in listOf(
