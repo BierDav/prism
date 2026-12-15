@@ -213,7 +213,7 @@ object HomeCards {
         var color: SmartHome.Rgb? = null
         if (before.kelvin != null) {
             if (before.kelvin != now?.kelvin && can("color_temp_k")) kelvin = before.kelvin.coerceIn(1000, 10000)
-        } else if (before.color != null && !before.color.equals(now?.color, ignoreCase = true) && can("color")) {
+        } else if (before.color != null && !SmartHome.sameColor(before.color, now?.color) && can("color")) {
             color = SmartHome.color(before.color)
         }
         if (on == null && brightness == null && kelvin == null && color == null) return null

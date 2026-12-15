@@ -330,6 +330,24 @@ object GatewayHome {
         operator fun plus(other: Report) = Report(outcomes + other.outcomes)
     }
 
+    /**
+     * Whether [s], a device read back after [change], shows it done. ghome
+     * confirms only an exact read-back, but Google Home rounds a color it
+     * sets and reports it darkened by the brightness, so a color is
+     * compared as [SmartHome.sameColor] and a temperature within 100 K.
+     */
+    fun shows(change: Change, s: SmartHome.State): Boolean {
+        if (s.online == false) return false
+        if (change.on != null && s.on != change.on) return false
+        if (change.brightness != null && (s.on != true || s.brightness == null || kotlin.math.abs(s.brightness - change.brightness) > 1)) return false
+        if (change.kelvin != null && (s.kelvin == null || kotlin.math.abs(s.kelvin - change.kelvin) > 100)) return false
+        if (change.color != null && !SmartHome.sameColor(change.color.hex, s.color)) return false
+        return true
+    }
+
+    /** [d], what [change] did, confirmed when its read-back [shows] it although ghome didn't. */
+    fun confirm(d: Done, change: Change): Done = if (!d.confirmed && shows(change, d.device.state)) d.copy(confirmed = true, note = null) else d
+
     /** A write's device as read back: changed only when ghome confirmed it. */
     fun outcome(done: Done, name: String, room: String, change: Change, why: String? = null): Outcome = Outcome(
         name = done.device.name.ifEmpty { name },
@@ -552,10 +570,15 @@ class HomeClient(
         GatewayHome.state(run(GatewayHome.STATE, GatewayHome.stateArguments(device))).also { seen.put(device, it.state, now()) }
 
     suspend fun set(device: String, change: GatewayHome.Change): GatewayHome.Done =
-        GatewayHome.set(run(GatewayHome.SET, GatewayHome.setArguments(device, change))).also { seen.put(device, it.device.state, now()) }
+        GatewayHome.confirm(GatewayHome.set(run(GatewayHome.SET, GatewayHome.setArguments(device, change))), change)
+            .also { seen.put(device, it.device.state, now()) }
 
-    suspend fun roomLights(room: String, change: GatewayHome.Change): GatewayHome.RoomDone =
-        GatewayHome.room(run(GatewayHome.ROOM, GatewayHome.roomArguments(room, change)))
+    suspend fun roomLights(room: String, change: GatewayHome.Change): GatewayHome.RoomDone {
+        val done = GatewayHome.room(run(GatewayHome.ROOM, GatewayHome.roomArguments(room, change)))
+        val lights = done.lights.map { GatewayHome.confirm(it, change) }
+        val all = lights.isNotEmpty() && lights.all { it.confirmed }
+        return done.copy(lights = lights, confirmed = done.confirmed || all, note = if (all) null else done.note)
+    }
 
     /**
      * Each of [devices]' state now, by ref, read at once; null where it
