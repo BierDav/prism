@@ -19,7 +19,6 @@
 # The wake word's runtime (wake/WakeModel.kt): LiteRT's native code calls
 # back into its Java API by name.
 -keep class org.tensorflow.lite.** { *; }
--keep class com.google.ai.edge.litert.** { *; }
 
 # NetBird's gobind bindings: Go calls into them, and into the app's
 # implementations of their interfaces, through JNI.

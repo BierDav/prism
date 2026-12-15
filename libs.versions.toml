@@ -71,4 +71,7 @@ wear-compose-foundation = { module = "androidx.wear.compose:compose-foundation",
 wear-input = { module = "androidx.wear:wear-input", version = "1.2.0" }
 sentry-android = { module = "io.sentry:sentry-android", version = "8.67.0" }
 # The wake word's two shared models (android/src/at/quickme/prism/wake/WakeModel.kt).
-litert = { module = "com.google.ai.edge.litert:litert", version = "2.4.2" }
+# 1.4.x, not 2.x: 2.x depends on Play's ai-delivery, which brings WorkManager
+# and Room, whose start-up crashed the minified app (WorkDatabase); 1.4.x has
+# the same Interpreter API and no dependencies.
+litert = { module = "com.google.ai.edge.litert:litert", version = "1.4.2" }

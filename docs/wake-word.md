@@ -47,8 +47,10 @@ Three parts, every 80 ms (`WakeModel.kt`):
    "Sarah". Two dense layers with layer norms, about 200 000 weights, in
    plain Kotlin (`WordClassifier`).
 
-The first two run in [LiteRT](https://ai.google.dev/edge/litert) (6 MB,
-the phone's APK alone: `android/variants.py`).
+The first two run in [LiteRT](https://ai.google.dev/edge/litert) 1.4
+(4.5 MB, the phone's APK alone: `android/variants.py`). Not LiteRT 2.x:
+it depends on Play's ai-delivery, whose WorkManager starts with the app,
+and in the minified release its database didn't, so Prism crashed at once.
 
 The classifier learned "Sarah" from about 26 000 clips of some 1 300
 synthesized voices (Piper): English "Sarah", German "Sarah" from German
