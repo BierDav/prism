@@ -85,6 +85,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 
@@ -678,15 +680,27 @@ class AssistantSession(
         }
     }
 
+    /** One device's changes from the cards, sent one after another; only the latest still waiting goes out. */
+    private class HomeLane {
+        val lock = Mutex()
+        var latest = 0L
+    }
+
+    /** By device ref; touched only on the main thread. */
+    private val homeLanes = HashMap<String, HomeLane>()
+
     /**
      * The owner's tap on a smart-home change's card (entry [entryId]): one
      * device switched or dimmed, or Undo, which reads each device's state
-     * now and puts back what differs from before the change. It acts at
-     * once through the gateway (their own hand); the card then shows what
-     * Google Home reads back, and the model hears of it in its next turn.
-     * Returns why it couldn't, or null.
+     * now and puts back what differs from before the change. It returns at
+     * once (the card already shows what the owner set; Google Home takes
+     * about two seconds to confirm a change), and the change goes out in the
+     * background: one device's changes in order, a tap superseding any of
+     * its changes still waiting. The card then shows what Google Home reads
+     * back, and the model hears of it in its next turn. Returns why it
+     * couldn't start, or null.
      */
-    private suspend fun home(entryId: String, r: UiActions.Route.Local): String? {
+    private fun home(entryId: String, r: UiActions.Route.Local): String? {
         val card = transcript.card(entryId) as? HomeCard ?: return "That card is gone."
         val act = try {
             HomeCards.parse(card, r.name, r.context)
@@ -695,49 +709,76 @@ class AssistantSession(
         }
         val client = googleHome(app)
         val mine = conversationId
-        fun keep(now: HomeCard, note: String) {
+        // Onto the card as it is by then: another device's change may have landed meanwhile.
+        fun keep(update: (HomeCard) -> HomeCard, note: (HomeCard) -> String) {
             // The conversation may have changed meanwhile (a new chat, another opened).
             if (conversationId != mine) return
+            val now = update(transcript.card(entryId) as? HomeCard ?: return)
             transcript = transcript.withCard(entryId, now)
-            notes.add(note)
+            notes.add(note(now))
             save()
         }
-        return when (act) {
+        fun why(e: Throwable) = e.message?.lineSequence()?.firstOrNull()?.takeIf { it.isNotBlank() }?.take(200) ?: "That didn't work."
+        // Each device's lane: a change sent now supersedes its changes still waiting.
+        fun claim(ref: String): Pair<HomeLane, Long> = homeLanes.getOrPut(ref) { HomeLane() }.let { it to ++it.latest }
+        when (act) {
             is HomeCards.Act.Set -> {
-                val now = try {
-                    HomeCards.applied(card, act.row.ref, client.set(act.row.ref, act.change))
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    val why = e.message?.lineSequence()?.firstOrNull()?.takeIf { it.isNotBlank() }?.take(200) ?: "That didn't work."
-                    keep(HomeCards.failed(card, act.row.ref, why), HomeCards.note(act.row, act.change, HomeCards.failed(card, act.row.ref, why)))
-                    return why
+                val ref = act.row.ref
+                val (lane, turn) = claim(ref)
+                turnScope.launch {
+                    lane.lock.withLock {
+                        if (lane.latest != turn) return@withLock
+                        val done = try {
+                            Result.success(client.set(ref, act.change))
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Result.failure(e)
+                        }
+                        val update = { c: HomeCard ->
+                            done.fold({ HomeCards.applied(c, ref, it) }, { HomeCards.failed(c, ref, why(it)) })
+                        }
+                        // A later tap on it is waiting: the card keeps showing that one.
+                        if (lane.latest == turn) keep(update) { now -> HomeCards.note(act.row, act.change, now) }
+                    }
                 }
-                keep(now, HomeCards.note(act.row, act.change, now))
-                null
             }
             HomeCards.Act.Undo -> {
-                // What each device does now: the card may be old, or changed since by hand elsewhere.
-                val live = client.states(card.devices.map { SmartHome.Device(it.ref, it.name, it.room, "light", controls = it.controls) })
-                val plan = HomeCards.undo(card, live)
-                val results = coroutineScope {
-                    plan.map { (row, change) ->
-                        async {
-                            row.ref to try {
-                                Result.success(client.set(row.ref, change))
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                Result.failure(e)
+                val claims = card.devices.map { it.ref to claim(it.ref) }
+                turnScope.launch {
+                    // What each device does now: the card may be old, or changed since by hand elsewhere.
+                    val live = try {
+                        client.states(card.devices.map { SmartHome.Device(it.ref, it.name, it.room, "light", controls = it.controls) })
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        emptyMap()
+                    }
+                    val plan = HomeCards.undo(card, live)
+                    val results = coroutineScope {
+                        plan.map { (row, change) ->
+                            val (lane, turn) = claims.first { it.first == row.ref }.second
+                            async {
+                                row.ref to lane.lock.withLock {
+                                    if (lane.latest != turn) return@withLock null
+                                    try {
+                                        Result.success(client.set(row.ref, change))
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        Result.failure(e)
+                                    }
+                                }
                             }
-                        }
-                    }.awaitAll().toMap()
+                        }.awaitAll()
+                    }
+                    // A device tapped again meanwhile goes by that tap, not by Undo.
+                    val kept = results.mapNotNull { (ref, r) -> r?.let { ref to it } }.toMap()
+                    keep({ c -> HomeCards.undone(c, kept) }) { now -> HomeCards.undoNote(now, plan.map { it.first }) }
                 }
-                val now = HomeCards.undone(card, results)
-                keep(now, HomeCards.undoNote(now, plan.map { it.first }))
-                if (now.undone) null else "Not everything could be put back: see the card."
             }
         }
+        return null
     }
 
     /** A new conversation; this one stays stored. */

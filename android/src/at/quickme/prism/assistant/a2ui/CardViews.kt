@@ -9,6 +9,23 @@
 
 package at.quickme.prism.assistant.a2ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
+import at.quickme.prism.assistant.core.HomeSnapshot
 import android.util.Patterns
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -46,7 +63,6 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -531,109 +547,197 @@ private fun SettingView(card: SettingCard, act: CardAct) {
 
 /**
  * What a smart-home change did, compact: a line with Google Home (and the
- * room, when every device is in one) and Undo, then a row per device with a
- * dot for its light (its color, or dim when off), its name, its state as
- * Google Home read it back (in the error color when it didn't change), its
- * switch, and a brightness slider while a dimmable light is on. Each acts at
- * once (HomeCards.SET, UNDO); the card then shows what Google confirms.
+ * room, when every device is in one) and Undo (only while it would change
+ * something), then a rounded tile per device, two a row, as in a phone's
+ * quick settings. The tile fills with the light's brightness (all of it for
+ * one that only switches); a tap does its main action (on or off), a swipe
+ * across sets the brightness. Each shows at once what the owner did and
+ * goes out without waiting (HomeCards.SET, UNDO); the tile then shows what
+ * Google Home confirms. Nothing is ever disabled or spinning meanwhile.
  */
 @Composable
 private fun HomeView(card: HomeCard, act: CardAct) {
     val colors = MaterialTheme.colorScheme
-    val status = LocalSurfaceStatus.current
-    val idle = LocalCardsAct.current && status.busy == null
+    val acts = LocalCardsAct.current
+    val error = LocalSurfaceStatus.current.error
     val rooms = card.devices.map { it.room }.filter { it.isNotEmpty() }.distinct()
     val oneRoom = rooms.singleOrNull()?.takeIf { card.devices.all { it.room == rooms[0] } }
+    // Undo tapped: the tiles show the state before until Google Home's answer lands on the card.
+    var undoing by remember(card) { mutableStateOf(false) }
     Column(
         Modifier.fillMaxWidth()
-            .background(colors.surfaceContainer, RoundedCornerShape(20.dp))
-            .padding(start = 16.dp, end = 4.dp, top = 2.dp, bottom = 6.dp),
+            .background(colors.surfaceContainer, RoundedCornerShape(24.dp))
+            .padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(Modifier.heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.heightIn(min = 40.dp).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Rounded.Home, null, Modifier.size(18.dp), tint = colors.primary)
             Text(
                 listOfNotNull("Google Home", oneRoom).joinToString(" • "),
                 style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 8.dp).weight(1f),
             )
-            Busy()
             when {
                 card.undone -> Text("Undone", style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant, modifier = Modifier.padding(end = 12.dp))
-                card.devices.any { it.before != null } -> TextButton(onClick = { act(HomeCards.UNDO, emptyMap()) }, enabled = idle) { Text("Undo") }
+                acts && !undoing && HomeCards.undoable(card) -> TextButton(onClick = {
+                    undoing = true
+                    act(HomeCards.UNDO, emptyMap())
+                }) { Text("Undo") }
             }
         }
-        card.devices.forEach { r -> HomeDeviceRow(r, showRoom = oneRoom == null && r.room.isNotEmpty(), act = act, idle = idle) }
-        status.error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.error, modifier = Modifier.padding(end = 12.dp, top = 2.dp)) }
+        card.devices.chunked(2).forEach { pair ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                pair.forEach { r ->
+                    HomeTile(
+                        r, showRoom = oneRoom == null && r.room.isNotEmpty(), act = act, acts = acts,
+                        undo = r.before.takeIf { undoing }, modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+        error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.error, modifier = Modifier.padding(horizontal = 8.dp)) }
     }
 }
 
+/**
+ * One device's tile: a tap switches it, a swipe across (a light that dims)
+ * sets the brightness, from off at the far left to 100% at the right. What
+ * the owner set shows at once ([wanted], [level]) until the card shows what
+ * Google Home read back ([r] changes); [undo] is the state Undo is putting
+ * back meanwhile.
+ */
 @Composable
-private fun HomeDeviceRow(r: HomeRow, showRoom: Boolean, act: CardAct, idle: Boolean) {
+private fun HomeTile(r: HomeRow, showRoom: Boolean, act: CardAct, acts: Boolean, undo: HomeSnapshot?, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
-    val busy = LocalSurfaceStatus.current.busy
-    // What the owner just set, until the card shows what Google Home read back.
     var wanted by remember(r) { mutableStateOf<Boolean?>(null) }
+    // The brightness swiped to, 0 to 1 (0: off), while the finger is down and until Google answers.
     var level by remember(r) { mutableStateOf<Float?>(null) }
-    LaunchedEffect(busy) {
-        if (busy == null) {
-            wanted = null
-            level = null
+    var dragging by remember { mutableStateOf(false) }
+    val offline = r.status == HomeCards.OFFLINE || r.online == false
+    val dims = !offline && (r.controls.isEmpty() && r.brightness != null || "brightness" in r.controls)
+    val taps = acts && r.switches
+    val swipes = acts && dims
+    val on = when {
+        level != null -> level!! > 0f
+        wanted != null -> wanted
+        undo?.on != null -> undo.on
+        else -> r.on
+    }
+    val percent = level?.let { Math.round(it * 100) } ?: undo?.brightness ?: r.brightness
+    val fill = when {
+        on != true || offline -> 0f
+        dims -> (percent ?: 100).coerceIn(1, 100) / 100f
+        else -> 1f
+    }
+    val eased by animateFloatAsState(fill, label = "home fill")
+    val shown = if (dragging) fill else eased
+    val currentOn by rememberUpdatedState(on == true)
+    val currentFill by rememberUpdatedState(fill)
+    val local = level != null || wanted != null || undo != null
+    val line = when {
+        local -> if (on == true) listOfNotNull("On", percent?.takeIf { dims }?.let { "$it%" }).joinToString(" · ") else "Off"
+        else -> HomeCards.describe(r)
+    }.let { listOfNotNull(r.room.takeIf { showRoom }, it).joinToString(" · ") }
+    val trouble = !local && r.status != HomeCards.CHANGED
+    val lit = r.color?.let { SmartHome.color(it) }?.let { Color(it.r, it.g, it.b) } ?: colors.primary
+    val filled = colors.primaryContainer
+    val onFilled = shown > 0.5f
+    fun toggle() {
+        val w = !currentOn
+        wanted = w
+        level = null
+        act(HomeCards.SET, mapOf("ref" to r.ref, "on" to w))
+    }
+    fun send(v: Float) {
+        val b = Math.round(v * 100).coerceIn(0, 100)
+        // 0 switches it off (HomeCards.parse).
+        act(HomeCards.SET, mapOf("ref" to r.ref, "brightness" to b))
+    }
+    Box(
+        modifier
+            .height(68.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(colors.surfaceContainerHighest)
+            .drawBehind { drawRect(filled, size = Size(size.width * shown, size.height)) }
+            .pointerInput(r, taps) { if (taps) detectTapGestures(onTap = { toggle() }) }
+            .pointerInput(r, swipes) {
+                if (!swipes) return@pointerInput
+                detectHorizontalDragGestures(
+                    onDragStart = {
+                        level = currentFill
+                        dragging = true
+                    },
+                    onDragEnd = {
+                        dragging = false
+                        level?.let { send(it) }
+                    },
+                    onDragCancel = {
+                        dragging = false
+                        level = null
+                    },
+                    onHorizontalDrag = { change, dx ->
+                        change.consume()
+                        level = ((level ?: currentFill) + dx / size.width).coerceIn(0f, 1f)
+                    },
+                )
+            }
+            .semantics(mergeDescendants = true) {
+                contentDescription = "${r.name} ${if (on == true) "on" else "off"}"
+                stateDescription = line
+                if (taps) {
+                    role = Role.Switch
+                    toggleableState = ToggleableState(on == true)
+                    onClick(label = if (on == true) "Switch off" else "Switch on") { toggle(); true }
+                }
+                if (swipes) {
+                    progressBarRangeInfo = ProgressBarRangeInfo(fill, 0f..1f)
+                    setProgress(label = "Brightness") { v ->
+                        level = v.coerceIn(0f, 1f)
+                        send(level!!)
+                        true
+                    }
+                }
+            }
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            PowerGlyph(lit = on == true && !offline, light = lit)
+            Column(Modifier.padding(start = 10.dp).weight(1f)) {
+                Text(
+                    r.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = if (onFilled) colors.onPrimaryContainer else colors.onSurface,
+                )
+                Text(
+                    line, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = when {
+                        trouble -> colors.error
+                        onFilled -> colors.onPrimaryContainer.copy(alpha = 0.75f)
+                        else -> colors.onSurfaceVariant
+                    },
+                )
+            }
         }
     }
-    val on = wanted ?: r.on
-    val changed = r.status == HomeCards.CHANGED
-    val light = r.color?.let { SmartHome.color(it) }?.let { Color(it.r, it.g, it.b) }
-    Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.size(10.dp).background(
-                    when {
-                        on != true || r.status == HomeCards.OFFLINE -> colors.outlineVariant
-                        light != null -> light
-                        else -> colors.primary
-                    },
-                    CircleShape,
-                ),
-            )
-            Column(Modifier.padding(start = 12.dp, end = 8.dp).weight(1f)) {
-                Text(r.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    listOfNotNull(r.room.takeIf { showRoom }, HomeCards.describe(r)).joinToString(" · "),
-                    style = MaterialTheme.typography.bodySmall, color = if (changed) colors.onSurfaceVariant else colors.error,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (r.switches) {
-                Switch(
-                    checked = on == true,
-                    onCheckedChange = if (LocalCardsAct.current) ({ w: Boolean ->
-                        wanted = w
-                        act(HomeCards.SET, mapOf("ref" to r.ref, "on" to w))
-                    }) else null,
-                    enabled = idle || !LocalCardsAct.current,
-                    modifier = Modifier.padding(end = 12.dp).semantics { contentDescription = "${r.name} ${if (on == true) "on" else "off"}" },
-                )
-            }
-        }
-        if (r.dims && on == true) {
-            val shown = (level ?: (r.brightness ?: 100).toFloat()).coerceIn(1f, 100f)
-            Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                // material3 1.5 deprecates the value-based Slider; this one sends when the owner lets go.
-                @Suppress("DEPRECATION")
-                Slider(
-                    value = shown,
-                    onValueChange = { level = it },
-                    onValueChangeFinished = { level?.let { act(HomeCards.SET, mapOf("ref" to r.ref, "brightness" to Math.round(it))) } },
-                    valueRange = 1f..100f,
-                    enabled = idle,
-                    modifier = Modifier.weight(1f).semantics { contentDescription = "${r.name} brightness" },
-                )
-                Text(
-                    "${Math.round(shown)}%", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
-                    textAlign = TextAlign.End, modifier = Modifier.width(44.dp),
-                )
-            }
-        }
+}
+
+/** A tile's glyph: a power sign in a disc, the disc in the light's color while it is on. */
+@Composable
+private fun PowerGlyph(lit: Boolean, light: Color) {
+    val colors = MaterialTheme.colorScheme
+    val disc = if (lit) light else colors.surfaceContainer
+    val sign = if (lit) (if (light.luminance() > 0.5f) Color.Black.copy(alpha = 0.7f) else Color.White) else colors.onSurfaceVariant
+    Canvas(Modifier.size(32.dp)) {
+        drawCircle(disc)
+        val r = size.minDimension * 0.22f
+        val stroke = 2.dp.toPx()
+        val c = center
+        drawArc(
+            sign, startAngle = -60f, sweepAngle = 300f, useCenter = false,
+            topLeft = Offset(c.x - r, c.y - r), size = Size(r * 2, r * 2),
+            style = Stroke(stroke, cap = StrokeCap.Round),
+        )
+        drawLine(sign, Offset(c.x, c.y - r * 1.35f), Offset(c.x, c.y - r * 0.2f), strokeWidth = stroke, cap = StrokeCap.Round)
     }
 }
 
