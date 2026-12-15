@@ -7,5 +7,6 @@ Durable decisions that shape Prism's primitives. When adding or superseding an A
 | [0001](0001-vendor-agnostic-platform.md) | Vendor-agnostic platform core | accepted | 2026-12-03 |
 | [0002](0002-inbox-and-garden.md) | Unified Inbox and Garden | accepted | 2026-12-03 |
 | [0003](0003-koog-prism-sdk.md) | Koog agents use a batched Prism SDK surface | accepted (`mail.*`, `moodle.*` superseded by 0004; `@prism/sdk` retired by 0005) | 2026-12-04 |
-| [0004](0004-integrations-through-mcp-gateway.md) | The owner's accounts go through the CLIProxy MCP gateway | accepted (`prism.messages.send` retired by 0005) | 2026-12-06 |
+| [0004](0004-integrations-through-mcp-gateway.md) | The owner's accounts go through the CLIProxy MCP gateway | accepted (`prism.messages.send` retired by 0005; Google Home's confirmation card superseded by 0006) | 2026-12-06 |
 | [0005](0005-prism-mcp-replaces-sdk.md) | Prism MCP replaces `@prism/sdk` | accepted | 2026-12-13 |
+| [0006](0006-home-changes-without-confirmation.md) | Smart-home changes run at once and leave a card to adjust or undo them | accepted | 2026-12-15 |

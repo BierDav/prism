@@ -440,7 +440,7 @@ class Harness(
 
         /** The result's text, and how to show its card: the owner sees a tool's card only where the model puts it. */
         private fun forModel(result: ToolOutput): String =
-            if (result.card == null) result.text else result.text + "\n\n" + Transcript.cardNote(cardEntry())
+            if (result.card == null) result.text else result.text + "\n\n" + Transcript.cardNote(cardEntry(), result.card)
     }
 
     companion object {

@@ -33,6 +33,10 @@ import at.quickme.prism.assistant.core.Event
 import at.quickme.prism.assistant.core.EventEntry
 import at.quickme.prism.assistant.core.EventsCard
 import at.quickme.prism.assistant.core.HandoffCard
+import at.quickme.prism.assistant.core.HomeCard
+import at.quickme.prism.assistant.core.HomeCards
+import at.quickme.prism.assistant.core.HomeRow
+import at.quickme.prism.assistant.core.HomeSnapshot
 import at.quickme.prism.assistant.core.HourForecast
 import at.quickme.prism.assistant.core.MessageCard
 import at.quickme.prism.assistant.core.ScreenshotCard
@@ -128,6 +132,31 @@ private fun A2uiScreenshotPreview() = CardSurface(ScreenshotCard("Screenshot 18:
 @PartPreviews @Composable
 private fun A2uiSubscriptionPreview() = CardSurface(
     SubscriptionCard("sub-t3skills", "Theo's t3skills", "Tell me when Theo updates t3skills", "*/30 * * * *", "Europe/Vienna", "normal"),
+)
+
+/** What "Turn all the lights on" leaves: the LED on and dimmable, the plug not confirmed, the outlet offline. */
+@PartPreviews @Composable
+private fun A2uiHomePreview() = CardSurface(
+    HomeCard(
+        listOf(
+            HomeRow("B-LED", "Table Led", "Bedroom", listOf("power", "brightness", "color_temp_k", "color"), on = true, brightness = 60, color = "#ffb86b", before = HomeSnapshot(on = false)),
+            HomeRow("B-LGT", "Bedroom Light", "Bedroom", listOf("power"), HomeCards.UNCONFIRMED, on = false, before = HomeSnapshot(on = false)),
+            HomeRow("L-DRS", "Dresser", "Living Room", listOf("power"), on = true, note = "switched on only: it can't set brightness", before = HomeSnapshot(on = false)),
+            HomeRow("B-OUT", "Bedroom Outlet", "Bedroom", listOf("power"), HomeCards.OFFLINE, online = false),
+        ),
+    ),
+)
+
+/** A change in one room, undone: the room in the header, no Undo left. */
+@PartPreviews @Composable
+private fun A2uiHomeUndonePreview() = CardSurface(
+    HomeCard(
+        listOf(
+            HomeRow("K1", "Ceiling light", "Kitchen", listOf("power", "brightness"), on = true, brightness = 35, before = HomeSnapshot(on = true, brightness = 35)),
+            HomeRow("K2", "Counter strip", "Kitchen", listOf("power"), on = false, before = HomeSnapshot(on = false)),
+        ),
+        undone = true,
+    ),
 )
 
 /** The contact picker the model shows with show_ui when two Annas match. */

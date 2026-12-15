@@ -1,6 +1,6 @@
 # ADR 0004: The owner's accounts go through the CLIProxy MCP gateway
 
-- **Status:** accepted
+- **Status:** accepted (`prism.messages.send` retired by [ADR 0005](0005-prism-mcp-replaces-sdk.md); Google Home's confirmation card superseded by [ADR 0006](0006-home-changes-without-confirmation.md))
 - **Date:** 2026-12-06
 
 ## Context
@@ -44,7 +44,7 @@ The phone's assistant reaches the owner's accounts through the gateway:
 
 - **Google Home:** the assistant's home tools go through the gateway's `googlehome` server (ghome's `ghome mcp`, tools `googlehome__*`; `assistant/core/GatewayHome.kt`, `HomeClient`):
   - `home_devices` lists the devices room by room with `ghome_devices` and reads a device's or a room's state with `ghome_device_state`;
-  - `home_control` switches one device or sets a light's brightness, color or color temperature with `ghome_device_set`, and a room's lights with `ghome_room_lights`; "all lights" or the whole home is `ghome_room_lights` for each room that has lights. It still needs the owner's tap on a trusted confirmation card (HomeGuard), and a device card's switch sets that device;
+  - `home_control` switches one device or sets a light's brightness, color or color temperature with `ghome_device_set`, and a room's lights with `ghome_room_lights`; "all lights" or the whole home is `ghome_room_lights` for each room that has lights. It still needs the owner's tap on a trusted confirmation card (HomeGuard), and a device card's switch sets that device; *superseded by [ADR 0006](0006-home-changes-without-confirmation.md): a change runs at once and leaves a card with each device's switch, a brightness slider and Undo;*
   - the fast local router switches and dims through the same client.
 
   ghome changes only lights, outlets and switches, so the thermostat, speaker volume and mute, scenes and "Ok Google" commands (`home_command`, routines) are gone, and locks are never changed. Without googlehome tools on the gateway the assistant says that Google Home isn't connected there; nothing falls back to the phone.

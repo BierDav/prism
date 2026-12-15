@@ -36,8 +36,8 @@ object UiActions {
     /** A card's event that becomes a turn: a conversation of a list to read. */
     const val OPEN_THREAD = "open_thread"
 
-    /** The events the phone handles itself, when a card's component sends them. */
-    val LOCAL = setOf(CALL, MESSAGE, REPLY, OPEN_ALARMS, OPEN_TIMERS, TOGGLE, EDIT, OPEN_EVENT, OPEN_T3, OPEN_SUBSCRIPTIONS)
+    /** The events the phone handles itself, when a card's component sends them (a smart-home change's card: HomeCards.SET and UNDO). */
+    val LOCAL = setOf(CALL, MESSAGE, REPLY, OPEN_ALARMS, OPEN_TIMERS, TOGGLE, EDIT, OPEN_EVENT, OPEN_T3, OPEN_SUBSCRIPTIONS, HomeCards.SET, HomeCards.UNDO)
 
     sealed interface Route {
         /** On the phone: [name] with its [context], for the card it came from ([card], when it is the surface's). */
@@ -55,7 +55,7 @@ object UiActions {
     fun route(s: Surface, a: UiAction, trusted: Boolean): Route {
         val type = s.type(a.sourceComponentId)
         val fromCard = type != null && PrismCatalog.all[type]?.card != null
-        if (trusted && ((fromCard && a.name in LOCAL) || a.name == HomeGuard.CANCEL)) {
+        if (trusted && fromCard && a.name in LOCAL) {
             val card = if (a.sourceComponentId == Surface.ROOT) CardSurfaces.card(s) else null
             return Route.Local(a.name, a.context, card)
         }
@@ -102,7 +102,6 @@ object UiActions {
             OPEN_EVENT -> "opened the calendar event${c.text("title")?.let { " \"$it\"" } ?: ""}"
             OPEN_T3 -> "opened the T3 agent${c.text("agentId")?.let { " $it" } ?: ""} in T3"
             OPEN_SUBSCRIPTIONS -> "opened the subscription${c.text("title")?.let { " \"$it\"" } ?: ""} in Prism's Subscriptions tab"
-            HomeGuard.CANCEL -> "cancelled the pending Google Home action"
             else -> words(r.name).lowercase() + " on a card"
         }
         return "The owner $what by hand" + (said.trim().takeIf { it.isNotEmpty() }?.let { "; the phone says: \"$it\"" } ?: "") + "."
@@ -113,7 +112,7 @@ object UiActions {
     private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
 }
 
-/** What one show_ui call (or a tool-built confirmation surface) does: created, updated, deleted. */
+/** What one show_ui call (or a surface a tool built) does: created, updated, deleted. */
 data class UiChange(
     val created: Surface? = null,
     val updated: List<Surface> = emptyList(),

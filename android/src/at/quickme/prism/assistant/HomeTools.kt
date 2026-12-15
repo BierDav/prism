@@ -2,11 +2,12 @@
 // googlehome server (core/GatewayHome.kt) on the assistant's key: the
 // devices room by room (home_devices, read-only) and changes to lights,
 // plugs and switches (home_control: on and off, brightness, color, color
-// temperature; one device, a room's lights, or every room's). Model-initiated
-// writes require explicit owner tap confirmation on a tool-owned card
-// (core/HomeGuard.kt, TurnGuard) so untrusted email/web/screen content cannot
-// trigger smart-home changes; flipping a switch on a device card runs with
-// TurnGuard.BY_HAND (core/Toggles.kt) and sets that device (ghome_device_set).
+// temperature; one device, a room's lights, or every room's). A change runs
+// at once, without a confirmation card (the owner's decision, ADR 0006), and
+// leaves a card in the conversation (core/HomeCard.kt) with each device's
+// state, a switch, a brightness slider and Undo; flipping a switch on a
+// device card of home_devices runs with TurnGuard.BY_HAND (core/Toggles.kt)
+// and sets that device (ghome_device_set).
 
 package at.quickme.prism.assistant
 
@@ -14,7 +15,8 @@ import android.content.Context
 import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.assistant.core.GatewayHome
 import at.quickme.prism.assistant.core.HomeClient
-import at.quickme.prism.assistant.core.HomeGuard
+import at.quickme.prism.assistant.core.HomeCards
+import at.quickme.prism.assistant.core.HomeWrite
 import at.quickme.prism.assistant.core.McpGateway
 import at.quickme.prism.assistant.core.SettingCard
 import at.quickme.prism.assistant.core.SmartHome
@@ -41,7 +43,7 @@ internal fun googleHome(app: Context): HomeClient {
     return HomeClient { tool, arguments -> Integrations.call(c, homeTool(c, tool).name, arguments, limit = null) }
 }
 
-internal fun homeTools(app: Context, guard: TurnGuard): List<AssistantTool> = listOf(
+internal fun homeTools(app: Context): List<AssistantTool> = listOf(
     object : AssistantTool(
         Tools.HOME_DEVICES,
         "Read-only view of the owner's Google Home: its devices room by room (lights, plugs, switches, locks, …), " +
@@ -81,13 +83,14 @@ internal fun homeTools(app: Context, guard: TurnGuard): List<AssistantTool> = li
     },
     object : AssistantTool(
         Tools.HOME_CONTROL,
-        "Change Google Home lights, plugs and switches (requires the owner's tap on a confirmation card before executing): switch on or off, " +
+        "Change Google Home lights, plugs and switches at once: switch on or off, " +
             "a light's brightness, color or color temperature. `target` is a device's name (with its room when names repeat), a room for its lights " +
             "(\"turn off the kitchen lights\": target \"kitchen\"), or \"all\" for every room's lights; `kind` plug or switch for a room's or the home's " +
             "plugs or switches instead. A room changes every light in it: for one light, give its name (\"main light\", \"Hauptlicht\" or \"Deckenlicht\" is " +
             "a room's main light). Switching on needs no brightness; a light that only switches on and off gets switched on without it. " +
             "Switching off takes no other change; give a color or a color temperature, not both. Different changes (one light off, another on) are separate calls. " +
             "The result lists every device: one it says did not change, isn't confirmed, is offline or can't take it did NOT change, so tell the owner. " +
+            "The owner sees a card with each device's state, a switch, a brightness slider and Undo, so answer in a sentence. " +
             "Thermostats, speakers, TVs, locks, scenes and routines can't be changed. Names come from home_devices when unsure.",
         required = listOf(stringParam("target", "A device's name, a room, or \"all\"")),
         optional = listOf(
@@ -99,27 +102,19 @@ internal fun homeTools(app: Context, guard: TurnGuard): List<AssistantTool> = li
         ),
     ) {
         override suspend fun run(args: Args): ToolOutput {
-            val asked = HomeGuard.parseControl(args)
-            // What the target stands for comes first: the card names every device it changes, and an
-            // unknown or ambiguous target is said before the owner is asked to confirm anything.
+            val asked = HomeWrite.parse(args)
+            // What the target stands for comes first: an unknown or ambiguous one is said before anything changes.
             val home = googleHome(app)
             val devices = home.devices()
             val target = GatewayHome.target(devices, asked.target, asked.kind)
-            val covered = when (target) {
-                is GatewayHome.Target.Devices -> target.devices.map { it.name }
-                is GatewayHome.Target.Rooms -> devices.filter { it.room in target.rooms && it.controllable && SmartHome.group(it.kind) == "light" }.map { it.name }
+            if (HomeCards.touched(devices, target).isEmpty()) {
+                throw ToolArgumentException("Nothing in ${target.where} can make that change (only lights, plugs and switches can).")
             }
-            if (covered.isEmpty()) throw ToolArgumentException("Nothing in ${target.where} can make that change (only lights, plugs and switches can).")
-            when (val auth = guard.authorizeHome(asked.copy(covers = covered))) {
-                is HomeAuthorization.Blocked -> return auth.output
-                is HomeAuthorization.Allowed -> Unit
-            }
-            val report = home.control(target, asked.change)
+            // The state before is read first, for the card's Undo.
+            val (report, card) = home.changeWithCard(devices, listOf(target to asked.change))
             // Nothing changed is an error the model can't read as success.
             if (report.done.isEmpty()) throw IllegalStateException(GatewayHome.forModel(report))
-            val single = (target as? GatewayHome.Target.Devices)?.devices?.singleOrNull()
-            val state = report.outcomes.singleOrNull()?.state
-            return ToolOutput(GatewayHome.forModel(report), if (single != null && state != null) card(single, state) else null)
+            return ToolOutput(GatewayHome.forModel(report), card)
         }
     },
 )
