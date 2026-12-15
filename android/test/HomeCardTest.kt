@@ -302,6 +302,26 @@ class HomeCardTest {
     }
 
     @Test
+    fun googlesRoundedOrDimmedColorIsTheColorSet() {
+        // Seen on the phone: Undo set #ffdec0, Google read back #ffdcbf; at 47% it reports #78685a.
+        assertTrue(SmartHome.sameColor("#ffdec0", "#ffdcbf"))
+        assertTrue(SmartHome.sameColor("#ffdec0", "#78685a"))
+        assertFalse(SmartHome.sameColor("#ffdec0", "#ff0000"))
+        assertFalse(SmartHome.sameColor("#ffdec0", null))
+        val warm = SmartHome.color("#ffdec0")!!
+        val done = GatewayHome.Done(GatewayHome.Read("Table Led", "Bedroom", SmartHome.State(online = true, on = true, brightness = 100, color = "#ffdcbf")), confirmed = false, note = "Google does not yet report that value.")
+        val confirmed = GatewayHome.confirm(done, GatewayHome.Change(on = true, brightness = 100, color = warm))
+        assertTrue(confirmed.confirmed)
+        assertNull(confirmed.note)
+        assertFalse(GatewayHome.confirm(done, GatewayHome.Change(brightness = 40)).confirmed, "a brightness it doesn't show stays unconfirmed")
+        // Dimmed on the card: Undo restores the brightness, not a color Google only reports darker.
+        assertEquals(
+            GatewayHome.Change(brightness = 100),
+            HomeCards.restore(HomeSnapshot(on = true, brightness = 100, color = "#ffdec0"), SmartHome.State(online = true, on = true, brightness = 47, color = "#78685a"), led.controls),
+        )
+    }
+
+    @Test
     fun undoIsOfferedOnlyWhenItWouldChangeSomething() {
         val was = HomeRow("B-LED", "Table Led", "Bedroom", led.controls, on = true, brightness = 100, before = HomeSnapshot(on = true, brightness = 100))
         assertFalse(HomeCards.undoable(HomeCard(listOf(was))), "\"LED on\" for an LED already on")
