@@ -2018,8 +2018,12 @@ private fun Composer(
     )
     val sendShown = maxOf(sendWanted, keyboard)
     // Only the keyboard this field raised; an app's under the overlay doesn't count.
-    // (A floating keyboard can show with no bottom inset.)
-    val imeVisible = (focused || ours[0]) && (imeNow > 0 || WindowInsets.isImeVisible)
+    // (A floating keyboard can show with no bottom inset.) Read whatever the
+    // focus: a composable read only once the field has it shifts what comes
+    // after it, and Compose built the card again, field and focus with it,
+    // and the keyboard went as it came.
+    val anyImeVisible = WindowInsets.isImeVisible
+    val imeVisible = (focused || ours[0]) && (imeNow > 0 || anyImeVisible)
     val micWanted = at.quickme.prism.core.ComposerControls.showVoice(
         hasMic = onMic != null,
         sending = sending,
