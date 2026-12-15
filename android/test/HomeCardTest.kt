@@ -8,6 +8,7 @@
 
 package at.quickme.prism.assistant
 
+import at.quickme.prism.assistant.core.HomeStates
 import at.quickme.prism.assistant.core.CardSurfaces
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Event
@@ -241,7 +242,7 @@ class HomeCardTest {
         assertEquals("Done: Table Led, Desk lamp on.", HomeCards.line(GatewayHome.Report(listOf(ledOn, deskOn))))
         assertEquals("Done: Table Led on. Not changed: Bedroom Light (not confirmed).", HomeCards.line(GatewayHome.Report(listOf(ledOn, lampNo))))
         assertEquals("Nothing changed: Bedroom Light (not confirmed), Bedroom Outlet (offline).", HomeCards.line(GatewayHome.Report(listOf(lampNo, outletOff))))
-        assertEquals("Table Led: on, 80%.", HomeCards.line(GatewayHome.Report(listOf(ledOn))), "one device: its line as before")
+        assertEquals("Done: Table Led on.", HomeCards.line(GatewayHome.Report(listOf(ledOn))), "one device: the card has its state")
         val onlyOn = outcome(lamp, GatewayHome.Status.CHANGED, GatewayHome.Change(on = true, brightness = 100), SmartHome.State(on = true), "switched on only: it can't set brightness")
         assertEquals("Done: Table Led (switched on only), Bedroom Light (switched on only) on.", HomeCards.line(GatewayHome.Report(listOf(ledOn.copy(why = "switched on only: x"), onlyOn))))
     }
@@ -249,7 +250,7 @@ class HomeCardTest {
     @Test
     fun homeClientReadsEachTouchedDevicesStateBeforeChangingIt() = runBlocking {
         val calls = ArrayList<Pair<String, JsonObject>>()
-        val client = HomeClient(HomeDevices()) { tool, args ->
+        val client = HomeClient(HomeDevices(), seen = HomeStates()) { tool, args ->
             synchronized(calls) { calls.add(tool to args) }
             when (tool) {
                 GatewayHome.STATE -> when ((args["device"] as JsonPrimitive).content) {
@@ -271,6 +272,43 @@ class HomeCardTest {
         calls.clear()
         assertFailsWith<ToolArgumentException> { client.changeWithCard(devices, listOf(bedroom to GatewayHome.Change(on = false, brightness = 10))) }
         assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun aStateGoogleReportedMomentsAgoNeedsNoReadBeforeTheChange() = runBlocking {
+        var clock = 1_000_000L
+        val calls = ArrayList<String>()
+        val seen = HomeStates()
+        val client = HomeClient(HomeDevices(), { clock }, seen) { tool, args ->
+            synchronized(calls) { calls.add(tool) }
+            when (tool) {
+                GatewayHome.SET -> """{"device":{"name":"Table Led","room":"Bedroom","online":true,"power":"${(args["power"] as? JsonPrimitive)?.content ?: "on"}","brightness":40},"confirmed":true}"""
+                GatewayHome.STATE -> """{"name":"Table Led","room":"Bedroom","online":true,"power":"off","brightness":40}"""
+                else -> error("unexpected $tool")
+            }
+        }
+        val ledTarget = GatewayHome.Target.Devices(listOf(led), "Table Led")
+        // The card's switch set it off a moment ago: that read-back stands for the state before.
+        client.set("B-LED", GatewayHome.Change(on = false))
+        calls.clear()
+        val (_, card) = client.changeWithCard(devices, listOf(ledTarget to GatewayHome.Change(on = true)))
+        assertEquals(listOf(GatewayHome.SET), calls, "no read before the change")
+        assertEquals(HomeSnapshot(on = false, brightness = 40), card.devices.single().before)
+        // A minute later it may have changed by hand: read again.
+        clock += HomeStates.FRESH_MS
+        calls.clear()
+        client.changeWithCard(devices, listOf(ledTarget to GatewayHome.Change(on = true)))
+        assertEquals(listOf(GatewayHome.STATE, GatewayHome.SET), calls)
+    }
+
+    @Test
+    fun undoIsOfferedOnlyWhenItWouldChangeSomething() {
+        val was = HomeRow("B-LED", "Table Led", "Bedroom", led.controls, on = true, brightness = 100, before = HomeSnapshot(on = true, brightness = 100))
+        assertFalse(HomeCards.undoable(HomeCard(listOf(was))), "\"LED on\" for an LED already on")
+        assertTrue(HomeCards.undoable(HomeCard(listOf(was.copy(before = HomeSnapshot(on = false))))))
+        assertTrue(HomeCards.undoable(HomeCard(listOf(was.copy(brightness = 30)))), "dimmed on the card since")
+        assertFalse(HomeCards.undoable(HomeCard(listOf(was.copy(before = HomeSnapshot(on = false))), undone = true)))
+        assertFalse(HomeCards.undoable(HomeCard(listOf(was.copy(before = null)))), "nothing known of before")
     }
 
     @Test

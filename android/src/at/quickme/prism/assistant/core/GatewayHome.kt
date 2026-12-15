@@ -455,6 +455,31 @@ class HomeDevices {
 }
 
 /**
+ * Each device's state as Google Home last reported it (a read, or a
+ * change's read-back), by ref. A change takes the state before it from here
+ * when it was reported moments ago, instead of waiting for another read
+ * (about half a second) before it acts.
+ */
+class HomeStates {
+    private val kept = java.util.concurrent.ConcurrentHashMap<String, Pair<SmartHome.State, Long>>()
+
+    fun put(ref: String, state: SmartHome.State, at: Long) {
+        kept[ref] = state to at
+    }
+
+    /** [ref]'s state reported less than [maxAgeMs] before [now], or null. */
+    fun get(ref: String, now: Long, maxAgeMs: Long = FRESH_MS): SmartHome.State? =
+        kept[ref]?.takeIf { now - it.second in 0 until maxAgeMs }?.first
+
+    companion object {
+        /** How long a reported state stands for the device's state now: changed by hand meanwhile, Undo would restore it. */
+        const val FRESH_MS = 60_000L
+
+        val shared = HomeStates()
+    }
+}
+
+/**
  * What the fast local router last changed in each conversation (a device or
  * room by name, or "all"), so a follow-up that names nothing ("and off
  * again") goes to the same place.
@@ -490,6 +515,7 @@ class HomeFollowUp {
 class HomeClient(
     private val kept: HomeDevices = HomeDevices.shared,
     private val now: () -> Long = System::currentTimeMillis,
+    private val seen: HomeStates = HomeStates.shared,
     private val call: suspend (tool: String, arguments: JsonObject) -> String,
 ) {
     private suspend fun run(tool: String, arguments: JsonObject): String = try {
@@ -519,13 +545,14 @@ class HomeClient(
 
     companion object {
         /** How long the state before a change is waited for: Undo goes without a device's that takes longer. */
-        const val STATE_MS = 3_000L
+        const val STATE_MS = 1_500L
     }
 
-    suspend fun state(device: String): GatewayHome.Read = GatewayHome.state(run(GatewayHome.STATE, GatewayHome.stateArguments(device)))
+    suspend fun state(device: String): GatewayHome.Read =
+        GatewayHome.state(run(GatewayHome.STATE, GatewayHome.stateArguments(device))).also { seen.put(device, it.state, now()) }
 
     suspend fun set(device: String, change: GatewayHome.Change): GatewayHome.Done =
-        GatewayHome.set(run(GatewayHome.SET, GatewayHome.setArguments(device, change)))
+        GatewayHome.set(run(GatewayHome.SET, GatewayHome.setArguments(device, change))).also { seen.put(device, it.device.state, now()) }
 
     suspend fun roomLights(room: String, change: GatewayHome.Change): GatewayHome.RoomDone =
         GatewayHome.room(run(GatewayHome.ROOM, GatewayHome.roomArguments(room, change)))
@@ -556,14 +583,18 @@ class HomeClient(
     /**
      * [steps] (as [control]) on [devices], with the card that shows what each
      * device did: the state of every device they touch is read first, for
-     * the card's Undo. Throws only when every call of every step failed.
+     * the card's Undo (taken from [HomeStates] where Google Home reported it
+     * moments ago). Throws only when every call of every step failed.
      */
     suspend fun changeWithCard(
         devices: List<SmartHome.Device>,
         steps: List<Pair<GatewayHome.Target, GatewayHome.Change>>,
     ): Pair<GatewayHome.Report, HomeCard> {
         steps.forEach { it.second.check() }
-        val before = states(HomeCards.touched(devices, steps))
+        val touched = HomeCards.touched(devices, steps)
+        val at = now()
+        val known = touched.mapNotNull { d -> seen.get(d.ref, at)?.let { d.ref to it } }.toMap()
+        val before = known + states(touched.filter { it.ref !in known })
         val report = control(steps)
         return report to HomeCards.card(devices, steps, before, report)
     }
