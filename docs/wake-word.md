@@ -1,53 +1,100 @@
-# Wake word: "Prism" opens the assistant
+# Wake word: "Sarah" opens the assistant
 
-With the wake word on (Phone tab › Wake word), saying "Prism" anywhere opens
-Prism's assistant hands-free, as a touch and hold on Pixel Buds does
+With the wake word on (Phone tab › Wake word), saying "Sarah" anywhere
+opens Prism's assistant hands-free, as a touch and hold on Pixel Buds does
 (`docs/pixel-buds.md`): the overlay listens at once, with Prism's mic sound,
 and reads the answers aloud. If nothing is said it only stops listening and
-stays open (the buds' hold closes it). The word is
-heard on the phone; no audio is kept or leaves it.
+stays open (the buds' hold closes it). The word is heard on the phone; no
+audio is kept or leaves it.
 
 | Part | Where |
 |---|---|
-| The switch, the tuning, the recent detections | `android/src/at/quickme/prism/wake/WakeWord.kt` |
+| The switch, the threshold, the recent detections | `android/src/at/quickme/prism/wake/WakeWord.kt` |
 | The listening: a microphone foreground service | `wake/WakeWordService.kt` |
+| The model: features, classifier, LiteRT | `wake/WakeModel.kt` |
 | The page, from the Phone tab | `wake/WakeWordActivity.kt` |
 | Opening the assistant, or having it listen again | `PrismAssistantService.wake` (`FROM_WAKE`, `Relisten`), `AssistActivity` (`fromWake`, `relisten`) |
 | The mic shared with the dictation, from where the word ended | `core/MicShare.kt` (`MicShare`, `WakeSpeech`), `ClaudeVoice` |
-| The engine's Kotlin API | `android/src/com/k2fsa/sherpa/onnx/KeywordSpotter.kt` |
-| The engine | `libsherpa-onnx-jni.so`, an android-natives prebuilt (`android/module.yaml`) |
-| The model | `android/assets/kws/` |
+| The models | `android/assets/wake/` |
+| How the classifier is made, and tested | `android/wake-word/` |
 
-## Engine and model
+## Why a model of its own
 
-[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) keyword spotting
-(v2.0.3, Apache 2.0, `android/assets/licenses/NOTICE.sherpa-onnx`), its JNI
-library with ONNX Runtime linked in (the `static-link-onnxruntime` AAR, about
-25 MB, arm64-v8a only: the phone's APK alone has it, `variants.py`), and its
-English zipformer keyword model trained on GigaSpeech (3.3M parameters, int8
-encoder and joiner, about 6 MB). Not the model's `-mobile` build: its fixed
-shapes no longer fit sherpa-onnx, and ONNX Runtime aborts the process at
-the first decode.
+The word was "Prism", heard by sherpa-onnx's open-vocabulary keyword
+spotter: any word written as the tokens of a general speech model, no
+training. In use it fired on what was said around the phone and missed the
+word in a crowd. For "Sarah" (two common syllables, said the English and
+the German way) the same spotter is far worse: on the test below it fires
+53 to 98 times an hour of ordinary speech. So "Sarah" has a model trained
+for the word alone, as [openWakeWord](https://github.com/dscripka/openWakeWord)
+makes them: trained on thousands of synthesized voices saying it, in rooms
+and in noise, against thousands of hours of everything else.
 
-The model has an open vocabulary: a keyword is written as its BPE tokens
-(sentencepiece with the model's `bpe.model`), with no training. "Prism" is
-listened for as `▁P RI S M` and as `▁P RI Z M`, as it is said (/ˈprɪzəm/).
-A new spelling is a line in `WakeWord.SPELLINGS`.
+## The model
+
+Three parts, every 80 ms (`WakeModel.kt`):
+
+1. **Mel spectrogram** of the last 110 ms (`assets/wake/melspectrogram.tflite`,
+   openWakeWord's, Apache 2.0).
+2. **Speech embedding** of the last 0.76 s of it
+   (`assets/wake/embedding_model.tflite`): Google's
+   [speech_embedding](https://tfhub.dev/google/speech_embedding/1)
+   (Apache 2.0), as openWakeWord ships it. Trained on a great deal of
+   speech, it is what makes a small classifier trained on synthesized
+   voices hear real ones.
+3. **The classifier** (`assets/wake/sarah.bin`, ours): the last 16
+   embeddings (1.28 s) to a score, how sure it is that they end in
+   "Sarah". Two dense layers with layer norms, about 200 000 weights, in
+   plain Kotlin (`WordClassifier`).
+
+The first two run in [LiteRT](https://ai.google.dev/edge/litert) (6 MB,
+the phone's APK alone: `android/variants.py`).
+
+The classifier learned "Sarah" from about 26 000 clips of some 1 300
+synthesized voices (Piper): English "Sarah", German "Sarah" from German
+voices, and German-sounding "Sahra" and "Zahra" from the English ones, as
+accented speakers say it; against near misses, sentences, noise and 2 000
+hours of ACAV100M (`android/wake-word/README.md`).
 
 ## Tuning
 
-On the wake word's page, applied while it listens:
+On the wake word's page, applied at once:
 
-- **Threshold** (sherpa-onnx's `keywords_threshold`): lower hears "Prism"
-  more easily, and also what only sounds like it.
-- **Boost** (`keywords_score`): higher favours "Prism" over other words.
+- **Threshold**: how sure the model must be. Lower hears "Sarah" more
+  easily, in noise too, and also what only sounds like it. The default,
+  0.96, comes from the tests below: about 2 false detections an hour in
+  openWakeWord's 11 hours of dinner parties, conversations and music. Each detection on the page shows
+  its score, which tells how far from the threshold it was.
 
-The defaults, 1.5 and 0.25, come from tests with synthesized speech (macOS
-`say`, English and German voices) against sherpa-onnx's own keyword spotter:
-they heard "Prism" in six of eight phrases and fired on none of "prison",
-"price", "Prisma", "Preis", "Prise" or other speech; 2.0 and 0.20 fired on
-"prison" and "Prisma". The two misses were a German voice saying "Prism"
-as the very first sound of the recording.
+## Tests
+
+`android/wake-word/` has the pipeline that made `sarah.bin` and the tests
+it was chosen by. The test set is of voices it never heard: macOS `say`'s
+English and German voices (28 of them, 8 phrases each, "Sarah, what's the
+weather tomorrow?", "Sarah, mach das Licht an", …), 32 minutes of
+sentences without the word (with "sorry", "Sahara", "Sierra", "Lara",
+"Saturday", "sehr gut", "Salat", …), in quiet and in a crowd (six other
+voices talking at once) at 10, 5 and 0 dB, at a phone microphone's noise
+floor, streamed as the phone streams it. And openWakeWord's 11 hours of
+dinner parties, conversations and music for the false detections an hour.
+
+Words heard, by threshold, for the 9 natural voices (Samantha, Daniel,
+Karen, Moira, Tessa, Anna, Rishi, Aman, Tara), and false detections an
+hour; the other 19 are old formant synthesizers (Eddy, Flo, Rocko, …),
+which it hears less well (all 28: 63 % in quiet at 0.96):
+
+| | quiet | crowd, 10 dB | 5 dB | 0 dB | false/h, the test's speech | false/h, 11 h |
+|---|---|---|---|---|---|---|
+| "Sarah", model, 0.95 | 82 % | 50 % | 36 % | 14 % | 11 | 3.0 |
+| "Sarah", model, **0.96** | 81 % | 47 % | 32 % | 10 % | 8 | 2.2 |
+| "Sarah", model, 0.97 | 79 % | 46 % | 26 % | 7 % | 6 | 1.4 |
+| "Sarah", keyword spotter, best tunings | 75–78 % | 60 % | 44–56 % | 15–21 % | 53–98 | – |
+| "Prism", keyword spotter (before) | 100 % | 94 % | 57 % | 22 % | 3 | – |
+
+"Prism" did well in this test though not in use: synthesized voices speak
+clearly, and a synthesized crowd is no real one. The test tells the tunings
+and models apart; the phone's detections (with their scores, on the page)
+tell how one does.
 
 ## When it listens
 
@@ -75,45 +122,77 @@ Android's page, has the service post it (`reshowNotification`), its
 listening going on as it was; only then, as from Android 14 the owner may
 swipe it away.
 
-With the assistant's overlay open it keeps listening: "Prism" said again
+With the assistant's overlay open it keeps listening: "Sarah" said again
 has the overlay listen again, as the mic button would (and holding the power
 button or the buds over the open overlay does the same). It ignores the word
-while the overlay listens and while an answer is read aloud; with no overlay
-open it stops recording while an answer is read aloud. While another app
-records (a call, a voice note), Android gives it silence, and the page says
-so. A detection opens the assistant only while Prism is the phone's digital
-assistant; otherwise the page says that, and the detection is listed as
-such.
+while the overlay listens and while an answer is read aloud, and for 0.4 s
+after (a word said then ended before); with no overlay open it stops
+recording while an answer is read aloud. After a detection the next counts
+2 s later. While another app records (a call, a voice note), Android gives
+it silence, and the page says so. A detection opens the assistant only
+while Prism is the phone's digital assistant; otherwise the page says
+that, and the detection is listed as such.
+
+## Other apps and the microphone
+
+Android gives the microphone to one recorder at a time: the app in front,
+else the one that started recording last; the others record silence (its
+audio policy, `AudioPolicyService::updateUidStates_l`; Prism, though the
+digital assistant, is no privileged assistant there). Listening all the
+time, the wake word won against everything not in front, whenever Prism
+was in front or had started last: Gboard's voice typing, given silence,
+gave up within 16 ms, tried again a second later, and got silence again,
+ten times over.
+
+So the listening leaves the microphone to any other app that records
+(`MicYield.kt`): Android tells it of every recording
+(`AudioManager.AudioRecordingCallback`), and while one of another session
+records the microphone (not another assistant's hotword, not a screen
+recording's submix), and for 10 s after, it stops recording, and the page
+says so. An app given silence at first finds the microphone free when it
+tries again. Meanwhile "Sarah" isn't heard.
+
+With "Share the microphone" on, in the wake word's page, the listening
+records alongside other apps instead (`MicAccess.kt`). The audio policy
+makes an exception for apps with a bound accessibility service: their
+recordings count neither as in front nor as last, so they never silence
+another app, and they hear the microphone too, except during a call or a
+privacy-sensitive recording (a VoIP call, the camera's video), when they
+get silence. `MicAccessService` is such a service and nothing more: no
+events, no window content. Prism's shell writes Android's setting
+(`enabled_accessibility_services`); with no shell, the switch opens
+Android's accessibility settings, where Android may first ask to allow
+restricted settings for Prism. Some banking apps warn about, or refuse to
+run with, an accessibility service on that they don't know.
+
+Google's "Hey Google" never takes the microphone, by other means no
+third-party app has: it listens on the phone's sound trigger chip (the
+Pixel's Sound Trigger HAL), or records with the `HOTWORD` source, which
+Android never counts as in front or last and silences whenever another app
+records. Both take privileged permissions (`CAPTURE_AUDIO_HOTWORD`,
+`MANAGE_HOTWORD_DETECTION`), and the chip runs only Google's models. The
+Pixel runs "Hey Google" only while Google's app is the digital assistant;
+with Prism the assistant, no model is loaded on the chip.
 
 ## No gap between the word and the dictation
 
 The service shares what it records (`WakeWord.audio`,
 `core/MicShare.kt`): it keeps the last 10 seconds of the mic in a ring, and
 the assistant's dictation (`ClaudeVoice`, with the gateway's key) reads from
-that ring instead of opening the mic a second time. After "Prism" the
-dictation starts where the word ended, so "Prism, what's on today?" said
+that ring instead of opening the mic a second time. After "Sarah" the
+dictation starts where the word ended, so "Sarah, what's on today?" said
 in one breath reaches Claude whole, though the overlay took a moment to
-open. Where the word ended comes from the spotter (`WakeSpeech.wordEndAt`):
-its last token's timestamp counts from its last reset, which may be its
-own after 1.5 s of silence, unseen by the app. But every reset falls
-between two decodes (320 ms of output each, 8 frames of 40 ms), and the
-keyword counts on the blank frame after the spotter's `numTrailingBlanks`
-(2) following its last token, in the decode that reported it: so the
-token's frame follows, as long as the keyword's path was already the
-spotter's best on that frame (it rarely overtakes later). The service
-counts the decodes and where the samples it fed are in the ring
-(`FedRuns`). A decode needs 450 ms of audio, so the word ended 0.19 to
-0.57 s before the detection, and the start is kept within that. Without a
-usable timestamp it is 0.6 s before the detection, rather early than
-late: the recognizer is told the word, and should the start catch it, it
-is taken off the request (`WakeSpeech.withoutWord`).
-With the overlay opened another way, the dictation reads the ring from that
-moment.
+open. The model is surest of the word right after its end, and a detection
+comes from 0.5 s before to 0.3 s after it (`lag.py`); the dictation starts
+`WakeSpeech.LAG_MS` before the detection, rather early than late: the
+recognizer is told the word, and should the start catch it, it is taken
+off the request (`WakeSpeech.withoutWord`). With the overlay opened another
+way, the dictation reads the ring from that moment.
 
 Starting mid-speech, the dictation can't learn the room's noise from its
 first frame as it otherwise does (`ClaudeSpeech.Endpointer`): taken for the
 room, quiet speech would never stand out of it, and "Prism, weather
-tomorrow" was heard as nothing. The room comes from the ring instead: the
+tomorrow" (the word was "Prism" then) was heard as nothing. The room comes from the ring instead: the
 quietest 100 ms of the 3 s before the start (`Endpointer.floorOf`).
 
 Google's recognizer (no gateway key) records the mic itself: the service

@@ -1,10 +1,10 @@
-// "Prism" said anywhere opens Prism's assistant (docs/wake-word.md): the
+// "Sarah" said anywhere opens Prism's assistant (docs/wake-word.md): the
 // owner's switch and tuning, the listening service's state for the pages,
 // and the recent detections. The listening itself is WakeWordService.
 //
-// Everything stays on the phone: the keyword spotter (sherpa-onnx, its
-// English zipformer model in assets/kws/) hears the word on the device, and
-// nothing of the audio is kept or sent.
+// Everything stays on the phone: the wake word's model (WakeModel.kt, in
+// assets/wake/) hears the word on the device, and nothing of the audio is
+// kept or sent.
 
 package at.quickme.prism.wake
 
@@ -23,33 +23,25 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
-/** One time the spotter heard the word, and what came of it. */
-data class Detection(val atMillis: Long, val outcome: String)
+/** One time the model heard the word, what came of it, and how sure it was (0..1; NaN from before it was kept). */
+data class Detection(val atMillis: Long, val outcome: String, val score: Float = Float.NaN)
 
 /** The owner's tuning, in the wake word's page. */
 data class WakeTuning(
     /**
-     * sherpa-onnx's keyword threshold: lower fires more easily (and on more
-     * that isn't "Prism").
+     * How sure the model must be that it heard "Sarah" (0..1): lower hears
+     * it more easily, in noise too, and also what only sounds like it.
      */
     val threshold: Float = DEFAULT_THRESHOLD,
-    /** sherpa-onnx's keyword boost: higher favours the word's path in the search. */
-    val boost: Float = DEFAULT_BOOST,
     /** A short vibration on every detection. */
     val vibrate: Boolean = true,
 ) {
-    val isDefault: Boolean get() = threshold == DEFAULT_THRESHOLD && boost == DEFAULT_BOOST
+    val isDefault: Boolean get() = threshold == DEFAULT_THRESHOLD
 
     companion object {
-        /**
-         * 1.5 and 0.25: in tests with synthesized speech they heard "Prism"
-         * (English voices, a German one after a lead-in) and nothing in
-         * "prison", "price" or "Prisma", which 2.0 and 0.20 fired on.
-         */
-        const val DEFAULT_THRESHOLD = 0.25f
-        const val DEFAULT_BOOST = 1.5f
-        val THRESHOLDS = 0.05f..0.50f
-        val BOOSTS = 0.5f..4.0f
+        /** See docs/wake-word.md, "Tuning": the tests it comes from. */
+        const val DEFAULT_THRESHOLD = 0.96f
+        val THRESHOLDS = 0.50f..0.99f
     }
 }
 
@@ -58,19 +50,9 @@ object WakeWord {
     private const val MAX_DETECTIONS = 30
 
     /**
-     * The spellings the English model may hear for "Prism", as its BPE tokens
-     * (sentencepiece with the model's bpe.model): "PRISM", and "PRIZM" as it
-     * is said (/ˈprɪzəm/).
-     */
-    private val SPELLINGS = listOf("▁P RI S M", "▁P RI Z M")
-
-    /** The spotter's keywords with [t]'s tuning, for KeywordSpotter.createStream. */
-    fun keywords(t: WakeTuning): String = SPELLINGS.joinToString("/") { "$it :${t.boost} #${t.threshold} @PRISM" }
-
-    /**
      * The listening service's microphone, shared (core/MicShare.kt): its
      * last 10 seconds, which the assistant's dictation reads instead of
-     * opening the mic itself, from where "Prism" ended.
+     * opening the mic itself, from where "Sarah" ended.
      */
     val audio = at.quickme.prism.core.MicShare(16_000 * 10)
 
@@ -90,6 +72,10 @@ object WakeWord {
      */
     private val _silenced = MutableStateFlow(false)
     val silenced: StateFlow<Boolean> = _silenced.asStateFlow()
+
+    /** Another app records: the listening left it the microphone (MicYield.kt). */
+    private val _yielding = MutableStateFlow(false)
+    val yielding: StateFlow<Boolean> = _yielding.asStateFlow()
 
     /** Why listening stopped or couldn't start. */
     private val _problem = MutableStateFlow<String?>(null)
@@ -154,7 +140,7 @@ object WakeWord {
         start(c)
     }
 
-    /** The phone only: the engine is in the arm64 APK alone (module.yaml), and a TV or the watch has no use for it. */
+    /** The phone only: the model is in the phone's APK alone (variants.py), and a TV or the watch has no use for it. */
     fun supported(c: Context): Boolean =
         Process.is64Bit() && !Watch.on(c) && !c.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
 
@@ -164,15 +150,15 @@ object WakeWord {
             prefs?.let { return it }
             val p = c.applicationContext.getSharedPreferences("wake_word", Context.MODE_PRIVATE)
             _enabled.value = p.getBoolean("enabled", false)
+            // "score_threshold": "threshold" and "boost" were the keyword spotter's, for "Prism".
             _tuning.value = WakeTuning(
-                threshold = p.getFloat("threshold", WakeTuning.DEFAULT_THRESHOLD),
-                boost = p.getFloat("boost", WakeTuning.DEFAULT_BOOST),
+                threshold = p.getFloat("score_threshold", WakeTuning.DEFAULT_THRESHOLD),
                 vibrate = p.getBoolean("vibrate", true),
             )
             _detections.value = p.getString("detections", "").orEmpty().lineSequence().mapNotNull { line ->
-                val parts = line.split('\t', limit = 2)
+                val parts = line.split('\t', limit = 3)
                 val at = parts.firstOrNull()?.toLongOrNull() ?: return@mapNotNull null
-                Detection(at, parts.getOrElse(1) { "" })
+                Detection(at, parts.getOrElse(1) { "" }, parts.getOrNull(2)?.toFloatOrNull() ?: Float.NaN)
             }.toList()
             prefs = p
             return p
@@ -202,8 +188,9 @@ object WakeWord {
 
     fun setTuning(c: Context, t: WakeTuning) {
         load(c).edit()
-            .putFloat("threshold", t.threshold)
-            .putFloat("boost", t.boost)
+            .putFloat("score_threshold", t.threshold)
+            .remove("threshold")
+            .remove("boost")
             .putBoolean("vibrate", t.vibrate)
             .apply()
         _tuning.value = t
@@ -249,6 +236,10 @@ object WakeWord {
         _silenced.value = silenced
     }
 
+    internal fun setYielding(yielding: Boolean) {
+        _yielding.value = yielding
+    }
+
     internal fun setProblem(problem: String?) {
         _problem.value = problem
     }
@@ -265,7 +256,7 @@ object WakeWord {
 
     private fun saveDetections(c: Context) {
         load(c).edit()
-            .putString("detections", _detections.value.joinToString("\n") { "${it.atMillis}\t${it.outcome}" })
+            .putString("detections", _detections.value.joinToString("\n") { "${it.atMillis}\t${it.outcome}\t${it.score}" })
             .apply()
     }
 }

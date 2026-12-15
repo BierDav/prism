@@ -179,7 +179,7 @@ object ClaudeSpeech {
      *
      * [floor]: the room's noise, when known from before the audio starts
      * (the wake word's recording, [floorOf]); else the first frame's. Audio
-     * that starts mid-speech (right after "Prism") needs it: speech taken
+     * that starts mid-speech (right after "Sarah") needs it: speech taken
      * for the floor would never stand out of it.
      */
     class Endpointer(

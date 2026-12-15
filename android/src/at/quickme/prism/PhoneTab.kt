@@ -167,6 +167,7 @@ fun PhoneTab(padding: PaddingValues) {
     val wakeOn by WakeWord.enabled.collectAsStateWithLifecycle()
     val wakeListening by WakeWord.listening.collectAsStateWithLifecycle()
     val wakeSilenced by WakeWord.silenced.collectAsStateWithLifecycle()
+    val wakeYielding by WakeWord.yielding.collectAsStateWithLifecycle()
     val wakeProblem by WakeWord.problem.collectAsStateWithLifecycle()
     val wake = remember { WakeWord.init(context); WakeWord.supported(context) }
     var excludedApps by remember { mutableStateOf(ScreenPrivacy.excludedPackages(context)) }
@@ -182,7 +183,7 @@ fun PhoneTab(padding: PaddingValues) {
         onCheckUpdates = { Updater.checkSoon(context) },
         onShell = { Shell.openSetup(context) },
         models = { ModelsSection() },
-        wakeWord = if (wake) wakeWordStatus(wakeOn, wakeListening, wakeSilenced, wakeProblem) else null,
+        wakeWord = if (wake) wakeWordStatus(wakeOn, wakeListening, wakeSilenced, wakeYielding, wakeProblem) else null,
         onWakeWord = { context.startActivity(WakeWordActivity.intent(context)) },
         onRelease = {
             if (!Sample.on(context)) Dpc.release(context)

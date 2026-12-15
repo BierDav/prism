@@ -1,0 +1,22 @@
+Prism's wake word (android/src/at/quickme/prism/wake/) runs openWakeWord's
+feature models in LiteRT.
+
+openWakeWord
+  https://github.com/dscripka/openWakeWord, release v0.5.1
+  Copyright the openWakeWord contributors
+  Licensed under the Apache License, Version 2.0 (LICENSE.openWakeWord)
+
+  Shipped unmodified:
+    assets/wake/melspectrogram.tflite
+    assets/wake/embedding_model.tflite
+      Google's speech_embedding (https://tfhub.dev/google/speech_embedding/1,
+      Apache License 2.0), as openWakeWord re-implements and ships it
+
+  Derived from it:
+    android/src/at/quickme/prism/wake/WakeModel.kt (WakeFeatures)
+      the streaming features of openwakeword/utils.py (AudioFeatures)
+
+assets/wake/sarah.bin is Prism's own classifier (android/wake-word/). It was
+trained with openWakeWord's precomputed ACAV100M features
+(https://huggingface.co/datasets/davidscripka/openwakeword_features,
+CC BY-NC-SA 4.0) as negative examples.
