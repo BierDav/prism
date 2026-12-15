@@ -95,6 +95,9 @@ class MicShare(capacity: Int) {
     /** The position after the newest sample. */
     val position: Long get() = lock.withLock { ring.end }
 
+    /** The position [samples] before the newest, or the oldest kept if that is gone. */
+    fun back(samples: Long): Long = lock.withLock { maxOf(ring.start, ring.end - maxOf(0L, samples)) }
+
     /** Someone reads (the dictation): the recorder needn't listen for its word meanwhile. */
     val tapped: Boolean get() = lock.withLock { taps > 0 }
 

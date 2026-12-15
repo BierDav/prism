@@ -164,6 +164,8 @@ internal class VoiceInput(private val context: Context) {
         state = State.Starting
         startedAt = SystemClock.elapsedRealtime()
         endedAt = 0L
+        // It records the mic itself: a mic the press opened for Claude's dictation closes.
+        PressMic.discard()
         micHold = at.quickme.prism.wake.WakeWord.audio.hold()
         try {
             r.startListening(intent)
