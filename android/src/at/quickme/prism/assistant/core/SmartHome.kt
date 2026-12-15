@@ -156,6 +156,25 @@ object SmartHome {
     )
 
     /** The color [text] names: a name ("blue", "warm white") or "#rrggbb"; null when unknown. */
+    /**
+     * Whether colors [a] and [b] (#rrggbb or a name) are the same light:
+     * Google Home reports a color it set rounded (#ffdec0 comes back as
+     * #ffdcbf) and darkened by the brightness (#78685a at 47%), so each is
+     * scaled to full brightness and compared within a few steps.
+     */
+    fun sameColor(a: String?, b: String?): Boolean {
+        val x = a?.let { color(it) } ?: return a == null && b == null
+        val y = b?.let { color(it) } ?: return false
+        fun full(c: Rgb): List<Double> {
+            val top = maxOf(c.r, c.g, c.b)
+            return if (top == 0) listOf(0.0, 0.0, 0.0) else listOf(c.r, c.g, c.b).map { it * 255.0 / top }
+        }
+        return full(x).zip(full(y)).all { (p, q) -> kotlin.math.abs(p - q) <= COLOR_STEPS }
+    }
+
+    /** How far apart (of 255, at full brightness) two channels may be and still be the same color. */
+    private const val COLOR_STEPS = 10.0
+
     fun color(text: String): Rgb? {
         val t = text.trim().lowercase()
         Regex("^#?([0-9a-f]{6})$").matchEntire(t)?.let { m ->
