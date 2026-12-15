@@ -172,6 +172,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
@@ -982,6 +983,9 @@ private fun Assist(
     LaunchedEffect(Unit) {
         if (callLine == null && (text.isEmpty() || fromWake) && voice.permitted()) {
             startListening(if (fromBuds) ::close else null, chimed = fromBuds, from = wakeFrom.takeIf { fromWake })
+        } else {
+            // Not listening: the mic the press opened closes, what it heard unsent (PressMic.kt).
+            PressMic.discard()
         }
     }
 
@@ -2262,7 +2266,19 @@ private fun Composer(
                     val mic = onMic
                     if (mic != null && micShown > 0f) {
                         Layout(
-                            modifier = Modifier.clipToBounds(),
+                            // Clipped only at the end it folds away at, as
+                            // the slot narrows: the mic's pulsing disc (43 dp,
+                            // out to 50.4 dp) reaches past the 48 dp button,
+                            // and a clip to the slot's bounds cut the circle's
+                            // top, bottom and sides off at every breath.
+                            modifier = Modifier.drawWithContent {
+                                val o = MicOverflow.toPx()
+                                val grow = o * micShown.coerceIn(0f, 1f)
+                                val ltr = layoutDirection == androidx.compose.ui.unit.LayoutDirection.Ltr
+                                clipRect(if (ltr) -o else -grow, -o, size.width + if (ltr) grow else o, size.height + o) {
+                                    this@drawWithContent.drawContent()
+                                }
+                            },
                             content = {
                                 Box(
                                     Modifier.then(parts.mic).size(48.dp).graphicsLayer {
@@ -2515,7 +2531,7 @@ internal fun MicButton(onClick: () -> Unit, pulsing: Boolean, animate: Boolean, 
     val dark = colors.background.luminance() < 0.5f
     val fill = if (dark) colors.primaryContainer else colors.primaryFixedDim
     val shown = listeningShown(pulsing, animate)
-    val scale = if (pulsing || shown > 0f) pulse(animate) else 1f
+    val scale = LocalMicPulse.current ?: if (pulsing || shown > 0f) pulse(animate) else 1f
     Box(
         modifier.size(48.dp)
             .drawBehind {
@@ -2535,10 +2551,16 @@ internal fun MicButton(onClick: () -> Unit, pulsing: Boolean, animate: Boolean, 
     }
 }
 
+/** The mic's pulse held at one scale (the previews show it at its widest, [PULSE_SCALE]); null lets it breathe. */
+internal val LocalMicPulse = androidx.compose.runtime.staticCompositionLocalOf<Float?> { null }
+
 private val PulseEasing = CubicBezierEasing(0.33f, 0f, 0.67f, 1f)
-private const val PULSE_SCALE = 1.1724f
+internal const val PULSE_SCALE = 1.1724f
 private const val PULSE_OUT_MS = 428
 private const val PULSE_BACK_MS = 856
 private const val PULSE_REST_MS = 166
 private const val LISTEN_FADE_MS = 150
 private val DiscDiameter = 43.dp
+
+/** How far the mic's slot lets it draw past its 48 dp: the disc at its widest (25.2 dp from the centre) and its edge's antialiasing. */
+private val MicOverflow = 4.dp

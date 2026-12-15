@@ -316,6 +316,10 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         fromBuds = args?.getBoolean(FROM_BUDS) == true
         fromWake = args?.getBoolean(FROM_WAKE) == true
         wakeFrom = args?.takeIf { fromWake && it.containsKey(WAKE_FROM) }?.getLong(WAKE_FROM)
+        // The owner may talk as they press: what they say from now on is kept
+        // for the dictation while the overlay opens (PressMic.kt). After
+        // "Sarah" the dictation starts where the word ended instead.
+        if (!fromWake) PressMic.press(context)
         // Without a window animation, as Gemini starts its overlay (the Google
         // app's befc.d: NEW_TASK | NO_ANIMATION | NO_USER_ACTION): the window
         // is there at once and the glow fades in on it. With the default

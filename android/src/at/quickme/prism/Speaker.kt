@@ -57,6 +57,17 @@ internal object Speaker {
     var speaking: Boolean = false
         private set
 
+    /** When Prism's voice last stopped (SystemClock.elapsedRealtime), 0 if it hasn't spoken. */
+    @Volatile
+    private var stoppedAt = 0L
+
+    /** How long ago Prism's voice stopped: 0 while it speaks, null if not since it started (the dictation's pre-roll, core/PressAudio.kt). */
+    fun sinceVoiceMs(): Long? = when {
+        speaking -> 0L
+        stoppedAt == 0L -> null
+        else -> SystemClock.elapsedRealtime() - stoppedAt
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val queue = ArrayDeque<Pair<String, String>>() // guarded by itself
     private var worker: Job? = null // main thread
@@ -84,6 +95,7 @@ internal object Speaker {
         worker = null
         current = null
         preparing = false
+        if (speaking) stoppedAt = SystemClock.elapsedRealtime()
         speaking = false
     }
 
@@ -108,6 +120,7 @@ internal object Speaker {
                     if (current == key) {
                         current = null
                         preparing = false
+                        stoppedAt = SystemClock.elapsedRealtime()
                         speaking = false
                     }
                 }
