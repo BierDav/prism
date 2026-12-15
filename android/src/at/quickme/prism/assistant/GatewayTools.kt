@@ -216,7 +216,7 @@ internal fun gatewayTools(app: Context): List<AssistantTool> = listOf(
         override suspend fun run(args: Args): ToolOutput {
             val tool = args.string("tool").trim()
             if (!tool.contains("__")) throw ToolArgumentException("\"tool\" must be a full name from integration_tools, like google__search_gmail_messages")
-            if (guardedHome(tool)) throw ToolArgumentException("Google Home goes through home_devices and home_control (which asks the owner to confirm), not integration_call")
+            if (guardedHome(tool)) throw ToolArgumentException("Google Home goes through home_devices and home_control (which reports device by device and shows the owner a card to adjust or undo it), not integration_call")
             return ToolOutput(Integrations.call(app, tool, args.objectArg("arguments")))
         }
     },
@@ -224,7 +224,8 @@ internal fun gatewayTools(app: Context): List<AssistantTool> = listOf(
 
 /**
  * The gateway's Google Home tools: only through home_devices and
- * home_control, whose writes wait for the owner's tap (HomeGuard), never
+ * home_control, whose result says device by device what Google confirms and
+ * whose card lets the owner adjust or undo it (core/HomeCard.kt), never
  * straight through integration_call.
  */
 internal fun guardedHome(tool: String): Boolean =

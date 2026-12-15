@@ -12,8 +12,11 @@ import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.core.Level1Context
 import at.quickme.prism.assistant.core.LocalRouteResult
 import at.quickme.prism.assistant.core.T3AssistantPrompt
+import at.quickme.prism.assistant.core.ToolCard
 import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.assistant.core.assistantRoute
+import at.quickme.prism.assistant.core.localCardEvents
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -124,14 +127,21 @@ internal class AssistantLevelCoordinator(
 
     /** Level 1 answered [m] itself: a local turn in the transcript, beside any Koog turn running. */
     private fun answeredLocally(conversation: String, m: Steering) {
-        val answer = (m.level1 as? LocalRouteResult.Handled)?.text ?: return
+        val handled = m.level1 as? LocalRouteResult.Handled ?: return
         if (conversation != conversationId()) return
         applyEvent(Event.Said(m.shown ?: m.text))
-        applyEvent(Event.Answer(answer))
-        onLocalAnswer(m.text, answer)
+        showLocalCards(handled.cards)
+        applyEvent(Event.Answer(handled.text))
+        // The model's history gets the whole result, where the transcript has a line beside a card.
+        onLocalAnswer(m.text, handled.detail)
         if (!turnRunning) setTranscript(transcript().settled())
         save()
         storeNow()
+    }
+
+    /** The cards a local action left (a smart-home change's), in the transcript as its tool's. */
+    private fun showLocalCards(cards: List<ToolCard>) {
+        localCardEvents(cards) { UUID.randomUUID().toString().take(12) }.forEach(applyEvent)
     }
 
     private suspend fun runTurn(t: Turns.Turn) {
@@ -157,6 +167,7 @@ internal class AssistantLevelCoordinator(
                 }
                 is AssistantRoute.Local -> {
                     applyEvent(Event.Said(shown ?: text))
+                    showLocalCards(route.cards)
                     applyEvent(Event.Answer(route.answer))
                 }
                 AssistantRoute.Koog -> {

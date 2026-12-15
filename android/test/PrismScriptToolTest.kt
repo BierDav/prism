@@ -173,8 +173,8 @@ class PrismScriptToolTest {
     }
 
     @Test
-    fun integrationCallLeavesGoogleHomeToTheConfirmedHomeTools() {
-        // integration_call would otherwise switch devices without home_control's tap (HomeGuard).
+    fun integrationCallLeavesGoogleHomeToTheHomeTools() {
+        // integration_call would otherwise switch devices without home_control's device-by-device result and card.
         assertTrue(at.quickme.prism.assistant.guardedHome("googlehome__ghome_device_set"))
         assertTrue(at.quickme.prism.assistant.guardedHome(" googlehome__ghome_room_lights"))
         assertFalse(at.quickme.prism.assistant.guardedHome("google__manage_event"))

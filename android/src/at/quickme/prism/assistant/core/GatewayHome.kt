@@ -23,6 +23,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -516,6 +517,11 @@ class HomeClient(
         return all
     }
 
+    companion object {
+        /** How long the state before a change is waited for: Undo goes without a device's that takes longer. */
+        const val STATE_MS = 3_000L
+    }
+
     suspend fun state(device: String): GatewayHome.Read = GatewayHome.state(run(GatewayHome.STATE, GatewayHome.stateArguments(device)))
 
     suspend fun set(device: String, change: GatewayHome.Change): GatewayHome.Done =
@@ -523,6 +529,44 @@ class HomeClient(
 
     suspend fun roomLights(room: String, change: GatewayHome.Change): GatewayHome.RoomDone =
         GatewayHome.room(run(GatewayHome.ROOM, GatewayHome.roomArguments(room, change)))
+
+    /**
+     * Each of [devices]' state now, by ref, read at once; null where it
+     * couldn't be read within [STATE_MS]. What Undo on a change's card
+     * restores.
+     */
+    suspend fun states(devices: List<SmartHome.Device>): Map<String, SmartHome.State?> = coroutineScope {
+        devices.distinctBy { it.ref }.map { d ->
+            async {
+                d.ref to withTimeoutOrNull(STATE_MS) {
+                    try {
+                        state(d.ref).state
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: GatewayHome.NotConnected) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
+                }
+            }
+        }.awaitAll().toMap()
+    }
+
+    /**
+     * [steps] (as [control]) on [devices], with the card that shows what each
+     * device did: the state of every device they touch is read first, for
+     * the card's Undo. Throws only when every call of every step failed.
+     */
+    suspend fun changeWithCard(
+        devices: List<SmartHome.Device>,
+        steps: List<Pair<GatewayHome.Target, GatewayHome.Change>>,
+    ): Pair<GatewayHome.Report, HomeCard> {
+        steps.forEach { it.second.check() }
+        val before = states(HomeCards.touched(devices, steps))
+        val report = control(steps)
+        return report to HomeCards.card(devices, steps, before, report)
+    }
 
     /** One call's outcomes, and its error when the call failed as a whole. */
     private class Attempt(val outcomes: List<GatewayHome.Outcome>, val error: Exception? = null)

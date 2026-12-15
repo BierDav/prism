@@ -15,6 +15,7 @@ import android.net.Uri
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.core.CallDefaults
 import at.quickme.prism.assistant.core.GatewayHome
+import at.quickme.prism.assistant.core.HomeCards
 import at.quickme.prism.assistant.core.HomeClient
 import at.quickme.prism.assistant.core.HomeDevices
 import at.quickme.prism.assistant.core.HomeFollowUp
@@ -26,6 +27,7 @@ import at.quickme.prism.assistant.core.Lookup
 import at.quickme.prism.assistant.core.Matrix
 import at.quickme.prism.assistant.core.SmartHome
 import at.quickme.prism.assistant.core.ToolArgumentException
+import at.quickme.prism.assistant.core.ToolCard
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.Weather
 import at.quickme.prism.assistant.core.WeatherDay
@@ -137,7 +139,7 @@ internal class LocalActionExecutor(
         if (devices.isEmpty()) return LocalActionResult.Fallback("no_smarthome_devices")
 
         // Said in words read here ("Turn LED off and main light on"): no second call to System One.
-        HomeRequest.plan(utterance, devices)?.let { return runPlan(home, it, conversation) }
+        HomeRequest.plan(utterance, devices)?.let { return runPlan(home, devices, it, conversation) }
 
         val rooms = devices.map { it.room }.filter { it.isNotEmpty() }.distinct()
         val localMatch = SmartHome.find(utterance, devices).isNotEmpty() || SmartHome.room(utterance, rooms) != null
@@ -187,17 +189,31 @@ internal class LocalActionExecutor(
             devices = home.devices()
             resolve(devices)
         } ?: return LocalActionResult.Fallback("no_matching_smarthome_targets")
-        val done = home.control(target, change)
+        val result = changed(home, devices, listOf(target to change))
         HomeFollowUp.shared.remember(conversation, target, kindFor, System.currentTimeMillis())
-        // Device by device, as Google Home reads them back: never "on" for one that didn't change.
-        return LocalActionResult.Done(GatewayHome.summary(done))
+        return result
     }
 
     /** Each step of a request read here, in order; a follow-up goes where the last went. */
-    private suspend fun runPlan(home: HomeClient, steps: List<HomeRequest.Step>, conversation: String): LocalActionResult {
-        val done = home.control(steps.map { it.target to it.change })
+    private suspend fun runPlan(home: HomeClient, devices: List<SmartHome.Device>, steps: List<HomeRequest.Step>, conversation: String): LocalActionResult {
+        val result = changed(home, devices, steps.map { it.target to it.change })
         HomeFollowUp.shared.remember(conversation, steps.last().target, null, System.currentTimeMillis())
-        return LocalActionResult.Done(GatewayHome.summary(done))
+        return result
+    }
+
+    /**
+     * Makes [steps] with the card that shows each device's state after it
+     * (switch, slider, Undo: the state before is read first): the owner reads
+     * a line beside it, the model gets the whole result device by device, as
+     * Google Home reads them back (never "on" for one that didn't change).
+     */
+    private suspend fun changed(
+        home: HomeClient,
+        devices: List<SmartHome.Device>,
+        steps: List<Pair<GatewayHome.Target, GatewayHome.Change>>,
+    ): LocalActionResult {
+        val (report, card) = home.changeWithCard(devices, steps)
+        return LocalActionResult.Done(HomeCards.line(report), card = ToolCard(Tools.HOME_CONTROL, card), detail = GatewayHome.summary(report))
     }
 
     // -------------------------------------------------------------------------
