@@ -45,7 +45,7 @@ import zipfile
 PACKAGE = "at.quickme.prism"
 
 # The wake word's runtime (LiteRT) and models: the phone alone listens (wake/WakeWord.supported).
-WAKE_WORD_LIBS = ["libLiteRt.so", "liblitert_jni.so"]
+WAKE_WORD_LIBS = ["libtensorflowlite_jni.so"]
 
 # name: (channel, ABIs, libraries left out, asset prefixes left out)
 VARIANTS = {
