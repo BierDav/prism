@@ -118,7 +118,7 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
             val done: Entry = when {
                 ui?.created != null && ui.trusted -> Entry.Ui(id, event.tool, ui.created, trusted = true)
                 event.card != null && !event.failed -> Entry.Ui(
-                    id, event.tool, CardSurfaces.surface(event.card, id), trusted = true, hidden = event.tool != Tools.ESCALATE_T3,
+                    id, event.tool, CardSurfaces.surface(event.card, id), trusted = true, hidden = !shownAlways(event.tool, event.card),
                     label = started?.label ?: Tools.label(event.tool),
                 )
                 ui?.created != null -> Entry.Ui(id, event.tool, ui.created, trusted = ui.trusted)
@@ -244,10 +244,22 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
          */
         fun cardRef(entryId: String): String = "c" + Integer.toUnsignedString(entryId.hashCode(), 36)
 
-        /** What the model is told about a tool's card, after the tool's result. */
-        fun cardNote(entryId: String): String =
-            "[Its card \"${cardRef(entryId)}\" is ready but not shown. To show it, put {\"id\": \"…\", \"component\": \"ToolResult\", " +
-                "\"call\": \"${cardRef(entryId)}\"} in a show_ui surface.]"
+        /**
+         * Whether a tool's [card] is shown as it comes, without the model
+         * putting it in a surface: a hand-off, and every smart-home change's
+         * card (the owner always sees what changed, to adjust or undo it).
+         */
+        fun shownAlways(tool: String, card: Card?): Boolean = tool == Tools.ESCALATE_T3 || card is HomeCard
+
+        /** What the model is told about a tool's [card] (of entry [entryId]), after the tool's result. */
+        fun cardNote(entryId: String, card: Card? = null): String =
+            if (card is HomeCard) {
+                "[The owner sees this change's card: each device's state now, its switch, a brightness slider and Undo. " +
+                    "Don't show it again; answer in a short sentence, and say which devices didn't change.]"
+            } else {
+                "[Its card \"${cardRef(entryId)}\" is ready but not shown. To show it, put {\"id\": \"…\", \"component\": \"ToolResult\", " +
+                    "\"call\": \"${cardRef(entryId)}\"} in a show_ui surface.]"
+            }
     }
 }
 

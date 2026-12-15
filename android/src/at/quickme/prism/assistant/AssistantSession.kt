@@ -34,7 +34,11 @@ import at.quickme.prism.Settings
 import at.quickme.prism.T3Activity
 import at.quickme.prism.assistant.a2ui.SurfaceHost
 import at.quickme.prism.assistant.core.HomeDevices
-import at.quickme.prism.assistant.core.HomeGuard
+import at.quickme.prism.assistant.core.HomeCard
+import at.quickme.prism.assistant.core.HomeCards
+import at.quickme.prism.assistant.core.HomeWrite
+import at.quickme.prism.assistant.core.SmartHome
+import at.quickme.prism.assistant.core.ToolArgumentException
 import at.quickme.prism.assistant.core.OwnerTap
 import at.quickme.prism.assistant.core.PrismScriptRunner
 import at.quickme.prism.assistant.core.PrismSdkAliases
@@ -77,6 +81,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -224,7 +230,7 @@ class AssistantSession(
         val m = matrix.also { matrixClient = it }
         val guard = TurnGuard.turn(turn.tap)
         val phone = phoneTools(context, turnCapture, guard)
-        val home = homeTools(app, guard)
+        val home = homeTools(app)
         val chat = matrixTools(m)
         val tools = if (turn.background) {
             val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + t3Tools(app) + webTools(app) +
@@ -237,8 +243,8 @@ class AssistantSession(
                 // The smart home is the quick tier's too: a request the local
                 // router hands over ("no_smarthome_devices", a target it can't
                 // place) would otherwise get "I can't control devices".
-                // home.devices stays read-only; home.control requires
-                // explicit owner tap confirmation via HomeGuard.
+                // home.devices stays read-only; home.control changes at once
+                // (ADR 0006) and leaves a card with Undo.
                 home + webTools(app) +
                 // The owner's accounts through CLIProxy MCP: "make me an
                 // appointment and email Papa" is the quick tier's to do,
@@ -540,11 +546,18 @@ class AssistantSession(
         if (card.on == on) return null
         val (name, args) = Toggles.call(card, on) ?: return "This switch can't be changed from here."
         // The owner's own hand: nothing to confirm.
-        val tool = (phoneTools(context, capture, TurnGuard.BY_HAND) + homeTools(app, TurnGuard.BY_HAND)).firstOrNull { it.name == name } ?: return "This switch can't be changed from here."
+        val tool = (phoneTools(context, capture, TurnGuard.BY_HAND) + homeTools(app)).firstOrNull { it.name == name } ?: return "This switch can't be changed from here."
         val mine = conversationId
         return try {
             val output = tool.run(Args(args))
-            val now = (output.card as? SettingCard) ?: card.copy(on = on)
+            val now = when (val c = output.card) {
+                is SettingCard -> c
+                // home_control's card for this one device: what Google Home read back.
+                is HomeCard -> c.devices.singleOrNull()?.let { r ->
+                    card.copy(on = r.on ?: on, subtitle = listOf(r.room, SmartHome.describe(r.state)).filter { it.isNotEmpty() }.joinToString(" • "))
+                } ?: card.copy(on = on)
+                else -> card.copy(on = on)
+            }
             // The conversation may have changed meanwhile (a new chat, another opened).
             if (conversationId != mine) return null
             transcript = transcript.withCard(entryId, now)
@@ -568,8 +581,9 @@ class AssistantSession(
      */
     suspend fun act(entryId: String, action: UiAction): String? {
         val entry = transcript.entries.firstOrNull { it.id == entryId } as? Entry.Ui ?: return "That card is gone."
-        if (entry.trusted && action.name in setOf(HomeGuard.CONFIRM, HomeGuard.CANCEL) && entry.surface.component(action.sourceComponentId) == null) {
-            return "Already handled."
+        // The confirmation card home_control showed before ADR 0006, in a conversation stored then.
+        if (entry.trusted && action.name in HomeWrite.RETIRED_EVENTS) {
+            return "No confirmation is needed any more: ask again and Prism changes it right away."
         }
         action.dataModel?.takeIf { it != entry.surface.dataModel }?.let { data ->
             transcript = transcript.withSurface(entryId, entry.surface.copy(dataModel = data))
@@ -579,12 +593,6 @@ class AssistantSession(
             is UiActions.Route.Turn -> {
                 if (running) return "Prism is still answering; try again in a moment."
                 if (!configured && handoff == null) return "The assistant isn't set up on this phone."
-                val homeConfirm = entry.trusted && action.name == HomeGuard.CONFIRM
-                if (homeConfirm && handoff != null) return "This chat moved to a T3 thread."
-                if (homeConfirm) {
-                    transcript = transcript.withSurface(entryId, HomeGuard.resolvedSurface(entry.surface, confirmed = true))
-                    save()
-                }
                 actionScope.launch { send(r.prompt, emptyList(), r.shown, background = false, tap = OwnerTap.of(action, trusted = entry.trusted)) }
                 null
             }
@@ -659,14 +667,7 @@ class AssistantSession(
                     did(Tools.CREATE_SUBSCRIPTION, "Opened ${text("title") ?: "the subscription"} in Prism")
                     null
                 }
-                HomeGuard.CANCEL -> {
-                    val current = transcript.entries.firstOrNull { it.id == entryId } as? Entry.Ui
-                    if (current != null && current.trusted) {
-                        transcript = transcript.withSurface(entryId, HomeGuard.resolvedSurface(current.surface, confirmed = false))
-                    }
-                    did(text("tool") ?: Tools.HOME_CONTROL, "Cancelled Google Home action")
-                    null
-                }
+                HomeCards.SET, HomeCards.UNDO -> home(entryId, r)
                 else -> "This button does nothing here."
             }
         } catch (e: CancellationException) {
@@ -674,6 +675,68 @@ class AssistantSession(
         } catch (e: Exception) {
             Log.w(TAG, "a card's action failed (${e.javaClass.simpleName})")
             e.message?.lineSequence()?.firstOrNull()?.takeIf { it.isNotBlank() }?.take(200) ?: "That didn't work."
+        }
+    }
+
+    /**
+     * The owner's tap on a smart-home change's card (entry [entryId]): one
+     * device switched or dimmed, or Undo, which reads each device's state
+     * now and puts back what differs from before the change. It acts at
+     * once through the gateway (their own hand); the card then shows what
+     * Google Home reads back, and the model hears of it in its next turn.
+     * Returns why it couldn't, or null.
+     */
+    private suspend fun home(entryId: String, r: UiActions.Route.Local): String? {
+        val card = transcript.card(entryId) as? HomeCard ?: return "That card is gone."
+        val act = try {
+            HomeCards.parse(card, r.name, r.context)
+        } catch (e: ToolArgumentException) {
+            return e.message
+        }
+        val client = googleHome(app)
+        val mine = conversationId
+        fun keep(now: HomeCard, note: String) {
+            // The conversation may have changed meanwhile (a new chat, another opened).
+            if (conversationId != mine) return
+            transcript = transcript.withCard(entryId, now)
+            notes.add(note)
+            save()
+        }
+        return when (act) {
+            is HomeCards.Act.Set -> {
+                val now = try {
+                    HomeCards.applied(card, act.row.ref, client.set(act.row.ref, act.change))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val why = e.message?.lineSequence()?.firstOrNull()?.takeIf { it.isNotBlank() }?.take(200) ?: "That didn't work."
+                    keep(HomeCards.failed(card, act.row.ref, why), HomeCards.note(act.row, act.change, HomeCards.failed(card, act.row.ref, why)))
+                    return why
+                }
+                keep(now, HomeCards.note(act.row, act.change, now))
+                null
+            }
+            HomeCards.Act.Undo -> {
+                // What each device does now: the card may be old, or changed since by hand elsewhere.
+                val live = client.states(card.devices.map { SmartHome.Device(it.ref, it.name, it.room, "light", controls = it.controls) })
+                val plan = HomeCards.undo(card, live)
+                val results = coroutineScope {
+                    plan.map { (row, change) ->
+                        async {
+                            row.ref to try {
+                                Result.success(client.set(row.ref, change))
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
+                        }
+                    }.awaitAll().toMap()
+                }
+                val now = HomeCards.undone(card, results)
+                keep(now, HomeCards.undoNote(now, plan.map { it.first }))
+                if (now.undone) null else "Not everything could be put back: see the card."
+            }
         }
     }
 
