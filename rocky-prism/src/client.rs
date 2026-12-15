@@ -714,9 +714,22 @@ impl PrismClient {
         Ok(self.own_node().await?.to_hex())
     }
 
+    /// A replica that just joined can't answer `me` until its inviter's
+    /// frames arrive (Rocky reads the issuer registry for the admin flag), so
+    /// a blocked `me` falls back to this device's contact, which names the
+    /// same key without reading any table. Without it, joining with peers
+    /// failed whenever the first sync was slow.
     async fn own_node(&self) -> Result<rocky_sdk::PublicKey, PrismError> {
-        let me = self.db.me().await.map_err(storage_err)?;
-        Ok(me.device.key())
+        match self.db.me().await {
+            Ok(me) => Ok(me.device.key()),
+            Err(err) if matches!(err.kind(), rocky_sdk::ErrorKind::Blocked { .. }) => self
+                .db
+                .contact()
+                .await
+                .map(|contact| contact.node)
+                .map_err(|_| storage_err(err)),
+            Err(err) => Err(storage_err(err)),
+        }
     }
 
     /// Adds the peers this device syncs with, as peer contacts. A contact
@@ -1478,6 +1491,27 @@ mod retry_tests {
             .await
             .expect("open");
         client.leader_ready().await.expect("ready");
+        client.close().await.expect("close");
+    }
+
+    /// `own_node` falls back to the contact while `me` is blocked; both
+    /// have to name the same key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_contact_names_the_node_me_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let attachment = rocky_tcp::Options::new(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .start()
+            .await
+            .expect("rocky-tcp on loopback");
+        let client = PrismClient::open_or_create(
+            dir.path().display().to_string(),
+            Some(rocky_sdk::Network::Borrowed(attachment.transport())),
+        )
+        .await
+        .expect("open");
+        let me = client.db.me().await.expect("me").device.key();
+        let contact = client.db.contact().await.expect("contact").node;
+        assert_eq!(me, contact);
         client.close().await.expect("close");
     }
 
