@@ -63,11 +63,15 @@ The notification can't go from Prism's side: Android keeps a microphone
 service only with one, and raises its channel to "low" when the app made
 it "min" or "none" (`NotificationManagerService`, for foreground services).
 The owner can hide it: the page's **Hide** opens Android's page for the
-"Wake word" channel, and with the channel off the notification goes while
-the listening goes on (Quick Settings lists Prism under active apps; the
-green dot stays). Android keeps a channel off only once it has shown a
+"Wake word" channel (Prism's own page while all of its notifications are
+off), and with the channel off the notification goes while the listening
+goes on (the green dot stays; from Android 13 Quick Settings lists Prism
+under active apps). Android keeps a channel off only once it has shown a
 service's notification, so the service shows its notification at once
-(`FOREGROUND_SERVICE_IMMEDIATE`) rather than after Android's 10 s.
+(`FOREGROUND_SERVICE_IMMEDIATE`) rather than after Android's 10 s. Turned
+on again, Android doesn't post the running service's notification again:
+the page, back in front, has the service post it (`reshowNotification`),
+its listening going on as it was.
 
 With the assistant's overlay open it keeps listening: "Prism" said again
 has the overlay listen again, as the mic button would (and holding the power
