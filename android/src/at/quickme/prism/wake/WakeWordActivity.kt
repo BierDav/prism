@@ -113,8 +113,9 @@ private fun WakeWordScreen(onBack: () -> Unit) {
     val detections by WakeWord.detections.collectAsStateWithLifecycle()
     // Whether Prism is the assistant and the notification hidden, read again whenever the page comes back (from Android's settings).
     var resumed by remember { mutableIntStateOf(0) }
-    // Android's notification page opened from here (Hide, Show).
-    var toSettings by remember { mutableStateOf(false) }
+    // Android's notification page opened from here (Hide, Show); kept if
+    // Android recreates the page meanwhile.
+    var toSettings by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     LifecycleResumeEffect(Unit) {
         resumed++
         if (!WakeWord.enabled(context) &&
