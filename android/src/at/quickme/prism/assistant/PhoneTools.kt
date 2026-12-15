@@ -47,6 +47,7 @@ import at.quickme.prism.MediaSessions
 import at.quickme.prism.assistant.core.AlarmCard
 import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.assistant.core.CallCard
+import at.quickme.prism.assistant.core.CallDefaults
 import at.quickme.prism.assistant.core.CallGuard
 import at.quickme.prism.assistant.core.ClockTime
 import at.quickme.prism.assistant.core.ContactEntry
@@ -179,26 +180,45 @@ internal fun Context.launch(intent: Intent) {
     startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }
 
+/**
+ * Which number Prism calls for a contact with several, as the owner chose
+ * (core/CallDefaults.kt): kept on this phone, by the contact's Google ID.
+ */
+internal object CallDefaultsStore {
+    private const val KEY = "defaults"
+
+    private fun prefs(c: Context) = c.applicationContext.getSharedPreferences("call-defaults", Context.MODE_PRIVATE)
+
+    @Synchronized
+    fun all(c: Context): Map<String, String> = CallDefaults.decode(prefs(c).getString(KEY, null))
+
+    /** Makes [number] [p]'s default; null forgets it. */
+    @Synchronized
+    fun set(c: Context, p: Lookup.Person, number: String?) {
+        val now = all(c).toMutableMap()
+        if (number == null) now.remove(CallDefaults.key(p)) else now[CallDefaults.key(p)] = number
+        prefs(c).edit().putString(KEY, CallDefaults.encode(now)).apply()
+    }
+}
+
 /** The owner's Google Contacts (PhoneIndex, GoogleContacts.kt) and the numbers they have. */
 internal class Contacts(private val c: Context) {
-    data class Found(val name: String, val number: String, val mobile: Boolean, val label: String, val contactId: Long = 0)
-
-    private fun mobile(label: String) = label.contains("mobil", ignoreCase = true) || label.contains("handy", ignoreCase = true)
-
     /** The contacts, read from Google now when none were read yet (its error says why not). */
-    private suspend fun people(): List<Lookup.Person> = PhoneIndex.people(c).ifEmpty { PhoneIndex.peopleNow(c) }
+    suspend fun people(): List<Lookup.Person> = PhoneIndex.people(c).ifEmpty { PhoneIndex.peopleNow(c) }
 
     /**
      * The contacts [query] names exactly (a nickname the owner saved, "Alex",
      * or a whole name), else those whose name holds its words (each the start
-     * of a word), else those its nicknames or kin words mean ("Papa", "Vater").
+     * of a word), else those its nicknames or kin words mean ("Papa", "Vater")
+     * or that sound alike ("Meyerhofer" for "Mayrhofer"). [one]: for one
+     * person (a call), only the best of those (Lookup.callee).
      */
-    suspend fun matching(query: String): List<Lookup.Person> {
+    suspend fun matching(query: String, one: Boolean = false): List<Lookup.Person> {
         val all = people()
         exactly(query, all).takeIf { it.isNotEmpty() }?.let { return it }
         val words = Lookup.words(query)
         val byName = if (words.isEmpty()) emptyList() else all.filter { p -> Lookup.words(p.name).let { n -> words.all { w -> n.any { it.startsWith(w) } } } }
-        return byName.ifEmpty { Lookup.people(query, all) }
+        return byName.ifEmpty { if (one) Lookup.callee(query, all) else Lookup.people(query, all) }
     }
 
     /** The contacts [query] names exactly: a saved nickname first, else a whole name. */
@@ -211,7 +231,7 @@ internal class Contacts(private val c: Context) {
     /** A history search uses every number of the one contact, or a number given directly. */
     suspend fun callHistoryTarget(query: String): Pair<String, List<String>> {
         PhoneNumbers.normalize(query)?.let { return query to listOf(it) }
-        val matches = if (GooglePeople.isId(query)) people().filter { it.resource == query } else matching(query)
+        val matches = if (GooglePeople.isId(query)) people().filter { it.resource == query } else matching(query, one = true)
         val person = matches.singleOrNull() ?: throw ToolArgumentException(
             if (matches.isEmpty()) "No Google contact matches \"$query\"."
             else "Several Google contacts match \"$query\": " +
@@ -222,44 +242,47 @@ internal class Contacts(private val c: Context) {
         return person.name to numbers
     }
 
-    /** The numbers of the contacts [query] means. */
-    suspend fun search(query: String, limit: Int = 20): List<Found> =
-        matching(query).flatMap { p -> p.numbers.map { Found(p.name, it.number, mobile(it.label), it.label, p.id) } }.take(limit)
-
     /** The contact's name for [number], or null. */
     fun nameOf(number: String): String? =
         PhoneIndex.people(c).firstOrNull { p -> p.numbers.any { PhoneNumbers.same(it.number, number) } }?.name
 
     /**
-     * Who [to] means: a number as given, or the one contact whose name
-     * matches (its mobile number first). Ambiguity goes back to the model,
-     * which asks the owner.
+     * Who [to] means: a number as given, a contact's ID ("c123"), or the one
+     * contact whose name or nickname matches, with the number [number]
+     * picks. Ambiguity goes back to the model, which asks the owner.
      */
     suspend fun resolve(to: String): Pair<String, String> {
         PhoneNumbers.normalize(to)?.let { return (nameOf(it) ?: to) to it }
-        val found = search(to)
-        if (found.isEmpty()) throw ToolArgumentException("No contact matches \"$to\". Ask the owner for the number.")
-        val exact = found.filter { it.name.equals(to.trim(), ignoreCase = true) }
+        val q = to.trim()
+        val matches = (if (GooglePeople.isId(q)) people().filter { it.resource == q } else matching(q, one = true)).filter { it.numbers.isNotEmpty() }
+        if (matches.isEmpty()) throw ToolArgumentException("No contact with a phone number matches \"$to\". Ask the owner for the number.")
+        val exact = matches.filter { it.name.equals(q, ignoreCase = true) }
         // Per contact, not per name: two people can share one.
-        val people = (exact.ifEmpty { found }).groupBy { it.contactId }
+        val people = exact.ifEmpty { matches }.distinctBy { it.resource.ifEmpty { it.id.toString() } }
         if (people.size > 1) {
             throw ToolArgumentException(
-                "Several contacts match \"$to\": " + people.values.joinToString(", ") { p -> p[0].name + " (" + p.joinToString(", ") { it.number } + ")" } +
+                "Several contacts match \"$to\": " + people.take(8).joinToString(", ") { p -> "${p.name} [${p.resource}] (" + CallDefaults.list(p) + ")" } +
                     ". Ask the owner which one.",
             )
         }
-        val numbers = people.values.first()
-        val name = numbers[0].name
-        val mobiles = numbers.filter { it.mobile }
-        val pick = when {
-            numbers.size == 1 -> numbers[0]
-            mobiles.size == 1 -> mobiles[0]
-            else -> throw ToolArgumentException(
-                "$name has several numbers: " + numbers.joinToString(", ") { "${it.label} ${it.number}" } + ". Ask the owner which one.",
-            )
-        }
-        return name to pick.number
+        return number(people[0])
     }
+
+    /**
+     * The number to call for [p]: its only one, the one the owner made its
+     * default, else its one mobile number. Several otherwise: the model asks.
+     */
+    fun number(p: Lookup.Person): Pair<String, String> {
+        if (p.numbers.isEmpty()) throw ToolArgumentException("${p.name} has no phone number in Google Contacts.")
+        val pick = CallDefaults.forCall(p, CallDefaultsStore.all(c)) ?: throw ToolArgumentException(
+            "${p.name} has several numbers: ${CallDefaults.list(p)}. Ask the owner which one; when they want it remembered, " +
+                "save it with contacts.default_number, then call.",
+        )
+        return p.name to pick.number
+    }
+
+    /** The default number [p] has for calls, if the owner chose one. */
+    fun chosen(p: Lookup.Person): Lookup.Number? = CallDefaults.chosen(p, CallDefaultsStore.all(c))
 }
 
 /** Where the phone is, as fast as it can say: a recent fix, else a fresh one. */
@@ -324,9 +347,10 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
                 val rooms = PhoneIndex.rooms(c).orEmpty()
                 val text = found.joinToString("\n") { p ->
                     val chats = Lookup.chats(p, rooms)
+                    val chosen = if (p.numbers.size > 1) contacts.chosen(p) else null
                     p.name + " [contact ${p.resource}]" +
                         (if (p.nicknames.isEmpty()) "" else " (nicknames: " + p.nicknames.joinToString(", ") + ")") + ": " +
-                        p.numbers.joinToString(", ") { "${it.number} (${it.label})" }.ifEmpty { "no number" } +
+                        p.numbers.joinToString(", ") { n -> "${n.number} (${n.label})" + if (chosen?.number == n.number && chosen.label == n.label) " [default for calls]" else "" }.ifEmpty { "no number" } +
                         (if (p.emails.isEmpty()) "" else "; " + p.emails.joinToString(", ")) +
                         if (chats.isEmpty()) "" else "; Matrix chats: " + chats.joinToString(", ", transform = Lookup::chatLabel)
                 }
@@ -389,8 +413,10 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
         },
         object : AssistantTool(
             Tools.CALL,
-            "Place a phone call right away (no confirmation; during a call only after the owner's tap on a confirmation, as the tool then says). `to` is a phone number or a contact's name.",
-            required = listOf(stringParam("to", "A phone number, or a contact's name")),
+            "Place a phone call right away (no confirmation; during a call only after the owner's tap on a confirmation, as the tool then says). " +
+                "`to` is a phone number, a contact's ID from find_contacts (\"c123\"), name or nickname (\"Mama\"). With several numbers it calls the contact's " +
+                "default (contacts.default_number), else its one mobile number, else says which to ask about.",
+            required = listOf(stringParam("to", "A phone number, or a contact's ID, name or nickname")),
         ) {
             override suspend fun run(args: Args): ToolOutput {
                 guard.allow(c, Tools.CALL, args.json.texts())
@@ -398,6 +424,37 @@ internal fun phoneTools(c: Context, capture: ScreenCapture, guard: TurnGuard): L
                 val (name, number) = withContext(Dispatchers.IO) { contacts.resolve(args.string("to")) }
                 c.launch(Intent(Intent.ACTION_CALL, Uri.fromParts("tel", number, null)))
                 return ToolOutput("Calling $name ($number).", CallCard(name, number))
+            }
+        },
+        object : AssistantTool(
+            Tools.CALL_DEFAULT,
+            "Remember which of a contact's numbers Prism calls (\"save Mobile as the default for Mama\"): call_phone and spoken calls then use it without asking. " +
+                "`contact` is a contact's ID from find_contacts (\"c123\"), its exact name or nickname; `number` the number or its label (\"Mobile\", \"Work\"). " +
+                "clear true forgets the default. Kept on this phone, not in Google Contacts. Say what you saved only after this succeeds.",
+            required = listOf(stringParam("contact", "The contact's ID (\"c123\"), name or nickname")),
+            optional = listOf(
+                stringParam("number", "The number, or its label such as Mobile or Work"),
+                boolParam("clear", "true: forget the contact's default"),
+            ),
+        ) {
+            override suspend fun run(args: Args): ToolOutput {
+                val target = args.string("contact").trim()
+                val all = withContext(Dispatchers.IO) { contacts.people() }
+                val found = if (GooglePeople.isId(target)) all.filter { it.resource == target } else contacts.matching(target, one = true)
+                val p = found.distinctBy { it.resource.ifEmpty { it.id.toString() } }.singleOrNull() ?: throw ToolArgumentException(
+                    if (found.isEmpty()) "No contact matches \"$target\": find it with find_contacts and give its ID."
+                    else "Several contacts match \"$target\": " + found.take(8).joinToString(", ") { "${it.name} [${it.resource}]" } + ". Give the ID.",
+                )
+                if (args.optBoolean("clear") == true) {
+                    CallDefaultsStore.set(c, p, null)
+                    return ToolOutput("${p.name} has no default number any more: Prism calls its mobile number, or asks.")
+                }
+                val wanted = args.optString("number")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: throw ToolArgumentException("give `number` (the number or its label: ${CallDefaults.list(p)}), or clear true")
+                val pick = CallDefaults.pick(p, wanted)
+                CallDefaultsStore.set(c, p, pick.number)
+                val label = pick.label.takeIf { it.isNotEmpty() }?.let { "$it " }.orEmpty()
+                return ToolOutput("Saved: Prism now calls ${p.name} on $label${pick.number}.")
             }
         },
         callHistoryTool(c, contacts),

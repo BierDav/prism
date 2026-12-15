@@ -21,6 +21,7 @@ object Tools {
     const val CONTACT_SAVE = "contact_save"
     const val CALL = "call_phone"
     const val CALL_HISTORY = "call_history"
+    const val CALL_DEFAULT = "call_default_number"
     // No tools any more (texts, SMS too, go through Matrix: the Google
     // Messages bridge); kept for older conversations' rows and SMS cards.
     const val SEND_SMS = "send_sms"
@@ -85,6 +86,7 @@ object Tools {
             CONTACT_SAVE -> (s("add_nickname")?.let { "Calling ${s("contact") ?: "them"} \"$it\"" }) ?: s("contact")?.let { "Updating $it" } ?: s("name")?.let { "Adding $it" } ?: "Saving a contact"
             CALL -> s("to")?.let { "Calling $it" } ?: "Calling"
             CALL_HISTORY -> s("contact")?.let { "Checking calls with $it" } ?: "Checking call history"
+            CALL_DEFAULT -> s("contact")?.let { "Saving the number to call for $it" } ?: "Saving a default number"
             SEND_SMS -> s("to")?.let { "Texting $it" } ?: "Sending a text"
             READ_SMS -> s("contact")?.let { "Reading texts with $it" } ?: "Reading recent texts"
             MATRIX_ROOMS -> "Looking through Matrix rooms"
@@ -142,6 +144,7 @@ object Tools {
         FIND_CONTACTS, CONTACT_SAVE -> "Contacts"
         CALL -> "Call"
         CALL_HISTORY -> "Call history"
+        CALL_DEFAULT -> "Default number"
         SEND_SMS, READ_SMS -> "SMS"
         MATRIX_ROOMS, MATRIX_READ, MATRIX_SEND, MATRIX_EDIT -> "Matrix"
         ALARM -> "Alarm"
@@ -170,7 +173,7 @@ object Tools {
         WEATHER -> "partly_cloudy_day"
         FIND_CONTACTS -> "person_search"
         CONTACT_SAVE -> "person_edit"
-        CALL, CALL_HISTORY -> "call"
+        CALL, CALL_HISTORY, CALL_DEFAULT -> "call"
         SEND_SMS, READ_SMS -> "sms"
         MATRIX_ROOMS, MATRIX_READ, MATRIX_SEND, MATRIX_EDIT -> "forum"
         ALARM -> "alarm"
@@ -204,6 +207,12 @@ class Args(val json: JsonObject) {
     private fun primitive(name: String): JsonPrimitive? = when (val v = json[name]) {
         null, JsonNull -> null
         is JsonPrimitive -> v
+        // A list of one is that one ("contact": ["c123"]); more is said plainly.
+        is JsonArray -> when {
+            v.size == 1 && v[0] is JsonPrimitive -> v[0] as JsonPrimitive
+            v.isEmpty() -> null
+            else -> throw ToolArgumentException("\"$name\" takes one value, not a list of ${v.size}: make one call per value")
+        }
         else -> throw ToolArgumentException("\"$name\" must be a single value")
     }
 

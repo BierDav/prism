@@ -65,6 +65,37 @@ internal fun lookupChecks() {
     check(Lookup.people("Wie wird das Wetter morgen?", people).isEmpty(), "no name")
     check(Lookup.people("Schreib Papa und Steffanie, dass ich komme", people).toSet() == setOf(dad, steffi), "two people")
 
+    // --- Whom a call is for (LocalActionExecutor.executeCall) ---
+    // As the owner's contacts have them: the mother by her nickname, two numbers.
+    val magdalena = Person("Maria Lindner Msc. Msc. ICE1", listOf("Mama"), listOf(Number("+43 664 5550100", "Work"), Number("+436805550200", "Mobile")), 20, "c123")
+    val magdalena2 = Person("Maria Hofer", numbers = listOf(Number("+43 664 5550300", "Mobile")), id = 21)
+    val lukasM = Person("Lukas Mayrhofer", numbers = listOf(Number("+43 660 1000001", "Mobile")), id = 22)
+    val lukasB = Person("Lukas Steiner", numbers = listOf(Number("+43 660 1000002", "Mobile")), id = 23)
+    val lucasG = Person("Lucas Gruber", numbers = listOf(Number("+43 660 1000003", "Mobile")), id = 24)
+    val karl = Person("Karl Josef Berger v/o Karl", numbers = listOf(Number("+43 660 1000004", "Mobile")), id = 25)
+    val martin = Person("Martin Maier", numbers = listOf(Number("+43 660 1000005", "Mobile")), id = 26)
+    val book = listOf(papaya, dad, magdalena, magdalena2, lukasM, lukasB, lucasG, karl, martin, will)
+    for (said in listOf("Ruf Mama an.", "Rufe Mama an", "Mama anrufen", "Call mom", "Ruf meine Mutter an", "Kannst du bitte Mami anrufen?")) {
+        check(Lookup.callee(said, book) == listOf(magdalena), "\"$said\" calls the contact nicknamed Mama: ${Lookup.callee(said, book).map { it.name }}")
+    }
+    check(Lookup.callee("Ruf Papa an", book) == listOf(dad), "Papa by nickname")
+    check(Lookup.callee("Lukas Meyerhofer", book) == listOf(lukasM), "a surname heard differently: ${Lookup.callee("Lukas Meyerhofer", book).map { it.name }}")
+    check(Lookup.callee("Karl Lukas Meyerhofer", book) == listOf(lukasM), "the whole name beats a first name alone: ${Lookup.callee("Karl Lukas Meyerhofer", book).map { it.name }}")
+    check(Lookup.callee("Call Lukas.", book).toSet() == setOf(lukasM, lukasB, lucasG), "a first name alone stays ambiguous, Lucas too: ${Lookup.callee("Call Lukas.", book).map { it.name }}")
+    check(Lookup.callee("Ruf Martin Meier an", book) == listOf(martin), "Meier sounds like Maier")
+    val karl2 = Person("Karl Huber", numbers = listOf(Number("+43 660 1000006", "Mobile")), id = 27)
+    check(Lookup.callee("Ruf Karl an", book + karl2).toSet() == setOf(karl, karl2), "a name saying Karl twice is no better a Karl")
+    check(Lookup.callee("Ruf Maria Lindner an", book) == listOf(magdalena), "a whole name")
+    check(Lookup.callee("Ruf Sabine an", book).isEmpty() && Lookup.callee("Ich rufe an.", book).isEmpty(), "no one named: ${Lookup.callee("Ich rufe an.", book).map { it.name }}")
+    check(Lookup.sound("Meyerhofer") == Lookup.sound("Mayrhofer") && Lookup.sound("Lucas") == Lookup.sound("Lukas"), "sounds: ${Lookup.sound("Meyerhofer")} ${Lookup.sound("Mayrhofer")}")
+    check(Lookup.sound("Martin") != Lookup.sound("Maria") && Lookup.sound("Anna") != Lookup.sound("Hanna"), "names that only look alike")
+    // "Ich rufe an." (heard for "Ja, ruf an") after Prism asked about Mama: her; after several names: no one.
+    val askedMama = "Owner: Ruf Mama an.\nPrism: Soll ich Mama über Mobile (+43 680 5550200) anrufen?"
+    check(Lookup.callee("Ich rufe an.", askedMama, book) == listOf(magdalena), "a follow-up calls whom the exchange before named")
+    check(Lookup.callee("Ruf Papa an", askedMama, book) == listOf(dad), "a follow-up that names someone calls them")
+    check(Lookup.callee("Ich rufe an.", "Owner: Call Lukas.\nPrism: Several contacts match: Lukas Mayrhofer, Lukas Steiner. Who should I call?", book).isEmpty(), "several earlier: no one")
+    check(Lookup.namesKin("Ruf Mama an") && Lookup.namesKin("call my dad") && Lookup.namesKin("Omas Nummer") && !Lookup.namesKin("Ruf Lukas an"), "kin words")
+
     // --- A contact's own chats ---
     val dadChats = Lookup.chats(dad, rooms).map { it.id }
     check(dadChats == listOf("!dadwa:q.at", "!dadsms:q.at"), "chats by number and by name, the SMS one last, no group: $dadChats")
