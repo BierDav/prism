@@ -11,6 +11,7 @@ import at.quickme.prism.assistant.core.GatewayHome
 import at.quickme.prism.assistant.core.HomeClient
 import at.quickme.prism.assistant.core.HomeDevices
 import at.quickme.prism.assistant.core.HomeFollowUp
+import at.quickme.prism.assistant.core.HomeRequest
 import at.quickme.prism.assistant.core.LocalActionResult
 import at.quickme.prism.assistant.core.LocalCapability
 import at.quickme.prism.assistant.core.LocalExecution
@@ -158,11 +159,13 @@ internal fun gatewayHomeChecks() = runBlocking {
     check(gateway.calls == listOf(GatewayHome.SET to GatewayHome.setArguments("O1", GatewayHome.Change(on = false))), "one device: ghome_device_set by its ID")
     check(GatewayHome.summary(lampDone) == "Desk lamp: off.", "what it did: ${GatewayHome.summary(lampDone)}")
     gateway.calls.clear()
-    val homeDone = gateway.client.control(all, GatewayHome.Change(on = true, brightness = 30))
+    val homeDone = gateway.client.control(all, GatewayHome.Change(brightness = 30))
     check(gateway.calls.map { it.first }.toSet() == setOf(GatewayHome.ROOM) && gateway.calls.map { it.second["room"] }.toSet() == (all as GatewayHome.Target.Rooms).rooms.map { JsonPrimitive(it) }.toSet(), "the whole home: ghome_room_lights for each room with lights")
     val summary = GatewayHome.summary(homeDone)
-    check("Kitchen: Ceiling light on, 30% (can't take it: Spot)." in summary && "Office: failed (`Office` has no light that can take this)." in summary, "each room's result, a failed one too:\n$summary")
-    check("not confirmed" in GatewayHome.summary(gateway.client.control(plugs, GatewayHome.Change(on = false))), "an unconfirmed change says so")
+    check("Ceiling light on, 30%; Spot can't set brightness." in summary && "Office: failed (`Office` has no light that can take this)." in summary, "each light's result, one that can't and a failed room too:\n$summary")
+    check(homeDone.outcomes.single { it.room == "Office" }.status == GatewayHome.Status.FAILED, "the failed room is a failure, not a change")
+    val offline = gateway.client.control(plugs, GatewayHome.Change(on = false))
+    check(GatewayHome.summary(offline) == "Kettle plug: offline: it didn't turn off." && offline.done.isEmpty(), "an offline plug didn't change: ${GatewayHome.summary(offline)}")
     val allFail = FakeGateway { t, a -> pages(t, a) ?: throw IllegalStateException("Google refused") }
     check(runCatching { allFail.client.control(all, GatewayHome.Change(on = false)) }.exceptionOrNull()?.message == "Google refused", "nothing changed at all: the error")
 
@@ -219,6 +222,128 @@ internal fun gatewayHomeChecks() = runBlocking {
     followUp.remember("", all, null, 1_000L)
     check(followUp.recall("", 2_000L) == null, "a message without a conversation leaves nothing")
 
+    ownersHomeChecks()
+
     check(failed == 0, "gateway home: all passed")
     if (failed > 0) error("$failed gateway home checks failed")
+}
+
+// The owner's home as ghome lists it: "Bedroom Light" is a smart plug Google Home calls a light, so it
+// only switches (controls: power), and "Bedroom Outlet" is offline.
+private const val OWNER = """{"items":[
+  {"name":"Bedroom Outlet","kind":"outlet","room":"Bedroom","online":false,"controls":["power"],"device_id":"B-OUT"},
+  {"name":"Bedroom display","kind":"display","room":"Bedroom","online":true,"controls":[],"device_id":"B-HUB"},
+  {"name":"Dresser Outlet","kind":"outlet","room":"Living Room","online":true,"controls":["power"],"device_id":"L-OUT"},
+  {"name":"Dresser","kind":"light","room":"Living Room","online":true,"controls":["power"],"device_id":"L-DRS"},
+  {"name":"Bedroom Light","kind":"light","room":"Bedroom","online":true,"controls":["power"],"device_id":"B-LGT"},
+  {"name":"Dreeme","kind":"vacuum","room":"Living Room","controls":[],"device_id":"L-VAC"},
+  {"name":"Table Led","kind":"light","room":"Bedroom","online":true,"controls":["power","brightness","color_temp_k","color"],"device_id":"B-LED"},
+  {"name":"Away","kind":"routine","controls":[],"device_id":"R1"}
+],"returned":8}"""
+
+private fun light(name: String, power: String, confirmed: Boolean, brightness: Int? = null) =
+    """{"name":"$name","room":"Bedroom","online":true,"power":"$power"""" + (brightness?.let { ""","brightness":$it""" } ?: "") + ""","confirmed":$confirmed}"""
+
+private fun ownersHomeChecks() = runBlocking {
+    val owner = GatewayHome.devices(OWNER).devices
+    val led = owner.single { it.name == "Table Led" }
+    val main = owner.single { it.name == "Bedroom Light" }
+
+    // --- "main light", "Hauptlicht": the room's main light ---
+    check(SmartHome.mainLight(owner, "Bedroom") == main, "the Bedroom's main light is the one named after it")
+    check(SmartHome.mainLight(owner, "Living Room") == null && SmartHome.mainLight(owner, "Living Room", loose = true)?.name == "Dresser", "a lamp isn't a main light, unless the room is named and it is its only light")
+    for (q in listOf("main light", "the main light", "Hauptlicht", "Deckenlicht", "bedroom main light", "ceiling light")) {
+        check(GatewayHome.target(owner, q) == GatewayHome.Target.Devices(listOf(main), "Bedroom Light"), "\"$q\" is Bedroom Light")
+    }
+    check(GatewayHome.target(owner, "LED") == GatewayHome.Target.Devices(listOf(led), "Table Led"), "\"LED\" is Table Led")
+    val two = owner + SmartHome.Device("K-CEIL", "Kitchen ceiling", "Kitchen", "light", true, listOf("power"))
+    check(runCatching { GatewayHome.target(two, "main light") }.exceptionOrNull()?.message?.contains("Which room's main light") == true, "two rooms with a main light: ask which")
+    check(GatewayHome.target(two, "main light", near = listOf("Bedroom")) == GatewayHome.Target.Devices(listOf(main), "Bedroom Light"), "unless the request speaks of one of them")
+
+    // --- Requests read without a model ---
+    fun plan(text: String) = HomeRequest.plan(text, owner)?.map { it.action to it.target }
+    val ledOff = HomeRequest.Action.OFF to GatewayHome.Target.Devices(listOf(led), "Table Led")
+    val mainOn = HomeRequest.Action.ON to GatewayHome.Target.Devices(listOf(main), "Bedroom Light")
+    check(plan("Turn LED off and main light on.") == listOf(ledOff, mainOn), "each its own action: ${plan("Turn LED off and main light on.")}")
+    check(plan("Mach die LED aus und das Hauptlicht an") == listOf(ledOff, mainOn), "the same in German")
+    check(plan("LED an") == listOf(HomeRequest.Action.ON to GatewayHome.Target.Devices(listOf(led), "Table Led")), "\"LED an\"")
+    check(plan("Deckenlicht aus") == listOf(HomeRequest.Action.OFF to GatewayHome.Target.Devices(listOf(main), "Bedroom Light")), "\"Deckenlicht aus\"")
+    check(plan("Turn the LED and the main light off")?.map { it.first } == listOf(HomeRequest.Action.OFF, HomeRequest.Action.OFF), "a clause without an action takes the next one's")
+    val allLights = GatewayHome.Target.Rooms(listOf("Living Room", "Bedroom"), "the home")
+    check(plan("Turn all the lights on.") == listOf(HomeRequest.Action.ON to allLights), "all the lights: ${plan("Turn all the lights on.")}")
+    check(plan("alle Lichter an") == listOf(HomeRequest.Action.ON to allLights), "alle Lichter an")
+    check(plan("Bedroom lights off") == listOf(HomeRequest.Action.OFF to GatewayHome.Target.Rooms(listOf("Bedroom"), "Bedroom")), "a room's lights")
+    for (q in listOf("Licht aus", "Is the LED on?", "Turn the LED off in ten minutes", "Ruf Mama an", "Again.", "LED", "Schalte das Licht an der Decke aus", "Turn off the TV")) {
+        check(plan(q) == null, "not read here: \"$q\"")
+    }
+    check(HomeRequest.change(HomeRequest.Action.DIM) == GatewayHome.Change(brightness = 30), "dimming doesn't switch on a light that only switches")
+
+    // --- Changes on a made-up gateway with the owner's home ---
+    var bedroomLightTakes = true
+    val gateway = FakeGateway { t, a ->
+        when (t) {
+            GatewayHome.DEVICES -> OWNER
+            GatewayHome.ROOM -> when (a["room"]) {
+                JsonPrimitive("Bedroom") ->
+                    if (a["brightness"] != null) """{"room":"Bedroom","lights":[${light("Table Led", "on", true, 100)}],"confirmed":true,"skipped":["Bedroom Light"]}"""
+                    else {
+                        val p = (a["power"] as JsonPrimitive).content
+                        """{"room":"Bedroom","lights":[${light("Table Led", p, true, 100.takeIf { p == "on" })},${light("Bedroom Light", if (bedroomLightTakes) p else "off", bedroomLightTakes)}],"confirmed":$bedroomLightTakes,"skipped":[]}"""
+                    }
+                JsonPrimitive("Living Room") ->
+                    if (a["brightness"] != null) throw IllegalStateException("`Living Room` has no light that can take this; ghome_devices says what is in it")
+                    else """{"room":"Living Room","lights":[{"name":"Dresser","room":"Living Room","online":true,"power":"${(a["power"] as JsonPrimitive).content}","confirmed":true}],"confirmed":true,"skipped":[]}"""
+                else -> error("no room ${a["room"]}")
+            }
+            GatewayHome.SET -> {
+                val p = (a["power"] as? JsonPrimitive)?.content
+                val name = if (a["device"] == JsonPrimitive("B-LED")) "Table Led" else "Bedroom Light"
+                """{"device":{"name":"$name","room":"Bedroom","online":true,"power":"$p"},"confirmed":true}"""
+            }
+            else -> error("unexpected $t")
+        }
+    }
+
+    // 1. "Turn all the lights on", and Bedroom Light doesn't take it: never "on" for it.
+    bedroomLightTakes = false
+    val allOn = gateway.client.control(allLights, GatewayHome.Change(on = true))
+    val said = GatewayHome.summary(allOn)
+    check(said == "Living Room: Dresser on.\nBedroom: Table Led on, 100%; Bedroom Light not confirmed to turn on: Google still reports it off.", "each light as Google reads it back:\n$said")
+    check(allOn.notDone.map { it.name } == listOf("Bedroom Light"), "Bedroom Light is the one not done")
+    check(GatewayHome.forModel(allOn).startsWith("NOT ALL DONE: Bedroom Light did not change"), "the model is told first: ${GatewayHome.forModel(allOn).lineSequence().first()}")
+    bedroomLightTakes = true
+    check(GatewayHome.forModel(gateway.client.control(allLights, GatewayHome.Change(on = true))).startsWith("Done: Google Home confirms every change."), "all confirmed: done")
+
+    // 3. The model's "Bedroom (light): turn on, brightness 100%": Bedroom Light only switches, so it is switched on without the brightness.
+    gateway.calls.clear()
+    val bright = gateway.client.control(GatewayHome.Target.Rooms(listOf("Bedroom"), "Bedroom"), GatewayHome.Change(on = true, brightness = 100))
+    check(gateway.calls.map { it.first } == listOf(GatewayHome.ROOM, GatewayHome.SET) && gateway.calls[1].second == GatewayHome.setArguments("Bedroom Light", GatewayHome.Change(on = true)), "the skipped light is switched on by itself: ${gateway.calls}")
+    check(GatewayHome.summary(bright) == "Bedroom: Table Led on, 100%; Bedroom Light on (switched on only: it can't set brightness).", "and said so: ${GatewayHome.summary(bright)}")
+    check(bright.notDone.isEmpty(), "both are on")
+    // One device: just switched on; a dimming it can't take isn't sent at all.
+    gateway.calls.clear()
+    val one = gateway.client.control(GatewayHome.Target.Devices(listOf(main), "Bedroom Light"), GatewayHome.Change(on = true, brightness = 100))
+    check(gateway.calls.single().second == GatewayHome.setArguments("B-LGT", GatewayHome.Change(on = true)) && one.done.size == 1, "a light that only switches: switched on")
+    gateway.calls.clear()
+    val dim = gateway.client.control(GatewayHome.Target.Devices(listOf(main), "Bedroom Light"), HomeRequest.change(HomeRequest.Action.DIM))
+    check(gateway.calls.isEmpty() && GatewayHome.summary(dim) == "Bedroom Light: can't set brightness." && dim.done.isEmpty(), "nor dimmed: ${GatewayHome.summary(dim)}")
+    check(GatewayHome.forModel(dim).startsWith("Nothing changed: Bedroom Light: can't set brightness.\nNOTHING WAS CHANGED."), "nothing changed, for the model: ${GatewayHome.forModel(dim)}")
+    // A room none of whose lights dims: brighter switches them on.
+    gateway.calls.clear()
+    val living = gateway.client.control(GatewayHome.Target.Rooms(listOf("Living Room"), "Living Room"), HomeRequest.change(HomeRequest.Action.BRIGHTEN))
+    check(gateway.calls.map { it.second["power"] } == listOf(JsonPrimitive("on"), JsonPrimitive("on")) && gateway.calls[1].second["brightness"] == null, "the room again, just switched on")
+    check(GatewayHome.summary(living) == "Dresser: on (switched on only: it can't set brightness).", "said so: ${GatewayHome.summary(living)}")
+
+    // 2. "Turn LED off and main light on": both, in order.
+    gateway.calls.clear()
+    val steps = HomeRequest.plan("Turn LED off and main light on.", owner)!!
+    val both = gateway.client.control(steps.map { it.target to it.change })
+    check(gateway.calls.map { it.second } == listOf(GatewayHome.setArguments("B-LED", GatewayHome.Change(on = false)), GatewayHome.setArguments("B-LGT", GatewayHome.Change(on = true))), "LED off, then the main light on")
+    check(GatewayHome.summary(both) == "Bedroom: Table Led off; Bedroom Light on.", "what both did: ${GatewayHome.summary(both)}")
+    // One step failing doesn't hide the other.
+    val half = FakeGateway { t, a ->
+        if (t == GatewayHome.SET && a["device"] == JsonPrimitive("B-LGT")) throw IllegalStateException("Google refused")
+        """{"device":{"name":"Table Led","room":"Bedroom","online":true,"power":"off"},"confirmed":true}"""
+    }.client.control(steps.map { it.target to it.change })
+    check(GatewayHome.summary(half) == "Bedroom: Table Led off; Bedroom Light failed (Google refused).", "a failed step is said: ${GatewayHome.summary(half)}")
 }
