@@ -36,6 +36,7 @@ primitives:
       - docs/decisions/0003-koog-prism-sdk.md
       - docs/decisions/0004-integrations-through-mcp-gateway.md
       - docs/decisions/0005-prism-mcp-replaces-sdk.md
+      - docs/decisions/0006-home-changes-without-confirmation.md
 
   - id: android-shell
     group: clients

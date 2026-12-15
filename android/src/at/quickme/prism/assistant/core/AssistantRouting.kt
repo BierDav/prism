@@ -6,15 +6,38 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 
 sealed interface LocalRouteResult {
-    data class Handled(val text: String) : LocalRouteResult
+    /**
+     * Level 1 did it: [text] is the answer the owner reads, [cards] the
+     * cards it shows with it (a smart-home change's), and [detail] what the
+     * model's history keeps of it (the whole result where [text] is the
+     * one line beside a card).
+     */
+    data class Handled(val text: String, val cards: List<ToolCard> = emptyList(), val detail: String = text) : LocalRouteResult
     data class Fallback(val reason: String, val needsAgent: Boolean = false) : LocalRouteResult {
         fun useKoog(configured: Boolean): Boolean = configured && !needsAgent
     }
 }
 
+/** A card a local action leaves in the transcript, as the tool [tool] would have. */
+data class ToolCard(val tool: String, val card: Card)
+
+/**
+ * The transcript events that show a local action's [cards], each as its
+ * tool's finished call (so it is drawn and kept as that tool's card);
+ * [newId] makes each call's ID unique in the conversation.
+ */
+fun localCardEvents(cards: List<ToolCard>, newId: () -> String): List<Event> =
+    cards.map { Event.ToolFinished("local-" + newId(), it.tool, "", it.card) }
+
 /** Result of executing one local Level 1 capability. */
 sealed class LocalActionResult {
-    data class Done(val text: String, val disambiguation: Boolean = false) : LocalActionResult()
+    /** Done: [text] for the owner, the [card] it shows, and [detail], the whole result for the model ([text] when null). */
+    data class Done(
+        val text: String,
+        val disambiguation: Boolean = false,
+        val card: ToolCard? = null,
+        val detail: String? = null,
+    ) : LocalActionResult()
 
     data class Fallback(val reason: String, val error: Boolean = false) : LocalActionResult()
 }
@@ -68,6 +91,7 @@ object LocalExecution {
         koogConfigured: Boolean,
         call1Failed: Boolean,
     ): Summary<C> {
+        val done = executions.mapNotNull { it.result as? LocalActionResult.Done }
         val terminal = executions.mapNotNull { execution ->
             when (val r = execution.result) {
                 is LocalActionResult.Done -> Triple(execution.capability, r.text, r.disambiguation)
@@ -80,7 +104,11 @@ object LocalExecution {
             terminal.isEmpty() -> LocalRouteResult.Fallback(
                 failures.joinToString(",") { it.reason }.ifEmpty { "no_local_action_succeeded" },
             )
-            else -> LocalRouteResult.Handled(terminal.joinToString("\n") { (_, text, _) -> text })
+            else -> LocalRouteResult.Handled(
+                terminal.joinToString("\n") { (_, text, _) -> text },
+                done.mapNotNull { it.card },
+                done.joinToString("\n") { it.detail ?: it.text },
+            )
         }
         val routeTaken = when (terminal.size) {
             0 -> if ((result as LocalRouteResult.Fallback).useKoog(koogConfigured)) "koog" else "t3_fallback"
@@ -126,7 +154,7 @@ object Level1Context {
 
 internal sealed interface AssistantRoute {
     data class Thread(val entryId: String, val handoff: HandoffCard) : AssistantRoute
-    data class Local(val answer: String) : AssistantRoute
+    data class Local(val answer: String, val cards: List<ToolCard> = emptyList()) : AssistantRoute
     data object Koog : AssistantRoute
     data object StartThread : AssistantRoute
 }
@@ -147,7 +175,7 @@ internal fun assistantRoute(
 ): AssistantRoute {
     transcript.t3Handoff()?.let { (id, card) -> return AssistantRoute.Thread(id, card) }
     return when (level1) {
-        is LocalRouteResult.Handled -> AssistantRoute.Local(level1.text)
+        is LocalRouteResult.Handled -> AssistantRoute.Local(level1.text, level1.cards)
         is LocalRouteResult.Fallback -> if (level1.useKoog(koogConfigured)) AssistantRoute.Koog else AssistantRoute.StartThread
         null -> if (koogConfigured) AssistantRoute.Koog else AssistantRoute.StartThread
     }

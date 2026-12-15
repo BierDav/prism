@@ -161,6 +161,7 @@ object PrismCatalog {
         card("Agents", "T3 agents.", AgentsCard.serializer()),
         card("Screenshot", "The screen was looked at.", ScreenshotCard.serializer()),
         card("Subscription", "A subscription saved or deleted; Open shows it in Prism.", SubscriptionCard.serializer()),
+        card("HomeDevices", "What a Google Home change did, device by device; its switches, sliders and Undo act on the devices.", HomeCard.serializer()),
     )
 
     @OptIn(ExperimentalSerializationApi::class)
@@ -202,6 +203,7 @@ object PrismCatalog {
         is AgentsCard -> AgentsCard.serializer()
         is ScreenshotCard -> ScreenshotCard.serializer()
         is SubscriptionCard -> SubscriptionCard.serializer()
+        is HomeCard -> HomeCard.serializer()
     } as KSerializer<Card>
 
     /** The catalog in a few lines, for the model (show_ui's description). */
