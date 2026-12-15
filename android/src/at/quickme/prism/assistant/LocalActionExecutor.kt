@@ -13,6 +13,7 @@ import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
 import at.quickme.prism.Settings
+import at.quickme.prism.assistant.core.CallDefaults
 import at.quickme.prism.assistant.core.GatewayHome
 import at.quickme.prism.assistant.core.HomeClient
 import at.quickme.prism.assistant.core.HomeDevices
@@ -58,7 +59,7 @@ internal class LocalActionExecutor(
         earlier: String = "",
         conversation: String = "",
     ): LocalActionResult = when (capability) {
-        LocalCapability.CALL -> executeCall(utterance)
+        LocalCapability.CALL -> executeCall(utterance, earlier)
         LocalCapability.MESSAGE -> executeMessage(utterance)
         LocalCapability.SMARTHOME -> executeSmartHome(utterance, earlier, conversation, record)
         LocalCapability.WEATHER -> executeWeather(utterance)
@@ -69,23 +70,33 @@ internal class LocalActionExecutor(
     // -------------------------------------------------------------------------
     // Call (is_call > 0.7)
     // -------------------------------------------------------------------------
-    private suspend fun executeCall(utterance: String): LocalActionResult {
+    // The contact by nickname ("Ruf Mama an": Google's nickname Mama), whole
+    // name, or a name sounding alike ("Meyerhofer": Mayrhofer); a follow-up that
+    // names no one ("Ich rufe an.") calls whom the exchange before named. The
+    // number: its only one, the default the owner saved, else its one mobile.
+    private suspend fun executeCall(utterance: String, earlier: String): LocalActionResult {
         val people = withContext(Dispatchers.IO) {
             PhoneIndex.people(app).ifEmpty { PhoneIndex.peopleNow(app) }
         }
-        val matched = Lookup.people(utterance, people)
-        if (matched.isEmpty()) return LocalActionResult.Fallback("no_contact_matched")
+        val matched = Lookup.callee(utterance, earlier, people)
+        if (matched.isEmpty()) {
+            // "Mama" without a contact of that nickname: the next tier can look further and save it.
+            return LocalActionResult.Fallback(if (Lookup.namesKin(utterance)) "no_contact_for_kin" else "no_contact_matched")
+        }
         if (matched.size > 1) {
             val names = matched.take(5).joinToString(", ") { it.name }
             return LocalActionResult.Done("Several contacts match: $names. Who should I call?", disambiguation = true)
         }
         val person = matched.single()
-        val contacts = Contacts(app)
-        val (name, number) = try {
-            withContext(Dispatchers.IO) { contacts.resolve(person.name) }
-        } catch (e: ToolArgumentException) {
-            return LocalActionResult.Done(e.message ?: "Which number for ${person.name}?", disambiguation = true)
-        }
+        if (person.numbers.isEmpty()) return LocalActionResult.Fallback("contact_without_number")
+        val pick = CallDefaults.forCall(person, CallDefaultsStore.all(app))
+            ?: return LocalActionResult.Done(
+                "${person.name} has several numbers: ${CallDefaults.list(person)}. Which one should I call? " +
+                    "I can also remember it as the default.",
+                disambiguation = true,
+            )
+        val name = person.name
+        val number = pick.number
         val guard = TurnGuard.turn(null)
         try {
             guard.allow(app, Tools.CALL, mapOf("to" to number))
@@ -231,8 +242,9 @@ internal class LocalActionExecutor(
     // -------------------------------------------------------------------------
     private suspend fun executeDeviceSetting(utterance: String, earlier: String, record: (JevCall) -> Unit): LocalActionResult {
         val details = jev.classifyDeviceSetting(utterance, earlier, record)
-        val kind = details.choice("setting_kind")?.lowercase()
-            ?: return LocalActionResult.Fallback("unknown_setting_kind")
+        // None of the settings here, or an unsure pick: the next tier, never DND by default.
+        val kind = JevProtocol.settingKind(details)
+            ?: return LocalActionResult.Fallback("no_setting_kind:${details.choice("setting_kind").orEmpty()}")
         val on = details.boolean("setting_on") ?: true
 
         return when (kind) {
