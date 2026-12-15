@@ -220,6 +220,13 @@ object HomeCards {
         return GatewayHome.Change(on = on, brightness = brightness, kelvin = kelvin, color = color)
     }
 
+    /**
+     * Whether Undo would change anything, by the card's own state: some
+     * device differs from how it was before. The card offers Undo only then
+     * ("LED on" for an LED already on leaves nothing to undo).
+     */
+    fun undoable(card: HomeCard): Boolean = !card.undone && card.devices.any { restore(it.before, it.state, it.controls) != null }
+
     /** Undo's calls: each device of [card] that differs from its state before, given its state read now ([live], by ref; missing: unknown). */
     fun undo(card: HomeCard, live: Map<String, SmartHome.State?>): List<Pair<HomeRow, GatewayHome.Change>> =
         card.devices.mapNotNull { r ->
@@ -289,14 +296,13 @@ object HomeCards {
 
     /**
      * What a change did in one line, beside its card (which has the
-     * details): "Done: Bedroom Light, Table Led on.", "Done: Table Led.
+     * details): "Done: Table Led on.", "Done: Bedroom Light, Table Led on.", "Done: Table Led.
      * Not changed: Bedroom Light (offline).", "Nothing changed: Bedroom
      * Light (offline)." Never "done" for a device Google doesn't confirm.
      */
     fun line(report: GatewayHome.Report): String {
         val o = report.outcomes
         if (o.isEmpty()) return "Nothing to change."
-        if (o.size == 1 && o[0].name.isNotEmpty()) return GatewayHome.summary(report)
         val done = report.done
         val not = report.notDone
         fun name(x: GatewayHome.Outcome) = x.name.ifEmpty { "${x.room} lights".trim() }
