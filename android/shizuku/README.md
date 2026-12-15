@@ -19,25 +19,36 @@ asks the owner when an app wants the shell.
 | Pairing | `Pairing.kt` | "Pair with the cluster": opens Wireless debugging, takes the pairing code in a notification, finds the pairing port and sends both to the cluster |
 | Hand-over | `ShellProvider.kt` | provider `at.quickme.prism.shell`, reachable only with `INTERACT_ACROSS_USERS_FULL` and callable only by uid 2000 |
 | Screen | `ShellActivity.kt` | "Shell access", from the Phone tab's Shell row |
-| adb endpoint | `adb/` | adb's device side on NetBird port 15555, for the cluster's adb server (below) |
+| adb endpoint | `adb/` | adb's device side on NetBird port 15555, for the dev hosts' adb when wireless debugging is off (below) |
 
 The server can't start itself, and Android ends it at every reboot. The
-cluster's **shizuku-bootstrap** (selfhosted-platform) starts it over adb,
-through NetBird, whenever Prism reports it down. Prism makes no adb
-connection of its own; for pairing it only hands the cluster the pairing
-port and code (below), and the cluster pairs its own key.
+owner's dev hosts start it over adb, through NetBird, whenever Prism reports
+it down: `prism host` (`../../worker/src/shizuku.rs`, docs/worker.md, "adb
+to the owner's devices") on each host fleet gives the devices' adb key. In
+Prism's screens and in this file, "the cluster" means those hosts: they share
+one adb key (fleet's `sops/prism-host/adb.yaml`, once the cluster's
+shizuku-bootstrap key). Prism makes no adb connection of its own; for pairing
+it only hands the hosts the pairing port and code (below), and a host pairs
+the shared key.
 
 ## Contract with the cluster
 
 ### Start
 
-The cluster runs exactly this command, and only this (plus the check below),
+A host runs exactly this command, and only this (plus the check below),
 passed as a single argument to `adb -s <phone>:<port> shell` (from an argv
-list, not through a local shell):
+list, not through a local shell; `starter_command` in
+`worker/src/shizuku.rs`):
 
 ```sh
-sh -c 'p=$(pm path at.quickme.prism | sed -n "s/^package:\(.*\/base\.apk\)$/\1/p"); unzip -o -p "$p" lib/arm64-v8a/libprism_starter.so > /data/local/tmp/libprism_starter.so && chmod 700 /data/local/tmp/libprism_starter.so && exec /data/local/tmp/libprism_starter.so'
+sh -c 'l=/data/local/tmp/prism-start.lock; if ! mkdir "$l" 2>/dev/null; then if [ $(( $(date +%s) - $(stat -c %Y "$l" 2>/dev/null || echo 0) )) -lt 120 ]; then echo busy; exit 0; fi; rmdir "$l"; mkdir "$l" || exit 1; fi; if pidof prism_shell >/dev/null; then rmdir "$l"; echo running; exit 0; fi; p=$(pm path at.quickme.prism | sed -n "s/^package:\(.*\/base\.apk\)$/\1/p"); unzip -o -p "$p" lib/arm64-v8a/libprism_starter.so > /data/local/tmp/libprism_starter.so && chmod 700 /data/local/tmp/libprism_starter.so && /data/local/tmp/libprism_starter.so; r=$?; rmdir "$l"; exit $r'
 ```
+
+- Several hosts may get the same `down` and start at once; the starter kills
+  an older server, so the command takes the lock directory
+  `/data/local/tmp/prism-start.lock` first (`mkdir` is atomic) and prints
+  `busy` when another host holds it (a lock older than 2 minutes is stale),
+  or `running` when the server runs already.
 
 - The APK does not extract native libraries at install, so the cluster unzips
   `lib/arm64-v8a/libprism_starter.so` (or `armeabi-v7a` on 32-bit) from
@@ -52,25 +63,27 @@ sh -c 'p=$(pm path at.quickme.prism | sed -n "s/^package:\(.*\/base\.apk\)$/\1/p
 - Exit codes: 0 started, 3 CLASSPATH, 4 fork, 5 app_process can't start,
   6 not uid 2000, 7 Prism's APK not found, 8 the server exited at once,
   9 an old server can't be killed.
-- Check: `pidof prism_shell` (exit 0 = running). The cluster counts the start
-  as done on exit 0 followed by a successful `pidof`.
-- Then the cluster connects to the server's own adb endpoint,
-  `<NetBird IP>:15555` (below): TLS, its key only, on NetBird only. It keeps
-  that transport and uses wireless debugging only to start the server, or
-  while 15555 doesn't answer. It never runs `adb tcpip 5555`: plain adb on
-  every interface is how the phone caught THost9. The cluster's adb server is
-  the agents' adb as well: on the owner's dev hosts
-  `phone-adb` (fleet) reaches it through `kubectl port-forward`, so the phone
-  trusts the cluster's key only. Per-host
-  `adb connect david-pixel.netbird.cloud:5555`, with a key per host, is no
-  longer the way.
+- Check: `pidof prism_shell` (exit 0 = running). A host counts the start
+  as done when the starter prints `info: prism_shell pid is <pid>`.
+- Each host keeps, on an adb server of its own (loopback port 5038, no USB,
+  the shared key only), the best transport there is: wireless debugging
+  (adbd over TLS) while the phone has it, and the server's own adb endpoint,
+  `<NetBird IP>:15555` (below), always, which is the way in on cellular.
+  While the server runs the hosts find wireless debugging's port through it
+  (adbd's listening sockets, uid 2000, in `/proc/net/tcp`), and connect only
+  to a port that answers adb's CNXN with STLS. USB stays with each host's own
+  adb server; fleet's `adb` prefers it. Nobody runs `adb tcpip 5555`: plain
+  adb on every interface is how the phone caught THost9. If the phone asks to
+  allow a computer's key, deny it: the hosts' key is paired, and neither
+  wireless debugging nor 15555 asks.
 - The server exits by itself when Prism is updated or removed (its APK is
-  gone); Prism then reports it down and the cluster starts the new one.
+  gone); Prism then reports it down and a host starts the new one.
 
 ### Signal: relay topic `prism-shell`
 
 On `https://ntfy.quickme.at`, written only by the phone (its existing relay
-user, `relay_token`), read only by the cluster's `shizuku-bootstrap` user.
+user, `relay_token`), read only by the user `shizuku-bootstrap`, whose token
+the dev hosts hold (fleet's `sops/prism-host/adb.yaml`).
 Body:
 
 ```json
@@ -80,7 +93,7 @@ Body:
 
 | Field | Meaning |
 |---|---|
-| `phone` | the phone's name (`device_name`, default `david-pixel`); the cluster ignores other phones |
+| `phone` | the device's name (`device_name`, default `david-pixel`); a host acts only for the devices fleet lists for it |
 | `state` | `down`: Prism has no server; `up`: the server handed Prism its binder; `pair`: pair the cluster's key (below) |
 | `reason` | `boot`, `updated`, `no-server` (no server within 20 s of Prism's start), `died`, `wifi` (joined a Wi-Fi network), `netbird` (NetBird connected), `port` (found or new wireless-debugging port), `front` (Prism came to the front), `keepalive`, `request` (the owner tapped "Ask the cluster now"); `started` with `up` |
 | `wifi` | the phone is on a Wi-Fi network (wireless debugging needs one) |
@@ -101,7 +114,8 @@ Body:
 - The newest message is the current state. While down, a new message comes
   at least every 5 min (the keepalive); a `down` much older than that means
   the phone is offline.
-- **Wake**: just before every `down` (and its retries), Prism sends one UDP
+- **Wake** (for the cluster's nodes; the hosts open the tunnel themselves when
+  they connect): just before every `down` (and its retries), Prism sends one UDP
   datagram (5 bytes, port 9) to each cluster node: the A records of
   `telemetry.quickme.at` that are NetBird addresses (100.64.0.0/10), unioned
   with the fixed node list (`100.123.47.63`, `100.123.155.242`,
@@ -110,9 +124,10 @@ Body:
   lazy connections wake an idle tunnel only from the sending side, so this
   brings the phone↔node tunnels up for the cluster's adb connection. Nothing
   is sent while `up`.
-- The message is not signed: it can only make the cluster try the fixed start
-  command against the phone's NetBird IP from the cluster's own config, on a
-  port 1024..65535, or pair its key there with a code the phone shows.
+- The message is not signed: it can only make a host try the fixed start
+  command against the phone's NetBird IP from fleet's config, on a port that
+  answers as adbd's TLS server, or pair the hosts' key there with a code the
+  phone shows.
 - Nothing goes back to the phone; it learns the outcome from its own `up`.
 
 ### Pair: `state` `pair`
@@ -145,10 +160,11 @@ the Shell access screen, as Shizuku's manager pairs on Android 11+
    connected and keeps no copy, so it is never replayed. The code is never
    logged (Prism logs only `told the cluster: pair (pair)`) nor stored; it
    lives in the reply's Intent and in memory until it is sent.
-4. The cluster (shizuku-bootstrap) takes it only from its own phone, only
-   live and at most 2 minutes old, with `pair_port` 1024..65535 and six
-   digits, and only once; it runs `adb pair <NetBird IP>:<pair_port>` with
-   the code, then connects and starts the server as on `down`.
+4. Every host with the phone takes it only live and at most 2 minutes old,
+   with `pair_port` 1024..65535 and six digits; after a random wait of up to
+   2.5 s each runs `adb pair <NetBird IP>:<pair_port>` with the code on stdin.
+   The first pairs the shared key and the pairing port closes for the rest.
+   Then they connect and start the server as on `down`.
 5. Prism shows "Paired" (screen and notification) when a server attaches
    after the code went out, or "Pairing with the cluster didn't finish" with
    "Try again" after 90 s. Without a code for 10 minutes it gives up
@@ -156,14 +172,14 @@ the Shell access screen, as Shizuku's manager pairs on Android 11+
 
 ntfy ACL (in selfhosted-platform's ntfy-auth Sealed Secret, maintained by the
 owner): the phone's user `write` on `prism-shell`; the user
-`shizuku-bootstrap` `read` on `prism-shell`.
+`shizuku-bootstrap` `read` on `prism-shell` (its token is the hosts').
 
 ### The adb endpoint on NetBird (port 15555)
 
 The server also speaks adb's device side itself (`../src/at/quickme/prism/shell/adb/`),
-so the cluster's adb server can `adb connect <NetBird IP>:15555` and agents see an
-ordinary device, while adbd listens only for wireless debugging and nothing
-listens on 5555. It is a network-facing shell with uid 2000's rights, so it is
+so the hosts' adb servers can `adb connect <NetBird IP>:15555` and agents see an
+ordinary device where wireless debugging is off (cellular), while adbd listens
+only for wireless debugging and nothing listens on 5555. It is a network-facing shell with uid 2000's rights, so it is
 as narrow as adbd's wireless debugging, or narrower:
 
 - **Where**: TCP 15555 on the phone's NetBird address only, never on a wildcard
@@ -206,8 +222,10 @@ run as uid 2000 in `u:r:shell:s0` with adbd's environment (`HOME=/`,
 is hung up (SIGHUP, then SIGKILL after 3 s) when the stream closes. The PTY comes
 from `/dev/ptmx` without native code; `stty` sets its window size.
 
-The endpoint runs only while the server does: after a reboot or a Prism update the
-cluster starts the server over wireless debugging as before, then uses 15555.
+The endpoint runs only while the server does: after a reboot or a Prism update a
+host starts the server over wireless debugging, then keeps 15555 as well, for when
+the phone leaves Wi-Fi. A phone that reboots on cellular has neither until it is on
+an allowed Wi-Fi once.
 
 ### Wireless debugging after a reboot
 
@@ -220,13 +238,13 @@ allow on this network". adb authorizations expire as Android sets them
 (`adb_allowed_connection_time`, 7 days without a connection by default):
 earlier versions of Prism set it to 0 ("Disable adb authorization timeout"),
 and Prism puts the default back once if it still reads 0. Each connection
-the cluster makes over Wireless debugging renews its key; after a week
+a host makes over Wireless debugging renews the key; after a week
 without one, pair again.
 
 ### The watch
 
 The owner's watch runs the same server (`phone: "david-watch"` in its
-messages; `../src/at/quickme/prism/watch/`). The cluster can't reach the
+messages; `../src/at/quickme/prism/watch/`). The hosts can't reach the
 watch itself, so it connects to the phone's NetBird address, and phone
 Prism forwards each connection to the watch over a Data Layer channel
 (`watch/AdbBridge.kt`):
@@ -239,13 +257,24 @@ Prism forwards each connection to the watch over a Data Layer channel
 The phone listens on these ports on its NetBird address only (never on
 every interface), follows that address when NetBird reconnects, and doesn't
 listen while NetBird is down. There is no port for the watch's plain adbd on
-5555: the cluster reaches the watch over TLS only. So for the watch, the
-cluster (shizuku-bootstrap's container "watch") connects on 5557 in place
-of the reported `adb_port` (serial `david-watch:5557`), pairs on 5558 in
-place of `pair_port`, and runs the starter from `lib/arm/` (the watch's
-userspace is 32-bit). The watch says "down" every 30 minutes, not every 5.
+5555: the hosts reach the watch over TLS only. So for the watch
+(fleet's device entry `"adbd": 5557, "shizuku": null, "pair": 5558`), a host
+connects on 5557 in place of the reported `adb_port` (serial
+`<phone's NetBird IP>:5557`), pairs on 5558 in place of `pair_port`, and runs
+the starter from `lib/armeabi-v7a/` (the watch's userspace is 32-bit). The
+watch has no NetBird, so no 15555: off Wi-Fi it has no adb. The watch says "down" every 30 minutes, not every 5.
 After a reboot it asks for Wi-Fi (for wireless debugging) for up to 10
 minutes, at its start and while it charges, until the server runs.
+
+### The TV
+
+The TV (flaty-linz, Android 12 without wireless debugging in its settings)
+runs the same server and the same endpoint on its own NetBird address. Its
+only adbd is the TV's own network debugging on plain TCP 5555 (a setting of
+the TV, not `adb tcpip`), so a host uses that to start the server (fleet's
+device entry `"start": 5555`) and disconnects again once 15555 answers; while
+15555 doesn't (no `adb_keys` yet), it keeps 5555 so adb keeps working. The TV
+sends no signals (no relay token): the hosts check it every few minutes.
 
 ## Shizuku's API for other apps
 
@@ -288,7 +317,7 @@ services; Forget lets a denied app ask again.
 
 ## The owner's steps
 
-Once, when the cluster's shizuku-bootstrap is ready:
+Once, when fleet gives the dev hosts the shared adb key (`prism host`):
 
 1. Settings › About phone › tap Build number seven times (Developer options).
 2. Connect to the home Wi-Fi and NetBird. Settings › System › Developer
@@ -297,20 +326,22 @@ Once, when the cluster's shizuku-bootstrap is ready:
    with the cluster". Settings opens at Wireless debugging: tap it, then
    "Pair device with pairing code", and type the six-digit code into Prism's
    notification (pull the shade down, or the heads-up; "Enter code"),
-   leaving the dialog open. The fallback without Prism is the cluster's
-   `pair` command (selfhosted-platform's shizuku-bootstrap README).
-4. The cluster pairs, starts the server within a minute and connects to it on
-   NetBird port 15555. "Pair with the cluster" says "Paired". Prism's "Shell
-   access" screen then says "running as uid 2000"; "Test: run id" shows
-   `uid=2000(shell)`.
-5. Nothing per host: the cluster's key is the only one to approve. Agents
-   use `phone-adb` (fleet; `phone-adb shell`, `logcat`, `install x.apk`,
-   `status`), which goes through the cluster's adb server. If the phone asks
-   to allow another computer's key, deny it.
+   leaving the dialog open. The fallback without Prism, on a dev host:
+   `phone-adb pair <NetBird IP>:<pairing port>` (fleet), which pairs the
+   shared key on `prism host`'s adb server.
+4. A host pairs, starts the server within a minute and connects to it over
+   wireless debugging and on NetBird port 15555. "Pair with the cluster" says
+   "Paired". Prism's "Shell access" screen then says "running as uid 2000";
+   "Test: run id" shows `uid=2000(shell)`.
+5. Nothing per host: the shared key is the only one to approve. Agents
+   use fleet's `adb -s david-pixel` or `phone-adb` (`shell`, `logcat`,
+   `install x.apk`, `status`), which go through `prism host`'s adb server on
+   their host (or the host the phone is plugged into by USB). If the phone
+   asks to allow another computer's key, deny it.
 
 After every reboot: nothing but unlocking the phone once on an allowed Wi-Fi
 with NetBird up. Prism turns Wireless debugging on and reports down with the
-port; the cluster starts the server and connects to 15555 again. If it isn't
+port; a host starts the server and connects again. If it isn't
 back after a few minutes: open "Shell access" and tap "Ask the cluster now";
 if Wireless debugging is still off there, turn it on by hand.
 
