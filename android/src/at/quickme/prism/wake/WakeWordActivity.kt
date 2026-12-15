@@ -1,6 +1,7 @@
 // The wake word's page (WakeWord.kt, docs/wake-word.md), from the Phone
 // tab: the switch, what the listening does now (the microphone's level, why
-// it hears nothing), the spotter's tuning, and the recent detections.
+// it hears nothing), its notification (hidden by the owner, or shown), the
+// spotter's tuning, and the recent detections.
 
 package at.quickme.prism.wake
 
@@ -44,6 +45,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -84,6 +86,8 @@ internal data class WakeWordState(
     val problem: String?,
     /** Prism is the digital assistant: a detection can open it. */
     val assistant: Boolean,
+    /** The owner turned the listening's ongoing notification off (WakeWord.notificationHidden). */
+    val notificationHidden: Boolean,
     val tuning: WakeTuning,
     val detections: List<Detection>,
 )
@@ -107,8 +111,11 @@ private fun WakeWordScreen(onBack: () -> Unit) {
     val problem by WakeWord.problem.collectAsStateWithLifecycle()
     val tuning by WakeWord.tuning.collectAsStateWithLifecycle()
     val detections by WakeWord.detections.collectAsStateWithLifecycle()
-    // Whether Prism is the assistant, read again whenever the page comes back (from Android's settings).
+    // Whether Prism is the assistant and the notification hidden, read again whenever the page comes back (from Android's settings).
     var resumed by remember { mutableIntStateOf(0) }
+    // Android's notification page opened from here (Hide, Show); kept if
+    // Android recreates the page meanwhile.
+    var toSettings by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     LifecycleResumeEffect(Unit) {
         resumed++
         if (!WakeWord.enabled(context) &&
@@ -117,16 +124,23 @@ private fun WakeWordScreen(onBack: () -> Unit) {
             WakeWord.setProblem(null)
         }
         WakeWord.resume(context)
+        // Back from Android's page with the notification on again (only
+        // then: from Android 14 the owner may swipe it away).
+        if (toSettings) {
+            toSettings = false
+            WakeWord.reshowNotification(context)
+        }
         onPauseOrDispose { }
     }
     val assistant = remember(resumed) {
         context.getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
     }
+    val notificationHidden = remember(resumed) { WakeWord.notificationHidden(context) }
     val mic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) WakeWord.setEnabled(context, true) else WakeWord.setProblem("Prism may not use the microphone")
     }
     WakeWordContent(
-        WakeWordState(enabled, listening, level, silenced, problem, assistant, tuning, detections),
+        WakeWordState(enabled, listening, level, silenced, problem, assistant, notificationHidden, tuning, detections),
         onEnabled = { on ->
             if (on && context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 mic.launch(Manifest.permission.RECORD_AUDIO)
@@ -137,6 +151,10 @@ private fun WakeWordScreen(onBack: () -> Unit) {
         onTuning = { WakeWord.setTuning(context, it) },
         onClear = { WakeWord.clearDetections(context) },
         onAssistantSettings = { context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) },
+        onNotificationSettings = {
+            toSettings = true
+            context.startActivity(WakeWord.notificationSettings(context))
+        },
         onBack = onBack,
     )
 }
@@ -148,6 +166,7 @@ internal fun WakeWordContent(
     onTuning: (WakeTuning) -> Unit,
     onClear: () -> Unit,
     onAssistantSettings: () -> Unit,
+    onNotificationSettings: () -> Unit,
     onBack: () -> Unit,
 ) {
     val status = wakeWordStatus(s.enabled, s.listening, s.silenced, s.problem)
@@ -192,6 +211,31 @@ internal fun WakeWordContent(
                                     "where it may not use the microphone: opening Prism starts it again."
                                 else -> "With the assistant open it keeps listening: “Prism” has it listen again. " +
                                     "The assistant hears what you said right after the word."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                item {
+                    Panel {
+                        if (s.notificationHidden) {
+                            StatusRow(PrismIcons.BellOff, "Notification", "Hidden; Prism listens on", Health.Good) {
+                                TextButton(onClick = onNotificationSettings, shapes = ButtonDefaults.shapes()) { Text("Show") }
+                            }
+                        } else {
+                            StatusRow(PrismIcons.Bell, "Notification", "Shown while it listens", Health.Off) {
+                                TextButton(onClick = onNotificationSettings, shapes = ButtonDefaults.shapes()) { Text("Hide") }
+                            }
+                        }
+                        Text(
+                            if (s.notificationHidden) {
+                                "Prism listens without it. Android's green dot shows while it listens, and from " +
+                                    "Android 13 Quick Settings lists it under active apps."
+                            } else {
+                                "Android keeps the listening only with a notification. Turn off “Wake word” on the " +
+                                    "page Hide opens: the notification goes, and Prism listens on. Android's green " +
+                                    "dot stays."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -1,5 +1,6 @@
 // Listens for "Prism" (WakeWord.kt, docs/wake-word.md): a microphone
-// foreground service (its ongoing notification, Android's green dot) that
+// foreground service (its ongoing notification, which the owner can turn
+// off, and Android's green dot) that
 // reads 16 kHz mono from the microphone into sherpa-onnx's keyword spotter,
 // on the phone only. A detection opens Prism's assistant as a hold on Pixel
 // Buds does (PrismAssistantService.wake), hands-free: the overlay listens at
@@ -20,8 +21,6 @@ package at.quickme.prism.wake
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
@@ -51,7 +50,6 @@ import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import kotlin.math.sqrt
 
 private const val TAG = "PrismWake"
-private const val CHANNEL = "wake_word"
 private const val ONGOING_ID = 0x3a7e
 private const val SAMPLE_RATE = 16_000
 private const val CHUNK = 1600 // 100 ms
@@ -72,10 +70,7 @@ class WakeWordService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         WakeWord.init(this)
-        val channel = NotificationChannel(CHANNEL, "Wake word", NotificationManager.IMPORTANCE_MIN)
-        channel.description = "Shows while Prism listens for its name"
-        channel.setShowBadge(false)
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        WakeWord.createChannel(this)
         try {
             startForeground(ONGOING_ID, ongoing(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
             promoted = true
@@ -311,12 +306,15 @@ class WakeWordService : Service() {
 
     private fun ongoing(): Notification {
         val page = PendingIntent.getActivity(this, 0, WakeWordActivity.intent(this), PendingIntent.FLAG_IMMUTABLE)
-        return Notification.Builder(this, CHANNEL)
+        return Notification.Builder(this, WakeWord.CHANNEL)
             .setSmallIcon(R.drawable.ic_mic)
             .setContentTitle("Listening for “Prism”")
             .setContentText("On the phone only")
             .setContentIntent(page)
             .setOngoing(true)
+            // At once, not after Android's 10 s: a channel turned off before
+            // its first notification is turned on again (WakeWord.createChannel).
+            .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
     }
 

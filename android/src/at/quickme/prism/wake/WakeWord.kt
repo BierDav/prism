@@ -8,10 +8,14 @@
 
 package at.quickme.prism.wake
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Process
+import android.provider.Settings
 import android.util.Log
 import at.quickme.prism.watch.Watch
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -101,6 +105,54 @@ object WakeWord {
     val enabled: StateFlow<Boolean> = _enabled.asStateFlow()
 
     @Volatile private var prefs: SharedPreferences? = null
+
+    /** The channel of the listening's ongoing notification (WakeWordService). */
+    internal const val CHANNEL = "wake_word"
+
+    /**
+     * Android keeps a microphone service only with a notification, and
+     * raises its channel to "low" when the app made it "min" or "none": Prism
+     * can't hide it. The owner can, by turning the channel off (the page's
+     * Hide), once it has shown: the listening goes on, with the green dot
+     * (and, from Android 13, under Quick Settings' active apps).
+     */
+    internal fun createChannel(c: Context) {
+        val channel = NotificationChannel(CHANNEL, "Wake word", NotificationManager.IMPORTANCE_MIN)
+        channel.description = "Shows while Prism listens for its name. Turn it off to hide it; Prism listens on."
+        channel.setShowBadge(false)
+        c.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+    }
+
+    /** The owner turned the listening's notification off: its channel, or Prism's notifications. */
+    fun notificationHidden(c: Context): Boolean {
+        val nm = c.getSystemService(NotificationManager::class.java)
+        return !nm.areNotificationsEnabled() || nm.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
+    }
+
+    /**
+     * Android's page for the listening's notification, its switch on top;
+     * with all of Prism's notifications off, Prism's page (the channel's
+     * can't turn them on).
+     */
+    fun notificationSettings(c: Context): Intent {
+        createChannel(c)
+        if (!c.getSystemService(NotificationManager::class.java).areNotificationsEnabled()) {
+            return Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, c.packageName)
+        }
+        return Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, c.packageName)
+            .putExtra(Settings.EXTRA_CHANNEL_ID, CHANNEL)
+    }
+
+    /**
+     * The channel turned on again while listening: Android doesn't post the
+     * running service's notification again by itself, so the service does
+     * (its listening goes on as it was). From the page, Prism in front.
+     */
+    fun reshowNotification(c: Context) {
+        if (!supported(c) || !enabled(c) || _listening.value != Listening.On || notificationHidden(c)) return
+        start(c)
+    }
 
     /** The phone only: the engine is in the arm64 APK alone (module.yaml), and a TV or the watch has no use for it. */
     fun supported(c: Context): Boolean =
