@@ -198,5 +198,36 @@ tomorrow" (the word was "Prism" then) was heard as nothing. The room comes from 
 quietest 100 ms of the 3 s before the start (`Endpointer.floorOf`).
 
 Google's recognizer (no gateway key) records the mic itself: the service
-pauses while it listens, and hears only what comes. So does a dictation
-that opens the mic itself because the service isn't recording.
+pauses while it listens, and hears only what comes.
+
+## No gap between the press and the dictation
+
+The owner presses (the power button, the buds, the overlay's mic) and talks
+at once. Before, the dictation started only once the overlay had opened:
+held power button → `onShow` → the overlay's activity starts and composes →
+its first `LaunchedEffect` → the dictation's thread opens the mic
+(`AudioRecord` built and started) or taps the ring at *now*. Whatever was
+said meanwhile, typically the activity's start and the mic's (a few hundred
+ms), was never recorded, and on top of that only the last 300 ms before the
+endpointer took the audio for speech went up with the utterance, so a soft
+first word could be cut too.
+
+Now the press itself starts it (`PressMic.kt`, `core/PressAudio.kt`):
+
+- With the service recording, `onShow` marks where in the ring the
+  dictation starts: `PressAudio.PRE_ROLL_MS` (300 ms) before the press. The
+  overlay's mic button does the same from the tap. Prism's own voice
+  (an answer read aloud that the press cut off) is left out of the
+  pre-roll (`PressAudio.preRollMs`).
+- Without it, `onShow` opens the mic at once into a ring of its own, and
+  the dictation reads that ring from its start. Unclaimed for
+  `PressAudio.KEEP_MS` (the overlay didn't listen), the mic closes and
+  what it heard is dropped, never sent.
+- Until speech is detected, everything since the start waits (up to
+  `PressAudio.LEAD_MS`, 2 s) and goes up as the utterance's first piece.
+  The gateway's voice session is only opened at speech anyway, so
+  nothing is lost to its connection either: the audio waits on the
+  phone until the piece goes.
+
+logcat's `PrismLatency` says how long after the press the mic recorded
+and the dictation took it.

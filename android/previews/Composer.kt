@@ -2,7 +2,8 @@
 // screenshots show them: idle (one row, in its margins, the mic where
 // Gemini's is), typing (the card across the screen with the text above the
 // buttons), waiting for speech (the mic's disc, mid-pulse in the app),
-// listening (the voice's bars and the stop) and dragged up (the card grown
+// listening (the voice's bars and the stop), the mic's disc at its widest
+// pulse (light and dark: the whole circle shows) and dragged up (the card grown
 // with the finger, short of the full-screen chat). The halo round the card is drawn as the
 // overlay draws it (AssistActivity's Assist), over the live app.
 
@@ -65,6 +66,8 @@ private fun ComposerSample(
     pull: Int = 0,
     sending: Boolean = false,
     onStop: (() -> Unit)? = null,
+    /** The mic's pulse held at this scale (Gemini's pulse moves it in the app). */
+    pulse: Float? = null,
 ) = Themed {
     var card by remember { mutableStateOf(Rect.Zero) }
     Box(Modifier.fillMaxSize()) {
@@ -84,6 +87,7 @@ private fun ComposerSample(
             },
         ) {
             at.quickme.prism.GeminiColors {
+                androidx.compose.runtime.CompositionLocalProvider(at.quickme.prism.LocalMicPulse provides pulse) {
                 AssistComposer(
                     text = text, onText = {}, canSend = true, sending = sending, onSend = {}, onStop = onStop, animate = false,
                     onMic = {}, voice = voice, onCard = { card = it }, initialPull = pull.dp,
@@ -91,6 +95,7 @@ private fun ComposerSample(
                     selectors = {},
                     modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = margin.dp).padding(bottom = 8.dp).fillMaxWidth(),
                 )
+                }
             }
         }
     }
@@ -115,6 +120,11 @@ private fun ComposerListeningPreview() = ComposerSample("", margin = 40, voice =
 @DarkScreenPreview
 @Composable
 private fun ComposerWaitingPreview() = ComposerSample("", margin = 40, voice = listeningVoice(speaking = false))
+
+/** Waiting for speech with the mic's disc at its widest: the whole circle shows, light and dark. */
+@ScreenPreviews
+@Composable
+private fun ComposerPulsePreview() = ComposerSample("", margin = 40, voice = listeningVoice(speaking = false), pulse = at.quickme.prism.PULSE_SCALE)
 
 /** Dragged up 56 dp, short of the 72 dp that opens the full-screen chat: the card grown with the finger. */
 @DarkScreenPreview

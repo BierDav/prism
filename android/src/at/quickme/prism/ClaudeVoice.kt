@@ -17,7 +17,11 @@
 // While the wake word's service records the phone's mic, it is read from
 // there (WakeWord.audio, core/MicShare.kt) and not opened twice; after
 // "Sarah" from where the word ended, so the words said while the overlay
-// opened are in the utterance and none is lost.
+// opened are in the utterance and none is lost. Opened by a press (the power
+// button, the buds), from the press, or a little before it (PressMic.kt,
+// core/PressAudio.kt); the mic button in the overlay, the ring from a little
+// before the tap. Until speech is detected, everything since the start
+// waits (up to PressAudio.LEAD_MS) and goes up with the utterance.
 
 package at.quickme.prism
 
@@ -34,7 +38,9 @@ import android.os.SystemClock
 import android.util.Log
 import at.quickme.prism.core.ClaudeSpeech
 import at.quickme.prism.core.Cleanup
+import at.quickme.prism.core.Lead
 import at.quickme.prism.core.MicShare
+import at.quickme.prism.core.PressAudio
 import at.quickme.prism.wake.WakeWord
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -76,11 +82,17 @@ internal class ClaudeVoice(
         }
     }
 
-    /** The phone's mic as the wake word's service records it, and its noise just before. */
-    private class Shared(private val tap: MicShare.Tap, override val floor: Double) : Audio {
+    /**
+     * The phone's mic as the wake word's service records it, and its noise
+     * just before; or as the press's recorder ([recorder], closed with it) does.
+     */
+    private class Shared(private val tap: MicShare.Tap, override val floor: Double, private val recorder: java.io.Closeable? = null) : Audio {
         // The service writes every 100 ms: three seconds without audio, it stalled, and the audio ends.
         override fun read(buf: ByteArray, off: Int, len: Int): Int = tap.read(buf, off, len, waitMs = 3000).let { if (it == 0) -1 else it }
-        override fun close() = tap.close()
+        override fun close() {
+            tap.close()
+            recorder?.close()
+        }
     }
 
     /** Another device's mic as a stream (the watch's, over the Data Layer). */
@@ -156,13 +168,28 @@ internal class ClaudeVoice(
             post { events.failed("Prism may not use the microphone.") }
             return null
         }
+        // A press opened the overlay: what was said since is kept (PressMic).
+        val pressed = if (from == null) PressMic.take() else null.also { PressMic.discard() }
+        pressed?.own?.let { own ->
+            val tap = if (own.await(PRESS_WAIT_MS)) own.share.tap(0) else null
+            if (tap != null) {
+                Log.i(LATENCY, "dictation takes the press's mic ${SystemClock.elapsedRealtime() - pressed.at}ms after the press, " +
+                    "${own.share.position * 1000 / ClaudeSpeech.SAMPLE_RATE}ms of audio kept")
+                return Shared(tap, Double.NaN, own)
+            }
+            own.close()
+        }
         val share = WakeWord.audio
-        share.tap(from)?.let { tap ->
-            val start = tap.position
-            // After "Sarah" the audio starts mid-speech, which the endpointer
-            // would take for the room: the room from the seconds before.
-            val floor = if (from == null) Double.NaN else ClaudeSpeech.Endpointer.floorOf(share.copy(start - FLOOR_SAMPLES, start))
-            Log.i(TAG, "dictation from the wake word's recording, ${(share.position - start) * 1000 / ClaudeSpeech.SAMPLE_RATE}ms back, room at ${if (floor.isNaN()) "?" else floor.toInt()} dBFS")
+        // A little from before now (the tap, or the press), what Prism's own voice leaves of it.
+        val start = from ?: pressed?.ringFrom ?: PressAudio.from(share, PressAudio.preRollMs(Speaker.sinceVoiceMs()))
+        share.tap(start)?.let { tap ->
+            val begin = tap.position
+            // The audio may start mid-speech (after "Sarah", or the owner
+            // talking as they pressed), which the endpointer would take for
+            // the room: the room from the seconds before.
+            val floor = ClaudeSpeech.Endpointer.floorOf(share.copy(begin - FLOOR_SAMPLES, begin))
+            Log.i(TAG, "dictation from the wake word's recording, ${(share.position - begin) * 1000 / ClaudeSpeech.SAMPLE_RATE}ms back, room at ${if (floor.isNaN()) "?" else floor.toInt()} dBFS")
+            if (pressed != null) Log.i(LATENCY, "dictation takes the ring ${SystemClock.elapsedRealtime() - pressed.at}ms after the press")
             return Shared(tap, floor)
         }
         // Not two recordings of one mic: the wake word's pauses until this one closes.
@@ -211,8 +238,9 @@ internal class ClaudeVoice(
         try {
             post { events.ready() }
             val endpointer = ClaudeSpeech.Endpointer(floor = rec.floor)
-            // A little audio from before speech was detected, so its first sound isn't cut.
-            val lead = ArrayDeque<ByteArray>()
+            // The audio from before speech was detected (since the start, up
+            // to PressAudio.LEAD_MS), so a soft first word isn't cut.
+            val lead = Lead.ofMs()
             val utterance = ByteArrayOutputStream()
             // The utterance being streamed as it is said.
             var live: Live? = null
@@ -239,17 +267,15 @@ internal class ClaudeVoice(
                     utterance.write(chunk)
                     live?.add(chunk)
                 } else {
-                    lead.addLast(chunk)
-                    if (lead.size > 3) lead.removeFirst()
+                    lead.add(chunk)
                 }
                 when (endpointer.feed(db)) {
                     ClaudeSpeech.Endpointer.Event.Speech -> {
                         val started = Live(language, keyterms)
-                        lead.forEach {
+                        lead.drain().forEach {
                             utterance.write(it)
                             started.add(it)
                         }
-                        lead.clear()
                         live = started
                         post { events.speech() }
                     }
@@ -410,6 +436,10 @@ internal class ClaudeVoice(
 
     companion object {
         private const val TAG = "PrismVoice"
+        private const val LATENCY = at.quickme.prism.assistant.AssistantSession.LATENCY
+
+        /** How long the dictation waits for the mic the press opened to record, before it opens one itself. */
+        private const val PRESS_WAIT_MS = 1000L
 
         /** How much of the shared recording before the dictation's start tells the room's noise: 3 s. */
         private const val FLOOR_SAMPLES = ClaudeSpeech.SAMPLE_RATE * 3L

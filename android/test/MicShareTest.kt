@@ -5,7 +5,10 @@
 //
 //   ./kotlin test -m android (AppTest.kt)
 
+import at.quickme.prism.core.ClaudeSpeech
+import at.quickme.prism.core.Lead
 import at.quickme.prism.core.MicShare
+import at.quickme.prism.core.PressAudio
 import at.quickme.prism.core.PcmRing
 import at.quickme.prism.core.WakeSpeech
 
@@ -97,6 +100,45 @@ internal fun micShareChecks() {
     check(WakeSpeech.withoutWord("Saraj, das ist super") == "Saraj, das ist super", "another word that begins the same")
     check(WakeSpeech.withoutWord("Sorry, what?") == "Sorry, what?", "sorry is another word")
     check(WakeSpeech.withoutWord("Text Sarah that I'm late") == "Text Sarah that I'm late", "the word later on stays")
+
+    // --- From the press ---
+    val pressRing = MicShare(16_000 * 10)
+    pressRing.setLive(true)
+    pressRing.write(ShortArray(16_000 * 2))
+    check(PressAudio.from(pressRing) == 32_000L - 4_800L, "a press starts 300 ms back in the ring")
+    check(pressRing.back(100_000) == 0L && pressRing.back(-5) == 32_000L, "never before the oldest kept, nor after the newest")
+    val young = MicShare(16).apply { setLive(true); write(samples(0, 4)) }
+    check(PressAudio.from(young) == 0L, "a ring younger than the pre-roll starts at its beginning")
+    pressRing.tap(PressAudio.from(pressRing))!!.let { tap ->
+        check(tap.read(ByteArray(20_000), 0, 20_000, waitMs = 10) == 9_600, "the tap gets the pre-roll at once")
+        tap.close()
+    }
+    check(PressAudio.preRollMs(null) == PressAudio.PRE_ROLL_MS, "Prism didn't speak: the whole pre-roll")
+    check(PressAudio.preRollMs(0) == 0L, "Prism speaks as the owner presses: no pre-roll, or its answer would be the request")
+    check(PressAudio.preRollMs(250) == 150L, "Prism stopped 250 ms ago: only what came after it, less its tail")
+    check(PressAudio.preRollMs(5_000) == PressAudio.PRE_ROLL_MS, "long quiet: the whole pre-roll")
+
+    // --- The lead before speech ---
+    val lead = Lead(3)
+    (1..5).forEach { lead.add(byteArrayOf(it.toByte())) }
+    check(lead.size == 3 && lead.drain().map { it[0].toInt() } == listOf(3, 4, 5), "a lead keeps its last frames, oldest first")
+    check(lead.size == 0, "drained, it is empty")
+    check(Lead.ofMs(2000, 100).let { l -> repeat(30) { l.add(ByteArray(1)) }; l.size } == 20, "2 s of 100 ms frames")
+    // The owner says "Test" softly as they press: the first frames are
+    // quieter than speech has to be, the word only counts as speech once
+    // it is louder. Every frame from the press on still goes up.
+    fun heard(lead: Lead): List<Int> {
+        val endpointer = ClaudeSpeech.Endpointer()
+        val sent = ArrayList<Int>()
+        val dbs = listOf(-70.0, -70.0, -55.0, -54.0, -52.0, -40.0, -35.0, -35.0)
+        dbs.forEachIndexed { i, db ->
+            if (endpointer.speaking) sent += i else lead.add(byteArrayOf(i.toByte()))
+            if (endpointer.feed(db) == ClaudeSpeech.Endpointer.Event.Speech) lead.drain().forEach { sent += it[0].toInt() }
+        }
+        return sent
+    }
+    check(heard(Lead.ofMs()) == (0..7).toList(), "the soft start of the first word goes up with it")
+    check(heard(Lead(3)).first() == 4, "with 300 ms of lead (before) the soft start was cut")
 
     if (failed > 0) error("$failed mic share check(s) failed")
 }
