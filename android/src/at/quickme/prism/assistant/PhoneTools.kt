@@ -37,8 +37,10 @@ import android.location.LocationManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Looper
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import android.util.Log
 import android.view.KeyEvent
 import at.quickme.prism.AssistFocus
 import at.quickme.prism.AudioContext
@@ -84,7 +86,13 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** Runtime permissions as the Device Owner grants them to itself. */
+/**
+ * Runtime permissions as the Device Owner grants them to itself. A Device
+ * Owner set up over adb (enroll.py) may not grant the sensor permissions
+ * (location, camera, body sensors: "Admin can grant sensors permission:
+ * false" in `dumpsys device_policy`), so off the main thread Prism's shell
+ * (uid 2000, shell/Shell.kt) grants what is still missing with `pm grant`.
+ */
 internal object Grants {
     private val RESTRICTED = setOf(Manifest.permission.READ_SMS, Manifest.permission.READ_CALL_LOG)
 
@@ -101,6 +109,13 @@ internal object Grants {
             val dpm = c.getSystemService(DevicePolicyManager::class.java)
             for (p in missing) runCatching {
                 dpm.setPermissionGrantState(Dpc.admin(c), c.packageName, p, DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED)
+            }
+        }
+        val refused = permissions.filter { c.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (refused.isNotEmpty() && Looper.myLooper() != Looper.getMainLooper() && Shell.available()) {
+            for (p in refused) runCatching {
+                val r = Shell.run(10_000, "pm", "grant", c.packageName, p)
+                Log.i("PrismGrants", "shell ${if (r.ok()) "granted" else "could not grant"} $p: $r")
             }
         }
         val still = permissions.filter { c.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
@@ -288,7 +303,8 @@ internal class Contacts(private val c: Context) {
 /** Where the phone is, as fast as it can say: a recent fix, else a fresh one. */
 @SuppressLint("MissingPermission")
 internal suspend fun currentLocation(c: Context): Location? {
-    Grants.require(c, Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+    // Off the main thread: the shell may have to grant it (Grants).
+    withContext(Dispatchers.IO) { Grants.require(c, Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION) }
     val lm = c.getSystemService(LocationManager::class.java)
     val recent = listOf(LocationManager.FUSED_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER)
         .mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }
