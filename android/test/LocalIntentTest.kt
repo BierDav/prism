@@ -191,4 +191,21 @@ class LocalIntentTest {
         val invalid = """[{"roomId": "not-a-room", "body": "hi"}, {"roomId": "!ok:x", "body": ""}]"""
         assertTrue(JevProtocol.parsePlannedMessages(invalid).isEmpty())
     }
+    @Test
+    fun aSettingNoneOfTheLocalOnesGoesToTheNextTier() {
+        fun answer(kind: String, p: Double) = JevProtocol.decodeResponse(
+            """{"answers":{"setting_kind":{"type":"choice","choice":"$kind","probabilities":{"$kind":$p}},"setting_on":{"type":"noul","noul":0.13}}}""",
+        )
+        // "I want you to ditch this permanent notification that I have when listening." once switched DND.
+        val kinds = (JevProtocol.DEVICE_SETTING_QUESTIONS.first { it.id == "setting_kind" } as JevQuestion.Choice).criteria.keys
+        assertTrue(JevProtocol.SETTING_NONE in kinds, "the setting question can answer none of these")
+        assertNull(JevProtocol.settingKind(answer("none", 0.99)), "none of these")
+        assertNull(JevProtocol.settingKind(answer("dnd", 0.4)), "an unsure pick")
+        assertNull(JevProtocol.settingKind(JevProtocol.decodeResponse("""{"answers":{}}""")), "no answer")
+        assertEquals("dnd", JevProtocol.settingKind(answer("dnd", 0.97)))
+        assertEquals("flashlight", JevProtocol.settingKind(answer("Flashlight", 1.0)))
+        // The router's option says what isn't a setting here.
+        val route = JevProtocol.ROUTER_QUESTIONS.single() as JevQuestion.Choice
+        assertTrue("notifications" in route.criteria.getValue("device_setting"))
+    }
 }

@@ -120,7 +120,8 @@ object JevProtocol {
         LocalCapability.SMARTHOME to "Single action: control smart home devices in the house (lights, lamps, plugs, heating, blinds, TV, speakers; not the phone's own flashlight or volume)",
         LocalCapability.WEATHER to "Single action: ask about the weather, temperature, rain, snow or forecast",
         LocalCapability.OPEN_APP to "Single action: open or launch an app on the phone",
-        LocalCapability.DEVICE_SETTING to "Single action: change a phone setting (flashlight, do not disturb, volume up or down, mute or unmute)",
+        // Narrow on purpose: "ditch this permanent notification" was read as a setting (0.81) and switched DND.
+        LocalCapability.DEVICE_SETTING to "Single action: switch the flashlight, Do Not Disturb, the volume (up or down) or mute (not notifications, other settings, or how Prism itself behaves)",
     )
 
     /**
@@ -166,14 +167,39 @@ object JevProtocol {
         }
     }
 
-    /** Call 2 (Device Setting): setting kind and on/off. */
+    /** The setting kind for anything the local tier doesn't switch: the request goes to the next tier. */
+    const val SETTING_NONE = "none"
+
+    /**
+     * Call 2 (Device Setting): setting kind and on/off. A choice always names
+     * an option, so [SETTING_NONE] is one: without it, "ditch this permanent
+     * notification" was forced to `dnd` and answered "Do Not Disturb is off."
+     */
     val DEVICE_SETTING_QUESTIONS: List<JevQuestion> = listOf(
-        JevQuestion.Choice("setting_kind", "Which phone setting?", linkedMapOf(
-            "flashlight" to "The flashlight", "dnd" to "Do not disturb", "volume_up" to "Volume up",
-            "volume_down" to "Volume down", "mute" to "Mute the phone", "unmute" to "Unmute the phone",
+        JevQuestion.Choice("setting_kind", "Which phone setting does the owner want changed?", linkedMapOf(
+            "flashlight" to "Turn the phone's flashlight (torch) on or off",
+            "dnd" to "Turn the phone's Do Not Disturb mode on or off",
+            "volume_up" to "Make the phone louder",
+            "volume_down" to "Make the phone quieter",
+            "mute" to "Mute the phone: turn its sound off",
+            "unmute" to "Unmute the phone: turn its sound back on",
+            SETTING_NONE to "None of these: anything else, such as another setting, a notification, an app's behaviour, or a change to Prism itself",
         )),
         JevQuestion.Bool("setting_on", "Should the setting be turned on?"),
     )
+
+    /**
+     * The setting [response] (to [DEVICE_SETTING_QUESTIONS]) asks the local
+     * tier to switch; null for [SETTING_NONE], no answer, or an unsure pick
+     * (below [CHOICE_THRESHOLD]), which go to the next tier.
+     */
+    fun settingKind(response: JevResponse): String? {
+        val kind = response.choice("setting_kind")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        if (kind == SETTING_NONE) return null
+        val p = response.probability("setting_kind")
+        if (p != null && p < CHOICE_THRESHOLD) return null
+        return kind
+    }
 
     /**
      * The `state` System One reads: the owner's words, after the exchange just

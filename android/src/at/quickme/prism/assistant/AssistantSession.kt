@@ -1013,6 +1013,7 @@ internal class AssistantMemory(context: Context) {
  */
 internal val PRISM_RUN_TEXT_ONLY_TOOLS = setOf(
     Tools.CALL_HISTORY,
+    Tools.CALL_DEFAULT,
     Tools.LIST_SUBSCRIPTIONS,
     Tools.TEST_SUBSCRIPTION,
     Tools.T3_PROJECTS,
@@ -1069,7 +1070,7 @@ internal fun buildPrismRunTool(delegates: List<AssistantTool>): AssistantTool {
             var stoppedForConfirmation = false
             val results = PrismScriptRunner.run(steps) { toolName, stepArgs ->
                 val target = byName[toolName]
-                    ?: throw at.quickme.prism.assistant.core.ToolArgumentException("Unknown or unavailable call: $toolName")
+                    ?: throw at.quickme.prism.assistant.core.ToolArgumentException(PrismSdkAliases.unknown(toolName, byName.keys))
                 val out = target.run(Args(stepArgs))
                 // The producer's card wins over a lookup's, which is only an extra.
                 if (out.card != null && (card == null || isPrismRunProducer(toolName))) card = out.card

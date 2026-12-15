@@ -80,6 +80,8 @@ object Lookup {
         "the", "and", "for", "you", "with", "will", "may", "can", "tell", "text", "send", "call", "ask", "write", "message",
         "hello", "that", "this", "what", "when", "today", "tomorrow", "later", "soon", "home", "work", "matrix", "sms",
         "nachricht", "whatsapp", "telegram", "chat", "gruppe", "group", "agent", "thread",
+        // Calling, as the owner says it (and as speech recognition hears it: "Ich rufe an").
+        "rufe", "ruft", "anrufen", "anruf", "telefonieren", "telefoniere", "phone", "dial", "ring", "please",
     )
 
     /** The lowercase words of [text]. */
@@ -105,9 +107,36 @@ object Lookup {
         return prev[b.length]
     }
 
-    /** Whether a heard word is a name's word: the same, or one letter off for a longer name ("Stefanie", "Steffanie"). */
-    private fun sameName(heard: String, name: String): Boolean =
-        heard == name || (name.length >= 5 && heard.length >= 5 && distance(heard, name) <= if (name.length >= 8) 2 else 1)
+    /**
+     * How a German or English name sounds, roughly: accents and umlauts
+     * dropped, ey/ay/ei/ai one sound, ie as i, ph f, th t, ck and c k, tz z,
+     * dt t, v f, y i, an h after a vowel silent, double letters single.
+     * "Meyerhofer" and "Mayrhofer" both become "mairhofer", "Lucas" "lukas".
+     */
+    internal fun sound(word: String): String {
+        var w = java.text.Normalizer.normalize(word.lowercase().replace("ß", "ss"), java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "")
+        w = w.replace(Regex("[ae][iy]"), "ai")
+            .replace("ie", "i")
+            .replace("ph", "f").replace("th", "t").replace("ck", "k").replace("tz", "z").replace("dt", "t")
+            .replace(Regex("c(?!h)"), "k").replace('v', 'f').replace('y', 'i')
+            .replace(Regex("(?<=[aeiou])h(?![aeiou])"), "")
+        return w.replace(Regex("(.)\\1+"), "$1")
+    }
+
+    /**
+     * Whether a heard word is a name's word: the same, one letter off for a
+     * longer name ("Stefanie", "Steffanie"), or sounding alike ("Meyerhofer",
+     * "Mayrhofer"; "Lucas", "Lukas").
+     */
+    private fun sameName(heard: String, name: String): Boolean {
+        if (heard == name) return true
+        if (name.length >= 5 && heard.length >= 5 && distance(heard, name) <= if (name.length >= 8) 2 else 1) return true
+        if (name.length < 4 || heard.length < 4) return false
+        val a = sound(heard)
+        val b = sound(name)
+        return a == b || (b.length >= 7 && a.length >= 7 && distance(a, b) <= 1)
+    }
 
     /**
      * How well [heard] (the message's words, each with its forms) names [p],
@@ -129,7 +158,8 @@ object Lookup {
         if (name.size >= 2) covers(name, single = false)?.let { return 3 to it }
         val used = HashSet<String>()
         var n = 0
-        for (part in name.filter { it.length >= 3 }) covers(listOf(part), single = true)?.let { used += it; n++ }
+        // Each word once: "Karl Josef Berger v/o Karl" isn't twice as much a Karl.
+        for (part in name.filter { it.length >= 3 }.distinct()) covers(listOf(part), single = true)?.let { used += it; n++ }
         return n to used
     }
 
@@ -148,6 +178,34 @@ object Lookup {
         }
         return kept
     }
+
+    /**
+     * The one contact a call to [text] is for: the best-matching ones only (a
+     * nickname, then a whole name, then a word of a name), so "Karl Lukas
+     * Meyerhofer" is Lukas Mayrhofer, not also everyone called Karl. Several
+     * when they match alike; none when [text] names no one.
+     */
+    fun callee(text: String, people: List<Person>): List<Person> {
+        val heard = words(text).map { it to forms(it) }
+        if (heard.isEmpty()) return emptyList()
+        val scored = people.mapNotNull { p -> score(p, heard).takeIf { it.first > 0 }?.let { p to it } }
+        val best = scored.maxOfOrNull { it.second.first } ?: return emptyList()
+        val top = scored.filter { it.second.first == best }
+        // Among alike matches, the one that explains the most of the owner's words.
+        val most = top.maxOf { it.second.second.size }
+        return top.filter { it.second.second.size == most }.map { it.first }.take(MAX_PEOPLE)
+    }
+
+    /**
+     * Who a call request [text] is for, else, when it names no one ("Ich rufe
+     * an." after "Soll ich Mama über Mobile anrufen?"), the one person the
+     * exchange just before it ([earlier]) named; several there name no one.
+     */
+    fun callee(text: String, earlier: String, people: List<Person>): List<Person> =
+        callee(text, people).ifEmpty { callee(earlier, people).takeIf { it.size == 1 }.orEmpty() }
+
+    /** Whether [text] says who someone is to the owner ("Mama", "my dad", "Oma"). */
+    fun namesKin(text: String): Boolean = words(text).any { w -> KIN.any { g -> w in g || (w.length > 3 && w.endsWith("s") && w.dropLast(1) in g) } }
 
     /** A room's name without a bridge's mark: "Anna Huber (GM)" → "Anna Huber". */
     fun bare(name: String): String = name.replace(Regex("\\s*\\((?:WA|GM|TG|IG|FB|SL|DC|Teams|bot)\\)\\s*$", RegexOption.IGNORE_CASE), "").trim()

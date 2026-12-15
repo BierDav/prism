@@ -208,4 +208,46 @@ class PrismScriptToolTest {
             run.run(args("""[{"call":"phone.call"},{"call":"phone.call"}]"""))
         }
     }
+    @Test
+    fun guessedCallNamesReachTheirToolsAndUnknownOnesNameTheClosest() = runBlocking {
+        // "calls.call" once ended a turn with "I can't place calls".
+        for (guess in listOf("calls.call", "calls.place", "phone.dial", "Calls.Call", "contacts.call")) {
+            assertEquals(Tools.CALL, PrismSdkAliases.resolveToolName(guess), guess)
+        }
+        assertEquals(Tools.CALL_DEFAULT, PrismSdkAliases.resolveToolName("contacts.default_number"))
+        assertEquals(Tools.CALL_DEFAULT, PrismSdkAliases.resolveToolName("contacts.set_default"))
+        assertTrue(at.quickme.prism.assistant.isPrismRunProducer("calls.call"), "a guessed name is classified as its tool")
+
+        val available = listOf(Tools.CALL, Tools.CALL_HISTORY, Tools.FIND_CONTACTS, Tools.WEATHER, Tools.MATRIX_SEND)
+        val hint = PrismSdkAliases.unknown("calls.ring", available)
+        assertTrue("calls.ring" in hint && "phone.call" in hint && "calls.history" in hint, hint)
+        assertTrue("phone.call" in PrismSdkAliases.unknown("phone.cal", available).substringAfter("Did you mean").substringBefore(","))
+
+        var called: String? = null
+        fun tool(name: String) = object : at.quickme.prism.assistant.AssistantTool(name, name, required = listOf(at.quickme.prism.assistant.stringParam("to", "who"))) {
+            override suspend fun run(args: Args): at.quickme.prism.assistant.ToolOutput {
+                called = args.string("to")
+                return at.quickme.prism.assistant.ToolOutput("Calling ${args.string("to")}.")
+            }
+        }
+        val run = at.quickme.prism.assistant.buildPrismRunTool(listOf(tool(Tools.CALL), tool(Tools.CALL_HISTORY)))
+        fun args(calls: String) = Args(kotlinx.serialization.json.buildJsonObject { put("calls", kotlinx.serialization.json.JsonPrimitive(calls)) })
+        val out = run.run(args("""[{"call":"calls.call","args":{"to":"Mama"}}]"""))
+        assertEquals("Mama", called)
+        assertTrue("Calling Mama." in out.text, out.text)
+        val unknown = run.run(args("""[{"call":"phone.ring","args":{"to":"Mama"}}]"""))
+        assertTrue("Did you mean phone.call" in unknown.text, unknown.text)
+    }
+
+    @Test
+    fun aListOfOneIsThatOneValue() {
+        // calls.history once failed on "contact": ["c123…"].
+        val one = Args(kotlinx.serialization.json.Json.parseToJsonElement("""{"contact":["c123"],"limit":[1]}""") as JsonObject)
+        assertEquals("c123", one.string("contact"))
+        assertEquals(1, one.int("limit"))
+        val two = Args(kotlinx.serialization.json.Json.parseToJsonElement("""{"contact":["c1","c2"]}""") as JsonObject)
+        val e = assertFailsWith<ToolArgumentException> { two.string("contact") }
+        assertTrue("one call per value" in e.message.orEmpty(), e.message)
+        assertFailsWith<ToolArgumentException> { Args(kotlinx.serialization.json.Json.parseToJsonElement("""{"contact":{"id":"c1"}}""") as JsonObject).string("contact") }
+    }
 }
