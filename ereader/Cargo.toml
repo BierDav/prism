@@ -1,0 +1,23 @@
+[package]
+name = "prism-ereader"
+description = "Prism on the owner's e-reader: its Rocky replica, and the Prism API on loopback for the KOReader plugin (ereader/koreader/)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "prism-ereader"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+rocky-prism-ffi = { path = "../rocky-prism-ffi" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net", "time", "sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
