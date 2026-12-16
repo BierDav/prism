@@ -455,6 +455,14 @@ object Hotspot {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
         )
 
+    /** What the scan needs granted (AndroidManifest.xml); without background location, results only while Prism is in front. */
+    private val SCAN_PERMISSIONS = listOf(
+        Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_BACKGROUND_LOCATION,
+    )
+
+    /** The scan's missing permissions as last logged (null: none missing, or no scan wanted). */
+    private var lacking: String? = null // guarded by this
+
     private fun granted(c: Context, permission: String) = c.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
     private fun scanner(c: Context): BluetoothLeScanner? {
@@ -467,12 +475,20 @@ object Hotspot {
     private fun updateScan(c: Context) {
         if (!supported()) return
         val scanner = scanner(c)
-        val want = managed(c) && mode(c) == INSTANT && key(c) != null && scanner != null &&
+        val wanted = managed(c) && mode(c) == INSTANT && key(c) != null && scanner != null &&
             c.getSystemService(LocationManager::class.java)?.isLocationEnabled == true &&
-            known && (!on || instantOn) &&
-            granted(c, Manifest.permission.BLUETOOTH_SCAN) && granted(c, Manifest.permission.ACCESS_FINE_LOCATION)
-        // With Bluetooth off the system dropped the scan by itself.
-        if (scanner == null) {
+            known && (!on || instantOn)
+        val missing = SCAN_PERMISSIONS.filterNot { granted(c, it) }
+        val want = wanted && Manifest.permission.BLUETOOTH_SCAN !in missing && Manifest.permission.ACCESS_FINE_LOCATION !in missing
+        // Say once why the Mac's requests go unheard (Dpc.setUp grants them).
+        val lack = if (wanted && missing.isNotEmpty()) missing.joinToString(", ") { it.substringAfterLast('.') } else null
+        if (lack != lacking) {
+            lacking = lack
+            if (lack != null) Log.w(TAG, "the BLE scan for the Mac lacks $lack")
+        }
+        // With Bluetooth off the system dropped the scan by itself; without
+        // BLUETOOTH_SCAN none of Prism's runs, and Android refuses even stopScan.
+        if (scanner == null || !granted(c, Manifest.permission.BLUETOOTH_SCAN)) {
             if (scanning) changed()
             scanning = false
             return
