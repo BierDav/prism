@@ -72,6 +72,16 @@ primitives:
     adrs:
       - docs/decisions/0002-inbox-and-garden.md
 
+  - id: tizen-tv-app
+    group: clients
+    name: Samsung TV client
+    summary: Prism on a Samsung Tizen TV (a .NET 6 app supervising NetBird's static client in userspace; the TV a fleet peer, its sdb reachable from the dev hosts over NetBird through loopback).
+    code:
+      - tizen/
+    docs:
+      - docs/tizen-tv.md
+    adrs: []
+
   - id: macos-app
     group: clients
     name: macOS app
