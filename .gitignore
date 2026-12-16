@@ -11,3 +11,7 @@ worker/target/
 .kotlin/
 
 /vendor/enriched-markdown/target/
+
+# The Tizen TV app's .NET build (tizen/).
+/tizen/bin/
+/tizen/obj/

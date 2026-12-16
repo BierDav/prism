@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Prism on a Samsung Tizen TV (docs/tizen-tv.md). The TV runs .NET 6
+       (Tizen 9's dotnet-launcher); plain BCL, no Tizen.NET packages. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <AssemblyName>PrismTv</AssemblyName>
+    <RootNamespace>Prism.Tv</RootNamespace>
+    <LangVersion>10</LangVersion>
+    <Nullable>disable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+    <!-- The TV's dotnet-launcher loads PrismTv.dll; no native host. -->
+    <UseAppHost>false</UseAppHost>
+    <!-- Only Microsoft.NETCore.App's reference pack, not ASP.NET's too
+         (default.nix restores from that one package). -->
+    <DisableTransitiveFrameworkReferenceDownloads>true</DisableTransitiveFrameworkReferenceDownloads>
+    <!-- The TV runs .NET 6, out of Microsoft's support; Samsung ships it. -->
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+</Project>
