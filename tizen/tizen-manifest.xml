@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Prism on a Samsung Tizen TV (docs/tizen-tv.md). Partner privileges need
+     the owner's Samsung Partner distributor certificate. -->
+<manifest xmlns="http://tizen.org/ns/packages" api-version="8.0" package="at.quickme.prism" version="0.1.0">
+  <profile name="tv" />
+  <ui-application appid="at.quickme.prism" exec="PrismTv.dll" type="dotnet" multiple="false" taskmanage="true" nodisplay="false" api-version="8.0">
+    <label>Prism</label>
+    <icon>prism.png</icon>
+  </ui-application>
+  <!-- Keeps NetBird running: started at boot and restarted when it ends,
+       where the TV's firmware honours on-boot and auto-restart for a
+       sideloaded package (docs/tizen-tv.md). Same assembly as the UI. -->
+  <service-application appid="at.quickme.prism.netbird" exec="PrismTv.dll" type="dotnet" multiple="false" taskmanage="false" nodisplay="true" on-boot="true" auto-restart="true" api-version="8.0">
+    <label>Prism NetBird</label>
+    <icon>prism.png</icon>
+  </service-application>
+  <privileges>
+    <privilege>http://tizen.org/privilege/internet</privilege>
+    <privilege>http://tizen.org/privilege/network.get</privilege>
+  </privileges>
+</manifest>
