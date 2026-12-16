@@ -61,6 +61,17 @@ primitives:
       - vendor/enriched-markdown/README.md
     adrs: []
 
+  - id: ereader-app
+    group: clients
+    name: E-reader client
+    summary: Prism on a jailbroken Kindle (Rocky replica in a static armv7 daemon, the owner's inbox on loopback for a KOReader plugin; questions, alerts, agents, read-only approvals).
+    code:
+      - ereader/
+    docs:
+      - docs/ereader.md
+    adrs:
+      - docs/decisions/0002-inbox-and-garden.md
+
   - id: macos-app
     group: clients
     name: macOS app

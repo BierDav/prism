@@ -16,6 +16,7 @@ workers behind them and the `prism` CLI machines report with.
 | `docs/prism-api.md` | The contract between the workers and the apps |
 | `docs/placement.md` | Placement profiles moved to T3: what Prism still passes through, and the tables left for the schema 15 cleanup |
 | `docs/gmessages-bridge.md` | The contract between the phone and the Google Messages bridge (the owner's fork of mautrix-gmessages): the SIMs, SMS/MMS metadata and Messages' health on the relay, and what Prism does when the bridge loses the phone |
+| `ereader/` | **Prism for the e-reader** (a jailbroken Kindle): `prism-ereader`, the device's Rocky replica serving the owner's inbox on loopback, and the KOReader plugin that shows it (Tools → Prism); `packages.<system>.prism-ereader`, which fleet's `prism-eb-enroll` copies over SSH; `docs/ereader.md` |
 | `macos/` | **Prism for macOS**: a menu-bar popout with the server's alerts and agents, the hosts' performance and the subscriptions, the approval dialog, Touch ID and the Secure Enclave key; `install.sh` builds it |
 | `shared/` | The code both apps share: Kotlin Multiplatform, a Kotlin Toolchain module the Android app depends on, linked into the Mac app as `PrismShared.framework` (Kotlin/Native, built by Nix); `shared/README.md` |
 | `android/` | **Prism for Android**: the same, a StrongBox key behind a fingerprint; Kotlin and Jetpack Compose (Material 3 Expressive), built with the Kotlin Toolchain (`android/module.yaml`) |

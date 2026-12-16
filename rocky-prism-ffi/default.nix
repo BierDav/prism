@@ -29,6 +29,7 @@ let
       ../Cargo.toml
       ../Cargo.lock
       ../cli
+      ../ereader
       ../rocky-prism
       ../rocky-prism-ffi
       ../uniffi-bindgen
@@ -142,31 +143,36 @@ let
       url = "https://static.rust-lang.org/dist/${component}-${rustVersion}-${triple}.tar.xz";
       inherit hash;
     };
-  rustToolchain = pkgs.stdenv.mkDerivation {
-    pname = "rust-android-toolchain";
-    version = rustVersion;
-    srcs = [
-      (dist "rustc" rustDist.triple rustDist.rustc)
-      (dist "cargo" rustDist.triple rustDist.cargo)
-      (dist "rust-std" rustDist.triple rustDist.rust-std)
-    ]
-    ++ lib.mapAttrsToList (target: hash: dist "rust-std" target hash) androidStd;
-    sourceRoot = ".";
-    nativeBuildInputs = lib.optionals pkgs.stdenv.buildPlatform.isLinux [ pkgs.autoPatchelfHook ];
-    buildInputs = lib.optionals pkgs.stdenv.buildPlatform.isLinux [
-      pkgs.zlib
-      pkgs.stdenv.cc.cc.lib
-    ];
-    # Each archive is <name>/<component>/{bin,lib,...} plus an installer.
-    installPhase = ''
-      mkdir -p $out
-      for component in */*/; do
-        [ -f $component/manifest.in ] && cp -r $component/. $out/
-      done
-      rm -f $out/manifest.in
-    '';
-    dontStrip = true;
-  };
+  # The toolchain with the prebuilt standard library of each target in
+  # `stds` (target -> hash); ../ereader uses it for the Kindle's.
+  rustToolchainWith =
+    stds:
+    pkgs.stdenv.mkDerivation {
+      pname = "rust-cross-toolchain";
+      version = rustVersion;
+      srcs = [
+        (dist "rustc" rustDist.triple rustDist.rustc)
+        (dist "cargo" rustDist.triple rustDist.cargo)
+        (dist "rust-std" rustDist.triple rustDist.rust-std)
+      ]
+      ++ lib.mapAttrsToList (target: hash: dist "rust-std" target hash) stds;
+      sourceRoot = ".";
+      nativeBuildInputs = lib.optionals pkgs.stdenv.buildPlatform.isLinux [ pkgs.autoPatchelfHook ];
+      buildInputs = lib.optionals pkgs.stdenv.buildPlatform.isLinux [
+        pkgs.zlib
+        pkgs.stdenv.cc.cc.lib
+      ];
+      # Each archive is <name>/<component>/{bin,lib,...} plus an installer.
+      installPhase = ''
+        mkdir -p $out
+        for component in */*/; do
+          [ -f $component/manifest.in ] && cp -r $component/. $out/
+        done
+        rm -f $out/manifest.in
+      '';
+      dontStrip = true;
+    };
+  rustToolchain = rustToolchainWith androidStd;
 
   # The cdylib for one ABI: lib/<abi>/librocky_prism_ffi.so.
   androidAbi =
@@ -226,5 +232,6 @@ in
     bindings
     androidAbi
     android
+    rustToolchainWith
     ;
 }
