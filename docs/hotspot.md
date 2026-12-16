@@ -59,6 +59,12 @@ Save does); each start carries its own configuration
   scan Android keeps for itself, so it costs next to nothing. Location: the scan
   doesn't disavow location (`neverForLocation` filters some advertisements),
   and Android delivers such a scan's results only while location is on.
+  The scan needs `BLUETOOTH_SCAN` and fine location granted: Prism grants
+  them as the Device Owner, and what the Device Owner may not grant (the
+  sensor permissions when set up over adb, or all of them while its admin
+  isn't active: "Active admin for device owner not found") its shell grants
+  with `pm grant` once the shell server runs (`Dpc.kt`). Until then Prism logs "BLE scan off: Prism
+  lacks …" (tag `PrismHotspot`) and the Mac's requests go unheard.
 - **Android 16** or newer on the phone: a tethering request with its own
   configuration and the public tethering callback are new there. Before, the
   tile still switches modes and nothing else happens.
