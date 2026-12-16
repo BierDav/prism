@@ -63,8 +63,9 @@ Save does); each start carries its own configuration
   for results while Prism isn't in front. Prism grants them as the Device
   Owner; what the Device Owner can't grant (the sensor permissions when set
   up over adb, or everything while its admin isn't active: "Active admin for
-  device owner not found"), its shell grants with `pm grant` once the shell
-  server runs (`Dpc.kt`). Until then Prism logs "the BLE scan for the Mac
+  device owner not found", which the shell repairs with `dpm
+  set-active-admin`), its shell grants with `pm grant` once the shell server
+  runs (`Dpc.kt`). Until then Prism logs "the BLE scan for the Mac
   lacks …" (tag `PrismHotspot`), and the Mac's requests go unheard.
 - **Android 16** or newer on the phone: a tethering request with its own
   configuration and the public tethering callback are new there. Before, the
