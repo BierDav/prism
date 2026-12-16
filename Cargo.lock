@@ -1829,6 +1829,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism-ereader"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "rocky-prism-ffi",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "prism-uniffi-bindgen"
 version = "0.1.0"
 dependencies = [

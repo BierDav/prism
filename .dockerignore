@@ -3,6 +3,7 @@
 !Cargo.toml
 !Cargo.lock
 !cli
+!ereader
 !rocky-prism
 !rocky-prism-ffi
 !uniffi-bindgen

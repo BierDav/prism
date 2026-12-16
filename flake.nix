@@ -31,6 +31,7 @@
           ./Cargo.toml
           ./Cargo.lock
           ./cli
+          ./ereader
           ./rocky-prism
           ./rocky-prism-ffi
           ./uniffi-bindgen
@@ -155,6 +156,13 @@
           rocky-prism-ffi = (shared system).ffi.host;
           rocky-prism-bindings = (shared system).ffi.bindings;
           rocky-prism-ffi-android = (import ./rocky-prism-ffi { pkgs = androidPkgs system; }).android;
+        }
+        # Prism for a jailbroken Kindle (ereader/, docs/ereader.md): the
+        # daemon cross-built for armv7 musl and the KOReader plugin, which
+        # fleet's enrollment copies over SSH. Built where Rust's prebuilt
+        # toolchain runs (rocky-prism-ffi/default.nix).
+        // nixpkgs.lib.optionalAttrs (system != "aarch64-linux") {
+          prism-ereader = import ./ereader { pkgs = nixpkgs.legacyPackages.${system}; };
         }
         # PrismShared.framework (shared/), which macos/install.sh links into
         # Prism.app.
