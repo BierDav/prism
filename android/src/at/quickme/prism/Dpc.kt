@@ -117,7 +117,7 @@ object Dpc {
                         Shell.run(10_000, "pm", "grant", c.packageName, p)
                     } catch (e: IOException) {
                         Log.w(TAG, "shell grant $p: ${e.message}")
-                        return@execute // the server went away: again when it attaches
+                        break // the server went away: the rest again when it attaches
                     }
                     val ok = c.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
                     Log.i(TAG, if (ok) "shell granted $p" else "shell could not grant $p: $r")
