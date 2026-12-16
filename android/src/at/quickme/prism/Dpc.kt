@@ -130,16 +130,15 @@ object Dpc {
         shellGrants.execute {
             val repair = synchronized(shellPending) { adminPending.also { adminPending = false } }
             if (repair && !dpm(c).isAdminActive(admin(c))) {
-                val r = try {
-                    Shell.run(10_000, "dpm", "set-active-admin", admin(c).flattenToShortString())
+                try {
+                    val r = Shell.run(10_000, "dpm", "set-active-admin", admin(c).flattenToShortString())
+                    // Active again: Android calls DeviceAdmin.onEnabled, which runs setUp.
+                    val ok = dpm(c).isAdminActive(admin(c))
+                    Log.i(TAG, if (ok) "the shell made Prism's device admin active again" else "the shell could not make Prism's device admin active: $r")
                 } catch (e: IOException) {
                     Log.w(TAG, "shell set-active-admin: ${e.message}")
-                    synchronized(shellPending) { adminPending = true }
-                    return@execute // the server went away: again when it attaches
+                    synchronized(shellPending) { adminPending = true } // again when the shell attaches
                 }
-                // Active again: Android calls DeviceAdmin.onEnabled, which runs setUp.
-                val ok = dpm(c).isAdminActive(admin(c))
-                Log.i(TAG, if (ok) "the shell made Prism's device admin active again" else "the shell could not make Prism's device admin active: $r")
             }
             val todo = synchronized(shellPending) { shellPending.toList() }
             var any = false
