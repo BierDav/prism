@@ -164,6 +164,12 @@
         // nixpkgs.lib.optionalAttrs (system != "aarch64-linux") {
           prism-ereader = import ./ereader { pkgs = nixpkgs.legacyPackages.${system}; };
         }
+        # Prism for the owner's Samsung Tizen TV (tizen/, docs/tizen-tv.md):
+        # the unsigned package, which tizen/enroll.py signs with the owner's
+        # Samsung certificates and installs over sdb.
+        // {
+          prism-tizen = import ./tizen { pkgs = nixpkgs.legacyPackages.${system}; };
+        }
         # PrismShared.framework (shared/), which macos/install.sh links into
         # Prism.app.
         // nixpkgs.lib.optionalAttrs (system == "aarch64-darwin") {
