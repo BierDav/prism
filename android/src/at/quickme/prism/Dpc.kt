@@ -3,7 +3,8 @@
 //   adb shell dpm set-device-owner at.quickme.prism/.DeviceAdmin
 //
 // (fleet's prism-phone-enroll does it). Prism uses the role only for itself:
-// it grants its own runtime permissions, installs its own updates without
+// it grants its own runtime permissions (what the Device Owner may not grant,
+// Prism's shell grants with `pm grant`), installs its own updates without
 // asking (Updater.kt), and makes its NetBird VPN the always-on VPN once,
 // without lockdown (no consent dialog; Android restarts it; other traffic
 // still flows while it is down; the owner can change it in Settings > VPN).
@@ -26,6 +27,9 @@ import android.content.pm.PackageManager
 import android.content.pm.PermissionInfo
 import android.provider.Settings
 import android.util.Log
+import at.quickme.prism.shell.Shell
+import java.io.IOException
+import java.util.concurrent.Executors
 
 object Dpc {
     private const val TAG = "PrismDpc"
@@ -42,6 +46,10 @@ object Dpc {
      * Grants Prism's own runtime permissions. Safe
      * to call at any time; does nothing unless Prism is the Device Owner. A new
      * version that asks for a new permission gets it at its first start.
+     * What is still missing after that (one set up over adb may not grant
+     * the sensor permissions; one whose admin went inactive grants nothing,
+     * and the phone's hotspot then never heard the Mac without BLUETOOTH_SCAN),
+     * Prism's shell grants once it runs (grantByShell).
      */
     @JvmStatic
     fun setUp(c: Context, packageReplaced: Boolean = false) {
@@ -50,6 +58,7 @@ object Dpc {
         setUpAssistant(c, packageReplaced)
         val pm = c.packageManager
         val pkg = c.packageName
+        val missing = ArrayList<String>()
         try {
             val requested = pm.getPackageInfo(pkg, PackageManager.GET_PERMISSIONS).requestedPermissions ?: return
             for (permission in requested) {
@@ -60,13 +69,65 @@ object Dpc {
                 }
                 if (p.protection != PermissionInfo.PROTECTION_DANGEROUS) continue
                 if (c.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) continue
-                val ok = dpm(c).setPermissionGrantState(admin(c), pkg, permission, DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED)
+                // Per permission: a Device Owner whose admin isn't active ("Active admin for
+                // device owner not found") throws here, and the shell grants them all instead.
+                val ok = try {
+                    dpm(c).setPermissionGrantState(admin(c), pkg, permission, DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED)
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "could not grant $permission: $e")
+                    false
+                }
                 Log.i(TAG, (if (ok) "granted " else "could not grant ") + permission)
+                // In the manifest's order: background location after the foreground one.
+                if (c.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) missing.add(permission)
             }
         } catch (e: PackageManager.NameNotFoundException) {
             Log.w(TAG, "granting permissions", e)
         } catch (e: RuntimeException) {
             Log.w(TAG, "granting permissions", e)
+        }
+        if (missing.isNotEmpty()) grantByShell(c.applicationContext, missing)
+    }
+
+    /** What the Device Owner couldn't grant, for the shell (guarded by itself). */
+    private val shellPending = LinkedHashSet<String>()
+    private var shellListening = false // guarded by shellPending
+    private val shellGrants = Executors.newSingleThreadExecutor { r -> Thread(r, "dpc-grants") }
+
+    /** Has Prism's shell (uid 2000) grant [permissions] now, or once the shell server attaches. */
+    private fun grantByShell(c: Context, permissions: List<String>) {
+        synchronized(shellPending) {
+            shellPending.addAll(permissions)
+            if (!shellListening) {
+                shellListening = true
+                Shell.listen { grantPending(c) }
+            }
+        }
+        grantPending(c)
+    }
+
+    private fun grantPending(c: Context) {
+        if (!Shell.available()) return
+        shellGrants.execute {
+            val todo = synchronized(shellPending) { shellPending.toList() }
+            var any = false
+            for (p in todo) {
+                if (c.checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
+                    val r = try {
+                        Shell.run(10_000, "pm", "grant", c.packageName, p)
+                    } catch (e: IOException) {
+                        Log.w(TAG, "shell grant $p: ${e.message}")
+                        break // the server went away: the rest again when it attaches
+                    }
+                    val ok = c.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+                    Log.i(TAG, if (ok) "shell granted $p" else "shell could not grant $p: $r")
+                    any = any || ok
+                }
+                // Granted, or refused for good (a hard-restricted one): not again in this process.
+                synchronized(shellPending) { shellPending.remove(p) }
+            }
+            // The hotspot's Bluetooth LE scan waits for BLUETOOTH_SCAN and location.
+            if (any) Hotspot.apply(c)
         }
     }
 
