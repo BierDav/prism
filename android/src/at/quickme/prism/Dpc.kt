@@ -54,6 +54,11 @@ object Dpc {
     @JvmStatic
     fun setUp(c: Context, packageReplaced: Boolean = false) {
         if (!owner(c)) return
+        // The owner record without its active admin ("Active admin for device owner not
+        // found", the phone after Prism's reinstall): every DevicePolicyManager call
+        // throws. The shell makes the admin active again (repairAdmin), and
+        // DeviceAdmin.onEnabled runs this once more; meanwhile the shell grants.
+        if (!dpm(c).isAdminActive(admin(c))) repairAdmin(c.applicationContext)
         alwaysOnVpn(c)
         setUpAssistant(c, packageReplaced)
         val pm = c.packageManager
@@ -91,6 +96,7 @@ object Dpc {
 
     /** What the Device Owner couldn't grant, for the shell (guarded by itself). */
     private val shellPending = LinkedHashSet<String>()
+    private var adminPending = false // guarded by shellPending
     private var shellListening = false // guarded by shellPending
     private val shellGrants = Executors.newSingleThreadExecutor { r -> Thread(r, "dpc-grants") }
 
@@ -98,17 +104,42 @@ object Dpc {
     private fun grantByShell(c: Context, permissions: List<String>) {
         synchronized(shellPending) {
             shellPending.addAll(permissions)
-            if (!shellListening) {
-                shellListening = true
-                Shell.listen { grantPending(c) }
-            }
+            listenShell(c)
         }
-        grantPending(c)
+        byShell(c)
     }
 
-    private fun grantPending(c: Context) {
+    /** Has Prism's shell make its device admin active again (`dpm set-active-admin`), now or once it attaches. */
+    private fun repairAdmin(c: Context) {
+        synchronized(shellPending) {
+            adminPending = true
+            listenShell(c)
+        }
+        byShell(c)
+    }
+
+    /** Guarded by shellPending. */
+    private fun listenShell(c: Context) {
+        if (shellListening) return
+        shellListening = true
+        Shell.listen { byShell(c) }
+    }
+
+    private fun byShell(c: Context) {
         if (!Shell.available()) return
         shellGrants.execute {
+            val repair = synchronized(shellPending) { adminPending.also { adminPending = false } }
+            if (repair && !dpm(c).isAdminActive(admin(c))) {
+                try {
+                    val r = Shell.run(10_000, "dpm", "set-active-admin", admin(c).flattenToShortString())
+                    // Active again: Android calls DeviceAdmin.onEnabled, which runs setUp.
+                    val ok = dpm(c).isAdminActive(admin(c))
+                    Log.i(TAG, if (ok) "the shell made Prism's device admin active again" else "the shell could not make Prism's device admin active: $r")
+                } catch (e: IOException) {
+                    Log.w(TAG, "shell set-active-admin: ${e.message}")
+                    synchronized(shellPending) { adminPending = true } // again when the shell attaches
+                }
+            }
             val todo = synchronized(shellPending) { shellPending.toList() }
             var any = false
             for (p in todo) {
