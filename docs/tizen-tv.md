@@ -127,10 +127,14 @@ by hand, or no policy applies.
 
 ## Limits
 
-- **After the TV starts.** The service asks to start at boot
-  (`on-boot`); whether this firmware honours that for a sideloaded package
-  is not confirmed yet. Until it is: after the TV was off the power, open
-  Prism once.
+- **After the TV starts.** NetBird comes back by itself: after a full
+  restart (off the power) the TV started the service (`on-boot`) about a
+  minute after boot, and the peer was on NetBird again within seconds of
+  the first launch.
+- **The restart can reset the host IP.** After that restart sdbd refused
+  every connection, over NetBird and the LAN, until the Developer Mode host
+  IP was set to 127.0.0.1 again. If `sdb connect` fails while
+  `nc 100.123.228.233 7415` answers, check the host IP on the TV first.
 - **Standby.** NetBird runs as long as the TV keeps its processes; a TV in
   deep standby is off the fleet, as it is off the LAN.
 - **No updates of its own** yet: an update is `enroll.py` from a dev host.
