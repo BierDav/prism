@@ -177,6 +177,7 @@ private fun HostCard(host: HostMetrics, now: Long, shape: Shape) {
     val name = host.name
     var expanded by rememberSaveable(name) { mutableStateOf(false) }
     val online = host.online
+    val delayed = online && host.metricsDelayed
     Surface(
         onClick = { expanded = !expanded },
         modifier = Modifier.fillMaxWidth().animateContentSize(),
@@ -186,8 +187,10 @@ private fun HostCard(host: HostMetrics, now: Long, shape: Shape) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 HostBadge(name)
-                StatusDot(if (online) Health.Good else Health.Off, size = 8.dp)
-                val about = if (online) {
+                StatusDot(if (delayed) Health.Busy else if (online) Health.Good else Health.Off, size = 8.dp)
+                val about = if (delayed) {
+                    "metrics from " + ago(host.lastSeen, now)
+                } else if (online) {
                     listOfNotNull(
                         host.os.takeIf { it.isNotEmpty() },
                         host.bootTime.takeIf { it > 0 }?.let { "up " + HostFormat.duration(now - it) },
@@ -198,7 +201,7 @@ private fun HostCard(host: HostMetrics, now: Long, shape: Shape) {
                 Text(about, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             }
-            if (online) {
+            if (online && !delayed) {
                 Meter(
                     "CPU", host.cpu,
                     listOfNotNull(

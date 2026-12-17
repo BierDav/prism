@@ -530,6 +530,8 @@ async fn v1_health(State(state): State<AppState>) -> Response {
 
 /// `GET /v1/machines/metrics`: live host metrics pulled directly from
 /// ClickHouse (cached briefly across clients) instead of replicated in Rocky.
+/// A registered host this process's probes find live counts as online even
+/// while its samples lag ([`crate::metrics::with_liveness`]).
 async fn get_machine_metrics(State(state): State<AppState>) -> Response {
     let Some(source) = state.metrics.as_ref() else {
         return (
@@ -542,7 +544,11 @@ async fn get_machine_metrics(State(state): State<AppState>) -> Response {
             .into_response();
     };
     match source.current().await {
-        Ok(view) => (StatusCode::OK, Json((*view).clone())).into_response(),
+        Ok(view) => {
+            let mut view = (*view).clone();
+            crate::metrics::with_liveness(&mut view, &live_hosts(&state).await);
+            (StatusCode::OK, Json(view)).into_response()
+        }
         Err(err) => {
             eprintln!("prism-worker: reading host metrics from ClickHouse failed: {err}");
             (
@@ -555,6 +561,23 @@ async fn get_machine_metrics(State(state): State<AppState>) -> Response {
                 .into_response()
         }
     }
+}
+
+/// The registered hosts this process's own `/health` probes find live right
+/// now ([`crate::host::watch_hosts`], in memory only), by the fleet host name
+/// their metrics carry as `instance`. Empty while nothing has been probed yet
+/// or the replica can't be read.
+async fn live_hosts(state: &AppState) -> std::collections::BTreeSet<String> {
+    let now = (state.now_fn)();
+    state
+        .client
+        .hosts()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|h| state.client.host_state(&h.machine, now) == rocky_prism::HostState::Live)
+        .map(|h| h.machine)
+        .collect()
 }
 
 /// Alertmanager's webhook. Any worker accepts it and writes the alert rows;
@@ -1458,5 +1481,97 @@ mod tests {
         assert_eq!(body["time"], 1000);
         assert_eq!(body["hosts"][0]["name"], "david-mb");
         assert_eq!(body["hosts"][0]["cores"], 12);
+    }
+
+    #[tokio::test]
+    async fn machine_metrics_count_a_live_host_with_lagging_samples_as_online() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = Arc::new(
+            PrismClient::open_or_create(dir.path().display().to_string(), None)
+                .await
+                .expect("open_or_create"),
+        );
+        let now = 10_000;
+        for machine in ["david-tp", "david-mb"] {
+            let entry = rocky_prism::HostEntry {
+                machine: machine.into(),
+                contact: format!("rocky://peer/{machine}"),
+                registered_at: now,
+                ..Default::default()
+            };
+            client
+                .set_setting(
+                    &format!("{}{machine}", rocky_prism::HOST_SETTING_PREFIX),
+                    &serde_json::to_string(&entry).expect("json"),
+                    now,
+                )
+                .await
+                .expect("register host");
+        }
+        // david-tp answers its probes but its newest sample is an hour old (a
+        // vmagent backlog); david-mb's samples are fresh but its probe failed.
+        client.note_host_probe("david-tp", rocky_prism::Probe::Answered, now);
+        client.note_host_probe("david-mb", rocky_prism::Probe::Failed, now);
+
+        let prom = Router::new()
+            .route(
+                "/api/v1/query",
+                get(
+                    |axum::extract::Query(q): axum::extract::Query<
+                        std::collections::BTreeMap<String, String>,
+                    >| async move {
+                        let expr = q.get("query").map(String::as_str).unwrap_or("");
+                        let result = if expr.contains("node_time_seconds") {
+                            json!([
+                                {"metric": {"instance": "david-tp"}, "value": [10000, "6400"]},
+                                {"metric": {"instance": "david-mb"}, "value": [10000, "9990"]},
+                                {"metric": {"instance": "gone"}, "value": [10000, "6400"]}
+                            ])
+                        } else {
+                            json!([])
+                        };
+                        Json(json!({"status": "success", "data": {"result": result}}))
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/query_range",
+                get(|| async { Json(json!({"status": "success", "data": {"result": []}})) }),
+            );
+        let mut cfg = Config::parse("{}").expect("cfg");
+        cfg.metrics_url = crate::testutil::serve(prom).await;
+        let mut state = AppState::new(Arc::clone(&client), None);
+        state.now_fn = Arc::new(move || now);
+        let app = router(state.with_config(Arc::new(cfg)));
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/machines/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let state: std::collections::BTreeMap<String, (bool, bool)> = body["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                (
+                    h["name"].as_str().unwrap().to_string(),
+                    (
+                        h["online"].as_bool().unwrap(),
+                        h["metricsDelayed"].as_bool().unwrap(),
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(state["david-tp"], (true, true));
+        assert_eq!(state["david-mb"], (true, false));
+        assert_eq!(state["gone"], (false, false));
     }
 }
