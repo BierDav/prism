@@ -4,7 +4,7 @@ first time, hands the app its peer name and a one-off NetBird setup key
 
 usage: python3 -I tizen/enroll.py --tpk result/Prism.tpk --profile PROFILE
            --target IP:26101 [--tizen PATH] [--sdb PATH]
-           [--hostname NAME --setup-key-file FILE]
+           [--hostname NAME [--setup-key-file FILE]]
 
 --profile is the Tizen CLI's security profile with the owner's Samsung
 author and Partner distributor certificates (the distributor is bound to the
@@ -17,6 +17,8 @@ With --hostname and --setup-key-file the setup key goes to the TV through
 `sdb push` into the one directory sdb may write
 (/home/owner/share/tmp/sdk_tools/prism-tv.json); the app reads it within
 30 s, joins and deletes it. The key is never on a command line here.
+--hostname alone renames the peer in the app's config; rename it in NetBird
+as well (dashboard or API), where the name is kept.
 """
 
 import argparse
@@ -49,11 +51,11 @@ def main():
     parser.add_argument("--target", required=True, help="the TV's sdb serial, IP:26101")
     parser.add_argument("--tizen", default="tizen", help="the Tizen CLI")
     parser.add_argument("--sdb", default="sdb", help="sdb")
-    parser.add_argument("--hostname", help="the TV's NetBird peer name (first install)")
+    parser.add_argument("--hostname", help="the TV's NetBird peer name (first install, or a rename)")
     parser.add_argument("--setup-key-file", help="a file holding a one-off NetBird setup key (first install)")
     args = parser.parse_args()
-    if bool(args.hostname) != bool(args.setup_key_file):
-        parser.error("--hostname and --setup-key-file go together")
+    if args.setup_key_file and not args.hostname:
+        parser.error("--setup-key-file needs --hostname")
 
     run(args.sdb, "connect", args.target)
     with tempfile.TemporaryDirectory() as tmp:
@@ -63,16 +65,18 @@ def main():
         run(args.tizen, "package", "-t", "tpk", "-s", args.profile, "--", tpk)
         run(args.tizen, "install", "-n", "Prism.tpk", "-s", args.target, "--", tmp)
 
-        if args.setup_key_file:
-            with open(args.setup_key_file) as f:
-                key = f.read().strip()
-            if not key:
-                sys.exit("enroll: the setup key file is empty")
+        if args.hostname:
+            fields = {"hostname": args.hostname}
+            if args.setup_key_file:
+                with open(args.setup_key_file) as f:
+                    fields["setupKey"] = f.read().strip()
+                if not fields["setupKey"]:
+                    sys.exit("enroll: the setup key file is empty")
             enrollment = os.path.join(tmp, "prism-tv.json")
             fd = os.open(enrollment, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w") as f:
-                json.dump({"hostname": args.hostname, "setupKey": key}, f)
-            del key
+                json.dump(fields, f)
+            del fields
             run(args.sdb, "-s", args.target, "push", enrollment, ENROLLMENT)
             os.remove(enrollment)
 

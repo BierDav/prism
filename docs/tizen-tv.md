@@ -1,8 +1,8 @@
 # Prism on the Samsung TV
 
-The owner's Samsung TV in Kematen (GQ50Q64DAUXZG, Tizen 9.0, 32-bit ARM) is
+Natalie's Samsung TV in Nussbach (GQ50Q64DAUXZG, Tizen 9.0, 32-bit ARM) is
 a Prism device for two things: it is a NetBird peer of the fleet
-(`tv-kematen`), and it offers its sdb (Tizen's adb) to the fleet over
+(`natalie-tv`, fleet `hosts/natalie-tv`), and it offers its sdb (Tizen's adb) to the fleet over
 NetBird, so any dev host can `sdb connect` to it wherever it is. Like the
 Android TV in Linz (fleet `hosts/flaty-linz`), it holds no replica.
 
@@ -47,7 +47,8 @@ reaches NetBird on the TV, which hands it to `127.0.0.1:26101`, where sdbd
 takes it as coming from its host. No relay of Prism's own.
 
 ```sh
-sdb connect 100.123.228.233:26101    # tv-kematen; sdb wants an IPv4 address, not the name
+sdb connect natalie-tv               # the fleet's sdb (its adb hosts) knows the name
+sdb connect 100.123.228.233:26101    # any sdb: it wants an IPv4 address, not a DNS name
 sdb devices                          # 100.123.228.233:26101  device  GQ50Q64DAUXZG
 ```
 
@@ -116,14 +117,17 @@ python3 -I tizen/enroll.py --tpk result/Prism.tpk --profile quay-partner \
   --tizen ~/.config/quay-tizen-cert/bin/tizen \
   --sdb ~/.config/quay-tizen-cert/tizen-sdk/tools/sdb \
   --target 100.123.228.233:26101 \
-  --hostname tv-kematen --setup-key-file <file with the key>   # first install only
+  --hostname natalie-tv --setup-key-file <file with the key>   # first install only
 ```
 
-An update is the same without `--hostname` and `--setup-key-file`. The first
+An update is the same without `--hostname` and `--setup-key-file`;
+`--hostname` alone renames the peer in the app's config (rename it in
+NetBird too, where the name is kept). The first
 install goes to the TV's LAN address while the Developer Mode host IP is
 still the installing machine; set it to 127.0.0.1 once the TV is on
-NetBird. If the setup key had no auto-group, put the peer into the group TV
-by hand, or no policy applies.
+NetBird. The fleet's netbird-groups (on david-server) puts the peer into the
+groups `hosts/natalie-tv` names, TV and homeNussbach; the policies open sdb
+and the status port to the Developers through TV.
 
 ## Limits
 
