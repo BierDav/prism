@@ -764,7 +764,7 @@ final class PrismStore: ObservableObject {
                   battery: HostMetrics.Battery? = nil) -> HostMetrics {
             let fs = disks.map { HostMetrics.Filesystem(mount: $0.0, used: bytes($0.1), total: bytes($0.2)) }
             return HostMetrics(
-                name: name, online: true, lastSeen: now - 20, os: os, arch: "", bootTime: now - Int64(hours * 3600),
+                name: name, online: true, metricsDelayed: false, lastSeen: now - 20, os: os, arch: "", bootTime: now - Int64(hours * 3600),
                 cpu: KotlinDouble(value: cpu), cores: cores, load: load.map { KotlinDouble(value: $0) },
                 memory: HostMetrics.Usage(used: bytes(memory.0), total: bytes(memory.1)), swap: nil, disk: fs.first,
                 filesystems: fs, network: HostMetrics.Network(receive: rx, transmit: tx), battery: battery,
@@ -780,7 +780,7 @@ final class PrismStore: ObservableObject {
             host("david-server", "Linux 7.3.4", 0.93, 12, [9.88, 10.4, 9.7], (5.2, 11.7),
                  [("/", 254, 393), ("/mnt/backup", 110, 125)], 11e6, 82e3, up: 20),
             HostMetrics(
-                name: "david-tp", online: false, lastSeen: now - 5 * 3600, os: "", arch: "", bootTime: 0, cpu: nil, cores: 0,
+                name: "david-tp", online: false, metricsDelayed: false, lastSeen: now - 5 * 3600, os: "", arch: "", bootTime: 0, cpu: nil, cores: 0,
                 load: [], memory: nil, swap: nil, disk: nil, filesystems: [], network: nil, battery: nil, history: nil),
         ]
         store.metricsTime = Date(epoch: now)
