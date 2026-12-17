@@ -249,6 +249,12 @@ object Sample {
                     battery = 0.59 to true, swap = 0.7 * gb to 2 * gb),
                 host("david-server", "Linux 7.3.4", "x86_64", 0.93, 12, listOf(9.88, 10.4, 9.7), 5.2 * gb to 11.7 * gb,
                     listOf(fs("/", 254 * gb, 393 * gb), fs("/mnt/backup", 110 * gb, 125 * gb)), 11e6, 82e3, 20 * 3600L),
+                // Up by Prism's probes while its metrics backlog drains.
+                HostMetrics(
+                    "david-mm-linz", online = true, metricsDelayed = true, lastSeen = now() - 47 * 60,
+                    os = "Darwin 27.2.0", arch = "arm64", bootTime = now() - 3 * 86400,
+                    history = HostMetrics.History(now() / STEP * STEP - 7200, STEP, List(61) { null }, List(61) { null }),
+                ),
                 HostMetrics(
                     "david-tp", online = false, lastSeen = now() - 5 * 3600, bootTime = now() - 2 * 86400,
                     history = HostMetrics.History(now() / STEP * STEP - 7200, STEP, List(61) { null }, List(61) { null }),

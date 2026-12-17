@@ -241,8 +241,11 @@ data class HostMetricsList(
 @Serializable
 data class HostMetrics(
     val name: String,
-    /** It reported within the last 3 minutes. */
+    /** It reported within the last 3 minutes, or Prism's probes find it live. */
     val online: Boolean = false,
+    /** Online by Prism's probes, but its newest sample is older than 3 minutes
+     *  (a metrics backlog): its current values are null or empty. */
+    val metricsDelayed: Boolean = false,
     val lastSeen: Long = 0,
     /** uname's system and release, e.g. "Linux 7.3.4". */
     val os: String = "",

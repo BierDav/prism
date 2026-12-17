@@ -599,6 +599,7 @@ from node-exporter through the cluster's metrics store (ClickHouse's
     {
       "name": "david-mb",
       "online": true,
+      "metricsDelayed": false,
       "lastSeen": 1763469990,
       "os": "Darwin 27.2.0",
       "arch": "arm64",
@@ -622,7 +623,8 @@ from node-exporter through the cluster's metrics store (ClickHouse's
 | --- | --- |
 | `time` | When the server read the metrics. |
 | `hosts` | Sorted by name. |
-| `online` | The host reported within the last 3 minutes. An offline host keeps `name`, `lastSeen`, `bootTime` and `history`; its current values are `null` or empty. |
+| `online` | The host reported within the last 3 minutes, or the answering worker's own `/health` probes find it live (a registered `prism host`). An offline host keeps `name`, `lastSeen`, `bootTime` and `history`; its current values are `null` or empty. |
+| `metricsDelayed` | `online` by the probes only: its newest sample is older than 3 minutes (a metrics backlog, slow ingest). Its current values are `null` or empty, as for an offline host. |
 | `lastSeen` | The host's own clock at its last report. |
 | `os`, `arch` | uname's system and release (`Linux 7.3.4`), and the machine (`x86_64`, `arm64`). |
 | `bootTime` | When it booted; uptime is `time - bootTime`. |
