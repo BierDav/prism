@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::t3::Secrets;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -61,7 +61,13 @@ pub struct HostHistory {
 #[serde(rename_all = "camelCase")]
 pub struct HostMetrics {
     pub name: String,
+    /// Up: its newest sample is at most [`METRICS_ONLINE_WINDOW_SECS`] old,
+    /// or Prism's own `/health` probes find it live ([`with_liveness`]).
     pub online: bool,
+    /// Up by its probes, but its newest sample is older than the window (a
+    /// vmagent backlog, slow ingest): the current values are left empty.
+    #[serde(default)]
+    pub metrics_delayed: bool,
     pub last_seen: i64,
     pub os: String,
     pub arch: String,
@@ -639,6 +645,19 @@ async fn fetch_host_metrics_with_client(
     })
 }
 
+/// Marks hosts that Prism's own `/health` probes find live as online
+/// although their newest sample is older than [`METRICS_ONLINE_WINDOW_SECS`]
+/// (a vmagent backlog, slow ingest): either signal proves the machine is up.
+/// Their current values stay empty, since they would be stale.
+pub fn with_liveness(view: &mut HostMetricsView, live: &BTreeSet<String>) {
+    for h in &mut view.hosts {
+        if !h.online && live.contains(&h.name) {
+            h.online = true;
+            h.metrics_delayed = true;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,6 +711,43 @@ mod tests {
         assert_eq!(view.hosts[0].cores, 16);
         assert_eq!(view.hosts[0].cpu, Some(0.25));
         assert_eq!(view.hosts[0].os, "Darwin 25.0");
+    }
+
+    #[test]
+    fn live_hosts_with_stale_metrics_count_as_online_and_delayed() {
+        let host = |name: &str, online: bool| HostMetrics {
+            name: name.into(),
+            online,
+            cpu: online.then_some(0.5),
+            ..Default::default()
+        };
+        let mut view = HostMetricsView {
+            time: 1000,
+            hosts: vec![
+                host("fresh", true),
+                host("fresh-and-live", true),
+                host("backlogged", false),
+                host("gone", false),
+            ],
+        };
+        let live: BTreeSet<String> = ["fresh-and-live", "backlogged", "not-in-metrics"]
+            .map(String::from)
+            .into();
+        with_liveness(&mut view, &live);
+        let state: Vec<_> = view
+            .hosts
+            .iter()
+            .map(|h| (h.name.as_str(), h.online, h.metrics_delayed, h.cpu))
+            .collect();
+        assert_eq!(
+            state,
+            [
+                ("fresh", true, false, Some(0.5)),
+                ("fresh-and-live", true, false, Some(0.5)),
+                ("backlogged", true, true, None),
+                ("gone", false, false, None),
+            ]
+        );
     }
 
     fn mount(device: &str, fstype: &str, size: i64, avail: i64, readonly: bool) -> Mount {
