@@ -107,11 +107,15 @@ static class Program
             {
                 var root = doc.RootElement;
                 config.Hostname = root.GetProperty("hostname").GetString();
-                setupKeyFile = Path.Combine(paths.Data, "setup-key");
-                // Private before the key is in it.
-                File.WriteAllText(setupKeyFile, "");
-                Native.Chmod(setupKeyFile, 0b110_000_000);
-                File.WriteAllText(setupKeyFile, root.GetProperty("setupKey").GetString());
+                // Without a key it only renames the peer, at its next `up`.
+                if (root.TryGetProperty("setupKey", out var key))
+                {
+                    setupKeyFile = Path.Combine(paths.Data, "setup-key");
+                    // Private before the key is in it.
+                    File.WriteAllText(setupKeyFile, "");
+                    Native.Chmod(setupKeyFile, 0b110_000_000);
+                    File.WriteAllText(setupKeyFile, key.GetString());
+                }
             }
             File.WriteAllText(configFile, JsonSerializer.Serialize(config));
             try
