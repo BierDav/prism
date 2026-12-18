@@ -354,8 +354,12 @@ and `since` when the holder or its Rocky node changes (bypassing the 60 s
 anti-oscillation cooldown on a genuine leadership acquisition). Probes and
 steady leadership write no heartbeat.
 
-The leader claims a request by setting `claimed_by` and `claimed_at`, and
-acts only when the claim is its own. A request a former leader claimed but
+The leader runs the owner's requests (new agents first, then follow-ups,
+fixes and answers) at the start of every two-second tick, before the rest of
+the tick's work, and at once when one of the request tables changes in its
+replica (Rocky's observe; `crate::leader::Wake`), so a device's request
+waits for no tick. It claims a request by setting `claimed_by` and
+`claimed_at`, and acts only when the claim is its own. A request a former leader claimed but
 never finished is claimed again after 5 minutes. Side effects are
 idempotent per request id: a fix launch carries
 `clientRequestId = prism:sha256(prism:<investigate|instruct>:<device>:sha256(request id))`,
@@ -1649,7 +1653,10 @@ A request addressed to a registered host is written already claimed as
   case, with or without `@`), unless its project is `auto`: picking the
   machine or project takes the workers' text generation, so that request
   stays the leader's and the leader hands it off once chosen, rewriting
-  target, project and claim (`host:<machine>`) in one write;
+  target, project and claim (`host:<machine>`) in one write. A target
+  `auto` with a project on one machine (`host:<machine>/<id>`) is that
+  machine, as the leader would choose it: the phone picks a new thread's
+  project itself (below), so its request goes straight to the host;
 - a follow-up or stop for an agent whose T3 is a live registered host;
 - an approval answer for an approval whose machine's host is live to the
   writer and says `approvals` in `/health`;
@@ -1669,9 +1676,16 @@ most 30 seconds): the leader before it may have handed one to a host in a
 write that hasn't reached its replica, and it routes the request to the same
 live host rather than run it itself.
 
-Every two seconds the host runs the requests it holds, oldest first:
-approval and question answers, alert fixes, new agents, then follow-ups and
-stops. It acknowledges each as it picks it up (`claimed_at` moves past
+Every two seconds, and at once when one of the request tables changes in
+its replica (Rocky's observe on `agent_requests`, `agent_messages`,
+`alert_actions`, `approval_answers` and `question_answers`: a device's
+pre-claimed write or the leader's handoff syncing in), the host runs the
+requests it holds, oldest first: approval and question answers, alert
+fixes, new agents, then follow-ups and stops. It keeps the T3 MCP session of
+its request runs while the published config stays the same, and a launch
+skips its `orchestrator_capabilities` check when that T3 answered a call in
+the last 30 seconds, so a launch is one `t3_thread_launch` call. It
+acknowledges each as it picks it up (`claimed_at` moves past
 `requested_at`), then runs it with the leader's code and the published
 config, with only its own T3 reachable, through its local sessions. One it
 acknowledged and never finished (it crashed, or the run failed) it runs

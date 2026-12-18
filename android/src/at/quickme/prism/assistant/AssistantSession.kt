@@ -47,6 +47,12 @@ import at.quickme.prism.assistant.core.t3ProfileModel
 import at.quickme.prism.assistant.core.UiAction
 import at.quickme.prism.assistant.core.UiActions
 import kotlinx.serialization.json.JsonObject
+import at.quickme.prism.assistant.core.ProjectPick
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -88,6 +94,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 
 class AssistantSession(
@@ -398,10 +405,11 @@ class AssistantSession(
         storing?.cancel()
         if (!ConversationStore.saveBeforeLaunch(app, snapshot()) || conversationId != mine) return null
         val model = t3ProfileModel(card.profile)
+        val project = pickedProject(mine, entryId, card)
         var wait = 1500L
         while (conversationId == mine) {
             val agent: Agent = PrismApi.call(app) {
-                startAgent("do", AUTO, card.request, card.requestId, model, card.project)
+                startAgent("do", AUTO, card.request, card.requestId, model, project)
             }
             if (conversationId != mine) return null
             if (agent.id.isNotBlank()) {
@@ -415,6 +423,62 @@ class AssistantSession(
             wait = (wait * 2).coerceAtMost(5000L)
         }
         return null
+    }
+
+    /**
+     * [card]'s project: an `auto` one picked here first (ProjectPick), kept
+     * on the card so a retry sends the same. Within [PICK_MS], else `auto`
+     * goes as it is and the leader picks.
+     */
+    private suspend fun pickedProject(mine: String, entryId: String, card: HandoffCard): String {
+        if (card.project != AUTO) return card.project
+        val started = android.os.SystemClock.elapsedRealtime()
+        val picked = withTimeoutOrNull(PICK_MS) { pickProject(card.request) }
+        Log.i(TAG, "project pick: ${if (picked == null) "left to the leader" else "picked"} in ${android.os.SystemClock.elapsedRealtime() - started} ms")
+        if (picked == null) return AUTO
+        if (conversationId == mine) {
+            (transcript.card(entryId) as? HandoffCard)?.let { current ->
+                transcript = transcript.withCard(entryId, current.copy(project = picked))
+                save()
+            }
+        }
+        return picked
+    }
+
+    /** Asks the assistant's gateway which project [request] is about (ProjectPick); null when it can't tell. */
+    private suspend fun pickProject(request: String): String? = try {
+        val key = Settings.assistantApiKey(app)
+        val catalog = PrismApi.call(app) { projects() }.projects
+        val user = ProjectPick.prompt(catalog, request)
+        if (key.isBlank() || user == null) null else {
+            // The text model picked on the Phone tab, else dictation's (a fast one).
+            val model = Settings.textModel(app).ifEmpty { Settings.dictationModel(app) }
+            val body = buildJsonObject {
+                put("model", model)
+                put("temperature", 0)
+                put("max_tokens", 100)
+                put("messages", buildJsonArray {
+                    add(buildJsonObject { put("role", "system"); put("content", ProjectPick.SYSTEM) })
+                    add(buildJsonObject { put("role", "user"); put("content", user) })
+                })
+            }.toString()
+            val raw = Http.request(
+                "POST",
+                Settings.assistantUrl(app).trimEnd('/') + "/v1/chat/completions",
+                body,
+                mapOf("Authorization" to "Bearer $key"),
+                readMs = PICK_MS.toInt(),
+            )
+            val content = (((Json.parseToJsonElement(raw) as? JsonObject)?.get("choices") as? JsonArray)
+                ?.firstOrNull() as? JsonObject)?.get("message")?.let { it as? JsonObject }
+                ?.get("content")?.let { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+            ProjectPick.parse(content, catalog)
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "picking the project failed (${e.javaClass.simpleName}); the leader picks")
+        null
     }
 
     private suspend fun runKoog(t: Turns.Turn, screen: String, turnCapture: ScreenCapture) {
@@ -920,7 +984,9 @@ class AssistantSession(
 
     companion object {
         private const val TAG = "PrismAssistant"
-        private const val PICTURES_NOTE = "The pictures sent with the request above: the phone's screen as the owner sent it, and what they attached."
+        /** How long the phone picks a new thread's project before it leaves that to the leader. */
+        private const val PICK_MS = 2_000L
+        private const val PICTURES_NOTE = "The files sent with the request above: the phone's screen as the owner sent it, and what they attached, as the original files."
         private val readOnlyTools = setOf(
             Tools.WEATHER, Tools.FIND_CONTACTS, Tools.CALL_HISTORY, Tools.CALENDAR,
             Tools.MATRIX_ROOMS, Tools.MATRIX_READ,

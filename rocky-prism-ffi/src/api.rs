@@ -82,6 +82,14 @@ const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024;
 const ATTACHMENT_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/webp", "image/gif"];
 const MAX_REQUEST_ID_BYTES: usize = 200;
 const POLL: Duration = Duration::from_millis(200);
+/// The tables the outcome of a request the API writes syncs back in.
+const REQUEST_TABLES: [&str; 5] = [
+    "agent_requests",
+    "agent_messages",
+    "alert_actions",
+    "approval_answers",
+    "question_answers",
+];
 /// How long a health check's answer holds: reachable, and unreachable.
 const REACHABLE_FOR: Duration = Duration::from_secs(30);
 const UNREACHABLE_FOR: Duration = Duration::from_secs(10);
@@ -424,6 +432,23 @@ async fn host_of(client: &PrismClient, machine: &str) -> Vec<rocky_prism::HostEn
         .collect()
 }
 
+/// A new agent's target as the request is written: `auto` with a project
+/// on one machine (`host:<machine>/<id>`, which the device picked) is that
+/// machine, as the leader would pick it (`prism_worker::agents`), so the row
+/// goes pre-claimed to that machine's live `prism host` and skips the
+/// leader. Anything else as given.
+fn agent_target(target: &str, project: &str) -> String {
+    let auto = target
+        .trim()
+        .trim_start_matches('@')
+        .eq_ignore_ascii_case(prism_worker::magic::AUTO_CHOICE);
+    match prism_worker::magic::host_project(project) {
+        Some((host, _)) if auto && host.is_empty() => CLUSTER_TARGET.to_string(),
+        Some((host, _)) if auto => host.to_string(),
+        _ => target.to_string(),
+    }
+}
+
 /// The machine whose T3 runs an agent, as follow-ups are addressed.
 fn agent_machine(agent: &AgentRow) -> &str {
     if agent.client.is_empty() {
@@ -669,6 +694,17 @@ impl Api {
         Fut: std::future::Future<Output = Result<Option<RequestOutcome>, PrismError>>,
     {
         let deadline = tokio::time::Instant::now() + wait;
+        // Read again as soon as the outcome syncs in (Rocky's observe,
+        // watched before the first read so no change slips between), and
+        // every POLL besides.
+        let mut changes = if wait.is_zero() {
+            None
+        } else {
+            self.client
+                .observe(Some(REQUEST_TABLES.iter().map(|t| t.to_string()).collect()))
+                .await
+                .ok()
+        };
         loop {
             if let Some(o) = outcome().await?
                 && o.done_at.is_some()
@@ -678,10 +714,20 @@ impl Api {
                 }
                 return Ok(Some(o));
             }
-            if tokio::time::Instant::now() >= deadline {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 return Ok(None);
             }
-            tokio::time::sleep(POLL).await;
+            let pause = POLL.min(deadline - now);
+            match changes.as_mut() {
+                Some(events) => {
+                    tokio::select! {
+                        change = events.next() => if change.is_err() { changes = None; },
+                        _ = tokio::time::sleep(pause) => {}
+                    }
+                }
+                None => tokio::time::sleep(pause).await,
+            }
         }
     }
 
@@ -981,6 +1027,7 @@ impl Api {
             _ => String::new(),
         };
         let request_id = self.request_id(body, &format!("agent:{task}:{target}:{request}"))?;
+        let target = agent_target(&target, project);
         let c = &self.client;
         probe_host_for(c, &target).await;
         retrying(|| {
@@ -1887,6 +1934,17 @@ mod tests {
         ] {
             assert_eq!(message_attachments(&bad).unwrap_err().status, 400, "{bad}");
         }
+    }
+
+    #[test]
+    fn an_auto_agent_on_a_machines_project_goes_to_that_machine() {
+        assert_eq!(agent_target("auto", "host:david-mb/p1"), "david-mb");
+        assert_eq!(agent_target("@Auto", "host:david-mb/p1"), "david-mb");
+        assert_eq!(agent_target("auto", "host:/p1"), CLUSTER_TARGET);
+        assert_eq!(agent_target("auto", "auto"), "auto");
+        assert_eq!(agent_target("auto", "repo:gitea/x"), "auto");
+        assert_eq!(agent_target("auto", ""), "auto");
+        assert_eq!(agent_target("david-tp", "host:david-mb/p1"), "david-tp");
     }
 
     #[test]

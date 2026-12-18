@@ -205,12 +205,18 @@ impl T3Error {
     }
 }
 
+/// How long a T3 whose tool call succeeded counts as up, so a launch sends
+/// no `orchestrator_capabilities` check first ([`T3Hub::launch_recorded`]).
+const T3_ANSWERED_FOR: Duration = Duration::from_secs(30);
+
 /// An MCP client of one machine's T3.
 pub struct McpClient {
     url: String,
     token: Box<dyn Fn() -> String + Send + Sync>,
     http: reqwest::Client,
     session: tokio::sync::Mutex<String>,
+    /// When a tool call last succeeded.
+    answered: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl McpClient {
@@ -226,7 +232,16 @@ impl McpClient {
             token,
             http,
             session: tokio::sync::Mutex::new(String::new()),
+            answered: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Whether a tool call succeeded within `within`.
+    pub fn answered_within(&self, within: Duration) -> bool {
+        self.answered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|at| at.elapsed() < within)
     }
 
     async fn rpc(
@@ -376,6 +391,10 @@ impl McpClient {
         if raw.get("isError").and_then(Value::as_bool) == Some(true) {
             return Err(tool_error(&raw, &text));
         }
+        *self
+            .answered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
         match raw.get("structuredContent") {
             Some(v) if !v.is_null() => Ok(v.clone()),
             _ if text.is_empty() => Ok(Value::Null),
@@ -690,13 +709,21 @@ impl T3Hub {
         mut record: LaunchRecord,
         now: i64,
     ) -> Result<(Launch, LaunchRecord), LaunchError> {
-        self.call(
-            &record.client,
-            &record.environment_id,
-            "orchestrator_capabilities",
-            Value::Object(Map::new()),
-        )
-        .await?;
+        // A session that T3 answered moments ago needs no check: should T3
+        // have gone since, the launch can't reach it and is recorded unsent.
+        let answered = record.environment_id.is_empty()
+            && self
+                .client(&record.client)
+                .is_ok_and(|c| c.answered_within(T3_ANSWERED_FOR));
+        if !answered {
+            self.call(
+                &record.client,
+                &record.environment_id,
+                "orchestrator_capabilities",
+                Value::Object(Map::new()),
+            )
+            .await?;
+        }
         record.state = LaunchState::Started;
         record.session = self.session_of(&record.client).await;
         let started = match client
