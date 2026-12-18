@@ -17,6 +17,9 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import at.quickme.prism.core.AttachmentRules
@@ -25,11 +28,57 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/** An attachment in the composer: what goes with the request, and its chip's picture. */
-internal class Attached(val attachment: AssistAttachment, val thumbnail: ImageBitmap?)
+/**
+ * An attachment in the composer: what goes with the request, and its chip's
+ * picture. A photo the overlay's camera is still processing is attached at
+ * once without its [attachment] (null, [pending]), its chip showing the
+ * camera's quick picture where there is one ([preview]); it is [ready] once
+ * read, or [failed]. A send waits for it ([await]).
+ */
+internal class Attached private constructor(
+    attachment: AssistAttachment?,
+    thumbnail: ImageBitmap?,
+    private val pending: CompletableDeferred<AssistAttachment?>?,
+) {
+    constructor(attachment: AssistAttachment, thumbnail: ImageBitmap?) : this(attachment, thumbnail, null)
+    constructor() : this(null, null, CompletableDeferred())
+
+    var attachment by mutableStateOf(attachment)
+        private set
+    var thumbnail by mutableStateOf(thumbnail)
+        private set
+    /** Its chip has come in once: in the composer's other layout (the card, the full-screen chat) it is simply there. */
+    var shown = false
+    var removed = false
+        private set
+
+    /** A picture for the chip while the photo is processed. */
+    fun preview(picture: ImageBitmap) {
+        if (attachment == null) thumbnail = picture
+    }
+
+    fun ready(read: Attached) {
+        thumbnail = read.thumbnail
+        attachment = read.attachment
+        pending?.complete(read.attachment)
+    }
+
+    fun failed() {
+        pending?.complete(null)
+    }
+
+    fun remove() {
+        removed = true
+        pending?.complete(null)
+    }
+
+    /** The attachment once it is ready; null if it failed. */
+    suspend fun await(): AssistAttachment? = pending?.await() ?: attachment
+}
 
 /** What reading a pick gave: an attachment, or why not. */
 internal sealed interface Read {
@@ -195,7 +244,8 @@ internal object AttachmentReader {
         }
     }
 
-    private fun thumbnail(bitmap: Bitmap): ImageBitmap {
+    /** A chip's picture of [bitmap] (a copy: the caller keeps it). */
+    fun thumbnail(bitmap: Bitmap): ImageBitmap {
         val fit = AttachmentRules.fit(bitmap.width, bitmap.height, THUMBNAIL_EDGE)
         // Its own copy even when small enough: the picture itself is recycled.
         val small = if (fit.width == bitmap.width && fit.height == bitmap.height) bitmap.copy(Bitmap.Config.ARGB_8888, false)
