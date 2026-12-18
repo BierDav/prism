@@ -34,6 +34,7 @@ import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.drawWithContent
@@ -360,6 +361,8 @@ private fun HistoryScreen(open: String? = null, ask: AssistHistory.AskFallback? 
             shown,
             onOpen = { agent -> at.quickme.prism.T3Activity.intent(context, agent)?.let { context.startActivity(it) } },
         )
+        // A sent attachment's chip opens its peek here too (AttachmentPeek.kt).
+        PeekHost(onOpen = { intent -> runCatching { context.startActivity(intent) } }) {
         HistoryChat(
             transcript = shown?.transcript ?: Transcript(),
             conversationId = shown?.conversationId,
@@ -386,6 +389,7 @@ private fun HistoryScreen(open: String? = null, ask: AssistHistory.AskFallback? 
             onBack = ::leave,
             agent = followed,
         )
+        }
     }
 }
 
@@ -775,6 +779,14 @@ internal fun HistoryChat(
     val fieldInsets = WindowInsets.navigationBars.union(WindowInsets.ime)
         .union(if (arriving) WindowInsets.imeAnimationTarget else WindowInsets(0))
     var aboveBottom by remember { mutableIntStateOf(0) }
+    // The keyboard up for a field in the chat itself (a question's own
+    // words, a form on a card), not the field at the bottom: that field
+    // steps aside (it covered the one being typed in), and the list ends
+    // at the keyboard, so the focused field scrolls into view above it.
+    var composerFocused by remember { mutableStateOf(false) }
+    val imeBottom = WindowInsets.ime.getBottom(density)
+    val inChatField = imeBottom > 0 && !composerFocused && !arriving && !collapsing
+    val aside by androidx.compose.animation.core.animateFloatAsState(if (inChatField) 1f else 0f, tween(200), label = "fieldAside")
     // The overlay's card lies over the chat at its bottom (as in the overlay),
     // and the list keeps clear of it.
     var cardHeight by remember { mutableIntStateOf(0) }
@@ -930,9 +942,14 @@ internal fun HistoryChat(
                     else -> androidx.compose.runtime.key(chatKey) {
                         LazyColumn(
                             state = list,
-                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = padding.calculateTopPadding() + 8.dp, bottom = padding.calculateBottomPadding() + cardSpace + 16.dp),
+                            contentPadding = PaddingValues(
+                                start = 16.dp, end = 16.dp, top = padding.calculateTopPadding() + 8.dp,
+                                bottom = if (inChatField) 16.dp else padding.calculateBottomPadding() + cardSpace + 16.dp,
+                            ),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.fillMaxSize().nestedScroll(overscrollPull).fadeUnderBar(list, padding.calculateTopPadding()),
+                            modifier = Modifier.fillMaxSize()
+                                .padding(bottom = if (inChatField) with(density) { imeBottom.toDp() } else 0.dp)
+                                .nestedScroll(overscrollPull).fadeUnderBar(list, padding.calculateTopPadding()),
                         ) {
                             transcriptItems(transcript, running, surfaces, agent, now, seen)
                         }
@@ -952,7 +969,13 @@ internal fun HistoryChat(
                     .windowInsetsPadding(fieldInsets.only(WindowInsetsSides.Horizontal))
                     .padding(bottom = with(density) { (fieldInsets.getBottom(density) - (if (collapsing) aboveBottom else 0)).coerceAtLeast(0).toDp() })
                     .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp)
-                    .onSizeChanged { cardHeight = it.height },
+                    .onSizeChanged { cardHeight = it.height }
+                    .onFocusChanged { composerFocused = it.hasFocus }
+                    // Aside (down off the screen, where no tap reaches it) while a field in the chat is typed in.
+                    .graphicsLayer {
+                        alpha = 1f - aside
+                        translationY = aside * (size.height + imeBottom)
+                    },
                 contentAlignment = Alignment.BottomCenter,
             ) {
                 if (composer != null) composer() else at.quickme.prism.AssistComposer(

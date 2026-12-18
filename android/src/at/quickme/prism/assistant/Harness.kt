@@ -189,7 +189,7 @@ class Harness(
          */
         drainFinal: suspend () -> List<Steering> = { drain() },
     ): List<Message> {
-        emit(Event.Said(shown ?: text, attachments.map { it.name }))
+        emit(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }))
         // The latest output of each tool call, by the tool that made it: tools
         // run one after another, so the one that just ran wrote it.
         var last: ToolOutput? = null
@@ -226,7 +226,7 @@ class Harness(
                         }
                     }
                     if (keep || steered.isNotEmpty()) remember()
-                    for (s in steered) emit(Event.Said(s.shown ?: s.text, s.attachments.map { it.name }))
+                    for (s in steered) emit(Event.Said(s.shown ?: s.text, s.attachments.map { it.name }, s.attachments.mapNotNull { it.sentFile() }))
                     steered.isNotEmpty()
                 }
             suspend fun request(allowTools: Boolean): Message.Assistant = try {

@@ -196,7 +196,7 @@ internal class AssistantLevelCoordinator(
                     val files = withScreenshot(t.message)
                     val prompt = formatForThread(text, screen, files) +
                         previous.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "\n\n[Earlier conversation]\n").orEmpty()
-                    applyEvent(Event.Said(shown ?: text, attachments.map { it.name }))
+                    applyEvent(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }))
                     val hasPictures = files.any { it.isImage }
                     val card = newHandoff(prompt, t.message.requestId, text, hasPictures)
                     if (hasPictures) pendingHandoffPictures[card.requestId] = files

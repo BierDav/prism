@@ -1,9 +1,11 @@
 // Turns what the owner picks with the overlay's + (a photo from the camera
-// or the Photo Picker, any document) and the phone's screen into
-// AssistAttachments: pictures decoded at most 1600 px on their longer edge
-// and sent as JPEG (orientation applied, metadata dropped), other files as
-// they are up to 20 MB (core/AttachmentRules.kt). Each comes with a small
-// thumbnail for the composer's chips.
+// or the Photo Picker, any document, one from the menu's Recent row) and the
+// phone's screen into AssistAttachments: for the model, pictures decoded at
+// most 1600 px on their longer edge and sent as JPEG (orientation applied,
+// metadata dropped), other files as they are up to 20 MB
+// (core/AttachmentRules.kt); for a T3 thread, the original as it was picked,
+// kept in AttachmentStore (up to 50 MB). Each comes with a small thumbnail
+// for the composer's chips.
 
 package at.quickme.prism.assistant
 
@@ -41,38 +43,84 @@ internal object AttachmentReader {
     /** The thumbnails' longer edge (px): the chips show them 40 dp round. */
     private const val THUMBNAIL_EDGE = 160
 
-    /** Reads [uri] (off the main thread). */
-    suspend fun read(context: Context, uri: Uri): Read = withContext(Dispatchers.IO) {
+    /** Originals larger than this aren't kept (T3 takes files up to 50 MB): the model's copy still goes. */
+    const val MAX_ORIGINAL_BYTES = 50L * 1024 * 1024
+
+    /**
+     * Reads [uri] (off the main thread), keeping its original in
+     * AttachmentStore ([camera]: a shot the overlay's camera took).
+     */
+    suspend fun read(context: Context, uri: Uri, camera: Boolean = false): Read = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val (name, size) = describe(resolver, uri)
         val mime = AttachmentRules.mimeType(resolver.getType(uri), name)
         val shown = name ?: AttachmentRules.fallbackName(mime)
-        try {
+        if (size != null && !AttachmentRules.reencodes(mime) && !AttachmentRules.fits(size)) {
+            return@withContext Read.Failed(AttachmentRules.tooBig(shown))
+        }
+        val kept = if (size != null && size > MAX_ORIGINAL_BYTES) null else try {
+            AttachmentStore.keep(context, shown, mime, MAX_ORIGINAL_BYTES, camera = camera) { resolver.openInputStream(uri) }
+        } catch (e: SecurityException) {
+            null
+        }
+        val file = kept?.let { AttachmentStore.file(context, it.id) }
+        if (file != null) build(shown, mime, file, null, resolver) else build(shown, mime, null, uri, resolver)
+    }
+
+    /** One kept in AttachmentStore, attached again (off the main thread). */
+    suspend fun reuse(context: Context, item: AttachmentStore.Item): Read = withContext(Dispatchers.IO) {
+        val file = AttachmentStore.file(context, item.id) ?: return@withContext Read.Failed("“${item.name}” is no longer on this phone.")
+        AttachmentStore.used(context, listOf(item.id))
+        build(item.name, item.mimeType, file, null, context.contentResolver)
+    }
+
+    /** What the model gets of [file] (the kept original) or else [uri]: a scaled JPEG of a picture, a file as it is. */
+    private fun build(shown: String, mime: String, file: java.io.File?, uri: Uri?, resolver: ContentResolver): Read {
+        fun open() = if (file != null) file.inputStream() else resolver.openInputStream(uri!!)
+        return try {
             if (AttachmentRules.reencodes(mime)) {
-                picture(resolver, uri, shown)?.let { return@withContext Read.Ok(it) }
+                val source = if (file != null) ImageDecoder.createSource(file) else ImageDecoder.createSource(resolver, uri!!)
+                picture(source, shown, mime, file)?.let { return Read.Ok(it) }
                 // Not a picture Android decodes: it goes as a file.
             }
-            if (size != null && !AttachmentRules.fits(size)) return@withContext Read.Failed(AttachmentRules.tooBig(shown))
-            val bytes = resolver.openInputStream(uri)?.use { input ->
+            val bytes = open()?.use { input ->
                 val out = ByteArrayOutputStream()
                 val buf = ByteArray(64 * 1024)
                 while (true) {
                     val n = input.read(buf)
                     if (n < 0) break
                     out.write(buf, 0, n)
-                    if (out.size() > AttachmentRules.MAX_FILE_BYTES) return@withContext Read.Failed(AttachmentRules.tooBig(shown))
+                    if (out.size() > AttachmentRules.MAX_FILE_BYTES) return Read.Failed(AttachmentRules.tooBig(shown))
                 }
                 out.toByteArray()
-            } ?: return@withContext Read.Failed("Couldn't open “$shown”.")
-            if (bytes.isEmpty()) return@withContext Read.Failed("“$shown” is empty.")
-            Read.Ok(Attached(AssistAttachment(bytes, mime, shown), null))
+            } ?: return Read.Failed("Couldn't open “$shown”.")
+            if (bytes.isEmpty()) return Read.Failed("“$shown” is empty.")
+            Read.Ok(Attached(AssistAttachment(bytes, mime, shown, original = file), null))
         } catch (e: IOException) {
-            Log.w(TAG, "read $uri", e)
+            Log.w(TAG, "read $shown", e)
             Read.Failed("Couldn't read “$shown”.")
         } catch (e: SecurityException) {
-            Log.w(TAG, "read $uri", e)
+            Log.w(TAG, "read $shown", e)
             Read.Failed("Prism may not read “$shown”.")
         }
+    }
+
+    /** A small picture of a kept attachment, for the + menu's Recent row; null when it is no picture. Blocking. */
+    fun thumbnail(context: Context, item: AttachmentStore.Item, edge: Int = THUMBNAIL_EDGE * 2): ImageBitmap? {
+        if (!item.isImage) return null
+        val file = AttachmentStore.file(context, item.id) ?: return null
+        return decodeSmall(ImageDecoder.createSource(file), edge)
+    }
+
+    /** [source] decoded no larger than [edge] on its longer side; null when it can't be. */
+    fun decodeSmall(source: ImageDecoder.Source, edge: Int): ImageBitmap? = try {
+        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            val fit = AttachmentRules.fit(info.size.width, info.size.height, edge)
+            if (fit.width > 0) decoder.setTargetSize(fit.width, fit.height)
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }.asImageBitmap()
+    } catch (e: Exception) {
+        null
     }
 
     /** A capture of the phone's screen as an attachment (off the main thread). */
@@ -102,20 +150,26 @@ internal object AttachmentReader {
         }
     }
 
-    /** [uri] decoded no larger than the model needs, as a JPEG; null if Android can't decode it. */
-    private fun picture(resolver: ContentResolver, uri: Uri, name: String): Attached? {
+    /** [source] decoded no larger than the model needs, as a JPEG; null if Android can't decode it. */
+    private fun picture(source: ImageDecoder.Source, name: String, mime: String, original: java.io.File?): Attached? {
         val bitmap = try {
-            ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver, uri)) { decoder, info, _ ->
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                 val fit = AttachmentRules.fit(info.size.width, info.size.height)
                 if (fit.width > 0) decoder.setTargetSize(fit.width, fit.height)
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             }
         } catch (e: IOException) {
-            Log.w(TAG, "decode $uri", e)
+            Log.w(TAG, "decode $name", e)
             return null
         }
         return try {
-            Attached(AssistAttachment(jpeg(bitmap), "image/jpeg", AttachmentRules.jpegName(name)), thumbnail(bitmap))
+            Attached(
+                AssistAttachment(
+                    jpeg(bitmap), "image/jpeg", AttachmentRules.jpegName(name),
+                    original = original, originalMimeType = mime, originalName = name,
+                ),
+                thumbnail(bitmap),
+            )
         } finally {
             bitmap.recycle()
         }

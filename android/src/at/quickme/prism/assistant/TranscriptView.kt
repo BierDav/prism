@@ -524,16 +524,11 @@ fun AnswerSpeaker(key: String, text: String) {
 internal fun UserLine(e: Entry.User) {
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().padding(start = 42.dp, top = 4.dp, bottom = 4.dp), horizontalAlignment = Alignment.End) {
-        if (e.attachments.isNotEmpty()) {
-            Text(
-                e.attachments.joinToString(", "),
-                style = MaterialTheme.typography.labelMedium,
-                color = colors.onSurfaceVariant,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(bottom = 4.dp).background(colors.surfaceContainerHigh, RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 4.dp),
-            )
+        if (e.attachments.isNotEmpty() || e.files.isNotEmpty()) {
+            // Each opens its peek (AttachmentPeek.kt), kept on the phone that sent it.
+            SentAttachments(e.files, e.attachments, Modifier.padding(bottom = 4.dp))
         }
-        Text(
+        if (e.text.isNotBlank()) Text(
             e.text,
             style = MaterialTheme.typography.bodyLarge,
             color = colors.onSurface,
