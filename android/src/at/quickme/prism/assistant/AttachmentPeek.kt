@@ -340,8 +340,17 @@ private fun PeekOverlay(state: PeekState, peek: Peek, onOpen: ((android.content.
     fun close() {
         if (leaving) return
         leaving = true
+        zoom.returning?.cancel()
+        zoom.active = false
+        val startScale = zoom.scale
+        val startOffset = zoom.offset
+        val startProgress = progress.value
         scope.launch {
-            progress.animateTo(0f, spring(dampingRatio = 1f, stiffness = Spring.StiffnessMedium))
+            progress.animateTo(0f, spring(dampingRatio = 1f, stiffness = Spring.StiffnessMedium)) {
+                val remaining = if (startProgress > 0f) (value / startProgress).coerceIn(0f, 1f) else 0f
+                zoom.scale = mix(1f, startScale, remaining)
+                zoom.offset = startOffset * remaining
+            }
             state.gone()
         }
     }
@@ -477,10 +486,11 @@ private fun Modifier.pinchPeek(zoom: PeekZoom, scope: kotlinx.coroutines.Corouti
             do {
                 val event = awaitPointerEvent()
                 val fingers = event.changes.count { it.pressed }
-                if (!pinching && fingers >= 2 && event.changes.none { it.isConsumed }) {
+                if ((!pinching || released) && fingers >= 2 && event.changes.none { it.isConsumed }) {
                     zoom.returning?.cancel()
                     zoom.active = true
                     pinching = true
+                    released = false
                 }
                 if (pinching) {
                     if (!released && event.changes.count { it.pressed && it.previousPressed } >= 2) {
@@ -509,7 +519,7 @@ private fun Modifier.pinchPeek(zoom: PeekZoom, scope: kotlinx.coroutines.Corouti
             } while (event.changes.any { it.pressed })
         } finally {
             if (pinching) {
-                if (!released) {
+                if (!released && zoom.active) {
                     zoom.scale = 1f
                     zoom.offset = Offset.Zero
                 }
