@@ -91,6 +91,21 @@ class ThreadLinesTest {
     }
 
     @Test
+    fun aFollowUpOfOnlyFilesStillShows() {
+        val onlyFiles = "[Screen context]\nHome screen\n\n[Attachments]\n- Screenshot.jpg (image/jpeg, 10 bytes, screenshot)\n" +
+            "- notes (draft).txt (text/plain, 12 bytes)\n```\n- not a file (x)\n```\n- IMG_1.jpg (image/jpeg, 99 bytes)"
+        assertEquals(listOf("notes (draft).txt", "IMG_1.jpg"), ThreadLines.attachedNames(onlyFiles))
+        assertEquals(
+            listOf(Entry.User("t3:1", "", attachments = listOf("notes (draft).txt", "IMG_1.jpg"))),
+            ThreadLines.entries(listOf(item("1", "user_message", onlyFiles))),
+        )
+        // Only the screen as Prism sent it: no row.
+        assertEquals(emptyList(), ThreadLines.entries(listOf(item("1", "user_message", "[Attachments]\n- s.jpg (image/jpeg, 1 bytes, screenshot)"))))
+        // Words and files: the words, with the files' chips.
+        assertEquals(listOf("a.pdf"), (ThreadLines.entries(listOf(item("1", "user_message", "see\n\n[Attachments]\n- a.pdf (application/pdf, 5 bytes)"))).single() as Entry.User).attachments)
+    }
+
+    @Test
     fun followUpsSendUntilTheThreadHasThem() {
         val before = listOf(item("1", "user_message", "first"), item("2", "assistant_message", "ok"))
         val known = ThreadLines.userMessages(before)

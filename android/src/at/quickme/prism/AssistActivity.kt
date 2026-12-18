@@ -691,10 +691,15 @@ private fun Assist(
         }
     }
 
-    // The last attachments used, for the + menu's Recent row: read again as the menu opens.
+    // The last attachments used, for the + menu's Recent row: read again as
+    // the menu opens. Not over the lock screen: they are the owner's photos
+    // and files, which (as the pickers) wait for the unlock.
+    var recentShown by remember { mutableStateOf(false) }
     val recentAttachments = at.quickme.prism.assistant.AttachmentStore.changes.collectAsState().value.orEmpty()
+        .takeIf { recentShown }.orEmpty()
     LaunchedEffect(menuOpen) {
-        if (menuOpen) withContext(Dispatchers.IO) { at.quickme.prism.assistant.AttachmentStore.recent(context) }
+        recentShown = menuOpen && context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != true
+        if (recentShown) withContext(Dispatchers.IO) { at.quickme.prism.assistant.AttachmentStore.recent(context) }
     }
 
     val attachActions = AttachActions(

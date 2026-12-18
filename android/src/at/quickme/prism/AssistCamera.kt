@@ -312,14 +312,19 @@ internal fun InlineCamera(onPhoto: (Uri) -> Unit, onClose: () -> Unit, modifier:
                 .setResolutionSelector(ResolutionSelector.Builder().setAspectRatioStrategy(ratio).build())
                 .build()
                 .apply { setSurfaceProvider { request = it } }
-            if (bound.mode != null && ext != null) {
+            // An extension the camera offers but doesn't bind: the plain camera, not none.
+            val extended = bound.mode != null && ext != null && try {
                 p.bindToLifecycle(owner, base, ExtensionSessionConfig(bound.mode, ext, listOf(view, shot)))
-            } else {
-                p.bindToLifecycle(owner, base, view, shot)
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "binding ${bound.name} failed (${e.javaClass.simpleName}); the plain camera instead")
+                p.unbindAll()
+                false
             }
+            if (!extended) p.bindToLifecycle(owner, base, view, shot)
             capture = shot
             preview = view
-            Log.i(TAG, "camera bound: ${if (front) "front" else "back"}, ${bound.name}${if (ultraHdr) ", Ultra HDR" else ""}, sensor ${"%.3f".format(sensor)}")
+            Log.i(TAG, "camera bound: ${if (front) "front" else "back"}, ${if (extended || bound.mode == null) bound.name else "plain"}${if (ultraHdr) ", Ultra HDR" else ""}, sensor ${"%.3f".format(sensor)}")
             null
         } catch (e: CancellationException) {
             throw e

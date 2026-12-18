@@ -62,6 +62,9 @@ class ProjectPickTest {
         assertEquals(40, sources[3].read().size, "without its original, what the phone holds")
         val many = List(ThreadFiles.MAX_FILES + 2) { pdf }
         assertEquals(ThreadFiles.MAX_FILES, ThreadFiles.fitting(many).size)
+        // Ten of the owner's and the screen: the screen is what stays behind.
+        val full = ThreadFiles.fitting(listOf(shot) + List(ThreadFiles.MAX_FILES) { pdf })
+        assertEquals(List(ThreadFiles.MAX_FILES) { "invoice.pdf" }, full.map { it.name })
         assertTrue(ThreadFiles.fitting(listOf(AssistAttachment(ByteArray(0), "text/plain", "empty.txt"))).isEmpty())
     }
 }

@@ -48,9 +48,16 @@ internal object ThreadFiles {
         }
     }
 
-    /** The sources of [files] that fit: at most [MAX_FILES], each at most [MAX_FILE_BYTES]. */
-    fun fitting(files: List<AssistAttachment>): List<Source> =
-        files.map(::source).filter { it.size in 1..MAX_FILE_BYTES }.take(MAX_FILES)
+    /**
+     * The sources of [files] that fit, in their order: at most [MAX_FILES]
+     * (over that, the screenshot Prism adds goes before what the owner
+     * attached), each at most [MAX_FILE_BYTES].
+     */
+    fun fitting(files: List<AssistAttachment>): List<Source> {
+        val fit = files.map { it to source(it) }.filter { it.second.size in 1..MAX_FILE_BYTES }
+        val kept = fit.indices.sortedBy { fit[it].first.screenshot }.take(MAX_FILES).toSet()
+        return fit.filterIndexed { i, _ -> i in kept }.map { it.second }
+    }
 }
 
 internal object AgentPictures {
