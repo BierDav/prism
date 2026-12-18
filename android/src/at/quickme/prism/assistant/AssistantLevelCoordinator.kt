@@ -187,12 +187,14 @@ internal class AssistantLevelCoordinator(
                     applyEvent(Event.Answer(route.answer))
                 }
                 AssistantRoute.Koog -> {
-                    val before = transcript().t3Handoff()?.first
+                    val before = transcript().entries.mapTo(HashSet()) { it.id }
                     runKoog(t, screen)
                     if (conversationId() != mine) return
                     startedThread(mine, t, before)
+                    if (conversationId() != mine) return
                     transcript().t3Handoff()?.takeIf { (_, card) -> card.agentId.isBlank() }?.let { (id, card) ->
                         val files = pendingHandoffPictures[card.requestId] ?: handoffFiles(t)
+                        if (conversationId() != mine) return
                         if (files.isNotEmpty()) {
                             pendingHandoffPictures[card.requestId] = files
                             if (!card.pendingPictures) markPendingPictures(mine, id, true)
@@ -212,6 +214,7 @@ internal class AssistantLevelCoordinator(
                         }
                     }
                     val files = conversationFiles(withScreenshot(t.message), transcript(), keptFile)
+                    if (conversationId() != mine) return
                     val prompt = formatForThread(text, screen, files) +
                         previous.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "\n\n[Earlier conversation]\n").orEmpty()
                     applyEvent(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }))
@@ -258,8 +261,10 @@ internal class AssistantLevelCoordinator(
                 markPendingPictures(mine, entryId, false)
                 return false
             }
-            pendingHandoffPictures[card.requestId] = pending
-            markPendingPictures(mine, entryId, true)
+            if (conversationId() == mine) {
+                pendingHandoffPictures[card.requestId] = pending
+                markPendingPictures(mine, entryId, true)
+            }
             return true
         }
         if (card.pendingPictures) markPendingPictures(mine, entryId, false)
@@ -269,15 +274,20 @@ internal class AssistantLevelCoordinator(
     /**
      * The turn's model started a thread itself (`start_t3_agent`, which
      * launches it at once) and so handed the conversation to it: the
-     * conversation's files follow, as with any other hand-off. [before] is
-     * the hand-off entry before the turn ran.
+     * conversation's files follow, as with any other hand-off. [before] holds
+     * the entry IDs that existed before the model ran.
      */
-    private suspend fun startedThread(mine: String, t: Turns.Turn, before: String?) {
-        val (id, card) = transcript().t3Handoff() ?: return
-        if (id == before || card.agentId.isBlank() || card.followUp || card.requestId.isBlank()) return
-        if ((transcript().entries.firstOrNull { it.id == id } as? Entry.Ui)?.tool != Tools.START_T3) return
+    private suspend fun startedThread(mine: String, t: Turns.Turn, before: Set<String>) {
+        val current = transcript()
+        val (id, card) = current.entries.asReversed().firstNotNullOfOrNull { entry ->
+            val ui = entry as? Entry.Ui ?: return@firstNotNullOfOrNull null
+            if (ui.id in before || ui.tool != Tools.START_T3) return@firstNotNullOfOrNull null
+            (current.card(ui.id) as? HandoffCard)
+                ?.takeIf { it.agentId.isNotBlank() && !it.followUp && it.requestId.isNotBlank() }
+                ?.let { ui.id to it }
+        } ?: return
         val files = handoffFiles(t)
-        if (files.isEmpty()) return
+        if (files.isEmpty() || conversationId() != mine) return
         pendingHandoffPictures[card.requestId] = files
         markPendingPictures(mine, id, true)
         deliverPendingPictures(mine, id, card.agentId, (transcript().card(id) as? HandoffCard) ?: card)
@@ -303,9 +313,8 @@ internal class AssistantLevelCoordinator(
             attachments: List<AssistAttachment>,
         ): String = T3AssistantPrompt.format(
             text, screen, attachments.map {
-                // One from earlier in the conversation holds only its original.
-                val size = if (it.bytes.isEmpty()) it.original?.length() ?: 0L else it.bytes.size.toLong()
-                AttachmentSummary(it.name, it.mimeType, it.bytes, it.screenshot, size)
+                val source = ThreadFiles.source(it)
+                AttachmentSummary(source.name, source.mimeType, it.bytes, it.screenshot, source.size)
             },
         )
 
@@ -343,7 +352,7 @@ internal class AssistantLevelCoordinator(
                 for (file in user.files) {
                     if (all.size >= ThreadFiles.MAX_FILES) return all
                     if (!seen.add(file.id)) continue
-                    kept(file)?.let(all::add)
+                    kept(file)?.takeIf { ThreadFiles.source(it).size in 1..ThreadFiles.MAX_FILE_BYTES }?.let(all::add)
                 }
             }
             return all
