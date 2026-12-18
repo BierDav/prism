@@ -582,8 +582,10 @@ private fun Assist(
     val attachmentScroll = remember { ScrollState(0) }
     var menuOpen by remember { mutableStateOf(false) }
     var cameraOpening by remember { mutableStateOf<Any?>(null) }
+    var cameraCaptureDismissed by remember { mutableStateOf(false) }
 
     fun setAttachMenuOpen(open: Boolean) {
+        if (open) cameraCaptureDismissed = false
         if (!open) cameraOpening = null
         menuOpen = open
     }
@@ -836,6 +838,7 @@ private fun Assist(
                     InlineCamera(
                         onPhoto = { photo ->
                             if (cameraOpening === opening && menuOpen && !leaving) {
+                                cameraCaptureDismissed = true
                                 setAttachMenuOpen(false)
                                 attachPhoto(photo)
                             } else {
@@ -1443,6 +1446,7 @@ private fun Assist(
             },
             attach = if (!ghost) attachActions else null,
             menuOpen = menuOpen,
+            cameraCaptureDismissed = cameraCaptureDismissed,
             onMenu = ::setAttachMenuOpen,
             // The halo goes round the card alone, as Gemini's (its input
             // page's halo tracks the plate, ccrj: INVOCATION, not the chips
@@ -1995,6 +1999,7 @@ internal fun AssistComposer(
     /** The + menu's actions; without them the + is off. */
     attach: AttachActions? = null,
     menuOpen: Boolean = false,
+    cameraCaptureDismissed: Boolean = false,
     onMenu: (Boolean) -> Unit = {},
     onCard: (androidx.compose.ui.geometry.Rect) -> Unit = {},
     /** The card dragged up past [ExpandDrag] (or flung up); without it the card doesn't drag. */
@@ -2034,15 +2039,19 @@ internal fun AssistComposer(
         // Measured after the card, so the card always fits (the keyboard up)
         // and the transcript scrolls in what is left.
         Column(Modifier.fillMaxWidth().weight(1f, fill = false).padding(bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { selectors() }
-        // Gemini's attach menu rises above the card.
+        // A confirmed capture removes the sheet immediately while the camera saves in the background.
         AnimatedVisibility(
             visible = menuOpen && attach != null,
             enter = if (animate) androidx.compose.animation.expandVertically(tween(300, easing = Decelerate), expandFrom = Alignment.Bottom) +
                 fadeIn(tween(200)) else EnterTransition.None,
-            exit = if (animate) androidx.compose.animation.shrinkVertically(tween(200, easing = Accelerate), shrinkTowards = Alignment.Bottom) +
-                fadeOut(tween(150)) else ExitTransition.None,
+            exit = if (animate && !cameraCaptureDismissed) {
+                androidx.compose.animation.shrinkVertically(tween(200, easing = Accelerate), shrinkTowards = Alignment.Bottom) +
+                    fadeOut(tween(150))
+            } else ExitTransition.None,
         ) {
-            attach?.let { AttachMenu(it, Modifier.fillMaxWidth().padding(bottom = 12.dp)) }
+            if (!cameraCaptureDismissed) {
+                attach?.let { AttachMenu(it, Modifier.fillMaxWidth().padding(bottom = 12.dp)) }
+            }
         }
         ErrorSnackbar(error, onDismissError, Modifier.padding(bottom = 12.dp))
         Composer(
