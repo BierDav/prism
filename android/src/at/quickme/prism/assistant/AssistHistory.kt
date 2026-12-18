@@ -98,6 +98,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -742,6 +743,12 @@ internal fun HistoryChat(
         }
     }
     val drawer = rememberDrawerState(DrawerValue.Closed)
+    // The chats drawer opening (its button or a swipe) ends typing: the
+    // keyboard would cover the list it opens.
+    val focus = androidx.compose.ui.platform.LocalFocusManager.current
+    LaunchedEffect(drawer) {
+        snapshotFlow { drawer.targetValue }.collect { if (it == DrawerValue.Open) focus.clearFocus() }
+    }
     // Gone back to the card: from here the shared transition moves it.
     var collapsing by remember { mutableStateOf(false) }
     // How far the chat has gone back towards the card: by predictive Back
