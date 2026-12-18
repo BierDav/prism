@@ -509,17 +509,17 @@ pub async fn pair_argument(
 
 /// Why the workers take no MCP session from `machine`'s own registration
 /// (`prism register-t3-mcp`), or `None` when they do: every machine in the
-/// config with a T3 of its own, except the cluster machine and machines with
-/// a configured credential (Prism uses those) and machines another
-/// machine's T3 links (`via`; Prism reaches them through it).
+/// config with a T3 of its own, except machines with a configured credential
+/// (Prism uses those) and machines another machine's T3 links (`via`; Prism
+/// reaches them through it). The cluster machine renews its own session too:
+/// its configured credential (`T3_ACCESS_TOKEN`) is only the fallback while
+/// it has no unexpired one ([`crate::t3::T3Hub::load_paired_sessions`]).
 pub fn host_session_refusal(cfg: &Config, machine: &str) -> Option<String> {
     let Some(m) = cfg.machines.get(machine).filter(|m| m.has_t3()) else {
         return Some(format!("{machine} has no T3 in Prism's config."));
     };
     if machine == cfg.cluster_machine {
-        return Some(format!(
-            "{machine} is the cluster machine; Prism uses its configured T3 credential."
-        ));
+        return None;
     }
     if !m.t3_token.is_empty() {
         return Some(format!(
@@ -1027,7 +1027,6 @@ mod tests {
 
         // Only machines Prism reaches with a session of their own want one.
         for (machine, reason) in [
-            ("david-server", "is the cluster machine"),
             ("david-mm-linz", "through david-mb's T3"),
             ("builder", "configured T3 credential (BUILDER_T3_TOKEN)"),
             ("ccs-oracle-1", "has no T3"),
@@ -1057,13 +1056,17 @@ mod tests {
             .unwrap_err();
             assert!(refused.1.contains(reason), "{machine}: {refused:?}");
         }
-        assert_eq!(
-            host_session_state(&client, &cfg, "david-mb", NOW)
-                .await
-                .unwrap(),
-            json!({"machine": "david-mb", "wanted": true, "access": "full-access",
-                   "paired": false, "expiresAt": 0})
-        );
+        // The cluster machine renews its own session too, despite its
+        // configured fallback credential.
+        for machine in ["david-mb", "david-server"] {
+            assert_eq!(
+                host_session_state(&client, &cfg, machine, NOW)
+                    .await
+                    .unwrap(),
+                json!({"machine": machine, "wanted": true, "access": "full-access",
+                       "paired": false, "expiresAt": 0})
+            );
+        }
 
         let payload = |origin: &str, token: &str, expires_at: i64| HostSessionPayload {
             origin: origin.into(),

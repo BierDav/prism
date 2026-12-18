@@ -529,9 +529,12 @@ whether they want a session from that machine and when theirs expires
 host mints a 30-day MCP session with its own T3 (as `register-t3-devices`
 does for the devices) and registers it (`PUT /v1/t3/mcp-session`), with the
 access the session had (default `full-access`). So a new database or an
-expiring session needs nobody. Today that is david-mb: the cluster machine
-uses its configured credential, and david-mm-linz is reached through
-david-mb's T3 (`via`).
+expiring session needs nobody. Today that is david-mb and the cluster
+machine, david-server; david-mm-linz is reached through david-mb's T3
+(`via`). The cluster machine's configured credential (`T3_ACCESS_TOKEN`,
+selfhosted-platform's `scripts/setup-alerting-t3.py`) is only the fallback
+until it has registered a session and after its session expired; its expiry
+notice stays quiet while the session is current.
 
 To pair Prism by hand with any other machine's T3, or to choose its access,
 create a fresh pairing link in that machine's T3 access settings, then pass

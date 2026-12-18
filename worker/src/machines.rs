@@ -185,9 +185,7 @@ pub fn machine_list(
         } else {
             ("not reachable".into(), false)
         };
-        if let Some(s) = sessions.iter().find(|s| &s.machine == name)
-            && !is_cluster_client(cfg, name)
-        {
+        if let Some(s) = sessions.iter().find(|s| &s.machine == name) {
             r.detail = session_detail(s.expires_at, now);
         }
     }
@@ -301,13 +299,7 @@ pub async fn list_machines(
     let sessions = client.list_t3_sessions().await.map_err(|e| e.to_string())?;
     let alerts = client.alert_rows().await.map_err(|e| e.to_string())?;
     let hub = T3Hub::new(Arc::clone(cfg), Arc::clone(secrets));
-    hub.load_paired_sessions(
-        &sessions
-            .iter()
-            .filter(|s| !is_cluster_client(cfg, &s.machine))
-            .cloned()
-            .collect::<Vec<_>>(),
-    );
+    hub.load_paired_sessions(&sessions);
     let mut targets: BTreeSet<String> = session_clients(cfg, &sessions).into_iter().collect();
     targets.extend(
         cfg.machines

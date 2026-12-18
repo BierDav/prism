@@ -532,7 +532,16 @@ impl T3Hub {
     }
 
     /// Loads paired T3 sessions from Rocky so `T3Hub` can call paired machines.
+    ///
+    /// The cluster machine registers and renews its own session like any T3
+    /// host (`prism register-t3-mcp`), so its unexpired session takes the
+    /// place of the configured credential (`T3_ACCESS_TOKEN`), which stays
+    /// the fallback until the first registration and after an expiry.
     pub fn load_paired_sessions(&self, sessions: &[rocky_prism::T3SessionRow]) {
+        self.load_paired_sessions_at(sessions, chrono::Utc::now().timestamp());
+    }
+
+    pub(crate) fn load_paired_sessions_at(&self, sessions: &[rocky_prism::T3SessionRow], now: i64) {
         let mut clients = self.clients.lock().expect("clients lock");
         for s in sessions {
             if s.machine.is_empty() || s.origin.is_empty() || s.token.is_empty() {
@@ -541,13 +550,22 @@ impl T3Hub {
             let url = format!("{}/mcp", s.origin.trim_end_matches('/'));
             let tok = s.token.clone();
             let key = if self.is_cluster_client(&s.machine) {
-                if self.endpoint(&s.machine).is_some() {
+                if s.expires_at != 0 && s.expires_at <= now {
+                    // Back to the configured credential (`client`).
+                    clients.remove("");
                     continue;
                 }
                 String::new()
             } else {
                 s.machine.clone()
             };
+            // The same session keeps its client (and its MCP session).
+            if clients
+                .get(&key)
+                .is_some_and(|c| c.url == url && (c.token)() == s.token)
+            {
+                continue;
+            }
             clients.insert(
                 key,
                 Arc::new(McpClient::new(url, Box::new(move || tok.clone()))),
@@ -1599,5 +1617,45 @@ mod tests {
             assert!(unknown(T3Error::Status(status)), "{status}");
         }
         assert!(unknown(T3Error::Other("T3 request failed".into())));
+    }
+
+    /// The cluster machine's own unexpired session replaces the configured
+    /// credential; without one, or once it expired, the configured one is
+    /// used again. The same session keeps its client.
+    #[test]
+    fn the_cluster_machines_own_session_replaces_the_configured_credential() {
+        const NOW: i64 = 1_800_000_000;
+        let cfg = Config::parse(
+            r#"{"cluster_machine": "david-server", "machines": {
+                "david-server": {"t3_url": "http://10.0.0.1:3773", "t3_token": "T3_ACCESS_TOKEN"}}}"#,
+        )
+        .expect("config");
+        let secrets: Secrets =
+            Arc::new(|name: &str| (name == "T3_ACCESS_TOKEN").then(|| "configured".to_string()));
+        let hub = T3Hub::new(Arc::new(cfg), secrets);
+        let token = |hub: &T3Hub| (hub.client("david-server").expect("client").token)();
+        let row = |expires_at: i64| rocky_prism::T3SessionRow {
+            machine: "david-server".into(),
+            origin: "http://10.0.0.1:3773".into(),
+            token: "renewed".into(),
+            expires_at,
+            ..rocky_prism::T3SessionRow::default()
+        };
+
+        assert_eq!(token(&hub), "configured");
+        hub.load_paired_sessions_at(&[row(NOW + 86_400)], NOW);
+        assert_eq!(token(&hub), "renewed");
+        assert_eq!(
+            hub.client("").expect("client").url,
+            "http://10.0.0.1:3773/mcp"
+        );
+        let first = hub.client("david-server").expect("client");
+        hub.load_paired_sessions_at(&[row(NOW + 86_400)], NOW);
+        assert!(Arc::ptr_eq(
+            &first,
+            &hub.client("david-server").expect("client")
+        ));
+        hub.load_paired_sessions_at(&[row(NOW)], NOW);
+        assert_eq!(token(&hub), "configured");
     }
 }
