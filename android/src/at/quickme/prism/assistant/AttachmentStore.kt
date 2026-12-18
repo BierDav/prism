@@ -36,6 +36,9 @@ internal object AttachmentStore {
     const val KEEP = 40
     const val KEEP_BYTES = 400L * 1024 * 1024
 
+    /** How old a folder without its meta is before it counts as a copy cut short. */
+    private const val ORPHAN_MS = 10 * 60_000L
+
     /** What is kept of one attachment. */
     @Serializable
     data class Item(
@@ -72,13 +75,6 @@ internal object AttachmentStore {
     }
 
     fun item(context: Context, id: String): Item? = if (safeId(id)) readMeta(folder(context, id)) else null
-
-    /** The item [file] is the original of, when it is one of the store's. */
-    fun itemOf(context: Context, file: File?): Item? {
-        val dir = file?.parentFile ?: return null
-        if (dir.parentFile?.canonicalPath != root(context).canonicalPath) return null
-        return readMeta(dir)
-    }
 
     /** The kept attachments, most recently used first (reads the disk; call off the main thread). */
     fun recent(context: Context): List<Item> = synchronized(lock) {
@@ -119,27 +115,6 @@ internal object AttachmentStore {
         return item
     }
 
-    /** Keeps [file] (moved into the store; a camera shot in the cache). Blocking. */
-    fun adopt(context: Context, file: File, name: String, mimeType: String, camera: Boolean): Item? {
-        val id = UUID.randomUUID().toString().replace("-", "").take(20)
-        val dir = folder(context, id)
-        if (!dir.mkdirs()) return null
-        val target = File(dir, storedName(name))
-        if (!file.renameTo(target)) {
-            try {
-                file.inputStream().use { copy(it, target, Long.MAX_VALUE) }
-                file.delete()
-            } catch (e: Exception) {
-                return discard(dir)
-            }
-        }
-        val now = System.currentTimeMillis()
-        val item = Item(id, name, mimeType, target.length(), now, now, camera = camera)
-        writeMeta(dir, item)
-        prune(context)
-        return item
-    }
-
     /** [ids] were attached again or sent: they move to the front of Recent. Blocking. */
     fun used(context: Context, ids: Collection<String>) {
         if (ids.isEmpty()) return
@@ -152,13 +127,6 @@ internal object AttachmentStore {
                 writeMeta(dir, meta.copy(usedAt = now))
             }
         }
-        recent(context)
-    }
-
-    /** Forgets [id] (the owner removed it from Recent). Blocking. */
-    fun forget(context: Context, id: String) {
-        if (!safeId(id)) return
-        synchronized(lock) { folder(context, id).deleteRecursively() }
         recent(context)
     }
 
@@ -175,8 +143,10 @@ internal object AttachmentStore {
             bytes += item.size
             if (i >= KEEP || (i > 0 && bytes > KEEP_BYTES)) dir.deleteRecursively()
         }
-        // Folders without their meta (a copy cut short) go too.
-        root(context).listFiles()?.filter { it.isDirectory && !File(it, META).isFile }?.forEach { it.deleteRecursively() }
+        // Folders without their meta go too: a copy cut short, not one
+        // still being written (several picks are kept at once).
+        val stale = System.currentTimeMillis() - ORPHAN_MS
+        root(context).listFiles()?.filter { it.isDirectory && !File(it, META).isFile && it.lastModified() < stale }?.forEach { it.deleteRecursively() }
         _recent.value = null
         recent(context)
     }

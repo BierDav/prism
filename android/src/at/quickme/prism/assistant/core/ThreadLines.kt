@@ -43,7 +43,10 @@ object ThreadLines {
         when (item.type) {
             "user_message" -> {
                 if (launch != null && isLaunch(item, launch)) return@mapNotNull null
-                ownerWords(item.text).takeIf { it.isNotBlank() }?.let { Entry.User(id, it) }
+                // Only files, no words: still a row, with their chips.
+                val words = ownerWords(item.text)
+                val names = attachedNames(item.text)
+                if (words.isBlank() && names.isEmpty()) null else Entry.User(id, words, attachments = names)
             }
             "assistant_message" -> item.text.trim().takeIf { it.isNotEmpty() }
                 ?.let { Entry.Answer(id, it + if (item.truncated) "…" else "") }
@@ -85,6 +88,24 @@ object ThreadLines {
             if (text.startsWith(marker)) end = 0
         }
         return text.substring(0, end).trim()
+    }
+
+    /**
+     * The names in [text]'s `[Attachments]` block (T3AssistantPrompt.format),
+     * what the owner attached: the screenshot Prism adds left out.
+     */
+    fun attachedNames(text: String): List<String> {
+        val start = if (text.startsWith("[Attachments]")) 0 else text.indexOf("\n\n[Attachments]").takeIf { it >= 0 }?.plus(2) ?: return emptyList()
+        val names = ArrayList<String>()
+        var fenced = false
+        for (line in text.substring(start).lineSequence().drop(1)) {
+            if (line == "```") fenced = !fenced
+            else if (!fenced && line.startsWith("[")) break
+            else if (!fenced && line.startsWith("- ") && line.endsWith(")") && !line.endsWith(", screenshot)")) {
+                names += line.removePrefix("- ").substringBeforeLast(" (")
+            }
+        }
+        return names
     }
 
     /** A step's line: its title, else its first line of text, else its type in words. */

@@ -122,9 +122,10 @@ impl Wake {
             if let Some(at) = self.last_change {
                 tokio::time::sleep_until(at + WAKE_GAP).await;
             }
+            // The ticker keeps its own time: changes coming steadily (the
+            // loop's own writes among them) must not put off the tick's
+            // other work.
             self.last_change = Some(tokio::time::Instant::now());
-            // The run it starts covers the tick that was due.
-            self.ticker.reset();
         }
         woke
     }

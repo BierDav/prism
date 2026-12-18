@@ -134,8 +134,12 @@ internal class PeekItem(
     }
 }
 
-/** A peek open: [item], grown out of [from] (the chip's bounds in the window) with [fromRadius] corners. */
-internal class Peek(val item: PeekItem, val from: Rect, val fromRadius: Dp)
+/**
+ * A peek open: [item], grown out of [from] (the chip's bounds in the window)
+ * with [fromRadius] corners. [source] is the chip tapped: one attachment can
+ * show on several (in the composer and a sent message, sent twice).
+ */
+internal class Peek(val item: PeekItem, val from: Rect, val fromRadius: Dp, val source: Any)
 
 /** The window's peek: one at a time. */
 @Stable
@@ -143,11 +147,11 @@ internal class PeekState {
     var shown by mutableStateOf<Peek?>(null)
         private set
 
-    /** The chips' bounds, by key: where a peek closes back to as the chip moves. */
-    internal val sources = HashMap<String, Rect>()
+    /** The chips' bounds, by chip: where a peek closes back to as the chip moves. */
+    internal val sources = HashMap<Any, Rect>()
 
-    fun open(item: PeekItem, from: Rect, fromRadius: Dp) {
-        shown = Peek(item, from, fromRadius)
+    fun open(item: PeekItem, from: Rect, fromRadius: Dp, source: Any) {
+        shown = Peek(item, from, fromRadius, source)
     }
 
     internal fun gone() {
@@ -181,14 +185,16 @@ internal fun Modifier.peekSource(item: PeekItem?, radius: Dp, label: String = "P
     val peek = LocalPeek.current
     if (peek == null || item == null) return@composed this
     var bounds by remember { mutableStateOf(Rect.Zero) }
-    val open = peek.shown?.item?.key == item.key
+    val chip = remember { Any() }
+    androidx.compose.runtime.DisposableEffect(chip) { onDispose { peek.sources.remove(chip) } }
+    val open = peek.shown?.source === chip
     this
         .onGloballyPositioned {
             bounds = it.boundsInRoot()
-            peek.sources[item.key] = bounds
+            peek.sources[chip] = bounds
         }
         .graphicsLayer { alpha = if (open) 0f else 1f }
-        .clickable(role = Role.Button, onClickLabel = label) { peek.open(item, bounds, radius) }
+        .clickable(role = Role.Button, onClickLabel = label) { peek.open(item, bounds, radius, chip) }
 }
 
 /** Small pictures of kept attachments, by ID and size: the chips and the Recent row. */
@@ -267,7 +273,19 @@ private suspend fun read(context: Context, item: PeekItem, width: Int): Body = w
                 }
             }
             isText(item.mimeType) -> {
-                val all = file?.let { f -> f.inputStream().use { it.readNBytes(TEXT_BYTES + 1) } } ?: bytes!!
+                // Not readNBytes(Int): that is API 33, Prism runs from 31.
+                val all = file?.let { f ->
+                    f.inputStream().use { input ->
+                        val buf = ByteArray(TEXT_BYTES + 1)
+                        var n = 0
+                        while (n < buf.size) {
+                            val r = input.read(buf, n, buf.size - n)
+                            if (r < 0) break
+                            n += r
+                        }
+                        buf.copyOf(n)
+                    }
+                } ?: bytes!!
                 val cut = all.size > TEXT_BYTES
                 Body.Plain(String(all, 0, minOf(all.size, TEXT_BYTES), Charsets.UTF_8), cut)
             }
@@ -348,7 +366,7 @@ private fun PeekOverlay(state: PeekState, peek: Peek, onOpen: ((android.content.
             top + (maxH - h) / 2f + h + dragged.coerceAtLeast(0f),
         )
         // Back to where the chip is now (the list may have scrolled).
-        val from = state.sources[item.key] ?: peek.from
+        val from = state.sources[peek.source] ?: peek.from
         val rect = Rect(
             mix(from.left, to.left, p),
             mix(from.top, to.top, p),

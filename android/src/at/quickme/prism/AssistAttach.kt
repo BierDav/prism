@@ -287,17 +287,20 @@ private fun AttachmentChip(item: Attached, colors: AttachColors, onRemove: () ->
         if (image != null) {
             Image(image, null, Modifier.size(40.dp).clip(CircleShape).peekSource(peek, 20.dp, "Preview"), contentScale = ContentScale.Crop)
         } else {
-            Box(Modifier.size(48.dp).clip(CircleShape).peekSource(peek, 24.dp, "Preview ${a.name}").background(colors.chip), contentAlignment = Alignment.Center) {
-                Icon(GeminiIcons.AttachFile, null, Modifier.size(24.dp), tint = colors.onTile)
+            // The icon and the name, one target: the peek grows out of both.
+            Row(Modifier.clip(CircleShape).peekSource(peek, 24.dp, "Preview ${a.name}"), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(48.dp).background(colors.chip, CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(GeminiIcons.AttachFile, null, Modifier.size(24.dp), tint = colors.onTile)
+                }
+                Text(
+                    a.name,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontSize = LabelStyleSize, lineHeight = LabelLineHeight),
+                    color = colors.onTile,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 180.dp).padding(start = 4.dp),
+                )
             }
-            Text(
-                a.name,
-                style = MaterialTheme.typography.bodyLarge.copy(fontSize = LabelStyleSize, lineHeight = LabelLineHeight),
-                color = colors.onTile,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 180.dp),
-            )
         }
         Box(
             Modifier

@@ -78,6 +78,7 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import at.quickme.prism.shared.Agent
+import at.quickme.prism.shared.CatalogProject
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.StoredEntry
@@ -86,6 +87,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -446,10 +448,32 @@ class AssistantSession(
         return picked
     }
 
+    /**
+     * The project catalog, fetched as a turn starts (at most every
+     * [CATALOG_MS]) so a hand-off's pick waits only on the model.
+     */
+    private var catalogFetch: Deferred<List<CatalogProject>?>? = null
+    private var catalogAt = 0L
+
+    private fun prefetchCatalog() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (catalogFetch != null && now - catalogAt < CATALOG_MS) return
+        catalogAt = now
+        catalogFetch = turnScope.async(Dispatchers.IO) {
+            try {
+                PrismApi.call(app) { projects() }.projects
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
+
     /** Asks the assistant's gateway which project [request] is about (ProjectPick); null when it can't tell. */
     private suspend fun pickProject(request: String): String? = try {
         val key = Settings.assistantApiKey(app)
-        val catalog = PrismApi.call(app) { projects() }.projects
+        val catalog = catalogFetch?.await() ?: PrismApi.call(app) { projects() }.projects
         val user = ProjectPick.prompt(catalog, request)
         if (key.isBlank() || user == null) null else {
             // The text model picked on the Phone tab, else dictation's (a fast one).
@@ -483,6 +507,7 @@ class AssistantSession(
     }
 
     private suspend fun runKoog(t: Turns.Turn, screen: String, turnCapture: ScreenCapture) {
+        prefetchCatalog()
         val mine = t.conversation
         val (text, attachments, shown) = t.message
         val model = AssistantModel.forTurn(app)
@@ -987,6 +1012,7 @@ class AssistantSession(
         private const val TAG = "PrismAssistant"
         /** How long the phone picks a new thread's project before it leaves that to the leader. */
         private const val PICK_MS = 2_000L
+        private const val CATALOG_MS = 10 * 60_000L
         private const val PICTURES_NOTE = "The files sent with the request above: the phone's screen as the owner sent it, and what they attached, as the original files."
         private val readOnlyTools = setOf(
             Tools.WEATHER, Tools.FIND_CONTACTS, Tools.CALL_HISTORY, Tools.CALENDAR,
