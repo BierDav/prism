@@ -3,12 +3,6 @@
 package at.quickme.prism.ui
 
 import at.quickme.prism.shared.Severity as AlertLevel
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -48,13 +42,19 @@ import androidx.compose.material3.toPath
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.onFocusChanged
@@ -86,6 +86,10 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.graphics.shapes.Morph
 import androidx.graphics.shapes.RoundedPolygon
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.flow.collectLatest
 
 // --- Listening to the app's state holders ---
 
@@ -432,8 +436,8 @@ fun EmptyState(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        val spin = rememberInfiniteTransition(label = "empty")
-        val angle by spin.animateFloat(0f, 360f, infiniteRepeatable(tween(24_000, easing = LinearEasing)), label = "angle")
+        val clock = loopClock()
+        val angle = ((clock.value % EMPTY_TURN_MS) * 360 / EMPTY_TURN_MS).toFloat()
         ShapedIcon(icon, MaterialShapes.Cookie12Sided, MaterialTheme.colorScheme.secondaryContainer,
             MaterialTheme.colorScheme.onSecondaryContainer, size = 88.dp, rotation = angle)
         Text(title, style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
@@ -464,11 +468,10 @@ fun Modifier.dashedBorder(color: Color, radius: Dp = 20.dp): Modifier = drawBehi
  */
 @Composable
 fun SpectrumGlyph(modifier: Modifier = Modifier, animate: Boolean = true, glass: Color = LocalContentColor.current) {
-    val t = if (animate) {
-        val transition = rememberInfiniteTransition(label = "spectrum")
-        transition.animateFloat(0f, 1f, infiniteRepeatable(tween(2_800, easing = LinearEasing), RepeatMode.Reverse), label = "t").value
-    } else 1f
+    val clock = if (animate) loopClock() else null
     Canvas(modifier) {
+        // 0 to 1 and back, BREATH_MS each way; read here, so only the drawing follows it.
+        val t = clock?.let { 1f - kotlin.math.abs((it.value % (2 * BREATH_MS)).toFloat() / BREATH_MS - 1f) } ?: 1f
         // The glyph's box in the icon's 108 canvas: x 21..86, y 25..74.
         val s = minOf(size.width / 65f, size.height / 49f)
         val ox = (size.width - 65f * s) / 2 - 21f * s
@@ -498,6 +501,34 @@ fun SpectrumGlyph(modifier: Modifier = Modifier, animate: Boolean = true, glass:
         val face = Path().apply { moveTo(apex.x, apex.y); lineTo(br.x, br.y); lineTo(faceBase.x, faceBase.y); close() }
         drawPath(face, Color.Black.copy(alpha = 0.16f))
     }
+}
+
+private const val BREATH_MS = 2_800L
+private const val EMPTY_TURN_MS = 24_000L
+
+/**
+ * Elapsed animation time for the inbox decorations. The clock holds its phase
+ * while the activity is paused, including behind the assistant overlay, and
+ * while Android's Animator duration scale is zero.
+ */
+@Composable
+private fun loopClock(): State<Double> {
+    val ms = remember { mutableDoubleStateOf(0.0) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        val motionScale = coroutineContext[MotionDurationScale]
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            snapshotFlow { motionScale?.scaleFactor ?: 1f }.collectLatest { scale ->
+                if (scale <= 0f) return@collectLatest
+                var last = withFrameMillis { it }
+                while (true) withFrameMillis { now ->
+                    ms.doubleValue += (now - last) / scale.toDouble()
+                    last = now
+                }
+            }
+        }
+    }
+    return ms
 }
 
 /** Time since a Unix timestamp, as the Mac says it. */
