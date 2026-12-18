@@ -131,6 +131,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.foundation.ScrollState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -237,6 +238,7 @@ import at.quickme.prism.ui.rememberScreenCorners
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.Channel
@@ -577,7 +579,15 @@ private fun Assist(
     // What the owner attached with the +; it goes with the next send. The
     // overlay keeps it (and the draft) while a picker or the camera is open.
     val attached = remember { mutableStateListOf<Attached>() }
+    val attachmentScroll = remember { ScrollState(0) }
     var menuOpen by remember { mutableStateOf(false) }
+    var cameraOpening by remember { mutableStateOf<Any?>(null) }
+
+    fun setAttachMenuOpen(open: Boolean) {
+        if (!open) cameraOpening = null
+        menuOpen = open
+    }
+
     var reading by remember { mutableIntStateOf(0) }
     // The card dragged up (or the panel's open button): the conversation full
     // screen, in this window, the card growing into it (a shared transition).
@@ -613,13 +623,51 @@ private fun Assist(
         attached.addAll(items.take(room.coerceAtLeast(0)))
     }
 
+    /**
+     * A photo the camera is still processing: its chip shows at once, with
+     * the camera's quick picture of it where there is one, and the photo is
+     * read once written. A send waits for it.
+     */
+    fun attachPhoto(photo: CameraPhoto) {
+        if (attached.size >= AttachmentRules.MAX_ATTACHMENTS) {
+            sendError = AttachmentRules.tooMany()
+            photo.discard()
+            return
+        }
+        val item = Attached()
+        attached.add(item)
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val preview = launch { snapshotFlow { photo.preview }.first { it != null }?.let(item::preview) }
+            val read = try {
+                val uri = photo.saved.await()
+                if (uri != null && !item.removed) AttachmentReader.read(context, uri, camera = true) else null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("PrismAssist", "Reading the photo failed", e)
+                Read.Failed("Couldn't read the photo. Try again.")
+            } finally {
+                preview.cancel()
+                photo.discard()
+            }
+            if (item.removed) return@launch
+            if (read is Read.Ok) {
+                item.ready(read.attached)
+            } else {
+                item.failed()
+                attached.remove(item)
+                sendError = (read as? Read.Failed)?.message ?: CAPTURE_FAILED
+            }
+        }
+    }
+
     /** Reads what a picker gave, in order, and says what couldn't be attached. */
-    fun attachUris(uris: List<android.net.Uri>, camera: Boolean = false) {
+    fun attachUris(uris: List<android.net.Uri>) {
         if (uris.isEmpty()) return
         reading++
         scope.launch {
             try {
-                val read = uris.map { AttachmentReader.read(context, it, camera) }
+                val read = uris.map { AttachmentReader.read(context, it) }
                 attach(read.filterIsInstance<Read.Ok>().map { it.attached })
                 read.filterIsInstance<Read.Failed>().firstOrNull()?.let { sendError = it.message }
             } finally {
@@ -633,8 +681,6 @@ private fun Assist(
     ) { attachUris(it) }
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { attachUris(it) }
     // The camera in the + menu (AssistCamera.kt), open while the menu is.
-    var cameraOpen by remember { mutableStateOf(false) }
-    LaunchedEffect(menuOpen) { if (!menuOpen) cameraOpen = false }
     // Frozen screen for Circle to Attach (CircleToAttach.kt); non-null while circling.
     var circleFrame by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     // A capture for it under way: one at a time.
@@ -645,8 +691,7 @@ private fun Assist(
      * the camera and the + menu close first: only one camera is ever bound.
      */
     fun showFull(on: Boolean) {
-        cameraOpen = false
-        menuOpen = false
+        setAttachMenuOpen(false)
         // Full screen, nothing listens: the chat has no bars to show it.
         if (on) voice.cancel()
         // The other layout's field takes the focus as it appears: the keyboard
@@ -663,12 +708,14 @@ private fun Assist(
         if (!unlock()) "Unlock the phone first." else session.act(id, action)
     }
     val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) cameraOpen = true else sendError = "Prism may not use the camera."
+        if (granted) {
+            if (menuOpen && !leaving) cameraOpening = Any()
+        } else sendError = "Prism may not use the camera."
     }
 
     /** Opens a picker over the overlay, once the phone is unlocked (none shows over the lock screen). */
     fun pick(open: () -> Unit) {
-        menuOpen = false
+        setAttachMenuOpen(false)
         if (attached.size >= AttachmentRules.MAX_ATTACHMENTS) {
             sendError = AttachmentRules.tooMany()
             return
@@ -711,14 +758,14 @@ private fun Assist(
     }
     // Kept while in the composer: the store's pruning leaves their originals for the thread.
     LaunchedEffect(Unit) {
-        snapshotFlow { attached.mapNotNullTo(HashSet()) { it.attachment.storeId } }
+        snapshotFlow { attached.mapNotNullTo(HashSet()) { it.attachment?.storeId } }
             .collect { at.quickme.prism.assistant.AttachmentStore.held = it }
     }
 
     val attachActions = AttachActions(
         camera = {
             if (attached.size >= AttachmentRules.MAX_ATTACHMENTS) {
-                menuOpen = false
+                setAttachMenuOpen(false)
                 sendError = AttachmentRules.tooMany()
             } else {
                 keyboard?.hide()
@@ -727,7 +774,7 @@ private fun Assist(
                 // As the phone's tools: the Device Owner grants itself CAMERA
                 // (Grants); without that, Android asks the owner.
                 val granted = runCatching { Grants.require(context, Manifest.permission.CAMERA) }.isSuccess
-                if (granted) cameraOpen = true else cameraPermission.launch(Manifest.permission.CAMERA)
+                if (granted) cameraOpening = Any() else cameraPermission.launch(Manifest.permission.CAMERA)
             }
         },
         photos = {
@@ -735,7 +782,7 @@ private fun Assist(
         },
         files = { pick { filePicker.launch(arrayOf("*/*")) } },
         circle = {
-            menuOpen = false
+            setAttachMenuOpen(false)
             if (circleCapturing || circleFrame != null) {
                 // Already on its way.
             } else if (attached.size >= AttachmentRules.MAX_ATTACHMENTS) {
@@ -764,9 +811,9 @@ private fun Assist(
                 }
             }
         },
-        recent = recentAttachments.filter { item -> attached.none { it.attachment.storeId == item.id } },
+        recent = recentAttachments.filter { item -> attached.none { it.attachment?.storeId == item.id } },
         onRecent = { item ->
-            menuOpen = false
+            setAttachMenuOpen(false)
             if (attached.size >= AttachmentRules.MAX_ATTACHMENTS) {
                 sendError = AttachmentRules.tooMany()
             } else {
@@ -783,16 +830,24 @@ private fun Assist(
                 }
             }
         },
-        cameraSheet = if (!cameraOpen) null else ({
-            InlineCamera(
-                onPhoto = { uri ->
-                    cameraOpen = false
-                    menuOpen = false
-                    attachUris(listOf(uri), camera = true)
-                },
-                onClose = { cameraOpen = false },
-            )
-        }),
+        cameraSheet = cameraOpening?.let { opening ->
+            val sheet: @Composable () -> Unit = {
+                androidx.compose.runtime.key(opening) {
+                    InlineCamera(
+                        onPhoto = { photo ->
+                            if (cameraOpening === opening && menuOpen && !leaving) {
+                                setAttachMenuOpen(false)
+                                attachPhoto(photo)
+                            } else {
+                                photo.discard()
+                            }
+                        },
+                        onClose = { if (cameraOpening === opening) cameraOpening = null },
+                    )
+                }
+            }
+            sheet
+        },
     )
     fun progress(): Float = if (reducedMotion) 0f else back.value
 
@@ -950,12 +1005,13 @@ private fun Assist(
 
     /** Sends typed or spoken text through the current conversation's route. */
     fun send(spoken: String? = null) {
-        val request = (spoken ?: text).trim()
-        val files = attached.map { it.attachment }
-        if (request.isEmpty() && files.isEmpty()) return
+        val draft = text
+        val request = (spoken ?: draft).trim()
+        val items = attached.toList()
+        if (request.isEmpty() && items.isEmpty()) return
         if (sending || reading > 0 || leaving) return
         val target = session
-        menuOpen = false
+        setAttachMenuOpen(false)
         sendError = null
         sending = true
         val spokenTurn = spoken != null
@@ -973,11 +1029,19 @@ private fun Assist(
                     return@launch
                 }
                 if (session !== target) return@launch
-                if (!spokenTurn) {
+                // A photo the camera is still processing: the send waits for it,
+                // and nothing goes if it failed (its error shows; the rest stays).
+                for (item in items) {
+                    if (item.await() == null && !item.removed) return@launch
+                }
+                val files = items.filter { it in attached }.mapNotNull { it.attachment }
+                if (request.isEmpty() && files.isEmpty()) return@launch
+                if (session !== target) return@launch
+                if (!spokenTurn && text == draft) {
                     memory.clearDraft()
                     text = ""
                 }
-                attached.removeAll { it.attachment in files }
+                attached.removeAll { it in items }
                 // Sent: first in the + menu's Recent row; into a thread, its chips kept for the thread's copy.
                 val kept = files.mapNotNull { it.sentFile() }
                 if (kept.isNotEmpty()) {
@@ -1125,7 +1189,7 @@ private fun Assist(
     }
     // Full screen, Back takes the chat back into the card (HistoryChat, predictively).
     // With the + menu open, Back closes the menu first.
-    BackHandler(enabled = menuOpen && circleFrame == null) { menuOpen = false }
+    BackHandler(enabled = menuOpen && circleFrame == null) { setAttachMenuOpen(false) }
 
     val corners = rememberScreenCorners()
     // The glow in Gemini's colours: the primary's energy colour round the
@@ -1267,7 +1331,7 @@ private fun Assist(
                     indication = null,
                     onClickLabel = "Close Prism",
                     // A tap beside the + menu closes the menu, not the overlay.
-                    onClick = { if (menuOpen) menuOpen = false else close() },
+                    onClick = { if (menuOpen) setAttachMenuOpen(false) else close() },
                 ),
         )
         val following = handoff != null
@@ -1312,7 +1376,7 @@ private fun Assist(
         // keyboard does: its preview then fills as much of the screen's
         // width as the card can (AssistCamera.kt).
         val cameraWide by androidx.compose.animation.core.animateFloatAsState(
-            if (cameraOpen && menuOpen) 1f else 0f,
+            if (cameraOpening != null && menuOpen) 1f else 0f,
             if (reducedMotion) snap() else tween(300, easing = Decelerate),
             label = "cameraWide",
         )
@@ -1371,10 +1435,15 @@ private fun Assist(
             voice = voice,
             onMic = ::listen,
             attachments = attached,
-            onRemove = { attached.remove(it) },
+            // The outgoing row keeps its offset while the visible row measures the new scroll range.
+            attachmentScroll = if (ghost || flat != full) remember { ScrollState(attachmentScroll.value) } else attachmentScroll,
+            onRemove = {
+                it.remove()
+                attached.remove(it)
+            },
             attach = if (!ghost) attachActions else null,
             menuOpen = menuOpen,
-            onMenu = { menuOpen = it },
+            onMenu = ::setAttachMenuOpen,
             // The halo goes round the card alone, as Gemini's (its input
             // page's halo tracks the plate, ccrj: INVOCATION, not the chips
             // above it); round the composer as a whole while an answer shows;
@@ -1598,6 +1667,7 @@ private fun Assist(
                     field = part("prism-field"),
                     mic = part("prism-mic"),
                     send = part("prism-send"),
+                    attachments = part("prism-attachments"),
                 )
                 // The panel and the chips leave as the card grows and come back
                 // as the chat has shrunk; already there when the gesture that
@@ -1865,6 +1935,7 @@ internal class ComposerParts(
     val field: Modifier = Modifier,
     val mic: Modifier = Modifier,
     val send: Modifier = Modifier,
+    val attachments: Modifier = Modifier,
 ) {
     companion object {
         val None = ComposerParts()
@@ -1919,6 +1990,7 @@ internal fun AssistComposer(
     onMic: (() -> Unit)? = null,
     /** What is attached, shown at the top of the card. */
     attachments: List<Attached> = emptyList(),
+    attachmentScroll: ScrollState? = null,
     onRemove: (Attached) -> Unit = {},
     /** The + menu's actions; without them the + is off. */
     attach: AttachActions? = null,
@@ -1993,6 +2065,7 @@ internal fun AssistComposer(
             voice = voice,
             onMic = onMic,
             attachments = attachments,
+            attachmentScroll = attachmentScroll,
             onRemove = onRemove,
             // While Prism listens, the + stops the listening (what was heard is
             // dropped) and opens the menu.
@@ -2064,6 +2137,7 @@ private fun Composer(
     voice: VoiceInput?,
     onMic: (() -> Unit)?,
     attachments: List<Attached>,
+    attachmentScroll: ScrollState?,
     onRemove: (Attached) -> Unit,
     /** The +: opens or closes the attach menu; null when there is none. */
     onPlus: (() -> Unit)?,
@@ -2397,7 +2471,9 @@ private fun Composer(
                     )
                 }
                 // Always a child, even with nothing attached (then 0 tall).
-                Box { AttachmentRow(attachments, onRemove, animate) }
+                Box(Modifier.then(parts.attachments)) {
+                    AttachmentRow(attachments, onRemove, animate, scroll = attachmentScroll)
+                }
             },
         ) { measurables, constraints ->
             val (plusM, fieldM, trailingM) = measurables

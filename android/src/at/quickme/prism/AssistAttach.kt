@@ -38,6 +38,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -56,16 +57,19 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -230,7 +234,13 @@ private fun AttachTile(icon: ImageVector, label: String, colors: AttachColors, o
 
 /** What is attached, at the top of the input card; nothing when empty. */
 @Composable
-internal fun AttachmentRow(attachments: List<Attached>, onRemove: (Attached) -> Unit, animate: Boolean, modifier: Modifier = Modifier) {
+internal fun AttachmentRow(
+    attachments: List<Attached>,
+    onRemove: (Attached) -> Unit,
+    animate: Boolean,
+    modifier: Modifier = Modifier,
+    scroll: ScrollState? = null,
+) {
     val colors = attachColors()
     AnimatedVisibility(
         visible = attachments.isNotEmpty(),
@@ -241,15 +251,17 @@ internal fun AttachmentRow(attachments: List<Attached>, onRemove: (Attached) -> 
         Row(
             Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
+                .horizontalScroll(scroll ?: rememberScrollState())
                 .padding(start = 12.dp, end = 12.dp, top = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             attachments.forEach { item ->
                 androidx.compose.runtime.key(item) {
-                    // Each new one grows in where it lands.
-                    val shown = remember { MutableTransitionState(!animate).apply { targetState = true } }
+                    // Each new one grows in where it lands, once: the other
+                    // layout's row (the card's, the full-screen chat's) has it there.
+                    val shown = remember { MutableTransitionState(!animate || item.shown).apply { targetState = true } }
+                    SideEffect { item.shown = true }
                     AnimatedVisibility(
                         visibleState = shown,
                         enter = if (animate) scaleIn(initialScale = 0.6f) + fadeIn() else EnterTransition.None,
@@ -265,7 +277,7 @@ internal fun AttachmentRow(attachments: List<Attached>, onRemove: (Attached) -> 
 
 @Composable
 private fun AttachmentChip(item: Attached, colors: AttachColors, onRemove: () -> Unit) {
-    val a = item.attachment
+    val a = item.attachment ?: return PendingPhotoChip(item.thumbnail, colors, onRemove)
     val image = item.thumbnail
     Row(
         Modifier
@@ -302,16 +314,42 @@ private fun AttachmentChip(item: Attached, colors: AttachColors, onRemove: () ->
                 )
             }
         }
-        Box(
-            Modifier
-                .size(20.dp)
-                .clip(CircleShape)
-                .background(Color.White)
-                .clickable(role = Role.Button, onClickLabel = "Remove", onClick = onRemove)
-                .semantics { contentDescription = if (a.isImage) "Remove image attachment" else "Remove attachment" },
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(GeminiIcons.Close, null, Modifier.size(16.dp), tint = Color.Black)
+        RemoveButton(if (a.isImage) "Remove image attachment" else "Remove attachment", onRemove)
+    }
+}
+
+/** A photo the camera is still processing: its quick picture where there is one, under a spinner. */
+@Composable
+private fun PendingPhotoChip(image: ImageBitmap?, colors: AttachColors, onRemove: () -> Unit) {
+    Row(
+        Modifier
+            .height(48.dp)
+            .clip(CircleShape)
+            .background(colors.chip)
+            .semantics(mergeDescendants = true) { contentDescription = "Photo attached, still processing" }
+            .padding(start = 4.dp, end = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(Modifier.size(40.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.3f)), contentAlignment = Alignment.Center) {
+            if (image != null) Image(image, null, Modifier.size(40.dp), contentScale = ContentScale.Crop)
+            CircularProgressIndicator(Modifier.size(22.dp), color = Color.White, strokeWidth = 2.dp)
         }
+        RemoveButton("Remove image attachment", onRemove)
+    }
+}
+
+@Composable
+private fun RemoveButton(description: String, onRemove: () -> Unit) {
+    Box(
+        Modifier
+            .size(20.dp)
+            .clip(CircleShape)
+            .background(Color.White)
+            .clickable(role = Role.Button, onClickLabel = "Remove", onClick = onRemove)
+            .semantics { contentDescription = description },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(GeminiIcons.Close, null, Modifier.size(16.dp), tint = Color.Black)
     }
 }
