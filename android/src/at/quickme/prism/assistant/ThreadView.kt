@@ -99,10 +99,10 @@ internal fun LazyListScope.threadItems(
                 else -> Entrance.RISE
             }
             Box(Modifier.animateItem().entrance(fresh, kind)) {
-                // A follow-up's attachments: kept here as it was sent (ThreadFiles).
+                // A follow-up's attachments: kept here as it was sent (ThreadSentFiles).
                 val shown = if (e is Entry.User) {
                     val context = androidx.compose.ui.platform.LocalContext.current
-                    val files = remember(e.id, e.text) { ThreadFiles.of(context, agent.agentId, e.text) }
+                    val files = remember(e.id, e.text) { ThreadSentFiles.of(context, agent.agentId, e.text) }
                     if (files.isEmpty()) e else e.copy(files = files, attachments = files.map { it.name })
                 } else e
                 ThreadEntry(shown, now, streaming = e.id == streaming)

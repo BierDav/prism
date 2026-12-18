@@ -228,7 +228,7 @@ internal object AttachmentStore {
  * (ThreadLines), so its chips come from here (ThreadView). The last
  * [KEEP] threads, kept in Prism's preferences.
  */
-internal object ThreadFiles {
+internal object ThreadSentFiles {
     private const val PREFS = "thread_files"
     private const val KEEP = 30
 
