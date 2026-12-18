@@ -148,7 +148,11 @@ pub fn published(step_text: &str) -> Option<Published> {
         .clamp(MIN_HEIGHT, MAX_HEIGHT);
     Some(Published {
         attachment_id: reference["attachmentId"].as_str()?.to_string(),
-        title: if title.is_empty() { "HTML".into() } else { title },
+        title: if title.is_empty() {
+            "HTML".into()
+        } else {
+            title
+        },
         height,
         inline_html: input["html"].as_str().unwrap_or("").to_string(),
     })
@@ -307,13 +311,25 @@ mod tests {
 
     #[test]
     fn html_render_steps_are_known_by_their_tool() {
-        let text = call(json!({"html": "<p>x</p>", "title": "T", "height": 300}), json!({}));
+        let text = call(
+            json!({"html": "<p>x</p>", "title": "T", "height": 300}),
+            json!({}),
+        );
         assert!(looks_like_html_render("dynamic_tool", "completed", &text));
         assert!(!looks_like_html_render("dynamic_tool", "running", &text));
-        assert!(!looks_like_html_render("command_execution", "completed", &text));
+        assert!(!looks_like_html_render(
+            "command_execution",
+            "completed",
+            &text
+        ));
         let other = text.replace("html_render", "html_preview");
         assert!(!looks_like_html_render("dynamic_tool", "completed", &other));
-        for name in ["html_render", "t3-code.html_render", "t3-code/html_render", "mcp__t3-code__html_render"] {
+        for name in [
+            "html_render",
+            "t3-code.html_render",
+            "t3-code/html_render",
+            "mcp__t3-code__html_render",
+        ] {
             assert!(is_html_render(name), "{name}");
         }
         assert!(!is_html_render("not_html_render_really"));
@@ -339,11 +355,20 @@ mod tests {
             json!({"structuredContent": {"htmlRender": {"attachmentId": "b"}}}),
         );
         let p = published(&text).expect("published");
-        assert_eq!((p.title.as_str(), p.height, p.inline_html.as_str()), ("From file", 80, ""));
+        assert_eq!(
+            (p.title.as_str(), p.height, p.inline_html.as_str()),
+            ("From file", 80, "")
+        );
         // A failed call published nothing.
-        let failed = call(json!({"html": "x", "title": "T", "height": 100}), json!({"isError": true, "htmlRender": {"attachmentId": "c"}}));
+        let failed = call(
+            json!({"html": "x", "title": "T", "height": 100}),
+            json!({"isError": true, "htmlRender": {"attachmentId": "c"}}),
+        );
         assert!(published(&failed).is_none());
-        assert!(published("{\"toolName\": \"html_render\", \"inp").is_none(), "cut text");
+        assert!(
+            published("{\"toolName\": \"html_render\", \"inp").is_none(),
+            "cut text"
+        );
     }
 
     #[test]
@@ -354,7 +379,10 @@ mod tests {
             height: 300,
             inline_html: "<p>inline</p>".into(),
         };
-        assert_eq!(embed(&p, Some(Some("<p>stored</p>".into()))).html, "<p>stored</p>");
+        assert_eq!(
+            embed(&p, Some(Some("<p>stored</p>".into()))).html,
+            "<p>stored</p>"
+        );
         assert_eq!(embed(&p, Some(None)).state, TOO_LARGE);
         let e = embed(&p, None);
         assert_eq!((e.state.as_str(), e.html.as_str()), (OK, "<p>inline</p>"));
