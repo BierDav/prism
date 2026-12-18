@@ -1231,7 +1231,9 @@ fn session_expiry_text(cfg: &Config, machine: &str, date: &str) -> String {
 }
 
 /// Sends daily `notice` pushes when the cluster T3 token (< 7 days) or any
-/// paired T3 session (< 5 days) expires soon.
+/// paired T3 session (< 5 days) expires soon. The cluster token is only the
+/// fallback while the cluster machine has no unexpired session of its own
+/// (`prism register-t3-mcp`), so it is quiet while it has one.
 pub async fn expiry_reminders(
     client: &PrismClient,
     cfg: &Config,
@@ -1240,7 +1242,14 @@ pub async fn expiry_reminders(
     now: i64,
 ) -> Result<(), String> {
     let day = now / 86_400;
-    if let Some(raw) = secrets("T3_TOKEN_EXPIRES_AT")
+    let sessions = client.list_t3_sessions().await.map_err(|e| e.to_string())?;
+    let cluster_renews = sessions.iter().any(|s| {
+        s.machine == cfg.cluster_machine
+            && !s.token.is_empty()
+            && (s.expires_at == 0 || s.expires_at > now)
+    });
+    if !cluster_renews
+        && let Some(raw) = secrets("T3_TOKEN_EXPIRES_AT")
         && let Ok(expiry) = raw.trim().parse::<i64>()
         && expiry > 0
         && expiry - now < 7 * 86_400
@@ -1252,13 +1261,13 @@ pub async fn expiry_reminders(
             time: now,
             title: "Prism's T3 credential expires soon".into(),
             body: format!(
-                "It expires in {days} days. Run python3 scripts/setup-alerting-t3.py in selfhosted-platform and push the sealed secret to main; Prism picks it up without a restart."
+                "It expires in {days} days, and {} has registered no T3 session of its own, which it renews every hour (prism-t3-client-session, `prism register-t3-mcp`): check that job's log there, or run python3 scripts/setup-alerting-t3.py in selfhosted-platform and push the sealed secret to main; Prism picks it up without a restart.",
+                cfg.cluster_machine
             ),
             ..Notification::default()
         };
         let _ = pusher.deliver(client, &[n], now).await;
     }
-    let sessions = client.list_t3_sessions().await.map_err(|e| e.to_string())?;
     for s in sessions {
         if s.expires_at == 0 || s.expires_at - now > 5 * 86_400 {
             continue;

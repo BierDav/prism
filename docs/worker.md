@@ -753,7 +753,9 @@ The worker keeps the paths that outside callers use:
   token), the `t3_sessions` row `prism pair` stores by hand. `GET` answers
   `{machine, wanted, reason}` or `{machine, wanted, access, paired,
   expiresAt}`: only a machine in the config with a T3 of its own wants one,
-  not the cluster machine, one with a `t3_token`, or one with `via`. `PUT`
+  not one with a `t3_token` or one with `via`. The cluster machine wants one
+  too: its unexpired session replaces the configured `T3_ACCESS_TOKEN`,
+  which stays the fallback. `PUT`
   takes `{origin, token, access, expiresAt}`; the origin must be the
   machine's NetBird name, and the worker checks the token with an MCP call
   where it reaches the machine (`t3_url`, else the origin) before it stores
