@@ -225,7 +225,10 @@ std::string decodeHtmlText(std::string_view text) {
   out.reserve(text.size());
   for (size_t i = 0; i < text.size(); ++i) {
     if (text[i] == '&') {
-      size_t semi = text.find(';', i + 1);
+      // Only as far as the longest reference: a run of `&` without `;` stays linear.
+      size_t semi = text.substr(i + 1, 32).find(';');
+      if (semi != std::string_view::npos)
+        semi += i + 1;
       bool wellFormed = semi != std::string_view::npos && semi - i <= 32 && semi - i >= 3;
       if (wellFormed && text[i + 1] == '#') {
         const bool hex = text[i + 2] == 'x' || text[i + 2] == 'X';
@@ -515,6 +518,10 @@ public:
     }
   }
 
+  // The longest tag taken as one; past it, its `<` is text. Without a bound, a block of many
+  // `<a` without a `>` would scan to the block's end from each.
+  static constexpr size_t kMaxHtmlTag = 4096;
+
   // Where the tag starting at [lt] ends (one past its `>`), or npos when `<` starts no tag.
   static size_t htmlTagEnd(const std::string &html, size_t lt) {
     if (html.compare(lt, 4, "<!--") == 0) {
@@ -527,7 +534,8 @@ public:
     if (!std::isalpha(next) && next != '/' && next != '!' && next != '?')
       return std::string::npos;
     char quote = 0;
-    for (size_t i = lt + 1; i < html.size(); ++i) {
+    const size_t limit = std::min(html.size(), lt + kMaxHtmlTag);
+    for (size_t i = lt + 1; i < limit; ++i) {
       if (quote) {
         if (html[i] == quote)
           quote = 0;

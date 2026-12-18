@@ -65,6 +65,13 @@ import at.quickme.prism.assistant.core.PageSandbox
 import at.quickme.prism.shared.HtmlEmbed
 import at.quickme.prism.ui.PrismIcons
 import java.io.ByteArrayInputStream
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
+import okhttp3.CookieJar
+import okhttp3.Dns
+import okhttp3.Headers
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 /** [e] as a card: its title, the page's preview (at most PageSandbox.MAX_PREVIEW_DP tall), tapped full screen. */
 @Composable
@@ -190,13 +197,80 @@ private fun sandboxed(context: Context, interactive: Boolean, onLink: (String) -
     isHorizontalScrollBarEnabled = interactive
     // No WebChromeClient: alerts, prompts and permission requests (camera, microphone) are refused.
     webViewClient = object : WebViewClient() {
-        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
-            if (PageSandbox.allowsRequest(request.url.toString())) null
-            else WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+            val url = request.url.toString()
+            if (!PageSandbox.allowsRequest(url)) return blocked()
+            // data: and blob: stay in the page; everything else the app fetches itself (PageFetch).
+            if (!url.trim().startsWith("https:", ignoreCase = true)) return null
+            if (request.method != "GET") return blocked()
+            return PageFetch.load(url, request.requestHeaders) ?: blocked()
+        }
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             if (interactive && request.isForMainFrame && request.hasGesture()) onLink(request.url.toString())
             return true
         }
+    }
+}
+
+private fun blocked() = WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+
+/**
+ * A page's https resources, fetched by the app rather than the WebView, so
+ * PageSandbox's rule holds for where a request really goes:
+ * shouldInterceptRequest sees a public-looking name but not the address it
+ * resolves to, and only the first URL of a redirect chain. Here every name
+ * resolves through [publicOnly] (no address on the phone's own networks)
+ * and every redirect is checked again before it's followed. No cookies.
+ */
+private object PageFetch {
+    private const val MAX_REDIRECTS = 5
+
+    private val publicOnly = Dns { host ->
+        Dns.SYSTEM.lookup(host).filter { PageSandbox.isPublicAddress(it.address) }
+            .ifEmpty { throw UnknownHostException("$host has no public address") }
+    }
+
+    private val client = OkHttpClient.Builder()
+        .dns(publicOnly)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .cookieJar(CookieJar.NO_COOKIES)
+        .callTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    /** Request headers the page may send along: what it accepts, and ranges for media. */
+    private val FORWARDED = setOf("accept", "accept-language", "range", "user-agent")
+
+    fun load(url: String, headers: Map<String, String>): WebResourceResponse? {
+        val sent = Headers.Builder().apply {
+            headers.forEach { (name, value) -> if (name.lowercase() in FORWARDED) add(name, value) }
+        }.build()
+        var at = url
+        repeat(MAX_REDIRECTS + 1) {
+            if (!PageSandbox.allowsRequest(at) || !at.startsWith("https:", ignoreCase = true)) return null
+            val response = runCatching { client.newCall(Request.Builder().url(at).headers(sent).get().build()).execute() }
+                .getOrNull() ?: return null
+            if (response.isRedirect) {
+                val next = response.header("Location")?.let { response.request.url.resolve(it) }?.toString()
+                response.close()
+                at = next ?: return null
+                return@repeat
+            }
+            val body = response.body
+            val type = body.contentType()
+            val out = response.headers.toMultimap()
+                .filterKeys { it.lowercase() !in setOf("set-cookie", "content-encoding", "content-length", "transfer-encoding") }
+                .mapValues { it.value.joinToString(", ") }
+            return WebResourceResponse(
+                type?.let { "${it.type}/${it.subtype}" } ?: "application/octet-stream",
+                type?.charset()?.name(),
+                response.code,
+                response.message.ifBlank { "OK" },
+                out,
+                body.byteStream(),
+            )
+        }
+        return null
     }
 }

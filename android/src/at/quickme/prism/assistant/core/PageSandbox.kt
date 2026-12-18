@@ -23,9 +23,16 @@ object PageSandbox {
     /** The tallest preview in the thread, in dp; full screen shows all of it. */
     const val MAX_PREVIEW_DP = 320
 
-    /** Whether the page may load [url] (a script, a style, an image, a fetch). */
+    /**
+     * Whether the page may load [url] (a script, a style, an image, a fetch).
+     * `data:` and `blob:` stay inside the page and never reach a network; the
+     * page's own document is one (loadDataWithBaseURL serves it as a `data:`
+     * URL), and its policy allows them for images, fonts and scripts.
+     */
     fun allowsRequest(url: String): Boolean {
-        val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return false
+        val trimmed = url.trim()
+        if (trimmed.startsWith("data:", ignoreCase = true) || trimmed.startsWith("blob:", ignoreCase = true)) return true
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
         if (uri.scheme?.lowercase() != "https") return false
         if (uri.rawUserInfo != null) return false
         val host = uri.host?.lowercase()?.trimEnd('.') ?: return false
@@ -53,6 +60,27 @@ object PageSandbox {
         return out
     }
 
+    /**
+     * Whether [address] (4 or 16 bytes, as InetAddress gives it) is a
+     * public one: what a page's request may connect to once its name is
+     * resolved. IPv6 only in the global unicast range (2000::/3), with the
+     * IPv4 address inside 6to4 and Teredo forms checked as well.
+     */
+    fun isPublicAddress(address: ByteArray): Boolean {
+        val b = IntArray(address.size) { address[it].toInt() and 0xff }
+        return when (b.size) {
+            4 -> isPublicIpv4(b)
+            16 -> when {
+                b[0] and 0xe0 != 0x20 -> false
+                b[0] == 0x20 && b[1] == 0x02 -> isPublicIpv4(intArrayOf(b[2], b[3], b[4], b[5])) // 2002::/16, 6to4
+                b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0 -> false // 2001::/32, Teredo
+                b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8 -> false // documentation
+                else -> true
+            }
+            else -> false
+        }
+    }
+
     private fun isPublicIpv4(a: IntArray): Boolean = when {
         a[0] == 0 || a[0] == 10 || a[0] == 127 -> false
         a[0] == 100 && a[1] in 64..127 -> false // CGNAT: NetBird, Tailscale
@@ -77,10 +105,17 @@ object PageSandbox {
             "media-src https: data: blob:; worker-src blob:; connect-src 'none'; frame-src 'none'; " +
             "object-src 'none'; form-action 'none'; base-uri 'none'"
 
-    /** [html] with [CONTENT_SECURITY_POLICY] as its first element, after a doctype (before one, the page would lose standards mode). */
+    /**
+     * [html] with [CONTENT_SECURITY_POLICY] as its first element: after a
+     * doctype that opens the page (before one, the page would lose standards
+     * mode), else ahead of everything. Only HTML's own whitespace may come
+     * before that doctype, and nothing else (not a comment, whose end the
+     * parser may see elsewhere than a pattern does), so nothing of the page
+     * can run before the policy applies; a doctype always ends at its first `>`.
+     */
     fun document(html: String): String {
         val meta = "<meta http-equiv=\"Content-Security-Policy\" content=\"$CONTENT_SECURITY_POLICY\">"
-        val doctype = Regex("""^\s*(<!--.*?-->\s*)*<!doctype[^>]*>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(html)
+        val doctype = Regex("""^[ \t\n\u000c\r]*<!doctype[^>]*>""", RegexOption.IGNORE_CASE).find(html)
         return if (doctype != null) html.substring(0, doctype.range.last + 1) + meta + html.substring(doctype.range.last + 1)
         else meta + html
     }

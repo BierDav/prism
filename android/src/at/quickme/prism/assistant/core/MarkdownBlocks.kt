@@ -35,7 +35,6 @@ object MarkdownBlocks {
     private val OPEN_ATTRIBUTE = Regex("""\sopen(?=[\s=>/]|$)""", RegexOption.IGNORE_CASE)
     private val SUMMARY = Regex("""^\s*<summary\b[^>]*>([\s\S]*?)</summary\s*>""", RegexOption.IGNORE_CASE)
     private val CODE_SPAN = Regex("""(`+)[^`]*?\1""")
-    private val COMMENT = Regex("""<!--.*?-->""")
     private val TAG = Regex("""<[^>]*>""")
     private val DEFINITION = Regex("""^ {0,3}\[(?:[^\]\\]|\\.)+]:\s*\S.*$""")
 
@@ -53,6 +52,7 @@ object MarkdownBlocks {
         var foldStart = 0 // where the open fold's tag starts
         var openTagEnd = 0
         var open = false
+        var inComment = false // an HTML comment from an earlier line, not closed yet
         var lineStart = 0
         while (lineStart < markdown.length) {
             val newline = markdown.indexOf('\n', lineStart)
@@ -61,24 +61,38 @@ object MarkdownBlocks {
             val next = if (newline < 0) markdown.length else newline + 1
             // Fenced code: nothing inside counts.
             val f = fence
+            if (f == null && inComment) {
+                // Inside a comment from an earlier line: nothing counts until it closes.
+                val close = line.indexOf("-->")
+                if (close < 0) {
+                    lineStart = next
+                    continue
+                }
+            }
             if (f != null) {
                 val m = FENCE.find(line)
                 if (m != null && m.groupValues[1][0] == f.first && m.groupValues[1].length >= f.second && m.groupValues[2].isBlank()) fence = null
                 lineStart = next
                 continue
             }
-            val opened = FENCE.find(line)
+            // The line with comments blanked (one still open from an earlier line too, so offsets hold),
+            // and whether one stays open past it.
+            // Code spans first: a `<!--` in one opens no comment.
+            val (uncommented, stillInComment) = blankComments(blank(line, CODE_SPAN), inComment)
+            val wasInComment = inComment
+            inComment = stillInComment
+            val opened = if (wasInComment) null else FENCE.find(line)
             if (opened != null && !(opened.groupValues[1][0] == '`' && opened.groupValues[2].contains('`'))) {
                 fence = opened.groupValues[1][0] to opened.groupValues[1].length
                 lineStart = next
                 continue
             }
-            if (depth == 0 && !DETAILS_START.containsMatchIn(line)) {
+            if (depth == 0 && !DETAILS_START.containsMatchIn(uncommented)) {
                 lineStart = next
                 continue
             }
             // Tags on this line, outside code spans and comments (blanked, so offsets hold).
-            val scanned = blank(blank(line, COMMENT), CODE_SPAN)
+            val scanned = uncommented
             for (tag in DETAILS_TAG.findAll(scanned)) {
                 val closing = tag.groupValues[1] == "/"
                 if (!closing) {
@@ -122,6 +136,32 @@ object MarkdownBlocks {
         val body = if (summary != null) inner.substring(summary.range.last + 1) else inner
         val label = summary?.let { decodeEntities(it.groupValues[1].replace(TAG, "")).replace(Regex("""\s+"""), " ").trim() }
         return Block.Details(label?.takeIf { it.isNotEmpty() } ?: DEFAULT_SUMMARY, body, open)
+    }
+
+    /**
+     * [line] with its HTML comments blanked, starting inside one when
+     * [inComment], and whether a comment is still open at its end.
+     */
+    private fun blankComments(line: String, inComment: Boolean): Pair<String, Boolean> {
+        val out = StringBuilder(line)
+        var i = 0
+        var inside = inComment
+        while (i < line.length) {
+            if (inside) {
+                val close = line.indexOf("-->", i)
+                val end = if (close < 0) line.length else close + 3
+                for (k in i until end) out.setCharAt(k, ' ')
+                if (close < 0) return out.toString() to true
+                inside = false
+                i = end
+            } else {
+                val start = line.indexOf("<!--", i)
+                if (start < 0) break
+                inside = true
+                i = start
+            }
+        }
+        return out.toString() to inside
     }
 
     private fun blank(text: String, pattern: Regex): String =

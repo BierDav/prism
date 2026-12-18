@@ -53,6 +53,9 @@ dependencies:
   - $libs.androidx.webkit
   # shared/'s engine for Ktor here, and its replica's JNA, for Android.
   - $libs.ktor.client.okhttp
+  # The pages a thread showed (assistant/HtmlPage.kt) fetch their https
+  # resources through it, each name and redirect checked.
+  - $libs.okhttp
   - $libs.serialization.json
   # The assistant's harness (src/at/quickme/prism/assistant): JetBrains
   # Koog's agent core and its OpenAI-compatible chat client, over Koog's Ktor

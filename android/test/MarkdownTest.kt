@@ -980,6 +980,16 @@ private fun detailsChecks() {
         MarkdownBlocks.split("<details><summary>A</summary>a</details>\n<details><summary>B</summary>b</details>") == listOf(fold("A", "a"), fold("B", "b")),
         "folds one after another",
     )
+    check(
+        MarkdownBlocks.split("<details>\n<summary>Notes</summary>\n<!-- old:\n</details>\n-->\nkept\n</details>\n\nAfter.") ==
+            listOf(fold("Notes", "\n<!-- old:\n</details>\n-->\nkept\n"), Md("\n\nAfter.")),
+        "a closing tag in a comment over several lines doesn't close the fold",
+    )
+    check(
+        MarkdownBlocks.split("Use `<!--` to start one.\n\n<details>\n<summary>S</summary>\nx\n</details>") ==
+            listOf(Md("Use `<!--` to start one.\n\n"), fold("S", "\nx\n")),
+        "a comment opener in a code span opens no comment",
+    )
 
     // Math fences, as T3's app draws them: display math once closed.
     check(MarkdownBlocks.mathFences("a\n\n```math\nx^2\n\ny^2\n```\nb") == "a\n\n$$\nx^2\ny^2\n$$\nb", "a closed math fence is \$\$ math, blank lines dropped")
@@ -1008,9 +1018,18 @@ private fun sandboxChecks() {
         "https://2130706433/", "intent://x#Intent;end",
     )) check(!PageSandbox.allowsRequest(url), "blocked: $url")
     check(PageSandbox.allowsRequest("https://8.8.8.8/"), "a public address")
+    check(PageSandbox.allowsRequest("data:text/html;charset=utf-8;base64,PHA+eDwvcD4="), "the page's own document, as loadDataWithBaseURL serves it")
+    check(PageSandbox.allowsRequest("data:image/png;base64,iVBORw0KGgo=") && PageSandbox.allowsRequest("blob:null/1f2e"), "inline images and blobs")
     val doc = PageSandbox.document("<!DOCTYPE html><html><body>x</body></html>")
     check(doc.startsWith("<!DOCTYPE html><meta http-equiv=\"Content-Security-Policy\""), "the policy comes right after the doctype: ${doc.take(80)}")
     check(PageSandbox.document("<p>x</p>").startsWith("<meta http-equiv=\"Content-Security-Policy\""), "or first")
+    for (tricky in listOf("<!-- --!><script>fetch('x')</script> --><!doctype html>", "\u000b<!doctype html>", "<p>x</p><!doctype html>"))
+        check(PageSandbox.document(tricky).startsWith("<meta http-equiv=\"Content-Security-Policy\""), "first ahead of anything but whitespace: $tricky")
+    check(PageSandbox.isPublicAddress(byteArrayOf(8, 8, 8, 8)) && !PageSandbox.isPublicAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 1)), "resolved IPv4")
+    val v6 = { s: String -> java.net.InetAddress.getByName(s).address }
+    check(PageSandbox.isPublicAddress(v6("2606:4700::1111")), "a global IPv6 address")
+    for (a in listOf("::1", "fe80::1", "fd00::1", "::ffff:192.168.1.1", "2002:c0a8:0101::1", "ff02::1"))
+        check(!PageSandbox.isPublicAddress(v6(a)), "private IPv6: $a")
     check("connect-src 'none'" in PageSandbox.CONTENT_SECURITY_POLICY && "frame-src 'none'" in PageSandbox.CONTENT_SECURITY_POLICY, "no fetch, no frames")
 }
 
