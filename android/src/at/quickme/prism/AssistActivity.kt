@@ -968,6 +968,11 @@ private fun Assist(
                 }
                 // Into the thread the chat was handed to: a sending bubble until the thread has it.
                 target.agentId?.let { id -> at.quickme.prism.assistant.ThreadSends.sent(id, request, followed?.takeIf { it.agentId == id }?.activity?.items.orEmpty()) }
+                // Debug builds' sample mode: what the Markdown renders (Sample.RENDER_COMMAND).
+                if (Sample.on(context) && request.trim() == Sample.RENDER_COMMAND) {
+                    target.showSampleRender()
+                    return@launch
+                }
                 val source = if (fromBuds) AssistantRouteSource.BUDS else AssistantRouteSource.OVERLAY
                 val sent = target.post(request, files, source)
                 sending = false

@@ -104,6 +104,15 @@ sealed interface Entry {
     @Serializable
     @SerialName("problem")
     data class Problem(override val id: String, val text: String) : Entry
+
+    /**
+     * A page a T3 thread showed (its `html_render`, ActivityItem.embed):
+     * a preview card that opens full screen (assistant/HtmlPage.kt). Only a
+     * thread's entries have it (ThreadLines.entries); untrusted.
+     */
+    @Serializable
+    @SerialName("page")
+    data class Page(override val id: String, val title: String, val html: String, val height: Int, val state: String) : Entry
 }
 
 @Serializable

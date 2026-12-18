@@ -2,7 +2,8 @@
 // after the hand-off: no card of its own, but the transcript going on. The
 // thread's items (GET /v1/agents/{id}/activity) become the transcript's own
 // entries: the owner's messages user bubbles, the agent's Markdown answers,
-// every other step a one-line step with its state. Follow-ups sent but not
+// a page it showed (html_render) a preview card, every other step a
+// one-line step with its state. Follow-ups sent but not
 // in the thread yet stay as sending bubbles ([ThreadLines.unsent]). The
 // overlay shows only the thread's status ([ThreadStatus]): the surface the
 // thread composes, checked to be display-only, or else its state, title and
@@ -14,6 +15,7 @@ package at.quickme.prism.assistant.core
 import at.quickme.prism.shared.ActivityItem
 import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.AgentActivity
+import at.quickme.prism.shared.HtmlEmbed
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -47,7 +49,7 @@ object ThreadLines {
             }
             "assistant_message" -> item.text.trim().takeIf { it.isNotEmpty() }
                 ?.let { Entry.Answer(id, it + if (item.truncated) "…" else "") }
-            else -> Entry.Step(
+            else -> item.embed?.let { page(id, it) } ?: Entry.Step(
                 id, tool = item.type, label = label(item),
                 running = item.status == "running",
                 failed = item.status == "failed",
@@ -55,6 +57,26 @@ object ThreadLines {
             )
         }
     }
+
+    /** A page the thread showed ([embed]), at most [HtmlEmbed]'s 64 KB of it: a larger one only says it is too large. */
+    fun page(id: String, embed: HtmlEmbed): Entry.Page {
+        val ok = embed.state == HtmlEmbed.OK && embed.html.isNotBlank()
+        val tooLarge = embed.state == HtmlEmbed.TOO_LARGE || (ok && embed.html.length > MAX_PAGE_CHARS)
+        return Entry.Page(
+            id,
+            title = embed.title.trim().take(200).ifEmpty { "HTML" },
+            html = if (ok && !tooLarge) embed.html else "",
+            height = embed.height.coerceIn(80, 2000),
+            state = when {
+                tooLarge -> HtmlEmbed.TOO_LARGE
+                ok -> HtmlEmbed.OK
+                else -> HtmlEmbed.UNAVAILABLE
+            },
+        )
+    }
+
+    /** The longest page shown: the worker's 64 KB, in characters. */
+    const val MAX_PAGE_CHARS = 64 * 1024
 
     /**
      * The ID of the entry ([entries]) whose answer is still arriving, or

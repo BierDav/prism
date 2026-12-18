@@ -126,7 +126,14 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
   "Subscriptions".
 - `agent_activity(agent_id, state, steps_json, updated_at)`: latest steps and
   run state of each agent, refreshed by the leader's agent watcher (which also
-  posts `agent.finished` when an agent completes).
+  posts `agent.finished` when an agent completes). A step that showed a page
+  with T3's `html_render` carries it as `embed` (`worker/src/html_embeds.rs`,
+  docs/prism-api.md "Follow its activity"): the page T3 stored, through the
+  host's T3 client session (`assets.createUrl`), else the inline `html` it
+  was called with, read from the step's whole text (`t3_thread_read` by
+  `itemId`, 20,000 characters a page). Each page is read once per watcher
+  process; one over 64 KB is `too_large`, and only a thread's newest three
+  pages carry their HTML.
 - `machines(name, metrics_json, updated_at)`: per-host metrics snapshot from
   ClickHouse PromQL (`metrics_url`, `metrics_user`, `PRISM_METRICS_PASSWORD_FILE`).
 - `projects(machine, project_id, name, path, updated_at)`: T3 projects

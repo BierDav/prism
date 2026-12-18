@@ -24,6 +24,10 @@ dependencies:
   # assistant never loads an image from the model's text (README.md), but the
   # renderer compiles against it; the app has OkHttp anyway (Ktor's engine).
   - $libs.okhttp
+  # The math plugin's engine (src/.../math/, README.md): LaTeX laid out
+  # natively (libratex_ffi.so, arm64-v8a and armeabi-v7a here) and drawn
+  # with the KaTeX fonts it bundles.
+  - $libs.ratex.android
 
 settings:
   android:

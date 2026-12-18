@@ -294,6 +294,11 @@ pub struct FakeT3 {
     pub thread_lists: Arc<std::sync::atomic::AtomicUsize>,
     /// What `t3_thread_read` answers per thread.
     pub reads: Arc<Mutex<BTreeMap<String, Value>>>,
+    /// The whole text of items by `<thread>\0<itemId>`, which a read by
+    /// `itemId` pages through (`textOffset`, `maxCharsPerItem`), as T3 does.
+    pub item_texts: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Reads by `itemId` so far.
+    pub item_reads: Arc<std::sync::atomic::AtomicUsize>,
     /// Launches start their thread and then answer 502, as a launch whose
     /// reply never reached its runner (a timeout, a crash).
     pub lose_launch_reply: Arc<std::sync::atomic::AtomicBool>,
@@ -452,6 +457,34 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
                 );
             }
             json!({"threads": threads})
+        }
+        "t3_thread_read" if args["itemId"].is_string() => {
+            let key = format!(
+                "{}\0{}",
+                args["threadId"].as_str().unwrap_or(""),
+                args["itemId"].as_str().unwrap_or("")
+            );
+            f.item_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Some(text) = f.item_texts.lock().expect("item texts").get(&key).cloned() else {
+                return tool_failure("thread_not_found", "Item not found.");
+            };
+            let chars: Vec<char> = text.chars().collect();
+            let offset = (args["textOffset"].as_u64().unwrap_or(0) as usize).min(chars.len());
+            let max = args["maxCharsPerItem"].as_u64().unwrap_or(500) as usize;
+            let end = (offset + max).min(chars.len());
+            let truncated = end < chars.len();
+            json!({
+                "thread": {"status": "completed"},
+                "items": [{
+                    "itemId": args["itemId"],
+                    "type": "dynamic_tool",
+                    "status": "completed",
+                    "text": chars[offset..end].iter().collect::<String>(),
+                    "textTruncated": truncated,
+                    "nextTextOffset": if truncated { json!(end) } else { Value::Null },
+                }]
+            })
         }
         "t3_thread_read" => {
             let thread = args["threadId"].as_str().unwrap_or("");
