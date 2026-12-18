@@ -74,6 +74,9 @@ private fun googleSans(opsz: Float): FontFamily? {
     }
 }
 
+/** Google Sans Flex for controls that use it on Pixel. */
+internal val SansFlexFamily: FontFamily by lazy { flex(rounded = false) ?: TextFamily }
+
 /** Text: Google Sans Text, else Google Sans Flex, else the platform sans. */
 val TextFamily: FontFamily by lazy { googleSans(17f) ?: flex(rounded = false) ?: FontFamily.SansSerif }
 
