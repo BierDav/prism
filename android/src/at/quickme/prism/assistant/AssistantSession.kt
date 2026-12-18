@@ -202,6 +202,11 @@ class AssistantSession(
         onLocalError = { e -> Log.w(TAG, "Level 1 failed (${e.javaClass.simpleName}); the next level takes it") },
         // A Koog turn running meanwhile ends with its own history, without this exchange.
         onLocalAnswer = { said, answer -> history = Harness.withLocalExchange(history, said, answer) },
+        // An earlier message's file goes to a new thread as its kept original (AgentPictures reads it).
+        keptFile = { f ->
+            withContext(Dispatchers.IO) { AttachmentStore.file(app, f.id) }
+                ?.let { AssistAttachment(ByteArray(0), f.mimeType, f.name, original = it) }
+        },
     )
     private val turns get() = coordinator.turns
 
@@ -297,7 +302,7 @@ class AssistantSession(
     ) {
         override suspend fun run(args: Args): ToolOutput {
             val message = turn.latestMessage
-            val files = AssistantLevelCoordinator.handoffFiles(turn)
+            val files = coordinator.handoffFiles(turn)
             val request = AssistantLevelCoordinator.formatForThread(args.string("request"), message.screen?.description.orEmpty(), files)
             val hasPictures = files.isNotEmpty()
             if (hasPictures) coordinator.rememberEscalationPictures(message.requestId, files)
