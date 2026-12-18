@@ -622,7 +622,7 @@ class AssistantLevelsTest {
                 h.transcript = h.transcript.after(Event.Said(turn.message.text))
                 val files = h.coordinator.handoffFiles(turn)
                 request = AssistantLevelCoordinator.formatForThread("The owner wants T3 to check the photo.", screen, files)
-                h.coordinator.rememberEscalationPictures(turn.message.requestId, files)
+                h.coordinator.rememberEscalationPictures(turn, turn.message.requestId, files)
                 h.transcript = h.transcript.after(Event.ToolStarted("c1", Tools.ESCALATE_T3, "T3"))
                     .after(Event.ToolFinished("c1", Tools.ESCALATE_T3, Transcript.TRANSFER_NOTE, HandoffCard(request, turn.message.requestId, pendingPictures = files.isNotEmpty())))
             },
@@ -681,8 +681,10 @@ class AssistantLevelsTest {
             kept = keptBy(photo),
             // start_t3_agent launches the thread at once: its card comes back bound.
             koog = { _, _ ->
-                h.transcript = h.transcript.after(Event.ToolStarted("c1", Tools.START_T3, "T3"))
-                    .after(Event.ToolFinished("c1", Tools.START_T3, "Started", HandoffCard("Transcribe the whiteboard", "s1", agentId = "agent-s1")))
+                h.transcript = h.transcript.after(Event.ToolStarted("c1", Tools.PRISM_RUN, "T3"))
+                    .after(Event.ToolFinished("c1", Tools.PRISM_RUN, "Started", HandoffCard("Transcribe the whiteboard", "s1", agentId = "agent-s1")))
+                    .after(Event.ToolStarted("c2", Tools.PRISM_RUN, "T3"))
+                    .after(Event.ToolFinished("c2", Tools.PRISM_RUN, "Sent", HandoffCard("Follow up", "s2", agentId = "agent-s1", followUp = true)))
             },
         ) { harness ->
             h = harness

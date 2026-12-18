@@ -103,8 +103,8 @@ internal class AssistantLevelCoordinator(
     )
 
     /** Remembers the files (the screen, what the owner attached) of an in-turn escalation (`escalate_to_t3`). */
-    fun rememberEscalationPictures(requestId: String, files: List<AssistAttachment>) {
-        if (files.isNotEmpty()) pendingHandoffPictures[requestId] = files
+    fun rememberEscalationPictures(turn: Turns.Turn, requestId: String, files: List<AssistAttachment>) {
+        if (conversationId() == turn.conversation && files.isNotEmpty()) pendingHandoffPictures[requestId] = files
     }
 
     /**
@@ -281,7 +281,7 @@ internal class AssistantLevelCoordinator(
         val current = transcript()
         val (id, card) = current.entries.asReversed().firstNotNullOfOrNull { entry ->
             val ui = entry as? Entry.Ui ?: return@firstNotNullOfOrNull null
-            if (ui.id in before || ui.tool != Tools.START_T3) return@firstNotNullOfOrNull null
+            if (ui.id in before || (ui.tool != Tools.START_T3 && ui.tool != Tools.PRISM_RUN)) return@firstNotNullOfOrNull null
             (current.card(ui.id) as? HandoffCard)
                 ?.takeIf { it.agentId.isNotBlank() && !it.followUp && it.requestId.isNotBlank() }
                 ?.let { ui.id to it }

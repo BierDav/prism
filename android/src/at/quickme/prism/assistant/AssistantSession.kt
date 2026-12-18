@@ -305,7 +305,7 @@ class AssistantSession(
             val files = coordinator.handoffFiles(turn)
             val request = AssistantLevelCoordinator.formatForThread(args.string("request"), message.screen?.description.orEmpty(), files)
             val hasPictures = files.isNotEmpty()
-            if (hasPictures) coordinator.rememberEscalationPictures(message.requestId, files)
+            if (hasPictures) coordinator.rememberEscalationPictures(turn, message.requestId, files)
             // Recording the tool result commits the transfer before any remote launch.
             return ToolOutput(Transcript.TRANSFER_NOTE, newHandoff(request, message.requestId, pendingPictures = hasPictures))
         }
