@@ -187,10 +187,11 @@ pub struct AgentMessageRow {
     pub error: String,
 }
 
-/// An image a follow-up sends with its text: uploaded to the thread's T3
+/// A file a follow-up sends with its text, as the owner attached it (a
+/// photo at full resolution, a PDF, any file): uploaded to the thread's T3
 /// ahead of the message (the workers' `POST /v1/agents/{id}/attachments`),
 /// so only this reference is kept, in the `settings` row
-/// [`message_attachments_key`], never the image.
+/// [`message_attachments_key`], never the file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageAttachment {
     /// T3's attachment ID (`t3_attachment_prepare_upload`).
@@ -200,6 +201,46 @@ pub struct MessageAttachment {
     pub mime_type: String,
     #[serde(rename = "sizeBytes")]
     pub size_bytes: u64,
+    /// T3's attachment type, as it was staged: [`ATTACHMENT_IMAGE`] or
+    /// [`ATTACHMENT_FILE`]. Empty in references written before files could
+    /// be sent, which were all images ([`MessageAttachment::t3_type`]).
+    #[serde(rename = "type", default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+}
+
+/// T3's attachment type for an image it shows (JPEG, PNG, WebP or GIF, at
+/// most [`MAX_IMAGE_ATTACHMENT_BYTES`]).
+pub const ATTACHMENT_IMAGE: &str = "image";
+/// T3's attachment type for any other file, the original bytes (at most
+/// [`MAX_FILE_ATTACHMENT_BYTES`]).
+pub const ATTACHMENT_FILE: &str = "file";
+/// The images T3 takes as type [`ATTACHMENT_IMAGE`].
+pub const IMAGE_ATTACHMENT_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+/// The largest [`ATTACHMENT_IMAGE`] T3 takes: 10 MB.
+pub const MAX_IMAGE_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+/// The largest [`ATTACHMENT_FILE`] T3 takes: 50 MB.
+pub const MAX_FILE_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
+
+/// The T3 attachment type a file of `mime_type` and `size_bytes` goes as:
+/// an image T3 shows while it fits, else the file.
+pub fn attachment_type(mime_type: &str, size_bytes: u64) -> &'static str {
+    if IMAGE_ATTACHMENT_TYPES.contains(&mime_type) && size_bytes <= MAX_IMAGE_ATTACHMENT_BYTES {
+        ATTACHMENT_IMAGE
+    } else {
+        ATTACHMENT_FILE
+    }
+}
+
+impl MessageAttachment {
+    /// Its T3 attachment type: [`Self::kind`], or an image for an older
+    /// reference that names none.
+    pub fn t3_type(&self) -> &str {
+        if self.kind.is_empty() {
+            ATTACHMENT_IMAGE
+        } else {
+            &self.kind
+        }
+    }
 }
 
 /// Prefix of the `settings` key holding a follow-up's staged attachment references.

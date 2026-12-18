@@ -47,6 +47,12 @@ import at.quickme.prism.assistant.core.t3ProfileModel
 import at.quickme.prism.assistant.core.UiAction
 import at.quickme.prism.assistant.core.UiActions
 import kotlinx.serialization.json.JsonObject
+import at.quickme.prism.assistant.core.ProjectPick
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -72,6 +78,7 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import at.quickme.prism.shared.Agent
+import at.quickme.prism.shared.CatalogProject
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.StoredEntry
@@ -80,6 +87,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -88,6 +96,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 
 class AssistantSession(
@@ -290,7 +299,7 @@ class AssistantSession(
             val message = turn.latestMessage
             val files = AssistantLevelCoordinator.handoffFiles(turn)
             val request = AssistantLevelCoordinator.formatForThread(args.string("request"), message.screen?.description.orEmpty(), files)
-            val hasPictures = files.any { it.isImage }
+            val hasPictures = files.isNotEmpty()
             if (hasPictures) coordinator.rememberEscalationPictures(message.requestId, files)
             // Recording the tool result commits the transfer before any remote launch.
             return ToolOutput(Transcript.TRANSFER_NOTE, newHandoff(request, message.requestId, pendingPictures = hasPictures))
@@ -373,11 +382,12 @@ class AssistantSession(
         )
 
     /**
-     * A new thread's request went as text (a launch takes no pictures): its
-     * pictures follow at once, so the thread sees the screen as the owner did.
+     * A new thread's request went as text (a launch takes no attachments):
+     * its files follow at once, as the owner attached them, so the thread
+     * sees the screen as the owner did and gets the originals.
      */
     private suspend fun sendPictures(agentId: String, files: List<AssistAttachment>, requestId: String): Boolean {
-        if (files.none { it.isImage }) return true
+        if (files.isEmpty()) return true
         val key = requestId + ":pictures"
         return try {
             val pictures = AgentPictures.stage(app, agentId, files, key)
@@ -398,10 +408,11 @@ class AssistantSession(
         storing?.cancel()
         if (!ConversationStore.saveBeforeLaunch(app, snapshot()) || conversationId != mine) return null
         val model = t3ProfileModel(card.profile)
+        val project = pickedProject(mine, entryId, card)
         var wait = 1500L
         while (conversationId == mine) {
             val agent: Agent = PrismApi.call(app) {
-                startAgent("do", AUTO, card.request, card.requestId, model, card.project)
+                startAgent("do", AUTO, card.request, card.requestId, model, project)
             }
             if (conversationId != mine) return null
             if (agent.id.isNotBlank()) {
@@ -417,13 +428,92 @@ class AssistantSession(
         return null
     }
 
+    /**
+     * [card]'s project: an `auto` one picked here first (ProjectPick), kept
+     * on the card so a retry sends the same. Within [PICK_MS], else `auto`
+     * goes as it is and the leader picks.
+     */
+    private suspend fun pickedProject(mine: String, entryId: String, card: HandoffCard): String {
+        if (card.project != AUTO) return card.project
+        val started = android.os.SystemClock.elapsedRealtime()
+        val picked = withTimeoutOrNull(PICK_MS) { pickProject(card.request) }
+        Log.i(TAG, "project pick: ${if (picked == null) "left to the leader" else "picked"} in ${android.os.SystemClock.elapsedRealtime() - started} ms")
+        if (picked == null) return AUTO
+        if (conversationId == mine) {
+            (transcript.card(entryId) as? HandoffCard)?.let { current ->
+                transcript = transcript.withCard(entryId, current.copy(project = picked))
+                save()
+            }
+        }
+        return picked
+    }
+
+    /**
+     * The project catalog, fetched as a turn starts (at most every
+     * [CATALOG_MS]) so a hand-off's pick waits only on the model.
+     */
+    private var catalogFetch: Deferred<List<CatalogProject>?>? = null
+    private var catalogAt = 0L
+
+    private fun prefetchCatalog() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (catalogFetch != null && now - catalogAt < CATALOG_MS) return
+        catalogAt = now
+        catalogFetch = turnScope.async(Dispatchers.IO) {
+            try {
+                PrismApi.call(app) { projects() }.projects
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
+
+    /** Asks the assistant's gateway which project [request] is about (ProjectPick); null when it can't tell. */
+    private suspend fun pickProject(request: String): String? = try {
+        val key = Settings.assistantApiKey(app)
+        val catalog = catalogFetch?.await() ?: PrismApi.call(app) { projects() }.projects
+        val user = ProjectPick.prompt(catalog, request)
+        if (key.isBlank() || user == null) null else {
+            // The text model picked on the Phone tab, else dictation's (a fast one).
+            val model = Settings.textModel(app).ifEmpty { Settings.dictationModel(app) }
+            val body = buildJsonObject {
+                put("model", model)
+                put("temperature", 0)
+                put("max_tokens", 100)
+                put("messages", buildJsonArray {
+                    add(buildJsonObject { put("role", "system"); put("content", ProjectPick.SYSTEM) })
+                    add(buildJsonObject { put("role", "user"); put("content", user) })
+                })
+            }.toString()
+            val raw = Http.request(
+                "POST",
+                Settings.assistantUrl(app).trimEnd('/') + "/v1/chat/completions",
+                body,
+                mapOf("Authorization" to "Bearer $key"),
+                readMs = PICK_MS.toInt(),
+            )
+            val content = (((Json.parseToJsonElement(raw) as? JsonObject)?.get("choices") as? JsonArray)
+                ?.firstOrNull() as? JsonObject)?.get("message")?.let { it as? JsonObject }
+                ?.get("content")?.let { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+            ProjectPick.parse(content, catalog)
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "picking the project failed (${e.javaClass.simpleName}); the leader picks")
+        null
+    }
+
     private suspend fun runKoog(t: Turns.Turn, screen: String, turnCapture: ScreenCapture) {
+        prefetchCatalog()
         val mine = t.conversation
         val (text, attachments, shown) = t.message
         val model = AssistantModel.forTurn(app)
         if (conversationId != mine) return
         if (model == null) {
-            apply(Event.Said(shown ?: text, attachments.map { it.name }))
+            apply(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }))
             apply(Event.Failed(Problems.NO_MODEL))
             return
         }
@@ -498,6 +588,24 @@ class AssistantSession(
         fun done() {
             Log.i(LATENCY, "turn: first tool ${firstTool}ms, first answer ${firstAnswer}ms, done ${since()}ms, $tools tool calls")
         }
+    }
+
+    /**
+     * Debug builds in sample mode only (Sample.RENDER_COMMAND sent from the
+     * overlay): an answer and a hand-off to a sample thread that show what
+     * the assistant's Markdown renders (math, folds, alerts, a page).
+     */
+    internal fun showSampleRender() {
+        if (!at.quickme.prism.Sample.on(app)) return
+        apply(Event.Said(at.quickme.prism.Sample.RENDER_COMMAND))
+        apply(Event.Answer(at.quickme.prism.Sample.RENDER_MARKDOWN))
+        transcript = transcript.beginTransfer(
+            HandoffCard(
+                at.quickme.prism.Sample.RENDER_COMMAND, requestId = "sample-render",
+                agentId = at.quickme.prism.Sample.RENDER_AGENT, title = "Rendering sample",
+            ),
+        )
+        save()
     }
 
     private fun apply(e: Event) {
@@ -920,7 +1028,10 @@ class AssistantSession(
 
     companion object {
         private const val TAG = "PrismAssistant"
-        private const val PICTURES_NOTE = "The pictures sent with the request above: the phone's screen as the owner sent it, and what they attached."
+        /** How long the phone picks a new thread's project before it leaves that to the leader. */
+        private const val PICK_MS = 2_000L
+        private const val CATALOG_MS = 10 * 60_000L
+        private const val PICTURES_NOTE = "The files sent with the request above: the phone's screen as the owner sent it, and what they attached, as the original files."
         private val readOnlyTools = setOf(
             Tools.WEATHER, Tools.FIND_CONTACTS, Tools.CALL_HISTORY, Tools.CALENDAR,
             Tools.MATRIX_ROOMS, Tools.MATRIX_READ,
@@ -1009,44 +1120,6 @@ internal fun scaleImage(a: AssistAttachment): AssistAttachment {
 }
 
 private const val MAX_IMAGE = 1600
-
-/**
- * What a T3 thread takes as attachments (the API's limits, rocky-prism-ffi
- * api.rs): at most 4 images of at most 1 MB, 2 MB together.
- */
-private const val THREAD_IMAGES = 4
-private const val THREAD_IMAGE_BYTES = 1024 * 1024
-private const val THREAD_IMAGES_BYTES = 2 * 1024 * 1024
-private val THREAD_IMAGE_TYPES = setOf("image/jpeg", "image/png", "image/webp", "image/gif")
-
-/**
- * The images of [files] as a T3 thread takes them: JPEG, PNG, WebP or GIF,
- * re-encoded smaller when too large, in order while they fit the limits.
- */
-internal suspend fun threadImages(files: List<AssistAttachment>): List<ThreadImage> = withContext(Dispatchers.Default) {
-    var total = 0
-    files.filter { it.isImage }.mapNotNull(::threadImage)
-        .takeWhile { total += it.bytes.size; total <= THREAD_IMAGES_BYTES }
-        .take(THREAD_IMAGES)
-}
-
-private fun threadImage(a: AssistAttachment): ThreadImage? {
-    if (a.mimeType in THREAD_IMAGE_TYPES && a.bytes.size <= THREAD_IMAGE_BYTES) return ThreadImage(a.name, a.mimeType, a.bytes)
-    if (a.mimeType == "image/gif") return null
-    return runCatching {
-        val decoded = BitmapFactory.decodeByteArray(a.bytes, 0, a.bytes.size) ?: return null
-        for (side in listOf(MAX_IMAGE, 1280, 960)) {
-            val scale = minOf(1f, side.toFloat() / maxOf(decoded.width, decoded.height))
-            val bitmap = if (scale < 1f) Bitmap.createScaledBitmap(decoded, (decoded.width * scale).toInt(), (decoded.height * scale).toInt(), true) else decoded
-            val out = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 80, out)
-            if (out.size() <= THREAD_IMAGE_BYTES) {
-                return ThreadImage(a.name.substringBeforeLast('.') + ".jpg", "image/jpeg", out.toByteArray())
-            }
-        }
-        null
-    }.getOrNull()
-}
 
 private fun nowSeconds() = System.currentTimeMillis() / 1000
 

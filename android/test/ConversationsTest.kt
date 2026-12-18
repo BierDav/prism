@@ -9,6 +9,7 @@ import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Event
 import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.core.ScreenshotCard
+import at.quickme.prism.assistant.core.SentFile
 import at.quickme.prism.assistant.core.ThreadCard
 import at.quickme.prism.assistant.core.ThreadMessage
 import at.quickme.prism.assistant.core.Tools
@@ -50,6 +51,16 @@ internal fun conversationsChecks() {
     check(!reloaded.running && reloaded.failed && reloaded.detail == "Stopped", "a tool that still ran is stopped on reload")
     val again = Conversations.entryRows(back)
     check(again == rows, "the same transcript gives the same rows (an unchanged save writes nothing)")
+
+    // --- What was sent, kept on the phone (AttachmentStore): its chips open a preview after the send ---
+    val sent = Transcript().after(Event.Said("Look", listOf("IMG_1.heic"), listOf(SentFile("a1b2c3", "IMG_1.heic", "image/heic"))))
+    val sentRows = Conversations.entryRows(sent)
+    val sentBack = Conversations.transcript(sentRows).entries.single() as Entry.User
+    check(sentBack.files == listOf(SentFile("a1b2c3", "IMG_1.heic", "image/heic")), "a sent file's reference comes back: ${sentBack.files}")
+    check(sentRows.single().second.contains("\"files\":[{\"id\":\"a1b2c3\""), "a row keeps the file's reference, not its bytes")
+    val stored = Conversations.transcript(listOf("e0" to "{\"type\":\"user\",\"id\":\"e0\",\"text\":\"old\",\"attachments\":[\"a.pdf\"]}"))
+    val old = stored.entries.single() as Entry.User
+    check(old.attachments == listOf("a.pdf") && old.files.isEmpty(), "an entry stored before files were kept still reads, without them")
 
     // --- Rows always fit ---
     val long = "Ein längerer Absatz mit Umlauten — äöü 🌧️. ".repeat(4000)

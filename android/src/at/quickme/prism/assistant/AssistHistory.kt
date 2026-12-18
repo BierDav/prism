@@ -34,6 +34,7 @@ import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.drawWithContent
@@ -97,6 +98,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -360,6 +362,8 @@ private fun HistoryScreen(open: String? = null, ask: AssistHistory.AskFallback? 
             shown,
             onOpen = { agent -> at.quickme.prism.T3Activity.intent(context, agent)?.let { context.startActivity(it) } },
         )
+        // A sent attachment's chip opens its peek here too (AttachmentPeek.kt).
+        PeekHost(onOpen = { intent -> runCatching { context.startActivity(intent) } }) {
         HistoryChat(
             transcript = shown?.transcript ?: Transcript(),
             conversationId = shown?.conversationId,
@@ -386,6 +390,7 @@ private fun HistoryScreen(open: String? = null, ask: AssistHistory.AskFallback? 
             onBack = ::leave,
             agent = followed,
         )
+        }
     }
 }
 
@@ -738,6 +743,12 @@ internal fun HistoryChat(
         }
     }
     val drawer = rememberDrawerState(DrawerValue.Closed)
+    // The chats drawer opening (its button or a swipe) ends typing: the
+    // keyboard would cover the list it opens.
+    val focus = androidx.compose.ui.platform.LocalFocusManager.current
+    LaunchedEffect(drawer) {
+        snapshotFlow { drawer.targetValue }.collect { if (it == DrawerValue.Open) focus.clearFocus() }
+    }
     // Gone back to the card: from here the shared transition moves it.
     var collapsing by remember { mutableStateOf(false) }
     // How far the chat has gone back towards the card: by predictive Back
@@ -775,6 +786,16 @@ internal fun HistoryChat(
     val fieldInsets = WindowInsets.navigationBars.union(WindowInsets.ime)
         .union(if (arriving) WindowInsets.imeAnimationTarget else WindowInsets(0))
     var aboveBottom by remember { mutableIntStateOf(0) }
+    // The keyboard up for a field in the chat itself (a question's own
+    // words, a form on a card), not the field at the bottom: that field
+    // steps aside (it covered the one being typed in), and the list ends
+    // at the keyboard, so the focused field scrolls into view above it.
+    // A field in the list has focus (not the bottom field): only then, not
+    // while the keyboard lingers after the bottom field let go of it.
+    var chatFocused by remember { mutableStateOf(false) }
+    val imeBottom = WindowInsets.ime.getBottom(density)
+    val inChatField = imeBottom > 0 && chatFocused && !arriving && !collapsing
+    val aside by androidx.compose.animation.core.animateFloatAsState(if (inChatField) 1f else 0f, tween(200), label = "fieldAside")
     // The overlay's card lies over the chat at its bottom (as in the overlay),
     // and the list keeps clear of it.
     var cardHeight by remember { mutableIntStateOf(0) }
@@ -928,11 +949,19 @@ internal fun HistoryChat(
                         Modifier.fillMaxSize().then(pullDown).padding(padding).padding(bottom = cardSpace),
                     )
                     else -> androidx.compose.runtime.key(chatKey) {
+                        // Gone with a field focused, the list says nothing more.
+                        DisposableEffect(Unit) { onDispose { chatFocused = false } }
                         LazyColumn(
                             state = list,
-                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = padding.calculateTopPadding() + 8.dp, bottom = padding.calculateBottomPadding() + cardSpace + 16.dp),
+                            contentPadding = PaddingValues(
+                                start = 16.dp, end = 16.dp, top = padding.calculateTopPadding() + 8.dp,
+                                bottom = if (inChatField) 16.dp else padding.calculateBottomPadding() + cardSpace + 16.dp,
+                            ),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.fillMaxSize().nestedScroll(overscrollPull).fadeUnderBar(list, padding.calculateTopPadding()),
+                            modifier = Modifier.fillMaxSize()
+                                .onFocusChanged { chatFocused = it.hasFocus }
+                                .padding(bottom = if (inChatField) with(density) { imeBottom.toDp() } else 0.dp)
+                                .nestedScroll(overscrollPull).fadeUnderBar(list, padding.calculateTopPadding()),
                         ) {
                             transcriptItems(transcript, running, surfaces, agent, now, seen)
                         }
@@ -952,7 +981,12 @@ internal fun HistoryChat(
                     .windowInsetsPadding(fieldInsets.only(WindowInsetsSides.Horizontal))
                     .padding(bottom = with(density) { (fieldInsets.getBottom(density) - (if (collapsing) aboveBottom else 0)).coerceAtLeast(0).toDp() })
                     .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp)
-                    .onSizeChanged { cardHeight = it.height },
+                    .onSizeChanged { cardHeight = it.height }
+                    // Aside (down off the screen, where no tap reaches it) while a field in the chat is typed in.
+                    .graphicsLayer {
+                        alpha = 1f - aside
+                        translationY = aside * (size.height + imeBottom)
+                    },
                 contentAlignment = Alignment.BottomCenter,
             ) {
                 if (composer != null) composer() else at.quickme.prism.AssistComposer(

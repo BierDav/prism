@@ -52,7 +52,32 @@ on it, a question answer for its T3, an approval answer for its machine and
 a fix whose execution host it is. The device probes those hosts before it
 writes, all at once and bounded to 2 seconds, so a cold probe cache during a
 cluster outage still finds a live host. The host acknowledges the request as
-it picks it up and runs it; its outcome reaches the device by sync.
+it picks it up and runs it; its outcome reaches the device by sync. The
+host runs it as soon as it syncs in, and the device's call reads the outcome
+as soon as it syncs back (both watch the request tables with Rocky's
+observe), so neither waits for a poll.
+
+### A new thread from the assistant: the phone picks its project
+
+The leader picks an `auto` project with a model call (`pick_project` in
+`worker/src/magic.rs`), and an `auto` request goes through the leader before
+its host gets it: a second sync hop, the leader's tick and the call. So the
+Android assistant picks a new thread's project itself before it writes the
+request (`android/src/at/quickme/prism/assistant/core/ProjectPick.kt`): the
+same prompt over the project catalog in its replica and the same reading of
+the answer, through its own assistant gateway with the phone's text model
+(else dictation's, a fast one), for at most 2 seconds. A project on one
+machine (`host:<machine>/<id>`) makes target `auto` that machine
+(`agent_target` in `rocky-prism-ffi/src/api.rs`), so the request is written
+pre-claimed for that machine's live host and the leader never sees it. A
+repository project or scratch still goes to the leader, which picks the
+machine (without a model call); so does `auto` when the phone's pick fails
+or takes too long. The picked project is kept on the chat's hand-off, so a
+retried start sends the same request.
+
+While the request runs, the overlay already shows the hand-off as the
+thread starting (`assistant/ThreadFollow.kt`) and binds it to the thread
+once the start answers.
 
 Anything else is written unclaimed, for the leader, which routes it by the
 same rules or runs it itself. The device checks the workers' health first
