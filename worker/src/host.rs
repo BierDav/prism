@@ -2661,8 +2661,12 @@ async fn run(
 /// request reaches its replica (`crate::leader::Wake`): a device's
 /// pre-claimed agent, or one the leader handed it, starts within moments.
 async fn run_requests(work: Arc<HostWork>) {
+    run_requests_every(work, RUN_EVERY).await
+}
+
+async fn run_requests_every(work: Arc<HostWork>, every: Duration) {
     let mut wake =
-        crate::leader::Wake::new(&work.client, &crate::leader::REQUEST_TABLES, RUN_EVERY).await;
+        crate::leader::Wake::new(&work.client, &crate::leader::REQUEST_TABLES, every).await;
     let mut last_wait = String::new();
     loop {
         wake.wait().await;
@@ -3466,6 +3470,7 @@ mod tests {
     /// A request a device wrote pre-claimed for this host starts as soon as
     /// it reaches the host's replica (`crate::leader::Wake`), not at the
     /// next [`RUN_EVERY`] tick: the phone's switch to T3 waits for no poll.
+    /// The loop here ticks once a minute, so only the change can start it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_held_request_starts_as_soon_as_it_reaches_the_host() {
         use crate::testutil::{FakeHealth, FakeT3, serve};
@@ -3486,8 +3491,9 @@ mod tests {
                 ..HostT3::default()
             },
         ));
-        let running = tokio::spawn(run_requests(Arc::clone(&work)));
-        // Its first run, at once, found nothing: the next tick is 2 s away.
+        const TICK: Duration = Duration::from_secs(60);
+        let running = tokio::spawn(run_requests_every(Arc::clone(&work), TICK));
+        // Its first run, at once, found nothing: the next tick is a minute away.
         tokio::time::sleep(Duration::from_millis(300)).await;
         let written = std::time::Instant::now();
         client
@@ -3500,7 +3506,7 @@ mod tests {
                 .await
                 .expect("read")
                 .expect("x1");
-            if o.done_at.is_some() || written.elapsed() > Duration::from_secs(5) {
+            if o.done_at.is_some() || written.elapsed() > Duration::from_secs(30) {
                 break o;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3512,8 +3518,8 @@ mod tests {
         assert!(outcome.done_at.is_some() && outcome.error.is_empty(), "{outcome:?}");
         assert_eq!(host_t3.launch_calls(), 1);
         assert!(
-            took < Duration::from_millis(1000),
-            "launched {took:?} after it was written; RUN_EVERY is {RUN_EVERY:?}"
+            took < TICK / 2,
+            "launched {took:?} after it was written; the loop ticks every {TICK:?}"
         );
         eprintln!("held request: written to done in {took:?}");
         drop(work);
