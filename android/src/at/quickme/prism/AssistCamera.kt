@@ -239,9 +239,11 @@ private fun CameraZoomStops(zoom: ZoomState, enabled: Boolean, onZoom: (Float) -
         .filter { it in zoom.minZoomRatio..zoom.maxZoomRatio && (it >= 1f || it < 0.99f) }
         .distinct().sorted()
     val stops = if (presets.size < 2) listOf(zoom.minZoomRatio, zoom.maxZoomRatio) else presets
+    val selectedStop = stops.minByOrNull { abs(zoom.zoomRatio - it) }
+        ?.takeIf { abs(zoom.zoomRatio - it) < 0.025f }
     Row(modifier.background(ControlScrim, CircleShape), horizontalArrangement = Arrangement.Center) {
         for (stop in stops) {
-            val selected = abs(zoom.zoomRatio - stop) < 0.025f
+            val selected = stop == selectedStop
             val label = java.text.NumberFormat.getNumberInstance().apply { maximumFractionDigits = 2 }.format(stop) + "×"
             Box(
                 Modifier.size(44.dp).clip(CircleShape)
