@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.material3.ToggleButtonShapes
 import androidx.compose.ui.draw.alpha
 import at.quickme.prism.shared.QuestionOption
@@ -510,10 +511,15 @@ private fun OptionButton(
         checked = chosen,
         onCheckedChange = { onPick(option.label) },
         shapes = shapes,
+        // Unchecked buttons stand out from the card; checked ones fill with primary.
+        colors = ToggleButtonDefaults.colors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+        ),
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
         modifier = if (multi) modifier else modifier.semantics { role = Role.RadioButton },
     ) {
-        Column(Modifier.weight(1f, fill = false), horizontalAlignment = if (option.description.isEmpty()) Alignment.CenterHorizontally else Alignment.Start) {
+        Column(if (option.description.isEmpty()) Modifier.weight(1f, fill = false) else Modifier.weight(1f), horizontalAlignment = if (option.description.isEmpty()) Alignment.CenterHorizontally else Alignment.Start) {
             Text(option.label, style = MaterialTheme.typography.titleSmall)
             if (option.description.isNotEmpty()) {
                 Text(option.description, style = MaterialTheme.typography.bodySmall, modifier = Modifier.alpha(0.8f))
