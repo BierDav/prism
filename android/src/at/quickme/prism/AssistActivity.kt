@@ -701,6 +701,19 @@ private fun Assist(
         recentShown = menuOpen && context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != true
         if (recentShown) withContext(Dispatchers.IO) { at.quickme.prism.assistant.AttachmentStore.recent(context) }
     }
+    // The phone locking with the menu open: Recent goes with the screen.
+    DisposableEffect(Unit) {
+        val off = object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) { recentShown = false }
+        }
+        context.registerReceiver(off, android.content.IntentFilter(Intent.ACTION_SCREEN_OFF))
+        onDispose { context.unregisterReceiver(off) }
+    }
+    // Kept while in the composer: the store's pruning leaves their originals for the thread.
+    LaunchedEffect(Unit) {
+        snapshotFlow { attached.mapNotNullTo(HashSet()) { it.attachment.storeId } }
+            .collect { at.quickme.prism.assistant.AttachmentStore.held = it }
+    }
 
     val attachActions = AttachActions(
         camera = {
@@ -968,7 +981,10 @@ private fun Assist(
                 // Sent: first in the + menu's Recent row; into a thread, its chips kept for the thread's copy.
                 val kept = files.mapNotNull { it.sentFile() }
                 if (kept.isNotEmpty()) {
-                    target.agentId?.let { id -> at.quickme.prism.assistant.ThreadSentFiles.sent(context, id, request, kept) }
+                    target.agentId?.let { id ->
+                        // Named as the thread lists them (T3AssistantPrompt), to tell its messages apart.
+                        at.quickme.prism.assistant.ThreadSentFiles.sent(context, id, request, kept, files.filterNot { it.screenshot }.map { it.name.ifBlank { "attachment" } })
+                    }
                     launch(Dispatchers.IO) { at.quickme.prism.assistant.AttachmentStore.used(context, kept.map { it.id }) }
                 }
                 // Into the thread the chat was handed to: a sending bubble until the thread has it.

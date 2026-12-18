@@ -92,21 +92,21 @@ object ThreadLines {
 
     /**
      * The names in [text]'s `[Attachments]` block (T3AssistantPrompt.format),
-     * what the owner attached: the screenshot Prism adds left out.
+     * what the owner attached: the screenshot Prism adds left out. Only
+     * lines in the block's own form count, not a text file's inlined lines.
      */
     fun attachedNames(text: String): List<String> {
         val start = if (text.startsWith("[Attachments]")) 0 else text.indexOf("\n\n[Attachments]").takeIf { it >= 0 }?.plus(2) ?: return emptyList()
-        val names = ArrayList<String>()
-        var fenced = false
-        for (line in text.substring(start).lineSequence().drop(1)) {
-            if (line == "```") fenced = !fenced
-            else if (!fenced && line.startsWith("[")) break
-            else if (!fenced && line.startsWith("- ") && line.endsWith(")") && !line.endsWith(", screenshot)")) {
-                names += line.removePrefix("- ").substringBeforeLast(" (")
-            }
-        }
-        return names
+        val end = text.indexOf("\n\n[Earlier conversation]", start).takeIf { it >= 0 } ?: text.length
+        return text.substring(start, end).lineSequence().drop(1)
+            .mapNotNull { ATTACHED.matchEntire(it) }
+            .filter { it.groupValues[2].isEmpty() }
+            .map { it.groupValues[1] }
+            .toList()
     }
+
+    /** One attachment's line: `- name (type, N bytes)`, `, screenshot` before the bracket for Prism's. */
+    private val ATTACHED = Regex("""- (.+) \([^()\n]+, \d+ bytes(, screenshot)?\)""")
 
     /** A step's line: its title, else its first line of text, else its type in words. */
     fun label(item: ActivityItem): String =
