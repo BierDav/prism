@@ -421,7 +421,7 @@ private fun PeekOverlay(state: PeekState, peek: Peek, onOpen: ((android.content.
                         else if (dragged != 0f) androidx.compose.animation.core.animate(dragged, 0f) { v, _ -> dragged = v }
                     },
                 )
-                .then(if (pinchEnabled) Modifier.pinchPeek(zoom, scope) else Modifier)
+                .then(if (pinchEnabled) Modifier.pinchPeek(zoom, scope) { leaving } else Modifier)
                 .semantics { contentDescription = "Preview of ${item.name}" },
         ) {
             Box(
@@ -477,7 +477,11 @@ private class PeekZoom {
     var returning: Job? = null
 }
 
-private fun Modifier.pinchPeek(zoom: PeekZoom, scope: kotlinx.coroutines.CoroutineScope) = pointerInput(zoom) {
+private fun Modifier.pinchPeek(
+    zoom: PeekZoom,
+    scope: kotlinx.coroutines.CoroutineScope,
+    isLeaving: () -> Boolean,
+) = pointerInput(zoom) {
     awaitEachGesture {
         awaitFirstDown(requireUnconsumed = false)
         var pinching = false
@@ -485,6 +489,7 @@ private fun Modifier.pinchPeek(zoom: PeekZoom, scope: kotlinx.coroutines.Corouti
         try {
             do {
                 val event = awaitPointerEvent()
+                if (isLeaving()) return@awaitEachGesture
                 val fingers = event.changes.count { it.pressed }
                 if ((!pinching || released) && fingers >= 2 && event.changes.none { it.isConsumed }) {
                     zoom.returning?.cancel()
