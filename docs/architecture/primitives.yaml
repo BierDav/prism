@@ -53,10 +53,14 @@ primitives:
   - id: assistant-markdown
     group: clients
     name: Assistant Markdown engine
-    summary: The Android assistant's answers rendered by enriched-markdown, the engine T3's mobile app uses, vendored without React Native (md4c, streaming repair, renderers) with its JNI adapter as a Rust-built native library.
+    summary: The Android assistant's answers and T3 threads rendered by enriched-markdown, the engine T3's mobile app uses, vendored without React Native (md4c, streaming repair, renderers, the RaTeX math plugin) with its JNI adapter as a Rust-built native library; T3's <details> folds, allowed raw HTML, and html_render pages in a sandboxed WebView.
     code:
       - vendor/enriched-markdown/
       - android/src/at/quickme/prism/assistant/AssistantMarkdown.kt
+      - android/src/at/quickme/prism/assistant/core/MarkdownBlocks.kt
+      - android/src/at/quickme/prism/assistant/HtmlPage.kt
+      - android/src/at/quickme/prism/assistant/core/PageSandbox.kt
+      - worker/src/html_embeds.rs
     docs:
       - vendor/enriched-markdown/README.md
     adrs: []

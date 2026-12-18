@@ -1309,7 +1309,7 @@ impl HostWork {
                 .await;
             if let Err(err) = self
                 .agent_watch
-                .scan(&self.client, &r.hub, now, |a| {
+                .scan(&self.client, &r.hub, &sessions, now, |a| {
                     crate::agents::agent_host(a) == self.machine
                 })
                 .await
@@ -5899,7 +5899,7 @@ mod tests {
             // 2. Failing agent watcher every 30 s.
             let b0 = retained_bytes(dir.path());
             watch_state
-                .scan(&client, &hub, at, |_| true)
+                .scan(&client, &hub, &[], at, |_| true)
                 .await
                 .expect("watch");
             watcher_bytes += retained_bytes(dir.path()) - b0;

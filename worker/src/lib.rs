@@ -21,6 +21,7 @@ pub mod health;
 pub mod host;
 pub mod host_api;
 pub mod host_load;
+pub mod html_embeds;
 pub mod http;
 pub mod launches;
 pub mod leader;

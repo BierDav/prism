@@ -486,7 +486,7 @@ impl LeaderWork {
         scan_threads(&self.client, t3, &self.pusher, &listing, &sessions, now).await;
         if let Err(err) = self
             .agent_watch
-            .scan(&self.client, t3, now, |a| {
+            .scan(&self.client, t3, &sessions, now, |a| {
                 !owned.contains(crate::agents::agent_host(a))
             })
             .await

@@ -590,6 +590,24 @@ class AssistantSession(
         }
     }
 
+    /**
+     * Debug builds in sample mode only (Sample.RENDER_COMMAND sent from the
+     * overlay): an answer and a hand-off to a sample thread that show what
+     * the assistant's Markdown renders (math, folds, alerts, a page).
+     */
+    internal fun showSampleRender() {
+        if (!at.quickme.prism.Sample.on(app)) return
+        apply(Event.Said(at.quickme.prism.Sample.RENDER_COMMAND))
+        apply(Event.Answer(at.quickme.prism.Sample.RENDER_MARKDOWN))
+        transcript = transcript.beginTransfer(
+            HandoffCard(
+                at.quickme.prism.Sample.RENDER_COMMAND, requestId = "sample-render",
+                agentId = at.quickme.prism.Sample.RENDER_AGENT, title = "Rendering sample",
+            ),
+        )
+        save()
+    }
+
     private fun apply(e: Event) {
         transcript = transcript.after(e)
         activeAt = nowSeconds()

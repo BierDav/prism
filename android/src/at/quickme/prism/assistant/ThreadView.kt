@@ -96,6 +96,7 @@ internal fun LazyListScope.threadItems(
             val kind = when (e) {
                 is Entry.User -> Entrance.BUBBLE
                 is Entry.Step -> if (e.failed) Entrance.SHAKE else Entrance.RISE
+                is Entry.Page -> Entrance.CARD
                 else -> Entrance.RISE
             }
             Box(Modifier.animateItem().entrance(fresh, kind)) {
@@ -152,6 +153,7 @@ private fun ThreadEntry(e: Entry, now: (() -> Long)?, streaming: Boolean = false
         is Entry.User -> UserLine(e)
         is Entry.Answer -> MarkdownText(e.text, streaming = streaming)
         is Entry.Step -> StepLine(e)
+        is Entry.Page -> PageCard(e)
         else -> Unit
     }
 }

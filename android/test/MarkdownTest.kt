@@ -16,6 +16,8 @@ import at.quickme.prism.assistant.TranscriptAutoFollow
 import at.quickme.prism.assistant.TranscriptConversationState
 import at.quickme.prism.assistant.TranscriptScrollTarget
 import at.quickme.prism.assistant.TranscriptTail
+import at.quickme.prism.assistant.core.MarkdownBlocks
+import at.quickme.prism.assistant.core.PageSandbox
 import com.swmansion.enriched.markdown.SegmentRenderGuard
 import com.swmansion.enriched.markdown.parser.MarkdownASTNode
 import com.swmansion.enriched.markdown.parser.MarkdownASTNode.NodeType
@@ -90,6 +92,8 @@ fun markdownChecks() {
     check(long.length == MarkdownBudget.MAX_CHARS + 1 && long.endsWith("…"), "only text over the budget is cut")
     check(!MarkdownBudget.accepts("x".repeat(MarkdownBudget.MAX_CHARS + 1)), "text over the budget never reaches the engine")
 
+    detailsChecks()
+    sandboxChecks()
     tableBudgetChecks()
     styleConfigChecks()
     renderGuardChecks()
@@ -159,7 +163,8 @@ private fun jniChecks() {
     val finished = "Done.\n\nAll **good**.\n"
     check(Parser.shared.renderableForStreaming(finished).trimEnd() == finished.trimEnd(), "finished text streams as it is")
 
-    // Raw HTML blocks and inline HTML stay visible as text instead of disappearing.
+    // Raw HTML as T3's chat shows it (MD4CParser.cpp's htmlRole): the tags T3's sanitizer allows
+    // become formatting, a block tag breaks the paragraph, any other tag goes and its text stays.
     val details = """
         <details>
         <summary>Show logs</summary>
@@ -169,8 +174,8 @@ private fun jniChecks() {
     val detailsDoc = Parser.shared.parseMarkdown(details)
     val detailsText = detailsDoc?.text().orEmpty()
     check(
-        detailsDoc != null && "<details>" in detailsText && "Show logs" in detailsText && "Important detail" in detailsText && "</details>" in detailsText,
-        "a <details> HTML block keeps its tags and body text: \"$detailsText\"",
+        detailsDoc?.find(NodeType.Strong)?.text() == "Show logs" && "Important detail" in detailsText && "<" !in detailsText,
+        "a <details> HTML block (not at the top, so no fold) shows its summary bold and its body, no tags: \"$detailsText\"",
     )
 
     val detailsWithMarkdown = """
@@ -183,16 +188,16 @@ private fun jniChecks() {
     val detailsMdDoc = Parser.shared.parseMarkdown(detailsWithMarkdown)
     val detailsMdText = detailsMdDoc?.text().orEmpty()
     check(
-        detailsMdDoc != null &&
-            "More" in detailsMdText &&
-            detailsMdDoc.find(NodeType.Strong)?.text() == "bold" &&
-            "</details>" in detailsMdText,
-        "a <details> block around a Markdown paragraph keeps both the tags and formatted body",
+        detailsMdDoc != null && "More" in detailsMdText && "Body with bold" in detailsMdText && "</details>" !in detailsMdText,
+        "a <details> block around a Markdown paragraph keeps its formatted body: \"$detailsMdText\"",
     )
 
-    val htmlDiv = "<div>\nbox text\n</div>"
-    val htmlDivText = Parser.shared.parseMarkdown(htmlDiv)?.text().orEmpty()
-    check("<div>" in htmlDivText && "box text" in htmlDivText && "</div>" in htmlDivText, "a <div> HTML block stays text: \"$htmlDivText\"")
+    val htmlDiv = "<div align=\"center\">\n  box   text <b>bold</b> &amp; more\n</div>"
+    val htmlDivDoc = Parser.shared.parseMarkdown(htmlDiv)
+    check(
+        htmlDivDoc?.text() == "box text bold & more" && htmlDivDoc.find(NodeType.Strong)?.text() == "bold",
+        "a <div> HTML block is its text, whitespace collapsed, references decoded, <b> bold: \"${htmlDivDoc?.text()}\"",
+    )
 
     val quotedHtml = "> <details>\n> inside quote\n> </details>"
     val quotedHtmlDoc = Parser.shared.parseMarkdown(quotedHtml)
@@ -203,55 +208,44 @@ private fun jniChecks() {
 
     val listHtml = "- intro\n  <div>box</div>"
     val listHtmlText = Parser.shared.parseMarkdown(listHtml)?.text().orEmpty()
-    val introPos = listHtmlText.indexOf("intro")
-    val boxPos = listHtmlText.indexOf("<div>box</div>")
-    check(introPos >= 0 && boxPos > introPos, "an HTML block inside a tight list item keeps its order after inline text: \"$listHtmlText\"")
+    check(listHtmlText.indexOf("intro") >= 0 && listHtmlText.indexOf("box") > listHtmlText.indexOf("intro"), "an HTML block inside a tight list item keeps its order after inline text: \"$listHtmlText\"")
 
-    val inlineHtml = "hello <span>world</span>!"
-    val inlineHtmlText = Parser.shared.parseMarkdown(inlineHtml)?.text().orEmpty()
-    check(inlineHtmlText == inlineHtml, "inline HTML stays in place as text: \"$inlineHtmlText\"")
+    val inlineHtml = "Press <kbd>Ctrl</kbd>+<kbd>C</kbd>, H<sub>2</sub>O, x<sup>2</sup>, a<br>b <span>kept</span> <!-- gone --><script>bad()</script>!"
+    val inlineDoc = Parser.shared.parseMarkdown(inlineHtml)
+    check(inlineDoc?.find(NodeType.Code)?.text() == "Ctrl", "<kbd> is code")
+    check(inlineDoc?.find(NodeType.Subscript)?.text() == "2" && inlineDoc.find(NodeType.Superscript)?.text() == "2", "<sub> and <sup>")
+    check(inlineDoc?.find(NodeType.LineBreak) != null, "<br> breaks the line")
+    val inlineText = inlineDoc?.text().orEmpty()
+    check("kept" in inlineText && "<" !in inlineText && "gone" !in inlineText && "bad()" !in inlineText, "other tags go, their text stays, comments and scripts go: \"$inlineText\"")
+    check(Parser.shared.parseMarkdown("`<kbd>x</kbd>` stays")?.find(NodeType.Code)?.text() == "<kbd>x</kbd>", "a tag in a code span is code")
+    check(Parser.shared.parseMarkdown("if a < b and c > d")?.text() == "if a < b and c > d", "a < that opens no tag is text")
+    val htmlLink = Parser.shared.parseMarkdown("See <a href=\"https://example.org/x?a=1&amp;b=2\">docs</a> and <a>no link</a>.")
+    check(htmlLink?.find(NodeType.Link)?.getAttribute("url") == "https://example.org/x?a=1&b=2" && htmlLink.find(NodeType.Link)?.text() == "docs", "<a href> is a link (AssistantLinks still decides what opens)")
+    val htmlImage = Parser.shared.parseMarkdown("<img src=\"https://example.org/a.png\" alt=\"A chart\">")
+    check(htmlImage?.find(NodeType.Image)?.getAttribute("url") == "https://example.org/a.png" && htmlImage.find(NodeType.Image)?.text() == "A chart", "<img> is an image node (rendered as a link to it)")
+    check(Parser.shared.parseMarkdown("**a <sup>b** c</sup> d")?.text() == "a b c d", "a tag left open across a span ends with the span")
 
-    // Unrendered promoted HTML blocks (e.g. <video src="...">) preserve literal HTML instead of disappearing.
+    // Unrendered promoted HTML blocks (<video src="...">) show their fallback text.
     val videoHtml = """<video src="https://example.com/a.mp4">fallback text</video>"""
-    val videoDoc = Parser.shared.parseMarkdown(videoHtml)
-    val videoText = videoDoc?.text().orEmpty()
-    check(
-        videoDoc != null &&
-            videoDoc.find(NodeType.Paragraph) != null &&
-            videoText == videoHtml,
-        "a <video src=\"...\"> HTML block preserves literal HTML and fallback text: \"$videoText\"",
-    )
+    val videoText = Parser.shared.parseMarkdown(videoHtml)?.text().orEmpty()
+    check(videoText == "fallback text", "a <video> HTML block shows its fallback text: \"$videoText\"")
+    val quotedVideo = "> <video src=\"https://example.com/c.mp4\">quoted fallback</video>"
+    check(Parser.shared.parseMarkdown(quotedVideo)?.find(NodeType.Blockquote)?.text()?.contains("quoted fallback") == true, "a <video> HTML block inside a blockquote stays inside it")
 
-    val multilineVideo = """
-        <video src="https://example.com/b.mp4" controls>
-          fallback line
-        </video>
-    """.trimIndent()
-    val multilineVideoText = Parser.shared.parseMarkdown(multilineVideo)?.text().orEmpty()
-    check(
-        "<video src=\"https://example.com/b.mp4\" controls>" in multilineVideoText &&
-            "fallback line" in multilineVideoText &&
-            "</video>" in multilineVideoText,
-        "a multiline <video> HTML block preserves its tags and body: \"$multilineVideoText\"",
-    )
+    // LaTeX, with the math plugin's flag (assistant/AssistantMarkdown.kt's PLUGINS).
+    val math = Parser.shared.parseMarkdown("Inline ${'$'}x^2${'$'} and\n\n${'$'}${'$'}\n\\frac{a}{b}\n${'$'}${'$'}\n\nIt costs ${'$'}5 and ${'$'}10.", Md4cFlags(latexMath = true))
+    check(math?.find(NodeType.LatexMathInline)?.text() == "x^2", "inline math")
+    check(math?.children?.any { it.type == NodeType.LatexMathDisplay && it.text().trim() == "\\frac{a}{b}" } == true, "display math is a block")
+    check(math?.text()?.contains("costs ${'$'}5 and ${'$'}10") == true, "prices stay text")
+    check(Parser.shared.parseMarkdown("${'$'}x${'$'}")?.find(NodeType.LatexMathInline) == null, "without the plugin, math stays text")
+    val fenced = Parser.shared.parseMarkdown(MarkdownBlocks.mathFences("```math\nE = mc^2\n```"), Md4cFlags(latexMath = true))
+    check(fenced?.children?.singleOrNull()?.type == NodeType.LatexMathDisplay, "a math fence is display math")
 
-    val quotedVideo = """
-        > <video src="https://example.com/c.mp4">quoted fallback</video>
-    """.trimIndent()
-    val quotedVideoDoc = Parser.shared.parseMarkdown(quotedVideo)
-    check(
-        quotedVideoDoc?.find(NodeType.Blockquote)?.text()?.contains("quoted fallback") == true &&
-            quotedVideoDoc.find(NodeType.Blockquote)?.text()?.contains("<video src=\"https://example.com/c.mp4\">") == true,
-        "a <video> HTML block inside a blockquote stays inside it as literal text",
-    )
-
-    val listVideo = "- clip\n  <video src=\"https://example.com/d.mp4\">list fallback</video>"
-    val listVideoText = Parser.shared.parseMarkdown(listVideo)?.text().orEmpty()
-    check(
-        listVideoText.indexOf("clip") >= 0 &&
-            listVideoText.indexOf("list fallback") > listVideoText.indexOf("clip"),
-        "a <video> HTML block inside a list item keeps its order after inline text: \"$listVideoText\"",
-    )
+    // GitHub's five alerts.
+    for (kind in listOf("NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION")) {
+        val alert = Parser.shared.parseMarkdown("> [!$kind]\n> text", Md4cFlags(admonitions = true))?.find(NodeType.Admonition)
+        check(alert?.getAttribute("admonitionType") == kind.lowercase() && alert.text().contains("text"), "a $kind alert")
+    }
 
     // Oversized GFM tables parsed via JNI fall outside TableBudget and serialize into a code block fallback.
     val hugeTableMd = buildString {
@@ -948,6 +942,76 @@ private fun autoFollowChecks() {
         !TranscriptAutoFollow.shouldResetOnChange(chatA.copy(pendingCount = 1), chatA.copy(pendingCount = 0)),
         "clearing delivered pending messages does not override paused auto-follow",
     )
+}
+
+/** `<details>` folds, math fences and reference definitions (assistant/core/MarkdownBlocks.kt), as T3's app splits them. */
+private fun detailsChecks() {
+    val Md = MarkdownBlocks.Block::Markdown
+    fun fold(summary: String, body: String, open: Boolean = false) = MarkdownBlocks.Block.Details(summary, body, open)
+    check(
+        MarkdownBlocks.split("Short answer.\n\n<details>\n<summary>Long details</summary>\n\nA long paragraph.\n\n</details>\n\nAfter.") ==
+            listOf(Md("Short answer.\n\n"), fold("Long details", "\n\nA long paragraph.\n\n"), Md("\n\nAfter.")),
+        "a top-level fold splits into its summary and body",
+    )
+    val nested = MarkdownBlocks.split("<details open>\n<summary>Outer &amp; <code>more</code></summary>\n\n<details>\n<summary>Inner</summary>\n\nx\n\n</details>\n\n</details>")
+    val outer = nested.singleOrNull() as? MarkdownBlocks.Block.Details
+    check(outer?.summary == "Outer & more" && outer.open, "a nested fold stays in the body, the open attribute honoured: $nested")
+    check(outer != null && MarkdownBlocks.split(outer.body).any { it == fold("Inner", "\n\nx\n\n") }, "and splits in turn")
+    for (markdown in listOf(
+        "```html\n<details>\n<summary>Code</summary>\n</details>\n```",
+        "Use `<details>` for folds.",
+        "Text <details><summary>inline</summary>body</details> more",
+        "<!-- <details> -->\n\nVisible answer.",
+        "- <details><summary>in a list</summary>x</details>",
+        "    <details>indented code</details>",
+    )) check(MarkdownBlocks.split(markdown) == listOf(Md(markdown)), "no fold: \"$markdown\"")
+    check(
+        MarkdownBlocks.split("<details>\n<summary>Example</summary>\n```html\n</details>\n```\n</details>\n\nAfter.") ==
+            listOf(fold("Example", "\n```html\n</details>\n```\n"), Md("\n\nAfter.")),
+        "a closing tag in a code example inside the fold doesn't close it",
+    )
+    check(
+        MarkdownBlocks.split("<details>\n<summary>Plan</summary>\n\nStep one") == listOf(fold("Plan", "\n\nStep one")),
+        "a fold still arriving runs to the end",
+    )
+    check(MarkdownBlocks.split("<details title=\"is open\">\n<summary>Plan</summary>\n</details>").singleOrNull() == fold("Plan", "\n"), "open only as an attribute name")
+    check(MarkdownBlocks.split("<details><summary></summary>x</details>").singleOrNull() == fold(MarkdownBlocks.DEFAULT_SUMMARY, "x"), "a fold without a summary is \"Details\"")
+    check(
+        MarkdownBlocks.split("<details><summary>A</summary>a</details>\n<details><summary>B</summary>b</details>") == listOf(fold("A", "a"), fold("B", "b")),
+        "folds one after another",
+    )
+
+    // Math fences, as T3's app draws them: display math once closed.
+    check(MarkdownBlocks.mathFences("a\n\n```math\nx^2\n\ny^2\n```\nb") == "a\n\n$$\nx^2\ny^2\n$$\nb", "a closed math fence is \$\$ math, blank lines dropped")
+    check(MarkdownBlocks.mathFences("```math\nx^2") == "```math\nx^2", "an open one stays code")
+    check(MarkdownBlocks.mathFences("````md\n```math\nx\n```\n````") == "````md\n```math\nx\n```\n````", "a math fence inside another fence stays")
+    check(MarkdownBlocks.mathFences("- item\n  ```math\n  x\n  ```") == "- item\n  $$\n  x\n  $$", "in a list item it keeps its indent")
+    check(MarkdownBlocks.mathFences("```python\nprint('math')\n```") == "```python\nprint('math')\n```", "other fences stay")
+
+    // Reference definitions reach every fragment.
+    val reply = "See [docs].\n\n<details>\n<summary>A</summary>\n\n[docs]: https://example.org\n\n</details>"
+    val defs = MarkdownBlocks.definitions(reply)
+    check(defs == listOf("[docs]: https://example.org"), "definitions are found in folds: $defs")
+    check(MarkdownBlocks.withDefinitions("See [docs].\n\n", defs) == "See [docs].\n\n[docs]: https://example.org", "and added to a fragment that lacks them")
+    check(MarkdownBlocks.withDefinitions("no links", defs) == "no links", "not to one without links")
+    check(MarkdownBlocks.definitions("```\n[x]: https://a.b\n```").isEmpty(), "not from code")
+}
+
+/** What a page a thread showed may load (assistant/core/PageSandbox.kt). */
+private fun sandboxChecks() {
+    check(PageSandbox.allowsRequest("https://cdn.jsdelivr.net/npm/chart.js"), "a public https CDN")
+    check(!PageSandbox.allowsRequest("http://cdn.jsdelivr.net/npm/chart.js"), "no cleartext")
+    for (url in listOf(
+        "file:///sdcard/a.png", "content://media/1", "javascript:alert(1)", "https://localhost/x", "https://127.0.0.1/",
+        "https://192.168.1.10/", "https://10.0.0.1/", "https://100.92.1.2/", "https://172.20.0.1/", "https://169.254.169.254/",
+        "https://[::1]/", "https://printer.local/", "https://nas/", "https://david-mb.netbird.cloud/", "https://user@example.org/",
+        "https://2130706433/", "intent://x#Intent;end",
+    )) check(!PageSandbox.allowsRequest(url), "blocked: $url")
+    check(PageSandbox.allowsRequest("https://8.8.8.8/"), "a public address")
+    val doc = PageSandbox.document("<!DOCTYPE html><html><body>x</body></html>")
+    check(doc.startsWith("<!DOCTYPE html><meta http-equiv=\"Content-Security-Policy\""), "the policy comes right after the doctype: ${doc.take(80)}")
+    check(PageSandbox.document("<p>x</p>").startsWith("<meta http-equiv=\"Content-Security-Policy\""), "or first")
+    check("connect-src 'none'" in PageSandbox.CONTENT_SECURITY_POLICY && "frame-src 'none'" in PageSandbox.CONTENT_SECURITY_POLICY, "no fetch, no frames")
 }
 
 /** Untrusted text over the parser's budget (MD4CParser.hpp) is rejected, not parsed: no exhausted stack. */
