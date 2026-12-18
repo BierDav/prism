@@ -963,7 +963,7 @@ private fun Assist(
                 // Sent: first in the + menu's Recent row; into a thread, its chips kept for the thread's copy.
                 val kept = files.mapNotNull { it.sentFile() }
                 if (kept.isNotEmpty()) {
-                    target.agentId?.let { id -> at.quickme.prism.assistant.ThreadFiles.sent(context, id, request, kept) }
+                    target.agentId?.let { id -> at.quickme.prism.assistant.ThreadSentFiles.sent(context, id, request, kept) }
                     launch(Dispatchers.IO) { at.quickme.prism.assistant.AttachmentStore.used(context, kept.map { it.id }) }
                 }
                 // Into the thread the chat was handed to: a sending bubble until the thread has it.
