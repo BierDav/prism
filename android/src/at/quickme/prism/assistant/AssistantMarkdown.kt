@@ -6,13 +6,48 @@
 // each names its site (its full host) after it unless its text is the URL
 // itself or its bare host, and always when either has user info (`a@b`);
 // any other link is its text alone. An image is
-// never loaded: it shows as a link to it, by its description. Raw HTML stays
-// text (the engine has no HTML renderer). Text the engine can't take (too
-// large or nested, MarkdownBudget, MD4CParser.hpp) is shown as plain text.
+// never loaded: it shows as a link to it, by its description. Text the
+// engine can't take (too large or nested, MarkdownBudget, MD4CParser.hpp) is
+// shown as plain text.
+//
+// What T3 Code's chat renders, this does too: LaTeX (`$…$`, `$$…$$` and
+// ```math fences, the engine's math plugin over RaTeX), GitHub alerts
+// (`> [!NOTE]` and the other four), `<details>` folds (MarkdownBlocks: a
+// tappable summary, the body rendered Markdown), and the raw HTML T3's
+// sanitizer lets through: <kbd>, <sub>, <sup>, <br>, <b>, <a href>… as
+// their formatting, any other tag's text alone (MD4CParser.cpp's htmlRole).
 
 package at.quickme.prism.assistant
 
 import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import at.quickme.prism.assistant.core.MarkdownBlocks
+import com.swmansion.enriched.markdown.math.LatexMathPlugin
+import com.swmansion.enriched.markdown.math.compose.inlineMath
+import com.swmansion.enriched.markdown.math.compose.math
 import android.graphics.Color as AndroidColor
 import android.text.SpannableStringBuilder
 import android.text.Spanned
@@ -66,9 +101,91 @@ import java.net.URI
  * text the parser rejects (nested or large beyond its budget, MD4CParser.hpp)
  * or fails on, and any text when the native library didn't load.
  */
-@OptIn(InternalPluginApi::class)
 @Composable
 fun AssistantMarkdown(markdown: String, modifier: Modifier = Modifier, streaming: Boolean = false) {
+    AssistantMarkdown(markdown, modifier, streaming, depth = 0)
+}
+
+/** [markdown] split into its Markdown and its folds (MarkdownBlocks), [depth] folds deep. */
+@Composable
+private fun AssistantMarkdown(markdown: String, modifier: Modifier, streaming: Boolean, depth: Int) {
+    val blocks = remember(markdown, depth) {
+        if (depth >= MarkdownBlocks.MAX_DEPTH) listOf(MarkdownBlocks.Block.Markdown(markdown)) else MarkdownBlocks.split(markdown)
+    }
+    val single = blocks.singleOrNull() as? MarkdownBlocks.Block.Markdown
+    if (single != null) {
+        EngineMarkdown(remember(single.markdown) { MarkdownBlocks.mathFences(single.markdown) }, modifier, streaming)
+        return
+    }
+    val definitions = remember(markdown) { MarkdownBlocks.definitions(markdown) }
+    Column(modifier) {
+        blocks.forEachIndexed { i, block ->
+            // Only the last block can still be arriving.
+            val arriving = streaming && i == blocks.lastIndex
+            key(i) {
+                when (block) {
+                    is MarkdownBlocks.Block.Markdown -> EngineMarkdown(
+                        remember(block.markdown, definitions) {
+                            MarkdownBlocks.mathFences(MarkdownBlocks.withDefinitions(block.markdown, definitions))
+                        },
+                        Modifier.fillMaxWidth(),
+                        arriving,
+                    )
+                    is MarkdownBlocks.Block.Details -> MarkdownFold(block.summary, block.open) {
+                        AssistantMarkdown(
+                            remember(block.body, definitions) { MarkdownBlocks.withDefinitions(block.body, definitions) },
+                            Modifier.fillMaxWidth(),
+                            arriving,
+                            depth + 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * A `<details>` fold as T3's app draws one: a row with a chevron and the
+ * [summary], between two hairlines, that opens and closes [content] (open
+ * at first when the tag said `open`).
+ */
+@Composable
+private fun MarkdownFold(summary: String, initiallyOpen: Boolean, content: @Composable () -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(initiallyOpen) }
+    val colors = MaterialTheme.colorScheme
+    val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "fold")
+    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        HorizontalDivider(color = colors.outlineVariant)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 44.dp)
+                .clickable(role = Role.Button, onClickLabel = if (expanded) "Collapse" else "Expand") { expanded = !expanded }
+                .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = colors.onSurfaceVariant,
+                modifier = Modifier.size(20.dp).rotate(turn),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(summary, style = MaterialTheme.typography.titleSmall, color = colors.onSurface)
+        }
+        AnimatedVisibility(expanded) {
+            Box(Modifier.fillMaxWidth().padding(start = 28.dp, bottom = 8.dp)) { content() }
+        }
+        HorizontalDivider(color = colors.outlineVariant)
+    }
+}
+
+/** [markdown] (already through MarkdownBlocks) rendered by the engine. */
+@OptIn(InternalPluginApi::class)
+@Composable
+private fun EngineMarkdown(markdown: String, modifier: Modifier, streaming: Boolean) {
     // The text the engine last rejected: its continuations (a stream) stay plain too.
     var rejected by remember { mutableStateOf<String?>(null) }
     val plain = !MarkdownBudget.accepts(markdown) || rejected?.takeIf { it.isNotEmpty() }?.let { markdown.startsWith(it) } == true
@@ -153,11 +270,13 @@ private fun PlainMarkdown(markdown: String, modifier: Modifier) {
 
 /**
  * The engine's options as T3's app sets them: CommonMark, GitHub's tables,
- * task lists, strikethrough, bare-URL links and alerts (`> [!NOTE]`).
+ * task lists, strikethrough, bare-URL links, alerts (`> [!NOTE]`) and
+ * Windows paths that keep their backslashes; LaTeX comes with its plugin.
  */
-private val OPTIONS = MarkdownOptions(admonitions = true)
+private val OPTIONS = MarkdownOptions(admonitions = true, preserveWindowsPaths = true)
 
-private val PLUGINS: List<MarkdownPlugin> = listOf(AssistantLinks)
+/** The link rules, and LaTeX (`$…$`, `$$…$$`) drawn by RaTeX: the plugin turns the parser's math on. */
+private val PLUGINS: List<MarkdownPlugin> = listOf(AssistantLinks, LatexMathPlugin.Default)
 
 /**
  * The Material style, resolved once per scheme, type and density: every
@@ -239,6 +358,16 @@ internal fun assistantMarkdownStyle(colors: ColorScheme, type: Typography): Mark
             fontSize = type.bodyMedium.fontSize
             lineHeight = type.bodyMedium.lineHeight
         }
+        // Display math as T3's app sets it: the body's size and colour, no box of its own.
+        math {
+            fontSize = type.bodyLarge.fontSize
+            color = colors.onSurface
+            backgroundColor = Color.Transparent
+            padding = 8.dp
+            marginTop = 4.dp
+            marginBottom = 12.dp
+        }
+        inlineMath { color = colors.onSurface }
     }
 
 /**

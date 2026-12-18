@@ -9,6 +9,9 @@
 //   then the label at 15/20 sp, 20 dp above and below. The row has 12 dp
 //   between tiles and 16 dp at its sides, 12 dp above and 20 dp below, in a
 //   card in the chips' look with 28 dp corners.
+// - Above the tiles, Recent: the last attachments used (camera shots too,
+//   which are saved nowhere else), 72 dp tiles in a row that scrolls, each
+//   attaching it again with a tap (assistant/AttachmentStore.kt).
 // - Camera turns the menu into the camera itself, in the same card
 //   (AssistCamera.kt, Gemini's inline camera); its photo lands with the
 //   attachments like a picked one.
@@ -17,7 +20,8 @@
 //   12 % on dark, black at 8 % on light); a picture as a 40 dp circle 4 dp
 //   in, a file as a 48 dp circle with its icon and its name (at most 180 dp,
 //   one line); then the remove ×, a 20 dp white circle with a 16 dp black
-//   cross, and 12 dp to the pill's end.
+//   cross, and 12 dp to the pill's end. A tap on a chip opens its peek
+//   (assistant/AttachmentPeek.kt).
 
 package at.quickme.prism
 
@@ -74,6 +78,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import at.quickme.prism.assistant.Attached
+import at.quickme.prism.assistant.peekSource
 import at.quickme.prism.ui.GeminiIcons
 
 /** What the + menu's tiles do. */
@@ -86,6 +91,9 @@ internal class AttachActions(
     val circle: (() -> Unit)? = null,
     /** The camera, shown in the menu in place of the tiles while it is open (AssistCamera.kt); null: the tiles. */
     val cameraSheet: (@Composable () -> Unit)? = null,
+    /** The last attachments used, most recent first (AttachmentStore), offered again above the tiles. */
+    val recent: List<at.quickme.prism.assistant.AttachmentStore.Item> = emptyList(),
+    val onRecent: (at.quickme.prism.assistant.AttachmentStore.Item) -> Unit = {},
 )
 
 /** Gemini's neutral colours for the attach UI (LumiSysColor), dark or light. */
@@ -122,7 +130,9 @@ internal fun AttachMenu(actions: AttachActions, modifier: Modifier = Modifier) {
             .semantics { contentDescription = "Add to your request" },
     ) {
         val sheet = actions.cameraSheet
-        if (sheet != null) sheet() else Row(
+        if (sheet != null) sheet() else Column {
+        if (actions.recent.isNotEmpty()) RecentRow(actions.recent, colors, actions.onRecent)
+        Row(
             // Evenly spaced tiles across the attach menu card.
             Modifier.fillMaxWidth().padding(start = MenuSide, end = MenuSide, top = 12.dp, bottom = 20.dp),
             horizontalArrangement = Arrangement.spacedBy(if (actions.circle != null) 8.dp else TileGap),
@@ -133,6 +143,58 @@ internal fun AttachMenu(actions: AttachActions, modifier: Modifier = Modifier) {
             AttachTile(GeminiIcons.AttachFile, "Files", colors, actions.files, Modifier.weight(1f))
             actions.circle?.let { onCircle ->
                 AttachTile(GeminiIcons.Circle, "Circle", colors, onCircle, Modifier.weight(1f))
+            }
+        }
+        }
+    }
+}
+
+private val RecentTile = 72.dp
+private val RecentShape = RoundedCornerShape(20.dp)
+
+/** The last attachments used, a row that scrolls: a tap attaches one again. */
+@Composable
+private fun RecentRow(items: List<at.quickme.prism.assistant.AttachmentStore.Item>, colors: AttachColors, onPick: (at.quickme.prism.assistant.AttachmentStore.Item) -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(top = 16.dp)) {
+        Text(
+            "Recent",
+            style = MaterialTheme.typography.labelLarge,
+            color = colors.onTile.copy(alpha = 0.7f),
+            modifier = Modifier.padding(start = MenuSide + 8.dp, bottom = 8.dp),
+        )
+        androidx.compose.foundation.lazy.LazyRow(
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = MenuSide),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Recent attachments" },
+        ) {
+            items(items.size, key = { items[it].id }) { i ->
+                val item = items[i]
+                val thumb = at.quickme.prism.assistant.rememberThumbnail(item.id.takeIf { item.isImage }, 216)
+                Box(
+                    Modifier
+                        .size(RecentTile)
+                        .clip(RecentShape)
+                        .background(colors.tile)
+                        .clickable(role = Role.Button, onClickLabel = "Attach ${item.name}") { onPick(item) }
+                        .semantics { contentDescription = (if (item.camera) "Camera photo " else "") + item.name },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (thumb != null) {
+                        Image(thumb, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop)
+                    } else {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(6.dp)) {
+                            Icon(GeminiIcons.AttachFile, null, Modifier.size(24.dp), tint = colors.onTile)
+                            Text(
+                                item.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.onTile,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -221,20 +283,24 @@ private fun AttachmentChip(item: Attached, colors: AttachColors, onRemove: () ->
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
+        val peek = remember(a) { at.quickme.prism.assistant.PeekItem.of(a, image) }
         if (image != null) {
-            Image(image, null, Modifier.size(40.dp).clip(CircleShape), contentScale = ContentScale.Crop)
+            Image(image, null, Modifier.size(40.dp).clip(CircleShape).peekSource(peek, 20.dp, "Preview"), contentScale = ContentScale.Crop)
         } else {
-            Box(Modifier.size(48.dp).clip(CircleShape).background(colors.chip), contentAlignment = Alignment.Center) {
-                Icon(GeminiIcons.AttachFile, null, Modifier.size(24.dp), tint = colors.onTile)
+            // The icon and the name, one target: the peek grows out of both.
+            Row(Modifier.clip(CircleShape).peekSource(peek, 24.dp, "Preview ${a.name}"), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(48.dp).background(colors.chip, CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(GeminiIcons.AttachFile, null, Modifier.size(24.dp), tint = colors.onTile)
+                }
+                Text(
+                    a.name,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontSize = LabelStyleSize, lineHeight = LabelLineHeight),
+                    color = colors.onTile,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 180.dp).padding(start = 4.dp),
+                )
             }
-            Text(
-                a.name,
-                style = MaterialTheme.typography.bodyLarge.copy(fontSize = LabelStyleSize, lineHeight = LabelLineHeight),
-                color = colors.onTile,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 180.dp),
-            )
         }
         Box(
             Modifier

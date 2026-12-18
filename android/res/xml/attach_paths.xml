@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- What Prism's FileProvider (@APPLICATION_ID@.attach) shares: the cache
      folder the overlay's camera writes its photo to (CameraShots in
-     AssistCamera.kt), read back like a picked photo. -->
+     AssistCamera.kt), read back like a picked photo, and the attachments
+     the overlay keeps (assistant/AttachmentStore.kt), which a preview opens
+     in another app. -->
 <paths>
     <cache-path name="camera" path="camera/" />
+    <files-path name="attachments" path="attachments/" />
 </paths>

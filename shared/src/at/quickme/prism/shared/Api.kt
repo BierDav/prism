@@ -153,7 +153,32 @@ data class ActivityItem(
     val text: String = "",
     /** The text was cut. */
     val truncated: Boolean = false,
+    /** The page the step showed, for T3's `html_render`; null for any other step (and from workers before it). */
+    val embed: HtmlEmbed? = null,
 )
+
+/**
+ * A page a T3 thread showed with `html_render` (a chart, a diagram, a
+ * mockup), as the worker carries it (worker/src/html_embeds.rs). The phone
+ * shows it as a preview card that opens full screen, in a sandboxed WebView.
+ */
+@Serializable
+data class HtmlEmbed(
+    /** Untrusted. */
+    val title: String = "",
+    /** The frame's height T3 was asked for, in CSS pixels (80 to 2000). */
+    val height: Int = 0,
+    /** [OK] (with [html]), [TOO_LARGE] (over 64 KB) or [UNAVAILABLE] (the worker couldn't read it). */
+    val state: String = "",
+    /** The page: untrusted HTML, at most 64 KB; empty unless [state] is [OK]. */
+    val html: String = "",
+) {
+    companion object {
+        const val OK = "ok"
+        const val TOO_LARGE = "too_large"
+        const val UNAVAILABLE = "unavailable"
+    }
+}
 
 /** Where an agent's thread lives. */
 @Serializable

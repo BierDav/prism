@@ -96,9 +96,18 @@ internal fun LazyListScope.threadItems(
             val kind = when (e) {
                 is Entry.User -> Entrance.BUBBLE
                 is Entry.Step -> if (e.failed) Entrance.SHAKE else Entrance.RISE
+                is Entry.Page -> Entrance.CARD
                 else -> Entrance.RISE
             }
-            Box(Modifier.animateItem().entrance(fresh, kind)) { ThreadEntry(e, now, streaming = e.id == streaming) }
+            Box(Modifier.animateItem().entrance(fresh, kind)) {
+                // A follow-up's attachments: kept here as it was sent (ThreadSentFiles).
+                val shown = if (e is Entry.User) {
+                    val context = androidx.compose.ui.platform.LocalContext.current
+                    val files = remember(e.id, e.text) { ThreadSentFiles.of(context, agent.agentId, e.text, e.attachments) }
+                    if (files.isEmpty()) e else e.copy(files = files, attachments = files.map { it.name })
+                } else e
+                ThreadEntry(shown, now, streaming = e.id == streaming)
+            }
         }
         val pending = agent.pending
         items(pending.size, key = { "t3-pending:$it" }) { i ->
@@ -144,6 +153,7 @@ private fun ThreadEntry(e: Entry, now: (() -> Long)?, streaming: Boolean = false
         is Entry.User -> UserLine(e)
         is Entry.Answer -> MarkdownText(e.text, streaming = streaming)
         is Entry.Step -> StepLine(e)
+        is Entry.Page -> PageCard(e)
         else -> Unit
     }
 }

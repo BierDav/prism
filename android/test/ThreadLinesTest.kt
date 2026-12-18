@@ -19,6 +19,7 @@ import at.quickme.prism.assistant.core.ThreadStatus
 import at.quickme.prism.shared.ActivityItem
 import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.AgentActivity
+import at.quickme.prism.shared.HtmlEmbed
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlin.test.Test
@@ -58,6 +59,47 @@ class ThreadLinesTest {
         )
     }
 
+    /** A page a thread showed (html_render, worker/src/html_embeds.rs) is a card, bounded; any other step stays a line. */
+    @Test
+    fun aPageTheThreadShowedIsACard() {
+        val page = "<!doctype html><h1>Chart</h1>"
+        val rows = ThreadLines.entries(
+            listOf(
+                item("1", "dynamic_tool", "{\"toolName\": \"html_render\"", title = "Render HTML")
+                    .copy(embed = HtmlEmbed(title = " Sales ", height = 5000, state = HtmlEmbed.OK, html = page)),
+                item("2", "dynamic_tool", title = "Render HTML").copy(embed = HtmlEmbed(title = "Huge", height = 10, state = HtmlEmbed.TOO_LARGE)),
+                item("3", "dynamic_tool", title = "Render HTML").copy(embed = HtmlEmbed(title = "", state = "something new")),
+                item("4", "dynamic_tool", title = "Render HTML")
+                    .copy(embed = HtmlEmbed(title = "Over", height = 300, state = HtmlEmbed.OK, html = "x".repeat(ThreadLines.MAX_PAGE_CHARS + 1))),
+                item("5", "dynamic_tool", title = "Other tool"),
+            ),
+        )
+        assertEquals(
+            listOf(
+                Entry.Page("t3:1", "Sales", page, height = 2000, state = HtmlEmbed.OK),
+                Entry.Page("t3:2", "Huge", "", height = 80, state = HtmlEmbed.TOO_LARGE),
+                Entry.Page("t3:3", "HTML", "", height = 80, state = HtmlEmbed.UNAVAILABLE),
+                Entry.Page("t3:4", "Over", "", height = 300, state = HtmlEmbed.TOO_LARGE),
+                Entry.Step("t3:5", "dynamic_tool", "Other tool", running = false, failed = false),
+            ),
+            rows,
+        )
+    }
+
+    /** Old workers send no `embed`; an old app ignores it (ignoreUnknownKeys, as PrismClient reads). */
+    @Test
+    fun theEmbedIsOptionalBothWays() {
+        val json = Json { ignoreUnknownKeys = true }
+        val old = json.decodeFromString(ActivityItem.serializer(), """{"id":"1","type":"dynamic_tool","status":"completed"}""")
+        assertNull(old.embed)
+        val new = json.decodeFromString(
+            ActivityItem.serializer(),
+            """{"id":"1","type":"dynamic_tool","embed":{"title":"T","height":300,"state":"ok","html":"<p>x</p>"}}""",
+        )
+        assertEquals(HtmlEmbed("T", 300, "ok", "<p>x</p>"), new.embed)
+        assertEquals(HtmlEmbed("T", 100, "too_large"), json.decodeFromString(HtmlEmbed.serializer(), """{"title":"T","height":100,"state":"too_large"}"""))
+    }
+
     @Test
     fun onlyTheLastAnswerOfARunningThreadStreams() {
         val running = item("2", "assistant_message", "Half **an", status = "running")
@@ -88,6 +130,21 @@ class ThreadLinesTest {
         // A follow-up thread (no launch given) shows every message.
         assertEquals(2, ThreadLines.entries(listOf(item("1", "user_message", request), item("2", "user_message", "x"))).size)
         assertEquals("", ThreadLines.ownerWords("[Attachments]\n- a.png"))
+    }
+
+    @Test
+    fun aFollowUpOfOnlyFilesStillShows() {
+        val onlyFiles = "[Screen context]\nHome screen\n\n[Attachments]\n- Screenshot.jpg (image/jpeg, 10 bytes, screenshot)\n" +
+            "- notes (draft).txt (text/plain, 12 bytes)\n```\n- not a file (x)\n```\n[not a block]\n```\n```\n- IMG_1.jpg (image/jpeg, 99 bytes)"
+        assertEquals(listOf("notes (draft).txt", "IMG_1.jpg"), ThreadLines.attachedNames(onlyFiles))
+        assertEquals(
+            listOf(Entry.User("t3:1", "", attachments = listOf("notes (draft).txt", "IMG_1.jpg"))),
+            ThreadLines.entries(listOf(item("1", "user_message", onlyFiles))),
+        )
+        // Only the screen as Prism sent it: no row.
+        assertEquals(emptyList(), ThreadLines.entries(listOf(item("1", "user_message", "[Attachments]\n- s.jpg (image/jpeg, 1 bytes, screenshot)"))))
+        // Words and files: the words, with the files' chips.
+        assertEquals(listOf("a.pdf"), (ThreadLines.entries(listOf(item("1", "user_message", "see\n\n[Attachments]\n- a.pdf (application/pdf, 5 bytes)"))).single() as Entry.User).attachments)
     }
 
     @Test

@@ -446,7 +446,7 @@ private fun entranceOf(row: TranscriptRows.Row): Entrance = when (row) {
     is TranscriptRows.Work -> Entrance.RISE
     is TranscriptRows.One -> when (val e = row.entry) {
         is Entry.User -> Entrance.BUBBLE
-        is Entry.Ui, is Entry.Shown -> Entrance.CARD
+        is Entry.Ui, is Entry.Shown, is Entry.Page -> Entrance.CARD
         is Entry.Problem -> Entrance.SHAKE
         is Entry.Step -> if (e.failed) Entrance.SHAKE else Entrance.RISE
         is Entry.Answer -> Entrance.RISE
@@ -468,6 +468,7 @@ fun TranscriptEntry(
         is Entry.User -> UserLine(e)
         is Entry.Answer -> MarkdownText(e.text)
         is Entry.Step -> StepLine(e)
+        is Entry.Page -> PageCard(e)
         is Entry.Problem -> ProblemLine(e.text)
         is Entry.Ui -> if (!e.hidden) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (e.tool == Tools.ESCALATE_T3 && e.trusted) {
@@ -524,16 +525,11 @@ fun AnswerSpeaker(key: String, text: String) {
 internal fun UserLine(e: Entry.User) {
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().padding(start = 42.dp, top = 4.dp, bottom = 4.dp), horizontalAlignment = Alignment.End) {
-        if (e.attachments.isNotEmpty()) {
-            Text(
-                e.attachments.joinToString(", "),
-                style = MaterialTheme.typography.labelMedium,
-                color = colors.onSurfaceVariant,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(bottom = 4.dp).background(colors.surfaceContainerHigh, RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 4.dp),
-            )
+        if (e.attachments.isNotEmpty() || e.files.isNotEmpty()) {
+            // Each opens its peek (AttachmentPeek.kt), kept on the phone that sent it.
+            SentAttachments(e.files, e.attachments, Modifier.padding(bottom = 4.dp))
         }
-        Text(
+        if (e.text.isNotBlank()) Text(
             e.text,
             style = MaterialTheme.typography.bodyLarge,
             color = colors.onSurface,

@@ -312,6 +312,7 @@ answers:
 | `items[].type` | T3's item type: `user_message`, `assistant_message`, `command_execution`, `file_change`, a tool call (`mcp_tool_call`, `dynamic_tool_call`, `web_search`, …), `plan` and others. Show unknown types plainly. Reasoning is left out. |
 | `items[].status` | `running`, `completed` or `failed`. |
 | `items[].title`, `items[].text` | Untrusted. Messages are Markdown, at most 4,000 characters; every other step's text is cut to 300. `truncated` says the text was cut. |
+| `items[].embed` | Optional, only on a step that showed a page with T3's `html_render` (a chart, a diagram, a mockup); left out on every other step and by workers before it. `{"title", "height", "state", "html"}`: `height` the frame height T3 was asked for in CSS pixels (80 to 2,000); `state` `ok` with `html` (untrusted, at most 64 KB), `too_large` (over 64 KB: point the owner to T3) or `unavailable` (the worker couldn't read it, or it is one of the thread's older pages: only the newest three carry their HTML). Show it sandboxed as T3 does: scripts may run, but no storage, files, app bridge or navigation (Android: assistant/HtmlPage.kt, core/PageSandbox.kt). |
 | `statusSurface` | Optional. The thread's own status, which it published via Prism MCP (`status_set`, docs/prism-mcp.md "Thread status") and can replace at any time: an A2UI v1.0 surface `{surfaceId, catalogId, components, dataModel}` in Prism's catalog, display-only (no actions). Left out while the thread has published none. Untrusted, like `items`. Android's overlay accepts display-only components (`Text`, `Icon`, `Row`, `Column`, `List`, `Card`, `Divider`, `Progress`, `Metric`, `Checklist`). It shows links as text, draws icons locally, and blocks network fetches and actions from the surface. Other components, including `Image` and `Tabs`, trigger the fallback with the state, title and latest line. |
 
 The prompt Prism launched the agent with is not shown: the thread's first
@@ -324,29 +325,35 @@ the agent runs. A T3 that does not answer gives `503`.
 `POST /v1/agents/{id}/messages` with `{"text": "…", "requestId": "…"}` sends
 the owner's message into the agent's thread: it starts a new turn when the
 agent is idle, or steers the running one. `text` is required, at most 10,000
-characters. `attachments`, optional, are up to 4 images sent with it, as
-`[{"id", "name", "mimeType", "sizeBytes"}]`: each is staged on the thread's
-T3 first through the workers' `POST /v1/agents/{id}/attachments` (below).
+characters. `attachments`, optional, are up to 10 files sent with it, as
+`[{"id", "name", "mimeType", "sizeBytes", "type"}]`: each is staged on the
+thread's T3 first through the workers' `POST /v1/agents/{id}/attachments`
+(below), whose answer gives each of them. `type` is T3's attachment type:
+`image` (a JPEG, PNG, WebP or GIF of at most 10 MB) or `file` (any MIME
+type, at most 50 MB); without it, the type the upload would have chosen.
 Rocky stores the worker-signed references in `settings` until the message is
 processed (and periodic pruning expires stale or finished references after
 24 hours so abandoned rows never pile up). The worker verifies each
 reference's signature against the agent ID, unwraps its raw T3 attachment ID,
 and sends them with the text as one message (`t3_thread_send_attachments`).
 If the reference does not verify, the thread is linked through another T3, or
-T3 refuses the attachments, it gets the text with a note that the pictures
-are missing. It answers `200 {"agent": Agent}` with the agent `running`; the
+T3 refuses the attachments, it gets the text with a note that the
+attachments are missing. It answers `200 {"agent": Agent}` with the agent `running`; the
 server follows the turn and pushes `agent.finished` when it ends, as for the
 first. A T3 that does not answer gives `503` and nothing is sent.
 
-### Stage a picture for a follow-up (workers)
+### Stage an attachment for a follow-up (workers)
 
 `POST /v1/agents/{id}/attachments?name=<file name>` on the workers (or `prism
-host`, not the local replica), with the image itself as the body
-(`Content-Type` `image/jpeg`, `image/png`, `image/webp` or `image/gif`,
-verified against the body's magic bytes, at most 1 MB; `.` and `..` file names
+host`, not the local replica), with the original file itself as the body (a
+photo at full resolution, a PDF, any file; `Content-Type` its MIME type, at
+most 50 MB; whatever says it is an image, JPEG, PNG, WebP, GIF, HEIC/HEIF or
+AVIF, is verified against the body's magic bytes; `.` and `..` file names
 are refused), stages it on the T3 the agent's thread runs on via the same
-`thread_route` used by follow-up delivery (`t3_attachment_prepare_upload`)
-and answers `201 {"attachment": {"id", "name", "mimeType", "sizeBytes"}}`,
+`thread_route` used by follow-up delivery (`t3_attachment_prepare_upload`):
+a JPEG, PNG, WebP or GIF of at most 10 MB as an `image`, anything else as a
+`file`. It answers
+`201 {"attachment": {"id", "name", "mimeType", "sizeBytes", "type"}}`,
 where `id` is a worker-signed reference (`<rawId>.<hmac>`) binding the T3
 attachment ID to `{id}`. It attaches nothing by itself. It takes a per-device
 upload bearer token (`device:<name>.<sig>`, minted with `prism token --device
@@ -361,7 +368,7 @@ shared telemetry login is not accepted). Uploads are rate-limited per caller
 (`429` with `Retry-After`). `Idempotency-Key` replays the original response
 on the same worker for up to ten minutes. The worker returns `409 linked` if
 the thread runs through another T3's link and `503` if `PRISM_EVENT_KEY` is
-missing or T3 can't stage the picture.
+missing or T3 can't stage the file.
 
 ### Stop it
 

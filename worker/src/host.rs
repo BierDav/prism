@@ -659,6 +659,10 @@ pub struct HostWork {
     pub workload_log: Option<Arc<crate::workloads::WorkloadLog>>,
     /// Signing key (`PRISM_EVENT_KEY`) used to verify staged attachment references.
     pub event_key: Option<Vec<u8>>,
+    /// [`HostWork::run_held`]'s runner, kept while the published config
+    /// stays the same so its T3 MCP session is reused: a launch costs no
+    /// new session handshake.
+    requests_runner: tokio::sync::Mutex<Option<(Option<String>, Arc<Runner>)>>,
 }
 
 /// What [`HostWork::measure`] keeps between ticks.
@@ -707,6 +711,7 @@ impl HostWork {
             space_lifecycle: Default::default(),
             workload_log: None,
             event_key: None,
+            requests_runner: Default::default(),
         }
     }
 
@@ -786,7 +791,39 @@ impl HostWork {
     }
 
     async fn runner(&self) -> Result<Runner, String> {
-        let mut cfg = self.published_config().await?.unwrap_or_default();
+        let raw = self
+            .client
+            .get_setting(crate::direct::CONFIG_SETTING)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.runner_from(raw.as_deref())
+    }
+
+    /// [`Self::runner`] for [`Self::run_held`], kept across its runs while
+    /// the published config is unchanged. The scans keep their own (an MCP
+    /// session serves one call at a time, and a scan may take long).
+    async fn requests_runner(&self) -> Result<Arc<Runner>, String> {
+        let raw = self
+            .client
+            .get_setting(crate::direct::CONFIG_SETTING)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut kept = self.requests_runner.lock().await;
+        if let Some((seen, r)) = kept.as_ref()
+            && *seen == raw
+        {
+            return Ok(Arc::clone(r));
+        }
+        let r = Arc::new(self.runner_from(raw.as_deref())?);
+        *kept = Some((raw, Arc::clone(&r)));
+        Ok(r)
+    }
+
+    fn runner_from(&self, raw: Option<&str>) -> Result<Runner, String> {
+        let mut cfg = match raw {
+            Some(raw) => Config::parse(raw)?,
+            None => Config::default(),
+        };
         cfg.t3_url.clear();
         for m in cfg.machines.values_mut() {
             m.t3_url.clear();
@@ -874,7 +911,7 @@ impl HostWork {
         {
             return Ok(0);
         }
-        let r = self.runner().await?;
+        let r = self.requests_runner().await?;
         let mut ran = self.answer_approvals(&r, (self.now)()).await?;
         ran += self.answer_questions(&r, (self.now)()).await?;
         if self.t3.mcp_token.is_none() {
@@ -1272,7 +1309,7 @@ impl HostWork {
                 .await;
             if let Err(err) = self
                 .agent_watch
-                .scan(&self.client, &r.hub, now, |a| {
+                .scan(&self.client, &r.hub, &sessions, now, |a| {
                     crate::agents::agent_host(a) == self.machine
                 })
                 .await
@@ -2620,12 +2657,19 @@ async fn run(
     Ok(())
 }
 
+/// Runs what this host holds every [`RUN_EVERY`], and at once when a
+/// request reaches its replica (`crate::leader::Wake`): a device's
+/// pre-claimed agent, or one the leader handed it, starts within moments.
 async fn run_requests(work: Arc<HostWork>) {
-    let mut runs = tokio::time::interval(RUN_EVERY);
-    runs.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    run_requests_every(work, RUN_EVERY).await
+}
+
+async fn run_requests_every(work: Arc<HostWork>, every: Duration) {
+    let mut wake =
+        crate::leader::Wake::new(&work.client, &crate::leader::REQUEST_TABLES, every).await;
     let mut last_wait = String::new();
     loop {
-        runs.tick().await;
+        wake.wait().await;
         match work.run_held().await {
             Ok(_) => last_wait.clear(),
             // Said once per change, not every two seconds.
@@ -3421,6 +3465,65 @@ mod tests {
             .await
             .expect("register");
         client
+    }
+
+    /// A request a device wrote pre-claimed for this host starts as soon as
+    /// it reaches the host's replica (`crate::leader::Wake`), not at the
+    /// next [`RUN_EVERY`] tick: the phone's switch to T3 waits for no poll.
+    /// The loop here ticks once a minute, so only the change can start it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_request_starts_as_soon_as_it_reaches_the_host() {
+        use crate::testutil::{FakeHealth, FakeT3, serve};
+        let health = FakeHealth::start("david-tp").await;
+        health.set_scans(&[rocky_prism::SCAN_T3]);
+        let host_t3 = FakeT3::default();
+        let host_origin = serve(host_t3.router()).await;
+        let now = chrono::Utc::now().timestamp();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = replica_with_host(dir.path(), &health.url, now).await;
+        probe_hosts(&client, &reqwest::Client::new(), "", NetbirdRoute::Node, now).await;
+        let work = Arc::new(HostWork::new(
+            Arc::clone(&client),
+            "david-tp",
+            HostT3 {
+                origin: host_origin,
+                mcp_token: Some("t3-token".into()),
+                ..HostT3::default()
+            },
+        ));
+        const TICK: Duration = Duration::from_secs(60);
+        let running = tokio::spawn(run_requests_every(Arc::clone(&work), TICK));
+        // Its first run, at once, found nothing: the next tick is a minute away.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let written = std::time::Instant::now();
+        client
+            .request_agent("x1", "do", "david-tp", "build it", "", "", "david-pixel", now)
+            .await
+            .expect("request");
+        let outcome = loop {
+            let o = client
+                .request_outcome(RequestTable::AgentRequests, "x1")
+                .await
+                .expect("read")
+                .expect("x1");
+            if o.done_at.is_some() || written.elapsed() > Duration::from_secs(30) {
+                break o;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let took = written.elapsed();
+        running.abort();
+        let _ = running.await;
+        assert_eq!(outcome.claimed_by.as_deref(), Some("host:david-tp"));
+        assert!(outcome.done_at.is_some() && outcome.error.is_empty(), "{outcome:?}");
+        assert_eq!(host_t3.launch_calls(), 1);
+        assert!(
+            took < TICK / 2,
+            "launched {took:?} after it was written; the loop ticks every {TICK:?}"
+        );
+        eprintln!("held request: written to done in {took:?}");
+        drop(work);
+        close_arc(client).await;
     }
 
     /// Review of PR #72, item 1: the leader fails over in the middle of a
@@ -5796,7 +5899,7 @@ mod tests {
             // 2. Failing agent watcher every 30 s.
             let b0 = retained_bytes(dir.path());
             watch_state
-                .scan(&client, &hub, at, |_| true)
+                .scan(&client, &hub, &[], at, |_| true)
                 .await
                 .expect("watch");
             watcher_bytes += retained_bytes(dir.path()) - b0;

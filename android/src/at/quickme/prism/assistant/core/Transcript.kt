@@ -15,8 +15,8 @@ import kotlinx.serialization.Serializable
 
 /** What the harness reports while it works, in order. */
 sealed interface Event {
-    /** The owner's request, with the names of what was attached. */
-    data class Said(val text: String, val attachments: List<String> = emptyList()) : Event
+    /** The owner's request, with the names of what was attached (and, kept on this phone, the files: their previews). */
+    data class Said(val text: String, val attachments: List<String> = emptyList(), val files: List<SentFile> = emptyList()) : Event
 
     /** A tool call began; [callId] pairs it with its [ToolFinished]. */
     data class ToolStarted(val callId: String, val tool: String, val label: String) : Event
@@ -38,6 +38,10 @@ sealed interface Event {
     data class Failed(val message: String) : Event
 }
 
+/** An attachment of a sent message as kept on the phone that sent it (AttachmentStore's [id]). */
+@Serializable
+data class SentFile(val id: String, val name: String, val mimeType: String)
+
 @Serializable
 sealed interface Entry {
     val id: String
@@ -50,6 +54,8 @@ sealed interface Entry {
         val attachments: List<String> = emptyList(),
         /** When it was said, Unix ms (0 in entries stored before it was kept): the worker's export to ClickHouse reads it. */
         val at: Long = 0,
+        /** What was attached, kept on the phone that sent it (AttachmentStore): its chips open a preview. Empty in entries stored before. */
+        val files: List<SentFile> = emptyList(),
     ) : Entry
 
     @Serializable
@@ -98,6 +104,15 @@ sealed interface Entry {
     @Serializable
     @SerialName("problem")
     data class Problem(override val id: String, val text: String) : Entry
+
+    /**
+     * A page a T3 thread showed (its `html_render`, ActivityItem.embed):
+     * a preview card that opens full screen (assistant/HtmlPage.kt). Only a
+     * thread's entries have it (ThreadLines.entries); untrusted.
+     */
+    @Serializable
+    @SerialName("page")
+    data class Page(override val id: String, val title: String, val html: String, val height: Int, val state: String) : Entry
 }
 
 @Serializable
@@ -106,7 +121,7 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
 
     /** The transcript with [event] in it. */
     fun after(event: Event): Transcript = when (event) {
-        is Event.Said -> add { Entry.User(it, event.text, event.attachments, System.currentTimeMillis()) }
+        is Event.Said -> add { Entry.User(it, event.text, event.attachments, System.currentTimeMillis(), event.files) }
         is Event.Answer -> if (event.text.isBlank()) this else add { Entry.Answer(it, event.text.trim(), System.currentTimeMillis()) }
         is Event.Failed -> add { Entry.Problem(it, event.message) }
         is Event.ToolStarted -> copy(entries = entries + Entry.Step(stepId(event.callId), event.tool, event.label))

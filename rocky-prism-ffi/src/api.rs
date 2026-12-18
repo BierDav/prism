@@ -75,13 +75,18 @@ const CONVERSATION_LIMIT: usize = 500;
 const CLUSTER_TARGET: &str = "cluster";
 const AGENT_TASKS: [&str; 5] = ["alert", "fix", "deploy", "retire", "do"];
 const MAX_TEXT_CHARS: usize = 10_000;
-/// The most images one follow-up refers to (uploaded ahead to its T3).
-const MAX_MESSAGE_ATTACHMENTS: usize = 4;
-const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024;
-/// The images T3 takes as attachments.
-const ATTACHMENT_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+/// The most attachments one follow-up refers to (uploaded ahead to its T3).
+const MAX_MESSAGE_ATTACHMENTS: usize = 10;
 const MAX_REQUEST_ID_BYTES: usize = 200;
 const POLL: Duration = Duration::from_millis(200);
+/// The tables the outcome of a request the API writes syncs back in.
+const REQUEST_TABLES: [&str; 5] = [
+    "agent_requests",
+    "agent_messages",
+    "alert_actions",
+    "approval_answers",
+    "question_answers",
+];
 /// How long a health check's answer holds: reachable, and unreachable.
 const REACHABLE_FOR: Duration = Duration::from_secs(30);
 const UNREACHABLE_FOR: Duration = Duration::from_secs(10);
@@ -312,10 +317,13 @@ fn str_field(body: &Value, key: &str) -> String {
         .to_string()
 }
 
-/// A follow-up's `attachments`: the images the workers already uploaded to
+/// A follow-up's `attachments`: the files the workers already uploaded to
 /// the thread's T3 (`POST /v1/agents/{id}/attachments`), as
-/// `[{id, name, mimeType, sizeBytes}]`, at most [`MAX_MESSAGE_ATTACHMENTS`].
-/// Only these references are stored (in `settings`), never the images.
+/// `[{id, name, mimeType, sizeBytes, type}]`, at most
+/// [`MAX_MESSAGE_ATTACHMENTS`]. `type` is T3's attachment type the upload
+/// answered: `image` (JPEG, PNG, WebP or GIF of at most 10 MB) or `file`
+/// (any type, at most 50 MB); without one, the type it would be staged as.
+/// Only these references are stored (in `settings`), never the files.
 fn message_attachments(body: &Value) -> Result<Vec<rocky_prism::MessageAttachment>, ApiError> {
     let Some(items) = body.get("attachments").filter(|v| !v.is_null()) else {
         return Ok(Vec::new());
@@ -325,7 +333,7 @@ fn message_attachments(body: &Value) -> Result<Vec<rocky_prism::MessageAttachmen
     };
     if items.len() > MAX_MESSAGE_ATTACHMENTS {
         return Err(ApiError::invalid(format!(
-            "Send at most {MAX_MESSAGE_ATTACHMENTS} pictures with a message."
+            "Send at most {MAX_MESSAGE_ATTACHMENTS} attachments with a message."
         )));
     }
     items
@@ -338,17 +346,39 @@ fn message_attachments(body: &Value) -> Result<Vec<rocky_prism::MessageAttachmen
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "-_:.".contains(c))
             {
-                return Err(ApiError::invalid("A picture has no valid attachment ID."));
+                return Err(ApiError::invalid("An attachment has no valid attachment ID."));
             }
-            let mime = str_field(item, "mimeType");
-            if !ATTACHMENT_TYPES.contains(&mime.as_str()) {
-                return Err(ApiError::invalid(
-                    "Only JPEG, PNG, WebP or GIF pictures can be sent to an agent.",
-                ));
+            let mime = str_field(item, "mimeType").trim().to_ascii_lowercase();
+            if mime.len() > 127
+                || !mime.split_once('/').is_some_and(|(k, s)| {
+                    let token = |t: &str| {
+                        !t.is_empty()
+                            && t.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || "!#$&-^_.+".contains(c))
+                    };
+                    token(k) && token(s)
+                })
+            {
+                return Err(ApiError::invalid("An attachment has no valid MIME type."));
             }
             let size = item.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0);
-            if !(1..=MAX_ATTACHMENT_BYTES).contains(&size) {
-                return Err(ApiError::invalid("A picture is empty or larger than 1 MB."));
+            let kind = match str_field(item, "type").as_str() {
+                "" => rocky_prism::attachment_type(&mime, size).to_string(),
+                k @ (rocky_prism::ATTACHMENT_IMAGE | rocky_prism::ATTACHMENT_FILE) => k.to_string(),
+                _ => return Err(ApiError::invalid("An attachment's type is image or file.")),
+            };
+            if kind == rocky_prism::ATTACHMENT_IMAGE
+                && (!rocky_prism::IMAGE_ATTACHMENT_TYPES.contains(&mime.as_str())
+                    || !(1..=rocky_prism::MAX_IMAGE_ATTACHMENT_BYTES).contains(&size))
+            {
+                return Err(ApiError::invalid(
+                    "An image attachment is a JPEG, PNG, WebP or GIF of at most 10 MB.",
+                ));
+            }
+            if !(1..=rocky_prism::MAX_FILE_ATTACHMENT_BYTES).contains(&size) {
+                return Err(ApiError::invalid(
+                    "An attachment is empty or larger than 50 MB.",
+                ));
             }
             let raw_name = str_field(item, "name");
             let name: String = raw_name
@@ -357,17 +387,20 @@ fn message_attachments(body: &Value) -> Result<Vec<rocky_prism::MessageAttachmen
                 .take(100)
                 .collect();
             if matches!(raw_name.trim(), "." | "..") || matches!(name.trim(), "." | "..") {
-                return Err(ApiError::invalid("A picture has an invalid file name."));
+                return Err(ApiError::invalid("An attachment has an invalid file name."));
             }
             Ok(rocky_prism::MessageAttachment {
                 id,
-                name: if name.trim().is_empty() {
+                name: if !name.trim().is_empty() {
+                    name
+                } else if kind == rocky_prism::ATTACHMENT_IMAGE {
                     "image".into()
                 } else {
-                    name
+                    "file".into()
                 },
                 mime_type: mime,
                 size_bytes: size,
+                kind,
             })
         })
         .collect()
@@ -422,6 +455,23 @@ async fn host_of(client: &PrismClient, machine: &str) -> Vec<rocky_prism::HostEn
         .flatten()
         .into_iter()
         .collect()
+}
+
+/// A new agent's target as the request is written: `auto` with a project
+/// on one machine (`host:<machine>/<id>`, which the device picked) is that
+/// machine, as the leader would pick it (`prism_worker::agents`), so the row
+/// goes pre-claimed to that machine's live `prism host` and skips the
+/// leader. Anything else as given.
+fn agent_target(target: &str, project: &str) -> String {
+    let auto = target
+        .trim()
+        .trim_start_matches('@')
+        .eq_ignore_ascii_case(prism_worker::magic::AUTO_CHOICE);
+    match prism_worker::magic::host_project(project) {
+        Some((host, _)) if auto && host.is_empty() => CLUSTER_TARGET.to_string(),
+        Some((host, _)) if auto => host.to_string(),
+        _ => target.to_string(),
+    }
 }
 
 /// The machine whose T3 runs an agent, as follow-ups are addressed.
@@ -669,6 +719,17 @@ impl Api {
         Fut: std::future::Future<Output = Result<Option<RequestOutcome>, PrismError>>,
     {
         let deadline = tokio::time::Instant::now() + wait;
+        // Read again as soon as the outcome syncs in (Rocky's observe,
+        // watched before the first read so no change slips between), and
+        // every POLL besides.
+        let mut changes = if wait.is_zero() {
+            None
+        } else {
+            self.client
+                .observe(Some(REQUEST_TABLES.iter().map(|t| t.to_string()).collect()))
+                .await
+                .ok()
+        };
         loop {
             if let Some(o) = outcome().await?
                 && o.done_at.is_some()
@@ -678,10 +739,20 @@ impl Api {
                 }
                 return Ok(Some(o));
             }
-            if tokio::time::Instant::now() >= deadline {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 return Ok(None);
             }
-            tokio::time::sleep(POLL).await;
+            let pause = POLL.min(deadline - now);
+            match changes.as_mut() {
+                Some(events) => {
+                    tokio::select! {
+                        change = events.next() => if change.is_err() { changes = None; },
+                        _ = tokio::time::sleep(pause) => {}
+                    }
+                }
+                None => tokio::time::sleep(pause).await,
+            }
         }
     }
 
@@ -981,6 +1052,7 @@ impl Api {
             _ => String::new(),
         };
         let request_id = self.request_id(body, &format!("agent:{task}:{target}:{request}"))?;
+        let target = agent_target(&target, project);
         let c = &self.client;
         probe_host_for(c, &target).await;
         retrying(|| {
@@ -1841,7 +1913,7 @@ mod tests {
     }
 
     #[test]
-    fn a_follow_ups_pictures_are_checked() {
+    fn a_follow_ups_attachments_are_checked() {
         let one = |id: &str, name: &str, mime: &str, size: u64| json!({"id": id, "name": name, "mimeType": mime, "sizeBytes": size});
         assert!(
             message_attachments(&json!({"text": "hi"}))
@@ -1864,6 +1936,7 @@ mod tests {
                 name: "abscreen.jpg".into(),
                 mime_type: "image/jpeg".into(),
                 size_bytes: 10,
+                kind: "image".into(),
             }]
         );
         assert_eq!(
@@ -1872,13 +1945,33 @@ mod tests {
             .name,
             "image"
         );
+        // The original files: a PDF, a photo past T3's image limit, a HEIC.
+        let typed = |mime: &str, size: u64, kind: &str| {
+            let mut a = one("p", "", mime, size);
+            a["type"] = json!(kind);
+            a
+        };
+        let got = message_attachments(&json!({"attachments": [
+            one("p", "x.pdf", "application/pdf", 40 << 20),
+            one("p", "x.jpg", "image/jpeg", (10 << 20) + 1),
+            typed("image/heic", 3 << 20, "file"),
+            typed("image/jpeg", 2 << 20, "file"),
+        ]}))
+        .unwrap();
+        let kinds: Vec<&str> = got.iter().map(|a| a.kind.as_str()).collect();
+        assert_eq!(kinds, ["file", "file", "file", "file"]);
+        assert_eq!(got[2].name, "file");
         for bad in [
             json!({"attachments": "x"}),
             json!({"attachments": [one("", "x.jpg", "image/jpeg", 1)]}),
             json!({"attachments": [one("a b", "x.jpg", "image/jpeg", 1)]}),
-            json!({"attachments": [one("p", "x.pdf", "application/pdf", 1)]}),
+            json!({"attachments": [one("p", "x", "pdf", 1)]}),
+            json!({"attachments": [one("p", "x", "", 1)]}),
             json!({"attachments": [one("p", "x.jpg", "image/jpeg", 0)]}),
-            json!({"attachments": [one("p", "x.jpg", "image/jpeg", MAX_ATTACHMENT_BYTES + 1)]}),
+            json!({"attachments": [one("p", "x.pdf", "application/pdf", (50 << 20) + 1)]}),
+            json!({"attachments": [typed("image/heic", 1, "image")]}),
+            json!({"attachments": [typed("image/png", (10 << 20) + 1, "image")]}),
+            json!({"attachments": [typed("image/png", 1, "video")]}),
             json!({"attachments": [one("p", ".", "image/jpeg", 1)]}),
             json!({"attachments": [one("p", "..", "image/jpeg", 1)]}),
             json!({"attachments": [one("p", "../", "image/jpeg", 1)]}),
@@ -1887,6 +1980,17 @@ mod tests {
         ] {
             assert_eq!(message_attachments(&bad).unwrap_err().status, 400, "{bad}");
         }
+    }
+
+    #[test]
+    fn an_auto_agent_on_a_machines_project_goes_to_that_machine() {
+        assert_eq!(agent_target("auto", "host:david-mb/p1"), "david-mb");
+        assert_eq!(agent_target("@Auto", "host:david-mb/p1"), "david-mb");
+        assert_eq!(agent_target("auto", "host:/p1"), CLUSTER_TARGET);
+        assert_eq!(agent_target("auto", "auto"), "auto");
+        assert_eq!(agent_target("auto", "repo:gitea/x"), "auto");
+        assert_eq!(agent_target("auto", ""), "auto");
+        assert_eq!(agent_target("david-tp", "host:david-mb/p1"), "david-tp");
     }
 
     #[test]

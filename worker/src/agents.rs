@@ -49,6 +49,10 @@ pub struct ActivityItem {
     pub title: String,
     pub text: String,
     pub truncated: bool,
+    /// The page an `html_render` step shows (crate::html_embeds); left out
+    /// for any other step, so apps from before it read the same items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed: Option<crate::html_embeds::HtmlEmbed>,
 }
 
 /// T3 sends `null` for a field it has no value for (an item's `title`, say),
@@ -702,7 +706,7 @@ async fn send_one_message(
                         let raw_id =
                             crate::auth::verify_attachment_ref(key, &agent.thread_id, &a.id)?;
                         Some(json!({
-                            "type": "image",
+                            "type": a.t3_type(),
                             "id": raw_id,
                             "name": a.name,
                             "mimeType": a.mime_type,
@@ -844,7 +848,16 @@ struct WatchEntry {
     terminal_run: String,
     terminal_seen: i64,
     last_updated_at: i64,
+    /// The pages of the thread's `html_render` steps read so far, by item
+    /// (None: the call published none), so each is read from T3 once.
+    embeds: BTreeMap<String, Option<crate::html_embeds::HtmlEmbed>>,
+    /// When to read again a page in `embeds` that couldn't be read for now
+    /// (crate::html_embeds::Fetched::settled), by item.
+    embed_retry_at: BTreeMap<String, i64>,
 }
+
+/// How long a page T3 couldn't serve for now waits before it is read again.
+const EMBED_RETRY_SECS: i64 = 120;
 
 fn failure_backoff_secs(failures: u32) -> i64 {
     let shift = failures.saturating_sub(1).min(6);
@@ -854,10 +867,14 @@ fn failure_backoff_secs(failures: u32) -> i64 {
 impl AgentWatchState {
     /// Checks the due agents `keep` picks: a host the agents of its own T3,
     /// the leader the rest.
+    ///
+    /// `sessions`: the T3 client sessions known, for the pages threads show
+    /// (crate::html_embeds), each read through its host's.
     pub(crate) async fn scan(
         &self,
         client: &PrismClient,
         t3: &T3Hub,
+        sessions: &[rocky_prism::T3ClientSessionRow],
         now: i64,
         keep: impl Fn(&AgentRow) -> bool,
     ) -> Result<(), String> {
@@ -899,7 +916,10 @@ impl AgentWatchState {
             if entry.next_check > now {
                 continue;
             }
-            match check_agent(client, t3, &mut agent, &mut entry, now).await {
+            let session = sessions
+                .iter()
+                .find(|s| s.machine.eq_ignore_ascii_case(agent_host(&agent)));
+            match check_agent(client, t3, session, &mut agent, &mut entry, now).await {
                 Ok(()) => {
                     entry.failures = 0;
                     entry.last_updated_at = agent.updated_at;
@@ -951,6 +971,7 @@ fn agent_visible_changed(before: &AgentRow, after: &AgentRow) -> bool {
 async fn check_agent(
     client: &PrismClient,
     t3: &T3Hub,
+    session: Option<&rocky_prism::T3ClientSessionRow>,
     agent: &mut AgentRow,
     entry: &mut WatchEntry,
     now: i64,
@@ -979,6 +1000,7 @@ async fn check_agent(
     let thread_start = read.earlier_position.is_none() && !read.has_more;
     let mut first_user = true;
     let mut activity = Vec::new();
+    let mut pages = std::collections::BTreeSet::new();
     for it in &read.items {
         if it.kind == "reasoning" {
             continue;
@@ -996,6 +1018,9 @@ async fn check_agent(
                 text = agent.request_text.clone();
                 truncated = false;
             }
+        }
+        if crate::html_embeds::looks_like_html_render(&it.kind, &it.status, &it.text) {
+            pages.insert(it.item_id.clone());
         }
         let limit = if it.kind == "assistant_message" || it.kind == "user_message" {
             ACTIVITY_TEXT
@@ -1016,11 +1041,52 @@ async fn check_agent(
             title: it.title.clone(),
             text,
             truncated,
+            embed: None,
         });
     }
     if activity.len() > ACTIVITY_ITEMS {
         activity = activity.split_off(activity.len() - ACTIVITY_ITEMS);
     }
+    // The pages the thread shows (html_render), each read from T3 once.
+    entry
+        .embeds
+        .retain(|id, _| activity.iter().any(|a| &a.id == id));
+    entry
+        .embed_retry_at
+        .retain(|id, _| activity.iter().any(|a| &a.id == id));
+    for item in activity.iter_mut().filter(|a| pages.contains(&a.id)) {
+        if let Some(known) = entry.embeds.get(&item.id) {
+            item.embed = known.clone();
+            if entry
+                .embed_retry_at
+                .get(&item.id)
+                .is_none_or(|&at| at > now)
+            {
+                continue;
+            }
+        }
+        let (source, via) = t3.thread_route(&agent.host, &agent.client, &agent.environment_id);
+        match crate::html_embeds::fetch(t3, source, via, session, &agent.thread_id, &item.id).await
+        {
+            Ok(fetched) => {
+                item.embed = fetched.embed.clone();
+                entry.embeds.insert(item.id.clone(), fetched.embed);
+                if fetched.settled {
+                    entry.embed_retry_at.remove(&item.id);
+                } else {
+                    entry
+                        .embed_retry_at
+                        .insert(item.id.clone(), now + EMBED_RETRY_SECS);
+                }
+            }
+            // Tried again on the next check.
+            Err(err) => eprintln!(
+                "prism-worker: reading the page of {} in {} failed: {err}",
+                item.id, agent.thread_id
+            ),
+        }
+    }
+    crate::html_embeds::keep_newest(activity.iter_mut().filter_map(|a| a.embed.as_mut()));
     let _ = client
         .save_agent_activity(&AgentActivityRow {
             agent_id: agent.thread_id.clone(),
@@ -2296,6 +2362,7 @@ mod tests {
             name: "screen.jpg".into(),
             mime_type: "image/jpeg".into(),
             size_bytes: 10,
+            kind: String::new(),
         };
         let send = |request: &'static str, thread: &'static str, item: MessageAttachment| {
             let client = &client;
@@ -2582,6 +2649,113 @@ mod tests {
         );
     }
 
+    /// A thread that shows a page (T3's html_render) carries it to the
+    /// apps: its step gets the page's title, height and HTML, read once
+    /// (its whole text, page by page), and a page over the limit only says so.
+    #[tokio::test]
+    async fn html_render_steps_carry_their_page_to_the_apps() {
+        use crate::html_embeds::{MAX_HTML_BYTES, OK, TOO_LARGE};
+        use crate::testutil::{FakeT3, serve};
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .unwrap();
+        let t3 = FakeT3::default();
+        let cfg = Arc::new(Config {
+            cluster_machine: "david-server".into(),
+            t3_url: format!("{}/mcp", serve(t3.router()).await),
+            ..Default::default()
+        });
+        let secrets: Secrets = Arc::new(|_| Some("t3-token".into()));
+        let hub = T3Hub::new(Arc::clone(&cfg), secrets);
+        let now = 1_800_000_000_i64;
+        // Two pages, called with inline HTML: one of 30 KB, one over the limit.
+        let page = format!(
+            "<!doctype html><h1>Chart</h1><p>{}</p>",
+            "\"x\" ".repeat(7_500)
+        );
+        // As T3 writes a tool step (JSON.stringify, `toolName` first).
+        let call = |html: &str, title: &str, id: &str| {
+            let input = json!({"html": html, "title": title, "height": 420});
+            let output = json!({"content": [{"type": "text", "text": json!({
+                "htmlRender": {"attachmentId": id, "title": title, "height": 420},
+                "message": "Shown to the reader above your reply."
+            }).to_string()}]});
+            format!(
+                "{{\n  \"toolName\": \"mcp__t3-code__html_render\",\n  \"input\": {input},\n  \"output\": {output}\n}}"
+            )
+        };
+        let small = call(&page, "Sales chart", "a-small-html");
+        let big = call(&"y".repeat(MAX_HTML_BYTES + 10), "Huge", "a-big-html");
+        let cut = |text: &str| text.chars().take(ACTIVITY_TEXT).collect::<String>();
+        t3.reads.lock().unwrap().insert(
+            "t-html".into(),
+            json!({
+                "thread": {"status": "running", "latestRunId": "run:1"},
+                "items": [
+                    {"position": 1, "itemId": "i1", "runId": "run:1", "type": "dynamic_tool",
+                     "status": "completed", "title": "Render HTML", "text": cut(&small), "textTruncated": true},
+                    {"position": 2, "itemId": "i2", "runId": "run:1", "type": "dynamic_tool",
+                     "status": "completed", "title": "Render HTML", "text": cut(&big), "textTruncated": true},
+                    {"position": 3, "itemId": "i3", "runId": "run:1", "type": "assistant_message",
+                     "status": "completed", "text": "Here it is."},
+                ],
+                "hasMore": false,
+            }),
+        );
+        {
+            let mut texts = t3.item_texts.lock().unwrap();
+            texts.insert("t-html\0i1".into(), small.clone());
+            texts.insert("t-html\0i2".into(), big);
+        }
+        client
+            .save_agent(&AgentRow {
+                thread_id: "t-html".into(),
+                client: "david-server".into(),
+                state: "active".into(),
+                updated_at: now,
+                ..AgentRow::default()
+            })
+            .await
+            .unwrap();
+        let state = AgentWatchState::default();
+        state.scan(&client, &hub, &[], now, |_| true).await.unwrap();
+
+        let row = client
+            .get_agent_activity("t-html")
+            .await
+            .unwrap()
+            .expect("activity");
+        let items: Vec<ActivityItem> = serde_json::from_str(&row.items_json).unwrap();
+        let shown = items[0].embed.as_ref().expect("the page");
+        assert_eq!(
+            (shown.title.as_str(), shown.height, shown.state.as_str()),
+            ("Sales chart", 420, OK)
+        );
+        assert_eq!(shown.html, page);
+        assert!(
+            items[0].text.chars().count() <= ACTIVITY_STEP_TEXT + 1,
+            "the step's text stays short"
+        );
+        let huge = items[1].embed.as_ref().expect("the big page");
+        assert_eq!((huge.state.as_str(), huge.html.as_str()), (TOO_LARGE, ""));
+        assert!(items[2].embed.is_none(), "an answer has no page");
+        let raw: Value = serde_json::from_str(&row.items_json).unwrap();
+        assert!(raw[2].get("embed").is_none(), "left out of other items");
+
+        // Read once: the next check takes them from memory.
+        let reads = t3.item_reads.load(Ordering::SeqCst);
+        assert!(reads >= 3, "the 30 KB page took pages of reads: {reads}");
+        state
+            .scan(&client, &hub, &[], now + ACTIVE_POLL_SECS, |_| true)
+            .await
+            .unwrap();
+        assert_eq!(t3.item_reads.load(Ordering::SeqCst), reads);
+    }
+
     #[tokio::test]
     async fn unreachable_agent_stays_active_and_done_agents_leave_the_watch_state() {
         let dir = tempfile::tempdir().unwrap();
@@ -2607,7 +2781,7 @@ mod tests {
         // agent stays active however long its T3 is away.
         let mut at = now;
         while at < now + 12 * 60 * 60 {
-            state.scan(&client, &hub, at, |_| true).await.unwrap();
+            state.scan(&client, &hub, &[], at, |_| true).await.unwrap();
             let next = state.next_check("t-unreachable");
             assert!(next > at && next - at <= MAX_FAILURE_BACKOFF_SECS);
             at = next;
@@ -2626,7 +2800,7 @@ mod tests {
             })
             .await
             .unwrap();
-        state.scan(&client, &hub, at, |_| true).await.unwrap();
+        state.scan(&client, &hub, &[], at, |_| true).await.unwrap();
         assert!(state.entries.lock().expect("state").is_empty());
     }
 }

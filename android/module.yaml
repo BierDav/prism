@@ -53,6 +53,9 @@ dependencies:
   - $libs.androidx.webkit
   # shared/'s engine for Ktor here, and its replica's JNA, for Android.
   - $libs.ktor.client.okhttp
+  # The pages a thread showed (assistant/HtmlPage.kt) fetch their https
+  # resources through it, each name and redirect checked.
+  - $libs.okhttp
   - $libs.serialization.json
   # The assistant's harness (src/at/quickme/prism/assistant): JetBrains
   # Koog's agent core and its OpenAI-compatible chat client, over Koog's Ktor
@@ -71,10 +74,12 @@ dependencies:
   - $libs.coroutines.reactive
   # The overlay's camera in the + menu (AssistCamera.kt): CameraX with its
   # Camera2 backend, bound to the overlay's lifecycle, its preview shown by
-  # camera-compose's viewfinder.
+  # camera-compose's viewfinder; camera-extensions for the phone's own
+  # processing (its Auto/HDR extension, where it has one).
   - $libs.camera.camera2
   - $libs.camera.lifecycle
   - $libs.camera.compose
+  - $libs.camera.extensions
   - $libs.coroutines.guava
   - $libs.guava
   # The assistant's chat (assistant/a2ui): Google's A2UI renderer for
