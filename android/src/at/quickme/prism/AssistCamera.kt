@@ -14,6 +14,11 @@
 //   while the photo is taken. The volume keys take the photo too
 //   (AssistActivity.dispatchKeyEvent, through [CameraKeys]).
 // - Back (the system's too) closes the camera and shows the menu again.
+// - The photo is handed over as soon as the capture starts: the camera
+//   closes and its chip shows at once, with the camera's quick picture of it
+//   (its postview, where the extension gives one) until the photo is
+//   processed and written ([CameraPhoto]). The camera stays bound, unseen,
+//   until then; a send waits for it (AssistActivity).
 //
 // The photo gets the phone's best processing: the camera's Auto (else HDR)
 // extension where the phone has one (Pixel's HDR+ and Night Sight through
@@ -36,6 +41,7 @@
 package at.quickme.prism
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.hardware.camera2.CameraCharacteristics
 import android.net.Uri
 import android.util.Log
@@ -90,6 +96,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -107,7 +114,9 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.Executors
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.guava.await
 
@@ -125,7 +134,24 @@ private const val MAX_HEIGHT_SHARE = 0.62f
 
 private const val TAG = "PrismCamera"
 private const val UNAVAILABLE = "Camera unavailable"
-private const val CAPTURE_FAILED = "Couldn't take photo. Try again."
+internal const val CAPTURE_FAILED = "Couldn't take photo. Try again."
+
+/**
+ * A photo the camera is taking, handed over as soon as the capture starts:
+ * [preview] the camera's quick picture of it (its postview) where it gives
+ * one, [saved] the photo once processed and written (null when that failed).
+ */
+internal class CameraPhoto(private val file: File) {
+    var preview by mutableStateOf<ImageBitmap?>(null)
+    val saved = CompletableDeferred<Uri?>()
+
+    fun discard() {
+        saved.invokeOnCompletion {
+            file.delete()
+            file.parentFile?.delete()
+        }
+    }
+}
 
 /**
  * The camera as it shows in the + menu, without the camera itself:
@@ -243,12 +269,12 @@ internal data class Bound(val mode: Int?, val name: String)
 
 /**
  * The camera in the + menu, live: the back camera first, flipped to the
- * front and back; [onPhoto] gets the photo taken (a content URI in Prism's
- * cache), [onClose] goes back to the menu.
+ * front and back; [onPhoto] gets the pending capture, [onClose] goes back
+ * to the menu.
  */
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 @Composable
-internal fun InlineCamera(onPhoto: (Uri) -> Unit, onClose: () -> Unit, modifier: Modifier = Modifier) {
+internal fun InlineCamera(onPhoto: (CameraPhoto) -> Unit, onClose: () -> Unit, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
     val rotation = LocalView.current.display?.rotation ?: Surface.ROTATION_0
@@ -265,6 +291,7 @@ internal fun InlineCamera(onPhoto: (Uri) -> Unit, onClose: () -> Unit, modifier:
     var preview by remember { mutableStateOf<Preview?>(null) }
     // The photo is written off the main thread.
     val saver = remember { Executors.newSingleThreadExecutor() }
+    var active by remember { mutableStateOf<CompletableDeferred<Unit>?>(null) }
     // Off once the camera has left: a photo still being taken then is dropped, not attached.
     val alive = remember { java.util.concurrent.atomic.AtomicBoolean(true) }
     // Leaving drops it at once, before Compose disposes the camera.
@@ -272,6 +299,8 @@ internal fun InlineCamera(onPhoto: (Uri) -> Unit, onClose: () -> Unit, modifier:
     BackHandler(onBack = close)
 
     LaunchedEffect(front) {
+        // The last camera's photo, still processed, keeps that camera until it is written.
+        OverlayCamera.shooting?.await()
         val p = provider ?: try {
             OverlayCamera.provider(context)
         } catch (e: CancellationException) {
@@ -297,7 +326,12 @@ internal fun InlineCamera(onPhoto: (Uri) -> Unit, onClose: () -> Unit, modifier:
             val ultraHdr = bound.mode == null && runCatching {
                 ImageCapture.getImageCaptureCapabilities(info).supportedOutputFormats.contains(ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR)
             }.getOrDefault(false)
-            val shot = ImageCapture.Builder()
+            // The extension's quick picture of a photo, for its chip while it is processed.
+            val postview = bound.mode != null && ext != null && runCatching {
+                val info = p.getCameraInfo(base, ExtensionSessionConfig(bound.mode, ext))
+                ImageCapture.getImageCaptureCapabilities(info).isPostviewSupported
+            }.getOrDefault(false)
+            fun shotFor(postview: Boolean) = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                 .setTargetRotation(rotation)
                 .setResolutionSelector(
@@ -307,7 +341,9 @@ internal fun InlineCamera(onPhoto: (Uri) -> Unit, onClose: () -> Unit, modifier:
                         .build(),
                 )
                 .apply { if (ultraHdr) setOutputFormat(ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR) }
+                .setPostviewEnabled(postview)
                 .build()
+            var shot = shotFor(postview)
             val view = Preview.Builder()
                 .setResolutionSelector(ResolutionSelector.Builder().setAspectRatioStrategy(ratio).build())
                 .build()
@@ -321,10 +357,13 @@ internal fun InlineCamera(onPhoto: (Uri) -> Unit, onClose: () -> Unit, modifier:
                 p.unbindAll()
                 false
             }
-            if (!extended) p.bindToLifecycle(owner, base, view, shot)
+            if (!extended) {
+                if (postview) shot = shotFor(false)
+                p.bindToLifecycle(owner, base, view, shot)
+            }
             capture = shot
             preview = view
-            Log.i(TAG, "camera bound: ${if (front) "front" else "back"}, ${if (extended || bound.mode == null) bound.name else "plain"}${if (ultraHdr) ", Ultra HDR" else ""}, sensor ${"%.3f".format(sensor)}")
+            Log.i(TAG, "camera bound: ${if (front) "front" else "back"}, ${if (extended || bound.mode == null) bound.name else "plain"}${if (ultraHdr) ", Ultra HDR" else ""}${if (extended && postview) ", postview" else ""}, sensor ${"%.3f".format(sensor)}")
             null
         } catch (e: CancellationException) {
             throw e
@@ -337,8 +376,11 @@ internal fun InlineCamera(onPhoto: (Uri) -> Unit, onClose: () -> Unit, modifier:
         onDispose {
             alive.set(false)
             CameraKeys.shutter = null
-            runCatching { provider?.unbindAll() }
-            saver.shutdown()
+            // A photo still being taken keeps the camera until it is written (its finish lets it go).
+            if (active == null) {
+                runCatching { provider?.unbindAll() }
+                saver.shutdown()
+            }
         }
     }
 
@@ -348,35 +390,80 @@ internal fun InlineCamera(onPhoto: (Uri) -> Unit, onClose: () -> Unit, modifier:
         busy = true
         error = null
         val main = context.mainExecutor
-        val file = CameraShots.next(context)
-        shot.takePicture(
-            ImageCapture.OutputFileOptions.Builder(file).build(),
-            saver,
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                    if (!alive.get()) {
-                        file.delete()
-                        return
-                    }
-                    val uri = runCatching { CameraShots.uri(context, file) }.getOrNull()
-                    main.execute {
-                        if (!alive.get()) return@execute
-                        busy = false
-                        if (uri != null) onPhoto(uri) else error = CAPTURE_FAILED
-                    }
-                }
+        val file = try {
+            CameraShots.next(context)
+        } catch (e: java.io.IOException) {
+            Log.w(TAG, "creating the photo file failed", e)
+            busy = false
+            error = CAPTURE_FAILED
+            return@shutter
+        }
+        val photo = CameraPhoto(file)
+        val flight = CompletableDeferred<Unit>()
+        active = flight
+        OverlayCamera.shooting = flight
+        // On the main thread, all of these. Handed over once, unless the camera was left before.
+        var handed = false
+        fun handOver(): Boolean {
+            if (!handed && alive.get()) {
+                handed = true
+                onPhoto(photo)
+            }
+            return handed
+        }
+        // Done: a camera whose screen has gone is let go now.
+        fun finish() {
+            if (!alive.get()) {
+                runCatching { provider?.unbindAll() }
+                saver.shutdown()
+            }
+            active = null
+            if (OverlayCamera.shooting === flight) OverlayCamera.shooting = null
+            flight.complete(Unit)
+        }
+        fun fail() {
+            photo.discard()
+            photo.saved.complete(null)
+            if (!handed && alive.get()) {
+                busy = false
+                error = CAPTURE_FAILED
+            }
+            finish()
+        }
+        val callback = object : ImageCapture.OnImageSavedCallback {
+            override fun onCaptureStarted() {
+                main.execute { handOver() }
+            }
 
-                override fun onError(exception: ImageCaptureException) {
-                    Log.w(TAG, "the photo failed (${exception.imageCaptureError}: ${exception.message})")
-                    file.delete()
-                    main.execute {
-                        if (!alive.get()) return@execute
-                        busy = false
-                        error = CAPTURE_FAILED
+            override fun onPostviewBitmapAvailable(bitmap: Bitmap) {
+                val picture = runCatching { at.quickme.prism.assistant.AttachmentReader.thumbnail(bitmap) }.getOrNull() ?: return
+                main.execute { photo.preview = picture }
+            }
+
+            override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                val uri = runCatching { CameraShots.uri(context, file) }.getOrNull()
+                main.execute {
+                    if (uri == null) {
+                        fail()
+                    } else {
+                        if (!handOver()) photo.discard()
+                        photo.saved.complete(uri)
+                        finish()
                     }
                 }
-            },
-        )
+            }
+
+            override fun onError(exception: ImageCaptureException) {
+                Log.w(TAG, "the photo failed (${exception.imageCaptureError}: ${exception.message})")
+                main.execute { fail() }
+            }
+        }
+        try {
+            shot.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(), saver, callback)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "starting the capture failed", e)
+            fail()
+        }
     }
     val currentShutter by rememberUpdatedState(shutter)
     DisposableEffect(Unit) {
@@ -397,7 +484,7 @@ internal fun InlineCamera(onPhoto: (Uri) -> Unit, onClose: () -> Unit, modifier:
         busy = busy,
         error = error,
         onShutter = shutter,
-        onFlip = if (flippable) ({ front = !front }) else null,
+        onFlip = if (flippable && !busy) ({ front = !front }) else null,
         onClose = close,
         modifier = modifier,
         aspect = aspect,
@@ -407,6 +494,9 @@ internal fun InlineCamera(onPhoto: (Uri) -> Unit, onClose: () -> Unit, modifier:
 /** CameraX for the overlay: its Camera2 backend, set once in code (no manifest merging in this build). */
 internal object OverlayCamera {
     private var configured = false
+
+    /** The photo being taken, until it is written (main thread): the next camera binds after it. */
+    var shooting: CompletableDeferred<Unit>? = null
 
     suspend fun provider(context: Context): ProcessCameraProvider {
         synchronized(this) {
@@ -465,8 +555,9 @@ internal object OverlayCamera {
  */
 internal object CameraShots {
     fun next(context: Context): File {
-        val dir = File(context.cacheDir, "camera").apply { mkdirs() }
-        dir.listFiles()?.forEach { it.delete() }
+        // A later shot may start while the composer is still reading this one.
+        val dir = File(context.cacheDir, "camera/${UUID.randomUUID()}")
+        if (!dir.mkdirs()) throw java.io.IOException("Couldn't create photo directory")
         return File(dir, "Photo " + SimpleDateFormat("yyyy-MM-dd HH.mm.ss", Locale.ROOT).format(Date()) + ".jpg")
     }
 
