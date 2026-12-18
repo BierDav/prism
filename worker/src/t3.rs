@@ -329,7 +329,12 @@ impl McpClient {
     /// Uploads `bytes` to the T3 path `relative` that
     /// `t3_attachment_prepare_upload` handed out (a signed URL on this T3's
     /// origin; its absolute `uploadUrl` names T3's own loopback address).
-    pub async fn upload(&self, relative: &str, bytes: Vec<u8>, mime: &str) -> Result<(), T3Error> {
+    pub async fn upload(
+        &self,
+        relative: &str,
+        bytes: impl Into<reqwest::Body>,
+        mime: &str,
+    ) -> Result<(), T3Error> {
         if !relative.starts_with('/') || relative.starts_with("//") {
             return Err(T3Error::Other("T3 handed out no upload path".into()));
         }
@@ -513,7 +518,7 @@ impl T3Hub {
         &self,
         machine: &str,
         relative: &str,
-        bytes: Vec<u8>,
+        bytes: impl Into<reqwest::Body>,
         mime: &str,
     ) -> Result<(), T3Error> {
         if let Some(local) = &self.local_machine

@@ -776,7 +776,7 @@ The worker keeps the paths that outside callers use:
 - `POST /v1/telemetry/assistant-routes` records Android Assistant decisions
   in ClickHouse using the phone's telemetry credential. See
   [Assistant routing decisions](#assistant-routing-decisions).
-- `POST /v1/agents/{id}/attachments` stages an image the phone (with its
+- `POST /v1/agents/{id}/attachments` stages a file the phone (with its
   per-device bearer `upload_token`, `device:<name>.<sig>` from `prism token
   --device <name>`, kept in the replicated `android.settings.<device>` row
   and valid only while the device is in `devices`: removing it revokes the
@@ -784,13 +784,20 @@ The worker keeps the paths that outside callers use:
   config, which they read once at start; an empty `devices` refuses every
   device upload) or the agent's own machine (scoped machine token, `403`
   otherwise; telemetry login is rejected) sends with a follow-up on the
-  agent's T3 using `thread_route` (including `prism host`), checks image magic
-  bytes and file names, enforces a per-caller rate limit (`429`), and answers
-  a worker-signed attachment reference (`<rawId>.<hmac>`). The follow-up
+  agent's T3 using `thread_route` (including `prism host`). The body is the
+  original file the owner attached (a photo at full resolution, a PDF, any
+  file; at most 50 MB, `Content-Type` its MIME type): a JPEG, PNG, WebP or
+  GIF of at most 10 MB goes to T3 as an `image`, anything else as a `file`
+  (`rocky_prism::attachment_type`, T3's own limits). It checks the magic
+  bytes of everything that says it is an image (JPEG, PNG, WebP, GIF,
+  HEIC/HEIF, AVIF), the MIME type's form and file names, enforces a
+  per-caller rate limit (`429`, 20 a minute), and answers a worker-signed
+  attachment reference (`<rawId>.<hmac>`) with its `type`. The follow-up
   (`agent_messages`) refers to it through a `settings` row
-  (`agent.message.attachments.<request_id>`, pruned periodically when stale or
-  finished), never the image, and the worker verifies the signature against
-  the agent ID before handing the raw ID to `t3_thread_send_attachments`. See
+  (`agent.message.attachments.<request_id>`, each reference with its
+  `type`; pruned periodically when stale or finished), never the file, and
+  the worker verifies the signature against the agent ID before handing the
+  raw ID to `t3_thread_send_attachments` with that type. See
   `docs/prism-api.md`.
 - `POST|GET|DELETE /mcp`: Prism's own MCP server (docs/prism-mcp.md,
   `worker/src/mcp.rs`, `SurfacePermission::Mcp`). Speaks both MCP Streamable

@@ -702,7 +702,7 @@ async fn send_one_message(
                         let raw_id =
                             crate::auth::verify_attachment_ref(key, &agent.thread_id, &a.id)?;
                         Some(json!({
-                            "type": "image",
+                            "type": a.t3_type(),
                             "id": raw_id,
                             "name": a.name,
                             "mimeType": a.mime_type,
@@ -2296,6 +2296,7 @@ mod tests {
             name: "screen.jpg".into(),
             mime_type: "image/jpeg".into(),
             size_bytes: 10,
+            kind: String::new(),
         };
         let send = |request: &'static str, thread: &'static str, item: MessageAttachment| {
             let client = &client;

@@ -15,6 +15,11 @@ class AssistAttachment(
     val mimeType: String,
     val name: String,
     val screenshot: Boolean = false,
+    /** The untouched original (full-resolution photo, the file as picked), kept by AttachmentStore; null when there is none (a screenshot, older data). */
+    val original: java.io.File? = null,
+    /** [original]'s own MIME type and name (a HEIC photo stays image/heic). */
+    val originalMimeType: String = mimeType,
+    val originalName: String = name,
 ) {
     val isImage: Boolean get() = mimeType.startsWith("image/")
 }

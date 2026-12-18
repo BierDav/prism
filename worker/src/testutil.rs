@@ -311,6 +311,8 @@ pub struct FakeT3 {
     /// `t3_thread_send` and `t3_thread_send_attachments` calls: (tool, arguments).
     pub sends: Arc<Mutex<Vec<(String, Value)>>>,
     pub uploads: Arc<Mutex<Vec<Upload>>>,
+    /// `t3_attachment_prepare_upload`'s `upload` arguments, in order.
+    pub prepared: Arc<Mutex<Vec<Value>>>,
     /// Uploads answer this HTTP status (0: 204, as T3 answers).
     pub upload_status: Arc<std::sync::atomic::AtomicU16>,
 }
@@ -319,7 +321,10 @@ impl FakeT3 {
     pub fn router(&self) -> Router {
         Router::new()
             .route("/mcp", post(mcp))
-            .route("/api/attachments/upload/{token}", post(upload))
+            .route(
+                "/api/attachments/upload/{token}",
+                post(upload).layer(axum::extract::DefaultBodyLimit::disable()),
+            )
             .with_state(self.clone())
     }
 
@@ -511,7 +516,11 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
             json!({"ok": true})
         }
         "t3_attachment_prepare_upload" => {
-            let n = f.uploads.lock().expect("uploads").len() + 1;
+            let n = {
+                let mut prepared = f.prepared.lock().expect("prepared");
+                prepared.push(args["upload"].clone());
+                prepared.len()
+            };
             let id = format!("pending-{n}");
             json!({
                 "attachmentId": id,

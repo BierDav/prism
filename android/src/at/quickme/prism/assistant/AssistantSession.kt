@@ -297,7 +297,7 @@ class AssistantSession(
             val message = turn.latestMessage
             val files = AssistantLevelCoordinator.handoffFiles(turn)
             val request = AssistantLevelCoordinator.formatForThread(args.string("request"), message.screen?.description.orEmpty(), files)
-            val hasPictures = files.any { it.isImage }
+            val hasPictures = files.isNotEmpty()
             if (hasPictures) coordinator.rememberEscalationPictures(message.requestId, files)
             // Recording the tool result commits the transfer before any remote launch.
             return ToolOutput(Transcript.TRANSFER_NOTE, newHandoff(request, message.requestId, pendingPictures = hasPictures))
@@ -380,11 +380,12 @@ class AssistantSession(
         )
 
     /**
-     * A new thread's request went as text (a launch takes no pictures): its
-     * pictures follow at once, so the thread sees the screen as the owner did.
+     * A new thread's request went as text (a launch takes no attachments):
+     * its files follow at once, as the owner attached them, so the thread
+     * sees the screen as the owner did and gets the originals.
      */
     private suspend fun sendPictures(agentId: String, files: List<AssistAttachment>, requestId: String): Boolean {
-        if (files.none { it.isImage }) return true
+        if (files.isEmpty()) return true
         val key = requestId + ":pictures"
         return try {
             val pictures = AgentPictures.stage(app, agentId, files, key)
@@ -1075,44 +1076,6 @@ internal fun scaleImage(a: AssistAttachment): AssistAttachment {
 }
 
 private const val MAX_IMAGE = 1600
-
-/**
- * What a T3 thread takes as attachments (the API's limits, rocky-prism-ffi
- * api.rs): at most 4 images of at most 1 MB, 2 MB together.
- */
-private const val THREAD_IMAGES = 4
-private const val THREAD_IMAGE_BYTES = 1024 * 1024
-private const val THREAD_IMAGES_BYTES = 2 * 1024 * 1024
-private val THREAD_IMAGE_TYPES = setOf("image/jpeg", "image/png", "image/webp", "image/gif")
-
-/**
- * The images of [files] as a T3 thread takes them: JPEG, PNG, WebP or GIF,
- * re-encoded smaller when too large, in order while they fit the limits.
- */
-internal suspend fun threadImages(files: List<AssistAttachment>): List<ThreadImage> = withContext(Dispatchers.Default) {
-    var total = 0
-    files.filter { it.isImage }.mapNotNull(::threadImage)
-        .takeWhile { total += it.bytes.size; total <= THREAD_IMAGES_BYTES }
-        .take(THREAD_IMAGES)
-}
-
-private fun threadImage(a: AssistAttachment): ThreadImage? {
-    if (a.mimeType in THREAD_IMAGE_TYPES && a.bytes.size <= THREAD_IMAGE_BYTES) return ThreadImage(a.name, a.mimeType, a.bytes)
-    if (a.mimeType == "image/gif") return null
-    return runCatching {
-        val decoded = BitmapFactory.decodeByteArray(a.bytes, 0, a.bytes.size) ?: return null
-        for (side in listOf(MAX_IMAGE, 1280, 960)) {
-            val scale = minOf(1f, side.toFloat() / maxOf(decoded.width, decoded.height))
-            val bitmap = if (scale < 1f) Bitmap.createScaledBitmap(decoded, (decoded.width * scale).toInt(), (decoded.height * scale).toInt(), true) else decoded
-            val out = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 80, out)
-            if (out.size() <= THREAD_IMAGE_BYTES) {
-                return ThreadImage(a.name.substringBeforeLast('.') + ".jpg", "image/jpeg", out.toByteArray())
-            }
-        }
-        null
-    }.getOrNull()
-}
 
 private fun nowSeconds() = System.currentTimeMillis() / 1000
 
