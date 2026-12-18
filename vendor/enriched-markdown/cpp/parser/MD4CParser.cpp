@@ -8,6 +8,7 @@ extern "C" {
 }
 #include <cstring>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace Markdown {
@@ -122,6 +123,132 @@ struct HtmlTag {
 HtmlTag parseHtmlOpenTag(const std::string &html);
 std::shared_ptr<MarkdownASTNode> tryPromoteHtmlBlock(const std::string &html);
 
+// Prism: raw HTML as T3's chat shows it (its sanitize schema, hast-util-sanitize's GitHub
+// default): the formatting tags it allows become the engine's own nodes, a block tag breaks the
+// paragraph, <script>/<style> and the like are dropped with their content, and any other tag is
+// dropped while its text stays. Nothing here loads anything: an <img> is an Image node, which the
+// app renders as a link (AssistantLinks), and an <a> a Link node, which it checks the same way.
+enum class HtmlRole {
+  Drop,
+  Skip, // dropped with its content
+  Strong,
+  Emphasis,
+  Strikethrough,
+  Underline,
+  Highlight,
+  Superscript,
+  Subscript,
+  Code,
+  Link,
+  Image,
+  LineBreak,
+  Summary,
+  ListItem,
+  Pre,
+  Cell,
+  Block,
+};
+
+HtmlRole htmlRole(const std::string &name) {
+  static const std::unordered_map<std::string, HtmlRole> roles = {
+      {"b", HtmlRole::Strong},          {"strong", HtmlRole::Strong},      {"i", HtmlRole::Emphasis},
+      {"em", HtmlRole::Emphasis},       {"cite", HtmlRole::Emphasis},      {"var", HtmlRole::Emphasis},
+      {"s", HtmlRole::Strikethrough},   {"del", HtmlRole::Strikethrough},  {"strike", HtmlRole::Strikethrough},
+      {"u", HtmlRole::Underline},       {"ins", HtmlRole::Underline},      {"mark", HtmlRole::Highlight},
+      {"sup", HtmlRole::Superscript},   {"sub", HtmlRole::Subscript},      {"code", HtmlRole::Code},
+      {"kbd", HtmlRole::Code},          {"samp", HtmlRole::Code},          {"tt", HtmlRole::Code},
+      {"a", HtmlRole::Link},            {"img", HtmlRole::Image},          {"br", HtmlRole::LineBreak},
+      {"summary", HtmlRole::Summary},   {"li", HtmlRole::ListItem},        {"dt", HtmlRole::ListItem},
+      {"pre", HtmlRole::Pre},           {"td", HtmlRole::Cell},            {"th", HtmlRole::Cell},
+      {"script", HtmlRole::Skip},       {"style", HtmlRole::Skip},         {"template", HtmlRole::Skip},
+      {"textarea", HtmlRole::Skip},     {"title", HtmlRole::Skip},         {"noscript", HtmlRole::Skip},
+      {"iframe", HtmlRole::Skip},       {"object", HtmlRole::Skip},        {"svg", HtmlRole::Skip},
+      {"math", HtmlRole::Skip},         {"select", HtmlRole::Skip},        {"head", HtmlRole::Skip},
+      {"p", HtmlRole::Block},           {"div", HtmlRole::Block},          {"details", HtmlRole::Block},
+      {"section", HtmlRole::Block},     {"article", HtmlRole::Block},      {"aside", HtmlRole::Block},
+      {"header", HtmlRole::Block},      {"footer", HtmlRole::Block},       {"nav", HtmlRole::Block},
+      {"main", HtmlRole::Block},        {"blockquote", HtmlRole::Block},   {"figure", HtmlRole::Block},
+      {"figcaption", HtmlRole::Block},  {"ul", HtmlRole::Block},           {"ol", HtmlRole::Block},
+      {"dl", HtmlRole::Block},          {"dd", HtmlRole::Block},           {"table", HtmlRole::Block},
+      {"thead", HtmlRole::Block},       {"tbody", HtmlRole::Block},        {"tfoot", HtmlRole::Block},
+      {"tr", HtmlRole::Block},          {"caption", HtmlRole::Block},      {"hr", HtmlRole::Block},
+      {"h1", HtmlRole::Block},          {"h2", HtmlRole::Block},           {"h3", HtmlRole::Block},
+      {"h4", HtmlRole::Block},          {"h5", HtmlRole::Block},           {"h6", HtmlRole::Block},
+      {"center", HtmlRole::Block},      {"address", HtmlRole::Block},      {"picture", HtmlRole::Block},
+      {"video", HtmlRole::Block},       {"audio", HtmlRole::Block},
+  };
+  auto it = roles.find(name);
+  return it == roles.end() ? HtmlRole::Drop : it->second;
+}
+
+// One raw HTML item md4c hands over: a tag (opening, closing or self-closing) or something that
+// is never shown (a comment, a declaration, a processing instruction, CDATA).
+struct RawHtmlTag {
+  std::string name;
+  bool closing = false;
+  bool selfClosing = false;
+  bool hidden = false;
+  std::unordered_map<std::string, std::string> attributes;
+};
+
+RawHtmlTag readRawHtmlTag(const std::string &html) {
+  RawHtmlTag tag;
+  if (html.size() < 2 || html[0] != '<' || html[1] == '!' || html[1] == '?') {
+    tag.hidden = true;
+    return tag;
+  }
+  size_t pos = 1;
+  if (html[pos] == '/') {
+    tag.closing = true;
+    ++pos;
+  }
+  size_t nameStart = pos;
+  while (pos < html.size() && (std::isalnum(static_cast<unsigned char>(html[pos])) || html[pos] == '-'))
+    ++pos;
+  for (size_t i = nameStart; i < pos; ++i)
+    tag.name += static_cast<char>(std::tolower(static_cast<unsigned char>(html[i])));
+  if (tag.name.empty()) {
+    tag.hidden = true;
+    return tag;
+  }
+  if (!tag.closing) {
+    tag.attributes = parseHtmlOpenTag(html).attributes;
+    size_t end = html.find_last_not_of(" \t\r\n>");
+    tag.selfClosing = end != std::string::npos && html[end] == '/';
+  }
+  return tag;
+}
+
+// Text with its character references (`&amp;`, `&#8212;`) decoded; an unknown one stays as written.
+std::string decodeHtmlText(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (text[i] == '&') {
+      size_t semi = text.find(';', i + 1);
+      bool wellFormed = semi != std::string_view::npos && semi - i <= 32 && semi - i >= 3;
+      if (wellFormed && text[i + 1] == '#') {
+        const bool hex = text[i + 2] == 'x' || text[i + 2] == 'X';
+        const size_t first = i + (hex ? 3 : 2);
+        wellFormed = first < semi && semi - first <= (hex ? 6u : 7u);
+        for (size_t j = first; wellFormed && j < semi; ++j)
+          wellFormed = hex ? std::isxdigit(static_cast<unsigned char>(text[j])) != 0
+                           : std::isdigit(static_cast<unsigned char>(text[j])) != 0;
+      } else if (wellFormed) {
+        for (size_t j = i + 1; wellFormed && j < semi; ++j)
+          wellFormed = std::isalnum(static_cast<unsigned char>(text[j])) != 0;
+      }
+      if (wellFormed) {
+        appendCharacterReference(out, text.data() + i, semi - i + 1);
+        i = semi;
+        continue;
+      }
+    }
+    out += text[i];
+  }
+  return out;
+}
+
 // Prism: only promote HTML blocks to AST node types the Android renderer supports.
 // Unsupported promoted types (such as Video, which has no Kotlin NodeType or renderer)
 // fall back to literal HTML paragraph text instead of disappearing.
@@ -161,6 +288,19 @@ public:
   // Prism: nodes made so far and whether the document went over the budget (MD4CParser.hpp).
   size_t nodeCount = 0;
   bool overBudget = false;
+  // Prism: raw HTML (htmlRole). The nodes its tags opened, innermost last, each ended by its
+  // closing tag or else by whatever encloses it; how deep inside <script>/<style> the inline
+  // text is (dropped); and, while an HTML block is flattened, its open paragraph, whether that
+  // ends in a space (HTML's whitespace collapses) and how deep inside <pre> it is.
+  struct HtmlOpen {
+    std::string name;
+    const MarkdownASTNode *node;
+  };
+  std::vector<HtmlOpen> htmlOpen;
+  int htmlSkip = 0;
+  MarkdownASTNode *htmlParagraph = nullptr;
+  bool htmlSpace = true;
+  int htmlPre = 0;
 
   // Counts a new node; false once the document is over the budget.
   bool admit() {
@@ -195,6 +335,289 @@ public:
     htmlBlockContent.clear();
     nodeCount = 0;
     overBudget = false;
+    htmlOpen.clear();
+    htmlSkip = 0;
+    htmlParagraph = nullptr;
+    htmlSpace = true;
+    htmlPre = 0;
+  }
+
+  // --- Prism: raw HTML (htmlRole) ---
+
+  // Ends the nodes HTML tags opened that are on top of the stack: what encloses them is ending.
+  void closeHtmlNodes() {
+    while (!htmlOpen.empty() && nodeStack.size() > 1 && nodeStack.back().get() == htmlOpen.back().node) {
+      popNode();
+      htmlOpen.pop_back();
+    }
+  }
+
+  // Opens [node] for the tag [name]; false when the budget kept it out.
+  bool openHtmlNode(std::shared_ptr<MarkdownASTNode> node, const std::string &name) {
+    const MarkdownASTNode *raw = node.get();
+    pushNode(std::move(node));
+    if (nodeStack.empty() || nodeStack.back().get() != raw)
+      return false;
+    htmlOpen.push_back({name, raw});
+    return true;
+  }
+
+  // Ends the node `<name>` opened, when it is the innermost one; a stray closing tag is dropped.
+  void closeHtmlNode(const std::string &name) {
+    if (!htmlOpen.empty() && htmlOpen.back().name == name && !nodeStack.empty() &&
+        nodeStack.back().get() == htmlOpen.back().node) {
+      popNode();
+      htmlOpen.pop_back();
+    }
+  }
+
+  static std::string attribute(const RawHtmlTag &tag, const char *name) {
+    auto it = tag.attributes.find(name);
+    if (it == tag.attributes.end())
+      return {};
+    std::string value = decodeHtmlText(it->second);
+    size_t first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos)
+      return {};
+    return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+  }
+
+  // A tag of an inline role (formatting, a link, an image, a line break), in a paragraph.
+  void inlineHtmlTag(const RawHtmlTag &tag, HtmlRole role) {
+    if (tag.closing) {
+      closeHtmlNode(tag.name);
+      return;
+    }
+    NodeType type;
+    switch (role) {
+      case HtmlRole::LineBreak:
+        addInlineNode(std::make_shared<MarkdownASTNode>(NodeType::LineBreak));
+        htmlSpace = true;
+        return;
+      case HtmlRole::Image: {
+        std::string src = attribute(tag, "src");
+        if (src.empty())
+          return;
+        auto node = std::make_shared<MarkdownASTNode>(NodeType::Image);
+        node->setAttribute(ATTR_URL, src);
+        if (openHtmlNode(std::move(node), tag.name)) {
+          currentText += attribute(tag, "alt");
+          closeHtmlNode(tag.name);
+        }
+        htmlSpace = false;
+        return;
+      }
+      case HtmlRole::Link: {
+        std::string href = attribute(tag, "href");
+        if (href.empty() || tag.selfClosing)
+          return;
+        auto node = std::make_shared<MarkdownASTNode>(NodeType::Link);
+        node->setAttribute(ATTR_URL, href);
+        openHtmlNode(std::move(node), tag.name);
+        return;
+      }
+      case HtmlRole::Strong:
+      case HtmlRole::Summary:
+        type = NodeType::Strong;
+        break;
+      case HtmlRole::Emphasis:
+        type = NodeType::Emphasis;
+        break;
+      case HtmlRole::Strikethrough:
+        type = NodeType::Strikethrough;
+        break;
+      case HtmlRole::Underline:
+        type = NodeType::Underline;
+        break;
+      case HtmlRole::Highlight:
+        type = NodeType::Highlight;
+        break;
+      case HtmlRole::Superscript:
+        type = NodeType::Superscript;
+        break;
+      case HtmlRole::Subscript:
+        type = NodeType::Subscript;
+        break;
+      case HtmlRole::Code:
+        type = NodeType::Code;
+        break;
+      default:
+        return;
+    }
+    if (!tag.selfClosing)
+      openHtmlNode(std::make_shared<MarkdownASTNode>(type), tag.name);
+  }
+
+  // A raw HTML item inside a paragraph (md4c's inline raw HTML).
+  void inlineHtml(const std::string &raw) {
+    RawHtmlTag tag = readRawHtmlTag(raw);
+    if (tag.hidden)
+      return;
+    HtmlRole role = htmlRole(tag.name);
+    if (role == HtmlRole::Skip) {
+      if (tag.closing)
+        htmlSkip = std::max(0, htmlSkip - 1);
+      else if (!tag.selfClosing)
+        ++htmlSkip;
+      return;
+    }
+    if (htmlSkip == 0)
+      inlineHtmlTag(tag, role);
+  }
+
+  void startHtmlParagraph() {
+    if (htmlParagraph)
+      return;
+    auto paragraph = std::make_shared<MarkdownASTNode>(NodeType::Paragraph);
+    MarkdownASTNode *raw = paragraph.get();
+    pushNode(std::move(paragraph));
+    if (!nodeStack.empty() && nodeStack.back().get() == raw)
+      htmlParagraph = raw;
+    htmlSpace = true;
+  }
+
+  void endHtmlParagraph() {
+    if (!htmlParagraph)
+      return;
+    if (!currentText.empty() && currentText.back() == ' ')
+      currentText.pop_back();
+    flushText();
+    closeHtmlNodes();
+    if (!nodeStack.empty() && nodeStack.back().get() == htmlParagraph) {
+      popNode();
+      auto &siblings = nodeStack.back()->children;
+      if (!siblings.empty() && siblings.back().get() == htmlParagraph && htmlParagraph->children.empty())
+        siblings.pop_back();
+    }
+    htmlParagraph = nullptr;
+    htmlSpace = true;
+  }
+
+  // Text of an HTML block: references decoded, whitespace collapsed (kept inside <pre>).
+  void htmlBlockText(std::string_view raw) {
+    std::string text = decodeHtmlText(raw);
+    for (char c : text) {
+      if (htmlPre > 0 && c == '\n') {
+        if (htmlParagraph)
+          addInlineNode(std::make_shared<MarkdownASTNode>(NodeType::LineBreak));
+        continue;
+      }
+      if (htmlPre == 0 && std::isspace(static_cast<unsigned char>(c))) {
+        if (htmlParagraph && !htmlSpace) {
+          currentText += ' ';
+          htmlSpace = true;
+        }
+        continue;
+      }
+      startHtmlParagraph();
+      currentText += c;
+      htmlSpace = false;
+    }
+  }
+
+  // Where the tag starting at [lt] ends (one past its `>`), or npos when `<` starts no tag.
+  static size_t htmlTagEnd(const std::string &html, size_t lt) {
+    if (html.compare(lt, 4, "<!--") == 0) {
+      size_t end = html.find("-->", lt + 4);
+      return end == std::string::npos ? html.size() : end + 3;
+    }
+    if (lt + 1 >= html.size())
+      return std::string::npos;
+    const auto next = static_cast<unsigned char>(html[lt + 1]);
+    if (!std::isalpha(next) && next != '/' && next != '!' && next != '?')
+      return std::string::npos;
+    char quote = 0;
+    for (size_t i = lt + 1; i < html.size(); ++i) {
+      if (quote) {
+        if (html[i] == quote)
+          quote = 0;
+      } else if (html[i] == '"' || html[i] == '\'') {
+        quote = html[i];
+      } else if (html[i] == '>') {
+        return i + 1;
+      }
+    }
+    return std::string::npos;
+  }
+
+  // An HTML block the renderer has no node for, as T3's chat shows it: its text in paragraphs,
+  // a block tag between two, its formatting tags as nodes (htmlRole).
+  void flattenHtmlBlock(const std::string &html) {
+    htmlParagraph = nullptr;
+    htmlSpace = true;
+    htmlPre = 0;
+    int skip = 0;
+    size_t pos = 0;
+    while (pos < html.size() && !overBudget) {
+      size_t lt = html.find('<', pos);
+      size_t textEnd = lt == std::string::npos ? html.size() : lt;
+      if (textEnd > pos && skip == 0)
+        htmlBlockText(std::string_view(html).substr(pos, textEnd - pos));
+      if (lt == std::string::npos)
+        break;
+      size_t end = htmlTagEnd(html, lt);
+      if (end == std::string::npos) {
+        // A `<` that opens no tag is text.
+        if (skip == 0)
+          htmlBlockText("<");
+        pos = lt + 1;
+        continue;
+      }
+      pos = end;
+      RawHtmlTag tag = readRawHtmlTag(html.substr(lt, end - lt));
+      if (tag.hidden)
+        continue;
+      HtmlRole role = htmlRole(tag.name);
+      if (role == HtmlRole::Skip) {
+        if (tag.closing)
+          skip = std::max(0, skip - 1);
+        else if (!tag.selfClosing)
+          ++skip;
+        continue;
+      }
+      if (skip > 0)
+        continue;
+      switch (role) {
+        case HtmlRole::Block:
+          endHtmlParagraph();
+          break;
+        case HtmlRole::Summary:
+          endHtmlParagraph();
+          if (!tag.closing) {
+            startHtmlParagraph();
+            if (htmlParagraph)
+              openHtmlNode(std::make_shared<MarkdownASTNode>(NodeType::Strong), tag.name);
+          }
+          break;
+        case HtmlRole::ListItem:
+          endHtmlParagraph();
+          if (!tag.closing) {
+            startHtmlParagraph();
+            currentText += "• ";
+            htmlSpace = true;
+          }
+          break;
+        case HtmlRole::Pre:
+          endHtmlParagraph();
+          htmlPre = tag.closing ? std::max(0, htmlPre - 1) : htmlPre + 1;
+          break;
+        case HtmlRole::Cell:
+          if (!tag.closing && htmlParagraph && !htmlSpace) {
+            currentText += ' ';
+            htmlSpace = true;
+          }
+          break;
+        case HtmlRole::Drop:
+          break;
+        default:
+          if (!tag.closing && role != HtmlRole::LineBreak)
+            startHtmlParagraph();
+          if (htmlParagraph)
+            inlineHtmlTag(tag, role);
+          break;
+      }
+    }
+    endHtmlParagraph();
   }
 
   void flushText() {
@@ -492,25 +915,16 @@ public:
           impl->nodeStack.back()->addChild(std::move(node));
         }
       } else if (!impl->nodeStack.empty()) {
-        // Prism: preserve raw HTML blocks (e.g. <details>, <video>) as literal text when not promoted.
-        while (!rawHtml.empty() && (rawHtml.back() == '\n' || rawHtml.back() == '\r')) {
-          rawHtml.pop_back();
-        }
-        if (rawHtml.find_first_not_of(" \t\r\n") != std::string::npos) {
-          if (impl->nodeStack.size() > kMaxTreeDepth) {
-            impl->overBudget = true;
-          } else if (impl->admit() && impl->admit()) {
-            auto paragraph = std::make_shared<MarkdownASTNode>(NodeType::Paragraph);
-            auto textNode = std::make_shared<MarkdownASTNode>(NodeType::Text);
-            textNode->content = std::move(rawHtml);
-            paragraph->addChild(std::move(textNode));
-            impl->nodeStack.back()->addChild(std::move(paragraph));
-          }
-        }
+        // Prism: an HTML block the renderer has no node for (<details>, <div>, <video>…) shows
+        // as T3's chat shows it: its text, with the formatting T3 allows (htmlRole).
+        impl->flattenHtmlBlock(rawHtml);
       }
       return impl->overBudget ? 1 : 0;
     }
 
+    // Prism: a block ends what its raw HTML left open.
+    impl->htmlSkip = 0;
+    impl->closeHtmlNodes();
     if (type != ENRMRKD_BLOCK_DOC && !impl->nodeStack.empty()) {
       impl->popNode();
     }
@@ -628,6 +1042,8 @@ public:
       return 1;
     auto *impl = static_cast<Impl *>(userdata);
 
+    // Prism: a span ends what raw HTML opened inside it.
+    impl->closeHtmlNodes();
     if (!impl->nodeStack.empty()) {
       impl->popNode();
     }
@@ -675,10 +1091,15 @@ public:
       if (impl->inHtmlBlock) {
         impl->htmlBlockContent.append(text, size);
       } else {
-        impl->currentText.append(text, size);
+        // Prism: a tag inside a paragraph (htmlRole).
+        impl->inlineHtml(std::string(text, size));
       }
       return 0;
     }
+
+    // Prism: the content of an inline <script> or <style> is not shown.
+    if (impl->htmlSkip > 0 && !impl->inHtmlBlock)
+      return 0;
 
     if (type == ENRMRKD_TEXT_ENTITY) {
       appendCharacterReference(impl->currentText, text, size);
@@ -1090,7 +1511,8 @@ std::shared_ptr<MarkdownASTNode> MD4CParser::parse(const std::string &markdown, 
   impl_->inputText = markdown.c_str();
   impl_->trackWindowsPaths = md4cFlags.preserveWindowsPaths;
 
-  unsigned flags = ENRMRKD_FLAG_NOHTMLSPANS | ENRMRKD_FLAG_SPOILERS;
+  // Prism: raw inline HTML is recognised (Impl::inlineHtml), not left as text.
+  unsigned flags = ENRMRKD_FLAG_SPOILERS;
   if (isGFM) {
     flags |= ENRMRKD_FLAG_TABLES | ENRMRKD_FLAG_TASKLISTS;
   }

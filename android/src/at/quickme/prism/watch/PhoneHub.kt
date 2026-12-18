@@ -519,6 +519,7 @@ object PhoneHub {
                 else -> AssistLine("card", Tools.label(e.tool))
             }
             is Entry.Shown -> AssistLine("card", Tools.label(e.tool))
+            is Entry.Page -> AssistLine("card", e.title)
         }
     }
 

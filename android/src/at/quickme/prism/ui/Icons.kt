@@ -121,6 +121,23 @@ object PrismIcons {
         }
     }
 
+    /** Open full screen: two corners pulled apart. */
+    val Expand = icon("Expand") {
+        stroke {
+            moveTo(15f, 4f); lineTo(20f, 4f); lineTo(20f, 9f)
+            moveTo(20f, 4f); lineTo(14f, 10f)
+            moveTo(9f, 20f); lineTo(4f, 20f); lineTo(4f, 15f)
+            moveTo(4f, 20f); lineTo(10f, 14f)
+        }
+    }
+
+    /** A web page a thread showed (html_render). */
+    val Page = icon("Page") {
+        stroke { roundRect(3f, 4.5f, 21f, 19.5f, 2.5f) }
+        stroke { moveTo(3f, 9f); lineTo(21f, 9f) }
+        stroke { moveTo(7f, 13.5f); lineTo(12f, 13.5f); moveTo(7f, 16f); lineTo(15f, 16f) }
+    }
+
     val Bolt = icon("Bolt") {
         fill { moveTo(13.4f, 2.4f); lineTo(5.2f, 13.4f); lineTo(11.2f, 13.4f); lineTo(10.4f, 21.6f); lineTo(18.8f, 10.4f); lineTo(12.8f, 10.4f); close() }
     }
