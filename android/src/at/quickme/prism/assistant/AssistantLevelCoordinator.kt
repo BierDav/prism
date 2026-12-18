@@ -11,7 +11,9 @@ import at.quickme.prism.assistant.core.Event
 import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.core.Level1Context
 import at.quickme.prism.assistant.core.LocalRouteResult
+import at.quickme.prism.assistant.core.SentFile
 import at.quickme.prism.assistant.core.T3AssistantPrompt
+import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.ToolCard
 import at.quickme.prism.assistant.core.Transcript
 import at.quickme.prism.assistant.core.assistantRoute
@@ -64,6 +66,12 @@ internal class AssistantLevelCoordinator(
     private val onLocalError: (Throwable) -> Unit = {},
     /** Level 1 answered [said] with [answer]: Koog's history gets the exchange too, so a turn after it knows it. */
     private val onLocalAnswer: (said: String, answer: String) -> Unit = { _, _ -> },
+    /**
+     * A file the owner sent earlier in the conversation (Entry.User.files),
+     * as a hand-off sends it: its original kept in AttachmentStore, or null
+     * when the phone no longer has it.
+     */
+    private val keptFile: suspend (SentFile) -> AssistAttachment? = { null },
 ) {
     /**
      * A turn is handing this conversation to a new T3 thread (its transfer
@@ -98,6 +106,14 @@ internal class AssistantLevelCoordinator(
     fun rememberEscalationPictures(requestId: String, files: List<AssistAttachment>) {
         if (files.isNotEmpty()) pendingHandoffPictures[requestId] = files
     }
+
+    /**
+     * What a hand-off in [turn] sends the new thread: the turn's files (the
+     * screen, what the owner attached to its messages), then what the owner
+     * attached earlier in the conversation ([conversationFiles]).
+     */
+    internal suspend fun handoffFiles(turn: Turns.Turn): List<AssistAttachment> =
+        conversationFiles(turnFiles(turn), transcript(), keptFile)
 
     /** Clears in-memory pending handoff pictures when leaving a conversation. */
     fun clearPendingPictures() {
@@ -171,8 +187,10 @@ internal class AssistantLevelCoordinator(
                     applyEvent(Event.Answer(route.answer))
                 }
                 AssistantRoute.Koog -> {
+                    val before = transcript().t3Handoff()?.first
                     runKoog(t, screen)
                     if (conversationId() != mine) return
+                    startedThread(mine, t, before)
                     transcript().t3Handoff()?.takeIf { (_, card) -> card.agentId.isBlank() }?.let { (id, card) ->
                         val files = pendingHandoffPictures[card.requestId] ?: handoffFiles(t)
                         if (files.isNotEmpty()) {
@@ -193,7 +211,7 @@ internal class AssistantLevelCoordinator(
                             else -> null
                         }
                     }
-                    val files = withScreenshot(t.message)
+                    val files = conversationFiles(withScreenshot(t.message), transcript(), keptFile)
                     val prompt = formatForThread(text, screen, files) +
                         previous.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "\n\n[Earlier conversation]\n").orEmpty()
                     applyEvent(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }))
@@ -248,6 +266,23 @@ internal class AssistantLevelCoordinator(
         return card.pendingPictures
     }
 
+    /**
+     * The turn's model started a thread itself (`start_t3_agent`, which
+     * launches it at once) and so handed the conversation to it: the
+     * conversation's files follow, as with any other hand-off. [before] is
+     * the hand-off entry before the turn ran.
+     */
+    private suspend fun startedThread(mine: String, t: Turns.Turn, before: String?) {
+        val (id, card) = transcript().t3Handoff() ?: return
+        if (id == before || card.agentId.isBlank() || card.followUp || card.requestId.isBlank()) return
+        if ((transcript().entries.firstOrNull { it.id == id } as? Entry.Ui)?.tool != Tools.START_T3) return
+        val files = handoffFiles(t)
+        if (files.isEmpty()) return
+        pendingHandoffPictures[card.requestId] = files
+        markPendingPictures(mine, id, true)
+        deliverPendingPictures(mine, id, card.agentId, (transcript().card(id) as? HandoffCard) ?: card)
+    }
+
     private fun forgetPendingPictures(mine: String, entryId: String, requestId: String) {
         pendingHandoffPictures.remove(requestId)
         markPendingPictures(mine, entryId, false)
@@ -267,7 +302,11 @@ internal class AssistantLevelCoordinator(
             screen: String,
             attachments: List<AssistAttachment>,
         ): String = T3AssistantPrompt.format(
-            text, screen, attachments.map { AttachmentSummary(it.name, it.mimeType, it.bytes, it.screenshot) },
+            text, screen, attachments.map {
+                // One from earlier in the conversation holds only its original.
+                val size = if (it.bytes.isEmpty()) it.original?.length() ?: 0L else it.bytes.size.toLong()
+                AttachmentSummary(it.name, it.mimeType, it.bytes, it.screenshot, size)
+            },
         )
 
         /** The send-time screenshot first, then what the owner attached. */
@@ -276,10 +315,38 @@ internal class AssistantLevelCoordinator(
             return listOfNotNull(screenshot) + m.attachments
         }
 
-        internal suspend fun handoffFiles(turn: Turns.Turn): List<AssistAttachment> {
+        /** The files of [turn]'s own messages: the latest's screenshot and attachments, then the first's. */
+        internal suspend fun turnFiles(turn: Turns.Turn): List<AssistAttachment> {
             val latest = turn.latestMessage
             val files = withScreenshot(latest)
             return if (latest === turn.message) files else files + turn.message.attachments
+        }
+
+        /**
+         * [files] and, after them, every file the owner attached earlier in
+         * [transcript] (its messages' Entry.User.files, newest message first)
+         * whose original the phone still keeps ([kept]): a hand-off takes the
+         * whole conversation to its thread, so the thread gets what the
+         * owner showed in it, not only what came with the last message. Each
+         * goes once (by its AttachmentStore ID), and no more than a thread
+         * takes with one message (ThreadFiles.MAX_FILES).
+         */
+        internal suspend fun conversationFiles(
+            files: List<AssistAttachment>,
+            transcript: Transcript,
+            kept: suspend (SentFile) -> AssistAttachment?,
+        ): List<AssistAttachment> {
+            val seen = files.mapNotNullTo(HashSet()) { it.storeId }
+            val all = files.toMutableList()
+            for (entry in transcript.entries.asReversed()) {
+                val user = entry as? Entry.User ?: continue
+                for (file in user.files) {
+                    if (all.size >= ThreadFiles.MAX_FILES) return all
+                    if (!seen.add(file.id)) continue
+                    kept(file)?.let(all::add)
+                }
+            }
+            return all
         }
     }
 }

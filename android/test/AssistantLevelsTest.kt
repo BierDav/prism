@@ -8,6 +8,8 @@ import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Event
 import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.core.LocalRouteResult
+import at.quickme.prism.assistant.core.SentFile
+import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.Transcript
 import java.util.concurrent.Executors
 import kotlin.test.Test
@@ -31,12 +33,15 @@ class AssistantLevelsTest {
         private val koog: suspend (Turns.Turn, String) -> Unit = { _, _ -> },
         private val start: suspend (HandoffCard) -> String? = { "agent-${it.requestId}" },
         private val pictures: suspend () -> Boolean = { true },
+        private val kept: suspend (SentFile) -> AssistAttachment? = { null },
     ) {
         private val main = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
         private val scope = CoroutineScope(SupervisorJob() + main)
 
         val log = mutableListOf<String>()
         val picturesSent = mutableListOf<Pair<String, List<String>>>()
+        /** Every file list handed to sendPictures, as (agent, idempotency key, files). */
+        val picturesStaged = mutableListOf<Triple<String, String, List<AssistAttachment>>>()
         val threadMessages = mutableListOf<Triple<String, String, Boolean>>()
         var conversationId = "c1"
         var transcript = Transcript()
@@ -93,6 +98,7 @@ class AssistantLevelsTest {
             },
             sendPictures = { agentId, files, requestId ->
                 log.add("pictures:$agentId:$requestId:${files.size}")
+                picturesStaged.add(Triple(agentId, requestId, files))
                 pictures().also { ok ->
                     if (ok) picturesSent.add(agentId to files.filter { it.isImage }.map { it.name })
                 }
@@ -108,6 +114,7 @@ class AssistantLevelsTest {
                 }
             },
             onLocalAnswer = { said, answer -> localExchanges.add(said to answer) },
+            keptFile = kept,
         )
 
         suspend fun <T> onMain(block: () -> T): T = withContext(main) { block() }
@@ -140,9 +147,10 @@ class AssistantLevelsTest {
         koog: suspend (Turns.Turn, String) -> Unit = { _, _ -> },
         start: suspend (HandoffCard) -> String? = { "agent-${it.requestId}" },
         pictures: suspend () -> Boolean = { true },
+        kept: suspend (SentFile) -> AssistAttachment? = { null },
         block: suspend (Harness) -> Unit,
     ) = runBlocking {
-        val h = Harness(level1, koog, start, pictures)
+        val h = Harness(level1, koog, start, pictures, kept)
         try {
             block(h)
         } finally {
@@ -578,5 +586,146 @@ class AssistantLevelsTest {
                 h.onMain { h.log.toList() },
             )
         }
+    }
+    // ---- A hand-off takes the conversation's earlier attachments along ----
+
+    /** A photo the owner sent earlier, kept in AttachmentStore under [id] (a temp file standing in for its folder). */
+    private class KeptPhoto(val id: String, val name: String, size: Int) {
+        val dir: java.io.File = kotlin.io.path.createTempDirectory("prism-kept").toFile()
+        val file = java.io.File(java.io.File(dir, id).apply { mkdirs() }, name).apply { writeBytes(ByteArray(size) { 7 }) }
+        val ref = SentFile(id, name, "image/jpeg")
+
+        /** As AssistantSession's keptFile resolves it: only the original, no model copy. */
+        fun attachment() = AssistAttachment(ByteArray(0), ref.mimeType, ref.name, original = file)
+    }
+
+    private fun keptBy(vararg photos: KeptPhoto): suspend (SentFile) -> AssistAttachment? = { ref ->
+        photos.firstOrNull { it.id == ref.id }?.attachment()
+    }
+
+    /** The conversation so far: the owner sent [photo] with "Check if the photo made it through", and Prism answered. */
+    private fun earlierTurnWith(photo: KeptPhoto) = Transcript()
+        .after(Event.Said("Check if the photo made it through", listOf(photo.name), listOf(photo.ref)))
+        .after(Event.Answer("Yes, I can see it."))
+        .settled()
+
+    @Test
+    fun escalatingInALaterTurnSendsThePhotoFromAnEarlierTurn() {
+        val photo = KeptPhoto("abc123", "Photo 2026-12-18 07.58.10.jpg", 279_924)
+        var request = ""
+        lateinit var h: Harness
+        withHarness(
+            level1 = { _, _ -> LocalRouteResult.Fallback("no_match") },
+            kept = keptBy(photo),
+            // escalate_to_t3 as AssistantSession's escalationTool runs it.
+            koog = { turn, screen ->
+                h.transcript = h.transcript.after(Event.Said(turn.message.text))
+                val files = h.coordinator.handoffFiles(turn)
+                request = AssistantLevelCoordinator.formatForThread("The owner wants T3 to check the photo.", screen, files)
+                h.coordinator.rememberEscalationPictures(turn.message.requestId, files)
+                h.transcript = h.transcript.after(Event.ToolStarted("c1", Tools.ESCALATE_T3, "T3"))
+                    .after(Event.ToolFinished("c1", Tools.ESCALATE_T3, Transcript.TRANSFER_NOTE, HandoffCard(request, turn.message.requestId, pendingPictures = files.isNotEmpty())))
+            },
+        ) { harness ->
+            h = harness
+            h.onMain { h.transcript = earlierTurnWith(photo) }
+            h.post("T3", requestId = "r2")
+            h.awaitIdle()
+
+            val staged = h.onMain { h.picturesStaged.toList() }
+            assertEquals(1, staged.size, "the new thread gets the conversation's files once")
+            val (agent, key, files) = staged.single()
+            assertEquals("agent-r2", agent)
+            assertEquals("r2", key)
+            // What AgentPictures.stage uploads: the original kept on the phone.
+            val sources = ThreadFiles.fitting(files)
+            assertEquals(listOf(photo.name), sources.map { it.name })
+            assertEquals(279_924L, sources.single().size)
+            assertTrue(sources.single().read().contentEquals(photo.file.readBytes()))
+            assertTrue(
+                request.contains("[Attachments]\n- ${photo.name} (image/jpeg, 279924 bytes)"),
+                "the thread's request lists the photo: $request",
+            )
+            val (_, card) = checkNotNull(h.onMain { h.transcript.t3Handoff() })
+            assertFalse(card.pendingPictures)
+        }
+        photo.dir.deleteRecursively()
+    }
+
+    @Test
+    fun level1HandingALaterMessageToAThreadSendsThePhotoFromAnEarlierTurn() {
+        val photo = KeptPhoto("abc123", "receipt.jpg", 1234)
+        withHarness(
+            level1 = { _, _ -> LocalRouteResult.Fallback("agent", needsAgent = true) },
+            kept = keptBy(photo),
+        ) { h ->
+            h.onMain { h.transcript = earlierTurnWith(photo) }
+            h.post("T3", requestId = "r2")
+            h.awaitIdle()
+
+            val (_, card) = checkNotNull(h.onMain { h.transcript.t3Handoff() })
+            assertEquals("agent-r2", card.agentId)
+            assertTrue(card.request.contains("- receipt.jpg (image/jpeg, 1234 bytes)"), card.request)
+            val staged = h.onMain { h.picturesStaged.toList() }
+            assertEquals(listOf("receipt.jpg"), ThreadFiles.fitting(staged.single().third).map { it.name })
+        }
+        photo.dir.deleteRecursively()
+    }
+
+    @Test
+    fun aThreadTheModelStartsItselfGetsThePhotoFromAnEarlierTurn() {
+        val photo = KeptPhoto("abc123", "whiteboard.jpg", 4096)
+        lateinit var h: Harness
+        withHarness(
+            level1 = { _, _ -> LocalRouteResult.Fallback("no_match") },
+            kept = keptBy(photo),
+            // start_t3_agent launches the thread at once: its card comes back bound.
+            koog = { _, _ ->
+                h.transcript = h.transcript.after(Event.ToolStarted("c1", Tools.START_T3, "T3"))
+                    .after(Event.ToolFinished("c1", Tools.START_T3, "Started", HandoffCard("Transcribe the whiteboard", "s1", agentId = "agent-s1")))
+            },
+        ) { harness ->
+            h = harness
+            h.onMain { h.transcript = earlierTurnWith(photo) }
+            h.post("have T3 type that up", requestId = "r2")
+            h.awaitIdle()
+
+            val staged = h.onMain { h.picturesStaged.toList() }
+            assertEquals(listOf("agent-s1" to "s1"), staged.map { it.first to it.second })
+            assertEquals(listOf("whiteboard.jpg"), ThreadFiles.fitting(staged.single().third).map { it.name })
+
+            // A follow-up into the same thread doesn't send them again.
+            h.post("thanks", requestId = "r3")
+            h.awaitIdle()
+            assertEquals(1, h.onMain { h.picturesStaged.size })
+        }
+        photo.dir.deleteRecursively()
+    }
+
+    @Test
+    fun aHandOffSendsEachEarlierFileOnceNewestFirstWithinAThreadsLimit() = runBlocking {
+        val photos = (1..12).map { KeptPhoto("p$it", "p$it.jpg", 10) }
+        val gone = SentFile("gone", "gone.jpg", "image/jpeg")
+        var t = Transcript()
+        // Two messages early on, the second sending p1 again; then one with p3..p12.
+        t = t.after(Event.Said("first", files = listOf(photos[0].ref, photos[1].ref, gone)))
+        t = t.after(Event.Said("again", files = listOf(photos[0].ref)))
+        t = t.after(Event.Said("lots", files = photos.drop(2).map { it.ref }))
+        val current = photos[2].attachment() // attached again with the hand-off's own message
+        val shot = sampleImage("screen.jpg", screenshot = true)
+        val files = AssistantLevelCoordinator.conversationFiles(listOf(shot, current), t, keptBy(*photos.toTypedArray()))
+
+        assertEquals(ThreadFiles.MAX_FILES, files.size)
+        assertEquals(
+            listOf("screen.jpg", "p3.jpg", "p4.jpg", "p5.jpg", "p6.jpg", "p7.jpg", "p8.jpg", "p9.jpg", "p10.jpg", "p11.jpg"),
+            files.map { it.name },
+            "the hand-off's own files first, then the newest earlier ones, each once",
+        )
+        // The same conversation gives the same list, so a resend's Idempotency-Keys ($key:picture:$i) match.
+        assertEquals(files.map { it.name }, AssistantLevelCoordinator.conversationFiles(listOf(shot, current), t, keptBy(*photos.toTypedArray())).map { it.name })
+
+        val few = AssistantLevelCoordinator.conversationFiles(emptyList(), Transcript().after(Event.Said("first", files = listOf(photos[0].ref, gone, photos[0].ref))), keptBy(*photos.toTypedArray()))
+        assertEquals(listOf("p1.jpg"), few.map { it.name }, "a file no longer on the phone is left out, a repeat sent once")
+        photos.forEach { it.dir.deleteRecursively() }
     }
 }
