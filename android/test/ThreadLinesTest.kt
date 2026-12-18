@@ -93,7 +93,7 @@ class ThreadLinesTest {
     @Test
     fun aFollowUpOfOnlyFilesStillShows() {
         val onlyFiles = "[Screen context]\nHome screen\n\n[Attachments]\n- Screenshot.jpg (image/jpeg, 10 bytes, screenshot)\n" +
-            "- notes (draft).txt (text/plain, 12 bytes)\n```\n- not a file (x)\n```\n- IMG_1.jpg (image/jpeg, 99 bytes)"
+            "- notes (draft).txt (text/plain, 12 bytes)\n```\n- not a file (x)\n```\n[not a block]\n```\n```\n- IMG_1.jpg (image/jpeg, 99 bytes)"
         assertEquals(listOf("notes (draft).txt", "IMG_1.jpg"), ThreadLines.attachedNames(onlyFiles))
         assertEquals(
             listOf(Entry.User("t3:1", "", attachments = listOf("notes (draft).txt", "IMG_1.jpg"))),

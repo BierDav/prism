@@ -59,6 +59,10 @@ internal object AttachmentStore {
 
     private val json = Json { ignoreUnknownKeys = true }
     private val lock = Any()
+
+    /** The ones in the composer now: pruning leaves them, whatever the budget, until they're sent or removed. */
+    @Volatile
+    var held: Set<String> = emptySet()
     private val _recent = MutableStateFlow<List<Item>?>(null)
 
     /** The kept attachments, most recently used first; null until first read ([recent]). */
@@ -141,7 +145,7 @@ internal object AttachmentStore {
         var bytes = 0L
         all.forEachIndexed { i, (dir, item) ->
             bytes += item.size
-            if (i >= KEEP || (i > 0 && bytes > KEEP_BYTES)) dir.deleteRecursively()
+            if ((i >= KEEP || (i > 0 && bytes > KEEP_BYTES)) && item.id !in held) dir.deleteRecursively()
         }
         // Folders without their meta go too: a copy cut short, not one
         // still being written (several picks are kept at once).
@@ -193,28 +197,29 @@ internal object AttachmentStore {
 }
 
 /**
- * What the owner attached to follow-ups sent into a T3 thread, by thread and
- * words: the thread's own copy of the message shows only its text
- * (ThreadLines), so its chips come from here (ThreadView). The last
- * [KEEP] threads, kept in Prism's preferences.
+ * What the owner attached to follow-ups sent into a T3 thread, by thread,
+ * words and the attachments' names as the thread lists them: the thread's
+ * own copy of the message shows only its text and those names
+ * (ThreadLines), so its chips come from here (ThreadView). The last [KEEP]
+ * threads, kept in Prism's preferences.
  */
 internal object ThreadSentFiles {
     private const val PREFS = "thread_files"
     private const val KEEP = 30
 
     @kotlinx.serialization.Serializable
-    private data class Sent(val words: String, val files: List<SentFile>, val at: Long)
+    private data class Sent(val words: String, val files: List<SentFile>, val at: Long, val names: List<String> = emptyList())
 
     private val json = Json { ignoreUnknownKeys = true }
     private val list = kotlinx.serialization.builtins.ListSerializer(Sent.serializer())
     private val memory = HashMap<String, List<Sent>>()
 
-    /** [files] went into thread [agentId] with [words]. */
-    fun sent(context: Context, agentId: String, words: String, files: List<SentFile>) {
+    /** [files] went into thread [agentId] with [words], listed there as [names]. */
+    fun sent(context: Context, agentId: String, words: String, files: List<SentFile>, names: List<String>) {
         if (agentId.isBlank() || files.isEmpty()) return
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         synchronized(this) {
-            val next = (read(context, agentId) + Sent(words.trim(), files, System.currentTimeMillis())).takeLast(40)
+            val next = (read(context, agentId) + Sent(words.trim(), files, System.currentTimeMillis(), names)).takeLast(40)
             memory[agentId] = next
             val edit = prefs.edit().putString(agentId, json.encodeToString(list, next))
             // The oldest threads go.
@@ -224,10 +229,15 @@ internal object ThreadSentFiles {
         }
     }
 
-    /** What was attached to the message [words] in thread [agentId], if anything. */
-    fun of(context: Context, agentId: String, words: String): List<SentFile> {
+    /**
+     * What was attached to the message [words] in thread [agentId] that
+     * lists [names], if anything: two sends alike in words (none, or the
+     * same) told apart by their files.
+     */
+    fun of(context: Context, agentId: String, words: String, names: List<String>): List<SentFile> {
         val trimmed = words.trim()
-        return synchronized(this) { read(context, agentId) }.lastOrNull { it.words == trimmed }?.files.orEmpty()
+        val same = synchronized(this) { read(context, agentId) }.filter { it.words == trimmed }
+        return (same.lastOrNull { it.names.isNotEmpty() && it.names == names } ?: same.lastOrNull { it.names.isEmpty() })?.files.orEmpty()
     }
 
     private fun read(context: Context, agentId: String): List<Sent> = memory.getOrPut(agentId) {
