@@ -26,6 +26,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -71,11 +76,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -91,11 +99,13 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import at.quickme.prism.assistant.core.SentFile
 import at.quickme.prism.ui.GeminiIcons
 import java.io.File
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -323,14 +333,24 @@ private fun PeekOverlay(state: PeekState, peek: Peek, onOpen: ((android.content.
     val progress = remember(peek) { Animatable(0f) }
     var leaving by remember(peek) { mutableStateOf(false) }
     var dragged by remember(peek) { mutableFloatStateOf(0f) }
+    val zoom = remember(peek) { PeekZoom() }
     LaunchedEffect(peek) {
         progress.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow))
     }
     fun close() {
         if (leaving) return
         leaving = true
+        zoom.returning?.cancel()
+        zoom.active = false
+        val startScale = zoom.scale
+        val startOffset = zoom.offset
+        val startProgress = progress.value
         scope.launch {
-            progress.animateTo(0f, spring(dampingRatio = 1f, stiffness = Spring.StiffnessMedium))
+            progress.animateTo(0f, spring(dampingRatio = 1f, stiffness = Spring.StiffnessMedium)) {
+                val remaining = if (startProgress > 0f) (value / startProgress).coerceIn(0f, 1f) else 0f
+                zoom.scale = mix(1f, startScale, remaining)
+                zoom.offset = startOffset * remaining
+            }
             state.gone()
         }
     }
@@ -388,22 +408,36 @@ private fun PeekOverlay(state: PeekState, peek: Peek, onOpen: ((android.content.
                 ),
         )
         val drag = rememberDraggableState { dy -> dragged = (dragged + dy).coerceAtLeast(0f) }
+        val pinchEnabled = body is Body.Picture && p >= 0.99f && !leaving
         Box(
             Modifier
                 .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
                 .size(with(density) { rect.width.coerceAtLeast(1f).toDp() }, with(density) { rect.height.coerceAtLeast(1f).toDp() })
-                .clip(RoundedCornerShape(radius))
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .zIndex(if (zoom.active || zoom.scale != 1f) 1f else 0f)
                 .draggable(
                     drag, Orientation.Vertical,
                     onDragStopped = { velocity ->
-                        if (dragged > with(density) { 120.dp.toPx() } || velocity > with(density) { 1200.dp.toPx() }) close()
-                        else androidx.compose.animation.core.animate(dragged, 0f) { v, _ -> dragged = v }
+                        if (!zoom.active && (dragged > with(density) { 120.dp.toPx() } || velocity > with(density) { 1200.dp.toPx() })) close()
+                        else if (dragged != 0f) androidx.compose.animation.core.animate(dragged, 0f) { v, _ -> dragged = v }
                     },
                 )
+                .then(if (pinchEnabled) Modifier.pinchPeek(zoom, scope) { leaving } else Modifier)
                 .semantics { contentDescription = "Preview of ${item.name}" },
         ) {
-            PeekBody(item, body, p)
+            Box(
+                Modifier.fillMaxSize()
+                    .graphicsLayer {
+                        transformOrigin = TransformOrigin(0f, 0f)
+                        scaleX = zoom.scale
+                        scaleY = zoom.scale
+                        translationX = zoom.offset.x
+                        translationY = zoom.offset.y
+                    }
+                    .clip(RoundedCornerShape(radius))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+            ) {
+                PeekBody(item, body, p)
+            }
         }
         // Under it: what it is, and Open.
         val kept = item.id != null
@@ -431,6 +465,70 @@ private fun PeekOverlay(state: PeekState, peek: Peek, onOpen: ((android.content.
                         .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                     onOpen(android.content.Intent.createChooser(view, null).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                 }) { Text("Open", color = Color.White) }
+            }
+        }
+    }
+}
+
+private class PeekZoom {
+    var scale by mutableFloatStateOf(1f)
+    var offset by mutableStateOf(Offset.Zero)
+    var active by mutableStateOf(false)
+    var returning: Job? = null
+}
+
+private fun Modifier.pinchPeek(
+    zoom: PeekZoom,
+    scope: kotlinx.coroutines.CoroutineScope,
+    isLeaving: () -> Boolean,
+) = pointerInput(zoom) {
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false)
+        var pinching = false
+        var released = false
+        try {
+            do {
+                val event = awaitPointerEvent()
+                if (isLeaving()) return@awaitEachGesture
+                val fingers = event.changes.count { it.pressed }
+                if ((!pinching || released) && fingers >= 2 && event.changes.none { it.isConsumed }) {
+                    zoom.returning?.cancel()
+                    zoom.active = true
+                    pinching = true
+                    released = false
+                }
+                if (pinching) {
+                    if (!released && event.changes.count { it.pressed && it.previousPressed } >= 2) {
+                        val centroid = event.calculateCentroid(useCurrent = false)
+                        val nextScale = (zoom.scale * event.calculateZoom()).coerceIn(1f, 4f)
+                        val factor = nextScale / zoom.scale
+                        zoom.offset = if (nextScale == 1f) Offset.Zero
+                        else centroid + event.calculatePan() + (zoom.offset - centroid) * factor
+                        zoom.scale = nextScale
+                    }
+                    event.changes.forEach { it.consume() }
+                    if (!released && fingers < 2) {
+                        released = true
+                        val scale = zoom.scale
+                        val offset = zoom.offset
+                        if (scale != 1f || offset != Offset.Zero) {
+                            zoom.returning = scope.launch {
+                                androidx.compose.animation.core.animate(0f, 1f, animationSpec = spring(stiffness = Spring.StiffnessMedium)) { progress, _ ->
+                                    zoom.scale = mix(scale, 1f, progress)
+                                    zoom.offset = offset * (1f - progress)
+                                }
+                            }
+                        }
+                    }
+                }
+            } while (event.changes.any { it.pressed })
+        } finally {
+            if (pinching) {
+                if (!released && zoom.active) {
+                    zoom.scale = 1f
+                    zoom.offset = Offset.Zero
+                }
+                zoom.active = false
             }
         }
     }
