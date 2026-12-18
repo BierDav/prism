@@ -1972,6 +1972,11 @@ replica, which may be the one refusing writes. It fails while:
   own): for an hour after it was first reported, after which the host
   acknowledges it in Rocky so its alert ends;
 - the replica lost a compaction race or waits for a seal rebootstrap;
+- the host could not register in the mesh for 20 minutes, as when its
+  replica waits on frames no peer fills in ("storage busy … pending frames
+  (Dependencies)"): the others no longer address it requests. A replica that
+  just started, or waits a few minutes for a peer, registers again by
+  itself, so shorter failures don't count;
 - the replica's files are under retention pressure.
 
 `prism host check` prints it and exits 1 while it fails, or when the host
