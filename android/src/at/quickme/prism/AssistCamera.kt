@@ -105,6 +105,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -203,9 +204,10 @@ internal fun CameraSheet(
                 .width(width)
                 .height(height)
                 .clip(RoundedCornerShape(CameraPreviewRadius))
-                .background(Color.Black),
+                .background(Color.Black)
+                .then(if (zoom != null && !busy && zoom.minZoomRatio < zoom.maxZoomRatio) Modifier.cameraPinch(zoom, onZoom) else Modifier),
         ) {
-            viewfinder(Modifier.fillMaxSize().then(if (zoom != null && !busy) Modifier.cameraPinch(zoom, onZoom) else Modifier))
+            viewfinder(Modifier.fillMaxSize())
             CameraControl(Icons.AutoMirrored.Rounded.ArrowBack, "Back to Add Menu", onClose, Modifier.align(Alignment.TopStart).padding(12.dp))
             if (onFlip != null) {
                 CameraControl(GeminiIcons.FlipCamera, "Flip camera", onFlip, Modifier.align(Alignment.TopEnd).padding(12.dp), iconSize = 40.dp)
@@ -233,10 +235,10 @@ internal fun CameraSheet(
 
 @Composable
 private fun CameraZoomStops(zoom: ZoomState, enabled: Boolean, onZoom: (Float) -> Unit, modifier: Modifier) {
-    val stops = listOf(zoom.minZoomRatio, 1f, 2f, 5f)
+    val presets = listOf(zoom.minZoomRatio, 1f, 2f, 5f)
         .filter { it in zoom.minZoomRatio..zoom.maxZoomRatio && (it >= 1f || it < 0.99f) }
         .distinct().sorted()
-    if (stops.size < 2) return
+    val stops = if (presets.size < 2) listOf(zoom.minZoomRatio, zoom.maxZoomRatio) else presets
     Row(modifier.background(ControlScrim, CircleShape), horizontalArrangement = Arrangement.Center) {
         for (stop in stops) {
             val selected = abs(zoom.zoomRatio - stop) < 0.025f
@@ -262,16 +264,19 @@ private fun Modifier.cameraPinch(zoom: ZoomState, onZoom: (Float) -> Unit): Modi
         awaitEachGesture {
             awaitFirstDown(requireUnconsumed = false)
             var target: Float? = null
+            var pinching = false
             do {
-                val event = awaitPointerEvent()
-                if (event.changes.count { it.pressed && it.previousPressed } >= 2 && event.changes.none { it.isConsumed }) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val factor = event.calculateZoom()
+                if (event.changes.count { it.pressed && it.previousPressed } >= 2 && factor != 1f) {
+                    pinching = true
                     val state = currentZoom
                     val old = target ?: state.zoomRatio
-                    val next = (old * event.calculateZoom()).coerceIn(state.minZoomRatio, state.maxZoomRatio)
+                    val next = (old * factor).coerceIn(state.minZoomRatio, state.maxZoomRatio)
                     target = next
                     if (next != old) setZoom(next)
-                    event.changes.forEach { it.consume() }
                 }
+                if (pinching) event.changes.forEach { it.consume() }
             } while (event.changes.any { it.pressed })
         }
     }
