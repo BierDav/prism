@@ -44,6 +44,92 @@ const RETIRED_SETTINGS: [&str; 4] = [
 
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
+/// The tables a new request from the owner arrives in: a change to one
+/// wakes the leader's and a host's request loops at once ([`Wake`]).
+pub(crate) const REQUEST_TABLES: [&str; 5] = [
+    "agent_requests",
+    "agent_messages",
+    "alert_actions",
+    "approval_answers",
+    "question_answers",
+];
+/// The least time between two runs a change woke, so a run whose own
+/// writes wake it again can't spin.
+const WAKE_GAP: Duration = Duration::from_millis(100);
+
+/// Why a [`Wake`] woke.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Woke {
+    /// The interval passed.
+    Tick,
+    /// One of its tables changed: written here or arrived by sync.
+    Change,
+}
+
+/// A loop's next turn: every `every`, and at once when the replica's
+/// `tables` change (Rocky's observe; written here or synced). The phone's
+/// request reaches the leader or its host within moments instead of at the
+/// next two-second tick. Without a change stream (it failed, or the replica
+/// closed) it ticks only.
+pub(crate) struct Wake {
+    events: Option<rocky_sdk::TableEvents>,
+    ticker: tokio::time::Interval,
+    last_change: Option<tokio::time::Instant>,
+}
+
+impl Wake {
+    pub(crate) async fn new(client: &PrismClient, tables: &[&str], every: Duration) -> Self {
+        let mut ticker = tokio::time::interval(every);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let events = match client
+            .observe(Some(tables.iter().map(|t| (*t).to_string()).collect()))
+            .await
+        {
+            Ok(events) => Some(events),
+            Err(err) => {
+                eprintln!(
+                    "prism-worker: watching {tables:?} failed; polling every {every:?}: {err}"
+                );
+                None
+            }
+        };
+        Self {
+            events,
+            ticker,
+            last_change: None,
+        }
+    }
+
+    /// Waits for the next turn. The first one is at once.
+    pub(crate) async fn wait(&mut self) -> Woke {
+        let woke = match self.events.as_mut() {
+            None => {
+                self.ticker.tick().await;
+                Woke::Tick
+            }
+            Some(events) => tokio::select! {
+                _ = self.ticker.tick() => Woke::Tick,
+                change = events.next() => match change {
+                    Ok(_) => Woke::Change,
+                    Err(_) => {
+                        self.events = None;
+                        Woke::Change
+                    }
+                },
+            },
+        };
+        if woke == Woke::Change {
+            if let Some(at) = self.last_change {
+                tokio::time::sleep_until(at + WAKE_GAP).await;
+            }
+            self.last_change = Some(tokio::time::Instant::now());
+            // The run it starts covers the tick that was due.
+            self.ticker.reset();
+        }
+        woke
+    }
+}
+
 pub struct LeaderWork {
     pub client: Arc<PrismClient>,
     pub cfg: Arc<Config>,
@@ -126,36 +212,40 @@ impl LeaderWork {
         // with a cooldown so two briefly concurrent leaders cannot oscillate
         // its writes.
         self.maybe_mark_leader(now).await;
-        if let Ok(sessions) = self.client.list_t3_sessions().await {
-            self.t3.load_paired_sessions(&sessions);
-        }
+        // A down host's requests come back first (replica reads, and writes
+        // only when one does), so this tick runs them.
+        crate::host::lead_hosts(&self.client, now).await;
+        // The owner's requests next: one waits for nothing else the tick
+        // does (the device config, pushes over HTTP).
+        self.owner_requests().await?;
         self.publish_device_config(now).await;
         self.forget_retired_settings().await;
-        crate::host::lead_hosts(&self.client, now).await;
         if let Err(err) = self.pusher.deliver_pending(&self.client, now).await {
             eprintln!("prism-worker: hosts' pending pushes failed; retrying: {err}");
         }
-        self.run_requests()
+        self.deliver_release_pushes()
             .await
-            .map_err(|err| format!("requests: {err}"))?;
-        crate::approvals::run_approval_answers(
-            &self.client,
-            &self.cfg,
-            &self.pusher,
-            &self.worker,
-            (self.now)(),
-            CLAIM_TIMEOUT_SECS,
-        )
-        .await?;
-        crate::questions::run_question_answers(
-            &self.client,
-            &self.t3,
-            &self.pusher,
-            &self.worker,
-            (self.now)(),
-            CLAIM_TIMEOUT_SECS,
-        )
-        .await?;
+            .map_err(|err| format!("release push: {err}"))?;
+        self.deliver_settings_pushes()
+            .await
+            .map_err(|err| format!("settings push: {err}"))?;
+        // Every tick, so a Mac going away sends what it held at once.
+        // Its failing must not hold up the alerts' pushes below.
+        if let Err(err) =
+            crate::threads::deliver_thread_finishes(&self.client, &self.pusher, (self.now)()).await
+        {
+            eprintln!("prism-worker: finished threads failed; retrying: {err}");
+        }
+        Ok(())
+    }
+
+    /// The owner's requests ([`REQUEST_TABLES`]): new agents first, then
+    /// follow-ups, fixes and answers. What a tick runs first, and all that a
+    /// change to those tables wakes ([`Self::lead_requests`]).
+    async fn owner_requests(&self) -> Result<(), String> {
+        if let Ok(sessions) = self.client.list_t3_sessions().await {
+            self.t3.load_paired_sessions(&sessions);
+        }
         crate::agents::run_agent_requests(
             &self.client,
             &self.cfg,
@@ -177,19 +267,27 @@ impl LeaderWork {
             self.event_key.as_deref(),
         )
         .await?;
-        self.deliver_release_pushes()
+        self.run_requests()
             .await
-            .map_err(|err| format!("release push: {err}"))?;
-        self.deliver_settings_pushes()
-            .await
-            .map_err(|err| format!("settings push: {err}"))?;
-        // Every tick, so a Mac going away sends what it held at once.
-        // Its failing must not hold up the alerts' pushes below.
-        if let Err(err) =
-            crate::threads::deliver_thread_finishes(&self.client, &self.pusher, (self.now)()).await
-        {
-            eprintln!("prism-worker: finished threads failed; retrying: {err}");
-        }
+            .map_err(|err| format!("requests: {err}"))?;
+        crate::approvals::run_approval_answers(
+            &self.client,
+            &self.cfg,
+            &self.pusher,
+            &self.worker,
+            (self.now)(),
+            CLAIM_TIMEOUT_SECS,
+        )
+        .await?;
+        crate::questions::run_question_answers(
+            &self.client,
+            &self.t3,
+            &self.pusher,
+            &self.worker,
+            (self.now)(),
+            CLAIM_TIMEOUT_SECS,
+        )
+        .await?;
         Ok(())
     }
 
@@ -736,12 +834,17 @@ impl LeaderWork {
         );
     }
 
+    /// Every [`TICK`] the whole tick; at once, the owner's requests alone,
+    /// when one arrives ([`Wake`]): a new agent is claimed, picked and
+    /// handed to its host within moments of reaching this replica.
     pub(crate) async fn lead_requests(&self) {
-        let mut ticker = tokio::time::interval(TICK);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut wake = Wake::new(&self.client, &REQUEST_TABLES, TICK).await;
         loop {
-            ticker.tick().await;
-            if let Err(err) = self.tick_requests().await {
+            let result = match wake.wait().await {
+                Woke::Tick => self.tick_requests().await,
+                Woke::Change => self.owner_requests().await,
+            };
+            if let Err(err) = result {
                 eprintln!("prism-worker: leader work failed; retrying: {err}");
             }
         }
