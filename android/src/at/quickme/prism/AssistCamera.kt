@@ -380,7 +380,15 @@ internal fun InlineCamera(onPhoto: (Uri) -> Unit, onClose: () -> Unit, modifier:
     }
 
     CameraSheet(
-        viewfinder = { m -> request?.let { CameraXViewfinder(surfaceRequest = it, modifier = m, contentScale = ContentScale.Crop) } },
+        viewfinder = { m -> request?.let {
+                // Embedded (a texture), so the card's rounded corners clip it: a SurfaceView ignores the clip.
+                CameraXViewfinder(
+                    surfaceRequest = it,
+                    modifier = m,
+                    implementationMode = androidx.camera.viewfinder.core.ImplementationMode.EMBEDDED,
+                    contentScale = ContentScale.Crop,
+                )
+            } },
         busy = busy,
         error = error,
         onShutter = shutter,
