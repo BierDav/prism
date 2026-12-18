@@ -116,9 +116,9 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
         sendToAgent(id, text, requestId, emptyList())
 
     /**
-     * A follow-up with [attachments]: at most 4 images the workers already
+     * A follow-up with [attachments]: at most 10 files the workers already
      * staged on the thread's T3 (`POST /v1/agents/{id}/attachments`), which
-     * the thread gets with the text as T3 attachments.
+     * the thread gets with the text as T3 attachments of their [AgentAttachment.type].
      */
     @Throws(Exception::class)
     suspend fun sendToAgent(id: String, text: String, requestId: String, attachments: List<AgentAttachment>): Agent {
@@ -131,6 +131,7 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
                     put("name", a.name)
                     put("mimeType", a.mimeType)
                     put("sizeBytes", a.sizeBytes)
+                    if (a.type.isNotEmpty()) put("type", a.type)
                 }
             }))
         }
@@ -508,9 +509,21 @@ private class AgentList(val agents: List<Agent> = emptyList())
 @Serializable
 private class AgentAnswer(val agent: Agent)
 
-/** An image staged on an agent's T3 for a follow-up ([PrismClient.sendToAgent]): T3's attachment ID. */
+/**
+ * A file staged on an agent's T3 for a follow-up ([PrismClient.sendToAgent]):
+ * T3's attachment ID, as the workers' upload answered it. [type] is T3's
+ * attachment type: `image` (a JPEG, PNG, WebP or GIF of at most 10 MB, shown
+ * in the thread) or `file` (the original bytes of anything else, at most
+ * 50 MB); empty from an older worker, whose uploads were all images.
+ */
 @Serializable
-data class AgentAttachment(val id: String, val name: String, val mimeType: String, val sizeBytes: Long)
+data class AgentAttachment(
+    val id: String,
+    val name: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val type: String = "",
+)
 
 @Serializable
 private class QuestionList(val questions: List<Question> = emptyList())

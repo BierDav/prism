@@ -1,15 +1,19 @@
-//! `POST /v1/agents/{id}/attachments`: an image the phone (or the agent's own
-//! machine) sends with a follow-up to an agent (the screen as the owner sent
-//! it, a picture they attached). The body is the image itself (`Content-Type`
-//! one of [`TYPES`] verified against magic bytes, at most [`MAX_BYTES`],
-//! `?name=` its file name); the worker uploads it to the T3 the agent's thread
-//! runs on (`t3_attachment_prepare_upload`, then the bytes to its signed upload
-//! path) using the same `thread_route` as `send_one_message` (picking
+//! `POST /v1/agents/{id}/attachments`: a file the phone (or the agent's own
+//! machine) sends with a follow-up to an agent, as the owner attached it (the
+//! screen as they sent it, a photo at full resolution, a PDF, any file). The
+//! body is the file itself (`Content-Type` its MIME type, at most
+//! [`MAX_BYTES`], `?name=` its file name). A JPEG, PNG, WebP or GIF of at most
+//! 10 MB goes to T3 as an `image` (shown in the thread), anything else as a
+//! `file` with its original bytes ([`rocky_prism::attachment_type`]); a file
+//! that says it is an image must have that image's magic bytes. The worker
+//! uploads it to the T3 the agent's thread runs on
+//! (`t3_attachment_prepare_upload`, then the bytes to its signed upload path)
+//! using the same `thread_route` as `send_one_message` (picking
 //! `local_machine` on `prism host`), and answers
-//! `201 {"attachment": {id, name, mimeType, sizeBytes}}` where `id` is a
-//! worker-signed reference binding the T3 attachment ID to `agent_id`.
+//! `201 {"attachment": {id, name, mimeType, sizeBytes, type}}` where `id` is
+//! a worker-signed reference binding the T3 attachment ID to `agent_id`.
 //!
-//! The image never goes into Rocky: the follow-up (`agent_messages`, through
+//! The file never goes into Rocky: the follow-up (`agent_messages`, through
 //! the replica) carries only that signed reference
 //! (`rocky_prism::MessageAttachment` in `settings`), and `send_one_message`
 //! (`agents.rs`) verifies the HMAC against `agent_id` before unwrapping and
@@ -43,11 +47,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The images T3 takes as attachments.
-pub(crate) const TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/webp", "image/gif"];
-/// The largest image accepted.
-pub(crate) const MAX_BYTES: usize = 1024 * 1024;
-/// Default per-caller upload limit: 20 staged pictures per 60 seconds.
+/// The largest file accepted: T3's limit for a `file` attachment (50 MB).
+pub(crate) const MAX_BYTES: usize = rocky_prism::MAX_FILE_ATTACHMENT_BYTES as usize;
+/// Default per-caller upload limit: 20 staged files per 60 seconds.
 const DEFAULT_RATE_LIMIT_MAX: usize = 20;
 const DEFAULT_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_TRACKED_CALLERS: usize = 1024;
@@ -136,17 +138,39 @@ impl Caller {
     }
 }
 
-/// Checks image magic bytes against the declared `Content-Type`.
-pub(crate) fn matches_magic(mime: &str, bytes: &[u8]) -> bool {
-    match mime {
+/// Checks an image's magic bytes against its declared `Content-Type`: the
+/// images T3 shows, and the phone's camera formats (HEIC/HEIF, AVIF). Any
+/// other type has no check here (`None`); T3 takes it as a plain file.
+pub(crate) fn matches_magic(mime: &str, bytes: &[u8]) -> Option<bool> {
+    let ftyp = |brands: &[&[u8; 4]]| {
+        bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && brands.iter().any(|b| &bytes[8..12] == *b)
+    };
+    Some(match mime {
         "image/jpeg" => bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF],
         "image/png" => {
             bytes.len() >= 8 && bytes[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
         }
         "image/gif" => bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a"),
         "image/webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
-        _ => false,
-    }
+        "image/heic" | "image/heif" | "image/heic-sequence" | "image/heif-sequence" => ftyp(&[
+            b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1",
+        ]),
+        "image/avif" => ftyp(&[b"avif", b"avis", b"mif1", b"msf1"]),
+        _ => return None,
+    })
+}
+
+/// A `Content-Type`'s media type, lowercased and without parameters, when
+/// it is a well-formed `type/subtype` of at most 127 characters.
+fn media_type(header: &str) -> Option<String> {
+    let mime = header.split(';').next()?.trim().to_ascii_lowercase();
+    let (kind, sub) = mime.split_once('/')?;
+    let token = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "!#$&-^_.+".contains(c))
+    };
+    (mime.len() <= 127 && token(kind) && token(sub)).then_some(mime)
 }
 
 async fn hub_for_state(state: &AppState) -> T3Hub {
@@ -195,7 +219,7 @@ pub(crate) async fn upload(
         (None, None) => {
             return error(
                 StatusCode::UNAUTHORIZED,
-                "Uploading a picture needs a device upload token or the agent machine's token.",
+                "Uploading an attachment needs a device upload token or the agent machine's token.",
                 "unauthorized",
             );
         }
@@ -203,7 +227,7 @@ pub(crate) async fn upload(
     if let Err(retry_after) = state.attachment_limiter.check(&caller.rate_limit_key()) {
         let mut resp = error(
             StatusCode::TOO_MANY_REQUESTS,
-            "Too many picture uploads; try again in a moment.",
+            "Too many attachment uploads; try again in a moment.",
             "rate_limited",
         );
         if let Ok(val) = HeaderValue::from_str(&retry_after.as_secs().max(1).to_string()) {
@@ -213,26 +237,20 @@ pub(crate) async fn upload(
     }
 
     let invalid = |message: &str| error(StatusCode::BAD_REQUEST, message, "invalid");
-    let mime = headers
+    let Some(mime) = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .map(|v| {
-            v.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase()
-        })
-        .unwrap_or_default();
-    if !TYPES.contains(&mime.as_str()) {
-        return invalid("Only JPEG, PNG, WebP or GIF pictures can be sent to an agent.");
-    }
+        .and_then(media_type)
+    else {
+        return invalid("An attachment needs its MIME type as Content-Type.");
+    };
     if body.is_empty() || body.len() > MAX_BYTES {
-        return invalid("A picture is empty or larger than 1 MB.");
+        return invalid("An attachment is empty or larger than 50 MB.");
     }
-    if !matches_magic(&mime, &body) {
-        return invalid("The picture bytes do not match its Content-Type.");
+    if matches_magic(&mime, &body) == Some(false) {
+        return invalid("The attachment's bytes do not match its Content-Type.");
     }
+    let kind = rocky_prism::attachment_type(&mime, body.len() as u64);
     let name: String = q
         .name
         .chars()
@@ -240,12 +258,14 @@ pub(crate) async fn upload(
         .take(100)
         .collect();
     if matches!(q.name.trim(), "." | "..") || matches!(name.trim(), "." | "..") {
-        return invalid("A picture has an invalid file name.");
+        return invalid("An attachment has an invalid file name.");
     }
-    let name = if name.trim().is_empty() {
+    let name = if !name.trim().is_empty() {
+        name
+    } else if kind == rocky_prism::ATTACHMENT_IMAGE {
         "image".to_string()
     } else {
-        name
+        "file".to_string()
     };
     let Some(event_key) = state.event_key.as_deref().filter(|k| k.len() >= 32) else {
         return error(
@@ -280,7 +300,7 @@ pub(crate) async fn upload(
         if !same_machine {
             return error(
                 StatusCode::FORBIDDEN,
-                "A machine token may only stage pictures for agents on its own machine.",
+                "A machine token may only stage attachments for agents on its own machine.",
                 "forbidden",
             );
         }
@@ -290,12 +310,12 @@ pub(crate) async fn upload(
     if !via.is_empty() {
         return error(
             StatusCode::CONFLICT,
-            "This agent's thread runs behind another T3's link; pictures can't be attached to it.",
+            "This agent's thread runs behind another T3's link; attachments can't be sent to it.",
             "linked",
         );
     }
     let size = body.len();
-    match stage(&hub, source, &name, &mime, body.to_vec()).await {
+    match stage(&hub, source, kind, &name, &mime, body).await {
         Ok(attachment_id) => {
             let Some(signed_ref) = sign_attachment_ref(event_key, &id, &attachment_id) else {
                 return error(
@@ -311,28 +331,31 @@ pub(crate) async fn upload(
                     "name": name,
                     "mimeType": mime,
                     "sizeBytes": size,
+                    "type": kind,
                 }})),
             )
                 .into_response()
         }
         Err(err) => {
-            eprintln!("prism-worker: staging a picture for agent {id} on T3 failed: {err}");
+            eprintln!("prism-worker: staging an attachment for agent {id} on T3 failed: {err}");
             error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "T3 could not take the picture. Try again later.",
+                "T3 could not take the attachment. Try again later.",
                 "unavailable",
             )
         }
     }
 }
 
-/// Uploads `bytes` to `machine`'s T3; returns T3's attachment ID.
+/// Uploads `bytes` to `machine`'s T3 as attachment type `kind`; returns
+/// T3's attachment ID.
 pub(crate) async fn stage(
     hub: &T3Hub,
     machine: &str,
+    kind: &str,
     name: &str,
     mime: &str,
-    bytes: Vec<u8>,
+    bytes: Bytes,
 ) -> Result<String, T3Error> {
     let prepared = hub
         .call(
@@ -340,7 +363,7 @@ pub(crate) async fn stage(
             "",
             "t3_attachment_prepare_upload",
             json!({"upload": {
-                "type": "image",
+                "type": kind,
                 "name": name,
                 "mimeType": mime,
                 "sizeBytes": bytes.len(),
@@ -493,6 +516,7 @@ mod tests {
         assert_eq!(body["attachment"]["name"], "Screenshot 1.jpg");
         assert_eq!(body["attachment"]["mimeType"], "image/jpeg");
         assert_eq!(body["attachment"]["sizeBytes"], JPEG.len());
+        assert_eq!(body["attachment"]["type"], "image");
         assert_eq!(replay, (status, body));
         let uploads = t3.uploads.lock().unwrap().clone();
         assert_eq!(
@@ -525,9 +549,17 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
 
-        // Wrong Content-Type, magic-byte mismatch, empty, too large, and `.`/`..` names: 400.
+        // No or a malformed Content-Type, magic-byte mismatch, empty, too
+        // large, and `.`/`..` names: 400.
+        for bad in ["", "pdf", "image/", "/pdf", "text plain/x"] {
+            assert_eq!(
+                post(&app, path, Some(&phone), bad, JPEG, None).await.0,
+                StatusCode::BAD_REQUEST,
+                "{bad:?}"
+            );
+        }
         assert_eq!(
-            post(&app, path, Some(&phone), "application/pdf", JPEG, None)
+            post(&app, path, Some(&phone), "image/heic", JPEG, None)
                 .await
                 .0,
             StatusCode::BAD_REQUEST
@@ -735,5 +767,111 @@ mod tests {
             .as_deref(),
             Some("pending-1")
         );
+    }
+
+    /// What the owner attached goes as they attached it: a PDF or any file
+    /// as a T3 `file`, a photo over T3's 10 MB image limit as a `file` with
+    /// its original bytes, a HEIC photo as a `file` once its magic matches.
+    #[tokio::test]
+    async fn the_phone_stages_original_files_as_t3_files() {
+        let t3 = FakeT3::default();
+        let (app, _client, _dir) = worker_with(
+            &t3,
+            AttachmentRateLimiter::with_limits(50, Duration::from_secs(60)),
+        )
+        .await;
+        let phone = format!(
+            "Bearer {}",
+            device_upload_token(KEY, "david-pixel").unwrap()
+        );
+        let pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let (status, body) = post(
+            &app,
+            "/v1/agents/t-direct/attachments?name=invoice.pdf",
+            Some(&phone),
+            "application/pdf",
+            &pdf,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["attachment"]["type"], "file");
+        assert_eq!(body["attachment"]["mimeType"], "application/pdf");
+        assert_eq!(body["attachment"]["name"], "invoice.pdf");
+
+        // A full-resolution photo past T3's image limit, byte for byte.
+        let mut photo = JPEG.to_vec();
+        photo.resize(rocky_prism::MAX_IMAGE_ATTACHMENT_BYTES as usize + 1, 7);
+        let (status, body) = post(
+            &app,
+            "/v1/agents/t-direct/attachments?name=PXL_1.jpg",
+            Some(&phone),
+            "image/jpeg",
+            &photo,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["attachment"]["type"], "file");
+        assert_eq!(body["attachment"]["sizeBytes"], photo.len());
+
+        let heic = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic".to_vec();
+        let (status, body) = post(
+            &app,
+            "/v1/agents/t-direct/attachments?name=IMG_1.HEIC",
+            Some(&phone),
+            "image/heic",
+            &heic,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["attachment"]["type"], "file");
+
+        // An unnamed file is "file"; past 50 MB it is refused.
+        let (status, body) = post(
+            &app,
+            "/v1/agents/t-direct/attachments",
+            Some(&phone),
+            "application/octet-stream",
+            b"\x01\x02",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["attachment"]["name"], "file");
+        let mut huge = pdf.clone();
+        huge.resize(MAX_BYTES + 1, 0);
+        assert_eq!(
+            post(
+                &app,
+                "/v1/agents/t-direct/attachments?name=big.pdf",
+                Some(&phone),
+                "application/pdf",
+                &huge,
+                None
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let prepared = t3.prepared.lock().unwrap().clone();
+        let kinds: Vec<(&str, &str)> = prepared
+            .iter()
+            .map(|u| (u["type"].as_str().unwrap(), u["mimeType"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("file", "application/pdf"),
+                ("file", "image/jpeg"),
+                ("file", "image/heic"),
+                ("file", "application/octet-stream"),
+            ]
+        );
+        let uploads = t3.uploads.lock().unwrap().clone();
+        assert_eq!(uploads[0].2, pdf);
+        assert_eq!(uploads[1].2, photo, "the original bytes, unscaled");
     }
 }

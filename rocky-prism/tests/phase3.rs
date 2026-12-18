@@ -689,6 +689,7 @@ async fn forgotten_message_attachments_are_pruned() {
         name: "screen.jpg".into(),
         mime_type: "image/jpeg".into(),
         size_bytes: 123,
+        kind: String::new(),
     };
     let now = 1_800_000_000;
     // Unrelated setting must stay untouched.
@@ -817,5 +818,40 @@ async fn forgotten_message_attachments_are_pruned() {
             .agent_message_attachments_expired("stale")
             .await
             .unwrap()
+    );
+}
+
+/// A follow-up's attachment reference carries T3's attachment type; one
+/// written before files could be sent names none and was an image.
+#[test]
+fn message_attachments_carry_their_t3_type() {
+    let old: rocky_prism::MessageAttachment = serde_json::from_str(
+        r#"{"id":"a","name":"screen.jpg","mimeType":"image/jpeg","sizeBytes":10}"#,
+    )
+    .unwrap();
+    assert_eq!(old.t3_type(), rocky_prism::ATTACHMENT_IMAGE);
+    let pdf = rocky_prism::MessageAttachment {
+        id: "b".into(),
+        name: "invoice.pdf".into(),
+        mime_type: "application/pdf".into(),
+        size_bytes: 20_000_000,
+        kind: rocky_prism::ATTACHMENT_FILE.into(),
+    };
+    let json = serde_json::to_value(&pdf).unwrap();
+    assert_eq!(json["type"], "file");
+    let back: rocky_prism::MessageAttachment = serde_json::from_value(json).unwrap();
+    assert_eq!(back, pdf);
+    assert_eq!(back.t3_type(), rocky_prism::ATTACHMENT_FILE);
+    assert_eq!(
+        rocky_prism::attachment_type("image/png", 10 * 1024 * 1024),
+        rocky_prism::ATTACHMENT_IMAGE
+    );
+    assert_eq!(
+        rocky_prism::attachment_type("image/png", 10 * 1024 * 1024 + 1),
+        rocky_prism::ATTACHMENT_FILE
+    );
+    assert_eq!(
+        rocky_prism::attachment_type("image/heic", 1),
+        rocky_prism::ATTACHMENT_FILE
     );
 }

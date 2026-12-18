@@ -94,9 +94,9 @@ internal class AssistantLevelCoordinator(
         koogConfigured = configured,
     )
 
-    /** Remembers pictures attached to an in-turn escalation (`escalate_to_t3`). */
+    /** Remembers the files (the screen, what the owner attached) of an in-turn escalation (`escalate_to_t3`). */
     fun rememberEscalationPictures(requestId: String, files: List<AssistAttachment>) {
-        if (files.any { it.isImage }) pendingHandoffPictures[requestId] = files
+        if (files.isNotEmpty()) pendingHandoffPictures[requestId] = files
     }
 
     /** Clears in-memory pending handoff pictures when leaving a conversation. */
@@ -175,7 +175,7 @@ internal class AssistantLevelCoordinator(
                     if (conversationId() != mine) return
                     transcript().t3Handoff()?.takeIf { (_, card) -> card.agentId.isBlank() }?.let { (id, card) ->
                         val files = pendingHandoffPictures[card.requestId] ?: handoffFiles(t)
-                        if (files.any { it.isImage }) {
+                        if (files.isNotEmpty()) {
                             pendingHandoffPictures[card.requestId] = files
                             if (!card.pendingPictures) markPendingPictures(mine, id, true)
                         }
@@ -197,7 +197,7 @@ internal class AssistantLevelCoordinator(
                     val prompt = formatForThread(text, screen, files) +
                         previous.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "\n\n[Earlier conversation]\n").orEmpty()
                     applyEvent(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }))
-                    val hasPictures = files.any { it.isImage }
+                    val hasPictures = files.isNotEmpty()
                     val card = newHandoff(prompt, t.message.requestId, text, hasPictures)
                     if (hasPictures) pendingHandoffPictures[card.requestId] = files
                     setTranscript(transcript().beginTransfer(card))
@@ -235,7 +235,7 @@ internal class AssistantLevelCoordinator(
         card: HandoffCard,
     ): Boolean {
         val pending = pendingHandoffPictures.remove(card.requestId)
-        if (pending != null && pending.any { it.isImage }) {
+        if (!pending.isNullOrEmpty()) {
             if (sendPictures(agentId, pending, card.requestId)) {
                 markPendingPictures(mine, entryId, false)
                 return false
