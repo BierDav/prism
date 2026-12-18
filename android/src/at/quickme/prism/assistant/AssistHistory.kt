@@ -790,9 +790,11 @@ internal fun HistoryChat(
     // words, a form on a card), not the field at the bottom: that field
     // steps aside (it covered the one being typed in), and the list ends
     // at the keyboard, so the focused field scrolls into view above it.
-    var composerFocused by remember { mutableStateOf(false) }
+    // A field in the list has focus (not the bottom field): only then, not
+    // while the keyboard lingers after the bottom field let go of it.
+    var chatFocused by remember { mutableStateOf(false) }
     val imeBottom = WindowInsets.ime.getBottom(density)
-    val inChatField = imeBottom > 0 && !composerFocused && !arriving && !collapsing
+    val inChatField = imeBottom > 0 && chatFocused && !arriving && !collapsing
     val aside by androidx.compose.animation.core.animateFloatAsState(if (inChatField) 1f else 0f, tween(200), label = "fieldAside")
     // The overlay's card lies over the chat at its bottom (as in the overlay),
     // and the list keeps clear of it.
@@ -947,6 +949,8 @@ internal fun HistoryChat(
                         Modifier.fillMaxSize().then(pullDown).padding(padding).padding(bottom = cardSpace),
                     )
                     else -> androidx.compose.runtime.key(chatKey) {
+                        // Gone with a field focused, the list says nothing more.
+                        DisposableEffect(Unit) { onDispose { chatFocused = false } }
                         LazyColumn(
                             state = list,
                             contentPadding = PaddingValues(
@@ -955,6 +959,7 @@ internal fun HistoryChat(
                             ),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.fillMaxSize()
+                                .onFocusChanged { chatFocused = it.hasFocus }
                                 .padding(bottom = if (inChatField) with(density) { imeBottom.toDp() } else 0.dp)
                                 .nestedScroll(overscrollPull).fadeUnderBar(list, padding.calculateTopPadding()),
                         ) {
@@ -977,7 +982,6 @@ internal fun HistoryChat(
                     .padding(bottom = with(density) { (fieldInsets.getBottom(density) - (if (collapsing) aboveBottom else 0)).coerceAtLeast(0).toDp() })
                     .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp)
                     .onSizeChanged { cardHeight = it.height }
-                    .onFocusChanged { composerFocused = it.hasFocus }
                     // Aside (down off the screen, where no tap reaches it) while a field in the chat is typed in.
                     .graphicsLayer {
                         alpha = 1f - aside
