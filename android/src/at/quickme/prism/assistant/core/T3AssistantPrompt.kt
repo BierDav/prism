@@ -10,6 +10,8 @@ data class AttachmentSummary(
     val mimeType: String,
     val bytes: ByteArray,
     val screenshot: Boolean = false,
+    /** The file's size as the thread gets it: [bytes]'s, unless only the original is at hand. */
+    val size: Long = bytes.size.toLong(),
 ) {
     val isText: Boolean
         get() = mimeType.startsWith("text/") ||
@@ -58,7 +60,7 @@ object T3AssistantPrompt {
                     append(" (")
                     append(att.mimeType.ifBlank { "application/octet-stream" })
                     append(", ")
-                    append(att.bytes.size)
+                    append(att.size)
                     append(" bytes")
                     if (att.screenshot) append(", screenshot")
                     append(")")
