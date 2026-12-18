@@ -50,12 +50,14 @@ import androidx.activity.compose.BackHandler
 import androidx.camera.camera2.Camera2Config
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.compose.CameraXViewfinder
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceRequest
+import androidx.camera.core.ZoomState
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -66,8 +68,13 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -98,17 +105,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.Observer
 import at.quickme.prism.ui.GeminiIcons
 import java.io.File
 import java.text.SimpleDateFormat
@@ -116,6 +126,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.guava.await
@@ -170,6 +181,8 @@ internal fun CameraSheet(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
     aspect: Float = 4f / 3f,
+    zoom: ZoomState? = null,
+    onZoom: (Float) -> Unit = {},
 ) {
     val configuration = LocalConfiguration.current
     val maxHeight = (configuration.screenHeightDp * MAX_HEIGHT_SHARE).dp
@@ -192,7 +205,7 @@ internal fun CameraSheet(
                 .clip(RoundedCornerShape(CameraPreviewRadius))
                 .background(Color.Black),
         ) {
-            viewfinder(Modifier.fillMaxSize())
+            viewfinder(Modifier.fillMaxSize().then(if (zoom != null && !busy) Modifier.cameraPinch(zoom, onZoom) else Modifier))
             CameraControl(Icons.AutoMirrored.Rounded.ArrowBack, "Back to Add Menu", onClose, Modifier.align(Alignment.TopStart).padding(12.dp))
             if (onFlip != null) {
                 CameraControl(GeminiIcons.FlipCamera, "Flip camera", onFlip, Modifier.align(Alignment.TopEnd).padding(12.dp), iconSize = 40.dp)
@@ -211,6 +224,55 @@ internal fun CameraSheet(
                 )
             }
             Shutter(busy, onShutter, Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp))
+            if (zoom != null && zoom.minZoomRatio < zoom.maxZoomRatio) {
+                CameraZoomStops(zoom, !busy, onZoom, Modifier.align(Alignment.BottomCenter).padding(bottom = 96.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun CameraZoomStops(zoom: ZoomState, enabled: Boolean, onZoom: (Float) -> Unit, modifier: Modifier) {
+    val stops = listOf(zoom.minZoomRatio, 1f, 2f, 5f)
+        .filter { it in zoom.minZoomRatio..zoom.maxZoomRatio && (it >= 1f || it < 0.99f) }
+        .distinct().sorted()
+    if (stops.size < 2) return
+    Row(modifier.background(ControlScrim, CircleShape), horizontalArrangement = Arrangement.Center) {
+        for (stop in stops) {
+            val selected = abs(zoom.zoomRatio - stop) < 0.025f
+            val label = java.text.NumberFormat.getNumberInstance().apply { maximumFractionDigits = 2 }.format(stop) + "×"
+            Box(
+                Modifier.size(44.dp).clip(CircleShape)
+                    .background(if (selected) Color.White else Color.Transparent)
+                    .clickable(enabled = enabled, role = Role.Button, onClickLabel = if (stop < 1f) "Ultrawide" else label) { onZoom(stop) }
+                    .semantics { this.selected = selected },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(label, color = if (selected) Color.Black else Color.White, style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Modifier.cameraPinch(zoom: ZoomState, onZoom: (Float) -> Unit): Modifier {
+    val currentZoom by rememberUpdatedState(zoom)
+    val setZoom by rememberUpdatedState(onZoom)
+    return pointerInput(zoom.minZoomRatio, zoom.maxZoomRatio) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false)
+            var target: Float? = null
+            do {
+                val event = awaitPointerEvent()
+                if (event.changes.count { it.pressed && it.previousPressed } >= 2 && event.changes.none { it.isConsumed }) {
+                    val state = currentZoom
+                    val old = target ?: state.zoomRatio
+                    val next = (old * event.calculateZoom()).coerceIn(state.minZoomRatio, state.maxZoomRatio)
+                    target = next
+                    if (next != old) setZoom(next)
+                    event.changes.forEach { it.consume() }
+                }
+            } while (event.changes.any { it.pressed })
         }
     }
 }
@@ -289,6 +351,15 @@ internal fun InlineCamera(onPhoto: (CameraPhoto) -> Unit, onClose: () -> Unit, m
     // Built for each camera bound: what it supports (Ultra HDR, its sizes) depends on it.
     var capture by remember { mutableStateOf<ImageCapture?>(null) }
     var preview by remember { mutableStateOf<Preview?>(null) }
+    var camera by remember { mutableStateOf<Camera?>(null) }
+    var zoom by remember { mutableStateOf<ZoomState?>(null) }
+    DisposableEffect(camera, owner) {
+        val state = camera?.cameraInfo?.zoomState
+        val observer = Observer<ZoomState> { zoom = it }
+        zoom = state?.value
+        state?.observe(owner, observer)
+        onDispose { state?.removeObserver(observer) }
+    }
     // The photo is written off the main thread.
     val saver = remember { Executors.newSingleThreadExecutor() }
     var active by remember { mutableStateOf<CompletableDeferred<Unit>?>(null) }
@@ -318,6 +389,9 @@ internal fun InlineCamera(onPhoto: (CameraPhoto) -> Unit, onClose: () -> Unit, m
         val base = if (front && selfie || !back) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
         val bound = OverlayCamera.best(ext, base)
         error = try {
+            camera = null
+            zoom = null
+            capture = null
             p.unbindAll()
             val info = p.getCameraInfo(base)
             val sensor = OverlayCamera.sensorAspect(info)
@@ -349,18 +423,18 @@ internal fun InlineCamera(onPhoto: (CameraPhoto) -> Unit, onClose: () -> Unit, m
                 .build()
                 .apply { setSurfaceProvider { request = it } }
             // An extension the camera offers but doesn't bind: the plain camera, not none.
-            val extended = bound.mode != null && ext != null && try {
+            val extensionCamera = if (bound.mode != null && ext != null) try {
                 p.bindToLifecycle(owner, base, ExtensionSessionConfig(bound.mode, ext, listOf(view, shot)))
-                true
             } catch (e: Exception) {
                 Log.w(TAG, "binding ${bound.name} failed (${e.javaClass.simpleName}); the plain camera instead")
                 p.unbindAll()
-                false
-            }
-            if (!extended) {
+                null
+            } else null
+            camera = extensionCamera ?: run {
                 if (postview) shot = shotFor(false)
                 p.bindToLifecycle(owner, base, view, shot)
             }
+            val extended = extensionCamera != null
             capture = shot
             preview = view
             Log.i(TAG, "camera bound: ${if (front) "front" else "back"}, ${if (extended || bound.mode == null) bound.name else "plain"}${if (ultraHdr) ", Ultra HDR" else ""}${if (extended && postview) ", postview" else ""}, sensor ${"%.3f".format(sensor)}")
@@ -488,6 +562,13 @@ internal fun InlineCamera(onPhoto: (CameraPhoto) -> Unit, onClose: () -> Unit, m
         onClose = close,
         modifier = modifier,
         aspect = aspect,
+        zoom = zoom,
+        onZoom = { ratio ->
+            val activeCamera = camera
+            if (!busy && alive.get() && activeCamera != null) {
+                activeCamera.cameraControl.setZoomRatio(ratio)
+            }
+        },
     )
 }
 
