@@ -889,11 +889,11 @@ fn register_t3_mcp_pairs_the_workers_only_when_they_want_it() {
     let t3 = FakeT3::default();
     let register = || devices::register_workers(&prism, &t3, &format!("{url}/"), NOW);
 
-    *state.lock().unwrap() = json!({"machine": "david-server", "wanted": false,
-        "reason": "david-server is the cluster machine; Prism uses its configured T3 credential."});
+    *state.lock().unwrap() = json!({"machine": "david-mm-linz", "wanted": false,
+        "reason": "Prism reaches david-mm-linz through david-mb's T3, which links it."});
     assert_eq!(
         register(),
-        Ok("the workers take no session from david-server: david-server is the cluster machine; Prism uses its configured T3 credential.".into())
+        Ok("the workers take no session from david-mm-linz: Prism reaches david-mm-linz through david-mb's T3, which links it.".into())
     );
     for current in [NOW + 20 * DAY, 0] {
         *state.lock().unwrap() = json!({"machine": "david-mb", "wanted": true,
