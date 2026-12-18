@@ -2651,7 +2651,10 @@ mod tests {
         let hub = T3Hub::new(Arc::clone(&cfg), secrets);
         let now = 1_800_000_000_i64;
         // Two pages, called with inline HTML: one of 30 KB, one over the limit.
-        let page = format!("<!doctype html><h1>Chart</h1><p>{}</p>", "\"x\" ".repeat(7_500));
+        let page = format!(
+            "<!doctype html><h1>Chart</h1><p>{}</p>",
+            "\"x\" ".repeat(7_500)
+        );
         // As T3 writes a tool step (JSON.stringify, `toolName` first).
         let call = |html: &str, title: &str, id: &str| {
             let input = json!({"html": html, "title": title, "height": 420});
@@ -2699,12 +2702,22 @@ mod tests {
         let state = AgentWatchState::default();
         state.scan(&client, &hub, &[], now, |_| true).await.unwrap();
 
-        let row = client.get_agent_activity("t-html").await.unwrap().expect("activity");
+        let row = client
+            .get_agent_activity("t-html")
+            .await
+            .unwrap()
+            .expect("activity");
         let items: Vec<ActivityItem> = serde_json::from_str(&row.items_json).unwrap();
         let shown = items[0].embed.as_ref().expect("the page");
-        assert_eq!((shown.title.as_str(), shown.height, shown.state.as_str()), ("Sales chart", 420, OK));
+        assert_eq!(
+            (shown.title.as_str(), shown.height, shown.state.as_str()),
+            ("Sales chart", 420, OK)
+        );
         assert_eq!(shown.html, page);
-        assert!(items[0].text.chars().count() <= ACTIVITY_STEP_TEXT + 1, "the step's text stays short");
+        assert!(
+            items[0].text.chars().count() <= ACTIVITY_STEP_TEXT + 1,
+            "the step's text stays short"
+        );
         let huge = items[1].embed.as_ref().expect("the big page");
         assert_eq!((huge.state.as_str(), huge.html.as_str()), (TOO_LARGE, ""));
         assert!(items[2].embed.is_none(), "an answer has no page");
@@ -2714,7 +2727,10 @@ mod tests {
         // Read once: the next check takes them from memory.
         let reads = t3.item_reads.load(Ordering::SeqCst);
         assert!(reads >= 3, "the 30 KB page took pages of reads: {reads}");
-        state.scan(&client, &hub, &[], now + ACTIVE_POLL_SECS, |_| true).await.unwrap();
+        state
+            .scan(&client, &hub, &[], now + ACTIVE_POLL_SECS, |_| true)
+            .await
+            .unwrap();
         assert_eq!(t3.item_reads.load(Ordering::SeqCst), reads);
     }
 
