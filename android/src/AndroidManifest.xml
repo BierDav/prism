@@ -114,6 +114,9 @@
         <!-- On the watch: Wear OS's library, there only, and Prism needs no
              Wear OS app on the phone to run (watch/Watch.kt). -->
         <uses-library android:name="com.google.android.wearable" android:required="false" />
+        <!-- The phone's camera extensions (Auto, HDR) for the overlay's camera:
+             camera-extensions' own manifest entry, which this build doesn't merge. -->
+        <uses-library android:name="androidx.camera.extensions.impl" android:required="false" />
         <meta-data android:name="com.google.android.wearable.standalone" android:value="true" />
         <!-- Managed configuration, if an MDM sets it (Settings.kt). -->
         <meta-data android:name="android.content.APP_RESTRICTIONS" android:resource="@xml/app_restrictions" />

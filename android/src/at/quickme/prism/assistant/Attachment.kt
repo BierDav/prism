@@ -15,8 +15,20 @@ class AssistAttachment(
     val mimeType: String,
     val name: String,
     val screenshot: Boolean = false,
+    /** The untouched original (full-resolution photo, the file as picked), kept by AttachmentStore; null when there is none (a screenshot, older data). */
+    val original: java.io.File? = null,
+    /** [original]'s own MIME type and name (a HEIC photo stays image/heic). */
+    val originalMimeType: String = mimeType,
+    val originalName: String = name,
 ) {
     val isImage: Boolean get() = mimeType.startsWith("image/")
+
+    /** The kept original's ID in AttachmentStore (its folder), or null. */
+    val storeId: String? get() = original?.parentFile?.name
+
+    /** What a sent message keeps of it (Entry.User.files): its kept original's ID, name and type. */
+    fun sentFile(): at.quickme.prism.assistant.core.SentFile? =
+        storeId?.let { at.quickme.prism.assistant.core.SentFile(it, originalName, originalMimeType) }
 }
 
 /** Captures the phone's screen as it is under the overlay; null when it can't. */

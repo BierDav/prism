@@ -145,6 +145,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -246,6 +247,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
@@ -301,6 +303,12 @@ class AssistActivity : ComponentActivity() {
         setContent {
             PrismTheme {
                 GeminiColors {
+                // An attachment's peek, over the overlay and its full-screen chat (assistant/AttachmentPeek.kt).
+                at.quickme.prism.assistant.PeekHost(onOpen = { intent ->
+                    lifecycleScope.launch {
+                        if (unlock()) runCatching { startActivity(intent) }
+                    }
+                }) {
                 Assist(
                     reducedMotion = !ValueAnimator.areAnimatorsEnabled(),
                     onClose = { close() },
@@ -314,6 +322,7 @@ class AssistActivity : ComponentActivity() {
                     relistens = relistens.receiveAsFlow(),
                 )
                 }
+                }
             }
         }
     }
@@ -321,6 +330,13 @@ class AssistActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         visible = true
+    }
+
+    /** The volume keys take the photo while the + menu's camera is open (AssistCamera.kt). */
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        val volume = event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN
+        if (volume && CameraKeys.volume(event.action == android.view.KeyEvent.ACTION_DOWN, event.repeatCount)) return true
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onResume() {
@@ -598,12 +614,12 @@ private fun Assist(
     }
 
     /** Reads what a picker gave, in order, and says what couldn't be attached. */
-    fun attachUris(uris: List<android.net.Uri>) {
+    fun attachUris(uris: List<android.net.Uri>, camera: Boolean = false) {
         if (uris.isEmpty()) return
         reading++
         scope.launch {
             try {
-                val read = uris.map { AttachmentReader.read(context, it) }
+                val read = uris.map { AttachmentReader.read(context, it, camera) }
                 attach(read.filterIsInstance<Read.Ok>().map { it.attached })
                 read.filterIsInstance<Read.Failed>().firstOrNull()?.let { sendError = it.message }
             } finally {
@@ -675,6 +691,12 @@ private fun Assist(
         }
     }
 
+    // The last attachments used, for the + menu's Recent row: read again as the menu opens.
+    val recentAttachments = at.quickme.prism.assistant.AttachmentStore.changes.collectAsState().value.orEmpty()
+    LaunchedEffect(menuOpen) {
+        if (menuOpen) withContext(Dispatchers.IO) { at.quickme.prism.assistant.AttachmentStore.recent(context) }
+    }
+
     val attachActions = AttachActions(
         camera = {
             if (attached.size >= AttachmentRules.MAX_ATTACHMENTS) {
@@ -724,12 +746,31 @@ private fun Assist(
                 }
             }
         },
+        recent = recentAttachments.filter { item -> attached.none { it.attachment.storeId == item.id } },
+        onRecent = { item ->
+            menuOpen = false
+            if (attached.size >= AttachmentRules.MAX_ATTACHMENTS) {
+                sendError = AttachmentRules.tooMany()
+            } else {
+                reading++
+                scope.launch {
+                    try {
+                        when (val read = AttachmentReader.reuse(context, item)) {
+                            is Read.Ok -> attach(listOf(read.attached))
+                            is Read.Failed -> sendError = read.message
+                        }
+                    } finally {
+                        reading--
+                    }
+                }
+            }
+        },
         cameraSheet = if (!cameraOpen) null else ({
             InlineCamera(
                 onPhoto = { uri ->
                     cameraOpen = false
                     menuOpen = false
-                    attachUris(listOf(uri))
+                    attachUris(listOf(uri), camera = true)
                 },
                 onClose = { cameraOpen = false },
             )
@@ -919,6 +960,12 @@ private fun Assist(
                     text = ""
                 }
                 attached.removeAll { it.attachment in files }
+                // Sent: first in the + menu's Recent row; into a thread, its chips kept for the thread's copy.
+                val kept = files.mapNotNull { it.sentFile() }
+                if (kept.isNotEmpty()) {
+                    target.agentId?.let { id -> at.quickme.prism.assistant.ThreadFiles.sent(context, id, request, kept) }
+                    launch(Dispatchers.IO) { at.quickme.prism.assistant.AttachmentStore.used(context, kept.map { it.id }) }
+                }
                 // Into the thread the chat was handed to: a sending bubble until the thread has it.
                 target.agentId?.let { id -> at.quickme.prism.assistant.ThreadSends.sent(id, request, followed?.takeIf { it.agentId == id }?.activity?.items.orEmpty()) }
                 val source = if (fromBuds) AssistantRouteSource.BUDS else AssistantRouteSource.OVERLAY
@@ -1234,7 +1281,16 @@ private fun Assist(
         val ownIme = fieldFocused || imeOurs[0]
         val imeNow = if (ownIme) imeAny else 0
         val imeFull = if (!ownIme) 0 else maxOf(WindowInsets.imeAnimationSource.getBottom(density), WindowInsets.imeAnimationTarget.getBottom(density))
-        val keyboardUp = if (reducedMotion || imeFull <= 0) (if (imeNow > 0) 1f else 0f) else (imeNow.toFloat() / imeFull).coerceIn(0f, 1f)
+        val keyboardIn = if (reducedMotion || imeFull <= 0) (if (imeNow > 0) 1f else 0f) else (imeNow.toFloat() / imeFull).coerceIn(0f, 1f)
+        // The + menu's camera takes the card's wide state too, as the
+        // keyboard does: its preview then fills as much of the screen's
+        // width as the card can (AssistCamera.kt).
+        val cameraWide by androidx.compose.animation.core.animateFloatAsState(
+            if (cameraOpen && menuOpen) 1f else 0f,
+            if (reducedMotion) snap() else tween(300, easing = Decelerate),
+            label = "cameraWide",
+        )
+        val keyboardUp = maxOf(keyboardIn, cameraWide)
         val restMargin by androidx.compose.animation.core.animateDpAsState(
             // Not for the attach menu: it takes the card's width.
             if (answering) AnswerMargin else side,
@@ -1912,7 +1968,18 @@ internal fun AssistComposer(
             onMic = onMic,
             attachments = attachments,
             onRemove = onRemove,
-            onPlus = attach?.let { { onMenu(!menuOpen) } },
+            // While Prism listens, the + stops the listening (what was heard is
+            // dropped) and opens the menu.
+            onPlus = attach?.let {
+                {
+                    if (voice?.active == true) {
+                        voice.cancel()
+                        onMenu(true)
+                    } else {
+                        onMenu(!menuOpen)
+                    }
+                }
+            },
             menuOpen = menuOpen,
             onCard = onCard,
             onExpand = onExpand,
@@ -2210,7 +2277,7 @@ private fun Composer(
                 )
                 IconButton(
                     onClick = { onPlus?.invoke() },
-                    enabled = onPlus != null && !voiceActive && !(sending && onStop == null),
+                    enabled = onPlus != null && !(sending && onStop == null),
                     colors = IconButtonDefaults.iconButtonColors(contentColor = colors.onSurface, disabledContentColor = colors.onSurface),
                     modifier = Modifier.then(parts.plus).semantics { selected = menuOpen },
                 ) {

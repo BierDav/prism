@@ -423,7 +423,7 @@ class AssistantSession(
         val model = AssistantModel.forTurn(app)
         if (conversationId != mine) return
         if (model == null) {
-            apply(Event.Said(shown ?: text, attachments.map { it.name }))
+            apply(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }))
             apply(Event.Failed(Problems.NO_MODEL))
             return
         }
