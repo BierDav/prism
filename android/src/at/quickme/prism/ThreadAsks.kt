@@ -28,7 +28,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -118,17 +117,14 @@ fun InlineQuestion(q: Question, asks: ThreadAsks?, modifier: Modifier = Modifier
                     )
                 }
                 Text(a.question, style = MaterialTheme.typography.titleMedium)
-                Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
-                    a.options.forEachIndexed { i, o ->
-                        val chosen = o.label in picks[k].orEmpty()
-                        Option(o.label, o.description, chosen, multi, i, a.options.size, onClick = {
-                            if (multi) {
-                                picks[k] = picks[k].orEmpty().let { if (chosen) it - o.label else it + o.label }
-                            } else {
-                                picks[k] = setOf(o.label)
-                                texts[k] = ""
-                            }
-                        })
+                if (a.options.isNotEmpty()) {
+                    Options(a.options, multi, picks[k].orEmpty()) { label ->
+                        if (multi) {
+                            picks[k] = picks[k].orEmpty().let { if (label in it) it - label else it + label }
+                        } else {
+                            picks[k] = setOf(label)
+                            texts[k] = ""
+                        }
                     }
                 }
                 OwnWords(

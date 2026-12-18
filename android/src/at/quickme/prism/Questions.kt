@@ -28,6 +28,14 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.ToggleButtonShapes
+import androidx.compose.ui.draw.alpha
+import at.quickme.prism.shared.QuestionOption
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,17 +61,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -364,21 +368,14 @@ fun QuestionScreen(q: Question, state: QuestionsState, onAnswered: () -> Unit) {
                         }
                         Text(a.question, style = MaterialTheme.typography.titleLarge)
                         val options = a.options
-                        Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
-                            options.forEachIndexed { i, o ->
-                                val label = o.label
-                                val chosen = label in picks[k].orEmpty()
-                                Option(
-                                    label, o.description, chosen, multi, i, options.size,
-                                    onClick = {
-                                        if (multi) {
-                                            picks[k] = picks[k].orEmpty().let { if (chosen) it - label else it + label }
-                                        } else {
-                                            picks[k] = setOf(label)
-                                            texts[k] = ""
-                                        }
-                                    },
-                                )
+                        if (options.isNotEmpty()) {
+                            Options(options, multi, picks[k].orEmpty()) { label ->
+                                if (multi) {
+                                    picks[k] = picks[k].orEmpty().let { if (label in it) it - label else it + label }
+                                } else {
+                                    picks[k] = setOf(label)
+                                    texts[k] = ""
+                                }
                             }
                         }
                         OwnWords(
@@ -454,42 +451,92 @@ private fun QuestionIcon() {
 }
 
 /**
- * One option, as a row of Material 3 Expressive's segmented list: selected,
- * the row takes the secondary container and its text and control
- * onSecondaryContainer (ListItemDefaults.segmentedColors), the pairing
- * Material specifies for a selected list item, and its shape rounds fully.
+ * A question's options as Material 3 Expressive's connected toggle button
+ * group, under a small "Pick one" / "Pick any" line: no radio button or
+ * checkbox takes room, so each option's text gets the card's whole width.
+ * Short options without descriptions (all fitting one row) share a row,
+ * split evenly; any other set stacks, one full-width button each. A checked
+ * button takes the primary colour and rounds fully, as the group's checked
+ * shape does.
  */
 @Composable
-internal fun Option(
-    label: String,
-    description: String,
+internal fun Options(options: List<QuestionOption>, multi: Boolean, picked: Set<String>, onPick: (String) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            if (multi) "Pick any" else "Pick one",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        val row = options.size in 2..OptionsRow.MAX && options.all { it.description.isEmpty() && it.label.length <= OptionsRow.LABEL }
+        val gap = ButtonGroupDefaults.ConnectedSpaceBetween
+        if (row) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                options.forEachIndexed { i, o ->
+                    val shapes = when (i) {
+                        0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                        options.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                        else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                    }
+                    OptionButton(o, o.label in picked, multi, shapes, Modifier.weight(1f).heightIn(min = 56.dp), onPick)
+                }
+            }
+        } else {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(gap)) {
+                options.forEachIndexed { i, o ->
+                    OptionButton(o, o.label in picked, multi, stackedShapes(i, options.size), Modifier.fillMaxWidth().heightIn(min = 56.dp), onPick)
+                }
+            }
+        }
+    }
+}
+
+/** When [Options] puts its buttons in one row: at most [MAX] of them, each label at most [LABEL] characters. */
+internal object OptionsRow {
+    const val MAX = 3
+    const val LABEL = 12
+}
+
+/** One option of [Options]: its label, and its description under it. */
+@Composable
+private fun OptionButton(
+    option: QuestionOption,
     chosen: Boolean,
     multi: Boolean,
-    index: Int,
-    count: Int,
-    onClick: () -> Unit,
+    shapes: ToggleButtonShapes,
+    modifier: Modifier,
+    onPick: (String) -> Unit,
 ) {
-    val shapes = ListItemDefaults.segmentedShapes(index = index, count = count)
-    val supporting: (@Composable () -> Unit)? = if (description.isEmpty()) null else ({ Text(description) })
-    if (multi) {
-        SegmentedListItem(
-            checked = chosen,
-            onCheckedChange = { onClick() },
-            shapes = shapes,
-            modifier = Modifier.fillMaxWidth(),
-            leadingContent = { Checkbox(checked = chosen, onCheckedChange = null) },
-            supportingContent = supporting,
-        ) { Text(label) }
-    } else {
-        SegmentedListItem(
-            selected = chosen,
-            onClick = onClick,
-            shapes = shapes,
-            modifier = Modifier.fillMaxWidth().semantics { role = Role.RadioButton },
-            leadingContent = { RadioButton(selected = chosen, onClick = null) },
-            supportingContent = supporting,
-        ) { Text(label) }
+    ToggleButton(
+        checked = chosen,
+        onCheckedChange = { onPick(option.label) },
+        shapes = shapes,
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
+        modifier = if (multi) modifier else modifier.semantics { role = Role.RadioButton },
+    ) {
+        Column(Modifier.weight(1f, fill = false), horizontalAlignment = if (option.description.isEmpty()) Alignment.CenterHorizontally else Alignment.Start) {
+            Text(option.label, style = MaterialTheme.typography.titleSmall)
+            if (option.description.isNotEmpty()) {
+                Text(option.description, style = MaterialTheme.typography.bodySmall, modifier = Modifier.alpha(0.8f))
+            }
+        }
     }
+}
+
+/**
+ * The shapes of the [index]th of [count] stacked buttons: the group's outer
+ * corners round large, the corners between buttons small (larger pressed),
+ * and a checked button rounds fully, as connected buttons in a row do.
+ */
+@Composable
+private fun stackedShapes(index: Int, count: Int): ToggleButtonShapes {
+    val outer = 20.dp
+    val inner = 6.dp
+    val pressed = 12.dp
+    fun shape(c: androidx.compose.ui.unit.Dp) = RoundedCornerShape(
+        topStart = if (index == 0) outer else c, topEnd = if (index == 0) outer else c,
+        bottomStart = if (index == count - 1) outer else c, bottomEnd = if (index == count - 1) outer else c,
+    )
+    return remember(index, count) { ToggleButtonShapes(shape(inner), shape(pressed), RoundedCornerShape(outer)) }
 }
 
 /**
