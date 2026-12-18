@@ -104,6 +104,12 @@ pub const CHECK_FILE: &str = "prism-host-check.json";
 const CHECK_STALE_SECS: i64 = 5 * 60;
 /// A dropped write stays in the check this long after it was reported.
 const DROP_REPORTED_SECS: i64 = 60 * 60;
+/// The check fails once the host's registration has failed this long. A
+/// replica that just started, or one waiting a few minutes for a peer to
+/// fill in frames it depends on, registers again by itself; one that still
+/// can't after 20 minutes (four check runs) is stuck, and the mesh no longer
+/// sees this host as one it can address.
+const REGISTRATION_STUCK_SECS: i64 = 20 * 60;
 /// The leader forgets a host it has marked down this long ago (retired,
 /// renamed, or a new data directory), and only when Rocky heard nothing from
 /// its node in that time either ([`lead_hosts`]): its registration goes, so
@@ -521,6 +527,18 @@ impl HostCheck {
     }
 }
 
+/// The check's line while the host's registration has failed since `since`
+/// for at least [`REGISTRATION_STUCK_SECS`] at `now`, with its last error.
+fn registration_trouble(failing: Option<&(i64, String)>, now: i64) -> Option<String> {
+    let (since, err) = failing?;
+    (now - since >= REGISTRATION_STUCK_SECS).then(|| {
+        format!(
+            "the host could not register in the mesh for {} minutes, so no request reaches it: {err}",
+            (now - since) / 60
+        )
+    })
+}
+
 /// `prism-worker host check`: prints the host's check from
 /// `<PRISM_HOST_DATA>/`[`CHECK_FILE`] and fails while it is bad or stale.
 pub fn check_command(data_dir: &Path, now: i64, out: &mut impl std::io::Write) -> i32 {
@@ -663,6 +681,9 @@ pub struct HostWork {
     /// stays the same so its T3 MCP session is reused: a launch costs no
     /// new session handshake.
     requests_runner: tokio::sync::Mutex<Option<(Option<String>, Arc<Runner>)>>,
+    /// Since when [`HostWork::register`] has failed, and its last error;
+    /// `None` while it succeeds ([`HostWork::record_registration`]).
+    registration_failing: std::sync::Mutex<Option<(i64, String)>>,
 }
 
 /// What [`HostWork::measure`] keeps between ticks.
@@ -712,7 +733,22 @@ impl HostWork {
             workload_log: None,
             event_key: None,
             requests_runner: Default::default(),
+            registration_failing: Default::default(),
         }
+    }
+
+    /// Keeps how [`HostWork::register`] went at `now`, for the check
+    /// ([`registration_trouble`]).
+    pub fn record_registration(&self, result: &Result<(), String>, now: i64) {
+        let mut failing = self
+            .registration_failing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *failing = match (result, failing.take()) {
+            (Ok(()), _) => None,
+            (Err(err), Some((since, _))) => Some((since, err.clone())),
+            (Err(err), None) => Some((now, err.clone())),
+        };
     }
 
     /// One tick of measuring, every [`rocky_prism::HOST_LOAD_EVERY_SECS`]:
@@ -1510,8 +1546,9 @@ impl HostWork {
     /// the replica, which may be the one refusing writes): this replica's
     /// own dropped writes (reported for [`DROP_REPORTED_SECS`], then
     /// acknowledged in Rocky so its alert ends), a seal rebootstrap or lost
-    /// compaction, and retention pressure ([`HostRetention`]). Each is a
-    /// condition that ends by itself.
+    /// compaction, a registration failing for [`REGISTRATION_STUCK_SECS`]
+    /// (as when the replica waits on frames no peer fills in), and retention
+    /// pressure ([`HostRetention`]). Each is a condition that ends by itself.
     pub async fn report_replica(&self) -> Result<HostCheck, String> {
         let now = (self.now)();
         let path = self.data_dir.join(CHECK_FILE);
@@ -1548,9 +1585,16 @@ impl HostWork {
                 )
             })
             .or_else(|| crate::rocky_status::history_near_limit(status.alerts()));
+        let mut blockers = crate::rocky_status::replica_blockers(&status);
+        let registration = self
+            .registration_failing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        blockers.extend(registration_trouble(registration.as_ref(), now));
         let check = previous.next(
             own_drops.iter().map(|(_, line)| line.clone()).collect(),
-            crate::rocky_status::replica_blockers(&status),
+            blockers,
             pressure,
             now,
         );
@@ -2708,9 +2752,11 @@ async fn run_registration(work: Arc<HostWork>) {
     let mut last_check = String::new();
     loop {
         mesh.tick().await;
-        if let Err(err) = work.register().await {
+        let registered = work.register().await;
+        if let Err(err) = &registered {
             eprintln!("prism-worker: host registration failed: {err}");
         }
+        work.record_registration(&registered, (work.now)());
         match work.report_replica().await {
             Ok(check) if check.summary != last_check => {
                 eprintln!(
@@ -4593,6 +4639,31 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&out).contains("is it running"));
         assert_eq!(check_command(dir.path(), now, &mut Vec::new()), 1);
+        // A registration that keeps failing fails the check once it has
+        // failed for REGISTRATION_STUCK_SECS, and the check recovers by
+        // itself once it succeeds again.
+        let busy: Result<(), String> = Err("storage busy: settings is not available".into());
+        work.record_registration(&busy, now - REGISTRATION_STUCK_SECS + 120);
+        work.record_registration(&busy, now);
+        let check = work.report_replica().await.expect("check");
+        assert_eq!(check.status, "ok", "still within the grace: {check:?}");
+        work.record_registration(&Ok(()), now);
+        work.record_registration(&busy, now - REGISTRATION_STUCK_SECS);
+        work.record_registration(&busy, now);
+        let check = work.report_replica().await.expect("check");
+        assert_eq!(check.status, "failed");
+        assert!(
+            check
+                .summary
+                .contains("could not register in the mesh for 20 minutes")
+                && check.summary.contains("storage busy"),
+            "{}",
+            check.summary
+        );
+        let mut out = Vec::new();
+        assert_eq!(check_command(&work.data_dir, now, &mut out), 1);
+        work.record_registration(&Ok(()), now);
+        assert_eq!(work.report_replica().await.expect("check").status, "ok");
         // Retention pressure, with a tiny limit.
         work.retention = HostRetention {
             percent: 75,
