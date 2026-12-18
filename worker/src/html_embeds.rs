@@ -206,13 +206,8 @@ async fn step_text(
             .map_err(|e| e.to_string())?;
         let item = raw["items"]
             .as_array()
-            .and_then(|items| {
-                items
-                    .iter()
-                    .find(|i| i["itemId"].as_str() == Some(item_id))
-                    .or(items.first())
-            })
-            .ok_or("T3 returned no item")?;
+            .and_then(|items| items.iter().find(|i| i["itemId"].as_str() == Some(item_id)))
+            .ok_or("T3 returned another item, or none")?;
         let page = item["text"].as_str().unwrap_or("");
         text.push_str(page);
         if text.chars().count() > MAX_STEP_TEXT_CHARS {
@@ -250,9 +245,18 @@ async fn stored_page(
     Ok(bytes.and_then(|b| String::from_utf8(b).ok()))
 }
 
+/// What [`fetch`] read: the step's embed (None when the call published no
+/// page), and whether that is final. It isn't when the page exists only as
+/// T3's attachment and that couldn't be read now (no client session, or
+/// T3's assets failed): the embed says `unavailable`, and the watcher reads
+/// it again later.
+pub struct Fetched {
+    pub embed: Option<HtmlEmbed>,
+    pub settled: bool,
+}
+
 /// The embed of the finished `html_render` step `item_id` of `thread_id`;
-/// Err when T3 couldn't be read (tried again on the next check), Ok(None)
-/// when the call published no page.
+/// Err when T3 couldn't be read (tried again on the next check).
 pub async fn fetch(
     t3: &T3Hub,
     source: &str,
@@ -260,23 +264,33 @@ pub async fn fetch(
     session: Option<&T3ClientSessionRow>,
     thread_id: &str,
     item_id: &str,
-) -> Result<Option<HtmlEmbed>, String> {
+) -> Result<Fetched, String> {
     let Some(text) = step_text(t3, source, via, thread_id, item_id).await? else {
-        return Ok(Some(HtmlEmbed {
-            title: "HTML".into(),
-            height: MIN_HEIGHT,
-            state: TOO_LARGE.into(),
-            html: String::new(),
-        }));
+        return Ok(Fetched {
+            embed: Some(HtmlEmbed {
+                title: "HTML".into(),
+                height: MIN_HEIGHT,
+                state: TOO_LARGE.into(),
+                html: String::new(),
+            }),
+            settled: true,
+        });
     };
     let Some(p) = published(&text) else {
-        return Ok(None);
+        return Ok(Fetched {
+            embed: None,
+            settled: true,
+        });
     };
     let stored = match session {
         Some(s) => stored_page(s, &p.attachment_id).await.ok(),
         None => None,
     };
-    Ok(Some(embed(&p, stored)))
+    let settled = stored.is_some() || !p.inline_html.is_empty();
+    Ok(Fetched {
+        embed: Some(embed(&p, stored)),
+        settled,
+    })
 }
 
 /// Keeps the HTML of only the newest [`MAX_PAGES_PER_THREAD`] pages in

@@ -851,7 +851,13 @@ struct WatchEntry {
     /// The pages of the thread's `html_render` steps read so far, by item
     /// (None: the call published none), so each is read from T3 once.
     embeds: BTreeMap<String, Option<crate::html_embeds::HtmlEmbed>>,
+    /// When to read again a page in `embeds` that couldn't be read for now
+    /// (crate::html_embeds::Fetched::settled), by item.
+    embed_retry_at: BTreeMap<String, i64>,
 }
+
+/// How long a page T3 couldn't serve for now waits before it is read again.
+const EMBED_RETRY_SECS: i64 = 120;
 
 fn failure_backoff_secs(failures: u32) -> i64 {
     let shift = failures.saturating_sub(1).min(6);
@@ -1045,17 +1051,33 @@ async fn check_agent(
     entry
         .embeds
         .retain(|id, _| activity.iter().any(|a| &a.id == id));
+    entry
+        .embed_retry_at
+        .retain(|id, _| activity.iter().any(|a| &a.id == id));
     for item in activity.iter_mut().filter(|a| pages.contains(&a.id)) {
         if let Some(known) = entry.embeds.get(&item.id) {
             item.embed = known.clone();
-            continue;
+            if entry
+                .embed_retry_at
+                .get(&item.id)
+                .is_none_or(|&at| at > now)
+            {
+                continue;
+            }
         }
         let (source, via) = t3.thread_route(&agent.host, &agent.client, &agent.environment_id);
         match crate::html_embeds::fetch(t3, source, via, session, &agent.thread_id, &item.id).await
         {
-            Ok(embed) => {
-                item.embed = embed.clone();
-                entry.embeds.insert(item.id.clone(), embed);
+            Ok(fetched) => {
+                item.embed = fetched.embed.clone();
+                entry.embeds.insert(item.id.clone(), fetched.embed);
+                if fetched.settled {
+                    entry.embed_retry_at.remove(&item.id);
+                } else {
+                    entry
+                        .embed_retry_at
+                        .insert(item.id.clone(), now + EMBED_RETRY_SECS);
+                }
             }
             // Tried again on the next check.
             Err(err) => eprintln!(
