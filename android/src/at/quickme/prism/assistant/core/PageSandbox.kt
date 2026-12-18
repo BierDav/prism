@@ -1,0 +1,93 @@
+// What a page a T3 thread showed (html_render, Entry.Page) may do in the
+// phone's WebView (assistant/HtmlPage.kt), sandboxed as T3's own frame is
+// (`sandbox="allow-scripts allow-forms"`, an opaque origin): its scripts
+// run, but it has no storage, no file or content access, no bridge to the
+// app, and it can't navigate. T3 lets a page load remote resources ("Remote
+// URLs load as-is"), and so does this, with less: scripts, styles, images,
+// fonts and media only over https, never from a host on the phone's own
+// networks (loopback, the LAN, NetBird's 100.64.0.0/10, `.local` and other
+// names that aren't public), and no fetch, XHR or WebSocket at all
+// ([CONTENT_SECURITY_POLICY]), so a page can't reach the owner's machines
+// through the phone. A link the owner taps opens in the browser, when it is
+// a web link (AssistantLinks' rule).
+// No Android here (tested on a plain JVM: android/test/MarkdownTest.kt).
+
+package at.quickme.prism.assistant.core
+
+import java.net.URI
+
+object PageSandbox {
+    /** Hosts that never resolve to a public address. */
+    private val PRIVATE_SUFFIXES = listOf(".local", ".localhost", ".internal", ".lan", ".home", ".home.arpa", ".intranet", ".corp", ".netbird.cloud", ".ts.net")
+
+    /** The tallest preview in the thread, in dp; full screen shows all of it. */
+    const val MAX_PREVIEW_DP = 320
+
+    /** Whether the page may load [url] (a script, a style, an image, a fetch). */
+    fun allowsRequest(url: String): Boolean {
+        val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return false
+        if (uri.scheme?.lowercase() != "https") return false
+        if (uri.rawUserInfo != null) return false
+        val host = uri.host?.lowercase()?.trimEnd('.') ?: return false
+        return isPublicHost(host)
+    }
+
+    /** Whether [host] (lower case) may be public: a dotted name outside the private suffixes, or a public IPv4 address. */
+    fun isPublicHost(host: String): Boolean {
+        if (host.isEmpty() || host == "localhost") return false
+        if (host.startsWith("[") || host.contains(':')) return false // IPv6 literals: none needed
+        ipv4(host)?.let { return isPublicIpv4(it) }
+        if (host.all { it.isDigit() || it == '.' }) return false // a number that isn't a valid address
+        if (!host.contains('.')) return false // a single label: the LAN's
+        return PRIVATE_SUFFIXES.none { host.endsWith(it) }
+    }
+
+    private fun ipv4(host: String): IntArray? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val out = IntArray(4)
+        for ((i, p) in parts.withIndex()) {
+            if (p.isEmpty() || p.length > 3 || !p.all { it.isDigit() }) return null
+            out[i] = p.toInt().takeIf { it <= 255 } ?: return null
+        }
+        return out
+    }
+
+    private fun isPublicIpv4(a: IntArray): Boolean = when {
+        a[0] == 0 || a[0] == 10 || a[0] == 127 -> false
+        a[0] == 100 && a[1] in 64..127 -> false // CGNAT: NetBird, Tailscale
+        a[0] == 169 && a[1] == 254 -> false
+        a[0] == 172 && a[1] in 16..31 -> false
+        a[0] == 192 && a[1] == 168 -> false
+        a[0] == 192 && a[1] == 0 && a[2] == 0 -> false
+        a[0] == 198 && a[1] in 18..19 -> false
+        a[0] >= 224 -> false
+        else -> true
+    }
+
+    /**
+     * The policy the page runs under, ahead of its own (a page can only
+     * narrow it): inline and https scripts, styles, images, fonts and media,
+     * but no fetch, XHR, WebSocket or beacon (`connect-src 'none'`, which
+     * request interception can't see), no frames, forms or `<base>`.
+     */
+    const val CONTENT_SECURITY_POLICY =
+        "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: data: blob:; " +
+            "style-src 'unsafe-inline' https: data:; img-src https: data: blob:; font-src https: data:; " +
+            "media-src https: data: blob:; worker-src blob:; connect-src 'none'; frame-src 'none'; " +
+            "object-src 'none'; form-action 'none'; base-uri 'none'"
+
+    /** [html] with [CONTENT_SECURITY_POLICY] as its first element, after a doctype (before one, the page would lose standards mode). */
+    fun document(html: String): String {
+        val meta = "<meta http-equiv=\"Content-Security-Policy\" content=\"$CONTENT_SECURITY_POLICY\">"
+        val doctype = Regex("""^\s*(<!--.*?-->\s*)*<!doctype[^>]*>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(html)
+        return if (doctype != null) html.substring(0, doctype.range.last + 1) + meta + html.substring(doctype.range.last + 1)
+        else meta + html
+    }
+
+    /** What the card says instead of the page, for an [Entry.Page] without one (its state). */
+    fun unavailableText(state: String): String = when (state) {
+        "too_large" -> "This page is too large for the phone. Open the thread in T3 Code to see it."
+        else -> "This page couldn't be loaded here. Open the thread in T3 Code to see it."
+    }
+}

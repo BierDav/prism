@@ -137,10 +137,12 @@ void comparisonOperators(RepairContext &ctx) {
 }
 
 // Reference: /<[a-zA-Z/][^>]*$/  ->  strip it and trimEnd, anywhere in the text.
-// Ours: only when the tag starts a line. Our parser disables inline HTML
+// Ours: only when the tag starts a line. Upstream's parser disables inline HTML
 // (MD_FLAG_NOHTMLSPANS) and honours block-level HTML only for the allowlisted
 // <video> tag, so a `<` inside a line is prose (`if x<y then`) and must stay,
 // while a half-streamed `<video src="...` line is hidden until it completes.
+// (Prism's parser reads inline tags too, MD4CParser.cpp's htmlRole: a tag
+// half-streamed inside a line shows as text until its `>` arrives.)
 void htmlTags(RepairContext &ctx) {
   const std::string_view text = ctx.text();
   const size_t lastGt = text.rfind('>');

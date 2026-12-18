@@ -446,7 +446,7 @@ private fun entranceOf(row: TranscriptRows.Row): Entrance = when (row) {
     is TranscriptRows.Work -> Entrance.RISE
     is TranscriptRows.One -> when (val e = row.entry) {
         is Entry.User -> Entrance.BUBBLE
-        is Entry.Ui, is Entry.Shown -> Entrance.CARD
+        is Entry.Ui, is Entry.Shown, is Entry.Page -> Entrance.CARD
         is Entry.Problem -> Entrance.SHAKE
         is Entry.Step -> if (e.failed) Entrance.SHAKE else Entrance.RISE
         is Entry.Answer -> Entrance.RISE
@@ -468,6 +468,7 @@ fun TranscriptEntry(
         is Entry.User -> UserLine(e)
         is Entry.Answer -> MarkdownText(e.text)
         is Entry.Step -> StepLine(e)
+        is Entry.Page -> PageCard(e)
         is Entry.Problem -> ProblemLine(e.text)
         is Entry.Ui -> if (!e.hidden) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (e.tool == Tools.ESCALATE_T3 && e.trusted) {

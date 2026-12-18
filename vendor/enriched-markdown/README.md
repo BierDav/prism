@@ -11,6 +11,10 @@ from T3's fork.
 - License: MIT, Copyright (c) 2025 Software Mansion ([LICENSE](LICENSE)). md4c
   (`cpp/enrmrkd/`) is MIT too, Copyright (c) 2016-2026 Martin Mitáš (in its
   files' headers).
+- The math plugin's engine: RaTeX 0.1.15 (`io.github.erweixin:ratex-android`
+  from Maven Central, as upstream's `math/build.gradle` asks; MIT, Copyright
+  (c) erweixin), a native library (`libratex_ffi.so`) with the KaTeX fonts
+  it bundles (SIL Open Font License 1.1).
 
 ## What is here
 
@@ -20,10 +24,11 @@ from T3's fork.
 | `cpp/parser/` | `packages/core/cpp/parser/` | the AST, the document store and the streaming session |
 | `cpp/repair/` | `packages/core/cpp/repair/` | streaming repair of the unfinished tail |
 | `cpp/highlight/CodeBlockLanguages.*` | `packages/core/cpp/highlight/` | a fence's language name ("py" → "Python"), nothing else of `highlight/` |
-| `cpp/latex/LatexSpeech.*` | `packages/core/cpp/latex/` | how TalkBack reads a formula (small; math itself is off) |
+| `cpp/latex/LatexSpeech.*` | `packages/core/cpp/latex/` | how TalkBack reads a formula |
 | `src/…/parser/` | `packages/enriched-markdown-android/parser/src/main/java/` | the Kotlin side of the parser |
-| `src/…/markdown/` (but `compose/`) | `packages/enriched-markdown-android/ui/src/main/java/` | the renderers, spans, segment views, spoilers, selection |
+| `src/…/markdown/` (but `compose/`, `math/`) | `packages/enriched-markdown-android/ui/src/main/java/` | the renderers, spans, segment views, spoilers, selection |
 | `src/…/compose/` | `packages/enriched-markdown-android/compose/src/main/java/` | the Compose style DSL and its Material 3 style |
+| `src/…/math/` | `packages/enriched-markdown-android/math/src/main/java/` | the LaTeX plugin (`$…$`, `$$…$$`), over RaTeX |
 | `jni/PrismMarkdownJni.cpp` | (Prism's) | the JNI adapter |
 | `Cargo.toml`, `build.rs`, `rust/lib.rs` | (Prism's) | the native library's build |
 
@@ -72,9 +77,20 @@ Kept small, so a later version can be taken over the same way:
   over 512 KB, over 48 levels deep or over 50,000 nodes is rejected (`parse()`
   returns null): every md4c callback stops the parse once the tree being built
   goes over it, so no deeper tree, and no deeper recursion over one, exists.
-  Raw HTML blocks that are not promoted to an Android-renderable node type
-  (such as `<details>` or `<video>`) are preserved as literal paragraph text
-  instead of dropped.
+  Raw HTML is read as T3 Code's chat shows it (its sanitizer, GitHub's
+  allowlist): md4c recognises inline HTML (no `MD_FLAG_NOHTMLSPANS`), and the
+  tags T3 allows become the engine's own nodes (`<b>`/`<strong>`, `<i>`/`<em>`,
+  `<s>`/`<del>`, `<u>`/`<ins>`, `<mark>`, `<sup>`, `<sub>`, `<code>`/`<kbd>`/`<samp>`,
+  `<a href>` a Link, `<img src>` an Image, `<br>` a line break); a tag the
+  renderer has no node for goes and its text stays, `<script>`, `<style>` and
+  the like go with their content, comments go. An HTML block the renderer has
+  no node for (`<details>`, `<div>`, `<video>`…) is flattened likewise: its
+  text in paragraphs (whitespace collapsed, references decoded), a block tag
+  between two, `<summary>` bold, `<li>` a bullet (`htmlRole`,
+  `flattenHtmlBlock`). Nothing is loaded: the app renders an Image and a Link
+  by its own rules. A top-level `<details>` never gets here: the app makes it
+  a fold first (assistant/core/MarkdownBlocks.kt).
+- `cpp/repair/RepairHandlers.cpp`: a comment only (inline HTML is read now).
 - `styles/StyleConfig.kt` and `segments/TableContainerView.kt`: `StyleConfig`
   is immutable (`withParagraphStyle` returns a copy instead of mutating a
   shared override field), so rendering table cells never leaks styles into
@@ -96,6 +112,9 @@ Kept small, so a later version can be taken over the same way:
 - `AppCompatTextView`/`AppCompatImageButton` → the platform's `TextView`/`ImageButton`
   (`TextViewSetup.kt`, `AccessibleMarkdownTextView.kt`, `CodeBlockContainerView.kt`,
   `TableContainerView.kt`): the app has no AppCompat, and nothing here needs it.
+- `math/`: unchanged. The Compose scope (`LatexMathPluginScope.kt`) and style
+  DSL (`compose/MathStyleDsl.kt`) compile against this module's `compose/`,
+  which upstream keeps `compileOnly`.
 - The native method bindings: `jni/` instead of `parser/src/main/cpp/jni/` (fbjni).
   The adapter stops at the first failed JNI call or pending exception, clears
   it and returns null, and bounds its own recursion.
@@ -105,11 +124,12 @@ Kept small, so a later version can be taken over the same way:
 `android/assets/licenses/`: `LICENSE.enriched-markdown` (this directory's
 `LICENSE`), `LICENSE.md4c` (`cpp/enrmrkd/LICENSE.md4c`, from md4c's source
 headers), `LICENSE.remend` (Vercel's notice in `cpp/repair/LICENSE.remend` with
-the Apache License 2.0's text) and `NOTICE.enriched-markdown`.
+the Apache License 2.0's text), `NOTICE.enriched-markdown`, and for the math
+plugin's engine `LICENSE.RaTeX`, `OFL.KaTeX` and `NOTICE.KaTeX` (RaTeX's
+`licenses/SIL-OFL-1.1.txt` and `licenses/KaTeX-fonts-NOTICE.txt`).
 
 ## Left out
 
-- Math (`packages/enriched-markdown-android/math`, the RaTeX engine): `$…$` stays text.
 - Code highlighting (`code-highlight`, its grammars): code blocks are one colour.
 - Images: the renderer can load them (OkHttp), but the app's plugin
   (`AssistantLinks`) renders an image as a link to it, so text from the model
@@ -120,5 +140,6 @@ the Apache License 2.0's text) and `NOTICE.enriched-markdown`.
 ## Updating
 
 Copy the same directories from a newer commit of `fork/t3-mobile`, apply the
-changes above again, update the commit here, and build:
+changes above again, update the commit here (and RaTeX's version in
+`libs.versions.toml` to what `math/build.gradle` asks), and build:
 `./kotlin build -m android`, `./kotlin test -m android`.

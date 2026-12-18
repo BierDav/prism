@@ -23,6 +23,7 @@ import at.quickme.prism.shared.Alert
 import at.quickme.prism.shared.Approval
 import at.quickme.prism.shared.ApprovalDetail
 import at.quickme.prism.shared.HostMetrics
+import at.quickme.prism.shared.HtmlEmbed
 import at.quickme.prism.shared.HostMetricsList
 import at.quickme.prism.shared.Machine
 import at.quickme.prism.shared.Machines
@@ -86,8 +87,112 @@ object Sample {
     /** Each started agent's turns: what was asked and when (ms). */
     private val turns = mutableMapOf<String, MutableList<Pair<String, Long>>>()
 
+    /**
+     * What the overlay's composer, sent [RENDER_COMMAND], shows in sample
+     * mode (AssistantSession.showSampleRender): [RENDER_MARKDOWN] as the
+     * assistant's answer, and a hand-off to the thread [RENDER_AGENT], whose
+     * activity shows a page (html_render) and the same Markdown, as T3 renders them.
+     */
+    const val RENDER_COMMAND = "/sample-render"
+    const val RENDER_AGENT = "sample-render"
+
+    val RENDER_MARKDOWN = """
+        ## What T3 renders
+
+        Inline math ${'$'}e^{i\pi} + 1 = 0${'$'} and display math:
+
+        ${'$'}${'$'}
+        \int_0^1 x^2\,dx = \frac{1}{3}
+        ${'$'}${'$'}
+
+        ```math
+        \sum_{k=1}^{n} k = \frac{n(n+1)}{2}
+        ```
+
+        Press <kbd>Ctrl</kbd>+<kbd>C</kbd>; water is H<sub>2</sub>O, area is r<sup>2</sup>π.<br>A new line, <b>bold</b> and <a href="https://example.org">a link</a>.
+
+        <details>
+        <summary>Show the build log</summary>
+
+        The body is **Markdown**: a list,
+
+        - step one
+        - step two, with `code`
+
+        <details>
+        <summary>Nested fold</summary>
+
+        Inner text with ${'$'}x^2${'$'}.
+
+        </details>
+
+        </details>
+
+        > [!NOTE]
+        > Useful information that users should know.
+
+        > [!TIP]
+        > Helpful advice for doing things better.
+
+        > [!IMPORTANT]
+        > Key information users need to know.
+
+        > [!WARNING]
+        > Urgent info that needs immediate attention.
+
+        > [!CAUTION]
+        > Advises about risks or negative outcomes.
+    """.trimIndent()
+
+    private val RENDER_PAGE = """
+        <!doctype html>
+        <html><head><meta name="viewport" content="width=device-width">
+        <style>
+          body { font: 15px system-ui, sans-serif; margin: 16px; color: #1f2937; background: #f8fafc; }
+          @media (prefers-color-scheme: dark) { body { color: #e5e7eb; background: #111827; } }
+          .bars { display: flex; gap: 10px; align-items: flex-end; height: 140px; }
+          .bar { flex: 1; background: linear-gradient(#60a5fa, #2563eb); border-radius: 6px 6px 0 0; }
+          .labels { display: flex; gap: 10px; } .labels span { flex: 1; text-align: center; font-size: 12px; opacity: .7; }
+        </style></head>
+        <body>
+          <h3 style="margin:0 0 12px">Builds per day</h3>
+          <div class="bars" id="bars"></div>
+          <div class="labels"><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span></div>
+          <p id="sum"></p>
+          <script>
+            const v = [12, 19, 7, 24, 15];
+            document.getElementById('bars').innerHTML = v.map(n => '<div class="bar" style="height:' + (n * 5) + 'px"></div>').join('');
+            document.getElementById('sum').textContent = 'Total: ' + v.reduce((a, b) => a + b) + ' builds (drawn by the page\'s script)';
+          </script>
+        </body></html>
+    """.trimIndent()
+
+    private fun renderActivity(): AgentActivity {
+        val agent = Agent(
+            RENDER_AGENT, task = "fix", title = "Rendering sample", target = "david-mb", state = "finished",
+            lastMessage = "Rendered.", updatedAt = now(),
+            t3 = AgentThread(environmentId = "sample-env", threadId = "sample-$RENDER_AGENT", host = "david-mb"),
+        )
+        val items = listOf(
+            ActivityItem("r0", 0, "run0", "user_message", "completed", "", RENDER_COMMAND),
+            ActivityItem("r1", 1, "run0", "command_execution", "completed", "", "$ ./kotlin build -m android"),
+            ActivityItem(
+                "r2", 2, "run0", "dynamic_tool", "completed", "Render HTML",
+                "{\n  \"toolName\": \"mcp__t3-code__html_render\", …", truncated = true,
+                embed = HtmlEmbed(title = "Builds per day", height = 260, state = HtmlEmbed.OK, html = RENDER_PAGE),
+            ),
+            ActivityItem(
+                "r3", 3, "run0", "dynamic_tool", "completed", "Render HTML", "{…}", truncated = true,
+                embed = HtmlEmbed(title = "Full dependency graph", height = 900, state = HtmlEmbed.TOO_LARGE),
+            ),
+            ActivityItem("r4", 4, "run0", "assistant_message", "completed", "", RENDER_MARKDOWN),
+        )
+        return AgentActivity(agent, "completed", items)
+    }
+
     /** A scripted run per turn: a few steps over five seconds, then an answer. */
     private fun activity(id: String): AgentActivity? {
+        if (id == RENDER_AGENT) return renderActivity()
         val agent = (startedAgents + initialAgents()).firstOrNull { it.id == id }?.withStopState() ?: return null
         val now = System.currentTimeMillis()
         val items = mutableListOf<ActivityItem>()

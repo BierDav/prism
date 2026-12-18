@@ -37,6 +37,9 @@ lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-com
 androidx-core = { module = "androidx.core:core", version = "1.19.1" }
 # ExploreByTouchHelper, for vendor/enriched-markdown's TalkBack support.
 androidx-customview = { module = "androidx.customview:customview", version = "1.1.0" }
+# LaTeX for vendor/enriched-markdown's math plugin (its src/.../math/): a
+# native engine with the KaTeX fonts, the version upstream's math module asks.
+ratex-android = { module = "io.github.erweixin:ratex-android", version = "0.1.15" }
 # The assistant's browser (assistant/Browser.kt): WebView features newer than the platform's API.
 androidx-webkit = { module = "androidx.webkit:webkit", version = "1.12.1" }
 compose-runtime = { module = "androidx.compose.runtime:runtime", version.ref = "compose" }

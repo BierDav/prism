@@ -19,3 +19,18 @@ enriched-markdown
     https://github.com/vercel/streamdown
     Copyright 2023 Vercel, Inc.
     Licensed under the Apache License, Version 2.0 (LICENSE.remend)
+
+  Its math plugin (packages/enriched-markdown-android/math, in
+  vendor/enriched-markdown/src/.../math/) renders LaTeX with:
+
+  RaTeX 0.1.15 (io.github.erweixin:ratex-android, from Maven Central)
+    https://github.com/erweixin/RaTeX
+    Copyright (c) erweixin
+    Licensed under the MIT License (LICENSE.RaTeX)
+
+  The KaTeX fonts, bundled by RaTeX unmodified
+    https://github.com/KaTeX/KaTeX
+    Copyright (c) 2009-2010, Design Science, Inc.
+    Copyright (c) 2014-2018 Khan Academy
+    Licensed under the SIL Open Font License, Version 1.1 (OFL.KaTeX;
+    NOTICE.KaTeX names the fonts and their Reserved Font Names)
