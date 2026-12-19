@@ -1,0 +1,25 @@
+{
+    "request": {
+        "model": "jev-latest",
+        "state": "Ton wieder an",
+        "questions": {
+            "setting_kind": {
+                "instructions": "Which phone setting does the owner want changed?",
+                "type": "choice",
+                "criteria": {
+                    "flashlight": "Turn the phone's flashlight (torch) on or off",
+                    "dnd": "Turn the phone's Do Not Disturb mode on or off",
+                    "volume_up": "Make the phone louder",
+                    "volume_down": "Make the phone quieter",
+                    "mute": "Mute the phone: turn its sound off",
+                    "unmute": "Unmute the phone: turn its sound back on",
+                    "none": "None of these: anything else, such as another setting, a notification, an app's behaviour, or a change to Prism itself"
+                }
+            },
+            "setting_on": {
+                "instructions": "Should the setting be turned on?",
+                "type": "noul"
+            }
+        }
+    }
+}

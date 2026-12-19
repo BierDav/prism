@@ -2,10 +2,13 @@
 // classification (JevClient) and deterministic local action execution
 // (LocalActionExecutor).
 //
+// - A message that names T3 ("T3 thread", "Exam t3") goes to a new T3 thread
+//   at once, without System One (ExplicitThread).
 // - A smart-home request whose every word is read locally (HomeRequest) runs
 //   at once, without System One.
 // - The router picks one local action, `multi` (several, each run when its
 //   probability is `> 0.7`), `agent` (a T3 thread) or `other` (Koog).
+// - With photos or files only `agent` counts; anything else is Koog's.
 
 package at.quickme.prism.assistant
 
@@ -13,6 +16,7 @@ import android.content.Context
 import android.util.Log
 import at.quickme.prism.assistant.core.HomeDevices
 import at.quickme.prism.assistant.core.HomeRequest
+import at.quickme.prism.assistant.core.JevProtocol
 import at.quickme.prism.assistant.core.LocalCapability
 import at.quickme.prism.assistant.core.LocalExecution
 import at.quickme.prism.assistant.core.LocalRouteResult
@@ -27,8 +31,9 @@ internal class LocalRouter(
 ) {
     /**
      * Attempts to route and execute [utterance] locally via Jev, reading it
-     * after [earlier] (the exchange just before it in [conversation], or "").
-     * Unhandled actions and execution errors fall through to the next tier.
+     * after [earlier] (the exchange just before it in [conversation], or "");
+     * [attachments] photos or files came with it. Unhandled actions and
+     * execution errors fall through to the next tier.
      */
     suspend fun tryHandle(
         utterance: String,
@@ -36,6 +41,7 @@ internal class LocalRouter(
         koogConfigured: Boolean,
         earlier: String = "",
         conversation: String = "",
+        attachments: Int = 0,
     ): LocalRouteResult {
         val tsMs = System.currentTimeMillis()
         val start = TimeSource.Monotonic.markNow()
@@ -44,8 +50,9 @@ internal class LocalRouter(
         // A smart-home request in words read here, naming devices of the list kept ("LED an"):
         // System One may take it for chit-chat, and it needs no model to place.
         val kept = HomeDevices.shared.get(System.currentTimeMillis(), HomeDevices.FRESH_MS)
-        val decision = if (kept != null && HomeRequest.plan(trimmed, kept) != null) RouteDecision.Local(listOf(LocalCapability.SMARTHOME))
-        else jev.route(trimmed, earlier) { call1 = it }
+        val decision = JevProtocol.preRoute(trimmed)
+            ?: if (attachments == 0 && kept != null && HomeRequest.plan(trimmed, kept) != null) RouteDecision.Local(listOf(LocalCapability.SMARTHOME))
+            else JevProtocol.withAttachments(jev.route(trimmed, earlier, attachments) { call1 = it }, attachments)
         val summary = LocalExecution.run<JevCall>(
             decision = decision,
             koogConfigured = koogConfigured,

@@ -53,6 +53,7 @@ enum class LocalCapability(val id: String) {
     WEATHER("is_weather"),
     OPEN_APP("is_open_app"),
     DEVICE_SETTING("is_device_setting"),
+    TIMER("is_timer"),
 }
 
 sealed class RouteDecision {
@@ -114,29 +115,42 @@ object JevProtocol {
     /** The router's option name for [cap] (`call`, `smarthome`, ...). */
     fun routeOption(cap: LocalCapability): String = cap.id.removePrefix("is_")
 
+    // Each option says what it is, not "Single action: …": the options are
+    // weighed against each other. The quoted words are the owner's, ones the
+    // router sent elsewhere before (android/prompts/eval/router-cases.jsonl).
     private val CAPABILITY_OPTIONS: Map<LocalCapability, String> = linkedMapOf(
-        LocalCapability.CALL to "Single action: place a phone call to someone",
-        LocalCapability.MESSAGE to "Single action: send a text, SMS, WhatsApp or chat message to someone",
-        LocalCapability.SMARTHOME to "Single action: control smart home devices in the house (lights, lamps, plugs, heating, blinds, TV, speakers; not the phone's own flashlight or volume)",
-        LocalCapability.WEATHER to "Single action: ask about the weather, temperature, rain, snow or forecast",
-        LocalCapability.OPEN_APP to "Single action: open or launch an app on the phone",
+        LocalCapability.CALL to "Place a phone call to someone",
+        LocalCapability.MESSAGE to "Send a text, SMS, WhatsApp or chat message to someone",
+        LocalCapability.SMARTHOME to "Switch, dim or brighten smart home devices in the house: lights, lamps, LEDs, plugs (not the phone's own flashlight or volume)",
+        LocalCapability.WEATHER to "Ask about the weather, temperature, rain, snow or the forecast",
+        LocalCapability.OPEN_APP to "Open or launch an app on the phone",
         // Narrow on purpose: "ditch this permanent notification" was read as a setting (0.81) and switched DND.
-        LocalCapability.DEVICE_SETTING to "Single action: switch the flashlight, Do Not Disturb, the volume (up or down) or mute (not notifications, other settings, or how Prism itself behaves)",
+        LocalCapability.DEVICE_SETTING to "Switch the phone's flashlight or Do Not Disturb, make it louder or quieter, mute or unmute it (\"Lauter\", \"Ton wieder an\"); nothing else (not notifications, Bluetooth, Wi-Fi, the screen, or how Prism behaves)",
+        LocalCapability.TIMER to "Start a timer that runs for a length of time",
     )
 
     /**
      * Call 1: one choice question, so the model weighs the options against
-     * each other in one pass. On the owner's labelled utterances this routed
-     * 115/115 with d3-mini; seven separate yes/no questions routed 64-90%.
+     * each other in one pass. `agent` is a T3 thread at once, `other` the
+     * quick assistant (Koog): general knowledge, cooking, lookups and
+     * the phone's own management stay on the phone. On the owner's labelled
+     * utterances (android/prompts/eval) this routes 144/144; the options
+     * before it routed 82%, sending "T3 thread" and "Change the wake word in
+     * Prism" to Koog and every timer to `other`.
      */
     val ROUTER_QUESTIONS: List<JevQuestion> = listOf(
         JevQuestion.Choice(
             ROUTE_ID,
-            "How should the assistant handle the user's request?",
+            "How should Prism handle what the owner says now?",
             CAPABILITY_OPTIONS.mapKeys { (cap, _) -> routeOption(cap) } + linkedMapOf(
-                ROUTE_MULTI to "Two or more of these simple actions combined in one request (e.g. a light AND a call, or the weather AND a message)",
-                ROUTE_AGENT to "Needs a full T3 agent: coding, work in a Space or repository, or substantial multi-step work",
-                ROUTE_OTHER to "Anything else: questions, quick lookups (web, phone, mail, chat), reminders, timers, chit-chat, or nothing to do",
+                ROUTE_MULTI to "Two or more of the actions above in one request (a light AND a call, the weather AND a message)",
+                ROUTE_AGENT to "Hand it to a T3 agent on a computer: the owner asks for T3, a thread or a hand-off (\"T3\", \"T3 thread\"); " +
+                    "or it is real work for a computer: coding, building, fixing or changing an app or Prism itself (its notifications, wake word, behaviour), " +
+                    "repositories, servers, the fleet, files on a notebook, installing apps, analysing logs or battery drain, research over many steps, " +
+                    "solving an exam or homework",
+                ROUTE_OTHER to "Prism's quick phone assistant answers it: a question from general knowledge (facts, numbers, prices, wages, incomes, " +
+                    "definitions, translations, health, maths, time, cooking and recipes), a quick lookup (web, mail, calendar, contacts, chats, " +
+                    "call history), a reminder or calendar entry, chit-chat, a test, a fragment, or nothing to do",
             ),
         ),
     )
@@ -149,6 +163,7 @@ object JevProtocol {
         JevQuestion.Bool(LocalCapability.WEATHER.id, "Is the user asking about the weather?"),
         JevQuestion.Bool(LocalCapability.OPEN_APP.id, "Does the user want to open or launch an app on the phone?"),
         JevQuestion.Bool(LocalCapability.DEVICE_SETTING.id, "Does the user want to change a phone setting like flashlight, volume, or do not disturb?"),
+        JevQuestion.Bool(LocalCapability.TIMER.id, "Does the user want to start a timer?"),
     )
 
     /** Call 2 (Smart Home): action, kind, whole-home, plus optional device/room choice. */
@@ -205,11 +220,17 @@ object JevProtocol {
      * The `state` System One reads: the owner's words, after the exchange just
      * before them ([earlier], "Owner: …" and "Prism: …" lines), so a follow-up
      * such as "and off again" is read as what it continues. With the context,
-     * unrelated requests still route by their own words.
+     * unrelated requests still route by their own words. [attachments] is how
+     * many photos or files came with the words ("Löse diese Prüfung" and a
+     * photo is a thread's).
      */
-    fun state(utterance: String, earlier: String = ""): String =
-        if (earlier.isBlank()) utterance
+    fun state(utterance: String, earlier: String = "", attachments: Int = 0): String {
+        val said = if (earlier.isBlank()) utterance
         else "Earlier in this conversation:\n${earlier.trim()}\n\nThe owner now says: $utterance"
+        if (attachments <= 0) return said
+        val what = if (attachments == 1) "a photo or file" else "$attachments photos or files"
+        return "$said\n\n(The owner sent $what with this message.)"
+    }
 
     /** A System One request: `questions` maps each id to a `noul` or a `choice` with `criteria`. */
     fun encodeRequest(state: String, questions: List<JevQuestion>, model: String = MODEL): String =
@@ -316,6 +337,28 @@ object JevProtocol {
         }
     }
 
+    /** The fallback reason of a message that asks for T3 by name ([ExplicitThread]). */
+    const val EXPLICIT_T3 = "explicit_t3"
+
+    /** The fallback reason of a local action picked for a message with photos or files. */
+    const val WITH_ATTACHMENTS = "attachments"
+
+    /**
+     * What Level 1 does without asking the router: a message that names T3
+     * goes to a new thread ([ExplicitThread]); null for the router to decide.
+     */
+    fun preRoute(utterance: String): RouteDecision? =
+        if (ExplicitThread.asks(utterance)) RouteDecision.Fallback(EXPLICIT_T3, needsAgent = true) else null
+
+    /**
+     * [decision] for a message with [attachments] photos or files: the
+     * router may send it to a thread (an exam to solve), but no local action
+     * takes it, as none would use what came with it ("send this to Papa"
+     * would go without the photo); Koog sees them instead.
+     */
+    fun withAttachments(decision: RouteDecision, attachments: Int): RouteDecision =
+        if (attachments > 0 && decision is RouteDecision.Local) RouteDecision.Fallback(WITH_ATTACHMENTS) else decision
+
     /** Call 1b for `multi`: every local capability with probability `> 0.7`. */
     fun routeMulti(response: JevResponse): RouteDecision {
         val matched = LocalCapability.entries.filter { cap ->
@@ -333,6 +376,26 @@ object JevProtocol {
             Regex("\\b(?:heute|today)\\b").containsMatchIn(low) -> WeatherDay.TODAY
             else -> WeatherDay.NOW
         }
+    }
+
+    /**
+     * The one prompt of a local message (LocalActionExecutor): the owner's
+     * [utterance] and each candidate room with its recent messages ([me]
+     * is the owner's Matrix ID); the answer is read with [parsePlannedMessages].
+     */
+    fun messagePlan(utterance: String, rooms: List<Pair<Matrix.Room, List<Matrix.Message>>>, me: String): String = buildString {
+        append("User request: ").append(utterance).append("\n\n")
+        append("Candidate rooms and recent messages:\n")
+        for ((room, msgs) in rooms) {
+            append("- roomId: ").append(room.id).append(" | name: ").append(room.name).append("\n")
+            for (m in msgs) {
+                val who = if (m.sender == me) "Me" else m.senderName
+                append("  ").append(who).append(": ").append(m.text).append("\n")
+            }
+        }
+        append("\nReturn ONLY a JSON array of messages to send: [{\"roomId\": \"!...\", \"body\": \"...\"}]. ")
+        append("Write each message as the owner would, in the language and tone they used, without a signature; ")
+        append("send only to the rooms the request names.")
     }
 
     /**

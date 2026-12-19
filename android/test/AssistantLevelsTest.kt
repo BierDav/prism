@@ -72,8 +72,8 @@ class AssistantLevelsTest {
             onActivity = {},
             save = {},
             storeNow = {},
-            localRoute = { text, source, _, earlier, conversation ->
-                log.add("L1:$text")
+            localRoute = { text, source, _, earlier, conversation, attachments ->
+                log.add(if (attachments > 0) "L1:$text+$attachments" else "L1:$text")
                 level1Context.add(conversation to earlier)
                 level1(text, source)
             },
@@ -399,14 +399,17 @@ class AssistantLevelsTest {
     }
 
     @Test
-    fun aMessageWithAnAttachmentSkipsLevel1() {
+    fun aMessageWithAPhotoReachesLevel1WhichCanHandItToAThread() {
         withHarness(
-            level1 = { _, _ -> LocalRouteResult.Handled("would have matched") },
+            level1 = { _, _ -> LocalRouteResult.Fallback("explicit_t3", needsAgent = true) },
         ) { h ->
-            h.post("turn off the lights", attachments = listOf(sampleImage("lamp.jpg")))
+            h.post("Exam t3", attachments = listOf(sampleImage("exam.jpg")))
             h.awaitIdle()
 
-            assertEquals(listOf("koog:turn off the lights"), h.onMain { h.log.toList() })
+            val log = h.onMain { h.log.toList() }
+            assertEquals("L1:Exam t3+1", log.first(), "Level 1 reads the words and how many photos came with them")
+            assertTrue(log.any { it.startsWith("startThread:") }, log.toString())
+            assertFalse(log.any { it.startsWith("koog:") }, "a message naming T3 never waits for Koog: $log")
         }
     }
 
@@ -564,7 +567,7 @@ class AssistantLevelsTest {
             h.awaitUntil { h.log.contains("koog:read this error") }
 
             h.onMain { h.configured = false }
-            // Level 1 doesn't look at a message with a picture; without Koog it goes to a thread.
+            // Level 1 passes on a message with a picture; without Koog it goes to a thread.
             h.post("fix this", requestId = "r1", attachments = listOf(sampleImage("photo.jpg")))
             h.awaitUntil { !h.deciding }
             h.post("turn off the lights", requestId = "r2")
@@ -578,6 +581,7 @@ class AssistantLevelsTest {
                 listOf(
                     "L1:read this error",
                     "koog:read this error",
+                    "L1:fix this+1",
                     "startThread:r1",
                     // The photo follows the new thread's launch.
                     "pictures:agent-r1:r1:1",

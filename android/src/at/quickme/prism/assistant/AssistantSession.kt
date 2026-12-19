@@ -172,8 +172,8 @@ class AssistantSession(
         },
         save = ::save,
         storeNow = { store(now = true) },
-        localRoute = { text, source, hasAssistant, earlier, conversation ->
-            LocalRouter(app).tryHandle(text, source, hasAssistant, earlier, conversation)
+        localRoute = { text, source, hasAssistant, earlier, conversation, attachments ->
+            LocalRouter(app).tryHandle(text, source, hasAssistant, earlier, conversation, attachments)
         },
         newHandoff = ::newHandoff,
         startThread = ::startThread,
@@ -255,7 +255,7 @@ class AssistantSession(
                 browserTools(app) { context } +
                 uiTools({ id -> transcript.modelSurface(id) }, { id -> transcript.surface(id)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
         } else {
-            val delegates = (phone + chat).filter { it.name in readOnlyTools } +
+            val delegates = (phone + chat).filter { it.name in quickTools } +
                 // The smart home is the quick tier's too: a request the local
                 // router hands over ("no_smarthome_devices", a target it can't
                 // place) would otherwise get "I can't control devices".
@@ -297,7 +297,7 @@ class AssistantSession(
 
     private fun escalationTool(turn: Turns.Turn) = object : AssistantTool(
         Tools.ESCALATE_T3,
-        "Transfer this conversation to a T3 thread for coding, Space work, or other substantial multi-step tasks. This ends your turn.",
+        SystemPrompt.ESCALATE_T3,
         required = listOf(stringParam("request", "The owner's task with relevant context, ready for T3 to continue")),
     ) {
         override suspend fun run(args: Args): ToolOutput {
@@ -1037,9 +1037,20 @@ class AssistantSession(
         private const val PICK_MS = 2_000L
         private const val CATALOG_MS = 10 * 60_000L
         private const val PICTURES_NOTE = "The files sent with the request above: the phone's screen as the owner sent it, and what they attached, as the original files."
-        private val readOnlyTools = setOf(
+        /**
+         * The phone tools the quick tier (Koog, foreground) runs through
+         * prism_run: lookups, and managing the phone itself, the owner's
+         * to ask of it as of Level 1 (a call Level 1 couldn't place, "Timer
+         * 1 Stunde" it couldn't read). Without them it said "starting a
+         * 1-hour timer" with no timer, and "Ruf Mama an" failed with
+         * "Unknown call: call_phone". The call guard holds them as it holds
+         * every tier's (TurnGuard).
+         */
+        private val quickTools = setOf(
             Tools.WEATHER, Tools.FIND_CONTACTS, Tools.CALL_HISTORY, Tools.CALENDAR,
             Tools.MATRIX_ROOMS, Tools.MATRIX_READ,
+            Tools.CALL, Tools.CALL_DEFAULT, Tools.TIMER, Tools.ALARM, Tools.OPEN_APP,
+            Tools.FLASHLIGHT, Tools.DND, Tools.VOLUME, Tools.MEDIA,
         )
         /** Where the time of a spoken turn goes, in logcat (VoiceInput logs there too). */
         const val LATENCY = "PrismLatency"
