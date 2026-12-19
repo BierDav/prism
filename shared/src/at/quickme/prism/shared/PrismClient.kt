@@ -186,6 +186,11 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
     suspend fun threads(): List<RunningThread> =
         decode(send("GET", "/v1/threads"), RunningThreadList.serializer()).threads
 
+    /** Recently finished top-level threads that Prism observed outside its agent list. */
+    @Throws(Exception::class)
+    suspend fun recentThreads(): List<RunningThread> =
+        decode(send("GET", "/v1/threads/recent"), RunningThreadList.serializer()).threads
+
     /** The favicon T3 shows for [projectId], or null when Prism keeps none. */
     @Throws(Exception::class)
     suspend fun projectFavicon(projectId: String): ProjectFavicon? = try {

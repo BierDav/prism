@@ -4,6 +4,51 @@ What Prism's phone assistant does about the owner's calls, music and
 audio devices. The code is in `android/src/at/quickme/prism/`; the parts
 with no Android in them are tested on a plain JVM (`./kotlin test -m android`).
 
+## Live
+
+Tap the waveform beside the composer to start Live in a Prism chat.
+You can interrupt a spoken reply by speaking, type into the same session,
+attach photos, files or the screen with the + (images go to the model as
+images, text files as their text), or mute the microphone, whose button
+stays where the mic was. Prism streams voice through the configured
+assistant gateway and saves the transcribed conversation in chat history.
+
+While Live runs, the composer shows Gemini Live's "Borealis"
+(`assistant/LiveBorealis.kt`, from the Google app 17.84): the composer plate
+fills with a band of colour from the bottom whose top edge follows the audio
+level (the microphone, or the answer while it plays), under a lit rim, with a
+soft glow round the plate. Its colours are Gemini's blues turned to the
+Material You primary (tone kept), except the thinking rainbow. It starts calm, turns paler and livelier once you
+speak, runs a wave with a rainbow rim while the model thinks, and follows the
+voice while it answers. Muted, the band sinks and the glow dims, and the mic
+shows in a filled circle. The older "gel" (`assistant/LiveGel.kt`) is kept
+for reference and deprecated. The plate and its glow fade in and out
+over 250 ms, as Gemini's do, over Borealis's own slower fade; the field's
+content crossfades with them (the hint moves to the middle, the mic turns
+into the mute toggle, the waveform into ×). The fade starts once Borealis has
+drawn a first, invisible frame, so compiling its shaders doesn't skip it. In Live, ×
+(end Live) takes the slot of the waveform and the send button; once
+something is typed, send takes it. Its buttons, × included, move between the
+overlay and the full-screen chat as one element each.
+
+Live plays Gemini Live's phone sounds from the Google app (`Earcons.kt`):
+its start and end sounds, its mute and unmute sounds, an error sound when Live
+ends on an error, and its processing sounds when an answer takes more than
+3 s (a T3 thread's tool call, say). Gemini's sounds for glasses and cars and
+for its proactive sessions have no counterpart in Prism.
+
+Live runs as a call (`assistant/LiveCall.kt`). Closing the overlay keeps it
+listening behind a call-style notification with a timer, its state, Hang up
+and Mute. On Android 16 and later it is a Live Update: a status bar chip shows
+how long Live has run. Tapping the notification opens Live's chat full screen;
+opening the assistant again returns to its chat. It ends with the
+field's ×, Hang up, a phone call, or a handoff.
+
+For a code walk, ask for a T3 thread by title or project, discuss its messages, or
+ask Prism to forward a decision or answer a pending question. Those actions
+keep the chat in Prism. A handoff ends Live and removes the waveform from
+that chat.
+
 ## What Prism knows (`AudioContext.kt`, `core/AudioState.kt`)
 
 One process-wide view, kept current from Android's own signals:
