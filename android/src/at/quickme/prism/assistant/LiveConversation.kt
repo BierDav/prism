@@ -2,12 +2,20 @@ package at.quickme.prism.assistant
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Base64
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -28,6 +36,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -77,6 +87,13 @@ internal class LiveConversation(
     private var waiting: Job? = null
     /** Gemini Live's sounds (Earcons.kt). */
     private val earcons = Earcons(context)
+    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private var communicationMode = false
+    private var selectedSpeaker = false
+    private val routeChanges = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = updateSpeakerRoute()
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = updateSpeakerRoute()
+    }
     private var ended = false
     private var ready = false
     private var held = false
@@ -88,6 +105,7 @@ internal class LiveConversation(
     private var discardAudio = false
     private var turnVersion = 0
     private var track: AudioTrack? = null
+    private var playbackEndedAt = Long.MIN_VALUE
     private val audio = ArrayDeque<ByteArray>()
     private var queuedBytes = 0
     private var offset = 0
@@ -188,6 +206,7 @@ internal class LiveConversation(
         send(LiveConversationProtocol.event("input_audio_buffer.clear"))
         interrupt(cancel = true)
         phase = Phase.OnHold
+        releaseCommunicationAudio()
         AssistFocus.release()
     }
 
@@ -306,14 +325,24 @@ internal class LiveConversation(
                 if (stale) send(LiveConversationProtocol.event("response.cancel"))
                 if (!stale) phase = Phase.Thinking
             }
-            "response.output_audio.delta" -> if (!discardAudio && !held) enqueueAudio(event)
-            "response.output_audio_transcript.done" -> if (!discardAudio && !held) answer = value
-            "response.output_audio.done" -> outputDone = true
+            "response.output_audio.delta",
+            "response.audio.delta" -> if (!discardAudio && !held) enqueueAudio(event)
+            "response.output_audio_transcript.done",
+            "response.audio_transcript.done" -> if (!discardAudio && !held) answer = value
+            "response.output_audio.done",
+            "response.audio.done" -> outputDone = true
             "response.done" -> {
                 responseActive = false
                 val response = event["response"] as? JsonObject
                 if (response?.string("status") == "completed" && !held && !discardAudio) {
-                    if (playing?.isActive != true) finishAnswer()
+                    // Chat completion follows the response, independently of when the speaker drains.
+                    val spoken = LiveConversationProtocol.spokenTranscript(response).ifBlank { answer }
+                    answer = ""
+                    if (spoken.isNotEmpty()) {
+                        transcript.addLast(Line(user = false, item = null, text = spoken))
+                        flushTranscript()
+                    }
+                    if (playing?.isActive == true) outputDone = true else finishPlayback()
                     runTools(response)
                 } else if (!held && playing?.isActive != true) phase = Phase.Listening
                 respondWhenReady()
@@ -353,58 +382,103 @@ internal class LiveConversation(
         }
     }
 
-    @SuppressLint("MissingPermission") // The overlay checks RECORD_AUDIO before opening Live.
+    private fun startCommunicationAudio() {
+        communicationMode = true
+        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        audioManager.registerAudioDeviceCallback(routeChanges, Handler(Looper.getMainLooper()))
+        updateSpeakerRoute()
+    }
+
+    private fun updateSpeakerRoute() {
+        if (!communicationMode) return
+        val devices = audioManager.availableCommunicationDevices
+        // Let Android choose an external route. Use speakerphone when only the handset is available.
+        val handsetOnly = devices.none {
+            it.type !in setOf(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE)
+        }
+        if (handsetOnly && !selectedSpeaker) {
+            val speaker = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            selectedSpeaker = speaker != null && audioManager.setCommunicationDevice(speaker)
+        } else if (!handsetOnly && selectedSpeaker) {
+            audioManager.clearCommunicationDevice()
+            selectedSpeaker = false
+        }
+    }
+
+    private fun releaseCommunicationAudio() {
+        if (!communicationMode) return
+        communicationMode = false
+        audioManager.unregisterAudioDeviceCallback(routeChanges)
+        if (selectedSpeaker) {
+            runCatching { audioManager.clearCommunicationDevice() }
+            selectedSpeaker = false
+        }
+        runCatching { audioManager.mode = AudioManager.MODE_NORMAL }
+    }
+
     private fun listen() {
-        val previous = recording
         phase = Phase.Listening
         recording = scope.launch {
-            previous?.join()
-            val ws = socket ?: return@launch
-            try {
-                withContext(Dispatchers.IO) {
-                    WakeWord.audio.hold().use {
-                        val rate = LiveConversationProtocol.SAMPLE_RATE
-                        val minimum = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                        check(minimum > 0)
-                        val mic = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate,
-                            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minimum, FRAME_BYTES * 4))
-                        var echo: AcousticEchoCanceler? = null
-                        try {
-                            check(mic.state == AudioRecord.STATE_INITIALIZED)
-                            if (AcousticEchoCanceler.isAvailable()) {
-                                echo = runCatching { AcousticEchoCanceler.create(mic.audioSessionId) }.getOrNull()
-                                runCatching { echo?.setEnabled(true) }
-                            }
-                            mic.startRecording()
-                            val bytes = ByteArray(FRAME_BYTES)
-                            while (isActive) {
-                                val count = mic.read(bytes, 0, bytes.size, AudioRecord.READ_NON_BLOCKING)
-                                check(count >= 0)
-                                if (count > 0) {
-                                    val encoded = Base64.encodeToString(bytes, 0, count, Base64.NO_WRAP)
-                                    val rms = pcmRms(bytes, 0, count)
-                                    withContext(Dispatchers.Main) {
-                                        if (!held && !muted && socket === ws) {
-                                            level = (rms / 32768f * 5f).coerceIn(0f, 1f)
-                                            if (phase != Phase.Speaking) audioLevel = rms
-                                            send(LiveConversationProtocol.event("input_audio_buffer.append") { put("audio", encoded) })
-                                        }
+            recordingLock.withLock {
+                val ws = socket ?: return@withLock
+                record(ws)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission") // The overlay checks RECORD_AUDIO before opening Live.
+    private suspend fun record(ws: WebSocket) {
+        try {
+            startCommunicationAudio()
+            withContext(Dispatchers.IO) {
+                WakeWord.audio.hold().use {
+                    val rate = LiveConversationProtocol.SAMPLE_RATE
+                    val minimum = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                    check(minimum > 0)
+                    val mic = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate,
+                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minimum, FRAME_BYTES * 4))
+                    val session = mic.audioSessionId
+                    var echo: AcousticEchoCanceler? = null
+                    try {
+                        check(mic.state == AudioRecord.STATE_INITIALIZED)
+                        if (AcousticEchoCanceler.isAvailable()) {
+                            echo = runCatching { AcousticEchoCanceler.create(session) }.getOrNull()
+                            runCatching { echo?.setEnabled(true) }
+                        }
+                        if (echo == null) Log.w("PrismLive", "Pausing microphone input during playback: acoustic echo cancellation unavailable")
+                        AudioContext.liveRecording(context, session, active = true)
+                        mic.startRecording()
+                        val bytes = ByteArray(FRAME_BYTES)
+                        while (isActive) {
+                            val count = mic.read(bytes, 0, bytes.size, AudioRecord.READ_NON_BLOCKING)
+                            check(count >= 0)
+                            if (count > 0) {
+                                val encoded = Base64.encodeToString(bytes, 0, count, Base64.NO_WRAP)
+                                val rms = pcmRms(bytes, 0, count)
+                                withContext(Dispatchers.Main) {
+                                    if (!held && !muted && socket === ws &&
+                                        (!mayBeAudible() || runCatching { echo?.enabled == true }.getOrDefault(false))
+                                    ) {
+                                        level = (rms / 32768f * 5f).coerceIn(0f, 1f)
+                                        if (phase != Phase.Speaking) audioLevel = rms
+                                        send(LiveConversationProtocol.event("input_audio_buffer.append") { put("audio", encoded) })
                                     }
                                 }
-                                delay(20)
                             }
-                        } finally {
-                            runCatching { mic.stop() }
-                            echo?.release()
-                            mic.release()
+                            delay(20)
                         }
+                    } finally {
+                        runCatching { mic.stop() }
+                        echo?.release()
+                        mic.release()
+                        AudioContext.liveRecording(context, session, active = false)
                     }
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                end("Live couldn't open the microphone.")
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            end("Live couldn't open the microphone.")
         }
     }
 
@@ -431,12 +505,16 @@ internal class LiveConversation(
                 val rate = LiveConversationProtocol.SAMPLE_RATE
                 val minimum = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
                 check(minimum > 0)
-                val player = AudioTrack.Builder().setAudioAttributes(AudioContext.ASSISTANT)
+                val player = AudioTrack.Builder().setAudioAttributes(VOICE_PLAYBACK)
                     .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
                     .setBufferSizeInBytes(maxOf(minimum, FRAME_BYTES * 2)).setTransferMode(AudioTrack.MODE_STREAM).build()
+                if (player.state != AudioTrack.STATE_INITIALIZED) {
+                    player.release()
+                    error("Live audio track was not initialized")
+                }
                 track = player
-                check(player.state == AudioTrack.STATE_INITIALIZED)
+                AudioContext.livePlayback(context, active = true)
                 player.play()
                 phase = Phase.Speaking
                 while (isActive) {
@@ -456,7 +534,7 @@ internal class LiveConversation(
                     } else if (outputDone && player.playbackHeadPosition >= writtenFrames) {
                         if (!responseActive) {
                             clearPlayback()
-                            finishAnswer()
+                            finishPlayback()
                             break
                         }
                     }
@@ -470,13 +548,17 @@ internal class LiveConversation(
         }
     }
 
-    private fun finishAnswer() {
-        if (answer.isNotEmpty()) {
-            transcript.addLast(Line(user = false, item = null, text = answer))
-            answer = ""
-            flushTranscript()
-        }
+    private fun finishPlayback() {
         if (!held) phase = if (toolCall?.isActive == true) Phase.Thinking else Phase.Listening
+    }
+
+    private fun mayBeAudible(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (track?.let { it.playbackHeadPosition < writtenFrames } == true) {
+            playbackEndedAt = now
+            return true
+        }
+        return now < playbackEndedAt + ECHO_TAIL_MS || earcons.mayBeAudible(now, ECHO_TAIL_MS)
     }
 
     /** Passes on the lines whose turn it is; with [all], also past any still waiting (dropped). */
@@ -506,6 +588,8 @@ internal class LiveConversation(
         track?.let { player ->
             runCatching { player.pause(); player.flush() }
             player.release()
+            AudioContext.livePlayback(context, active = false)
+            playbackEndedAt = SystemClock.elapsedRealtime()
         }
         track = null
         audioLevel = 0f
@@ -535,6 +619,7 @@ internal class LiveConversation(
         playing?.cancel()
         toolCall?.cancel()
         clearPlayback()
+        releaseCommunicationAudio()
         socket?.cancel()
         socket = null
         AssistFocus.release()
@@ -543,7 +628,12 @@ internal class LiveConversation(
     }
 
     companion object {
+        private val recordingLock = Mutex()
         private const val NO_GATEWAY = "Set up an HTTPS assistant gateway to go Live."
+        private val VOICE_PLAYBACK = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
 
         /** Why Live can't start with these settings, or null. */
         fun setupProblem(context: Context): String? {
@@ -555,6 +645,7 @@ internal class LiveConversation(
         private const val TRANSCRIPT_WAIT_MS = 15_000L
 
         private const val FRAME_BYTES = 960
+        private const val ECHO_TAIL_MS = 150L
         private const val MAX_AUDIO_BYTES = 1_000_000L
         /**
          * Waiting this long for an answer brings Gemini's waiting sounds; one
