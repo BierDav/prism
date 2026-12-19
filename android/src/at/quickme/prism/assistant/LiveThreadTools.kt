@@ -81,6 +81,21 @@ internal class LiveThreadTools(private val context: Context) {
     /** The inbox items call [callId] handed the model, once its output was sent. */
     fun delivered(callId: String): List<LiveInboxItem>? = pendingDelivery.remove(callId)
 
+    /** A local fallback when Realtime calls a remote tool without speaking. */
+    fun progressNotice(call: Call): String? {
+        if (call.args == null) return null
+        return when (call.name) {
+            "list_threads" -> "I'll look for the matching thread."
+            "read_thread" -> "I'll check what the thread has done."
+            "send_message" -> "I'll send your message to the thread."
+            "watch_thread" -> "I'll set up the watch and check that it was accepted."
+            "list_watches", "cancel_watch" -> "I'll check the watch with Prism."
+            "check_inbox" -> "I'll check for updates from your watched threads."
+            "list_questions", "answer_question" -> "I'll check the pending question with T3."
+            else -> null
+        }
+    }
+
     suspend fun run(call: Call, current: () -> Boolean): String {
         val args = call.args ?: return "Invalid arguments."
         val id = args.string("id").trim()
@@ -325,6 +340,9 @@ internal class LiveThreadTools(private val context: Context) {
         /** Live's instructions for the Realtime model. */
         const val INSTRUCTIONS =
             "You are Prism, the owner's conversational assistant. Keep spoken responses brief. " +
+                "Before the first remote tool call for a request, say one short sentence in the owner's language about what you will do. " +
+                "Then call the tool in the same response. For a series of calls, give one notice for the whole task. " +
+                "After the tools return, tell the owner what you found, what was confirmed, or what failed. " +
                 "When the owner asks about T3 work, find the relevant thread, read its progress a page at a time, and discuss it; " +
                 "read_thread with view changes shows what a thread changed. If the destination is ambiguous, ask. " +
                 "When the owner wants to hear back from a thread later, use watch_thread with their condition; set announce only if they asked to be told out loud. " +
