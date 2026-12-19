@@ -82,23 +82,26 @@ data class CallNotice(val app: String, val incoming: Boolean)
 internal class LivePlaybackStreams<T> {
     private var beforeStart: Set<T>? = null
     private var current: T? = null
-    private val released = mutableSetOf<T>()
+    private val released = mutableMapOf<T, Long>()
 
-    fun starting(snapshot: Set<T>) {
-        released.retainAll(snapshot)
+    fun starting(snapshot: Set<T>, now: Long) {
+        pruneReleased(snapshot, now)
         beforeStart = snapshot
     }
 
-    fun stopped(snapshot: Set<T>) {
-        hasForeign(snapshot)
-        current?.let { released.add(it) }
+    fun stopped(snapshot: Set<T>, now: Long, releaseUntil: Long) {
+        // A newly observed player is only a candidate. If the snapshot has
+        // competing players, do not carry the candidate over after teardown.
+        if (!hasForeign(snapshot, now)) {
+            current?.takeIf { it in snapshot }?.let { released[it] = releaseUntil }
+        }
         current = null
         beforeStart = null
     }
 
-    fun hasForeign(snapshot: Set<T>): Boolean {
-        released.retainAll(snapshot)
-        val remaining = snapshot - released
+    fun hasForeign(snapshot: Set<T>, now: Long): Boolean {
+        pruneReleased(snapshot, now)
+        val remaining = snapshot - released.keys
         val before = beforeStart
         if (before != null) {
             val newStreams = remaining - before
@@ -110,6 +113,10 @@ internal class LivePlaybackStreams<T> {
             }
         }
         return remaining.any { it != current }
+    }
+
+    private fun pruneReleased(snapshot: Set<T>, now: Long) {
+        released.entries.removeAll { (player, until) -> player !in snapshot || until <= now }
     }
 }
 

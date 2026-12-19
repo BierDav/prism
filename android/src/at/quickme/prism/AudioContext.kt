@@ -79,10 +79,13 @@ object AudioContext {
     /** Live has one current reply track. Main thread only. */
     internal fun livePlayback(c: Context, active: Boolean) {
         val audio = c.getSystemService(AudioManager::class.java)
+        val now = SystemClock.uptimeMillis()
         synchronized(livePlaybacks) {
             val snapshot = voicePlaybacks(audio)
-            if (active) livePlaybacks.starting(snapshot) else livePlaybacks.stopped(snapshot)
+            if (active) livePlaybacks.starting(snapshot, now)
+            else livePlaybacks.stopped(snapshot, now, now + STREAM_RELEASE_MS)
         }
+        if (!active) main.postDelayed({ refresh(c) }, STREAM_RELEASE_MS)
     }
 
     private fun voicePlaybacks(audio: AudioManager) = audio.activePlaybackConfigurations.filter {
@@ -177,7 +180,7 @@ object AudioContext {
         val now = SystemClock.uptimeMillis()
         val ownRecordings = liveRecordings.filterValues { it > now }
         val foreignPlayback = synchronized(livePlaybacks) {
-            livePlaybacks.hasForeign(voicePlaybacks(audio))
+            livePlaybacks.hasForeign(voicePlaybacks(audio), now)
         }
         val recordings = audio.activeRecordingConfigurations.filter {
             it.clientAudioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION

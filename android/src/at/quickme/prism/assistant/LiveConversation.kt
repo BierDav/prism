@@ -8,6 +8,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRouting
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
@@ -89,10 +90,10 @@ internal class LiveConversation(
     private val earcons = Earcons(context)
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private var communicationMode = false
-    private var selectedSpeaker = false
+    private var requestedRoute: Int? = null
     private val routeChanges = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = updateSpeakerRoute()
-        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = updateSpeakerRoute()
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = updateCommunicationRoute()
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = updateCommunicationRoute()
     }
     private var ended = false
     private var ready = false
@@ -386,22 +387,36 @@ internal class LiveConversation(
         communicationMode = true
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         audioManager.registerAudioDeviceCallback(routeChanges, Handler(Looper.getMainLooper()))
-        updateSpeakerRoute()
+        updateCommunicationRoute()
     }
 
-    private fun updateSpeakerRoute() {
+    private fun updateCommunicationRoute() {
         if (!communicationMode) return
         val devices = audioManager.availableCommunicationDevices
-        // Let Android choose an external route. Use speakerphone when only the handset is available.
-        val handsetOnly = devices.none {
-            it.type !in setOf(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE)
+        val headsets = devices.filter {
+            when (it.type) {
+                AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET -> true
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET -> AudioContext.kind(context, it).onEars
+                else -> false
+            }
         }
-        if (handsetOnly && !selectedSpeaker) {
-            val speaker = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-            selectedSpeaker = speaker != null && audioManager.setCommunicationDevice(speaker)
-        } else if (!handsetOnly && selectedSpeaker) {
+        val current = audioManager.communicationDevice
+        // A communication headset selection routes both the reply and the matching microphone.
+        val headset = headsets.firstOrNull { it.id == current?.id } ?: headsets.firstOrNull()
+        val handsetOnly = devices.all {
+            when (it.type) {
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE -> true
+                else -> false
+            }
+        }
+        val route = headset ?: devices.firstOrNull { handsetOnly && it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+        if (route?.id == requestedRoute) return
+        if (route != null && runCatching { audioManager.setCommunicationDevice(route) }.getOrDefault(false)) {
+            requestedRoute = route.id
+        } else if (requestedRoute != null) {
             audioManager.clearCommunicationDevice()
-            selectedSpeaker = false
+            requestedRoute = null
         }
     }
 
@@ -409,9 +424,9 @@ internal class LiveConversation(
         if (!communicationMode) return
         communicationMode = false
         audioManager.unregisterAudioDeviceCallback(routeChanges)
-        if (selectedSpeaker) {
+        if (requestedRoute != null) {
             runCatching { audioManager.clearCommunicationDevice() }
-            selectedSpeaker = false
+            requestedRoute = null
         }
         runCatching { audioManager.mode = AudioManager.MODE_NORMAL }
     }
@@ -438,6 +453,9 @@ internal class LiveConversation(
                     val mic = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate,
                         AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minimum, FRAME_BYTES * 4))
                     val session = mic.audioSessionId
+                    val micRoute = AudioRouting.OnRoutingChangedListener {
+                        Log.d("PrismLive", "Microphone audio device type: ${it.routedDevice?.type}")
+                    }
                     var echo: AcousticEchoCanceler? = null
                     try {
                         check(mic.state == AudioRecord.STATE_INITIALIZED)
@@ -447,6 +465,7 @@ internal class LiveConversation(
                         }
                         if (echo == null) Log.w("PrismLive", "Pausing microphone input during playback: acoustic echo cancellation unavailable")
                         AudioContext.liveRecording(context, session, active = true)
+                        mic.addOnRoutingChangedListener(micRoute, Handler(Looper.getMainLooper()))
                         mic.startRecording()
                         val bytes = ByteArray(FRAME_BYTES)
                         while (isActive) {
@@ -468,6 +487,7 @@ internal class LiveConversation(
                             delay(20)
                         }
                     } finally {
+                        mic.removeOnRoutingChangedListener(micRoute)
                         runCatching { mic.stop() }
                         echo?.release()
                         mic.release()
