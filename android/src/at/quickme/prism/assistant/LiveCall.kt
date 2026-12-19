@@ -100,11 +100,14 @@ internal object LiveCall {
 class LiveCallService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var shown = false
+    /** The conversation this service is for: ending, it ends only that one (a new Live may have begun). */
+    private var served: LiveConversation? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val conversation = LiveCall.current
+        if (conversation != null) served = conversation
         when (intent?.action) {
             HANG_UP -> conversation?.end()
             MUTE -> conversation?.toggleMute()
@@ -130,7 +133,10 @@ class LiveCallService : Service() {
                 snapshotFlow { LiveCall.current?.let { it.phase to it.muted } }.collect { state ->
                     val now = LiveCall.current
                     if (state == null || now == null) stopSelf()
-                    else getSystemService(NotificationManager::class.java).notify(ID, build(now))
+                    else {
+                        served = now
+                        getSystemService(NotificationManager::class.java).notify(ID, build(now))
+                    }
                 }
             }
         }
@@ -142,7 +148,7 @@ class LiveCallService : Service() {
         scope.cancel()
         // Android stopped the service while Live still ran: without it the
         // microphone may not go on, so Live ends too.
-        LiveCall.current?.end("Live stopped.")
+        LiveCall.current?.takeIf { it === served }?.end("Live stopped.")
         super.onDestroy()
     }
 
