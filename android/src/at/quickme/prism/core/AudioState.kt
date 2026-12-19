@@ -73,6 +73,9 @@ data class AudioInputs(
     val callNotification: CallNotice? = null,
     /** Where Prism's own sound would play now (USAGE_ASSISTANT's devices). */
     val assistantOut: AudioOut = AudioOut.SPEAKER,
+    /** Prism requested communication mode for Live. Playback alone could be a voice message. */
+    val liveCommunication: Boolean = false,
+    val foreignVoiceRecording: Boolean = false,
 )
 
 /** A call app's notification about a call: the app's name and whether it rings. */
@@ -159,7 +162,8 @@ data class AudioState(
             }
             if (cellular) return AudioState(Call.IN_CALL, where = i.communicationDevice ?: AudioOut.EARPIECE, assistantOut = out)
             if (ringing || i.mode == MODE_CALL_SCREENING) return AudioState(Call.RINGING, assistantOut = out)
-            val voipEvidence = i.telecomInCall || i.voiceStreamActive || (notice != null && !notice.incoming)
+            val voiceEvidence = if (i.liveCommunication) i.foreignVoiceRecording else i.voiceStreamActive
+            val voipEvidence = i.telecomInCall || voiceEvidence || (notice != null && !notice.incoming)
             if (i.mode == MODE_RINGTONE && (i.telecomInCall || notice != null)) {
                 return AudioState(Call.RINGING, app = notice?.app, assistantOut = out)
             }

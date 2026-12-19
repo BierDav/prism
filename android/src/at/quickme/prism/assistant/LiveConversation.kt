@@ -388,6 +388,7 @@ internal class LiveConversation(
 
     private fun startCommunicationAudio() {
         communicationMode = true
+        AudioContext.liveCommunication = true
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         audioManager.addOnCommunicationDeviceChangedListener(context.mainExecutor, communicationRouteChanged)
         audioManager.registerAudioDeviceCallback(routeChanges, Handler(Looper.getMainLooper()))
@@ -399,8 +400,8 @@ internal class LiveConversation(
         val devices = audioManager.availableCommunicationDevices
         val headsets = devices.filter {
             when (it.type) {
-                AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET -> true
-                AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET -> AudioContext.kind(context, it).onEars
+                AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET -> true
                 else -> false
             }
         }
@@ -434,6 +435,7 @@ internal class LiveConversation(
             requestedRoute = null
         }
         runCatching { audioManager.mode = AudioManager.MODE_NORMAL }
+        AudioContext.liveCommunication = false
     }
 
     private fun listen() {

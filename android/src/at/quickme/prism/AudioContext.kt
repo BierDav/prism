@@ -65,6 +65,7 @@ object AudioContext {
 
     // Audio service snapshots can still contain released streams. Long.MAX_VALUE means active.
     @Volatile private var liveRecordings = emptyMap<Int, Long>()
+    @Volatile internal var liveCommunication = false
 
     /** Live serializes updates to its recorder across conversations. */
     internal fun liveRecording(c: Context, session: Int, active: Boolean) {
@@ -175,6 +176,8 @@ object AudioContext {
             mode = audio.mode,
             communicationDevice = audio.communicationDevice?.let { kind(a, it) },
             voiceStreamActive = foreignPlayback || foreignRecording,
+            liveCommunication = liveCommunication,
+            foreignVoiceRecording = foreignRecording,
             callNotification = notice,
             assistantOut = assistantOut(a, audio),
         )
