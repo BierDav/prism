@@ -126,9 +126,9 @@ watch the owner asked to hear about. It speaks only when all of these hold:
 - At least 10 seconds have passed since anything happened.
 - At least a minute has passed since the last announcement.
 
-During an announcement the microphone's audio is held back from the model.
-If the owner talks over it, the announcement stops at once, the held audio
-goes to the model, and the row stays unread. A row counts as read
+During an announcement Live sends silence to the model. Sending a typed
+message or putting Live on hold stops the announcement and leaves the row
+unread. A row counts as read
 (`POST /v1/live/inbox/ack` with its key and version) only after its sentence
 has played to the end, or after the `check_inbox` output carrying it was
 sent. An ack names a version, so a newer version of the same row is unread

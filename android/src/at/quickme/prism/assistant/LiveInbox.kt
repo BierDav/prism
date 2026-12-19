@@ -27,7 +27,7 @@ import kotlinx.coroutines.launch
  * `check_inbox`, and says one short local sentence for a watch the owner
  * opted in to hearing from, only when [LiveAttention] finds the floor free.
  * An item counts as read once its words reached the owner: the tool output
- * sent to the model, or the sentence played to its end. A barge-in leaves it
+ * sent to the model, or the sentence played to its end. An interruption leaves it
  * unread. Acknowledgements name the item's version, so a reconnect, a
  * duplicate wake or a replay never marks newer news read.
  */

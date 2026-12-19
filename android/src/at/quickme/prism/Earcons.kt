@@ -44,11 +44,9 @@ import android.util.Log
 private const val GOOGLE = "com.google.android.googlequicksearchbox"
 
 internal class Earcons(private val context: Context) {
-    private val active = mutableSetOf<MediaPlayer>()
-    private var lastStoppedAt = Long.MIN_VALUE
-
-    /** Whether sound from this instance can still be reaching the microphone. Main thread only. */
-    fun mayBeAudible(now: Long, tailMs: Long): Boolean = active.isNotEmpty() || now < lastStoppedAt + tailMs
+    /** Whether a chime can still have reached this microphone frame. Main thread only. */
+    fun mayBeAudible(frameStartedAt: Long, tailMs: Long): Boolean =
+        playing.isNotEmpty() || frameStartedAt < lastStoppedAt + tailMs
 
     private val audio = context.getSystemService(AudioManager::class.java)
     private val google: Context? = try {
@@ -93,8 +91,8 @@ internal class Earcons(private val context: Context) {
     }
 
     private fun release(player: MediaPlayer) {
-        playing -= player
-        if (active.remove(player)) lastStoppedAt = SystemClock.elapsedRealtime()
+        if (!playing.remove(player)) return
+        lastStoppedAt = SystemClock.elapsedRealtime()
         player.release()
     }
 
@@ -112,6 +110,7 @@ internal class Earcons(private val context: Context) {
             val player = MediaPlayer.create(google, id, attributes, audio.generateAudioSessionId()) ?: return null
             // Held until it ends: a player nothing refers to is released when it is collected, mid-sound.
             player.setOnCompletionListener(::release)
+            player.setOnErrorListener { failed, _, _ -> release(failed); true }
             try {
                 player.start()
             } catch (e: IllegalStateException) {
@@ -119,7 +118,6 @@ internal class Earcons(private val context: Context) {
                 throw e
             }
             playing += player
-            active += player
             return player
         } catch (e: RuntimeException) {
             Log.w("PrismEarcons", "could not play $name", e)
@@ -130,6 +128,7 @@ internal class Earcons(private val context: Context) {
     private companion object {
         /** Process-wide: the mic's closing sound often outlives the overlay that played it. Main thread only. */
         val playing = mutableSetOf<MediaPlayer>()
+        var lastStoppedAt = Long.MIN_VALUE
         const val LIVE_WAITING = 4
     }
 }
