@@ -6,6 +6,18 @@ import kotlin.test.assertEquals
 
 class LiveConversationProtocolTest {
     @Test
+    fun renewsNearGatewayExpiryEvenWhenItsSessionIsShort() {
+        val session = Json.parseToJsonElement("""{"expires_at":1060}""").jsonObject
+        assertEquals(54_000L, LiveConversationProtocol.renewalDelayMs(session, nowSeconds = 1_000))
+        assertEquals(1_000L, LiveConversationProtocol.renewalDelayMs(session, nowSeconds = 1_061))
+    }
+
+    @Test
+    fun renewsBeforeTheDocumentedSessionLimitWhenExpiryIsUnavailable() {
+        assertEquals(58 * 60 * 1_000L, LiveConversationProtocol.renewalDelayMs(null, nowSeconds = 1_000))
+    }
+
+    @Test
     fun readsSpokenReplyFromCompletedResponse() {
         val response = Json.parseToJsonElement("""
             {"status":"completed","output":[

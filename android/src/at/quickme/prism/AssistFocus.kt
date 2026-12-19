@@ -3,9 +3,9 @@
 // speech. The overlay takes it as the mic opens and holds it through the turn
 // the voice started; it lets go when the turn ends, when listening ends with
 // nothing to send, is cancelled or fails, and when the overlay closes, stops
-// or is destroyed (AssistActivity). So a forgotten release can't keep the
-// owner's music paused, the hold also ends on its own after [MAX_HOLD_MS],
-// and there is only ever one request, abandoned with the same object that
+// or is destroyed (AssistActivity). One-shot listening also expires after
+// [MAX_HOLD_MS]. Live holds focus until the call ends, goes on hold, or loses
+// focus. There is only ever one request, abandoned with the same object that
 // asked. Typed turns take no focus.
 //
 // Prism never sends a play key to bring back what it paused: the app that
@@ -58,13 +58,18 @@ object AssistFocus {
 
     /**
      * Takes focus for listening, [onLoss] stopping it should another app
-     * take it. While it holds, a second take only swaps [onLoss]. False when
-     * Android refused (a call holds focus): listening goes on without.
+     * take it. [forLiveCall] ties the hold to the call's lifecycle. While
+     * focus is held, a second take updates the callback and expiry policy.
+     * Returns false when Android refuses the request.
      * Main thread.
      */
-    fun take(c: Context, onLoss: () -> Unit): Boolean {
+    fun take(c: Context, forLiveCall: Boolean = false, onLoss: () -> Unit): Boolean {
         this.onLoss = onLoss
-        if (request != null) return true
+        if (request != null) {
+            if (forLiveCall) main.removeCallbacks(expire)
+            else if (!main.hasCallbacks(expire)) main.postDelayed(expire, MAX_HOLD_MS)
+            return true
+        }
         val am = c.applicationContext.getSystemService(AudioManager::class.java)
         val r = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
             .setAudioAttributes(AudioContext.ASSISTANT)
@@ -84,7 +89,7 @@ object AssistFocus {
         }
         audio = am
         request = r
-        main.postDelayed(expire, MAX_HOLD_MS)
+        if (!forLiveCall) main.postDelayed(expire, MAX_HOLD_MS)
         return true
     }
 

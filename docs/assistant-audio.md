@@ -44,6 +44,24 @@ how long Live has run. Tapping the notification opens Live's chat full screen;
 opening the assistant again returns to its chat. It ends with the
 field's ×, Hang up, a phone call, or a handoff.
 
+Live keeps its call and chat open with the screen locked or when the gateway
+connection drops. The call
+notification shows reconnecting while Prism opens a fresh session and restores
+recent messages from the chat. Near session expiry Prism renews the connection
+between turns when it can. Speech during a disconnected interval is dropped,
+and interrupted tool calls are never automatically retried.
+
+Reply audio plays on a background worker. It keeps unplayed audio until Android
+reports playback progress, so a stalled output track can be rebuilt and resume
+from that position. If the output still fails after recovery, Prism plays the
+error sound and leaves the call open for the next turn.
+
+For a long-call test, start `phone-adb logcat -v threadtime -s PrismLive:V`
+before opening Live and keep the capture running through the issue. The log
+groups events by call and connection attempt and records setup and outage
+timings, route types, stalls, rebuilds, and reply buffer sizes. These events
+contain no audio, transcripts, or credentials.
+
 For a code walk, ask for a T3 thread by title or project, discuss its messages, or
 ask Prism to forward a decision or answer a pending question. Those actions
 keep the chat in Prism. A handoff ends Live and removes the waveform from

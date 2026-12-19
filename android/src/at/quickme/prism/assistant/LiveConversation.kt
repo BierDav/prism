@@ -2,14 +2,12 @@ package at.quickme.prism.assistant
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioRouting
-import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.os.Handler
@@ -31,6 +29,7 @@ import at.quickme.prism.wake.WakeWord
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -52,7 +51,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 
-/** One foreground voice session. Socket events and playback state are consumed on Main. */
+/** One foreground voice call. Socket events and call state are consumed on Main. */
 internal class LiveConversation(
     private val context: Context,
     private val scope: CoroutineScope,
@@ -61,7 +60,7 @@ internal class LiveConversation(
     private val onAnswer: (String) -> Unit,
     private val onEnd: (String?) -> Unit,
 ) {
-    enum class Phase { Connecting, Listening, Thinking, Speaking, OnHold }
+    enum class Phase { Connecting, Reconnecting, Listening, Thinking, Speaking, OnHold }
 
     var phase by mutableStateOf(Phase.Connecting)
         private set
@@ -81,7 +80,19 @@ internal class LiveConversation(
     val startedAt = System.currentTimeMillis()
 
     private var socket: WebSocket? = null
+    @Volatile private var captureSocket: WebSocket? = null
     private var deadline: Job? = null
+    private var renewal: Job? = null
+    private var reconnecting: Job? = null
+    private lateinit var request: Request
+    private lateinit var instructions: String
+    private lateinit var history: () -> List<Pair<String, String>>
+    private var retry = 0
+    private val callStartedAt = SystemClock.elapsedRealtime()
+    private var disconnectedAt = callStartedAt
+    private var connectionAttempt = 0
+    private var started = false
+    private var speechActive = false
     private var recording: Job? = null
     private var playing: Job? = null
     private var toolCall: Job? = null
@@ -92,7 +103,10 @@ internal class LiveConversation(
     private var communicationMode = false
     private var requestedRoute: Int? = null
     private val communicationRouteChanged = AudioManager.OnCommunicationDeviceChangedListener { device ->
-        if (communicationMode) track?.setPreferredDevice(device)
+        if (communicationMode) {
+            playback?.route = device
+            log("output route type=" + device?.type)
+        }
     }
     private val routeChanges = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = updateCommunicationRoute()
@@ -108,15 +122,11 @@ internal class LiveConversation(
     private var responseActive = false
     private var discardAudio = false
     private var turnVersion = 0
-    private var track: AudioTrack? = null
+    private var playback: LivePlayback? = null
+    private var playbackSocket: WebSocket? = null
     private var playbackEndedAt = Long.MIN_VALUE
-    private val audio = ArrayDeque<ByteArray>()
-    private var queuedBytes = 0
-    private var offset = 0
-    private var writtenFrames = 0
     private var audioItem = ""
     private var contentIndex = 0
-    private var outputDone = false
     private var answer = ""
     /**
      * The chat's lines in the order they happened, each going out once it
@@ -129,7 +139,7 @@ internal class LiveConversation(
     private class Line(val user: Boolean, val item: String?, var text: String?)
     private val handledCalls = HashSet<String>()
 
-    fun start(instructions: String, history: List<Pair<String, String>>) {
+    fun start(instructions: String, history: () -> List<Pair<String, String>>) {
         val url = Settings.assistantUrl(context).trimEnd('/').removeSuffix("/v1").toHttpUrlOrNull()
         val key = Settings.assistantApiKey(context)
         if (url == null || !url.isHttps || key.isBlank()) {
@@ -137,30 +147,57 @@ internal class LiveConversation(
             return
         }
         if (!takeFocus()) return
-        val request = Request.Builder()
+        this.instructions = instructions
+        this.history = history
+        request = Request.Builder()
             .url(url.newBuilder().addPathSegments("v1/realtime").addQueryParameter("model", LiveConversationProtocol.MODEL).build())
             .header("Authorization", "Bearer $key")
             .build()
+        connect()
+    }
+
+    private fun connect() {
+        val connectingAt = SystemClock.elapsedRealtime()
+        connectionAttempt++
+        log("gateway connecting retry=$retry")
         deadline = scope.launch {
             delay(15_000)
-            end("Live couldn't connect. Try again.")
+            connectionLost("setup timeout")
         }
         socket = client.newWebSocket(request, object : WebSocketListener() {
+            private var session: JsonObject? = null
+
             override fun onMessage(webSocket: WebSocket, text: String) {
                 scope.launch {
                     if (socket !== webSocket) return@launch
                     val event = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return@launch
                     when (event.string("type")) {
-                        "session.created" -> send(LiveConversationProtocol.configure(instructions, tools.schemas))
+                        "session.created" -> {
+                            session = event["session"] as? JsonObject
+                            send(LiveConversationProtocol.configure(instructions, tools.schemas))
+                        }
                         "session.updated" -> if (!ready) {
+                            for ((role, line) in history()) {
+                                if (!send(LiveConversationProtocol.text(role, line))) return@launch
+                            }
                             deadline?.cancel()
+                            retry = 0
                             ready = true
-                            history.forEach { (role, text) -> send(LiveConversationProtocol.text(role, text)) }
-                            if (!ended) {
+                            captureSocket = webSocket
+                            val delayMs = LiveConversationProtocol.renewalDelayMs(session, System.currentTimeMillis() / 1000)
+                            val now = SystemClock.elapsedRealtime()
+                            log("gateway ready setupMs=" + (now - connectingAt) +
+                                " offlineMs=" + (now - disconnectedAt) + " renewInMs=$delayMs")
+                            scheduleRenewal(webSocket, delayMs)
+                            if (!started) {
+                                started = true
                                 earcons.liveStart()
-                                listen()
                                 waiting = scope.launch { snapshotFlow { phase }.collectLatest { if (it == Phase.Thinking) waitSounds() } }
                             }
+                            if (held) phase = Phase.OnHold
+                            else if (recording?.isActive != true) listen()
+                            else if (playing?.isActive == true) phase = Phase.Speaking
+                            else finishPlayback()
                         }
                         else -> receive(event)
                     }
@@ -168,19 +205,76 @@ internal class LiveConversation(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                val message = when (response?.code) {
-                    401, 403 -> "The assistant gateway didn't authorize Live."
-                    404, 501 -> "The assistant gateway doesn't offer Live audio."
-                    else -> "Live lost its connection. Try again."
-                }
+                val code = response?.code
                 response?.close()
-                scope.launch { if (socket === webSocket) end(message) }
+                scope.launch {
+                    if (socket !== webSocket) return@launch
+                    when (code) {
+                        401, 403 -> end("The assistant gateway didn't authorize Live.")
+                        404, 501 -> end("The assistant gateway doesn't offer Live audio.")
+                        else -> connectionLost("socket failure (" + (code ?: t.javaClass.simpleName) + ")")
+                    }
+                }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                scope.launch { if (socket === webSocket) end("The Live connection ended.") }
+                scope.launch { if (socket === webSocket) connectionLost("socket closed ($code)") }
             }
         })
+    }
+
+    private fun scheduleRenewal(ws: WebSocket, delayMs: Long) {
+        renewal = scope.launch {
+            delay(delayMs)
+            while (socket === ws && ready) {
+                if (!speechActive && !needsResponse && !responseRequested && !responseActive &&
+                    playing?.isActive != true && toolCall?.isActive != true && transcript.isEmpty()
+                ) {
+                    connectionLost("scheduled session renewal", scheduled = true)
+                    break
+                }
+                delay(1_000)
+            }
+        }
+    }
+
+    private fun connectionLost(reason: String, scheduled: Boolean = false) {
+        val old = socket ?: return
+        if (ready) disconnectedAt = SystemClock.elapsedRealtime()
+        captureSocket = null
+        socket = null
+        ready = false
+        deadline?.cancel()
+        renewal?.cancel()
+        if (scheduled) old.close(1000, null) else old.cancel()
+        log("gateway disconnected reason=$reason phase=$phase replyActive=$responseActive " +
+            "speechActive=$speechActive output=" + playback?.diagnostics())
+        if (responseActive) {
+            playing?.cancel()
+            clearPlayback()
+            answer = ""
+        }
+        responseActive = false
+        responseRequested = false
+        needsResponse = false
+        speechActive = false
+        turnVersion++
+        handledCalls.clear()
+        flushTranscript(all = true)
+        level = 0f
+        if (!started && retry >= 2) {
+            end("Live couldn't connect. Try again.")
+            return
+        }
+        if (!held) phase = if (started) Phase.Reconnecting else Phase.Connecting
+        reconnecting?.cancel()
+        reconnecting = scope.launch {
+            if (!scheduled) {
+                delay(1_000L shl retry)
+                retry = (retry + 1).coerceAtMost(5)
+            }
+            connect()
+        }
     }
 
     private fun takeFocus(): Boolean {
@@ -189,25 +283,26 @@ internal class LiveConversation(
             end(unavailable)
             return false
         }
-        if (AssistFocus.take(context, onLoss = { end("Live stopped when another app took audio focus.") })) return true
+        if (AssistFocus.take(context, forLiveCall = true) { end("Live stopped when another app took audio focus.") }) return true
         end("Live couldn't take audio focus.")
         return false
     }
 
     fun hold() {
-        if (!ready || ended) return
+        if (!started || ended) return
         if (held) {
             if (!takeFocus()) return
             held = false
-            listen()
+            if (ready) listen() else phase = Phase.Reconnecting
             respondWhenReady()
             return
         }
         held = true
+        speechActive = false
         turnVersion++
         recording?.cancel()
         level = 0f
-        send(LiveConversationProtocol.event("input_audio_buffer.clear"))
+        if (ready) send(LiveConversationProtocol.event("input_audio_buffer.clear"))
         interrupt(cancel = true)
         phase = Phase.OnHold
         releaseCommunicationAudio()
@@ -219,6 +314,7 @@ internal class LiveConversation(
         muted = !muted
         if (muted) earcons.liveMute() else earcons.liveUnmute()
         if (muted) {
+            speechActive = false
             level = 0f
             if (phase != Phase.Speaking) audioLevel = 0f
             // Before the session is set up nothing was sent yet.
@@ -235,6 +331,7 @@ internal class LiveConversation(
         if (!ready || ended || held || (text.isBlank() && files.isEmpty())) return false
         turnVersion++
         interrupt(cancel = true)
+        if (!ready) return false
         val parts = buildList {
             if (text.isNotBlank()) add(LiveConversationProtocol.Part.Text(text))
             files.forEach { file ->
@@ -279,7 +376,9 @@ internal class LiveConversation(
     }
 
     private fun respondWhenReady() {
-        if (needsResponse && !held && !responseRequested && !responseActive && toolCall?.isActive != true) {
+        if (ready && needsResponse && !held && !responseRequested && !responseActive &&
+            playback == null && toolCall?.isActive != true
+        ) {
             needsResponse = false
             requestedTurn = turnVersion
             responseRequested = send(LiveConversationProtocol.event("response.create"))
@@ -290,13 +389,15 @@ internal class LiveConversation(
         val value = event.string("transcript").trim()
         when (event.string("type")) {
             "input_audio_buffer.speech_started" -> if (!held) {
+                speechActive = true
                 turnVersion++
                 needsResponse = false
                 interrupt(cancel = false)
-                phase = Phase.Listening
+                if (ready) phase = Phase.Listening
             }
             "input_audio_buffer.speech_stopped" -> if (!held) phase = Phase.Thinking
             "input_audio_buffer.committed" -> if (!held) {
+                speechActive = false
                 val line = Line(user = true, item = event.string("item_id"), text = null)
                 transcript.addLast(line)
                 // No transcript in time (the gateway may not transcribe):
@@ -327,17 +428,16 @@ internal class LiveConversation(
                 val stale = held || requestedTurn != turnVersion
                 discardAudio = stale
                 if (stale) send(LiveConversationProtocol.event("response.cancel"))
-                if (!stale) phase = Phase.Thinking
+                else phase = Phase.Thinking
             }
             "response.output_audio.delta",
             "response.audio.delta" -> if (!discardAudio && !held) enqueueAudio(event)
             "response.output_audio_transcript.done",
             "response.audio_transcript.done" -> if (!discardAudio && !held) answer = value
-            "response.output_audio.done",
-            "response.audio.done" -> outputDone = true
             "response.done" -> {
                 responseActive = false
                 val response = event["response"] as? JsonObject
+                playback?.finish()
                 if (response?.string("status") == "completed" && !held && !discardAudio) {
                     // Chat completion follows the response, independently of when the speaker drains.
                     val spoken = LiveConversationProtocol.spokenTranscript(response).ifBlank { answer }
@@ -346,7 +446,7 @@ internal class LiveConversation(
                         transcript.addLast(Line(user = false, item = null, text = spoken))
                         flushTranscript()
                     }
-                    if (playing?.isActive == true) outputDone = true else finishPlayback()
+                    if (playback == null) finishPlayback()
                     runTools(response)
                 } else if (!held && playing?.isActive != true) phase = Phase.Listening
                 respondWhenReady()
@@ -354,6 +454,10 @@ internal class LiveConversation(
             "error" -> {
                 val error = event["error"] as? JsonObject
                 val code = error?.string("code")
+                if (code == "session_expired" || code == "session_expired_error") {
+                    connectionLost("session expired")
+                    return
+                }
                 // Asked while one still ran: asked again once that one is done.
                 if (code == "conversation_already_has_active_response" && responseRequested) {
                     responseRequested = false
@@ -370,23 +474,34 @@ internal class LiveConversation(
         val calls = tools.completedCalls(response).filter { handledCalls.add(it.id) }
         if (calls.isEmpty()) return
         val version = turnVersion
+        val ws = socket
         phase = Phase.Thinking
-        toolCall = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 for (call in calls) {
-                    val result = if (version == turnVersion && !held) tools.run(call) { version == turnVersion && !held && !ended }
+                    val result = if (version == turnVersion && !held) tools.run(call) {
+                        socket === ws && version == turnVersion && !held && !ended
+                    }
                     else "The owner interrupted this request."
-                    if (!send(LiveConversationProtocol.toolOutput(call.id, result))) return@launch
+                    if (socket !== ws || !send(LiveConversationProtocol.toolOutput(call.id, result))) return@launch
                 }
                 if (version == turnVersion) needsResponse = true
             } finally {
                 toolCall = null
-                if (!ended) respondWhenReady()
+                if (!ended) {
+                    respondWhenReady()
+                    if (socket !== ws && ready && playback == null && !responseRequested && !responseActive) {
+                        finishPlayback()
+                    }
+                }
             }
         }
+        toolCall = job
+        job.start()
     }
 
     private fun startCommunicationAudio() {
+        if (communicationMode) return
         communicationMode = true
         AudioContext.liveCommunication = true
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
@@ -443,14 +558,13 @@ internal class LiveConversation(
         phase = Phase.Listening
         recording = scope.launch {
             recordingLock.withLock {
-                val ws = socket ?: return@withLock
-                record(ws)
+                record()
             }
         }
     }
 
     @SuppressLint("MissingPermission") // The overlay checks RECORD_AUDIO before opening Live.
-    private suspend fun record(ws: WebSocket) {
+    private suspend fun record() {
         try {
             startCommunicationAudio()
             withContext(Dispatchers.IO) {
@@ -477,13 +591,14 @@ internal class LiveConversation(
                         mic.startRecording()
                         val bytes = ByteArray(FRAME_BYTES)
                         while (isActive) {
-                            val count = mic.read(bytes, 0, bytes.size, AudioRecord.READ_NON_BLOCKING)
+                            val capturedFor = captureSocket
+                            val count = mic.read(bytes, 0, bytes.size, AudioRecord.READ_BLOCKING)
                             check(count >= 0)
                             if (count > 0) {
                                 val encoded = Base64.encodeToString(bytes, 0, count, Base64.NO_WRAP)
                                 val rms = pcmRms(bytes, 0, count)
                                 withContext(Dispatchers.Main) {
-                                    if (!held && !muted && socket === ws &&
+                                    if (capturedFor != null && socket === capturedFor && !held && !muted &&
                                         (!mayBeAudible() || runCatching { echo?.enabled == true }.getOrDefault(false))
                                     ) {
                                         level = (rms / 32768f * 5f).coerceIn(0f, 1f)
@@ -492,7 +607,7 @@ internal class LiveConversation(
                                     }
                                 }
                             }
-                            delay(20)
+                            if (count == 0) delay(20)
                         }
                     } finally {
                         mic.removeOnRoutingChangedListener(micRoute)
@@ -514,75 +629,72 @@ internal class LiveConversation(
         val id = event.string("item_id")
         if (id.isEmpty()) return
         val bytes = runCatching { Base64.decode(event.string("delta"), Base64.DEFAULT) }.getOrNull() ?: return
-        if (bytes.isEmpty()) return
-        if (id != audioItem) {
+        if (bytes.isEmpty() || bytes.size % 2 != 0) return
+        val index = (event["content_index"] as? JsonPrimitive)?.intOrNull ?: 0
+        if (id != audioItem || index != contentIndex) {
             if (audioItem.isNotEmpty()) interrupt(cancel = false)
+            if (!ready) return
             discardAudio = false
             audioItem = id
-            contentIndex = (event["content_index"] as? JsonPrimitive)?.intOrNull ?: 0
+            contentIndex = index
         }
-        if (queuedBytes + bytes.size > MAX_AUDIO_BYTES) {
-            end("Live audio fell behind. Try again.")
+        val current = playback
+        if (current != null) {
+            if (!current.append(bytes)) playbackFailed("reply audio exceeded the playback buffer")
             return
         }
-        audio.addLast(bytes)
-        queuedBytes += bytes.size
-        if (playing?.isActive == true) return
+        val player = LivePlayback(audioManager.communicationDevice)
+        playback = player
+        playbackSocket = socket
+        if (!player.append(bytes)) {
+            playbackFailed("reply audio exceeded the playback buffer")
+            return
+        }
+        phase = Phase.Speaking
         playing = scope.launch {
             try {
-                val rate = LiveConversationProtocol.SAMPLE_RATE
-                val minimum = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                check(minimum > 0)
-                val player = AudioTrack.Builder().setAudioAttributes(VOICE_PLAYBACK)
-                    .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                    .setBufferSizeInBytes(maxOf(minimum, FRAME_BYTES * 2)).setTransferMode(AudioTrack.MODE_STREAM).build()
-                if (player.state != AudioTrack.STATE_INITIALIZED) {
-                    player.release()
-                    error("Live audio track was not initialized")
-                }
-                track = player
-                player.setPreferredDevice(audioManager.communicationDevice)
-                player.play()
-                phase = Phase.Speaking
-                while (isActive) {
-                    val next = audio.firstOrNull()
-                    if (next != null) {
-                        val count = player.write(next, offset, next.size - offset, AudioTrack.WRITE_NON_BLOCKING)
-                        check(count >= 0)
-                        if (count > 0) audioLevel = pcmRms(next, offset, count)
-                        writtenFrames += count / 2
-                        offset += count
-                        queuedBytes -= count
-                        if (offset == next.size) {
-                            audio.removeFirst()
-                            offset = 0
-                        }
-                        if (count > 0) continue
-                    } else if (outputDone && player.playbackHeadPosition >= writtenFrames) {
-                        if (!responseActive) {
-                            clearPlayback()
-                            finishPlayback()
-                            break
-                        }
+                player.play(::pcmRms, onRecovery = { reason ->
+                    val stats = player.diagnostics()
+                    scope.launch {
+                        if (playback === player) log("output track stopped reason=$reason $stats", warning = true)
                     }
-                    delay(10)
+                }) { rms ->
+                    scope.launch {
+                        if (playback === player) audioLevel = rms
+                    }
+                }
+                if (playback === player) {
+                    log("reply played " + player.diagnostics())
+                    clearPlayback()
+                    if (!responseActive) finishPlayback()
+                    respondWhenReady()
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                end("Live couldn't play the response.")
+            } catch (e: Exception) {
+                if (playback === player) playbackFailed("audio output failed (" + e.javaClass.simpleName + ")")
             }
         }
     }
 
+    private fun playbackFailed(reason: String) {
+        log("reply playback failed reason=$reason output=" + playback?.diagnostics(), warning = true)
+        earcons.liveError()
+        interrupt(cancel = true)
+        finishPlayback()
+    }
+
     private fun finishPlayback() {
-        if (!held) phase = if (toolCall?.isActive == true) Phase.Thinking else Phase.Listening
+        if (!held) phase = when {
+            !ready -> Phase.Reconnecting
+            toolCall?.isActive == true -> Phase.Thinking
+            else -> Phase.Listening
+        }
     }
 
     private fun mayBeAudible(): Boolean {
         val now = SystemClock.elapsedRealtime()
-        if (track?.let { it.playbackHeadPosition < writtenFrames } == true) {
+        if (playback?.audible == true) {
             playbackEndedAt = now
             return true
         }
@@ -601,47 +713,56 @@ internal class LiveConversation(
     }
 
     private fun interrupt(cancel: Boolean) {
-        if (cancel && responseActive) send(LiveConversationProtocol.event("response.cancel"))
+        val ws = socket
+        val owner = playbackSocket
         val item = audioItem
         val index = contentIndex
-        val frames = track?.playbackHeadPosition?.coerceIn(0, writtenFrames) ?: 0
+        val played = playback?.playedBytes ?: 0
         playing?.cancel()
         clearPlayback()
         answer = ""
         discardAudio = true
-        if (item.isNotEmpty()) send(LiveConversationProtocol.truncate(item, index, frames * 1000 / LiveConversationProtocol.SAMPLE_RATE))
+        if (cancel && responseActive && !send(LiveConversationProtocol.event("response.cancel"))) return
+        if (ws != null && socket === ws && ws === owner && item.isNotEmpty()) {
+            val playedMs = (played * 500L / LiveConversationProtocol.SAMPLE_RATE).toInt()
+            send(LiveConversationProtocol.truncate(item, index, playedMs))
+        }
     }
 
     private fun clearPlayback() {
-        track?.let { player ->
-            runCatching { player.pause(); player.flush() }
-            player.release()
-            playbackEndedAt = SystemClock.elapsedRealtime()
-        }
-        track = null
+        if (playback != null) playbackEndedAt = SystemClock.elapsedRealtime()
+        playback = null
+        playbackSocket = null
+        playing = null
         audioLevel = 0f
-        audio.clear()
-        queuedBytes = 0
-        offset = 0
-        writtenFrames = 0
         audioItem = ""
-        outputDone = false
     }
 
     private fun send(message: String): Boolean {
         val ws = socket ?: return false
-        if (ws.queueSize() < MAX_AUDIO_BYTES && ws.send(message)) return true
-        end("Live lost its connection. Try again.")
+        val queued = ws.queueSize()
+        if (queued < MAX_SEND_QUEUE_BYTES && ws.send(message)) return true
+        connectionLost("socket send failed outboundBytes=$queued")
         return false
+    }
+
+    private fun log(event: String, warning: Boolean = false) {
+        val elapsed = SystemClock.elapsedRealtime() - callStartedAt
+        val line = "call=$startedAt elapsedMs=$elapsed connection=$connectionAttempt $event"
+        if (warning) Log.w("PrismLive", line) else Log.i("PrismLive", line)
     }
 
     fun end(message: String? = null) {
         if (ended) return
         ended = true
+        log("call ended phase=$phase error=" + (message != null))
         waiting?.cancel()
         // Gemini's end sounds only for a session that began (its start played).
-        if (ready) if (message == null) earcons.liveEnd() else earcons.liveError()
+        if (started) if (message == null) earcons.liveEnd() else earcons.liveError()
+        captureSocket = null
         deadline?.cancel()
+        renewal?.cancel()
+        reconnecting?.cancel()
         recording?.cancel()
         playing?.cancel()
         toolCall?.cancel()
@@ -657,12 +778,6 @@ internal class LiveConversation(
     companion object {
         private val recordingLock = Mutex()
         private const val NO_GATEWAY = "Set up an HTTPS assistant gateway to go Live."
-        private val VOICE_PLAYBACK = AudioAttributes.Builder()
-            // Android routes signalling on the communication path in call mode.
-            // A distinct usage keeps Live replies out of the call guard's voice playback signal.
-            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build()
 
         /** Why Live can't start with these settings, or null. */
         fun setupProblem(context: Context): String? {
@@ -675,7 +790,7 @@ internal class LiveConversation(
 
         private const val FRAME_BYTES = 960
         private const val ECHO_TAIL_MS = 150L
-        private const val MAX_AUDIO_BYTES = 1_000_000L
+        private const val MAX_SEND_QUEUE_BYTES = 1_000_000L
         /**
          * Waiting this long for an answer brings Gemini's waiting sounds; one
          * every [WAIT_PERIOD_MS]. (Gemini's own period is a server flag, its

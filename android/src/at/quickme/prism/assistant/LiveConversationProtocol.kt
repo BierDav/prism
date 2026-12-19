@@ -7,12 +7,25 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
 /** Messages on the gateway's Realtime WebSocket. Audio is mono, signed 16-bit PCM. */
 internal object LiveConversationProtocol {
     const val SAMPLE_RATE = 24_000
     const val MODEL = "gpt-realtime"
+    private const val SESSION_LIFETIME_SECONDS = 60 * 60L
+    private const val MAX_RENEWAL_MARGIN_SECONDS = 2 * 60L
+
+    /** Start looking for a turn boundary before the gateway's session expires. */
+    fun renewalDelayMs(session: JsonObject?, nowSeconds: Long): Long {
+        val expiry = (session?.get("expires_at") as? JsonPrimitive)?.longOrNull
+        val lifetime = if (expiry != null && expiry > 0) {
+            (expiry - nowSeconds).coerceIn(0, SESSION_LIFETIME_SECONDS)
+        } else SESSION_LIFETIME_SECONDS
+        val margin = minOf(MAX_RENEWAL_MARGIN_SECONDS, lifetime / 10)
+        return (lifetime - margin).coerceAtLeast(1) * 1_000
+    }
 
     private fun format() = buildJsonObject {
         put("type", "audio/pcm")

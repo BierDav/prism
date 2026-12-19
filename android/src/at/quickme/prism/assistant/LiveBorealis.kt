@@ -366,7 +366,8 @@ internal fun LiveConversation?.borealisMode(): LiveBorealis.Mode = when (this?.p
     LiveConversation.Phase.Listening -> LiveBorealis.Mode.Listening
     LiveConversation.Phase.Thinking -> LiveBorealis.Mode.Thinking
     LiveConversation.Phase.Speaking -> LiveBorealis.Mode.Responding
-    LiveConversation.Phase.Connecting, LiveConversation.Phase.OnHold -> LiveBorealis.Mode.Starting
+    LiveConversation.Phase.Connecting, LiveConversation.Phase.Reconnecting,
+    LiveConversation.Phase.OnHold -> LiveBorealis.Mode.Starting
 }
 
 /**
