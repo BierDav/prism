@@ -23,7 +23,10 @@ speak, runs a wave with a rainbow rim while the model thinks, and follows the
 voice while it answers. Muted, the band sinks and the glow dims, and the mic
 shows in a filled circle. The older "gel" (`assistant/LiveGel.kt`) is kept
 for reference and deprecated. The plate and its glow fade in and out
-over 250 ms, as Gemini's do, over Borealis's own slower fade. In Live, ×
+over 250 ms, as Gemini's do, over Borealis's own slower fade; the field's
+content crossfades with them (the hint moves to the middle, the mic turns
+into the mute toggle, the waveform into ×). The fade starts once Borealis has
+drawn a first, invisible frame, so compiling its shaders doesn't skip it. In Live, ×
 (end Live) takes the slot of the waveform and the send button; once
 something is typed, send takes it. Its buttons, × included, move between the
 overlay and the full-screen chat as one element each.
