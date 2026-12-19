@@ -151,6 +151,63 @@ async fn the_host_serves_the_api_to_everyone_and_admin_to_loopback_only() {
         .expect("close");
 }
 
+#[tokio::test]
+async fn host_alertmanager_webhook_requires_its_configured_token() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = Arc::new(
+        PrismClient::open_or_create(dir.path().display().to_string(), None)
+            .await
+            .expect("open"),
+    );
+    let vars = [("PRISM_ALERTS_TOKEN", "hook".to_owned())];
+    let state = host_state(
+        Arc::clone(&client),
+        "david-server",
+        dir.path(),
+        Config::default(),
+        "",
+        env(&vars),
+    );
+    let app = host_router(state, HealthAnswer::shared("david-server"));
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some("wrong"), StatusCode::UNAUTHORIZED),
+        (Some("hook"), StatusCode::OK),
+    ] {
+        let body = json!({"status": "firing", "alerts": [{
+            "labels": {"alertname": "PodCrashLooping", "pod": "x"},
+            "startsAt": "2026-11-21T10:00:00Z"
+        }]})
+        .to_string();
+        let mut request = HttpRequest::builder()
+            .method("POST")
+            .uri("/alerts/cluster")
+            .header("content-type", "application/json")
+            .header("content-length", body.len().to_string());
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from(body)).expect("request"))
+            .await
+            .expect("webhook response");
+        assert_eq!(response.status(), expected);
+    }
+    let alerts = client
+        .list_alerts(rocky_prism::AlertFilter::Open)
+        .await
+        .expect("list alerts");
+    assert_eq!(alerts.len(), 1);
+    drop(app);
+    Arc::try_unwrap(client)
+        .ok()
+        .expect("one holder")
+        .close()
+        .await
+        .expect("close");
+}
+
 /// Fleet PR review finding 9: a dev host has no event key, but its agents (the
 /// Prism SDK) call its loopback API with the host's own machine token. The
 /// host takes exactly that token as itself, refuses every other one, and
