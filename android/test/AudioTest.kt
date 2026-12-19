@@ -8,7 +8,6 @@ import at.quickme.prism.core.AudioOut
 import at.quickme.prism.core.AudioState
 import at.quickme.prism.core.AudioState.Call
 import at.quickme.prism.core.CallNotice
-import at.quickme.prism.core.LivePlaybackStreams
 
 private var failed = 0
 
@@ -54,28 +53,6 @@ internal fun audioChecks() {
     check(of(idle.copy(mode = AudioState.MODE_RINGTONE, telecomInCall = true)).call == Call.RINGING, "a ringtone with Telecom's call rings")
     check(of(idle.copy(voiceStreamActive = true)).call == Call.IDLE, "a voice stream alone (a voice message) isn't a call")
     check(of(idle.copy(telecomInCall = true)).call == Call.IN_CALL, "Telecom's call alone is a call")
-
-    val playback = LivePlaybackStreams<String>()
-    playback.starting(emptySet(), 0)
-    check(!playback.hasForeign(setOf("old"), 1), "Live recognizes its own reply track")
-    playback.stopped(setOf("old"), 2, 502)
-    playback.starting(setOf("old"), 3)
-    check(!playback.hasForeign(setOf("old", "replacement"), 4), "Live ignores its released track while Android still reports it")
-    check(playback.hasForeign(setOf("replacement", "call"), 5), "a released Live track cannot hide a new VoIP player")
-    playback.stopped(setOf("replacement", "call"), 6, 506)
-    check(playback.hasForeign(setOf("call"), 7), "a foreign voice player remains visible after Live stops")
-
-    val callFirst = LivePlaybackStreams<String>()
-    callFirst.starting(emptySet(), 0)
-    callFirst.hasForeign(setOf("call"), 1)
-    check(callFirst.hasForeign(setOf("call", "replacement"), 2), "a call appearing before Prism's reply still triggers the call guard")
-    callFirst.stopped(setOf("call", "replacement"), 3, 503)
-    check(callFirst.hasForeign(setOf("call"), 4), "an ambiguous player is visible immediately after Live stops")
-
-    val delayed = LivePlaybackStreams<String>()
-    delayed.starting(emptySet(), 0)
-    delayed.stopped(setOf("call"), 1, 501)
-    check(delayed.hasForeign(setOf("call"), 501), "an unconfirmed player cannot stay excluded after the release window")
 
     // --- What it says ---
     check(of(idle).describe() == "" && of(idle).voiceOff() == null, "idle says nothing")

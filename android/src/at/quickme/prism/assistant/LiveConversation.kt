@@ -91,6 +91,9 @@ internal class LiveConversation(
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private var communicationMode = false
     private var requestedRoute: Int? = null
+    private val communicationRouteChanged = AudioManager.OnCommunicationDeviceChangedListener { device ->
+        if (communicationMode) track?.setPreferredDevice(device)
+    }
     private val routeChanges = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = updateCommunicationRoute()
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = updateCommunicationRoute()
@@ -386,6 +389,7 @@ internal class LiveConversation(
     private fun startCommunicationAudio() {
         communicationMode = true
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        audioManager.addOnCommunicationDeviceChangedListener(context.mainExecutor, communicationRouteChanged)
         audioManager.registerAudioDeviceCallback(routeChanges, Handler(Looper.getMainLooper()))
         updateCommunicationRoute()
     }
@@ -423,6 +427,7 @@ internal class LiveConversation(
     private fun releaseCommunicationAudio() {
         if (!communicationMode) return
         communicationMode = false
+        audioManager.removeOnCommunicationDeviceChangedListener(communicationRouteChanged)
         audioManager.unregisterAudioDeviceCallback(routeChanges)
         if (requestedRoute != null) {
             runCatching { audioManager.clearCommunicationDevice() }
@@ -534,7 +539,7 @@ internal class LiveConversation(
                     error("Live audio track was not initialized")
                 }
                 track = player
-                AudioContext.livePlayback(context, active = true)
+                player.setPreferredDevice(audioManager.communicationDevice)
                 player.play()
                 phase = Phase.Speaking
                 while (isActive) {
@@ -606,7 +611,6 @@ internal class LiveConversation(
 
     private fun clearPlayback() {
         track?.let { player ->
-            AudioContext.livePlayback(context, active = false)
             runCatching { player.pause(); player.flush() }
             player.release()
             playbackEndedAt = SystemClock.elapsedRealtime()
@@ -651,7 +655,9 @@ internal class LiveConversation(
         private val recordingLock = Mutex()
         private const val NO_GATEWAY = "Set up an HTTPS assistant gateway to go Live."
         private val VOICE_PLAYBACK = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            // Android routes signalling on the communication path in call mode.
+            // A distinct usage keeps Live replies out of the call guard's voice playback signal.
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
 

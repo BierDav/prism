@@ -49,7 +49,6 @@ import at.quickme.prism.core.AudioInputs
 import at.quickme.prism.core.AudioOut
 import at.quickme.prism.core.AudioState
 import at.quickme.prism.core.CallNotice
-import at.quickme.prism.core.LivePlaybackStreams
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -66,7 +65,6 @@ object AudioContext {
 
     // Audio service snapshots can still contain released streams. Long.MAX_VALUE means active.
     @Volatile private var liveRecordings = emptyMap<Int, Long>()
-    private val livePlaybacks = LivePlaybackStreams<AudioPlaybackConfiguration>()
 
     /** Live serializes updates to its recorder across conversations. */
     internal fun liveRecording(c: Context, session: Int, active: Boolean) {
@@ -75,22 +73,6 @@ object AudioContext {
         liveRecordings = liveRecordings.filterValues { it > now } + (session to until)
         if (!active) main.postDelayed({ refresh(c) }, STREAM_RELEASE_MS)
     }
-
-    /** Live has one current reply track. Main thread only. */
-    internal fun livePlayback(c: Context, active: Boolean) {
-        val audio = c.getSystemService(AudioManager::class.java)
-        val now = SystemClock.uptimeMillis()
-        synchronized(livePlaybacks) {
-            val snapshot = voicePlaybacks(audio)
-            if (active) livePlaybacks.starting(snapshot, now)
-            else livePlaybacks.stopped(snapshot, now, now + STREAM_RELEASE_MS)
-        }
-        if (!active) main.postDelayed({ refresh(c) }, STREAM_RELEASE_MS)
-    }
-
-    private fun voicePlaybacks(audio: AudioManager) = audio.activePlaybackConfigurations.filter {
-        it.audioAttributes.usage == AudioAttributes.USAGE_VOICE_COMMUNICATION
-    }.toSet()
 
     private val current = MutableStateFlow(AudioState())
 
@@ -176,11 +158,10 @@ object AudioContext {
 
     private fun inputs(a: Context): AudioInputs {
         val audio = a.getSystemService(AudioManager::class.java)
-        // Anonymized playback configurations still compare equal for the same player.
         val now = SystemClock.uptimeMillis()
         val ownRecordings = liveRecordings.filterValues { it > now }
-        val foreignPlayback = synchronized(livePlaybacks) {
-            livePlaybacks.hasForeign(voicePlaybacks(audio), now)
+        val foreignPlayback = audio.activePlaybackConfigurations.any {
+            it.audioAttributes.usage == AudioAttributes.USAGE_VOICE_COMMUNICATION
         }
         val recordings = audio.activeRecordingConfigurations.filter {
             it.clientAudioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION
