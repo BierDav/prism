@@ -52,8 +52,12 @@ All tables are replayed Rocky tables. Ids are Rocky ids unless noted.
 
 - `profiles`, `profile_entries`, `actions`, `policy`, `hosts`, `threads`,
   `instructions`, `move_acks`, `samples`: Prism's former placement tables,
-  still declared by schema 14 and no longer read or written; the schema 15
-  cleanup drops them (docs/placement.md).
+  still declared by schema 15 and no longer read or written; a later schema
+  drops them (docs/placement.md).
+- `live_watches`, `live_inbox`, `live_inbox_acks` (schema 15): Live's watches
+  on T3 threads, the reports and observations they bring, and the phone's
+  acknowledgements (docs/live-watches.md). Every transition is a guarded
+  update or an idempotent insert keyed by watch, `key` and version.
 - `alerts(key, fingerprint, episode, payload, name, check_name, severity, machine, summary, state, received_at, resolved_at, missing_since)`:
   one row per episode. `key` is derived from the label fingerprint (the Go
   server's) and Alertmanager's `startsAt`; `state` is `open`, `resolved` or

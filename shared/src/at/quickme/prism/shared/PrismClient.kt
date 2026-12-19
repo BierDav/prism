@@ -258,6 +258,33 @@ class PrismClient(base: String, private val token: () -> String?, private val tr
         if (e.status == 404) null else throw e
     }
 
+    // --- Live's watches and inbox (docs/live-watches.md) ---
+
+    /** This device's unread Live inbox after [cursor] ("" from the start), oldest first. */
+    @Throws(Exception::class)
+    suspend fun liveInbox(cursor: String = "", limit: Int = 20): LiveInboxPage =
+        decode(send("GET", "/v1/live/inbox?cursor=${T3Links.encode(cursor)}&limit=$limit"), LiveInboxPage.serializer())
+
+    /** Marks [items] read at their versions; repeats change nothing. Returns how many were new. */
+    @Throws(Exception::class)
+    suspend fun ackLiveInbox(items: List<LiveInboxItem>): Int {
+        if (items.isEmpty()) return 0
+        val body = buildJsonObject {
+            put("acks", JsonArray(items.map { i -> buildJsonObject { put("key", i.key); put("version", i.version) } }))
+        }
+        return decode(send("POST", "/v1/live/inbox/ack", body), LiveAckAnswer.serializer()).acked
+    }
+
+    /** This device's open watches ([closed]: also those that ended in the last day). */
+    @Throws(Exception::class)
+    suspend fun liveWatches(closed: Boolean = false): List<LiveWatch> =
+        decode(send("GET", "/v1/live/watches${if (closed) "?closed=true" else ""}"), LiveWatchList.serializer()).watches
+
+    /** Cancels watch [id]; whether it was still open. */
+    @Throws(Exception::class)
+    suspend fun cancelLiveWatch(id: String): Boolean =
+        decode(send("DELETE", "/v1/live/watches/${T3Links.encode(id)}"), LiveCancelAnswer.serializer()).cancelled
+
     // --- The assistant's conversations ---
 
     /** Every device's assistant conversations, the newest first. */

@@ -826,6 +826,12 @@ impl HostWork {
         }
     }
 
+    /// A T3 hub for Live's watches (`crate::live_watch::run_host`): its own
+    /// T3 only, from the published config, as the scans use.
+    pub(crate) async fn live_hub(&self) -> Result<T3Hub, String> {
+        Ok(self.runner().await?.hub)
+    }
+
     async fn runner(&self) -> Result<Runner, String> {
         let raw = self
             .client
@@ -2683,6 +2689,7 @@ async fn run(
         tokio::spawn(run_registration(Arc::clone(&work))),
         tokio::spawn(run_measuring(Arc::clone(&work))),
         tokio::spawn(crate::shizuku::run(Arc::clone(&work))),
+        tokio::spawn(crate::live_watch::run_host(Arc::clone(&work))),
         tokio::spawn(watch_hosts(
             Arc::clone(&work.client),
             work.machine.clone(),

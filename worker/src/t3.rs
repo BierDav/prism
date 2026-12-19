@@ -361,6 +361,82 @@ impl McpClient {
         Ok(())
     }
 
+    /// One page of a SEP-3415 event type (`events/poll`, stateless MCP
+    /// `2026-07-28`, no session): `{events, cursor, truncated, hasMore}`.
+    /// `cursor` None reads from now. `arguments` narrows it (`threadIds`).
+    pub async fn poll_events(
+        &self,
+        name: &str,
+        cursor: Option<&str>,
+        arguments: Value,
+        max_events: u32,
+    ) -> Result<Value, T3Error> {
+        const VERSION: &str = "2026-07-28";
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "events/poll",
+            "params": {
+                "name": name,
+                "cursor": cursor,
+                "arguments": arguments,
+                "maxEvents": max_events,
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {
+                        "extensions": {"io.modelcontextprotocol/events": {}}
+                    },
+                    "io.modelcontextprotocol/clientInfo": {"name": "prism", "version": "1"},
+                },
+            },
+        });
+        let resp = self
+            .http
+            .post(&self.url)
+            .bearer_auth((self.token)())
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", VERSION)
+            .header("Mcp-Method", "events/poll")
+            .header("Mcp-Name", name)
+            .timeout(Duration::from_secs(20))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| {
+                if err.is_connect() {
+                    T3Error::Unreachable("T3 is unreachable".into())
+                } else {
+                    T3Error::Other("T3 request failed".into())
+                }
+            })?;
+        let status = resp.status().as_u16();
+        let body = resp
+            .text()
+            .await
+            .map_err(|_| T3Error::Other("T3 response failed".into()))?;
+        if status >= 300 {
+            return Err(T3Error::Status(status));
+        }
+        let trimmed = body.trim();
+        let reply: Value = if trimmed.starts_with('{') {
+            serde_json::from_str(trimmed).map_err(|err| T3Error::Other(err.to_string()))?
+        } else {
+            trimmed
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+                .find(|v| v.get("id").is_some_and(|id| !id.is_null()))
+                .ok_or_else(|| T3Error::Other("T3 returned no JSON-RPC reply".into()))?
+        };
+        if let Some(err) = reply.get("error").filter(|e| !e.is_null()) {
+            return Err(T3Error::Tool {
+                code: err.get("code").map(Value::to_string).unwrap_or_default(),
+                message: err.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
+            });
+        }
+        Ok(reply.get("result").cloned().unwrap_or(Value::Null))
+    }
+
     /// The MCP session it holds now ("" before the first call).
     pub async fn session_id(&self) -> String {
         self.session.lock().await.clone()
@@ -511,6 +587,28 @@ impl T3Hub {
             obj.insert("environmentId".into(), json!(environment_id));
         }
         client.call(tool, args).await
+    }
+
+    /// One page of milestones from `machine`'s own T3 ([`McpClient::poll_events`]).
+    /// Events aren't routed through environment links.
+    pub async fn poll_events(
+        &self,
+        machine: &str,
+        name: &str,
+        cursor: Option<&str>,
+        arguments: Value,
+        max_events: u32,
+    ) -> Result<Value, T3Error> {
+        if let Some(local) = &self.local_machine
+            && local != machine
+        {
+            return Err(T3Error::unavailable(format!(
+                "This Prism host only uses T3 on {local}."
+            )));
+        }
+        self.client(machine)?
+            .poll_events(name, cursor, arguments, max_events)
+            .await
     }
 
     /// Uploads an attachment's bytes to `machine`'s T3 ([`McpClient::upload`]).
