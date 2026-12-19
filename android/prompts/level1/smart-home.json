@@ -1,0 +1,45 @@
+{
+    "request": {
+        "model": "jev-latest",
+        "state": "Earlier in this conversation:\nOwner: Turn all the lights on.\nPrism: Done: Dresser, Bedroom Light, Table Led on.\n\nThe owner now says: Dimm die Lampe",
+        "questions": {
+            "home_action": {
+                "instructions": "What smart home action?",
+                "type": "choice",
+                "criteria": {
+                    "on": "Turn on",
+                    "off": "Turn off",
+                    "dim": "Make dimmer",
+                    "brighten": "Make brighter",
+                    "other": "Anything else"
+                }
+            },
+            "home_kind": {
+                "instructions": "What kind of smart home device?",
+                "type": "choice",
+                "criteria": {
+                    "light": "A light or lamp",
+                    "plug": "A smart plug or socket",
+                    "switch": "A wall switch",
+                    "other": "Something else (heating, a thermostat, a speaker, a TV, blinds, a lock)",
+                    "all": "Every kind of device"
+                }
+            },
+            "home_whole_home": {
+                "instructions": "Does this apply to the whole home or all rooms?",
+                "type": "noul"
+            },
+            "home_target": {
+                "instructions": "Which device or room?",
+                "type": "choice",
+                "criteria": {
+                    "Bedroom": "Bedroom",
+                    "Living Room": "Living Room",
+                    "Bedroom Light": "Bedroom Light",
+                    "Table Led": "Table Led",
+                    "Dresser": "Dresser"
+                }
+            }
+        }
+    }
+}
