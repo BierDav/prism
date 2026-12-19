@@ -41,6 +41,7 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
 import android.util.Log
@@ -54,12 +55,25 @@ import kotlinx.coroutines.flow.asStateFlow
 
 object AudioContext {
     private const val TAG = "PrismAudio"
+    private const val STREAM_RELEASE_MS = 500L
 
     /** What Prism's own sound is: the assistant's earcons, and the attributes it takes audio focus with. */
     val ASSISTANT: AudioAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_ASSISTANT)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         .build()
+
+    // Audio service snapshots can still contain released streams. Long.MAX_VALUE means active.
+    @Volatile private var liveRecordings = emptyMap<Int, Long>()
+    @Volatile internal var liveCommunication = false
+
+    /** Live serializes updates to its recorder across conversations. */
+    internal fun liveRecording(c: Context, session: Int, active: Boolean) {
+        val now = SystemClock.uptimeMillis()
+        val until = if (active) Long.MAX_VALUE else now + STREAM_RELEASE_MS
+        liveRecordings = liveRecordings.filterValues { it > now } + (session to until)
+        if (!active) main.postDelayed({ refresh(c) }, STREAM_RELEASE_MS)
+    }
 
     private val current = MutableStateFlow(AudioState())
 
@@ -145,15 +159,25 @@ object AudioContext {
 
     private fun inputs(a: Context): AudioInputs {
         val audio = a.getSystemService(AudioManager::class.java)
-        val voice = audio.activePlaybackConfigurations.any { it.audioAttributes.usage == AudioAttributes.USAGE_VOICE_COMMUNICATION } ||
-            audio.activeRecordingConfigurations.any { it.clientAudioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION }
+        val now = SystemClock.uptimeMillis()
+        val ownRecordings = liveRecordings.filterValues { it > now }
+        val foreignPlayback = audio.activePlaybackConfigurations.any {
+            it.audioAttributes.usage == AudioAttributes.USAGE_VOICE_COMMUNICATION
+        }
+        val recordings = audio.activeRecordingConfigurations.filter {
+            it.clientAudioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        }
+        val foreignRecording = recordings.any { it.clientAudioSessionId > 0 && it.clientAudioSessionId !in ownRecordings } ||
+            recordings.size > ownRecordings.size
         val notice = synchronized(notices) { notices.values.lastOrNull { it.incoming } ?: notices.values.lastOrNull() }
         return AudioInputs(
             callState = callState(a),
             telecomInCall = telecomInCall(a),
             mode = audio.mode,
             communicationDevice = audio.communicationDevice?.let { kind(a, it) },
-            voiceStreamActive = voice,
+            voiceStreamActive = foreignPlayback || foreignRecording,
+            liveCommunication = liveCommunication,
+            foreignVoiceRecording = foreignRecording,
             callNotification = notice,
             assistantOut = assistantOut(a, audio),
         )
@@ -208,6 +232,10 @@ object AudioContext {
         AudioDeviceInfo.TYPE_BUS -> AudioOut.CAR
         else -> AudioOut.OTHER
     }
+
+    /** A dedicated car kit. The generic hands-free class is also used by headsets. */
+    internal fun isBluetoothCarKit(c: Context, device: AudioDeviceInfo): Boolean =
+        bluetoothClass(c, device) == AudioOut.BT_CAR_AUDIO
 
     /** The Bluetooth class of the bonded device behind [d], by its address (or, anonymized, its name); null when unknown. */
     @SuppressLint("MissingPermission")

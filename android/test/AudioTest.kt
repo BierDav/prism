@@ -54,6 +54,13 @@ internal fun audioChecks() {
     check(of(idle.copy(voiceStreamActive = true)).call == Call.IDLE, "a voice stream alone (a voice message) isn't a call")
     check(of(idle.copy(telecomInCall = true)).call == Call.IN_CALL, "Telecom's call alone is a call")
 
+    val livePlayback = stale.copy(liveCommunication = true, voiceStreamActive = true)
+    check(of(livePlayback).call == Call.IDLE, "a voice message during Live does not look like a call")
+    check(of(livePlayback.copy(telecomInCall = true)).call == Call.IN_CALL, "Telecom identifies a receive-only call during Live")
+    check(of(livePlayback.copy(callNotification = CallNotice("Signal", incoming = false))).call == Call.IN_CALL,
+        "a call notification identifies a receive-only call during Live")
+    check(of(livePlayback.copy(foreignVoiceRecording = true)).call == Call.IN_CALL, "another voice recorder identifies a call during Live")
+
     // --- What it says ---
     check(of(idle).describe() == "" && of(idle).voiceOff() == null, "idle says nothing")
     check(cellular.voiceOff() == "On a call: voice is off", "the overlay's line on a call")

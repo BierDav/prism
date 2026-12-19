@@ -1,5 +1,6 @@
 package at.quickme.prism.assistant
 
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
@@ -95,6 +96,16 @@ internal object LiveConversationProtocol {
         put("content_index", contentIndex)
         put("audio_end_ms", playedMs)
     }
+
+    /** The completed response also carries the transcript in its output items. */
+    fun spokenTranscript(response: JsonObject): String =
+        (response["output"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+            .filter { it.string("type") == "message" && it.string("role") == "assistant" }
+            .flatMap { (it["content"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>() }
+            .filter { it.string("type") in setOf("output_audio", "audio") }
+            .map { it.string("transcript").trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
 
     fun event(type: String, body: JsonObjectBuilder.() -> Unit = {}): String = buildJsonObject {
         put("type", type)
