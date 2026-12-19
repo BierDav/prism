@@ -274,7 +274,17 @@ internal class LiveConversation(
             }
             "input_audio_buffer.speech_stopped" -> if (!held) phase = Phase.Thinking
             "input_audio_buffer.committed" -> if (!held) {
-                transcript.addLast(Line(user = true, item = event.string("item_id"), text = null))
+                val line = Line(user = true, item = event.string("item_id"), text = null)
+                transcript.addLast(line)
+                // No transcript in time (the gateway may not transcribe):
+                // the lines after it don't wait on it any longer.
+                scope.launch {
+                    delay(TRANSCRIPT_WAIT_MS)
+                    if (!ended && line.text == null) {
+                        line.text = ""
+                        flushTranscript()
+                    }
+                }
                 needsResponse = true
                 respondWhenReady()
             }
@@ -540,6 +550,9 @@ internal class LiveConversation(
             val url = Settings.assistantUrl(context).trimEnd('/').removeSuffix("/v1").toHttpUrlOrNull()
             return if (url == null || !url.isHttps || Settings.assistantApiKey(context).isBlank()) NO_GATEWAY else null
         }
+
+        /** How long the chat waits for what the owner said to be written down. */
+        private const val TRANSCRIPT_WAIT_MS = 15_000L
 
         private const val FRAME_BYTES = 960
         private const val MAX_AUDIO_BYTES = 1_000_000L
