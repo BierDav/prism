@@ -2333,7 +2333,8 @@ private fun Composer(
     val anyImeVisible = WindowInsets.isImeVisible
     val imeVisible = (focused || ours[0]) && (imeNow > 0 || anyImeVisible)
     val micWanted = at.quickme.prism.core.ComposerControls.showVoice(
-        hasMic = onMic != null && live == null,
+        // In Live too: its mute toggle holds the slot, and the mic is there at once after.
+        hasMic = onMic != null,
         sending = sending,
         canStop = onStop != null,
         text = text,
@@ -2494,7 +2495,9 @@ private fun Composer(
         Box(
             Modifier.matchParentSize().then(plateModifier).then(
                 if (flat) Modifier.background(colors.surfaceContainerHigh, androidx.compose.foundation.shape.RoundedCornerShape(corners))
-                else Modifier.geminiPlate(plateColors, CardRadius, ageMs = age, processing = { processing }, alpha = { 1f - liveShown }),
+                // Under Live's plate it stays whole until that one covers it,
+                // so nothing behind the card shows through as they cross.
+                else Modifier.geminiPlate(plateColors, CardRadius, ageMs = age, processing = { processing }, alpha = { if (liveShown >= 1f) 0f else 1f }),
             ),
         )
         // Live's field, as Gemini's LiveIntegrated plate (bkky): the glow
@@ -2506,10 +2509,11 @@ private fun Composer(
             val frame = { borealisFrames.longValue }
             Box(
                 Modifier.matchParentSize().then(plateModifier)
-                    .graphicsLayer { alpha = liveShown }
-                    .borealisGlow(borealis, corner, frame, alpha = { 1f })
+                    // Each fades itself, without a layer: a layer's alpha
+                    // would cut the glow off at the card's bounds.
+                    .borealisGlow(borealis, corner, frame, alpha = { liveShown })
                     .clip(androidx.compose.foundation.shape.RoundedCornerShape(corners))
-                    .borealisPlate(borealis, plateColors.base, corner, frame),
+                    .borealisPlate(borealis, plateColors.base, corner, frame, alpha = { liveShown }),
             )
         }
         // Gemini's handle: inside the card, 6 dp below its top edge, over the
@@ -2630,9 +2634,10 @@ private fun Composer(
                                     if (live != null) {
                                         // Gemini Live's mic, in the mic's own place: a toggle;
                                         // muted, its slashed glyph in a filled circle.
+                                        // Usable at once, also while Live connects: muted
+                                        // before it listens, it starts muted.
                                         IconButton(
                                             onClick = live::toggleMute,
-                                            enabled = liveReady,
                                             colors = IconButtonDefaults.iconButtonColors(
                                                 containerColor = if (live.muted) colors.onSurface.copy(alpha = 0.12f) else Color.Transparent,
                                                 contentColor = colors.onSurface,
