@@ -436,6 +436,20 @@ impl LeaderWork {
     /// links of a host that scans itself, so a legacy T3 reached only
     /// through that host's T3 link stays scanned, and an agent counts by the
     /// T3 it runs on (`host`), not the one Prism called it through.
+    /// The machines (and aliases) whose own `prism host` scans its T3 now:
+    /// the leader leaves their T3 to them ([`Self::tick_scans`]).
+    pub(crate) async fn hosts_scanning_t3(&self, now: i64) -> BTreeSet<String> {
+        let Ok(hosts) = self.client.hosts().await else {
+            return BTreeSet::new();
+        };
+        hosts
+            .iter()
+            .filter(|h| self.client.host_state(&h.machine, now) != rocky_prism::HostState::Down)
+            .filter(|h| self.client.host_scans(&h.machine, rocky_prism::SCAN_T3))
+            .flat_map(|h| std::iter::once(h.machine.clone()).chain(h.aliases.clone()))
+            .collect()
+    }
+
     pub async fn tick_scans(&self) {
         let now = (self.now)();
         let hosts = match self.client.hosts().await {
@@ -831,6 +845,7 @@ impl LeaderWork {
             self.lead_scans(),
             crate::fork_kit::lead(self),
             crate::ci_watch::lead(self),
+            crate::live_watch::lead(self),
             subscriptions,
         );
     }

@@ -5,7 +5,8 @@ Protocol (MCP) server at `/mcp`, served by both `prism-worker` pods
 (`https://prism.quickme.at/mcp`) and every dev host's local `prism host` daemon
 (`http://127.0.0.1:7412/mcp`).
 
-Implementation: [`worker/src/mcp.rs`](../worker/src/mcp.rs), wired in
+Implementation: [`worker/src/mcp.rs`](../worker/src/mcp.rs) (Live's `report`:
+[`worker/src/live_watch.rs`](../worker/src/live_watch.rs)), wired in
 [`worker/src/http.rs`](../worker/src/http.rs) with `SurfacePermission::Mcp`
 ([`worker/src/authorize.rs`](../worker/src/authorize.rs)). See also
 [ADR 0005](decisions/0005-prism-mcp-replaces-sdk.md).
@@ -32,13 +33,13 @@ Implementation: [`worker/src/mcp.rs`](../worker/src/mcp.rs), wired in
 `SurfacePermission::Mcp` accepts two caller classes via `Authorization: Bearer <token>`:
 
 1. **Dev host (`Grant::Machine`)** — a host's machine token (in `cfg.dev_hosts`,
-   from `/etc/prism/client.json`'s `token_file`). Receives all **12 tools**.
+   from `/etc/prism/client.json`'s `token_file`). Receives all **13 tools**.
 2. **Configured device (`Grant::Device`)** — a per-device bearer token
    (`device:<name>.<sig>`, minted with `prism token --device <name>` and
    configured in `cfg.devices`, delivered to the phone as `upload_token`).
-   Receives **10 tools**: `status_set` and `status_clear` are omitted from
-   `tools/list` and refused if called, because T3 thread ownership belongs to
-   dev hosts.
+   Receives **10 tools**: `status_set`, `status_clear` and `report` are
+   omitted from `tools/list` and refused if called, because T3 thread
+   ownership belongs to dev hosts.
 
 Non-dev-host machine tokens, unknown devices, telemetry basic auth, and
 unauthenticated requests are rejected with `401` / `403`.
@@ -78,6 +79,17 @@ thread (`GET /v1/agents/{id}/activity`'s `statusSurface`).
 | `status_set` | DevHost only | Publish or update a thread's status card for `threadId` owned by this dev host. Accepts either a full A2UI `surface` (`{surfaceId, catalogId, components, dataModel}`) or structured shorthand fields (`title`, `detail?`, `progress?` 0..1, `progressLabel?`, `metrics?`, `steps?`, `surfaceId?`). Components are validated against Prism's display-only catalog (`Text`, `Icon`, `Row`, `Column`, `List`, `Card`, `Divider`, `Progress`, `Metric`, `Checklist`). Rate-limited to one update every 2 s per thread. |
 | `status_get` | DevHost, Device | Read a thread's current published status by `threadId` (returns `{status: null}` when none is set). |
 | `status_clear` | DevHost only | Clear a thread's published status card by `threadId` (owned by this dev host). |
+
+### Live reports
+
+A thread that a Prism message asked to report on a Live watch answers with
+`report` ([docs/live-watches.md](live-watches.md)). It is distinct from
+`status_set`: a report is a typed, durable message to the owner's Live inbox
+about one watch, and the phone alone decides whether it is ever spoken.
+
+| Tool | Scope | Purpose |
+| --- | --- | --- |
+| `report` | DevHost only | Report on watch `watchId` of `threadId` (owned by this dev host, open, not expired): `kind` `progress` \| `blocked` \| `done` \| `failed`, a plain `summary` (at most 600 characters) and an `idempotencyKey` (the same key again is the same report). Progress and blocked coalesce, at most one every 20 s per kind; done and failed end the watch. Any other argument (`announce`, `priority`, …) is refused: the owner's watch decides attention. `POST /v1/threads/{id}/reports` is its REST form. |
 
 ### Shared memory (verify-first)
 

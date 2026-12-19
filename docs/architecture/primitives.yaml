@@ -153,6 +153,26 @@ primitives:
       - docs/decisions/0004-integrations-through-mcp-gateway.md
       - docs/decisions/0005-prism-mcp-replaces-sdk.md
 
+  - id: live-watches
+    group: runtime
+    name: Live watches and inbox
+    summary: Owner-requested watches on T3 threads from Android Live, typed thread reports through Prism MCP, a milestone consumer with gap recovery, and the phone's deterministic attention gate over a replicated inbox.
+    code:
+      - rocky-prism/src/live.rs
+      - worker/src/live_watch.rs
+      - worker/src/mcp.rs
+      - rocky-prism-ffi/src/api.rs
+      - android/src/at/quickme/prism/assistant/LiveThreadTools.kt
+      - android/src/at/quickme/prism/assistant/LiveInbox.kt
+      - android/src/at/quickme/prism/assistant/LiveAttention.kt
+      - android/src/at/quickme/prism/assistant/LiveConversation.kt
+    docs:
+      - docs/live-watches.md
+      - docs/prism-mcp.md
+      - docs/prism-api.md
+    adrs:
+      - docs/decisions/0005-prism-mcp-replaces-sdk.md
+
   - id: run-records
     group: runtime
     name: Unified run records

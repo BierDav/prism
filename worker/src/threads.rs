@@ -864,6 +864,12 @@ pub(crate) async fn read_conversation(
 pub(crate) struct ConversationMessage {
     text: String,
     request_id: String,
+    /// How T3 takes it: `queue` (a new turn after the running one), `steer`
+    /// (into the running turn), `restart` (interrupts it) or `auto`, the
+    /// default for older apps. Live sends `queue` unless the owner said
+    /// otherwise.
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 pub(crate) async fn send_conversation_message(
@@ -894,21 +900,31 @@ pub(crate) async fn send_conversation_message(
             "A message and request ID are required.",
         ));
     }
+    let mode = message.mode.as_deref().unwrap_or("auto");
+    if !matches!(mode, "auto" | "queue" | "steer" | "restart") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "mode is queue, steer, restart or auto.",
+        ));
+    }
     let (host, machine, via) = conversation_route(&state, &id).await?;
     let hub = crate::agent_attachments::hub_for_state(&state).await;
     let (source, environment) = hub.thread_route(&host, &machine, &via);
-    hub.call(
-        source,
-        environment,
-        "t3_thread_send",
-        json!({
-            "threadId": id, "message": text, "mode": "auto",
-            "clientRequestId": format!("prism:conversation:{device}:{request_id}"),
-        }),
-    )
-    .await
-    .map_err(conversation_error)?;
-    Ok(axum::Json(json!({"ok": true})))
+    let sent = hub
+        .call(
+            source,
+            environment,
+            "t3_thread_send",
+            json!({
+                "threadId": id, "message": text, "mode": mode,
+                "clientRequestId": format!("prism:conversation:{device}:{request_id}"),
+            }),
+        )
+        .await
+        .map_err(conversation_error)?;
+    // What T3 did with it: started, queued, steered or restarted.
+    let delivery = sent.get("delivery").and_then(Value::as_str).unwrap_or("");
+    Ok(axum::Json(json!({"ok": true, "delivery": delivery})))
 }
 
 fn conversation_error(error: crate::t3::T3Error) -> (axum::http::StatusCode, &'static str) {
