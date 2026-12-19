@@ -776,6 +776,150 @@ struct ThreadRead {
     items: Vec<ReadItem>,
 }
 
+/// A recent thread already observed by Prism, with its routing taken from the
+/// replica. The caller supplies only the thread ID.
+async fn conversation_route(
+    state: &crate::http::AppState,
+    id: &str,
+) -> Result<(String, String, String), (axum::http::StatusCode, &'static str)> {
+    use axum::http::StatusCode;
+    if !crate::agent_status::valid_thread_id(id) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread ID."));
+    }
+    let unavailable = |_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Prism couldn't resolve the thread's current host.",
+        )
+    };
+    if let Some(row) = state
+        .client
+        .running_thread_for_owner(id, (state.now_fn)())
+        .await
+        .map_err(unavailable)?
+    {
+        return Ok((row.host, row.client, row.via));
+    }
+    state
+        .client
+        .list_thread_finishes(&[])
+        .await
+        .map_err(unavailable)?
+        .into_iter()
+        .find(|row| row.thread_id == id)
+        .map(|row| (row.host, row.client, row.via))
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            "Prism hasn't seen that thread recently.",
+        ))
+}
+
+type ConversationReply = Result<axum::Json<Value>, (axum::http::StatusCode, &'static str)>;
+
+pub(crate) async fn read_conversation(
+    axum::extract::State(state): axum::extract::State<crate::http::AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    device: Option<axum::Extension<crate::authorize::DeviceIdentity>>,
+) -> ConversationReply {
+    use axum::http::StatusCode;
+    if device.is_none() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "A configured Prism device is required.",
+        ));
+    }
+    let (host, machine, via) = conversation_route(&state, &id).await?;
+    let hub = crate::agent_attachments::hub_for_state(&state).await;
+    let (source, environment) = hub.thread_route(&host, &machine, &via);
+    let raw = hub
+        .call(
+            source,
+            environment,
+            "t3_thread_read",
+            json!({
+                "threadId": id, "view": "messages", "limit": 8, "maxCharsPerItem": 1500,
+            }),
+        )
+        .await
+        .map_err(conversation_error)?;
+    let read: ThreadRead = serde_json::from_value(raw).map_err(|_| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "T3 returned an invalid conversation.",
+        )
+    })?;
+    let messages: Vec<_> = read
+        .items
+        .into_iter()
+        .filter(|item| matches!(item.kind.as_str(), "user_message" | "assistant_message"))
+        .map(|item| json!({"type": item.kind, "text": item.text}))
+        .collect();
+    Ok(axum::Json(
+        json!({"title": read.thread.title, "status": read.thread.status, "items": messages}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConversationMessage {
+    text: String,
+    request_id: String,
+}
+
+pub(crate) async fn send_conversation_message(
+    axum::extract::State(state): axum::extract::State<crate::http::AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    device: Option<axum::Extension<crate::authorize::DeviceIdentity>>,
+    axum::Json(message): axum::Json<ConversationMessage>,
+) -> ConversationReply {
+    use axum::http::StatusCode;
+    let Some(axum::Extension(crate::authorize::DeviceIdentity(device))) = device else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "A configured Prism device is required.",
+        ));
+    };
+    let text = message.text.trim();
+    let request_id = &message.request_id;
+    if text.is_empty()
+        || text.chars().count() > 10_000
+        || request_id.is_empty()
+        || request_id.len() > 100
+        || !request_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "A message and request ID are required.",
+        ));
+    }
+    let (host, machine, via) = conversation_route(&state, &id).await?;
+    let hub = crate::agent_attachments::hub_for_state(&state).await;
+    let (source, environment) = hub.thread_route(&host, &machine, &via);
+    hub.call(
+        source,
+        environment,
+        "t3_thread_send",
+        json!({
+            "threadId": id, "message": text, "mode": "auto",
+            "clientRequestId": format!("prism:conversation:{device}:{request_id}"),
+        }),
+    )
+    .await
+    .map_err(conversation_error)?;
+    Ok(axum::Json(json!({"ok": true})))
+}
+
+fn conversation_error(error: crate::t3::T3Error) -> (axum::http::StatusCode, &'static str) {
+    use axum::http::StatusCode;
+    if error.code() == crate::t3::THREAD_NOT_FOUND {
+        (StatusCode::NOT_FOUND, "T3 couldn't find that thread.")
+    } else {
+        (StatusCode::BAD_GATEWAY, "T3 couldn't confirm the request.")
+    }
+}
+
 /// Reads how `row`'s thread ended and holds the turn, or skips it.
 /// `unseen`: the scans never saw it running, so only a recent end counts.
 async fn conclude(

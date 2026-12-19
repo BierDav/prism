@@ -417,6 +417,21 @@ it is fast and lags T3 by up to half a minute; a thread no scan confirmed
 for 15 minutes (its host and the leader both lost its T3) is left out.
 Reload it when the replica's `running_threads` or `project_icons` change.
 
+`GET /v1/threads/recent` lists up to 200 top-level threads that Prism
+observed finish outside its agent list over the last seven days. It uses
+the same response shape, with `updatedAt` set to the last finish time and
+project fields omitted.
+
+For a thread started directly in T3, Prism Live uses
+`GET /v1/threads/{id}/conversation` on the worker to read its title, current
+status and up to eight recent user or assistant messages. The worker resolves
+the route from the running-thread or thread-finish records. Send a follow-up
+with `POST /v1/threads/{id}/conversation` and a JSON body containing `text`
+and `requestId`. Reuse the request ID when retrying the same message. A
+successful response means T3 accepted the message. These endpoints require a
+configured device's bearer token. Use the agent endpoints above for threads
+Prism launched.
+
 ```json
 {
   "threads": [

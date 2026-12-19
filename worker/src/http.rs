@@ -197,6 +197,13 @@ pub fn api_routes(state: AppState) -> Router {
         )
         .route("/v1/ping", Permission::Machine, get(ping))
         .route(
+            "/v1/threads/{id}/conversation",
+            Permission::Mcp,
+            get(crate::threads::read_conversation)
+                .post(crate::threads::send_conversation_message)
+                .layer(DefaultBodyLimit::max(64 << 10)),
+        )
+        .route(
             "/v1/spaces",
             Permission::Machine,
             get(crate::spaces::list_spaces).post(crate::spaces::create_space),

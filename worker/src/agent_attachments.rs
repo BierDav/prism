@@ -173,7 +173,7 @@ fn media_type(header: &str) -> Option<String> {
     (mime.len() <= 127 && token(kind) && token(sub)).then_some(mime)
 }
 
-async fn hub_for_state(state: &AppState) -> T3Hub {
+pub(crate) async fn hub_for_state(state: &AppState) -> T3Hub {
     if let Some((machine, local_t3)) = &state.local_t3 {
         let mut cfg = (*state.cfg).clone();
         cfg.t3_url.clear();

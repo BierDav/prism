@@ -1,0 +1,230 @@
+// Live as a call, as Gemini Live runs it: the conversation outlives the
+// overlay, kept in the foreground by a call-style notification (Hang up,
+// Mute) until it is hung up, ended in the field, or the phone needs the
+// microphone for a call. On Android 16 the notification is a Live Update
+// (promoted ongoing): a chip in the status bar with Live's time so far.
+// Tapped, it opens the overlay on Live's chat, full screen.
+
+package at.quickme.prism.assistant
+
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Person
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import at.quickme.prism.AudioContext
+import at.quickme.prism.PrismAssistantService
+import at.quickme.prism.R
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+
+/** The one Live conversation, wherever the overlay is. */
+internal object LiveCall {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var watch: Job? = null
+
+    var current by mutableStateOf<LiveConversation?>(null)
+        private set
+    /** The Prism conversation it belongs to. */
+    var conversationId by mutableStateOf<String?>(null)
+        private set
+    /** Why the last one ended, if it failed; for the overlay to show. */
+    var endedWith by mutableStateOf<String?>(null)
+
+    /** Starts Live for [target]'s conversation; null while one runs already. */
+    fun start(context: Context, target: AssistantSession, instructions: String): LiveConversation? {
+        if (current != null) return null
+        val app = context.applicationContext
+        val id = target.conversationId
+        lateinit var conversation: LiveConversation
+        conversation = LiveConversation(app, scope, LiveThreadTools(app),
+            onUser = { target.liveSaid(id, it) },
+            onAnswer = { target.liveAnswered(id, it) },
+            onEnd = { error ->
+                if (current === conversation) {
+                    current = null
+                    conversationId = null
+                    endedWith = error
+                    watch?.cancel()
+                    app.stopService(Intent(app, LiveCallService::class.java))
+                }
+            },
+        )
+        current = conversation
+        conversationId = id
+        endedWith = null
+        // The microphone keeps recording with the overlay gone only while a
+        // microphone service is in the foreground. Android may refuse to
+        // start one (the overlay no longer in front): then no Live.
+        try {
+            app.startForegroundService(Intent(app, LiveCallService::class.java))
+        } catch (e: IllegalStateException) {
+            Log.w("PrismLive", "Could not start Live's call service", e)
+            current = null
+            conversationId = null
+            endedWith = "Live couldn't start. Try again."
+            return null
+        }
+        watch = scope.launch { AudioContext.state.collect { audio -> audio.voiceOff()?.let { conversation.end(it) } } }
+        conversation.start(instructions, target.liveHistory())
+        return conversation
+    }
+}
+
+/** Keeps Live in the foreground with Gemini's call notification: "Live with Prism", its timer and state, Hang up and Mute. */
+class LiveCallService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var shown = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val conversation = LiveCall.current
+        when (intent?.action) {
+            HANG_UP -> conversation?.end()
+            MUTE -> conversation?.toggleMute()
+        }
+        if (!shown) {
+            shown = true
+            // Shown even when it has already ended: a started foreground
+            // service must call startForeground before it stops.
+            try {
+                startForeground(ID, build(conversation), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } catch (e: RuntimeException) {
+                // Not allowed the microphone in the background: Live can't run on.
+                Log.w("PrismLive", "Could not keep Live in the foreground", e)
+                conversation?.end("Live couldn't keep the microphone. Try again.")
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            if (conversation == null) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            scope.launch {
+                snapshotFlow { LiveCall.current?.let { it.phase to it.muted } }.collect { state ->
+                    val now = LiveCall.current
+                    if (state == null || now == null) stopSelf()
+                    else getSystemService(NotificationManager::class.java).notify(ID, build(now))
+                }
+            }
+        }
+        if (LiveCall.current == null) stopSelf()
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        // Android stopped the service while Live still ran: without it the
+        // microphone may not go on, so Live ends too.
+        LiveCall.current?.end("Live stopped.")
+        super.onDestroy()
+    }
+
+    private fun build(conversation: LiveConversation?): Notification {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL, "Live with Prism", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "While Live is on, so it keeps listening with Prism closed."
+                setSound(null, null)
+                enableVibration(false)
+            },
+        )
+        // Tapped: the overlay on Live's chat, full screen (LiveOpenActivity).
+        val open = PendingIntent.getActivity(this, 0,
+            Intent(this, LiveOpenActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val muted = conversation?.muted == true
+        val person = Person.Builder()
+            .setName("Live with Prism")
+            .setIcon(Icon.createWithResource(this, R.drawable.ic_prism))
+            .setImportant(true)
+            .build()
+        // As Gemini words it: muted first, then what the conversation does.
+        val state = when {
+            conversation == null -> "Ending…"
+            muted -> "Mic muted"
+            conversation.phase == LiveConversation.Phase.Connecting -> "Starting up…"
+            conversation.phase == LiveConversation.Phase.Thinking -> "Thinking…"
+            conversation.phase == LiveConversation.Phase.Speaking -> "Responding…"
+            conversation.phase == LiveConversation.Phase.OnHold -> "On hold"
+            else -> "Listening…"
+        }
+        return Notification.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_prism)
+            .setContentTitle("Live with Prism")
+            .setContentText(state)
+            .setContentIntent(open)
+            .setStyle(Notification.CallStyle.forOngoingCall(person, action(HANG_UP)))
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, if (muted) R.drawable.ic_mic else R.drawable.ic_mic_off),
+                    if (muted) "Unmute" else "Mute",
+                    action(MUTE),
+                ).build(),
+            )
+            .setCategory(Notification.CATEGORY_CALL)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setUsesChronometer(true)
+            .setShowWhen(true)
+            .setWhen(conversation?.startedAt ?: System.currentTimeMillis())
+            .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+            // A Live Update (Android 16): promoted, its status bar chip shows
+            // the chronometer, Live's time so far.
+            .apply { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) setRequestPromotedOngoing(true) }
+            .build()
+    }
+
+    private fun action(name: String) = PendingIntent.getService(this, name.hashCode(),
+        Intent(this, LiveCallService::class.java).setAction(name), PendingIntent.FLAG_IMMUTABLE)
+
+    private companion object {
+        const val CHANNEL = "live_call"
+        const val ID = 0x11FE
+        const val HANG_UP = "at.quickme.prism.live.HANG_UP"
+        const val MUTE = "at.quickme.prism.live.MUTE"
+    }
+}
+
+/**
+ * The notification's tap: opens the overlay on Live's chat, full screen.
+ * An activity (not the service) so the shade closes as for any tap; the
+ * overlay itself only opens as the assistant's session (showSession), and
+ * only once the shade has gone (this invisible window has the focus):
+ * shown while it still closed, the session was hidden at once.
+ */
+class LiveOpenActivity : Activity() {
+    private var opened = false
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus || opened) return
+        opened = true
+        if (LiveCall.current != null) PrismAssistantService.openLive()
+        finish()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        finish()
+    }
+}
