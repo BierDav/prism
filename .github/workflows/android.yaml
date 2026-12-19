@@ -1,6 +1,4 @@
-# Builds Prism for Android and, on main, signs it and publishes it on the
-# Prism server, where the phone (and the TVs, the watch) update themselves
-# from (android/publish.py, docs/prism-api.md "The Android app").
+# Builds Prism for Android and publishes signed updates on GitHub Releases.
 #
 # Four jobs, the first three in parallel:
 #
@@ -16,7 +14,6 @@
 #   universal APK from it with the real library (android/variants.py --lib),
 #   signs each and attaches it to the `android-updates` GitHub release.
 #   The unsigned APKs on `android-latest` remain available for enrollment.
-#   The worker upload lets installed apps pick up the GitHub updater.
 # - test: `./kotlin test` (shared/ and android/, up to 18 minutes), which
 #   holds back no release. A failed run on main opens a CiWorkflowFailed
 #   alert in Prism (worker/src/ci_watch.rs) until a later run passes.
@@ -26,17 +23,14 @@
 #
 # - ANDROID_KEYSTORE_B64: the release keystore (PKCS#12), base64.
 # - ANDROID_KEYSTORE_PASSWORD: its password (the key's is the same).
-# - PRISM_PUBLISH_TOKEN: the event token of the machine `github-actions`
-#   (`prism token github-actions`), which the server's android_publishers
-#   lists.
 #
-# They are written to files (umask 077) for publish.py, never echoed or put
+# They are written to files (umask 077) for signing, never echoed or put
 # on a command line. The repository variable ANDROID_PUBLISH_PAUSED=true
 # holds the phone back (a Rocky format migration, docs/rocky-v72-migration.md):
 # runs still build and update `android-latest`, but publish nothing.
 #
 # A newer push cancels an older run's build; publishing never runs twice at
-# once, and publish.py publishes only a newer version than the server's.
+# once, and the signed release index only moves to a newer version.
 #
 # Time from push to published is the build job's: on GitHub's 4-core
 # runner about 1.5 minutes of Kotlin and 3-4.5 of R8 (minifyReleaseWithR8,
@@ -376,40 +370,6 @@ jobs:
               fi
             fi
           done <<< "$assets"
-
-      - name: Publish on the Prism server
-        if: github.ref == 'refs/heads/main' && vars.ANDROID_PUBLISH_PAUSED != 'true'
-        env:
-          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          PRISM_PUBLISH_TOKEN: ${{ secrets.PRISM_PUBLISH_TOKEN }}
-        run: |
-          set -euo pipefail
-          for name in ANDROID_KEYSTORE_B64 ANDROID_KEYSTORE_PASSWORD PRISM_PUBLISH_TOKEN; do
-            if [ -z "${!name}" ]; then
-              echo "::error::$name is not set in the android-release environment"
-              exit 1
-            fi
-          done
-          # printf is a builtin: the secrets reach no command line.
-          umask 077
-          secrets="$RUNNER_TEMP/android-release"
-          mkdir -p "$secrets"
-          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$secrets/keystore.p12"
-          printf '%s' "$ANDROID_KEYSTORE_PASSWORD" > "$secrets/keystore-password"
-          printf '%s' "$PRISM_PUBLISH_TOKEN" > "$secrets/token"
-          unset ANDROID_KEYSTORE_B64 ANDROID_KEYSTORE_PASSWORD PRISM_PUBLISH_TOKEN
-          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
-          PATH="$tools:$PATH" python3 -I android/publish.py \
-            --url https://prism.quickme.at \
-            --token-file "$secrets/token" \
-            --dist dist \
-            --keystore "$secrets/keystore.p12" \
-            --keystore-password-file "$secrets/keystore-password"
-
-      - name: Remove the secrets
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/android-release"
 
       - name: Update the android-latest release
         if: github.ref == 'refs/heads/main'
