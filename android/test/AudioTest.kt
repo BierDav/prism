@@ -8,6 +8,7 @@ import at.quickme.prism.core.AudioOut
 import at.quickme.prism.core.AudioState
 import at.quickme.prism.core.AudioState.Call
 import at.quickme.prism.core.CallNotice
+import at.quickme.prism.core.LivePlaybackStreams
 
 private var failed = 0
 
@@ -53,6 +54,16 @@ internal fun audioChecks() {
     check(of(idle.copy(mode = AudioState.MODE_RINGTONE, telecomInCall = true)).call == Call.RINGING, "a ringtone with Telecom's call rings")
     check(of(idle.copy(voiceStreamActive = true)).call == Call.IDLE, "a voice stream alone (a voice message) isn't a call")
     check(of(idle.copy(telecomInCall = true)).call == Call.IN_CALL, "Telecom's call alone is a call")
+
+    val playback = LivePlaybackStreams<String>()
+    playback.starting(emptySet())
+    check(!playback.hasForeign(setOf("old")), "Live recognizes its own reply track")
+    playback.stopped(setOf("old"))
+    playback.starting(setOf("old"))
+    check(!playback.hasForeign(setOf("old", "replacement")), "Live ignores its released track while Android still reports it")
+    check(playback.hasForeign(setOf("replacement", "call")), "a released Live track cannot hide a new VoIP player")
+    playback.stopped(setOf("replacement", "call"))
+    check(playback.hasForeign(setOf("call")), "a foreign voice player remains visible after Live stops")
 
     // --- What it says ---
     check(of(idle).describe() == "" && of(idle).voiceOff() == null, "idle says nothing")
