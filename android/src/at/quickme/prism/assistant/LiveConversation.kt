@@ -586,9 +586,9 @@ internal class LiveConversation(
 
     private fun clearPlayback() {
         track?.let { player ->
+            AudioContext.livePlayback(context, active = false)
             runCatching { player.pause(); player.flush() }
             player.release()
-            AudioContext.livePlayback(context, active = false)
             playbackEndedAt = SystemClock.elapsedRealtime()
         }
         track = null

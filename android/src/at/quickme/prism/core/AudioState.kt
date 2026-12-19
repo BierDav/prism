@@ -78,6 +78,41 @@ data class AudioInputs(
 /** A call app's notification about a call: the app's name and whether it rings. */
 data class CallNotice(val app: String, val incoming: Boolean)
 
+/** Tracks Live's reply through Android playback snapshots with stable player identities. */
+internal class LivePlaybackStreams<T> {
+    private var beforeStart: Set<T>? = null
+    private var current: T? = null
+    private val released = mutableSetOf<T>()
+
+    fun starting(snapshot: Set<T>) {
+        released.retainAll(snapshot)
+        beforeStart = snapshot
+    }
+
+    fun stopped(snapshot: Set<T>) {
+        hasForeign(snapshot)
+        current?.let { released.add(it) }
+        current = null
+        beforeStart = null
+    }
+
+    fun hasForeign(snapshot: Set<T>): Boolean {
+        released.retainAll(snapshot)
+        val remaining = snapshot - released
+        val before = beforeStart
+        if (before != null) {
+            val newStreams = remaining - before
+            if (newStreams.size == 1) {
+                current = newStreams.single()
+                beforeStart = null
+            } else if (newStreams.size > 1) {
+                return true
+            }
+        }
+        return remaining.any { it != current }
+    }
+}
+
 /** What the phone's calls and audio mean for the assistant. */
 data class AudioState(
     val call: Call = Call.IDLE,
