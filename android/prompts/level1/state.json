@@ -1,0 +1,22 @@
+[
+    {
+        "utterance": "Was ist der Mindestlohn in Österreich?",
+        "state": "Was ist der Mindestlohn in Österreich?"
+    },
+    {
+        "utterance": "And off again.",
+        "earlier": "Owner: Turn all the lights on.\nPrism: Done: Dresser, Bedroom Light, Table Led on.",
+        "state": "Earlier in this conversation:\nOwner: Turn all the lights on.\nPrism: Done: Dresser, Bedroom Light, Table Led on.\n\nThe owner now says: And off again."
+    },
+    {
+        "utterance": "Löse diese Prüfung",
+        "attachments": 1,
+        "state": "Löse diese Prüfung\n\n(The owner sent a photo or file with this message.)"
+    },
+    {
+        "utterance": "Exam t3",
+        "earlier": "Owner: Test\nPrism: I can see a laptop screen.",
+        "attachments": 2,
+        "state": "Earlier in this conversation:\nOwner: Test\nPrism: I can see a laptop screen.\n\nThe owner now says: Exam t3\n\n(The owner sent 2 photos or files with this message.)"
+    }
+]

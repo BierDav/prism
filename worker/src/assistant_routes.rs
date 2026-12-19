@@ -52,6 +52,7 @@ impl AssistantRouteRecord {
                 | "local_weather"
                 | "local_open_app"
                 | "local_setting"
+                | "local_timer"
                 | "local_multi"
                 | "koog"
                 | "t3_fallback"
@@ -263,6 +264,18 @@ mod tests {
         .expect("worker response")
         .unwrap()
         .status()
+    }
+
+    #[test]
+    fn accepts_a_timer_level_1_started() {
+        let mut timer = record();
+        timer["route_taken"] = json!("local_timer");
+        let parsed: AssistantRouteRecord = serde_json::from_value(timer).unwrap();
+        assert_eq!(parsed.validate(), Ok(()));
+        let mut unknown = record();
+        unknown["route_taken"] = json!("local_alarm");
+        let parsed: AssistantRouteRecord = serde_json::from_value(unknown).unwrap();
+        assert!(parsed.validate().is_err());
     }
 
     #[tokio::test]

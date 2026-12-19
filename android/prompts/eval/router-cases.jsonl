@@ -1,0 +1,144 @@
+{"text": "Ruf Mama an.", "want": ["call"]}
+{"text": "Rufe Alex an", "want": ["call"]}
+{"text": "Rufe Papa an.", "want": ["call"]}
+{"text": "Call mum.", "want": ["call"]}
+{"text": "Ruf für Papa an.", "want": ["call"]}
+{"text": "Call Alex.", "want": ["call"]}
+{"text": "Kannst du Mia anrufen", "want": ["call"]}
+{"text": "Mama anrufen", "want": ["call"]}
+{"text": "Call mom", "want": ["call"]}
+{"text": "Call him", "want": ["call"], "earlier": "Owner: Rufe Alex an\nPrism: Several contacts match: Alex Example and Alex Sample. Who should I call?\nOwner: Alex Sample"}
+{"text": "Ich rufe an.", "want": ["call"], "earlier": "Owner: Ruf Mama an.\nPrism: Mama has several numbers: Mobile, Work. Which one should I call?"}
+{"text": "Schreibe Papa, dass es nur eine Testnachricht war.", "want": ["message"]}
+{"text": "Kannst du meinem Papa eine Nachricht schreiben?", "want": ["message"]}
+{"text": "Schreibe Papa eine Testnachricht.", "want": ["message"]}
+{"text": "Schreibe Papa, ich komme morgen.", "want": ["message"]}
+{"text": "Text Anna I'm on my way", "want": ["message"]}
+{"text": "Schreib Papa, dass ich später komme", "want": ["message"]}
+{"text": "Schreibe ihm, dass ich morgen früher komme", "want": ["message"], "earlier": "Owner: Schreib meinem Nachbarn, dass ich den Schlüssel bringe.\nPrism: Die Nachricht an deinen Nachbarn wurde gesendet."}
+{"text": "Schalte das Licht in der Küche aus", "want": ["smarthome"]}
+{"text": "Mach das Licht im Wohnzimmer an", "want": ["smarthome"]}
+{"text": "Licht aus", "want": ["smarthome"]}
+{"text": "Schalte alle Lichter ein.", "want": ["smarthome"]}
+{"text": "Turn on the Table Led", "want": ["smarthome"]}
+{"text": "Turn the Table Led off again", "want": ["smarthome"]}
+{"text": "Dim the bedroom.", "want": ["smarthome"]}
+{"text": "LED an.", "want": ["smarthome"]}
+{"text": "LED aus.", "want": ["smarthome"]}
+{"text": "Turn LED off and main light on.", "want": ["smarthome"]}
+{"text": "Dimm die Lampe im Schlafzimmer", "want": ["smarthome"]}
+{"text": "Turn all the lights off", "want": ["smarthome"]}
+{"text": "Alle Lichter aus.", "want": ["smarthome"]}
+{"text": "Turn main light on.", "want": ["smarthome"]}
+{"text": "And off again.", "want": ["smarthome"], "earlier": "Owner: Turn all the lights on.\nPrism: Done: Dresser, Bedroom Light, Table Led on."}
+{"text": "Wie wird das Wetter morgen?", "want": ["weather"]}
+{"text": "What's the weather today?", "want": ["weather"]}
+{"text": "What is the weather", "want": ["weather"]}
+{"text": "Is it going to rain today?", "want": ["weather"]}
+{"text": "What's the weather tomorrow?", "want": ["weather"]}
+{"text": "Wie ist das Wetter heute?", "want": ["weather"]}
+{"text": "Öffne Spotify", "want": ["open_app"]}
+{"text": "Open WhatsApp", "want": ["open_app"]}
+{"text": "Taschenlampe an", "want": ["device_setting"]}
+{"text": "Turn on do not disturb", "want": ["device_setting"]}
+{"text": "Nicht stören aus", "want": ["device_setting"]}
+{"text": "Mach leiser", "want": ["device_setting"]}
+{"text": "Mute the phone", "want": ["device_setting"]}
+{"text": "Volume up", "want": ["device_setting"]}
+{"text": "Stummschalten", "want": ["device_setting"]}
+{"text": "Turn the flashlight off", "want": ["device_setting"]}
+{"text": "Schalte die Taschenlampe ein.", "want": ["device_setting"]}
+{"text": "Unmute my phone", "want": ["device_setting"]}
+{"text": "Handy lautlos", "want": ["device_setting"]}
+{"text": "Lauter", "want": ["device_setting"]}
+{"text": "Ton wieder an", "want": ["device_setting"]}
+{"text": "Mach das Handy lauter", "want": ["device_setting"]}
+{"text": "Turn on bluetooth", "want": ["device_setting", "other"], "note": "not a setting Level 1 switches; either is fine (it falls back)"}
+{"text": "Mach das WLAN aus", "want": ["device_setting", "other"], "note": "not a setting Level 1 switches; either is fine (it falls back)"}
+{"text": "Make the screen brighter", "want": ["device_setting", "other"], "note": "not a setting Level 1 switches; either is fine (it falls back)"}
+{"text": "Timer 1 Stunde.", "want": ["timer"]}
+{"text": "Stell einen Timer auf 5 Minuten", "want": ["timer"]}
+{"text": "Set a timer for 10 minutes", "want": ["timer"]}
+{"text": "Timer für eine halbe Stunde", "want": ["timer"]}
+{"text": "Turn on the flashlight and text Anna I'm here", "want": ["multi"]}
+{"text": "Mach das Licht an und ruf Mama an", "want": ["multi"]}
+{"text": "T3 thread", "want": ["agent"], "note": "explicit; Level 1 also catches these by keyword"}
+{"text": "T3", "want": ["agent"], "note": "explicit; Level 1 also catches these by keyword"}
+{"text": "T3 thread test", "want": ["agent"], "note": "explicit; Level 1 also catches these by keyword"}
+{"text": "T3 Thread.", "want": ["agent"], "note": "explicit; Level 1 also catches these by keyword"}
+{"text": "Hand to t3 thread and verify that you go the original in 30MB quality", "want": ["agent"], "note": "explicit; Level 1 also catches these by keyword"}
+{"text": "Launch a T3 thread that fixes the Claude dictation with the full send skill", "want": ["agent"], "note": "explicit; Level 1 also catches these by keyword"}
+{"text": "Ich starte einen T3-Thread, der das Prism SDK ausbaut.", "want": ["agent"], "note": "explicit; Level 1 also catches these by keyword"}
+{"text": "T3", "want": ["agent"], "earlier": "Owner: Check if the photo made it through\nPrism: I can see the photo on your screen, but I can't tell whether it made it through to a recipient from here.", "note": "explicit follow-up"}
+{"text": "Exam t3", "want": ["agent"], "attachments": 1, "note": "explicit, with a photo"}
+{"text": "Fix the failing test in the prism repo", "want": ["agent"]}
+{"text": "Fix the streaming performance issues for quay full send", "want": ["agent"]}
+{"text": "Fix the is update and prism host failed alerts across the fleet", "want": ["agent"]}
+{"text": "Baue einen Prototypen und installiere.", "want": ["agent"]}
+{"text": "Add support for click and load on android phone as well in prism module", "want": ["agent"]}
+{"text": "Don't install quay on my watch (change in fleet)", "want": ["agent"]}
+{"text": "Some changes in quay: the like button when not liked should be outlined. Please really think of how to improve the suggestions.", "want": ["agent"]}
+{"text": "Change the wake word in Prism", "want": ["agent"]}
+{"text": "Stop showing the listening notification", "want": ["agent"]}
+{"text": "I want you to ditch this permanent notification that I have when listening.", "want": ["agent"]}
+{"text": "Kannst du mir diese Shop-App auf meinem Handy installieren und mich dann mit PrismRing notifizieren?", "want": ["agent"]}
+{"text": "Analyse my phone's and watches battery usage they drain far too quickly", "want": ["agent"]}
+{"text": "Use the already decompiled Gemini and add circle to attach content from the screen to the prompt.", "want": ["agent"]}
+{"text": "Also, run the Prism keyword detection when the assistant overlay is shown; it re-triggers the thing.", "want": ["agent"]}
+{"text": "No, well, this is a change I need you to do in Prism. You have to ditch this permanent notification when listening to the assistant.", "want": ["agent"], "earlier": "Owner: I want you to ditch this permanent notification that I have when listening.\nPrism: Do Not Disturb is off."}
+{"text": "Löse diese Prüfung", "want": ["agent"], "attachments": 1}
+{"text": "Was ist der Mindestlohn in Österreich?", "want": ["other"]}
+{"text": "Ab wie viel Jahreseinkommen zählt man zu den top 1% auf der Welt", "want": ["other"]}
+{"text": "Wie spät ist es in Tokio?", "want": ["other"]}
+{"text": "Macht es überhaupt Sinn, in Österreich eine Eingetragene Rechnung in der doppelten Buchhaltung anzulegen?", "want": ["other"]}
+{"text": "Explain in 12 numbered points, each with a short paragraph, how photosynthesis works. Answer in English.", "want": ["other"]}
+{"text": "In two sentences: why is the sky blue?", "want": ["other"]}
+{"text": "Wer ist als mein Hausarzt gespeichert?", "want": ["other"]}
+{"text": "Reply with only the word pong", "want": ["other"]}
+{"text": "Ist heute ein guter Tag?", "want": ["other"]}
+{"text": "Was heißt Firmenpartner auf Englisch?", "want": ["other"]}
+{"text": "Wie spät ist es?", "want": ["other"]}
+{"text": "Erinner mich morgen an den Müll", "want": ["other"]}
+{"text": "Was steht in meinen Mails?", "want": ["other"]}
+{"text": "Wann habe ich Papa zuletzt angerufen?", "want": ["other"]}
+{"text": "Ist EVCC komplett Open Source?", "want": ["other"]}
+{"text": "Prism, was ist Prism?", "want": ["other"]}
+{"text": "Schreibe einen Kalendereintrag mit dem Inhalt \"Test\" auf morgen.", "want": ["other"]}
+{"text": "Ist es so beschwert?", "want": ["other"]}
+{"text": "Test.", "want": ["other"]}
+{"text": "Dann frage ich.", "want": ["other"]}
+{"text": "Vor 18 Monaten? Augenblick.", "want": ["other"]}
+{"text": "Teste meinen E-Mail-Account.", "want": ["other"]}
+{"text": "Wie lange muss ich ein weiches Ei kochen?", "want": ["other"]}
+{"text": "Gib mir ein Rezept für Palatschinken", "want": ["other"]}
+{"text": "How long do I bake chicken thighs at 200 degrees?", "want": ["other"]}
+{"text": "Was kann ich aus Reis, Eiern und Spinat kochen?", "want": ["other"]}
+{"text": "Wie viel Salz kommt ins Nudelwasser?", "want": ["other"]}
+{"text": "Wie viele Kalorien hat eine Banane?", "want": ["other"]}
+{"text": "Was ist die Hauptstadt von Australien?", "want": ["other"]}
+{"text": "Wie viel sind 15 Prozent von 240?", "want": ["other"]}
+{"text": "Was ist das?", "want": ["other"], "attachments": 1}
+{"text": "Wie viele Kalorien hat das ungefähr?", "want": ["other"], "attachments": 1}
+{"text": "Das ist nicht mehr aktuell, ändere es auf die neue Nummer.", "want": ["other"], "earlier": "Owner: Welche Telefonnummer ist für die Werkstatt gespeichert?\nPrism: Im Kontakt steht noch die alte Festnetznummer."}
+{"text": "Wie viel Grad braucht Pizza im Backofen bei Umluft?", "want": ["other"]}
+{"text": "Was ist der Unterschied zwischen Brutto und Netto?", "want": ["other"]}
+{"text": "How many tablespoons are in a cup?", "want": ["other"]}
+{"text": "Was bedeutet Inflation?", "want": ["other"]}
+{"text": "Wie viel kostet das Klimaticket in Österreich?", "want": ["other"]}
+{"text": "Wie mache ich einen Sauerteig?", "want": ["other"]}
+{"text": "Wann ist Ostern nächstes Jahr?", "want": ["other"]}
+{"text": "Wie viele Einwohner hat Linz?", "want": ["other"]}
+{"text": "Was koche ich heute mit Kartoffeln und Lauch?", "want": ["other"]}
+{"text": "Wecker auf 7 Uhr", "want": ["other"]}
+{"text": "Write a script that backs up my photos to the NAS", "want": ["agent"]}
+{"text": "Deploy the new worker version", "want": ["agent"]}
+{"text": "Schau dir die Logs vom Server an, warum er abstürzt", "want": ["agent"]}
+{"text": "Update the README in the fleet repo", "want": ["agent"]}
+{"text": "Mach in der Prism App den Button größer", "want": ["agent"]}
+{"text": "Warum ist mein Handy-Akku so schnell leer? Analysiere das bitte", "want": ["agent"]}
+{"text": "Timer zehn Minuten", "want": ["timer"]}
+{"text": "Stell mir einen Timer für 3 Minuten für die Eier", "want": ["timer"]}
+{"text": "Leiser bitte", "want": ["device_setting"]}
+{"text": "Mach das Schlafzimmerlicht aus", "want": ["smarthome"]}
+{"text": "Ruf Oma an", "want": ["call"]}
+{"text": "Brauche ich morgen einen Regenschirm?", "want": ["weather"]}

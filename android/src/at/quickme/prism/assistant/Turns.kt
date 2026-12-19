@@ -433,7 +433,7 @@ class Turns(
     private fun Sent.forThread() = when (val verdict = message.level1) {
         is LocalRouteResult.Handled -> false
         is LocalRouteResult.Fallback -> !verdict.useKoog(koogConfigured())
-        // Level 1 didn't look (attachments, say): Koog's, or a thread's without Koog.
+        // Level 1 didn't look (a photo without words, say): Koog's, or a thread's without Koog.
         null -> !koogConfigured()
     }
 

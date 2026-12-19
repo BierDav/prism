@@ -25,6 +25,7 @@ primitives:
     code:
       - android/
     docs:
+      - android/prompts/README.md
       - docs/android-enrollment.md
       - docs/assistant-audio.md
       - docs/calls.md

@@ -41,13 +41,17 @@ internal class AssistantLevelCoordinator(
     private val onActivity: () -> Unit,
     private val save: () -> Unit,
     private val storeNow: () -> Unit,
-    /** Level 1: the message, after [earlier] (the exchange just before it, Level1Context) in [conversation]. */
+    /**
+     * Level 1: the message, after [earlier] (the exchange just before it,
+     * Level1Context) in [conversation], with [attachments] photos or files.
+     */
     private val localRoute: suspend (
         text: String,
         source: AssistantRouteSource,
         configured: Boolean,
         earlier: String,
         conversation: String,
+        attachments: Int,
     ) -> LocalRouteResult,
     private val newHandoff: (request: String, requestId: String, title: String, pendingPictures: Boolean) -> HandoffCard,
     private val startThread: suspend (conversation: String, entryId: String, card: HandoffCard) -> String?,
@@ -125,14 +129,16 @@ internal class AssistantLevelCoordinator(
      * prepared (Turns.decide), steer or not, until the conversation is handed
      * off to a T3 thread: it may answer it itself ([answeredLocally]), hand
      * it to Koog (which it then steers, when a turn runs) or to a new thread.
-     * It reads only what the owner wrote or said, without attachments.
+     * It reads what the owner wrote or said and how many photos or files
+     * came with it: with them it only picks between Koog and a thread
+     * ("Exam t3" and a photo goes to a thread; LocalRouter).
      */
     internal suspend fun levelOne(conversation: String, m: Steering): LocalRouteResult? {
         if (conversation != conversationId() || transcript().t3Handoff() != null || handingOff == conversation) return null
         val source = m.source ?: return null
-        if (m.attachments.isNotEmpty() || m.text.isBlank()) return null
+        if (m.text.isBlank()) return null
         return try {
-            localRoute(m.text, source, configured(), Level1Context.of(transcript()), conversation)
+            localRoute(m.text, source, configured(), Level1Context.of(transcript()), conversation, m.attachments.size)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -206,17 +212,10 @@ internal class AssistantLevelCoordinator(
                     }
                 }
                 AssistantRoute.StartThread -> {
-                    val previous = transcript().entries.takeLast(8).mapNotNull { entry ->
-                        when (entry) {
-                            is Entry.User -> "Owner: " + entry.text.take(1200)
-                            is Entry.Answer -> "Prism: " + entry.text.take(1200)
-                            else -> null
-                        }
-                    }
+                    val previous = earlierConversation(transcript())
                     val files = conversationFiles(withScreenshot(t.message), transcript(), keptFile)
                     if (conversationId() != mine) return
-                    val prompt = formatForThread(text, screen, files) +
-                        previous.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "\n\n[Earlier conversation]\n").orEmpty()
+                    val prompt = formatForThread(text, screen, files) + previous
                     applyEvent(Event.Said(shown ?: text, attachments.map { it.name }, attachments.mapNotNull { it.sentFile() }))
                     val hasPictures = files.isNotEmpty()
                     val card = newHandoff(prompt, t.message.requestId, text, hasPictures)
@@ -307,6 +306,22 @@ internal class AssistantLevelCoordinator(
     }
 
     companion object {
+        /**
+         * What a new thread Level 1 starts gets of the conversation before
+         * the message (its last 8 lines, after the request): "T3" alone
+         * hands over what was said before it.
+         */
+        internal fun earlierConversation(transcript: Transcript): String {
+            val previous = transcript.entries.takeLast(8).mapNotNull { entry ->
+                when (entry) {
+                    is Entry.User -> "Owner: " + entry.text.take(1200)
+                    is Entry.Answer -> "Prism: " + entry.text.take(1200)
+                    else -> null
+                }
+            }
+            return previous.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "\n\n[Earlier conversation]\n").orEmpty()
+        }
+
         internal fun formatForThread(
             text: String,
             screen: String,
