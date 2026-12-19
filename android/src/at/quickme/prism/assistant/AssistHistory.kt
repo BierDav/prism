@@ -43,6 +43,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.foundation.layout.statusBars
@@ -663,6 +664,9 @@ internal fun HistoryChat(
     onBounds: (androidx.compose.ui.geometry.Rect) -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
+    // The overlay's full-screen chat, as Gemini's: black in dark theme,
+    // the near-white surface in light.
+    val background = if (onCollapse != null && colors.surface.luminance() < 0.5f) Color.Black else colors.surface
     val peekNow by androidx.compose.runtime.rememberUpdatedState(onPeek)
     val scope = rememberCoroutineScope()
     val entries = transcript.entries
@@ -893,7 +897,7 @@ internal fun HistoryChat(
                 containerColor = Color.Transparent,
                 topBar = {
                     Column(
-                        Modifier.background(colors.surface)
+                        Modifier.background(background)
                             .then(
                                 pullDown,
                             ),
@@ -969,7 +973,8 @@ internal fun HistoryChat(
                 }
             }
             Box(
-                // Gemini's app keeps its field 16 dp from the sides and 12 dp above the bottom.
+                // 16 dp from the sides and 12 dp above the bottom; the overlay's
+                // field widens or narrows itself to the card's margins (AssistActivity).
                 // Coming in from the card, the field is where it ends up from
                 // the first frame (above the keyboard that comes up with it),
                 // zooming in there, not riding up on the keyboard.
@@ -1065,7 +1070,7 @@ internal fun HistoryChat(
             .onGloballyPositioned { laidOut = it.boundsInRoot() },
     ) {
         // The chat's background, the container's (its own fade in the transition).
-        Box(Modifier.matchParentSize().then(backgroundModifier).background(colors.surface))
+        Box(Modifier.matchParentSize().then(backgroundModifier).background(background))
         Box(Modifier.fillMaxSize()) {
             if (chats == null) content() else ModalNavigationDrawer(
                 drawerState = drawer,
