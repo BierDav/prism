@@ -14,6 +14,20 @@
 //   so it gets the phone's sounds; AudioContext tells them apart by their
 //   Bluetooth class.
 //
+// Live (LiveConversation.kt) has Gemini Live's phone sounds as the Google app
+// (17.84, bsmt, called from bsbu) plays them, its newer set (behind a server
+// flag; the older one is _start, _pause, _mic_off, _mic_on and the _latency_
+// loop). All assistant_robin_conversation_mode_:
+//
+// - Start: _invoke. The end the owner chose: _exit. An end on an error: _error.
+// - Mute: _mute; unmute: _unmute.
+// - Waiting for the answer: one of _processing_1.._4 at random (never the same
+//   one twice in a row), a fixed time apart; stopped, mid-sound, when the
+//   answer comes.
+// - Not played by Prism: the robin_ar_ and eyes_free_ sets (Android XR glasses;
+//   cars, glasses and Maps) and Gemini's proactive sessions
+//   (robin_conversation_mode_proactive_session_start, _affirmative_hint).
+//
 // Without the Google app (or with sounds it no longer has) Prism stays silent.
 
 package at.quickme.prism
@@ -46,16 +60,41 @@ internal class Earcons(private val context: Context) {
 
     fun thinking() = play("thinking")
 
+    fun liveStart() = play("assistant_robin_conversation_mode_invoke")
+
+    fun liveEnd() = play("assistant_robin_conversation_mode_exit")
+
+    fun liveError() = play("assistant_robin_conversation_mode_error")
+
+    fun liveMute() = play("assistant_robin_conversation_mode_mute")
+
+    fun liveUnmute() = play("assistant_robin_conversation_mode_unmute")
+
+    /** One of Live's waiting sounds (_processing_1.._4), never [last] again. Returns its index (0..3). */
+    fun liveWaiting(last: Int): Pair<Int, MediaPlayer?> {
+        var i = kotlin.random.Random.nextInt(LIVE_WAITING)
+        if (i == last) i = (i + 1) % LIVE_WAITING
+        return i to play("assistant_robin_conversation_mode_processing_${i + 1}")
+    }
+
+    /** Stops [player] mid-sound (a waiting sound once the answer comes). */
+    fun stop(player: MediaPlayer?) {
+        if (player == null || player !in playing) return
+        playing -= player
+        runCatching { player.stop() }
+        player.release()
+    }
+
     /** Whether the assistant's sound goes to something on the owner's ears (not a speaker, a car or the phone). */
     private fun headphones(): Boolean = AudioContext.assistantOut(context).onEars
 
-    private fun play(name: String) {
-        val google = google ?: return
+    private fun play(name: String): MediaPlayer? {
+        val google = google ?: return null
         @Suppress("DiscouragedApi") // another app's resource: only its name is known
         val id = google.resources.getIdentifier(name, "raw", GOOGLE)
-        if (id == 0) return
+        if (id == 0) return null
         try {
-            val player = MediaPlayer.create(google, id, attributes, audio.generateAudioSessionId()) ?: return
+            val player = MediaPlayer.create(google, id, attributes, audio.generateAudioSessionId()) ?: return null
             // Held until it ends: a player nothing refers to is released when it is collected, mid-sound.
             player.setOnCompletionListener {
                 playing -= it
@@ -68,13 +107,16 @@ internal class Earcons(private val context: Context) {
                 throw e
             }
             playing += player
+            return player
         } catch (e: RuntimeException) {
             Log.w("PrismEarcons", "could not play $name", e)
+            return null
         }
     }
 
     private companion object {
         /** Process-wide: the mic's closing sound often outlives the overlay that played it. Main thread only. */
         val playing = mutableSetOf<MediaPlayer>()
+        const val LIVE_WAITING = 4
     }
 }

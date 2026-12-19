@@ -346,7 +346,9 @@ fn message_attachments(body: &Value) -> Result<Vec<rocky_prism::MessageAttachmen
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "-_:.".contains(c))
             {
-                return Err(ApiError::invalid("An attachment has no valid attachment ID."));
+                return Err(ApiError::invalid(
+                    "An attachment has no valid attachment ID.",
+                ));
             }
             let mime = str_field(item, "mimeType").trim().to_ascii_lowercase();
             if mime.len() > 127
@@ -552,6 +554,7 @@ impl Api {
             }
             ("GET", ["v1", "projects"]) => self.projects().await,
             ("GET", ["v1", "threads"]) => self.threads().await,
+            ("GET", ["v1", "threads", "recent"]) => self.recent_threads().await,
             ("GET", ["v1", "projects", id, "favicon"]) => self.project_favicon(id).await,
             ("GET", ["v1", "questions"]) => self.questions().await,
             ("POST", ["v1", "questions", id, "answer"]) => self.answer_question(id, &body).await,
@@ -1265,6 +1268,33 @@ impl Api {
             }));
         }
         ok(json!({"threads": out}))
+    }
+
+    /// Recently finished top-level threads that Prism observed outside its agent list.
+    async fn recent_threads(&self) -> Result<Reply, ApiError> {
+        let since = now_unix() - RECENT_SECS;
+        let mut rows = self.client.list_thread_finishes(&[]).await?;
+        rows.retain(|row| row.finished_at >= since && !row.status.is_empty());
+        rows.sort_by(|a, b| {
+            b.finished_at
+                .cmp(&a.finished_at)
+                .then_with(|| a.thread_id.cmp(&b.thread_id))
+        });
+        let threads: Vec<_> = rows
+            .into_iter()
+            .take(AGENT_LIMIT)
+            .map(|row| {
+                json!({
+                    "id": row.thread_id,
+                    "environmentId": row.environment_id,
+                    "host": row.host,
+                    "title": row.title,
+                    "status": row.status,
+                    "updatedAt": row.finished_at,
+                })
+            })
+            .collect();
+        ok(json!({"threads": threads}))
     }
 
     /// The favicon T3 shows for a project (rocky-prism's `project_icons`).
