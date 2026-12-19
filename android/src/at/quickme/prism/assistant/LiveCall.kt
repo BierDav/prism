@@ -61,7 +61,8 @@ internal object LiveCall {
         }
         val id = target.conversationId
         lateinit var conversation: LiveConversation
-        conversation = LiveConversation(app, scope, LiveThreadTools(app),
+        val tools = LiveThreadTools(app)
+        conversation = LiveConversation(app, scope, tools,
             onUser = { target.liveSaid(id, it) },
             onAnswer = { target.liveAnswered(id, it) },
             onEnd = { error ->
@@ -76,6 +77,7 @@ internal object LiveCall {
                 }
             },
         )
+        tools.inbox = conversation.inbox
         current = conversation
         conversationId = id
         endedWith = null
@@ -119,6 +121,7 @@ class LiveCallService : Service() {
         when (intent?.action) {
             HANG_UP -> conversation?.end()
             MUTE -> conversation?.toggleMute()
+            FOCUS -> conversation?.inbox?.let { it.changeFocus(!it.focus) }
         }
         if (!shown) {
             shown = true
@@ -138,7 +141,7 @@ class LiveCallService : Service() {
                 return START_NOT_STICKY
             }
             scope.launch {
-                snapshotFlow { LiveCall.current?.let { it.phase to it.muted } }.collect { state ->
+                snapshotFlow { LiveCall.current?.let { listOf(it.phase, it.muted, it.inbox.unread, it.inbox.focus) } }.collect { state ->
                     val now = LiveCall.current
                     if (state == null || now == null) {
                         keepCpuAwake(false)
@@ -201,10 +204,17 @@ class LiveCallService : Service() {
             conversation.phase == LiveConversation.Phase.OnHold -> "On hold"
             else -> "Listening…"
         }
+        // Watched threads' updates: a silent count, and Focus, which keeps them silent.
+        val unread = conversation?.inbox?.unread ?: 0
+        val focus = conversation?.inbox?.focus == true
+        val extra = listOfNotNull(
+            if (unread > 0) "$unread update${if (unread == 1) "" else "s"}" else null,
+            if (focus) "Focus" else null,
+        ).joinToString(" · ")
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_prism)
             .setContentTitle("Live with Prism")
-            .setContentText(state)
+            .setContentText(if (extra.isEmpty()) state else "$state · $extra")
             .setContentIntent(open)
             .setStyle(Notification.CallStyle.forOngoingCall(person, action(HANG_UP)))
             .addAction(
@@ -212,6 +222,13 @@ class LiveCallService : Service() {
                     Icon.createWithResource(this, if (muted) R.drawable.ic_mic else R.drawable.ic_mic_off),
                     if (muted) "Unmute" else "Mute",
                     action(MUTE),
+                ).build(),
+            )
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, R.drawable.ic_prism),
+                    if (focus) "Unfocus" else "Focus",
+                    action(FOCUS),
                 ).build(),
             )
             .setCategory(Notification.CATEGORY_CALL)
@@ -235,6 +252,7 @@ class LiveCallService : Service() {
         const val ID = 0x11FE
         const val HANG_UP = "at.quickme.prism.live.HANG_UP"
         const val MUTE = "at.quickme.prism.live.MUTE"
+        const val FOCUS = "at.quickme.prism.live.FOCUS"
     }
 }
 

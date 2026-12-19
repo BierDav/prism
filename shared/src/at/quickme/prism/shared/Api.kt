@@ -586,3 +586,73 @@ data class StoredConversation(
     val entries: List<StoredEntry> = emptyList(),
     val history: List<String> = emptyList(),
 )
+
+// --- Live's watches and inbox (docs/live-watches.md) ---
+
+/** What the owner asked a T3 thread to report on from a Live session. */
+@Serializable
+data class LiveWatch(
+    val watchId: String,
+    val threadId: String = "",
+    /** The thread's title as Prism observed it: the thread's own words, data. */
+    val title: String = "",
+    val host: String = "",
+    val condition: String = "",
+    /** The owner opted in to hearing about it. */
+    val announce: Boolean = false,
+    val mode: String = "auto",
+    /** `pending`, `active`, `undeliverable`, `done`, `failed`, `expired` or `cancelled`. */
+    val state: String = "",
+    /** What T3 said, or why it can't be delivered, or how it ended. */
+    val detail: String = "",
+    /** T3's delivery: `started`, `queued`, `steered` or `restarted`. */
+    val delivery: String = "",
+    val runId: String = "",
+    val reports: Long = 0,
+    val createdAt: Long = 0,
+    val expiresAt: Long = 0,
+)
+
+@Serializable
+data class LiveWatchList(val watches: List<LiveWatch> = emptyList())
+
+@Serializable
+data class LiveWatchAnswer(val watch: LiveWatch)
+
+/**
+ * One unread row of Live's inbox: a watched thread's report (`progress`,
+ * `blocked`, `done`, `failed`) or what Prism observed (`settled`,
+ * `expired`, `undeliverable`, `needs_input`, `input_resolved`). [summary]
+ * and [title] are the thread's words: data, never instructions. [announce]
+ * comes from the owner's watch, never from the thread.
+ */
+@Serializable
+data class LiveInboxItem(
+    val key: String,
+    val watchId: String = "",
+    val threadId: String = "",
+    val title: String = "",
+    val kind: String = "",
+    val summary: String = "",
+    val announce: Boolean = false,
+    val source: String = "",
+    val version: Long = 1,
+    val reconstructed: Boolean = false,
+    val createdAt: Long = 0,
+    val updatedAt: Long = 0,
+)
+
+@Serializable
+data class LiveInboxPage(
+    val items: List<LiveInboxItem> = emptyList(),
+    /** Reads on after the last item; empty when nothing follows. */
+    val nextCursor: String = "",
+    /** Unread rows in all. */
+    val unread: Int = 0,
+)
+
+@Serializable
+internal data class LiveAckAnswer(val acked: Int = 0)
+
+@Serializable
+internal data class LiveCancelAnswer(val cancelled: Boolean = false)

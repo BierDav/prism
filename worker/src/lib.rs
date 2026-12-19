@@ -25,6 +25,7 @@ pub mod html_embeds;
 pub mod http;
 pub mod launches;
 pub mod leader;
+pub mod live_watch;
 pub mod lease;
 pub mod machines;
 pub mod magic;

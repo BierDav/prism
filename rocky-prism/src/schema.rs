@@ -22,14 +22,16 @@ use rocky_sdk::{Affinity, Column, Schema, Table};
 /// retired: nothing reads or writes them, and they stay defined only so live
 /// replicas still open. All are additive changes, which the first issuer
 /// opening with them publishes as a `continue` seal and every other replica
-/// follows (docs/worker.md, "Schema changes").
-pub const SCHEMA_VERSION: u32 = 14;
+/// follows (docs/worker.md, "Schema changes"). Version 15 adds Live's watch
+/// tables, `live_watches`, `live_inbox` and `live_inbox_acks`
+/// (rocky-prism/src/live.rs, docs/live-watches.md).
+pub const SCHEMA_VERSION: u32 = 15;
 
 pub fn prism_schema() -> Result<Schema, PrismError> {
     Schema::builder("prism", SCHEMA_VERSION)
         // `profiles` through `samples`: the former placement tables. T3 owns
         // placement now (docs/placement.md); nothing reads or writes them,
-        // and schema 15 drops them. Kept so live replicas still open.
+        // and a later schema drops them. Kept so live replicas still open.
         .table(
             Table::replayed("profiles")
                 .column(Column::new("slug", Affinity::Text).required())
@@ -1091,6 +1093,64 @@ pub fn prism_schema() -> Result<Schema, PrismError> {
                 )
                 .column(Column::new("surface_json", Affinity::Text).required())
                 .column(Column::new("updated_at", Affinity::Integer).required()),
+        )
+        .table(
+            // A Live watch (rocky-prism/src/live.rs): what the owner asked a
+            // T3 thread to report on. The phone's request writes it before
+            // anything reaches T3; its state changes only by guarded updates.
+            Table::replayed("live_watches")
+                .column(Column::new("watch_id", Affinity::Text).required())
+                .column(Column::new("device", Affinity::Text).required())
+                .column(Column::new("thread_id", Affinity::Text).required())
+                .column(Column::new("title", Affinity::Text).required().default(""))
+                .column(Column::new("host", Affinity::Text).required().default(""))
+                .column(Column::new("client", Affinity::Text).required().default(""))
+                .column(Column::new("via", Affinity::Text).required().default(""))
+                .column(Column::new("condition", Affinity::Text).required())
+                .column(Column::new("announce", Affinity::Integer).required().default(false))
+                .column(Column::new("mode", Affinity::Text).required().default("auto"))
+                .column(Column::new("state", Affinity::Text).required())
+                .column(Column::new("detail", Affinity::Text).required().default(""))
+                .column(Column::new("delivery", Affinity::Text).required().default(""))
+                .column(Column::new("run_id", Affinity::Text).required().default(""))
+                .column(Column::new("attempts", Affinity::Integer).required().default(0))
+                .column(Column::new("report_count", Affinity::Integer).required().default(0))
+                .column(Column::new("first_settled_at", Affinity::Integer).required().default(0))
+                .column(Column::new("settle_run", Affinity::Text).required().default(""))
+                .column(Column::new("settle_due_at", Affinity::Integer).required().default(0))
+                .column(Column::new("settle_reconstructed", Affinity::Integer).required().default(false))
+                .column(Column::new("created_at", Affinity::Integer).required())
+                .column(Column::new("updated_at", Affinity::Integer).required())
+                .column(Column::new("expires_at", Affinity::Integer).required()),
+        )
+        .table(
+            // What reached Live about its watches: thread reports and what
+            // Prism observed (a settled turn, a question). One row per
+            // `key`, coalesced in place with a new `version`.
+            Table::replayed("live_inbox")
+                .column(Column::new("key", Affinity::Text).required())
+                .column(Column::new("device", Affinity::Text).required())
+                .column(Column::new("watch_id", Affinity::Text).required())
+                .column(Column::new("thread_id", Affinity::Text).required())
+                .column(Column::new("title", Affinity::Text).required().default(""))
+                .column(Column::new("kind", Affinity::Text).required())
+                .column(Column::new("summary", Affinity::Text).required().default(""))
+                .column(Column::new("announce", Affinity::Integer).required().default(false))
+                .column(Column::new("source", Affinity::Text).required().default(""))
+                .column(Column::new("report_key", Affinity::Text).required().default(""))
+                .column(Column::new("version", Affinity::Integer).required().default(1))
+                .column(Column::new("reconstructed", Affinity::Integer).required().default(false))
+                .column(Column::new("created_at", Affinity::Integer).required())
+                .column(Column::new("updated_at", Affinity::Integer).required()),
+        )
+        .table(
+            // The phone's acknowledgements of `live_inbox` rows: insert-only,
+            // so an ack never races the row it acknowledges.
+            Table::replayed("live_inbox_acks")
+                .column(Column::new("key", Affinity::Text).required())
+                .column(Column::new("device", Affinity::Text).required())
+                .column(Column::new("version", Affinity::Integer).required())
+                .column(Column::new("at", Affinity::Integer).required()),
         )
         .table(
             // Retired with `@prism/sdk` (CLIProxy's Matrix MCP replaces it):

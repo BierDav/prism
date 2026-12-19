@@ -666,8 +666,46 @@ impl Api {
                     .await?;
                 ok(json!({"ok": true}))
             }
+            // Live's watches and inbox (docs/live-watches.md): read and
+            // acknowledged on this device's replica, so neither needs the
+            // workers; creating a watch needs T3 and goes to them.
+            ("GET", ["v1", "live", "inbox"]) => {
+                self.need_device()?;
+                let limit = query(&q, "limit").and_then(|l| l.parse().ok()).unwrap_or(20);
+                let page = self
+                    .client
+                    .live_inbox(&self.device, query(&q, "cursor").unwrap_or(""), limit)
+                    .await?;
+                ok(prism_worker::live_watch::inbox_json(&page))
+            }
+            ("POST", ["v1", "live", "inbox", "ack"]) => {
+                self.need_device()?;
+                let acks = prism_worker::live_watch::parse_acks(&body).map_err(ApiError::invalid)?;
+                let c = &self.client;
+                let n = retrying(|| c.ack_live_inbox(&self.device, &acks, now_unix())).await?;
+                ok(json!({"acked": n}))
+            }
+            ("GET", ["v1", "live", "watches"]) => {
+                self.need_device()?;
+                let closed = query(&q, "closed") == Some("true");
+                let watches = self.client.list_live_watches(&self.device, closed, now_unix()).await?;
+                ok(json!({"watches": watches.iter().map(prism_worker::live_watch::watch_json).collect::<Vec<_>>()}))
+            }
+            ("DELETE", ["v1", "live", "watches", id]) => {
+                self.need_device()?;
+                let (c, id) = (&self.client, id.to_string());
+                let was_open = retrying(|| c.cancel_live_watch(&id, &self.device, now_unix())).await?;
+                ok(json!({"cancelled": was_open}))
+            }
             _ => Err(ApiError::not_found()),
         }
+    }
+
+    fn need_device(&self) -> Result<(), ApiError> {
+        if self.device.is_empty() {
+            return Err(ApiError::invalid("This device has no name."));
+        }
+        Ok(())
     }
 
     // --- Who runs it -----------------------------------------------------

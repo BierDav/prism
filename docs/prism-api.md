@@ -427,10 +427,20 @@ For a thread started directly in T3, Prism Live uses
 status and up to eight recent user or assistant messages. The worker resolves
 the route from the running-thread or thread-finish records. Send a follow-up
 with `POST /v1/threads/{id}/conversation` and a JSON body containing `text`
-and `requestId`. Reuse the request ID when retrying the same message. A
-successful response means T3 accepted the message. These endpoints require a
-configured device's bearer token. Use the agent endpoints above for threads
-Prism launched.
+and `requestId`, and optionally `mode`: `queue` (a new turn after the running
+one), `steer` (into the running turn), `restart` (interrupts it) or `auto`
+(T3 decides; the default, for older apps). Live sends `queue` unless the owner
+asked to interrupt or redirect. Reuse the request ID when retrying the same
+message. A successful response means T3 accepted the message, and its
+`delivery` says how (`started`, `queued`, `steered`, `restarted`). These
+endpoints require a configured device's bearer token. Use the agent endpoints
+above for threads Prism launched.
+
+`GET /v1/threads/{id}/read?view=messages|changes&before=&limit=` reads one
+bounded page of such a thread, newest first, with `earlierPosition` to read
+on; `changes` keeps its file changes, diffs and commands. Live's watches,
+reports and inbox (`/v1/live/*`, `POST /v1/threads/{id}/reports`) are in
+[live-watches.md](live-watches.md).
 
 ```json
 {

@@ -320,6 +320,87 @@ pub struct FakeT3 {
     pub prepared: Arc<Mutex<Vec<Value>>>,
     /// Uploads answer this HTTP status (0: 204, as T3 answers).
     pub upload_status: Arc<std::sync::atomic::AtomicU16>,
+    /// SEP-3415 milestones (`events/poll`), as T3's hub keeps them.
+    pub milestones: Arc<Mutex<FakeMilestones>>,
+    /// `events/poll` calls so far.
+    pub polls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// T3's in-memory milestone hub: a bounded buffer, cursors `<epoch>.<seq>`
+/// that a restart (a new epoch) invalidates.
+#[derive(Default)]
+pub struct FakeMilestones {
+    pub epoch: String,
+    pub seq: u64,
+    /// (seq, milestone), oldest first.
+    pub kept: Vec<(u64, Value)>,
+    /// How many it keeps (0: 1,000, as T3).
+    pub max: usize,
+    /// Answers `events/poll` with "method not found", as an older T3.
+    pub unsupported: bool,
+}
+
+impl FakeMilestones {
+    /// Publishes `event` (`{id, type, threadId, ...}`).
+    pub fn publish(&mut self, event: Value) {
+        if self.epoch.is_empty() {
+            self.epoch = "e1".into();
+        }
+        self.seq += 1;
+        self.kept.push((self.seq, event));
+        let max = if self.max == 0 { 1000 } else { self.max };
+        while self.kept.len() > max {
+            self.kept.remove(0);
+        }
+    }
+
+    /// T3 restarted: nothing kept, a new epoch.
+    pub fn restart(&mut self) {
+        self.epoch = format!("{}x", if self.epoch.is_empty() { "e1" } else { &self.epoch });
+        self.seq = 0;
+        self.kept.clear();
+    }
+
+    fn poll(&mut self, params: &Value) -> Value {
+        if self.epoch.is_empty() {
+            self.epoch = "e1".into();
+        }
+        let name = params["name"].as_str().unwrap_or("");
+        let threads: Option<Vec<&str>> = params["arguments"]["threadIds"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect());
+        let limit = params["maxEvents"].as_u64().unwrap_or(100).max(1) as usize;
+        let at = |seq: u64| format!("{}.{seq}", self.epoch);
+        let Some(cursor) = params["cursor"].as_str() else {
+            return json!({"events": [], "cursor": at(self.seq), "truncated": false, "hasMore": false});
+        };
+        let from = cursor
+            .split_once('.')
+            .filter(|(e, _)| *e == self.epoch)
+            .and_then(|(_, n)| n.parse::<u64>().ok())
+            .filter(|n| *n <= self.seq);
+        let oldest = self.kept.first().map_or(self.seq + 1, |(s, _)| *s);
+        let truncated = from.is_none_or(|f| f + 1 < oldest);
+        let matching: Vec<&(u64, Value)> = self
+            .kept
+            .iter()
+            .filter(|(s, _)| from.is_none_or(|f| *s > f))
+            .filter(|(_, e)| e["type"] == name)
+            .filter(|(_, e)| {
+                threads
+                    .as_ref()
+                    .is_none_or(|t| t.contains(&e["threadId"].as_str().unwrap_or("")))
+            })
+            .collect();
+        let page: Vec<&&(u64, Value)> = matching.iter().take(limit).collect();
+        let more = page.len() < matching.len();
+        json!({
+            "events": page.iter().map(|(s, e)| json!({"eventId": format!("evt_{s}"), "cursor": at(*s), "data": e})).collect::<Vec<_>>(),
+            "cursor": if more { at(page.last().map_or(self.seq, |(s, _)| *s)) } else { at(self.seq) },
+            "truncated": truncated,
+            "hasMore": more,
+        })
+    }
 }
 
 impl FakeT3 {
@@ -373,6 +454,21 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let method = req["method"].as_str().unwrap_or("");
+    // Stateless MCP 2026-07-28: no session, as T3 serves events.
+    if method == "events/poll" {
+        f.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut hub = f.milestones.lock().expect("milestones");
+        if hub.unsupported {
+            return Json(json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "Method not found"}})).into_response();
+        }
+        if headers.get("mcp-method").and_then(|v| v.to_str().ok()) != Some("events/poll")
+            || headers.get("mcp-protocol-version").and_then(|v| v.to_str().ok()) != Some("2026-07-28")
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let result = hub.poll(&req["params"]);
+        return Json(json!({"jsonrpc": "2.0", "id": 1, "result": result})).into_response();
+    }
     if method == "initialize" {
         let n = f.sessions.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         return (
@@ -542,11 +638,17 @@ async fn mcp(State(f): State<FakeT3>, headers: HeaderMap, Json(req): Json<Value>
             }
         }
         "t3_thread_send" | "t3_thread_send_attachments" => {
-            f.sends
-                .lock()
-                .expect("sends")
-                .push((tool.to_string(), args.clone()));
-            json!({"ok": true})
+            let mut sends = f.sends.lock().expect("sends");
+            sends.push((tool.to_string(), args.clone()));
+            // As T3 answers: the run it went into and how.
+            let delivery = match args["mode"].as_str().unwrap_or("auto") {
+                "queue" => "queued",
+                "steer" | "auto" => "steered",
+                "restart" => "restarted",
+                _ => "started",
+            };
+            json!({"ok": true, "threadId": args["threadId"], "messageId": format!("msg-{}", sends.len()),
+                   "runId": format!("run-send-{}", sends.len()), "status": "running", "delivery": delivery})
         }
         "t3_attachment_prepare_upload" => {
             let n = {
