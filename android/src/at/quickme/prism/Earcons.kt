@@ -28,7 +28,8 @@
 //   cars, glasses and Maps) and Gemini's proactive sessions
 //   (robin_conversation_mode_proactive_session_start, _affirmative_hint).
 //
-// Without the Google app (or with sounds it no longer has) Prism stays silent.
+// For start, end and mic changes, fall back to the older Robin sound names.
+// Without the Google app or a matching sound, Prism stays silent.
 
 package at.quickme.prism
 
@@ -37,11 +38,18 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.os.SystemClock
 import android.util.Log
 
 private const val GOOGLE = "com.google.android.googlequicksearchbox"
 
 internal class Earcons(private val context: Context) {
+    private val active = mutableSetOf<MediaPlayer>()
+    private var lastStoppedAt = Long.MIN_VALUE
+
+    /** Whether sound from this instance can still be reaching the microphone. Main thread only. */
+    fun mayBeAudible(now: Long, tailMs: Long): Boolean = active.isNotEmpty() || now < lastStoppedAt + tailMs
+
     private val audio = context.getSystemService(AudioManager::class.java)
     private val google: Context? = try {
         context.createPackageContext(GOOGLE, 0)
@@ -60,15 +68,15 @@ internal class Earcons(private val context: Context) {
 
     fun thinking() = play("thinking")
 
-    fun liveStart() = play("assistant_robin_conversation_mode_invoke")
+    fun liveStart() = play("assistant_robin_conversation_mode_invoke", "assistant_robin_conversation_mode_start")
 
-    fun liveEnd() = play("assistant_robin_conversation_mode_exit")
+    fun liveEnd() = play("assistant_robin_conversation_mode_exit", "assistant_robin_conversation_mode_pause")
 
     fun liveError() = play("assistant_robin_conversation_mode_error")
 
-    fun liveMute() = play("assistant_robin_conversation_mode_mute")
+    fun liveMute() = play("assistant_robin_conversation_mode_mute", "assistant_robin_conversation_mode_mic_off")
 
-    fun liveUnmute() = play("assistant_robin_conversation_mode_unmute")
+    fun liveUnmute() = play("assistant_robin_conversation_mode_unmute", "assistant_robin_conversation_mode_mic_on")
 
     /** One of Live's waiting sounds (_processing_1.._4), never [last] again. Returns its index (0..3). */
     fun liveWaiting(last: Int): Pair<Int, MediaPlayer?> {
@@ -80,13 +88,20 @@ internal class Earcons(private val context: Context) {
     /** Stops [player] mid-sound (a waiting sound once the answer comes). */
     fun stop(player: MediaPlayer?) {
         if (player == null || player !in playing) return
-        playing -= player
         runCatching { player.stop() }
+        release(player)
+    }
+
+    private fun release(player: MediaPlayer) {
+        playing -= player
+        if (active.remove(player)) lastStoppedAt = SystemClock.elapsedRealtime()
         player.release()
     }
 
     /** Whether the assistant's sound goes to something on the owner's ears (not a speaker, a car or the phone). */
     private fun headphones(): Boolean = AudioContext.assistantOut(context).onEars
+
+    private fun play(name: String, fallback: String): MediaPlayer? = play(name) ?: play(fallback)
 
     private fun play(name: String): MediaPlayer? {
         val google = google ?: return null
@@ -96,10 +111,7 @@ internal class Earcons(private val context: Context) {
         try {
             val player = MediaPlayer.create(google, id, attributes, audio.generateAudioSessionId()) ?: return null
             // Held until it ends: a player nothing refers to is released when it is collected, mid-sound.
-            player.setOnCompletionListener {
-                playing -= it
-                it.release()
-            }
+            player.setOnCompletionListener(::release)
             try {
                 player.start()
             } catch (e: IllegalStateException) {
@@ -107,6 +119,7 @@ internal class Earcons(private val context: Context) {
                 throw e
             }
             playing += player
+            active += player
             return player
         } catch (e: RuntimeException) {
             Log.w("PrismEarcons", "could not play $name", e)
