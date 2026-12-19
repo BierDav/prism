@@ -14,9 +14,9 @@
 #   it builds itself.
 # - publish (needs both): cuts the phone's, the TV's, the watch's and the
 #   universal APK from it with the real library (android/variants.py --lib),
-#   signs each and uploads it to https://prism.quickme.at (publish.py --dist),
-#   and attaches the unsigned ones to the `android-latest` GitHub release,
-#   which enroll (`phone-enroll --release`) installs from.
+#   signs each and attaches it to the `android-updates` GitHub release.
+#   The unsigned APKs on `android-latest` remain available for enrollment.
+#   The worker upload lets installed apps pick up the GitHub updater.
 # - test: `./kotlin test` (shared/ and android/, up to 18 minutes), which
 #   holds back no release. A failed run on main opens a CiWorkflowFailed
 #   alert in Prism (worker/src/ci_watch.rs) until a later run passes.
@@ -144,7 +144,7 @@ jobs:
       # `natives`), which puts the library into PRISM_ANDROID_NATIVES_CACHE.
       - name: Build Rocky's library
         if: steps.cache.outputs.cache-hit != 'true'
-        run: ./kotlin do natives -m android
+        run: ./kotlin 'do' natives -m android
 
       - uses: actions/upload-artifact@v4
         with:
@@ -328,7 +328,54 @@ jobs:
 
       - name: Paused
         if: github.ref == 'refs/heads/main' && vars.ANDROID_PUBLISH_PAUSED == 'true'
-        run: echo "::notice::ANDROID_PUBLISH_PAUSED is true, so nothing is published on the Prism server."
+        run: echo "::notice::ANDROID_PUBLISH_PAUSED is true, so signed updates are paused."
+
+      - name: Publish signed Android updates on GitHub
+        if: github.ref == 'refs/heads/main' && vars.ANDROID_PUBLISH_PAUSED != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          VERSION_CODE: ${{ needs.build.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          : "${ANDROID_KEYSTORE_B64:?Missing Android release keystore}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?Missing Android release keystore password}"
+          umask 077
+          signing_dir=$(mktemp -d)
+          trap 'rm -rf "$signing_dir"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$signing_dir/keystore.p12"
+          printf '%s' "$ANDROID_KEYSTORE_PASSWORD" > "$signing_dir/password"
+          unset ANDROID_KEYSTORE_B64 ANDROID_KEYSTORE_PASSWORD
+          tag=android-updates
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --draft --prerelease --latest=false --target "$GITHUB_SHA" \
+              --title 'Prism for Android updates' --notes 'Signed APKs for Prism auto-updates.'
+          fi
+          assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
+          previous=0
+          if grep -qx updates.json <<< "$assets"; then
+            gh release download "$tag" --pattern updates.json --output "$signing_dir/updates.json"
+            previous=$(jq -er .versionCode "$signing_dir/updates.json")
+          fi
+          if (( previous >= VERSION_CODE )); then
+            gh release edit "$tag" --draft=false
+            exit 0
+          fi
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          PATH="$tools:$PATH" python3 -I android/signed_release.py dist signed \
+            --keystore "$signing_dir/keystore.p12" --keystore-password-file "$signing_dir/password"
+          gh release upload "$tag" signed/*.apk --clobber
+          gh release upload "$tag" signed/updates.json --clobber
+          gh release edit "$tag" --draft=false
+          # The previous version covers a download that started before the index changed.
+          while IFS= read -r asset; do
+            if [[ "$asset" =~ ^at\.quickme\.prism(\.(phone|tv|watch))?-([0-9]+)\.apk$ ]]; then
+              if (( BASH_REMATCH[3] < previous )); then
+                gh release delete-asset "$tag" "$asset" --yes
+              fi
+            fi
+          done <<< "$assets"
 
       - name: Publish on the Prism server
         if: github.ref == 'refs/heads/main' && vars.ANDROID_PUBLISH_PAUSED != 'true'
@@ -352,7 +399,7 @@ jobs:
           printf '%s' "$ANDROID_KEYSTORE_PASSWORD" > "$secrets/keystore-password"
           printf '%s' "$PRISM_PUBLISH_TOKEN" > "$secrets/token"
           unset ANDROID_KEYSTORE_B64 ANDROID_KEYSTORE_PASSWORD PRISM_PUBLISH_TOKEN
-          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           PATH="$tools:$PATH" python3 -I android/publish.py \
             --url https://prism.quickme.at \
             --token-file "$secrets/token" \

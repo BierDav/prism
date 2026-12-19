@@ -1,28 +1,10 @@
-// Prism updates itself from the Prism workers (docs/prism-api.md, "The
-// Android app"), at prism_url (https://prism.quickme.at), without a token:
-//
-//  1. GET /v1/android/release?package=<channel>: the newest version fleet
-//     published for this kind of device. The phone, a TV and the watch each
-//     have an APK and a channel of their own (android/variants.py:
-//     at.quickme.prism.phone, .tv, .watch); a Prism from before the
-//     channels asks for at.quickme.prism and gets the universal APK, and so
-//     does this one while its own channel has none. A debug build has a
-//     package, and a channel, of its own.
-//  2. When its versionCode is higher than this app's, the new APK into the
-//     app's private no-backup files: what the installed APK has too is
-//     copied from it, the rest downloaded as byte ranges of
-//     /v1/android/release.apk (ApkDelta.kt); a worker without ranges, or a
-//     result that doesn't match, and it is downloaded whole. Its size and
-//     SHA-256 must be (1)'s, and it must be this package, that version,
-//     signed with the same certificate as this app.
-//  3. Install it with PackageInstaller. As the Device Owner (Dpc.kt) that
-//     needs no tap; otherwise the owner gets a notification to confirm.
-//
-// It checks every 6 hours (UpdateJob), after boot, when the relay pushes
-// app.release (PrismPush), and on "Check for updates" on the main screen. On
-// the watch (watch/Watch.kt) only while it charges. Android refuses an APK
-// signed with another key anyway; the checks here make a bad download fail
-// early and say why.
+// Release builds get their signed APKs from GitHub Releases. The index names
+// the version, size and digest for each device channel. APK filenames include
+// the version code so a newer publication can't change an in-flight download.
+// ApkDelta copies unchanged entries from the installed APK and fetches the
+// remaining byte ranges. Before installation, verify the package, version and
+// signing certificate against this app. Debug builds use their own Prism
+// server channel. Updates run on boot, on demand and every six hours.
 
 package at.quickme.prism
 
@@ -61,6 +43,7 @@ object Updater {
     const val JOB_NOW = 4203
     private const val MAX_APK = 200L shl 20
     private const val RELEASE_PACKAGE = "at.quickme.prism"
+    private const val RELEASE_URL = "https://github.com/BierDav/prism/releases/download/android-updates"
 
     // --- Scheduling ---
 
@@ -169,26 +152,34 @@ object Updater {
     fun check(c: Context): Boolean {
         val app = c.applicationContext
         try {
-            val own = ownVersion(app)
             var channel = channel(app)
-            var release = getJson(app, "/v1/android/release?package=$channel")
-            if (release == null && channel != app.packageName) {
-                // Not published on this device's own channel (yet): the universal APK.
-                channel = app.packageName
-                release = getJson(app, "/v1/android/release?package=$channel")
+            val github = app.packageName == RELEASE_PACKAGE
+            val legacyUrl = Settings.prismUrl(app).trimEnd('/')
+            val release = if (github) {
+                val index = getJson("$RELEASE_URL/updates.json")
+                    ?: throw IOException("GitHub has no Android update index yet")
+                val channels = index.getJSONObject("channels")
+                channels.optJSONObject(channel) ?: run {
+                    channel = RELEASE_PACKAGE
+                    channels.getJSONObject(channel)
+                }
+            } else {
+                getJson("$legacyUrl/v1/android/release?package=$channel")
             }
             if (release == null) {
-                note(app, "no version published on the Prism server")
+                note(app, "no version published for $channel")
                 return true
             }
             val code = release.getLong("versionCode")
             val name = release.optString("versionName", code.toString())
-            if (code <= own) {
+            if (code <= ownVersion(app)) {
                 note(app, "up to date")
                 return true
             }
+            val url = if (github) "$RELEASE_URL/$channel-$code.apk"
+                else "$legacyUrl/v1/android/release.apk?package=$channel&versionCode=$code"
             note(app, "downloading $name")
-            val apk = download(app, channel, code, release.getLong("size"), release.getString("sha256"))
+            val apk = download(app, url, release.getLong("size"), release.getString("sha256"))
             verify(app, apk, code)
             install(app, apk, name)
             note(app, "installing $name")
@@ -227,21 +218,21 @@ object Updater {
         throw IllegalStateException(e)
     }
 
-    private fun open(c: Context, path: String): HttpURLConnection {
-        val http = URL(Settings.prismUrl(c).trimEnd('/') + path).openConnection() as HttpURLConnection
+    private fun open(url: String): HttpURLConnection {
+        val http = URL(url).openConnection() as HttpURLConnection
         http.connectTimeout = 15_000
         http.readTimeout = 60_000
         return http
     }
 
     /** The release's metadata, or null when none is published. */
-    private fun getJson(c: Context, path: String): JSONObject? {
-        val http = open(c, path)
+    private fun getJson(url: String): JSONObject? {
+        val http = open(url)
         http.setRequestProperty("Accept", "application/json")
         try {
             val status = http.responseCode
             if (status == 404) return null
-            if (status != 200) throw IOException("the Prism server answered HTTP $status")
+            if (status != 200) throw IOException("the release server answered HTTP $status")
             return http.inputStream.use { input ->
                 // InputStream.readNBytes(Int) requires API 33; Android TV can run API 31.
                 val bytes = ByteArray(64 shl 10)
@@ -265,27 +256,26 @@ object Updater {
     fun apkFile(c: Context) = File(c.noBackupFilesDir, "update.apk")
 
     /**
-     * Version [code] of [channel] into [apkFile]: what changed since the
+     * The APK at [url] into [apkFile]: what changed since the
      * installed APK (ApkDelta), else all of it.
      */
-    private fun download(c: Context, channel: String, code: Long, size: Long, sha256: String): File {
+    private fun download(c: Context, url: String, size: Long, sha256: String): File {
         check(size in 1..MAX_APK) { "the published APK has an implausible size $size" }
-        val path = "/v1/android/release.apk?package=$channel&versionCode=$code"
         val out = apkFile(c)
         try {
             val installed = File(c.applicationInfo.sourceDir)
-            val r = ApkDelta.build(installed, size, ApkDelta.http { open(c, path) }, out)
+            val r = ApkDelta.build(installed, size, ApkDelta.http { open(url) }, out)
             if (r.sha256 == sha256) {
                 Log.i(TAG, "downloaded ${r.downloaded} of $size bytes, the rest from the installed APK")
                 return out
             }
             Log.w(TAG, "the APK from the installed one doesn't match; downloading it whole")
         } catch (e: Exception) {
-            // IOException: no ranges (an older worker), a broken transfer; anything else: an APK it can't read.
+            // IOException: no ranges, a broken transfer; anything else: an APK it can't read.
             Log.w(TAG, "no delta download (${e.message}); downloading it whole")
         }
         out.delete()
-        return download(open(c, path), out, size, sha256)
+        return download(open(url), out, size, sha256)
     }
 
 
