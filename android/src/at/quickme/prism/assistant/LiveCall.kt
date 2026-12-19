@@ -21,6 +21,7 @@ import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -91,7 +92,9 @@ internal object LiveCall {
             return null
         }
         watch = scope.launch { AudioContext.state.collect { audio -> audio.voiceOff()?.let { conversation.end(it) } } }
-        conversation.start(instructions, target.liveHistory())
+        conversation.start(instructions) {
+            if (target.conversationId == id) target.liveHistory() else emptyList()
+        }
         return conversation
     }
 }
@@ -100,6 +103,11 @@ internal object LiveCall {
 class LiveCallService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var shown = false
+    private val wakeLock by lazy {
+        getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "prism:live")
+            .apply { setReferenceCounted(false) }
+    }
     /** The conversation this service is for: ending, it ends only that one (a new Live may have begun). */
     private var served: LiveConversation? = null
 
@@ -132,9 +140,13 @@ class LiveCallService : Service() {
             scope.launch {
                 snapshotFlow { LiveCall.current?.let { it.phase to it.muted } }.collect { state ->
                     val now = LiveCall.current
-                    if (state == null || now == null) stopSelf()
+                    if (state == null || now == null) {
+                        keepCpuAwake(false)
+                        stopSelf()
+                    }
                     else {
                         served = now
+                        keepCpuAwake(now.phase != LiveConversation.Phase.OnHold)
                         getSystemService(NotificationManager::class.java).notify(ID, build(now))
                     }
                 }
@@ -146,10 +158,17 @@ class LiveCallService : Service() {
 
     override fun onDestroy() {
         scope.cancel()
+        keepCpuAwake(false)
         // Android stopped the service while Live still ran: without it the
         // microphone may not go on, so Live ends too.
         LiveCall.current?.takeIf { it === served }?.end("Live stopped.")
         super.onDestroy()
+    }
+
+    @android.annotation.SuppressLint("WakelockTimeout") // Released on hold, hangup or service destruction.
+    private fun keepCpuAwake(awake: Boolean) {
+        if (awake && !wakeLock.isHeld) wakeLock.acquire()
+        if (!awake && wakeLock.isHeld) wakeLock.release()
     }
 
     private fun build(conversation: LiveConversation?): Notification {
@@ -174,6 +193,7 @@ class LiveCallService : Service() {
         // As Gemini words it: muted first, then what the conversation does.
         val state = when {
             conversation == null -> "Ending…"
+            conversation.phase == LiveConversation.Phase.Reconnecting -> "Reconnecting…"
             muted -> "Mic muted"
             conversation.phase == LiveConversation.Phase.Connecting -> "Starting up…"
             conversation.phase == LiveConversation.Phase.Thinking -> "Thinking…"

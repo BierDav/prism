@@ -2278,7 +2278,8 @@ private fun Composer(
     val speaking = voiceActive && voice.speaking
     val colors = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
-    val liveReady = live != null && live.phase != LiveConversation.Phase.Connecting
+    val liveReady = live != null && live.phase != LiveConversation.Phase.Connecting &&
+        live.phase != LiveConversation.Phase.Reconnecting
     // Two rows for what is in the card (text, attachments): animated on its
     // own. And for the keyboard: frame by frame with its own animation, both
     // as it rises and as it goes, so the text moves up as the keyboard does.
