@@ -7,7 +7,13 @@ with no Android in them are tested on a plain JVM (`./kotlin test -m android`).
 ## Live
 
 Tap the waveform beside the composer to start Live in a Prism chat.
-You can interrupt a spoken reply by speaking, type into the same session,
+You can interrupt a spoken reply by speaking. Live feeds the samples
+accepted by Android's playback track to Sonora's WebRTC AEC3 and uses
+Earshot to detect sustained speech in the cleaned microphone signal. When
+it detects an interruption, it forwards the buffered onset of the speech
+to the gateway. If the software processor is unavailable, Live sends
+silence during speaker playback and its tail. Live also suppresses microphone
+audio during chimes and local announcements. You can type into the same session,
 attach photos, files or the screen with the + (images go to the model as
 images, text files as their text), or mute the microphone, whose button
 stays where the mic was. Prism streams voice through the configured
@@ -55,6 +61,16 @@ Reply audio plays on a background worker. It keeps unplayed audio until Android
 reports playback progress, so a stalled output track can be rebuilt and resume
 from that position. If the output still fails after recovery, Prism plays the
 error sound and leaves the call open for the next turn.
+
+Before a series of remote tools, Live says briefly what it will do and
+waits for the notice to finish playing before dispatching the first call.
+It uses Android speech as a fallback when the model omits the notice.
+Once the tools return, the model tells the owner what happened.
+
+On a Mac, run `sh android/live/audio-demo/build.sh` to build the standalone
+speaker test APK. Install it, open **Prism Live Audio Demo**, and tap
+**Run speaker test**. It measures echo from the phone's speaker and checks
+interruption by mixing a second test voice into the recorded mic samples.
 
 For a long-call test, start `phone-adb logcat -v threadtime -s PrismLive:V`
 before opening Live and keep the capture running through the issue. The log

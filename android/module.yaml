@@ -26,6 +26,7 @@ plugins:
     # workspace of its own), for every ABI: small (C and C++, seconds).
     crates:
       - vendor/enriched-markdown prism_markdown
+      - android/live/echo prism_echo
     minSdk: 31
     prebuilts:
       # `<sha256> <url>`: android/netbird and android/shizuku, built by
@@ -53,6 +54,8 @@ dependencies:
   - $libs.androidx.webkit
   # shared/'s engine for Ktor here, and its replica's JNA, for Android.
   - $libs.ktor.client.okhttp
+  # Live's echo canceller, using the same JNA AAR as shared/.
+  - net.java.dev.jna:jna:5.19.1@aar
   # The pages a thread showed (assistant/HtmlPage.kt) fetch their https
   # resources through it, each name and redirect checked.
   - $libs.okhttp

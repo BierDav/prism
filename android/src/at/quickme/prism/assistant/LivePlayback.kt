@@ -20,6 +20,7 @@ internal class LivePlayback(initialRoute: AudioDeviceInfo?) {
     }
 
     private val lock = Any()
+    val reference = LiveRenderReference()
     private val chunks = ArrayDeque<Chunk>()
     private var received = 0
     private var peakBufferedBytes = 0
@@ -28,7 +29,7 @@ internal class LivePlayback(initialRoute: AudioDeviceInfo?) {
     @Volatile var route = initialRoute
     @Volatile var playedBytes = 0
         private set
-    @Volatile var audible = false
+    @Volatile var routedDeviceId: Int? = null
         private set
 
     fun append(pcm: ByteArray): Boolean = synchronized(lock) {
@@ -87,13 +88,19 @@ internal class LivePlayback(initialRoute: AudioDeviceInfo?) {
             var blockedAt: Long? = null
             var reportedAt = advancedAt
             var level = 0f
+            var routeCheckedAt = Long.MIN_VALUE
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val now = SystemClock.elapsedRealtime()
                 val desiredRoute = route
                 if (desiredRoute?.id != appliedRoute?.id) {
+                    routedDeviceId = null
                     player.setPreferredDevice(desiredRoute)
                     appliedRoute = desiredRoute
+                }
+                if (now >= routeCheckedAt + 20) {
+                    routedDeviceId = player.routedDevice?.id
+                    routeCheckedAt = now
                 }
                 val head = player.playbackHeadPosition.toLong() and 0xffffffffL
                 val played = (base + head * 2).coerceAtMost(written.toLong()).toInt()
@@ -101,7 +108,7 @@ internal class LivePlayback(initialRoute: AudioDeviceInfo?) {
                     playedBytes = played
                     advancedAt = now
                 }
-                audible = playedBytes < written
+                val audible = playedBytes < written
                 if (audible && now - advancedAt >= STALL_MS) return "playback_head_stalled"
 
                 val next = synchronized(lock) {
@@ -115,7 +122,7 @@ internal class LivePlayback(initialRoute: AudioDeviceInfo?) {
                     if (count < 0) return "track_write_error_$count"
                     if (count > 0) {
                         if (!audible) advancedAt = now
-                        audible = true
+                        reference.write(next.pcm, offset, count)
                         blockedAt = null
                         written += count
                         if (now - reportedAt >= 33) {
@@ -134,9 +141,10 @@ internal class LivePlayback(initialRoute: AudioDeviceInfo?) {
                 delay(10)
             }
         } finally {
-            audible = false
+            routedDeviceId = null
             runCatching { player.pause(); player.flush() }
             player.release()
+            reference.clear()
         }
     }
 
