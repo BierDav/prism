@@ -159,20 +159,12 @@ impl AppState {
     }
 }
 
-/// The worker's router: the routes only a worker pod serves (its liveness
-/// and readiness probes, the apps' `/rocky/<pod>` links, Alertmanager's
-/// webhook, and the credential proxy), then [`api_routes`] and [`admin_routes`], which `prism host`
-/// serves as well (`crate::host_api`).
+/// Worker-only routes and the shared API, admin and Alertmanager routes.
 pub fn router(state: AppState) -> Router {
     HttpRoutes::new(state.clone())
         .route("/health", Permission::None, get(health))
         .route("/ready", Permission::None, get(ready))
         .route("/rocky/{node}", Permission::None, get(rocky_upgrade))
-        .route(
-            "/alerts/cluster",
-            Permission::ClusterAlerts,
-            post(alerts_cluster).layer(DefaultBodyLimit::max(MAX_WEBHOOK_BYTES + 1)),
-        )
         .route(
             "/v1/proxy/fetch",
             Permission::ProxyFetch,
@@ -182,7 +174,19 @@ pub fn router(state: AppState) -> Router {
         )
         .into_router()
         .merge(api_routes(state.clone()))
+        .merge(alertmanager_routes(state.clone()))
         .merge(admin_routes(state))
+}
+
+/// Alertmanager ingress for cluster workers and explicitly configured hosts.
+pub(crate) fn alertmanager_routes(state: AppState) -> Router {
+    HttpRoutes::new(state)
+        .route(
+            "/alerts/cluster",
+            Permission::ClusterAlerts,
+            post(alerts_cluster).layer(DefaultBodyLimit::max(MAX_WEBHOOK_BYTES + 1)),
+        )
+        .into_router()
 }
 
 /// The machine and device routes served by a worker pod or a `prism host`.
