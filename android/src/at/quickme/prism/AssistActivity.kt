@@ -154,6 +154,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -480,13 +481,6 @@ private fun wideBox(windowWidthDp: Int): androidx.compose.ui.unit.Dp? = when {
 /** Milliseconds since the overlay opened, for the chips' entrance; elsewhere long past it. */
 internal val LocalOverlayAge = staticCompositionLocalOf<() -> Float> { { Float.MAX_VALUE } }
 
-/**
- * How far the card has grown into the full-screen chat (0 the card, 1 the
- * chat), as its bounds go; null outside the overlay (the field's style is
- * then the card's or the chat's as it is).
- */
-internal val LocalFieldMorph = staticCompositionLocalOf<(() -> Float)?> { null }
-
 /** How far Back draws the overlay's window down before it goes (AssistActivity.close). */
 private val BackSlide = 48.dp
 
@@ -631,20 +625,6 @@ private fun Assist(
     // screen, in this window, the card growing into it (a shared transition).
     // Opened from Live's notification: Live's chat, full screen, at once.
     var full by remember { mutableStateOf(fromLive && live != null) }
-    // How far the card has grown into the chat, timed as its bounds are
-    // (FULL_MS, emphasized): the field's text morphs from the card's font
-    // into the chat's along with it.
-    val fullness = remember { Animatable(if (full) 1f else 0f) }
-    LaunchedEffect(full) {
-        fullness.animateTo(if (full) 1f else 0f, if (reducedMotion) snap() else tween(FULL_MS, easing = EmphasizedEasing))
-    }
-    // The fonts in between, loaded before they are needed.
-    val fontResolver = androidx.compose.ui.platform.LocalFontFamilyResolver.current
-    LaunchedEffect(Unit) {
-        for (step in 1 until at.quickme.prism.ui.FIELD_MORPH_STEPS) {
-            runCatching { fontResolver.preload(at.quickme.prism.ui.fieldFamily(step.toFloat() / at.quickme.prism.ui.FIELD_MORPH_STEPS)) }
-        }
-    }
     // Whether the card that appears next takes the focus (and the keyboard).
     var focusCard by remember { mutableStateOf(callLine != null) }
     // The card came back from the full screen (it doesn't appear again).
@@ -1711,7 +1691,7 @@ private fun Assist(
         val transition: FiniteAnimationSpec<androidx.compose.ui.geometry.Rect> =
             if (reducedMotion) snap() else tween(FULL_MS, easing = EmphasizedEasing)
         val chatShape = androidx.compose.foundation.shape.RoundedCornerShape(CardRadius)
-        CompositionLocalProvider(LocalOverlayAge provides { clock.value }, LocalFieldMorph provides { fullness.value }) { Box(
+        CompositionLocalProvider(LocalOverlayAge provides { clock.value }) { Box(
             Modifier.fillMaxSize(),
         ) { SharedTransitionLayout(Modifier.fillMaxSize()) {
             // The card and the full-screen chat are one element (shared
@@ -1985,6 +1965,12 @@ private val WideMargin = 8.dp
 
 /** The full-screen chat's field from the sides (AssistHistory.kt: Gemini's app's 16 dp). */
 private val FullFieldMargin = 16.dp
+
+/** The field's hint ("Ask Prism"): onSurfaceVariant, a little fainter. */
+private const val HintAlpha = 0.8f
+
+/** What is in the field as Live comes and goes: Gemini's plate fade (250 ms ease-in-out). */
+private val LiveFade = tween<Float>(250, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f))
 
 /** The card's and the panel's margin while an answer shows: Gemini's response page (floaty_popup_horizontal_margin). */
 private val AnswerMargin = 16.dp
@@ -2382,27 +2368,30 @@ private fun Composer(
     // The plate and its glow come and go as Gemini's ("IntegratedLivePlate":
     // InputToLive and LiveToInput fade it, 250 ms ease-in-out each way), over
     // Borealis's own fade-in (1.2 s) and fade-out (0.6 s).
-    val liveShown by animateFloatAsState(
-        if (live != null) 1f else 0f,
-        if (animate) tween(250, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)) else snap(),
-        label = "Live field",
-    )
+    // The fade (and what crossfades with it) starts once Borealis has drawn
+    // its first frame: making its shaders stalls that frame, and would skip
+    // the fade.
     val borealis = remember(dark, colors.primary) { LiveBorealis(dark, colors.primary) }
     var borealisOn by remember { mutableStateOf(false) }
+    var borealisDrawn by remember { mutableStateOf(false) }
     if (live != null) borealisOn = true
+    if (!borealisOn) borealisDrawn = false
+    val liveOn = live != null && (borealisDrawn || !animate)
+    val liveShown by animateFloatAsState(
+        if (liveOn) 1f else 0f,
+        if (animate) LiveFade else snap(),
+        label = "Live field",
+    )
+    // The conversation Live's controls show, kept while they fade out.
+    var liveShownFor by remember { mutableStateOf(live) }
+    if (live != null) liveShownFor = live
     val borealisFrames = if (borealisOn) rememberBorealisFrames(borealis, live) { borealisOn = false } else null
-    // In the card, Gemini's 20 sp without letter spacing (its text styles
-    // have none); in the full-screen chat, the body's 17 sp. As the card
-    // grows into the chat and back, from one to the other: size, line height,
-    // spacing and the font's optical size (the card's and the chat's field
-    // both, so whichever shows has it).
-    val morph = LocalFieldMorph.current?.invoke() ?: if (flat) 1f else 0f
-    val body = MaterialTheme.typography.bodyLarge
-    val textStyle = androidx.compose.ui.text.lerp(
-        body.copy(fontSize = 20.sp, lineHeight = 28.sp, letterSpacing = 0.sp),
-        body.copy(fontSize = 17.sp, lineHeight = 24.sp),
-        morph,
-    ).copy(fontFamily = at.quickme.prism.ui.fieldFamily(morph))
+    // Gemini's card's field: 20 sp without letter spacing (its text styles
+    // have none), Google Sans at that optical size. The same in the card and
+    // full screen, so the text doesn't change as one grows into the other.
+    val textStyle = MaterialTheme.typography.bodyLarge.copy(
+        fontSize = 20.sp, lineHeight = 28.sp, letterSpacing = 0.sp, fontFamily = at.quickme.prism.ui.FieldFamily,
+    )
     // Gemini's app's field appears as it is: nothing to settle.
     val age = if (flat) ({ Float.MAX_VALUE }) else ({ (now - opened).toFloat() })
     // Full screen the field has the card's shape (its corners, its height,
@@ -2511,9 +2500,13 @@ private fun Composer(
                 Modifier.matchParentSize().then(plateModifier)
                     // Each fades itself, without a layer: a layer's alpha
                     // would cut the glow off at the card's bounds.
-                    .borealisGlow(borealis, corner, frame, alpha = { liveShown })
+                    .borealisGlow(borealis, corner, frame, alpha = { liveShown }, warm = { !borealisDrawn })
                     .clip(androidx.compose.foundation.shape.RoundedCornerShape(corners))
-                    .borealisPlate(borealis, plateColors.base, corner, frame, alpha = { liveShown }),
+                    .borealisPlate(
+                        borealis, plateColors.base, corner, frame, alpha = { liveShown },
+                        warm = { !borealisDrawn },
+                        drawn = { if (!borealisDrawn) borealisDrawn = true },
+                    ),
             )
         }
         // Gemini's handle: inside the card, 6 dp below its top edge, over the
@@ -2580,21 +2573,32 @@ private fun Composer(
                                 if (it.isFocused && voice?.active == true) voice.cancel()
                             },
                         decorationBox = { inner ->
-                            val hintColor = androidx.compose.ui.graphics.lerp(colors.onSurface, colors.onSurfaceVariant, morph)
+                            // What is heard while listening; the hint ("Ask
+                            // Prism") fainter, the same in the card, full
+                            // screen and Live.
+                            val heardColor = if (flat) colors.onSurfaceVariant else colors.onSurface
+                            val hintColor = colors.onSurfaceVariant.copy(alpha = HintAlpha)
                             Column {
                                 // Listening over a typed draft: what is heard shows
                                 // above it, and goes out on its own; the draft stays.
                                 if (voiceActive && text.isNotEmpty() && voice.heard.isNotBlank()) {
-                                    Text(voice.heard, style = textStyle, color = hintColor, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Text(voice.heard, style = textStyle, color = heardColor, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 }
                                 Box(contentAlignment = Alignment.CenterStart) {
                                     if (text.isEmpty()) {
-                                        val hint = if (voiceActive && voice.heard.isNotBlank()) voice.heard else placeholder
-                                        // Live, untouched: the hint in the middle, as Gemini Live's field.
-                                        val centred = live != null && !focused
-                                        Text(hint, style = textStyle, color = hintColor, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                            textAlign = if (centred) androidx.compose.ui.text.style.TextAlign.Center else null,
-                                            modifier = if (centred) Modifier.fillMaxWidth() else Modifier)
+                                        // Live, untouched: the hint in the middle, as Gemini
+                                        // Live's field; crossfaded as Live comes and goes.
+                                        androidx.compose.animation.Crossfade(
+                                            liveOn && !focused,
+                                            animationSpec = if (animate) LiveFade else snap(),
+                                            label = "hint",
+                                        ) { centred ->
+                                            val heard = voiceActive && voice.heard.isNotBlank()
+                                            Text(if (heard) voice.heard else placeholder, style = textStyle,
+                                                color = if (heard) heardColor else hintColor, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                                textAlign = if (centred) androidx.compose.ui.text.style.TextAlign.Center else null,
+                                                modifier = if (centred) Modifier.fillMaxWidth() else Modifier)
+                                        }
                                     }
                                     inner()
                                 }
@@ -2631,24 +2635,39 @@ private fun Composer(
                                     },
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    if (live != null) {
-                                        // Gemini Live's mic, in the mic's own place: a toggle;
-                                        // muted, its slashed glyph in a filled circle.
-                                        // Usable at once, also while Live connects: muted
-                                        // before it listens, it starts muted.
-                                        IconButton(
-                                            onClick = live::toggleMute,
-                                            colors = IconButtonDefaults.iconButtonColors(
-                                                containerColor = if (live.muted) colors.onSurface.copy(alpha = 0.12f) else Color.Transparent,
-                                                contentColor = colors.onSurface,
-                                            ),
-                                            modifier = Modifier.semantics { selected = live.muted },
-                                        ) {
-                                            Icon(if (live.muted) GeminiIcons.MicOff else GeminiIcons.Mic,
-                                                if (live.muted) "Unmute" else "Mute", Modifier.size(28.dp))
+                                    // Gemini Live's mic, in the mic's own place: a toggle;
+                                    // muted, its slashed glyph in a filled circle.
+                                    // Usable at once, also while Live connects: muted
+                                    // before it listens, it starts muted. Crossfaded
+                                    // with the mic as Live comes and goes; the one
+                                    // in use on top (it takes the taps).
+                                    val muteButton = @Composable {
+                                        val l = liveShownFor
+                                        if (l != null && (live != null || liveShown > 0f)) Box(Modifier.graphicsLayer { alpha = liveShown }) {
+                                            IconButton(
+                                                onClick = l::toggleMute,
+                                                colors = IconButtonDefaults.iconButtonColors(
+                                                    containerColor = if (l.muted) colors.onSurface.copy(alpha = 0.12f) else Color.Transparent,
+                                                    contentColor = colors.onSurface,
+                                                ),
+                                                modifier = Modifier.semantics { selected = l.muted },
+                                            ) {
+                                                Icon(if (l.muted) GeminiIcons.MicOff else GeminiIcons.Mic,
+                                                    if (l.muted) "Unmute" else "Mute", Modifier.size(28.dp))
+                                            }
                                         }
-                                    } else if (mic != null) {
-                                        MicButton(onClick = mic, pulsing = voiceActive, animate = animate, sends = speaking, enabled = micWanted)
+                                    }
+                                    val micButton = @Composable {
+                                        if (mic != null && (live == null || liveShown < 1f)) Box(Modifier.graphicsLayer { alpha = 1f - liveShown }) {
+                                            MicButton(onClick = mic, pulsing = voiceActive, animate = animate, sends = speaking, enabled = micWanted)
+                                        }
+                                    }
+                                    if (live != null) {
+                                        key("mic") { micButton() }
+                                        key("mute") { muteButton() }
+                                    } else {
+                                        key("mute") { muteButton() }
+                                        key("mic") { micButton() }
                                     }
                                 }
                             },
@@ -2657,19 +2676,28 @@ private fun Composer(
                             layout((button.width * micShown.coerceAtMost(1f)).roundToInt(), button.height) { button.placeRelative(0, 0) }
                         }
                     }
-                    // In Live, × (end it) in the Live button's place, and the
-                    // send button's: send takes it once something is typed.
-                    if (live != null && !something) {
+                    // Live's slot: its button, and while it runs × (end it),
+                    // the one crossfaded into the other as Live comes and
+                    // goes. It is the send button's place too: send takes it
+                    // once something is typed.
+                    val liveStart = live == null && onLive != null && !something && !sending && !imeVisible
+                    if ((live != null && !something) || liveStart) {
                         IconButton(onClick = {
-                            focusManager.clearFocus()
-                            live.end()
-                        }, modifier = parts.live) {
-                            Icon(GeminiIcons.Close, "End Live", Modifier.size(28.dp))
-                        }
-                    }
-                    if (live == null && onLive != null && !something && !sending && !imeVisible) {
-                        IconButton(onClick = onLive, modifier = parts.live.size(48.dp)) {
-                            LiveWave(Modifier.size(28.dp), colors.onSurface)
+                            if (live != null) {
+                                focusManager.clearFocus()
+                                live.end()
+                            } else onLive?.invoke()
+                        }, modifier = parts.live.size(48.dp)) {
+                            Box(contentAlignment = Alignment.Center) {
+                                if (live == null || liveShown < 1f) LiveWave(
+                                    Modifier.size(28.dp).graphicsLayer { alpha = 1f - liveShown }, colors.onSurface,
+                                    description = if (live == null) "Start Live" else null,
+                                )
+                                if (live != null || liveShown > 0f) Icon(
+                                    GeminiIcons.Close, if (live != null) "End Live" else null,
+                                    Modifier.size(28.dp).graphicsLayer { alpha = liveShown },
+                                )
+                            }
                         }
                     }
                     SendSlot(

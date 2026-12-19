@@ -381,19 +381,24 @@ internal fun Modifier.borealisPlate(
     frame: () -> Long,
     /** Its own fade, drawn at once (no layer): what is under it stays opaque. */
     alpha: () -> Float = { 1f },
+    /** Drawn all but invisibly, to make and compile its shader ahead of its fade. */
+    warm: () -> Boolean = { false },
+    /** Called each time it has drawn. */
+    drawn: () -> Unit = {},
 ): Modifier =
     drawWithCache {
         val shader = if (Build.VERSION.SDK_INT >= 33) runCatching { PlateShader() }.getOrNull() else null
         onDrawBehind {
             frame()
-            val a = alpha().coerceIn(0f, 1f)
+            val a = if (warm()) WARM_ALPHA else alpha().coerceIn(0f, 1f)
             if (a <= 0f) return@onDrawBehind
             if (shader == null) {
                 drawRect(surface, alpha = a)
-                return@onDrawBehind
+            } else {
+                val radius = min(corner(), min(size.width, size.height) / density / 2f)
+                drawRect(ShaderBrush(shader.update(borealis, surface, size.width, size.height, density, radius)), alpha = a)
             }
-            val radius = min(corner(), min(size.width, size.height) / density / 2f)
-            drawRect(ShaderBrush(shader.update(borealis, surface, size.width, size.height, density, radius)), alpha = a)
+            drawn()
         }
     }
 
@@ -403,13 +408,20 @@ internal fun Modifier.borealisPlate(
  * beyond them. [alpha] fades it with the plate; not through a graphics
  * layer, whose offscreen buffer would cut it off at the plate's bounds.
  */
-internal fun Modifier.borealisGlow(borealis: LiveBorealis, corner: () -> Float, frame: () -> Long, alpha: () -> Float): Modifier =
+internal fun Modifier.borealisGlow(
+    borealis: LiveBorealis,
+    corner: () -> Float,
+    frame: () -> Long,
+    alpha: () -> Float,
+    /** As [borealisPlate]'s. */
+    warm: () -> Boolean = { false },
+): Modifier =
     drawWithCache {
         val shader = if (Build.VERSION.SDK_INT >= 33) runCatching { GlowShader() }.getOrNull() else null
         onDrawBehind {
             frame()
             if (shader == null) return@onDrawBehind
-            val a = alpha() * borealis.opacity * (1f - 0.4f * borealis.muteProgress)
+            val a = if (warm()) WARM_ALPHA else alpha() * borealis.opacity * (1f - 0.4f * borealis.muteProgress)
             if (a <= 0f) return@onDrawBehind
             val pad = GLOW_PAD_DP * density
             val radius = min(corner(), min(size.width, size.height) / density / 2f)
@@ -419,6 +431,14 @@ internal fun Modifier.borealisGlow(borealis: LiveBorealis, corner: () -> Float, 
     }
 
 internal const val GLOW_PAD_DP = 93f
+
+/**
+ * A warming draw's alpha: one step of 8 bits, so nothing shows, but the
+ * renderer still draws (and so compiles) the shader. Making and compiling it
+ * stalls a frame, longer than a 250 ms fade on a slow GPU; done first, the
+ * fade then runs whole.
+ */
+private const val WARM_ALPHA = 1f / 255f
 
 @RequiresApi(33)
 private class PlateShader {
