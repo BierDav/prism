@@ -22,9 +22,11 @@ Material You primary (tone kept), except the thinking rainbow. It starts calm, t
 speak, runs a wave with a rainbow rim while the model thinks, and follows the
 voice while it answers. Muted, the band sinks and the glow dims, and the mic
 shows in a filled circle. The older "gel" (`assistant/LiveGel.kt`) is kept
-for reference and deprecated. Full screen, the Live field has the overlay
-card's shape and width, and its buttons (× included) move between the two as
-one element each.
+for reference and deprecated. The plate and its glow fade in and out
+over 250 ms, as Gemini's do, over Borealis's own slower fade. In Live, ×
+(end Live) takes the slot of the waveform and the send button; once
+something is typed, send takes it. Its buttons, × included, move between the
+overlay and the full-screen chat as one element each.
 
 Live plays Gemini Live's phone sounds from the Google app (`Earcons.kt`):
 its start and end sounds, its mute and unmute sounds, an error sound when Live

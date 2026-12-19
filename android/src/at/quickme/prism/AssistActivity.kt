@@ -1504,13 +1504,6 @@ private fun Assist(
         // at once (the shared panel and chips morph to where they end up;
         // only the card follows the margin).
         val targetMargin = androidx.compose.ui.unit.lerp(if (answering) AnswerMargin else side, if (answering) AnswerMargin else WideMargin, keyboardUp)
-        // In Live the full-screen field is as wide as the card ([margin] from
-        // the sides, not the chat's 16 dp): one Live field in both.
-        val liveWidth by androidx.compose.animation.core.animateFloatAsState(
-            if (live != null) 1f else 0f,
-            if (reducedMotion) snap() else tween(300),
-            label = "Live width",
-        )
         // With an answer the panel spans the screen, and the card too while
         // it has something in it (or the keyboard is up); empty, it sits back
         // in Gemini's margins.
@@ -1866,7 +1859,7 @@ private fun Assist(
                         collapseOnBack = !menuOpen && live == null,
                         agent = followed,
                         composer = {
-                            InputCard(Modifier, null, {}, Modifier.atMargin((FullFieldMargin - margin) * liveWidth).fillMaxWidth().widthIn(max = 696.dp),
+                            InputCard(Modifier, null, {}, Modifier.atMargin(FullFieldMargin - margin).fillMaxWidth().widthIn(max = 696.dp),
                                 flat = true, showError = true, plateModifier = fieldPlate, parts = parts)
                         },
                         modifier = container,
@@ -2110,7 +2103,7 @@ internal fun AssistComposer(
     animate: Boolean,
     /** While [sending]: stops the turn that is running (send's place shows stop); without it, the progress shows. */
     onStop: (() -> Unit)? = null,
-    /** Gemini's app's field (the full-screen chat): flat, no glow, no handle; else Gemini's overlay plate. */
+    /** The full-screen chat's field: flat (no glow, no handle), the card's size and width; else Gemini's overlay plate. */
     flat: Boolean = false,
     /** Shown above the card as Gemini's snackbar until [onDismissError]. */
     error: String? = null,
@@ -2329,7 +2322,9 @@ private fun Composer(
         if (animate) tween(350, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)) else snap(),
         label = "send",
     )
-    val sendShown = maxOf(sendWanted, keyboard)
+    // In Live the slot is ×, end Live, until there is something to send:
+    // then send, in its place.
+    val sendShown = if (live != null) (if (something) 1f else 0f) else maxOf(sendWanted, keyboard)
     // Only the keyboard this field raised; an app's under the overlay doesn't count.
     // (A floating keyboard can show with no bottom inset.) Read whatever the
     // focus: a composable read only once the field has it shifts what comes
@@ -2383,7 +2378,14 @@ private fun Composer(
     val processing by animateFloatAsState(if (sending) 1f else 0f, tween(300), label = "processing")
     // Live: Gemini Live's Borealis (LiveBorealis.kt) in place of the plate,
     // crossfaded; it runs on (Dormant) while it fades out after Live ends.
-    val liveShown by animateFloatAsState(if (live != null) 1f else 0f, if (animate) tween(300) else snap(), label = "Live field")
+    // The plate and its glow come and go as Gemini's ("IntegratedLivePlate":
+    // InputToLive and LiveToInput fade it, 250 ms ease-in-out each way), over
+    // Borealis's own fade-in (1.2 s) and fade-out (0.6 s).
+    val liveShown by animateFloatAsState(
+        if (live != null) 1f else 0f,
+        if (animate) tween(250, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)) else snap(),
+        label = "Live field",
+    )
     val borealis = remember(dark, colors.primary) { LiveBorealis(dark, colors.primary) }
     var borealisOn by remember { mutableStateOf(false) }
     if (live != null) borealisOn = true
@@ -2402,18 +2404,9 @@ private fun Composer(
     ).copy(fontFamily = at.quickme.prism.ui.fieldFamily(morph))
     // Gemini's app's field appears as it is: nothing to settle.
     val age = if (flat) ({ Float.MAX_VALUE }) else ({ (now - opened).toFloat() })
-    // Its corners: a pill at one row, 28 dp once taller (Gemini's ccix: 95 dp).
-    var flatHeight by remember { mutableIntStateOf(0) }
-    val flatRadius by androidx.compose.animation.core.animateDpAsState(
-        if (with(LocalDensity.current) { flatHeight.toDp() } < 95.dp) 32.dp else 28.dp,
-        if (animate) tween(100, easing = LinearEasing) else snap(),
-        label = "corners",
-    )
-    // In Live the full-screen field takes the card's shape (its corners, its
-    // height at one row, the room round its buttons): one Live field, in the
-    // overlay and full screen alike, and still through the transition.
-    val cardShape = if (flat) liveShown else 1f
-    val corners = androidx.compose.ui.unit.lerp(flatRadius, CardRadius, cardShape)
+    // Full screen the field has the card's shape (its corners, its height,
+    // the room round its buttons): one field in the overlay and full screen.
+    val corners = CardRadius
     // Dragged up, the card grows with the finger and, past a threshold (or
     // on a fling up), goes on into the full-screen chat; below it, it springs
     // back.
@@ -2486,7 +2479,6 @@ private fun Composer(
                     ) { value, _ -> pull = value }
                 },
             )
-            .then(if (flat) Modifier.onSizeChanged { flatHeight = it.height } else Modifier)
             // Taps on the card focus the field.
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -2660,8 +2652,9 @@ private fun Composer(
                             layout((button.width * micShown.coerceAtMost(1f)).roundToInt(), button.height) { button.placeRelative(0, 0) }
                         }
                     }
-                    // In Live, × (end it) in the Live button's place.
-                    if (live != null) {
+                    // In Live, × (end it) in the Live button's place, and the
+                    // send button's: send takes it once something is typed.
+                    if (live != null && !something) {
                         IconButton(onClick = {
                             focusManager.clearFocus()
                             live.end()
@@ -2693,19 +2686,18 @@ private fun Composer(
             // (the +, its send or Live) and 88 dp (its mic), 16 dp from the
             // bottom in two rows (measured on the owner's Pixel; the Google
             // app's floaty input, fsplit2). Prism's mic takes the end place.
-            // Gemini's app's field is lower: 8 dp round its buttons, 64 dp at one row.
-            val pad = androidx.compose.ui.unit.lerp(8.dp, 16.dp, cardShape).roundToPx()
+            val pad = 16.dp.roundToPx()
             val textPad = 8.dp.roundToPx()
             val gap = 4.dp.roundToPx()
             // In two rows the text keeps clear of the card's rounded corners.
-            val textInset = androidx.compose.ui.unit.lerp(20.dp, 24.dp, cardShape).roundToPx()
+            val textInset = 24.dp.roundToPx()
             // Gemini's card is 80 dp tall at one row (measured on the owner's
             // Pixel): 48 dp buttons with 16 dp round them, room for the handle.
-            val minHeight = androidx.compose.ui.unit.lerp(64.dp, 80.dp, cardShape).roundToPx()
+            val minHeight = 80.dp.roundToPx()
             // In two rows, room under the handle (2 dp, 6 dp down): with it,
             // as much as the buttons have below them (the text's own 12 dp
             // padding counted).
-            val headroom = if (flat) 0 else (10.dp.roundToPx() * rows).roundToInt()
+            val headroom = (10.dp.roundToPx() * rows).roundToInt()
             val plus = plusM.measure(Constraints())
             val trailing = trailingM.measure(Constraints(maxWidth = width))
             // What is attached goes above everything else, across the card.
@@ -2782,7 +2774,9 @@ private fun SendSlot(shown: Float, sending: Boolean, canSend: Boolean, onSend: (
                 shape = CircleShape,
                 color = sendFill(),
                 contentColor = colors.onPrimaryContainer,
-                modifier = Modifier.size(48.dp).graphicsLayer { alpha = if (canSend) 1f else 0.38f },
+                // As large as the other buttons' ripple (an IconButton's 40 dp
+                // container), in the same 48 dp slot.
+                modifier = Modifier.size(40.dp).graphicsLayer { alpha = if (canSend) 1f else 0.38f },
             ) {
                 Box(contentAlignment = Alignment.Center) { Icon(GeminiIcons.Up, "Send to Prism", Modifier.size(28.dp)) }
             }
