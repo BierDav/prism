@@ -1,0 +1,155 @@
+# Live watches, reports and the inbox
+
+Android's Live voice session can walk through code across the owner's T3
+threads. It can find threads, read them a page at a time, look at what they
+changed, send the owner's messages, and ask a thread to report back on
+something while the conversation goes on. The goal is that a hard discussion
+is never interrupted by unrelated work, and that reports never fill the
+model's context unless the owner asks for them.
+
+Code: `rocky-prism/src/live.rs` (the store), `worker/src/live_watch.rs`
+(routes, dispatch, the milestone consumer, sweeps), `worker/src/mcp.rs`
+(`report`), `rocky-prism-ffi/src/api.rs` (the phone's replica routes), and on
+Android `LiveThreadTools.kt`, `LiveInbox.kt`, `LiveAttention.kt` and
+`LiveConversation.kt`.
+
+## Flow
+
+1. **Watch.** The owner says something like "tell me when the tests pass in
+   the build thread". Live calls `watch_thread`, and the phone sends
+   `POST /v1/live/watches` with a watch ID it generated. Prism writes the
+   watch as `pending` in Rocky (`live_watches`) before anything reaches T3.
+   Then it sends the thread a short instruction in Prism's own words with
+   `t3_thread_send`. The send uses the client request ID
+   `prism:live-watch:<watchId>`, so a retry is the same send. The answer
+   tells the owner what T3 did: it `started` a turn, `queued` the request
+   behind the running turn, `steered` it into the running turn, or
+   `restarted` the turn. By default the mode is T3's `auto`, which steers an
+   in-flight turn. The owner can choose `queue` instead.
+2. **Undeliverable.** If T3 refuses the send or no longer has the thread, the
+   watch ends as `undeliverable` and an inbox row says why. If the outcome is
+   unknown (a timeout, or T3 is down), the watch stays `pending` and the
+   leader sends it again with the same key. After 5 tries it ends as
+   `undeliverable`.
+3. **Report.** The thread calls the Prism MCP tool `report` with `watchId`,
+   `threadId`, `kind` (`progress`, `blocked`, `done` or `failed`), a plain
+   `summary` of at most 600 characters, and an `idempotencyKey`.
+   `POST /v1/threads/{id}/reports` is the same call for harnesses without
+   MCP. `status_set` stays display-only and is unrelated.
+4. **Inbox.** Reports, plus what Prism observes about watched threads, become
+   rows in `live_inbox`. These rows replicate to the phone through Rocky. The
+   replica's change stream for that table is the quiet wake signal. A
+   15-second poll catches anything a closed replica missed.
+5. **Attention.** The phone alone decides whether anything is said (see
+   "Attention").
+
+## Trust boundaries
+
+- Only a dev host's machine token can report. It may report only for a
+  thread Prism knows that host runs (`check_owned_thread`, the same check as
+  `status_set`), and only on a watch of that thread that is open and not
+  expired. A device cannot see or call `report`.
+- `report` accepts only its five arguments. A thread that sends `announce`,
+  `priority` or anything else is refused. Whether a row may be spoken comes
+  from the owner's watch (`announce`) and the row's kind. Progress is never
+  spoken. The sender cannot change this.
+- Summaries are stored as plain text, with control characters removed and a
+  length limit. Live gives them to the model framed as the thread's own
+  data. The spoken sentence is Prism's own wording plus the thread's title,
+  never the summary.
+- Nothing a thread reports makes Prism send, interrupt, answer or approve
+  anything. Writes still need the owner's explicit direction in Live:
+  `send_message` queues unless the owner asked to steer or restart, and
+  answers need the owner's words. Approvals still need the owner's signature
+  in the app.
+
+## Rates and ordering
+
+- `progress` and `blocked` each keep one row per watch. A new report updates
+  that row and raises its `version`, at most once every 20 seconds per kind.
+  A report that comes sooner gets `429` and the time until it may report
+  again. A watch takes at most 40 reports. A final report (`done` or
+  `failed`) always fits, ends the watch, and is kept.
+- The same `idempotencyKey` again counts as the same report (`duplicate`),
+  even after the watch has ended. Any other report on an ended or expired
+  watch is refused (`closed`, `expired`).
+- **A turn that ends without a report is a separate outcome.** It never
+  means the condition passed. After `thread.run_settled` for the watch's own
+  run (later runs count too, such as a pull-request wake), Prism waits 45
+  seconds for a report that may have crossed the milestone. If none arrives,
+  a `settled` row says so, and the watch stays open until it expires. When a
+  watch was queued, the end of the turn it waited behind does not count.
+- When a watch expires without a final report, an `expired` row says so.
+
+## Milestones and recovery
+
+Each `prism host` follows its own T3's SEP-3415 events with `events/poll`
+(stateless MCP `2026-07-28`) every 5 seconds while a watch is open:
+`thread.run_settled`, `thread.needs_input` and `thread.input_resolved`,
+filtered by `threadIds` to watched threads only. Unrelated threads are never
+read. The leader does the same for the T3s that no live host scans.
+Questions and approvals in a watched thread become one `needs_input` row per
+request ID, and the existing question notifications are left alone. When the
+request is resolved, the same row quietly changes to `input_resolved`.
+
+T3 keeps milestones only in memory (1,000 of them), and cursors carry T3's
+boot epoch. A cursor that is new, truncated or from before a T3 restart, a
+Prism restart (cursors live only in memory), or a T3 without milestones all
+make Prism read each watched thread's current state with one bounded
+`t3_thread_read` (status, recent runs, pending question IDs, no transcript).
+Prism then applies what it finds, marked `reconstructed`. A run that ended is
+told once per run ID, and a question once per request ID, so a replay or
+duplicate adds nothing. Threads reached only through an environment link get
+no milestones and are read every 30 seconds instead. After `events/poll`
+fails, a T3 is not polled again for 10 minutes.
+
+All of this state lives in Rocky. Each transition is a guarded update or an
+idempotent insert, so the outcome does not depend on the phone being online,
+wake delivery, or any process staying alive.
+
+## Attention
+
+Background intake never touches the Realtime conversation. It adds no item
+and never triggers `response.create`. The owner pulls updates with
+`check_inbox`. A silent count is shown on Live's mute button and in the call
+notification.
+
+`LiveAttention` allows at most one short announcement, spoken with Android's
+own on-device voice rather than the model, for an unread `done`, `failed`,
+`blocked`, `settled`, `expired`, `undeliverable` or `needs_input` row of a
+watch the owner asked to hear about. It speaks only when all of these hold:
+
+- Focus is off, and Android's Do Not Disturb is off.
+- Live is ready, not on hold, and listening.
+- The owner is not speaking and no reply is pending.
+- No response is running, no audio is playing and no tool is running.
+- At least 10 seconds have passed since anything happened.
+- At least a minute has passed since the last announcement.
+
+During an announcement the microphone's audio is held back from the model.
+If the owner talks over it, the announcement stops at once, the held audio
+goes to the model, and the row stays unread. A row counts as read
+(`POST /v1/live/inbox/ack` with its key and version) only after its sentence
+has played to the end, or after the `check_inbox` output carrying it was
+sent. An ack names a version, so a newer version of the same row is unread
+again, and a repeated ack writes nothing.
+
+Turn Focus on by voice ("focus mode" calls `set_attention`) or with the
+**Focus** action on Live's call notification. Focus is remembered on the
+phone.
+
+## API
+
+| Route | Who | What |
+| --- | --- | --- |
+| `POST /v1/live/watches` `{watchId, threadId, condition, announce?, mode?: auto\|queue, minutes?}` | device | Store, then send. `200` sent; `202` stored, T3 hasn't confirmed (retried); `409` undeliverable. Always answers `{watch}`. |
+| `GET /v1/live/watches[?closed=true]` | device, replica | The device's open watches, plus those that ended in the last day. |
+| `DELETE /v1/live/watches/{id}` | device, replica | Cancel. |
+| `GET /v1/live/inbox?cursor=&limit=` | device, replica | Unread rows, oldest first: `{items, nextCursor, unread}`. |
+| `POST /v1/live/inbox/ack` `{acks: [{key, version}]}` | device, replica | Mark rows read. |
+| `GET /v1/threads/{id}/read?view=messages\|changes&before=&limit=` | device | One page of a thread, newest first, with `earlierPosition` to read older items. `changes` shows file changes, diffs and commands. |
+| `POST /v1/threads/{id}/conversation` `{text, requestId, mode?}` | device | Send the owner's message. `mode` is `queue`, `steer`, `restart`, or `auto` (the default for older apps). The answer includes T3's `delivery`. |
+| `POST /v1/threads/{id}/reports` | dev host | The REST form of `report`. |
+
+Rows (`live_watches`, `live_inbox`, `live_inbox_acks`, schema 15) are kept
+for 7 days.

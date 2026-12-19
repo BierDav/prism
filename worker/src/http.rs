@@ -208,6 +208,38 @@ pub fn api_routes(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(64 << 10)),
         )
         .route(
+            "/v1/threads/{id}/read",
+            Permission::Mcp,
+            get(crate::live_watch::read_thread_page),
+        )
+        .route(
+            "/v1/threads/{id}/reports",
+            Permission::DevHost,
+            post(crate::live_watch::post_report).layer(DefaultBodyLimit::max(16 << 10)),
+        )
+        .route(
+            "/v1/live/watches",
+            Permission::Mcp,
+            get(crate::live_watch::list_watches)
+                .post(crate::live_watch::create_watch)
+                .layer(DefaultBodyLimit::max(16 << 10)),
+        )
+        .route(
+            "/v1/live/watches/{id}",
+            Permission::Mcp,
+            axum::routing::delete(crate::live_watch::cancel_watch),
+        )
+        .route(
+            "/v1/live/inbox",
+            Permission::Mcp,
+            get(crate::live_watch::get_inbox),
+        )
+        .route(
+            "/v1/live/inbox/ack",
+            Permission::Mcp,
+            post(crate::live_watch::ack_inbox).layer(DefaultBodyLimit::max(16 << 10)),
+        )
+        .route(
             "/v1/spaces",
             Permission::Machine,
             get(crate::spaces::list_spaces).post(crate::spaces::create_space),

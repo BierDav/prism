@@ -8,6 +8,8 @@
 //! - **Notifications:** `notify` (`silent`, `normal`, `urgent`, `ring`)
 //! - **Thread status:** `status_set` (dev hosts only), `status_get`,
 //!   `status_clear` (dev hosts only)
+//! - **Live reports:** `report` (dev hosts only): a watched thread's typed
+//!   report on a Live watch (`crate::live_watch`)
 //! - **Shared memory:** `memory_search`, `memory_get`, `memory_save`,
 //!   `memory_delete`
 //!
@@ -63,6 +65,7 @@ const SERVER_INSTRUCTIONS: &str = "Prism MCP server for the owner's personal inf
 `subscriptions_*` manage scheduled 'notify me when' QuickJS watchers, \
 `notify` sends notifications or rings the owner's phone, \
 `status_*` publishes a T3 thread's live A2UI status card for the phone overlay (dev hosts only), \
+`report` answers a Prism Live watch a Prism message asked this thread to report on (dev hosts only), \
 and `memory_*` reads/writes shared cross-machine verify-first memory.";
 
 static SUB_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -380,6 +383,7 @@ async fn handle_tool_call(state: &AppState, caller: &Caller, id: Value, params: 
         "status_set" => tool_status_set(state, caller, &args).await,
         "status_get" => tool_status_get(state, &args).await,
         "status_clear" => tool_status_clear(state, caller, &args).await,
+        "report" => tool_report(state, caller, &args).await,
         "memory_search" => tool_memory_search(state, &args).await,
         "memory_get" => tool_memory_get(state, &args).await,
         "memory_save" => tool_memory_save(state, caller, &args).await,
@@ -619,6 +623,25 @@ fn tool_definitions(caller: &Caller) -> Vec<Value> {
                     }
                 },
                 "required": ["threadId"],
+                "additionalProperties": false
+            }
+        }));
+    }
+
+    if caller.dev_host().is_some() {
+        tools.push(json!({
+            "name": "report",
+            "description": "Report to the owner on a Prism Live watch: only when a Prism message named a watch ID and asked this thread to report. Not a status card (that is status_set) and not for anything else. `done`/`failed` once, when the watched condition is settled; `blocked` when you need the owner; `progress` only now and then (coalesced, at most every 20 s). A turn that ends without a report tells the owner nothing passed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "watchId": {"type": "string", "description": "The watch ID from Prism's message."},
+                    "threadId": {"type": "string", "description": "Your T3 thread ID (the watched thread)."},
+                    "kind": {"type": "string", "enum": ["progress", "blocked", "done", "failed"]},
+                    "summary": {"type": "string", "description": "One or two plain sentences, at most 600 characters."},
+                    "idempotencyKey": {"type": "string", "description": "New for each report; the same key again is the same report (safe to retry)."}
+                },
+                "required": ["watchId", "threadId", "kind", "summary", "idempotencyKey"],
                 "additionalProperties": false
             }
         }));
@@ -1079,6 +1102,40 @@ async fn tool_status_clear(
     match state.client.clear_agent_status(thread_id).await {
         Ok(cleared) => ToolResult::ok_json(&json!({ "cleared": cleared, "threadId": thread_id })),
         Err(err) => ToolResult::err(format!("Failed to clear thread status: {err}")),
+    }
+}
+
+async fn tool_report(state: &AppState, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
+    let Some(machine) = caller.dev_host() else {
+        return ToolResult::err("report is only available to the dev host running the watched thread.");
+    };
+    const ALLOWED: [&str; 5] = ["watchId", "threadId", "kind", "summary", "idempotencyKey"];
+    // A sender can't set how loud a report is or who may act on it.
+    if let Some(extra) = args.keys().find(|k| !ALLOWED.contains(&k.as_str())) {
+        return ToolResult::err(format!(
+            "report takes only {}; \"{extra}\" is not accepted (the owner's watch decides attention).",
+            ALLOWED.join(", ")
+        ));
+    }
+    let mut fields = Vec::with_capacity(ALLOWED.len());
+    for key in ALLOWED {
+        match req_str(args, key) {
+            Ok(s) => fields.push(s.to_string()),
+            Err(e) => return ToolResult::err(e),
+        }
+    }
+    let [watch_id, thread_id, kind, summary, idempotency_key]: [String; 5] =
+        fields.try_into().expect("five fields");
+    let (status, body) = crate::live_watch::report(
+        state,
+        machine,
+        crate::live_watch::ReportArgs { watch_id, thread_id, kind, summary, idempotency_key },
+    )
+    .await;
+    if status.is_success() {
+        ToolResult::ok_json(&body)
+    } else {
+        ToolResult::err_json(&body)
     }
 }
 
