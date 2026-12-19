@@ -1419,7 +1419,7 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["result"], json!({}));
 
-        // DevHost sees all 12 tools.
+        // DevHost sees all 13 tools, including Live reports.
         let (s, b) = post_mcp(
             &h,
             Some(&dev),
@@ -1434,9 +1434,10 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(dev_names.len(), 12);
+        assert_eq!(dev_names.len(), 13);
         assert!(dev_names.contains(&"status_set"));
         assert!(dev_names.contains(&"status_clear"));
+        assert!(dev_names.contains(&"report"));
 
         // Stateless MCP 2026-07-28 from Android phone (no prior initialize, with _meta).
         let (s, b) = post_mcp(
@@ -1456,6 +1457,7 @@ mod tests {
         assert_eq!(phone_names.len(), 10);
         assert!(!phone_names.contains(&"status_set"));
         assert!(!phone_names.contains(&"status_clear"));
+        assert!(!phone_names.contains(&"report"));
         assert!(phone_names.contains(&"status_get"));
         assert!(phone_names.contains(&"memory_search"));
         assert!(phone_names.contains(&"notify"));
