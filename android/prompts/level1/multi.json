@@ -1,0 +1,36 @@
+{
+    "request": {
+        "model": "jev-latest",
+        "state": "Mach das Licht an und ruf Mama an",
+        "questions": {
+            "is_call": {
+                "instructions": "Does the user want to place a phone call?",
+                "type": "noul"
+            },
+            "is_message": {
+                "instructions": "Does the user want to send a chat or text message?",
+                "type": "noul"
+            },
+            "is_smarthome": {
+                "instructions": "Does the user want to control smart home devices in the house, such as lights, plugs, heating, blinds or the TV (not the phone's own flashlight or volume)?",
+                "type": "noul"
+            },
+            "is_weather": {
+                "instructions": "Is the user asking about the weather?",
+                "type": "noul"
+            },
+            "is_open_app": {
+                "instructions": "Does the user want to open or launch an app on the phone?",
+                "type": "noul"
+            },
+            "is_device_setting": {
+                "instructions": "Does the user want to change a phone setting like flashlight, volume, or do not disturb?",
+                "type": "noul"
+            },
+            "is_timer": {
+                "instructions": "Does the user want to start a timer?",
+                "type": "noul"
+            }
+        }
+    }
+}

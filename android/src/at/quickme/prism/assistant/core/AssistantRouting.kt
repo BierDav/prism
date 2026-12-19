@@ -119,6 +119,7 @@ object LocalExecution {
                 LocalCapability.WEATHER -> "local_weather"
                 LocalCapability.OPEN_APP -> "local_open_app"
                 LocalCapability.DEVICE_SETTING -> "local_setting"
+                LocalCapability.TIMER -> "local_timer"
             }
             else -> "local_multi"
         }

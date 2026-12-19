@@ -4,7 +4,7 @@
 // only the owner's NetBird devices.
 // - Call 1 (router): the utterance (after the exchange just before it, when
 //   there was one: JevProtocol.state) and one choice question; for `multi`,
-//   a second call with the six capability yes/no questions.
+//   a second call with the capability yes/no questions.
 // - Call 2 (branch-specific, only when needed): smart home or device setting details.
 
 package at.quickme.prism.assistant
@@ -33,12 +33,12 @@ internal class JevClient(
      * Call 1 (router): sends the utterance as `state`, after [earlier] (the
      * exchange just before it, or ""), with the `route` choice question; a
      * `multi` answer asks the capability questions too. [record] gets the
-     * router call only.
+     * router call only. [attachments] is how many photos or files came with it.
      */
-    suspend fun route(utterance: String, earlier: String = "", record: (JevCall) -> Unit): RouteDecision {
+    suspend fun route(utterance: String, earlier: String = "", attachments: Int = 0, record: (JevCall) -> Unit): RouteDecision {
         val trimmed = utterance.trim()
         if (trimmed.isEmpty()) return RouteDecision.Fallback("empty_utterance")
-        val state = JevProtocol.state(trimmed, earlier)
+        val state = JevProtocol.state(trimmed, earlier, attachments)
         return try {
             val response = ask(state, JevProtocol.ROUTER_QUESTIONS, record)
             JevProtocol.route(response)

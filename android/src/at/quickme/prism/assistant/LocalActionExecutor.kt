@@ -1,5 +1,5 @@
 // Deterministic local action executor for the Jev fast local assistant router.
-// Handles Call, Smart Home, Weather, Open App, Device Setting, and Messaging
+// Handles Call, Smart Home, Weather, Open App, Device Setting, Timer and Messaging
 // without creating a T3 thread or running a full agent loop.
 
 package at.quickme.prism.assistant
@@ -12,6 +12,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
+import android.provider.AlarmClock
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.core.CallDefaults
 import at.quickme.prism.assistant.core.GatewayHome
@@ -26,11 +27,14 @@ import at.quickme.prism.assistant.core.LocalCapability
 import at.quickme.prism.assistant.core.Lookup
 import at.quickme.prism.assistant.core.Matrix
 import at.quickme.prism.assistant.core.SmartHome
+import at.quickme.prism.assistant.core.TimerCard
+import at.quickme.prism.assistant.core.TimerLength
 import at.quickme.prism.assistant.core.ToolArgumentException
 import at.quickme.prism.assistant.core.ToolCard
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.Weather
 import at.quickme.prism.assistant.core.WeatherDay
+import at.quickme.prism.assistant.core.formatDuration
 import at.quickme.prism.shell.Shell
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -68,6 +72,21 @@ internal class LocalActionExecutor(
         LocalCapability.WEATHER -> executeWeather(utterance)
         LocalCapability.OPEN_APP -> executeOpenApp(utterance)
         LocalCapability.DEVICE_SETTING -> executeDeviceSetting(utterance, earlier, record)
+        LocalCapability.TIMER -> executeTimer(utterance)
+    }
+
+    // -------------------------------------------------------------------------
+    // Timer: its length read from the words (TimerLength), started in the
+    // clock app as set_timer does; a length it can't read goes to Koog.
+    // -------------------------------------------------------------------------
+    private suspend fun executeTimer(utterance: String): LocalActionResult {
+        val seconds = TimerLength.seconds(utterance) ?: return LocalActionResult.Fallback("no_timer_length")
+        val intent = Intent(AlarmClock.ACTION_SET_TIMER)
+            .putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+            .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+        withContext(Dispatchers.Main) { app.launch(intent) }
+        val text = "Timer started for ${formatDuration(seconds)}."
+        return LocalActionResult.Done(text, card = ToolCard(Tools.TIMER, TimerCard(seconds, "", System.currentTimeMillis())))
     }
 
     // -------------------------------------------------------------------------
@@ -360,18 +379,7 @@ internal class LocalActionExecutor(
             }.awaitAll()
         }
 
-        val prompt = buildString {
-            append("User request: ").append(utterance).append("\n\n")
-            append("Candidate rooms and recent messages:\n")
-            for ((room, msgs) in contexts) {
-                append("- roomId: ").append(room.id).append(" | name: ").append(room.name).append("\n")
-                for (m in msgs) {
-                    val who = if (m.sender == me) "Me" else m.senderName
-                    append("  ").append(who).append(": ").append(m.text).append("\n")
-                }
-            }
-            append("\nReturn ONLY a JSON array of messages to send: [{\"roomId\": \"!...\", \"body\": \"...\"}]. Match the user's language and tone.")
-        }
+        val prompt = JevProtocol.messagePlan(utterance, contexts, me)
 
         // The text model picked on the Phone tab, else dictation's (a fast one).
         val model = Settings.textModel(app).ifEmpty { Settings.dictationModel(app) }
