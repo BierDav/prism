@@ -8,6 +8,7 @@ worker/target/
 # libraries build-plugins/android-natives writes.
 /build/
 /android/jniLibs/
+/android/live/echo/target/
 .kotlin/
 
 /vendor/enriched-markdown/target/

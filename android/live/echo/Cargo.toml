@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "prism-echo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+earshot = "2.0.0"
+sonora = "0.3.0"
+
+[profile.android]
+inherits = "release"
+lto = "thin"
+strip = "symbols"
