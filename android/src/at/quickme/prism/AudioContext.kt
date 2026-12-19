@@ -233,6 +233,10 @@ object AudioContext {
         else -> AudioOut.OTHER
     }
 
+    /** A dedicated car kit. The generic hands-free class is also used by headsets. */
+    internal fun isBluetoothCarKit(c: Context, device: AudioDeviceInfo): Boolean =
+        bluetoothClass(c, device) == AudioOut.BT_CAR_AUDIO
+
     /** The Bluetooth class of the bonded device behind [d], by its address (or, anonymized, its name); null when unknown. */
     @SuppressLint("MissingPermission")
     private fun bluetoothClass(a: Context, d: AudioDeviceInfo): Int? {

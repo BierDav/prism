@@ -400,8 +400,9 @@ internal class LiveConversation(
         val devices = audioManager.availableCommunicationDevices
         val headsets = devices.filter {
             when (it.type) {
-                AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET,
-                AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET -> true
+                AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET -> true
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET ->
+                    !AudioContext.isBluetoothCarKit(context, it)
                 else -> false
             }
         }
