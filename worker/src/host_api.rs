@@ -90,6 +90,7 @@ pub fn host_state(
     state.host_token = host_token(machine, &env);
     state
         .with_node(machine)
+        .with_alerts_token(crate::auth::secret_from("PRISM_ALERTS_TOKEN", &env))
         .with_host_api(cluster_url)
         .with_apk_store(crate::android::ApkStore::Relay)
         .with_data_dir(data_dir.to_path_buf())
@@ -128,7 +129,10 @@ pub fn host_router_with_mesh(
     answer: SharedHealth,
     mesh_health: Option<crate::mesh::Health>,
 ) -> Router {
-    let public = crate::http::api_routes(state.clone());
+    let mut public = crate::http::api_routes(state.clone());
+    if state.alerts_token.is_some() {
+        public = public.merge(crate::http::alertmanager_routes(state.clone()));
+    }
     let admin = crate::http::admin_routes(state.clone())
         .merge(crate::admin::internal_router(state))
         .route_layer(middleware::from_fn(loopback_only));
