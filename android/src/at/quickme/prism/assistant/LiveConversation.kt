@@ -96,16 +96,22 @@ internal class LiveConversation(
     private var contentIndex = 0
     private var outputDone = false
     private var answer = ""
-    /** What the owner said is still being written down: the answer waits for it, to follow it in the chat. */
-    private var transcribing = false
-    private var heldAnswer: String? = null
+    /**
+     * The chat's lines in the order they happened, each going out once it
+     * and all before it are known: what the owner said waits for its
+     * transcript (by Realtime item), and an answer waits for what came
+     * before it, so it follows it in the chat.
+     */
+    private val transcript = ArrayDeque<Line>()
+
+    private class Line(val user: Boolean, val item: String?, var text: String?)
     private val handledCalls = HashSet<String>()
 
     fun start(instructions: String, history: List<Pair<String, String>>) {
         val url = Settings.assistantUrl(context).trimEnd('/').removeSuffix("/v1").toHttpUrlOrNull()
         val key = Settings.assistantApiKey(context)
         if (url == null || !url.isHttps || key.isBlank()) {
-            end("Set up an HTTPS assistant gateway to go Live.")
+            end(NO_GATEWAY)
             return
         }
         if (!takeFocus()) return
@@ -220,7 +226,9 @@ internal class LiveConversation(
         }
         if (!send(LiveConversationProtocol.userMessage(parts))) return false
         val names = files.map { if (it.screenshot) "screenshot" else it.name.ifBlank { "attachment" } }
-        onUser(listOf(text.trim()).filter { it.isNotEmpty() }.plus(names.map { "[$it]" }).joinToString(" "))
+        transcript.addLast(Line(user = true, item = null,
+            text = listOf(text.trim()).filter { it.isNotEmpty() }.plus(names.map { "[$it]" }).joinToString(" ")))
+        flushTranscript()
         needsResponse = true
         phase = Phase.Thinking
         respondWhenReady()
@@ -266,16 +274,18 @@ internal class LiveConversation(
             }
             "input_audio_buffer.speech_stopped" -> if (!held) phase = Phase.Thinking
             "input_audio_buffer.committed" -> if (!held) {
-                transcribing = true
+                transcript.addLast(Line(user = true, item = event.string("item_id"), text = null))
                 needsResponse = true
                 respondWhenReady()
             }
             "conversation.item.input_audio_transcription.completed",
             "conversation.item.input_audio_transcription.failed" -> {
-                if (value.isNotEmpty()) onUser(value)
-                transcribing = false
-                heldAnswer?.let(onAnswer)
-                heldAnswer = null
+                val item = event.string("item_id")
+                val line = transcript.firstOrNull { it.user && it.text == null && it.item == item }
+                    // Without an id the oldest one waiting.
+                    ?: transcript.firstOrNull { it.user && it.text == null }.takeIf { item.isEmpty() }
+                line?.text = value
+                flushTranscript()
             }
             "response.created" -> {
                 responseRequested = false
@@ -452,10 +462,22 @@ internal class LiveConversation(
 
     private fun finishAnswer() {
         if (answer.isNotEmpty()) {
-            if (transcribing) heldAnswer = answer else onAnswer(answer)
+            transcript.addLast(Line(user = false, item = null, text = answer))
             answer = ""
+            flushTranscript()
         }
         if (!held) phase = if (toolCall?.isActive == true) Phase.Thinking else Phase.Listening
+    }
+
+    /** Passes on the lines whose turn it is; with [all], also past any still waiting (dropped). */
+    private fun flushTranscript(all: Boolean = false) {
+        while (transcript.isNotEmpty()) {
+            val line = transcript.first()
+            val text = line.text ?: if (all) "" else return
+            transcript.removeFirst()
+            if (text.isEmpty()) continue
+            if (line.user) onUser(text) else onAnswer(text)
+        }
     }
 
     private fun interrupt(cancel: Boolean) {
@@ -506,12 +528,19 @@ internal class LiveConversation(
         socket?.cancel()
         socket = null
         AssistFocus.release()
-        heldAnswer?.let(onAnswer)
-        heldAnswer = null
+        flushTranscript(all = true)
         onEnd(message)
     }
 
     companion object {
+        private const val NO_GATEWAY = "Set up an HTTPS assistant gateway to go Live."
+
+        /** Why Live can't start with these settings, or null. */
+        fun setupProblem(context: Context): String? {
+            val url = Settings.assistantUrl(context).trimEnd('/').removeSuffix("/v1").toHttpUrlOrNull()
+            return if (url == null || !url.isHttps || Settings.assistantApiKey(context).isBlank()) NO_GATEWAY else null
+        }
+
         private const val FRAME_BYTES = 960
         private const val MAX_AUDIO_BYTES = 1_000_000L
         /**

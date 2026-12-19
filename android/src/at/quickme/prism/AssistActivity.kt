@@ -202,6 +202,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.paneTitle
@@ -2639,13 +2640,17 @@ private fun Composer(
                                     // muted, its slashed glyph in a filled circle.
                                     // Usable at once, also while Live connects: muted
                                     // before it listens, it starts muted. Crossfaded
-                                    // with the mic as Live comes and goes; the one
-                                    // in use on top (it takes the taps).
+                                    // with the mic as Live comes and goes: the one
+                                    // in use on top (it takes the taps), the other
+                                    // one only drawn (no semantics, no action).
+                                    val outgoing = Modifier.clearAndSetSemantics {}
                                     val muteButton = @Composable {
                                         val l = liveShownFor
-                                        if (l != null && (live != null || liveShown > 0f)) Box(Modifier.graphicsLayer { alpha = liveShown }) {
+                                        if (l != null && (live != null || liveShown > 0f)) Box(
+                                            Modifier.graphicsLayer { alpha = liveShown }.then(if (live == null) outgoing else Modifier),
+                                        ) {
                                             IconButton(
-                                                onClick = l::toggleMute,
+                                                onClick = { if (live === l) l.toggleMute() },
                                                 colors = IconButtonDefaults.iconButtonColors(
                                                     containerColor = if (l.muted) colors.onSurface.copy(alpha = 0.12f) else Color.Transparent,
                                                     contentColor = colors.onSurface,
@@ -2658,8 +2663,10 @@ private fun Composer(
                                         }
                                     }
                                     val micButton = @Composable {
-                                        if (mic != null && (live == null || liveShown < 1f)) Box(Modifier.graphicsLayer { alpha = 1f - liveShown }) {
-                                            MicButton(onClick = mic, pulsing = voiceActive, animate = animate, sends = speaking, enabled = micWanted)
+                                        if (mic != null && (live == null || liveShown < 1f)) Box(
+                                            Modifier.graphicsLayer { alpha = 1f - liveShown }.then(if (live != null) outgoing else Modifier),
+                                        ) {
+                                            MicButton(onClick = { if (live == null) mic() }, pulsing = voiceActive, animate = animate, sends = speaking, enabled = micWanted)
                                         }
                                     }
                                     if (live != null) {

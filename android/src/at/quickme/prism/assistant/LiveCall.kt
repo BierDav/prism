@@ -53,6 +53,11 @@ internal object LiveCall {
     fun start(context: Context, target: AssistantSession, instructions: String): LiveConversation? {
         if (current != null) return null
         val app = context.applicationContext
+        // Settings that can't work: said at once, with no call service started.
+        LiveConversation.setupProblem(app)?.let {
+            endedWith = it
+            return null
+        }
         val id = target.conversationId
         lateinit var conversation: LiveConversation
         conversation = LiveConversation(app, scope, LiveThreadTools(app),
@@ -64,7 +69,9 @@ internal object LiveCall {
                     conversationId = null
                     endedWith = error
                     watch?.cancel()
-                    app.stopService(Intent(app, LiveCallService::class.java))
+                    // The service stops itself once it sees no conversation,
+                    // after its startForeground: stopped before that, Android
+                    // would crash Prism (it promised a foreground service).
                 }
             },
         )
