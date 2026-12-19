@@ -29,6 +29,9 @@ private const val FROM_WAKE = "at.quickme.prism.FROM_WAKE"
 /** With [FROM_WAKE]: where the word ended in the wake word's shared recording (WakeWord.audio). */
 private const val WAKE_FROM = "at.quickme.prism.WAKE_FROM"
 
+/** In showSession's args: Live's notification was tapped (assistant/LiveCall.kt): Live's chat, full screen. */
+private const val FROM_LIVE = "at.quickme.prism.FROM_LIVE"
+
 /**
  * The overlay, already open, is asked to listen (again): "Sarah" said, the
  * power button held, the buds held. [chimed]: something else sounded the
@@ -63,6 +66,17 @@ class PrismAssistantService : VoiceInteractionService() {
                 if (from != null) putLong(WAKE_FROM, from)
             }, 0)
             return Woke.Opened
+        }
+
+        /**
+         * Live's notification, tapped: the overlay on Live's chat, full
+         * screen; open already, it goes full screen. Main thread.
+         */
+        fun openLive() {
+            PrismAssistantSession.current?.let { session ->
+                if (session.expand()) return
+            }
+            ready?.showSession(Bundle().apply { putBoolean(FROM_LIVE, true) }, 0)
         }
     }
 
@@ -181,6 +195,13 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
 
     /** Has the open overlay listen ([Relisten]); false when it isn't open and in front, or already listens. Main thread. */
     fun relisten(r: Relisten): Boolean = shownOverlay()?.relisten(r) == true
+
+    /** Live's notification tapped this invocation: the overlay opens on Live's chat, full screen. */
+    var fromLive = false
+        private set
+
+    /** Has the open overlay go full screen (Live's notification); false when it isn't open and in front. Main thread. */
+    fun expand(): Boolean = shownOverlay()?.expand() == true
 
     /** Android's invocation screenshot as it arrived; [screenshot] says whether it may be used. */
     @Volatile private var shot: Bitmap? = null
@@ -308,7 +329,8 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         // it listens, as the mic button would have it.
         val open = shownOverlay()
         if (reinvoked && open != null) {
-            open.relisten(Relisten(chimed = args?.getBoolean(FROM_BUDS) == true, from = null))
+            if (args?.getBoolean(FROM_LIVE) == true) open.expand()
+            else open.relisten(Relisten(chimed = args?.getBoolean(FROM_BUDS) == true, from = null))
             return
         }
 
@@ -316,10 +338,12 @@ internal class PrismAssistantSession(private val context: Context) : VoiceIntera
         fromBuds = args?.getBoolean(FROM_BUDS) == true
         fromWake = args?.getBoolean(FROM_WAKE) == true
         wakeFrom = args?.takeIf { fromWake && it.containsKey(WAKE_FROM) }?.getLong(WAKE_FROM)
+        fromLive = args?.getBoolean(FROM_LIVE) == true
         // The owner may talk as they press: what they say from now on is kept
         // for the dictation while the overlay opens (PressMic.kt). After
-        // "Sarah" the dictation starts where the word ended instead.
-        if (!fromWake) PressMic.press(context)
+        // "Sarah" the dictation starts where the word ended instead. Not
+        // while Live runs: Live has the microphone, and the overlay opens on it.
+        if (!fromWake && at.quickme.prism.assistant.LiveCall.current == null) PressMic.press(context)
         // Without a window animation, as Gemini starts its overlay (the Google
         // app's befc.d: NEW_TASK | NO_ANIMATION | NO_USER_ACTION): the window
         // is there at once and the glow fades in on it. With the default

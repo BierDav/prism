@@ -135,6 +135,27 @@ class AssistantSession(
     internal val handoff get() = transcript.t3Handoff()
     internal val agentId: String? get() = handoff?.second?.agentId?.takeIf { it.isNotBlank() }
 
+    internal val canStartLive: Boolean get() = handoff == null && !running && configured
+
+    internal fun liveHistory(): List<Pair<String, String>> = transcript.entries.takeLast(24).mapNotNull { entry ->
+        when (entry) {
+            is Entry.User -> "user" to entry.text.take(2_000)
+            is Entry.Answer -> "assistant" to entry.text.take(2_000)
+            else -> null
+        }?.takeIf { it.second.isNotBlank() }
+    }
+
+    internal fun liveSaid(id: String, text: String) {
+        if (conversationId == id && handoff == null && text.isNotBlank()) apply(Event.Said(text))
+    }
+
+    internal fun liveAnswered(id: String, text: String) {
+        if (conversationId != id || handoff != null || text.isBlank()) return
+        val said = liveHistory().lastOrNull()?.takeIf { it.first == "user" }?.second
+        if (said != null) history = Harness.withLocalExchange(history, said, text)
+        apply(Event.Answer(text))
+    }
+
     /** The conversation's ID in Rocky (Conversations.newId). */
     var conversationId: String by mutableStateOf((if (resume) memory.conversation() else null) ?: Conversations.newId())
         private set

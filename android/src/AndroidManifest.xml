@@ -21,6 +21,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- The wake word's listening (wake/WakeWordService.kt). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- Live's call notification as a Live Update, Android 16 (assistant/LiveCall.kt). -->
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
@@ -350,6 +352,21 @@
             android:name=".wake.WakeWordService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+        <!-- Live as a call (assistant/LiveCall.kt): keeps the conversation
+             and its microphone running with the overlay closed, behind a
+             call-style notification with Hang up and Mute. -->
+        <service
+            android:name=".assistant.LiveCallService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+        <!-- Live's notification, tapped: the overlay on Live's chat, full screen. -->
+        <activity
+            android:name=".assistant.LiveOpenActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <!-- Only so that Android lets the listening record alongside other
              apps (wake/MicAccess.kt): no events, no window content. -->
         <service

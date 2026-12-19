@@ -1088,8 +1088,8 @@ private fun pullDrop(pull: Float, threshold: Float): Float {
  * moves between them.
  */
 @Composable
-internal fun DragHandle(modifier: Modifier = Modifier) {
-    Box(modifier.size(32.dp, 2.dp).background(MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(1.dp)))
+internal fun DragHandle(modifier: Modifier = Modifier, color: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.outlineVariant) {
+    Box(modifier.size(32.dp, 2.dp).background(color, RoundedCornerShape(1.dp)))
 }
 
 /** The top [height] px of a layout. */
