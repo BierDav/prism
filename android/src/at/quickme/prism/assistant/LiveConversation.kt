@@ -192,7 +192,8 @@ internal class LiveConversation(
         if (muted) {
             level = 0f
             if (phase != Phase.Speaking) audioLevel = 0f
-            send(LiveConversationProtocol.event("input_audio_buffer.clear"))
+            // Before the session is set up nothing was sent yet.
+            if (ready) send(LiveConversationProtocol.event("input_audio_buffer.clear"))
         }
     }
 

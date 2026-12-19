@@ -374,24 +374,34 @@ internal fun LiveConversation?.borealisMode(): LiveBorealis.Mode = when (this?.p
  * plate (clip it to the plate's shape first), onto [surface]. [corner] is the
  * plate's corner radius in dp. Below Android 13, the surface.
  */
-internal fun Modifier.borealisPlate(borealis: LiveBorealis, surface: Color, corner: () -> Float, frame: () -> Long): Modifier =
+internal fun Modifier.borealisPlate(
+    borealis: LiveBorealis,
+    surface: Color,
+    corner: () -> Float,
+    frame: () -> Long,
+    /** Its own fade, drawn at once (no layer): what is under it stays opaque. */
+    alpha: () -> Float = { 1f },
+): Modifier =
     drawWithCache {
         val shader = if (Build.VERSION.SDK_INT >= 33) runCatching { PlateShader() }.getOrNull() else null
         onDrawBehind {
             frame()
+            val a = alpha().coerceIn(0f, 1f)
+            if (a <= 0f) return@onDrawBehind
             if (shader == null) {
-                drawRect(surface)
+                drawRect(surface, alpha = a)
                 return@onDrawBehind
             }
             val radius = min(corner(), min(size.width, size.height) / density / 2f)
-            drawRect(ShaderBrush(shader.update(borealis, surface, size.width, size.height, density, radius)))
+            drawRect(ShaderBrush(shader.update(borealis, surface, size.width, size.height, density, radius)), alpha = a)
         }
     }
 
 /**
  * The glow round the plate: draw it behind the plate, on an element with the
  * plate's bounds and nothing above clipping it; it spreads [GLOW_PAD_DP]
- * beyond them. [alpha] fades it with the plate.
+ * beyond them. [alpha] fades it with the plate; not through a graphics
+ * layer, whose offscreen buffer would cut it off at the plate's bounds.
  */
 internal fun Modifier.borealisGlow(borealis: LiveBorealis, corner: () -> Float, frame: () -> Long, alpha: () -> Float): Modifier =
     drawWithCache {
