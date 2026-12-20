@@ -65,6 +65,7 @@ internal object LiveCall {
         conversation = LiveConversation(app, scope, tools,
             onUser = { target.liveSaid(id, it) },
             onAnswer = { target.liveAnswered(id, it) },
+            onNotice = { target.liveNoted(id, it) },
             onEnd = { error ->
                 if (current === conversation) {
                     current = null

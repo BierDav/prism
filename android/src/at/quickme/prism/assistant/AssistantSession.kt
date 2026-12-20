@@ -149,6 +149,14 @@ class AssistantSession(
         if (conversationId == id && handoff == null && text.isNotBlank()) apply(Event.Said(text))
     }
 
+    /** A note about the call itself (which model Live runs on), as a finished step in the chat. */
+    internal fun liveNoted(id: String, text: String) {
+        if (conversationId != id || handoff != null || text.isBlank()) return
+        val callId = "live-note-" + System.currentTimeMillis()
+        apply(Event.ToolStarted(callId, "live", text))
+        apply(Event.ToolFinished(callId, "live", ""))
+    }
+
     internal fun liveAnswered(id: String, text: String) {
         if (conversationId != id || handoff != null || text.isBlank()) return
         val said = liveHistory().lastOrNull()?.takeIf { it.first == "user" }?.second

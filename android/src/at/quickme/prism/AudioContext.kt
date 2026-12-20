@@ -67,6 +67,18 @@ object AudioContext {
     @Volatile private var liveRecordings = emptyMap<Int, Long>()
     @Volatile internal var liveCommunication = false
 
+    /**
+     * Until when GPT-Live's WebRTC records (Long.MAX_VALUE while it does): one
+     * voice recording whose session this app doesn't learn, counted as Live's.
+     */
+    @Volatile private var webRtcRecordingUntil = 0L
+
+    /** GPT-Live's WebRTC microphone starts or stops. */
+    internal fun liveWebRtcRecording(c: Context, active: Boolean) {
+        webRtcRecordingUntil = if (active) Long.MAX_VALUE else SystemClock.uptimeMillis() + STREAM_RELEASE_MS
+        if (!active) main.postDelayed({ refresh(c) }, STREAM_RELEASE_MS)
+    }
+
     /** Live serializes updates to its recorder across conversations. */
     internal fun liveRecording(c: Context, session: Int, active: Boolean) {
         val now = SystemClock.uptimeMillis()
@@ -167,8 +179,9 @@ object AudioContext {
         val recordings = audio.activeRecordingConfigurations.filter {
             it.clientAudioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION
         }
-        val foreignRecording = recordings.any { it.clientAudioSessionId > 0 && it.clientAudioSessionId !in ownRecordings } ||
-            recordings.size > ownRecordings.size
+        val webRtc = if (webRtcRecordingUntil > now) 1 else 0
+        val foreignRecording = recordings.count { it.clientAudioSessionId > 0 && it.clientAudioSessionId !in ownRecordings } > webRtc ||
+            recordings.size > ownRecordings.size + webRtc
         val notice = synchronized(notices) { notices.values.lastOrNull { it.incoming } ?: notices.values.lastOrNull() }
         return AudioInputs(
             callState = callState(a),
