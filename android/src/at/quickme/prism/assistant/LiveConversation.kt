@@ -55,6 +55,11 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 
+/** Runs a task GPT-Live hands on (AssistantSession.liveDelegate): what Live says back. */
+internal fun interface LiveDelegate {
+    suspend fun run(task: String, camera: AssistAttachment?, progress: (String) -> Unit): String
+}
+
 /** One foreground voice call. Socket events and call state are consumed on Main. */
 internal class LiveConversation(
     private val context: Context,
@@ -65,6 +70,8 @@ internal class LiveConversation(
     private val onEnd: (String?) -> Unit,
     /** A note for the chat about the call itself (GPT-Live out of usage, say). */
     private val onNotice: (String) -> Unit = {},
+    /** Who does GPT-Live's tasks: the assistant model, with all of Prism's tools. */
+    private val delegate: LiveDelegate = LiveDelegate { _, _, _ -> "Prism's assistant isn't available." },
 ) {
     enum class Phase { Connecting, Reconnecting, Listening, Thinking, Speaking, OnHold }
 
@@ -313,7 +320,7 @@ internal class LiveConversation(
         rtc = session
         scope.launch {
             try {
-                session.connect(url, gatewayKey, LiveConversationProtocol.liveSession(instructions, tools.schemas))
+                session.connect(url, gatewayKey, LiveConversationProtocol.liveSession(LIVE_INSTRUCTIONS, history()))
                 if (rtc !== session || ended) return@launch session.close()
                 liveReady(session)
             } catch (e: CancellationException) {
@@ -363,7 +370,6 @@ internal class LiveConversation(
         liveReadyAt = SystemClock.elapsedRealtime()
         ready = true
         if (!held) startCommunicationAudio(output = false)
-        LiveConversationProtocol.liveHistory(history())?.let(session::send)
         session.micEnabled(!muted && !held && announcing == null)
         session.voiceEnabled(!held)
         if (videoOn && (held || !session.camera(true, back = !frontCamera))) videoOn = false
@@ -408,7 +414,7 @@ internal class LiveConversation(
         rtc = null
         ready = false
         liveLevels?.cancel()
-        toolCall?.cancel()
+        // A task under way goes on: its result goes to the next session (runDelegation).
         finishLiveLine()
         session.close()
         if (ended) return
@@ -434,6 +440,11 @@ internal class LiveConversation(
         if (ended || !ready) return
         val on = !videoOn
         videoOn = if (on) session.camera(true, back = !frontCamera) else { session.camera(false); false }
+        // As OpenAI's guide does: GPT-Live knows the view started or ended, without announcing it.
+        if (on == videoOn) session.send(LiveConversationProtocol.liveContext(
+            if (on) "The owner is sharing their camera with you now. Don't announce this."
+            else "The owner stopped sharing the camera; the last view may be out of date. Don't announce this.",
+        ))
     }
 
     fun flipCamera() {
@@ -472,13 +483,8 @@ internal class LiveConversation(
                 liveTurn(turn.string("role") == "user", turn.string("transcript"))
             }
             "output_transcript.added" -> if (!held && phase != Phase.Speaking) phase = Phase.Speaking
-            "delegation.created" -> if (!held) phase = Phase.Thinking
-            // The delegate's own events come as they are: its function calls are this app's to run.
-            "response.output_item.done" -> {
-                val item = event["item"] as? JsonObject ?: return
-                val call = tools.completedCalls(JsonObject(mapOf("output" to kotlinx.serialization.json.JsonArray(listOf(item))))).firstOrNull()
-                if (call != null && handledCalls.add(call.id)) runLiveTool(session, call)
-            }
+            // A task for Prism: the assistant model does it (runDelegation).
+            "delegation.created" -> LiveConversationProtocol.liveDelegation(event)?.let { (item, task) -> runDelegation(session, item, task) }
             "error" -> {
                 val error = event["error"] as? JsonObject
                 log("gpt-live error code=" + error?.string("code") + " " + error?.string("message")?.take(200), warning = true)
@@ -486,17 +492,35 @@ internal class LiveConversation(
         }
     }
 
-    /** Runs a delegate's function call after the ones before it; its result lets the delegate go on. */
-    private fun runLiveTool(session: LiveRtc, call: LiveThreadTools.Call) {
+    /**
+     * Does a task GPT-Live handed on, after the ones before it, on the
+     * assistant model (with the camera's view while it is on). Its steps
+     * reach GPT-Live as commentary, its result as what to say. A session
+     * lost meanwhile gets the result in the next one.
+     */
+    private fun runDelegation(session: LiveRtc, item: String, task: String) {
         val previous = toolCall
-        fun current() = rtc === session && !held && !ended
         toolCall = scope.launch {
             previous?.join()
-            if (rtc !== session) return@launch
+            if (ended) return@launch
             if (!held) phase = Phase.Thinking
-            val result = if (current()) tools.run(call, ::current) else "The owner interrupted this request."
-            if (rtc !== session || !session.send(LiveConversationProtocol.liveToolOutput(call.id, result))) return@launch
-            tools.delivered(call.id)?.let { inbox.delivered(it) }
+            log("gpt-live delegation started")
+            val camera = if (videoOn && rtc === session) session.snapshot()?.let { AssistAttachment(it, "image/jpeg", "camera.jpg") } else null
+            val result = try {
+                delegate.run(task, camera) { step ->
+                    if (rtc === session && !ended) LiveConversationProtocol.liveDelegationReply(item, step, commentary = true).forEach(session::send)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("gpt-live delegation failed ${e.javaClass.simpleName}", warning = true)
+                "Prism's assistant couldn't do that."
+            }
+            if (ended) return@launch
+            val now = rtc ?: return@launch
+            val reply = if (now === session) LiveConversationProtocol.liveDelegationReply(item, result, commentary = false)
+            else LiveConversationProtocol.liveLateResult(result)
+            reply.forEach(now::send)
             active()
         }
     }
@@ -1361,6 +1385,16 @@ internal class LiveConversation(
         @Volatile private var gptLiveBackAt = 0L
         /** A GPT-Live session up this long dropped by chance: its drop doesn't count toward gpt-realtime. */
         private const val STABLE_SESSION_MS = 5 * 60_000L
+        /** What GPT-Live is told: talk, and hand everything else to Prism (runDelegation). */
+        const val LIVE_INSTRUCTIONS =
+            "You are Prism, the owner's voice assistant on their Android phone. Keep spoken replies brief. " +
+                "Always speak in English, even when the owner speaks another language; messages the owner asks you to send keep their language. " +
+                "Talk and answer what you know yourself. Hand everything else to Prism by delegating: the phone, calls and messages, " +
+                "the owner's mail, calendar and other accounts, the smart home, the web and anything current, " +
+                "T3 Code threads (finding, reading, sending to, watching), updates from watched threads, and what the camera shows when it needs a closer look. " +
+                "Put everything Prism needs into the task, in the owner's words. While Prism works, say at most one short sentence. " +
+                "Then tell the owner what Prism found, confirmed or couldn't do, in your own words; never claim more than it said. " +
+                "Updates from watched threads never interrupt you; when the owner asks for them, delegate."
         /** GPT-Live's voice above this (16-bit RMS) counts as speaking. */
         private const val VOICE_FLOOR = 300f
         /** How long GPT-Live's voice is quiet before it counts as done. */

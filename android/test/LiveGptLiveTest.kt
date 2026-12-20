@@ -17,40 +17,54 @@ class LiveGptLiveTest {
     private fun parse(text: String) = Json.parseToJsonElement(text).jsonObject
 
     @Test
-    fun sessionAsksForGptLiveWithLiveToolsOnTheResponsesDelegate() {
-        val tool = buildJsonObject { put("type", "function"); put("name", "list_threads") }
-        val session = LiveConversationProtocol.liveSession("Be brief.", listOf(tool))
+    fun sessionHandsTasksToThisAppAndStartsWithTheChat() {
+        val lines = List(30) { (if (it % 2 == 0) "user" to "question $it" else "assistant" to "answer $it") }
+        val session = LiveConversationProtocol.liveSession("Be brief.", lines)
         assertNull(session["type"])
         assertEquals("gpt-live-1.2", session["model"]!!.jsonPrimitive.content)
-        val delegation = session["delegation"]!!.jsonObject
-        assertEquals("responses", delegation["type"]!!.jsonPrimitive.content)
-        val responses = delegation["responses"]!!.jsonObject
-        assertEquals(LiveConversationProtocol.LIVE_DELEGATE, responses["model"]!!.jsonPrimitive.content)
-        assertEquals("Be brief.", responses["instructions"]!!.jsonPrimitive.content)
-        assertEquals(listOf(tool), responses["tools"]!!.jsonArray.map { it as JsonObject })
+        assertEquals("Be brief.", session["instructions"]!!.jsonPrimitive.content)
+        assertEquals("client", session["delegation"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        val items = session["initial_items"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(12, items.size)
+        val last = items.last()
+        assertEquals("assistant", last["role"]!!.jsonPrimitive.content)
+        val part = last["content"]!!.jsonArray.single().jsonObject
+        assertEquals("output_text", part["type"]!!.jsonPrimitive.content)
+        assertEquals("answer 29", part["text"]!!.jsonPrimitive.content)
+        assertEquals("input_text", items.first()["content"]!!.jsonArray.single().jsonObject["type"]!!.jsonPrimitive.content)
+        assertNull(LiveConversationProtocol.liveSession("x", emptyList())["initial_items"])
     }
 
     @Test
-    fun toolResultsGoBackAsDelegationItems() {
-        val output = parse(LiveConversationProtocol.liveToolOutput("call_9", "done"))
-        assertEquals("delegation.function_call_output.create", output["type"]!!.jsonPrimitive.content)
-        val item = output["item"]!!.jsonObject
-        assertEquals("function_call_output", item["type"]!!.jsonPrimitive.content)
-        assertEquals("call_9", item["call_id"]!!.jsonPrimitive.content)
-        assertEquals("done", item["output"]!!.jsonPrimitive.content)
+    fun clientDelegationsAreRead() {
+        val event = parse("""{"type":"delegation.created","item":{"type":"delegation","target":"client","id":"dlg_1","content":[{"type":"input_text","text":"Turn on "},{"type":"input_text","text":"the lights"}]}}""")
+        assertEquals("dlg_1" to "Turn on the lights", LiveConversationProtocol.liveDelegation(event))
+        val responses = parse("""{"type":"delegation.created","item":{"type":"delegation","target":"responses","id":"dlg_2","content":[]}}""")
+        assertNull(LiveConversationProtocol.liveDelegation(responses))
     }
 
     @Test
-    fun historyIsContextKeptUnderTheAppendLimit() {
-        assertNull(LiveConversationProtocol.liveHistory(emptyList()))
-        val lines = List(100) { (if (it % 2 == 0) "user" to "question $it" else "assistant" to "answer $it") }
-        val event = parse(LiveConversationProtocol.liveHistory(lines)!!)
-        assertEquals("session.context.append", event["type"]!!.jsonPrimitive.content)
-        val part = event["content"]!!.jsonArray.single().jsonObject
-        assertEquals("input_text", part["type"]!!.jsonPrimitive.content)
-        val content = part["text"]!!.jsonPrimitive.content
-        assertTrue(content.length <= 1_800)
-        assertTrue(content.endsWith("You: answer 99"))
+    fun delegationRepliesComeInCodexSizedAppends() {
+        val text = "ä".repeat(400) // 800 bytes
+        val events = LiveConversationProtocol.liveDelegationReply("dlg_1", text, commentary = false).map(::parse)
+        assertEquals(2, events.size)
+        for (event in events) {
+            assertEquals("delegation.context.append", event["type"]!!.jsonPrimitive.content)
+            assertEquals("dlg_1", event["delegation_item_id"]!!.jsonPrimitive.content)
+            assertEquals("speakable", event["channel"]!!.jsonPrimitive.content)
+            val chunk = event["content"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content
+            assertTrue(chunk.toByteArray().size <= 500)
+        }
+        assertEquals(text, events.joinToString("") { it["content"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content })
+        val note = parse(LiveConversationProtocol.liveDelegationReply("dlg_1", "Looking at T3 threads", commentary = true).single())
+        assertEquals("commentary", note["channel"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun utf8ChunksNeverSplitACharacter() {
+        val emoji = "😀".repeat(3) // 4 bytes each
+        assertEquals(listOf("😀", "😀", "😀"), LiveConversationProtocol.utf8Chunks(emoji, 5))
+        assertEquals(listOf("abc"), LiveConversationProtocol.utf8Chunks("abc", 500))
     }
 
     @Test

@@ -4,6 +4,7 @@ import android.content.Context
 import at.quickme.prism.PrismApi
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.LiveConversationProtocol.string
+import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.shared.LiveInboxItem
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
@@ -43,7 +44,9 @@ internal class LiveThreadTools(private val context: Context) {
     private fun opt(name: String, description: String, type: String = "string", values: List<String>? = null) =
         Field(name, description, type, required = false, values = values)
 
-    val schemas = listOf(
+    private class Spec(val name: String, val description: String, val fields: List<Field>)
+
+    private val specs = listOf(
         schema("list_threads", "Find T3 threads by title or project.", f("query", "Title or project, or empty to list recent threads")),
         schema("read_thread", "Read a page of a T3 thread, newest first: its messages, or its file changes and commands (view `changes`) for a code walk. Pass `before` from the last page's earlierPosition for older items.",
             f("id", "Thread ID from list_threads"),
@@ -69,6 +72,37 @@ internal class LiveThreadTools(private val context: Context) {
             f("id", "Request ID from list_questions"),
             f("answers", "JSON object mapping each question item ID to an array of answers")),
     )
+
+    /** The tools as Realtime function schemas, for gpt-realtime. */
+    val schemas = specs.map(::json)
+
+    /**
+     * The tools for GPT-Live's delegate, the assistant model (AssistantSession.liveDelegate),
+     * without the two the assistant's own T3 tools cover (list_t3_threads, send_to_t3_thread).
+     */
+    fun assistantTools(current: () -> Boolean): List<AssistantTool> = specs.filter { it.name !in DELEGATE_COVERED }.map { spec ->
+        object : AssistantTool(
+            spec.name,
+            spec.description,
+            required = spec.fields.filter { it.required }.map(::parameter),
+            optional = spec.fields.filterNot { it.required }.map(::parameter),
+        ) {
+            override suspend fun run(args: Args): ToolOutput {
+                val callId = "delegate-" + PrismClient.requestId()
+                val result = this@LiveThreadTools.run(Call(callId, spec.name, args.json), current)
+                // The model gets this result at once, so what check_inbox handed it is read.
+                delivered(callId)?.let { inbox?.delivered(it) }
+                return ToolOutput(result)
+            }
+        }
+    }
+
+    private fun parameter(field: Field) = when {
+        field.values != null -> choiceParam(field.name, field.description, *field.values.toTypedArray())
+        field.type == "integer" -> intParam(field.name, field.description)
+        field.type == "boolean" -> boolParam(field.name, field.description)
+        else -> stringParam(field.name, field.description)
+    }
 
     fun completedCalls(response: JsonObject): List<Call> =
         (response["output"] as? JsonArray).orEmpty().mapNotNull { item ->
@@ -322,20 +356,22 @@ internal class LiveThreadTools(private val context: Context) {
 
     private fun parse(text: String): JsonObject? = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull()
 
-    private fun schema(name: String, description: String, vararg fields: Field) = buildJsonObject {
+    private fun schema(name: String, description: String, vararg fields: Field) = Spec(name, description, fields.toList())
+
+    private fun json(spec: Spec) = buildJsonObject {
         put("type", "function")
-        put("name", name)
-        put("description", description)
+        put("name", spec.name)
+        put("description", spec.description)
         put("parameters", buildJsonObject {
             put("type", "object")
             put("properties", buildJsonObject {
-                for (field in fields) put(field.name, buildJsonObject {
+                for (field in spec.fields) put(field.name, buildJsonObject {
                     put("type", field.type)
                     put("description", field.description)
                     field.values?.let { values -> put("enum", buildJsonArray { values.forEach { add(JsonPrimitive(it)) } }) }
                 })
             })
-            put("required", buildJsonArray { for (field in fields.filter { it.required }) add(JsonPrimitive(field.name)) })
+            put("required", buildJsonArray { for (field in spec.fields.filter { it.required }) add(JsonPrimitive(field.name)) })
             put("additionalProperties", false)
         })
     }
@@ -352,6 +388,9 @@ internal class LiveThreadTools(private val context: Context) {
         }
 
         private val SEND_MODES = setOf("queue", "steer", "restart")
+
+        /** Live's tools the delegate's own T3 tools already do. */
+        private val DELEGATE_COVERED = setOf("list_threads", "send_message")
 
         /** Live's instructions for the Realtime model. */
         const val INSTRUCTIONS =
