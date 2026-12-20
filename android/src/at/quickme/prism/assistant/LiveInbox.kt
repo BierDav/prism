@@ -92,9 +92,7 @@ internal class LiveInbox(
 
     suspend fun refresh() {
         try {
-            val page = PrismApi.call(context) { liveInbox("", 50) }
-            items = page.items.filter { handed[it.key] != it.version }
-            unread = maxOf(0, page.unread - (page.items.size - items.size))
+            loadInbox()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -102,9 +100,15 @@ internal class LiveInbox(
         }
     }
 
+    private suspend fun loadInbox() {
+        val page = PrismApi.call(context) { liveInbox("", 50) }
+        items = page.items.filter { handed[it.key] != it.version }
+        unread = maxOf(0, page.unread - (page.items.size - items.size))
+    }
+
     /** For `check_inbox`: the unread items now (the caller acks them once delivered). */
     suspend fun unreadNow(limit: Int = 10): Pair<List<LiveInboxItem>, Int> {
-        refresh()
+        loadInbox()
         return items.take(limit) to unread
     }
 

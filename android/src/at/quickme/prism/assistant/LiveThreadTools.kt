@@ -263,7 +263,13 @@ internal class LiveThreadTools(private val context: Context) {
 
     private suspend fun checkInbox(callId: String): String {
         val inbox = inbox ?: return "Live's inbox isn't running."
-        val (items, unread) = inbox.unreadNow()
+        val (items, unread) = try {
+            inbox.unreadNow()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return inboxFailure(e)
+        }
         if (items.isNotEmpty()) pendingDelivery[callId] = items
         return LiveAttention.describe(items, unread)
     }
@@ -335,14 +341,25 @@ internal class LiveThreadTools(private val context: Context) {
     }
 
     companion object {
+        internal fun inboxFailure(error: Exception): String {
+            val status = when (error) {
+                is PrismError -> error.status
+                is HttpException -> error.status
+                else -> null
+            }
+            return "Live's inbox data source is unavailable" + (status?.let { " (HTTP $it)" } ?: "") +
+                ". Report the failure without retrying."
+        }
+
         private val SEND_MODES = setOf("queue", "steer", "restart")
 
         /** Live's instructions for the Realtime model. */
         const val INSTRUCTIONS =
             "You are Prism, the owner's conversational assistant. Keep spoken responses brief. " +
-                "Before the first remote tool call for a request, say one short sentence in the owner's language about what you will do. " +
+                "Always speak and respond in English, even when the owner speaks another language. Preserve the language of messages the owner asks you to send. " +
+                "Before the first remote tool call for a request, say one short sentence about what you will do. " +
                 "Then call the tool in the same response. For a series of calls, give one notice for the whole task. " +
-                "After the tools return, tell the owner what you found, what was confirmed, or what failed. " +
+                "After the tools return, tell the owner what you found, what was confirmed, or what failed. If the tool says its data source is unavailable, report the failure without repeating the call. " +
                 "When the owner asks about T3 work, find the relevant thread, read its progress a page at a time, and discuss it; " +
                 "read_thread with view changes shows what a thread changed. If the destination is ambiguous, ask. " +
                 "When the owner wants to hear back from a thread later, use watch_thread with their condition; set announce only if they asked to be told out loud. " +
