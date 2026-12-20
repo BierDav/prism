@@ -63,6 +63,8 @@ internal class LiveRtc(
     private val scope: CoroutineScope,
     private val onEvent: (JsonObject) -> Unit,
     private val onLost: (String) -> Unit,
+    /** The camera failed or another app took it. */
+    private val onCameraLost: (String) -> Unit = {},
 ) {
     /** The gateway or ChatGPT turned the session down: [code] and what it said. */
     class Refused(val code: Int, val body: String) : Exception("GPT-Live refused the session ($code)") {
@@ -74,11 +76,7 @@ internal class LiveRtc(
 
     init {
         init(context)
-        // Its microphone is Live's: not another app's call (AudioContext),
-        // and the wake word's recorder pauses meanwhile.
-        at.quickme.prism.AudioContext.liveWebRtcRecording(context, active = true)
     }
-    private val wakeHold = at.quickme.prism.wake.WakeWord.audio.hold()
 
     /** The microphone's level, in 16-bit sample units (0..32768), as it is sent. */
     @Volatile var micLevel = 0f
@@ -101,9 +99,17 @@ internal class LiveRtc(
         .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, true))
         .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
         .createPeerConnectionFactory()
+
+    // Its microphone is Live's: not another app's call (AudioContext), and
+    // the wake word's recorder pauses meanwhile. Taken once WebRTC is up.
+    init {
+        at.quickme.prism.AudioContext.liveWebRtcRecording(context, active = true)
+    }
+    private val wakeHold = at.quickme.prism.wake.WakeWord.audio.hold()
     private var peer: PeerConnection? = null
     private var channel: DataChannel? = null
     private var mic: AudioTrack? = null
+    private var micSource: org.webrtc.AudioSource? = null
     private var voice: AudioTrack? = null
     private var video: RtpTransceiver? = null
     private var stats: Job? = null
@@ -136,8 +142,10 @@ internal class LiveRtc(
         }
         val pc = factory.createPeerConnection(config, observer) ?: error("WebRTC could not create a peer connection")
         peer = pc
-        val audioSource = factory.createAudioSource(MediaConstraints())
+        val audioSource = factory.createAudioSource(MediaConstraints()).also { micSource = it }
+        // Silent until liveReady says otherwise (muted or held: still silent).
         mic = factory.createAudioTrack("mic", audioSource).also {
+            it.setEnabled(false)
             pc.addTransceiver(it, RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_RECV, listOf("live")))
         }
         // H.264 constrained baseline, packetization-mode 1, or no video at all.
@@ -219,7 +227,7 @@ internal class LiveRtc(
         val enumerator = Camera2Enumerator(context)
         val name = enumerator.deviceNames.firstOrNull { enumerator.isBackFacing(it) == back }
             ?: enumerator.deviceNames.firstOrNull() ?: return false
-        val cam = enumerator.createCapturer(name, null) ?: return false
+        val cam = enumerator.createCapturer(name, cameraEvents) ?: return false
         val helper = SurfaceTextureHelper.create("live-camera", egl.eglBaseContext)
         val src = factory.createVideoSource(false)
         return try {
@@ -227,7 +235,11 @@ internal class LiveRtc(
             cam.startCapture(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS)
             val track = factory.createVideoTrack("camera", src)
             previews.forEach(track::addSink)
-            sender.setTrack(track, false)
+            if (!sender.setTrack(track, false)) {
+                previews.forEach(track::removeSink)
+                track.dispose()
+                error("the video sender took no track")
+            }
             capturer = cam
             textures = helper
             source = src
@@ -239,6 +251,18 @@ internal class LiveRtc(
             helper.dispose()
             src.dispose()
             false
+        }
+    }
+
+    private val cameraEvents = object : CameraVideoCapturer.CameraEventsHandler {
+        override fun onCameraError(error: String?) = lost("error: $error")
+        override fun onCameraDisconnected() = lost("disconnected")
+        override fun onCameraFreezed(error: String?) {}
+        override fun onCameraOpening(cameraName: String?) {}
+        override fun onFirstFrameAvailable() {}
+        override fun onCameraClosed() {}
+        private fun lost(reason: String) {
+            scope.launch { if (!closed && capturer != null) onCameraLost(reason) }
         }
     }
 
@@ -283,6 +307,10 @@ internal class LiveRtc(
         channel = null
         peer?.dispose()
         peer = null
+        mic?.dispose()
+        mic = null
+        micSource?.dispose()
+        micSource = null
         factory.dispose()
         adm.release()
         wakeHold.close()
