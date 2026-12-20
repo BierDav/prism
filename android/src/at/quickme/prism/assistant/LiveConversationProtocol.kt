@@ -53,6 +53,73 @@ internal object LiveConversationProtocol {
         })
     }
 
+    /**
+     * GPT-Live's session (POST /v1/live/sessions, with [LIVE_ALPHA]): the
+     * voice model, and its Responses delegate with Live's tools, which this
+     * app runs. No `type`: the gateway's quicksilver call takes none.
+     */
+    fun liveSession(instructions: String, tools: List<JsonObject>) = buildJsonObject {
+        put("model", LIVE_MODEL)
+        put("delegation", buildJsonObject {
+            put("type", "responses")
+            put("responses", buildJsonObject {
+                put("model", LIVE_DELEGATE)
+                put("instructions", instructions)
+                put("tools", buildJsonArray { tools.forEach { add(it) } })
+                put("tool_choice", "auto")
+                put("parallel_tool_calls", false)
+            })
+        })
+    }
+
+    /** Earlier lines of the chat for a new GPT-Live session, as its context. */
+    fun liveHistory(lines: List<Pair<String, String>>): String? {
+        if (lines.isEmpty()) return null
+        val text = lines.joinToString("\n") { (role, line) -> (if (role == "user") "Owner: " else "You: ") + line.replace('\n', ' ') }
+        return liveContext("Earlier in this conversation:\n" + text.takeLast(MAX_LIVE_APPEND_CHARS))
+    }
+
+    /** Background for GPT-Live: known from now on, not said aloud. */
+    fun liveContext(text: String) = event("session.context.append") {
+        put("content", buildJsonArray {
+            add(buildJsonObject {
+                put("type", "input_text")
+                put("text", text.take(MAX_LIVE_APPEND_CHARS))
+            })
+        })
+    }
+
+    /** A delegate's function call result; GPT-Live's delegate goes on by itself. */
+    fun liveToolOutput(callId: String, output: String) = event("delegation.function_call_output.create") {
+        put("item", buildJsonObject {
+            put("type", "function_call_output")
+            put("call_id", callId)
+            put("output", output)
+        })
+    }
+
+    /**
+     * What was typed, for GPT-Live: one text item (it takes one text part an
+     * item and no images), then a response.
+     */
+    fun liveUserMessage(parts: List<Part>) = userMessage(
+        listOf(Part.Text(parts.joinToString("\n") { part ->
+            when (part) {
+                is Part.Text -> part.text
+                is Part.Image -> "(The owner attached a photo, which GPT-Live can't see.)"
+            }
+        })),
+        "response.item.create",
+    )
+
+    /** About 500 tokens, GPT-Live's limit for one append. */
+    private const val MAX_LIVE_APPEND_CHARS = 1_800
+    const val LIVE_MODEL = "gpt-live-1.2"
+    /** The header ChatGPT's GPT-Live calls need (its second quicksilver protocol). */
+    const val LIVE_ALPHA = "quicksilver=v2"
+    /** The Responses model GPT-Live hands tasks (and camera frames) to. */
+    const val LIVE_DELEGATE = "gpt-6.3-astra"
+
     fun text(role: String, text: String) = event("conversation.item.create") {
         put("item", buildJsonObject {
             put("type", "message")
@@ -73,7 +140,7 @@ internal object LiveConversationProtocol {
     }
 
     /** The user's message: [parts] in order (the Realtime API takes images as `input_image`). */
-    fun userMessage(parts: List<Part>) = event("conversation.item.create") {
+    fun userMessage(parts: List<Part>, type: String = "conversation.item.create") = event(type) {
         put("item", buildJsonObject {
             put("type", "message")
             put("role", "user")

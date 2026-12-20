@@ -596,6 +596,15 @@ private fun Assist(
     // overlay closed (LiveCall.kt), and ends in its field, from its
     // notification, or as the conversation is handed to T3.
     val live = LiveCall.current?.takeIf { LiveCall.conversationId == session.conversationId }
+    // GPT-Live's camera, edge to edge behind the composer: it fades in over
+    // what is there (the app below, the panel and chips, the full chat), and
+    // out again; the composer stays on top.
+    val liveVideo = live?.rtc?.takeIf { live.videoOn }
+    var shownVideo by remember { mutableStateOf<at.quickme.prism.assistant.LiveRtc?>(null) }
+    if (liveVideo != null) shownVideo = liveVideo
+    val cameraShown by animateFloatAsState(if (liveVideo != null) 1f else 0f, LiveFade, label = "camera")
+    if (cameraShown == 0f && liveVideo == null) shownVideo = null
+    val cameraFade = Modifier.graphicsLayer { alpha = 1f - cameraShown }
     LaunchedEffect(live, handoff) {
         if (handoff != null) live?.end()
     }
@@ -726,6 +735,20 @@ private fun Assist(
     /** A button on a card or a surface: like sending, only once the phone is unlocked. */
     val act: suspend (String, at.quickme.prism.assistant.core.UiAction) -> String? = { id, action ->
         if (!unlock()) "Unlock the phone first." else session.act(id, action)
+    }
+    var videoAsked by remember { mutableStateOf<LiveConversation?>(null) }
+    val liveCameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val asked = videoAsked
+        videoAsked = null
+        if (!granted) sendError = "Prism may not use the camera."
+        else if (asked != null && asked === LiveCall.current && !asked.videoOn) asked.toggleVideo()
+    }
+    val toggleLiveVideo: (LiveConversation) -> Unit = { l ->
+        if (l.videoOn || runCatching { Grants.require(context, Manifest.permission.CAMERA) }.isSuccess) l.toggleVideo()
+        else {
+            videoAsked = l
+            liveCameraPermission.launch(Manifest.permission.CAMERA)
+        }
     }
     val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
@@ -1686,9 +1709,16 @@ private fun Assist(
         val transition: FiniteAnimationSpec<androidx.compose.ui.geometry.Rect> =
             if (reducedMotion) snap() else tween(FULL_MS, easing = EmphasizedEasing)
         val chatShape = androidx.compose.foundation.shape.RoundedCornerShape(CardRadius)
-        CompositionLocalProvider(LocalOverlayAge provides { clock.value }) { Box(
+        CompositionLocalProvider(LocalOverlayAge provides { clock.value }, LocalLiveVideo provides toggleLiveVideo) { Box(
             Modifier.fillMaxSize(),
-        ) { SharedTransitionLayout(Modifier.fillMaxSize()) {
+        ) {
+            shownVideo?.let { video ->
+                at.quickme.prism.assistant.LiveCameraPreview(
+                    video, mirror = live?.frontCamera == true,
+                    Modifier.fillMaxSize().graphicsLayer { alpha = cameraShown },
+                )
+            }
+            SharedTransitionLayout(Modifier.fillMaxSize()) {
             // The card and the full-screen chat are one element (shared
             // bounds): up, the card grows to fill the screen, its contents
             // giving way to the chat's; down, the whole chat shrinks into the
@@ -1779,7 +1809,8 @@ private fun Assist(
                     expand = if (ghost) null else ({ showFull(true) }),
                     selectors = {
                         Column(
-                            (if (ghost) Modifier else if (leaving) others else others.placedAtRest(this@SharedTransitionLayout)).fillMaxWidth().atMargin(margin - targetMargin),
+                            (if (ghost) Modifier else if (leaving) others else others.placedAtRest(this@SharedTransitionLayout)).fillMaxWidth().atMargin(margin - targetMargin)
+                                .then(if (ghost) Modifier else cameraFade),
                         ) { selectors() }
                     },
                     flat = false,
@@ -1838,8 +1869,8 @@ private fun Assist(
                                 flat = true, showError = true, plateModifier = fieldPlate, parts = parts)
                         },
                         modifier = container,
-                        backgroundModifier = background,
-                        contentModifier = content,
+                        backgroundModifier = background.then(cameraFade),
+                        contentModifier = content.then(cameraFade),
                         handleModifier = parts.handle,
                         host = session.surfaces,
                         onPeek = { peeking = it },
@@ -1966,6 +1997,9 @@ private const val HintAlpha = 0.8f
 
 /** What is in the field as Live comes and goes: Gemini's plate fade (250 ms ease-in-out). */
 private val LiveFade = tween<Float>(250, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f))
+
+/** Turns GPT-Live's camera on or off, asking for the camera first if need be. */
+internal val LocalLiveVideo = androidx.compose.runtime.staticCompositionLocalOf<(LiveConversation) -> Unit> { { it.toggleVideo() } }
 
 /** The card's and the panel's margin while an answer shows: Gemini's response page (floaty_popup_horizontal_margin). */
 private val AnswerMargin = 16.dp
@@ -2688,6 +2722,24 @@ private fun Composer(
                         ) { measurables, _ ->
                             val button = measurables[0].measure(Constraints())
                             layout((button.width * micShown.coerceAtMost(1f)).roundToInt(), button.height) { button.placeRelative(0, 0) }
+                        }
+                    }
+                    // GPT-Live's camera (and, while it is on, which one): it
+                    // shows edge to edge behind the composer.
+                    val toggleVideo = LocalLiveVideo.current
+                    if (live != null && live.rtc?.canSendVideo == true && !something) {
+                        if (live.videoOn) IconButton(onClick = { live.flipCamera() }, modifier = Modifier.size(48.dp)) {
+                            Icon(GeminiIcons.FlipCamera, "Switch camera", Modifier.size(26.dp))
+                        }
+                        IconButton(
+                            onClick = { toggleVideo(live) },
+                            colors = IconButtonDefaults.iconButtonColors(
+                                containerColor = if (live.videoOn) colors.onSurface.copy(alpha = 0.12f) else Color.Transparent,
+                                contentColor = colors.onSurface,
+                            ),
+                            modifier = Modifier.size(48.dp).semantics { selected = live.videoOn },
+                        ) {
+                            Icon(at.quickme.prism.assistant.LiveVideoIcon, if (live.videoOn) "Turn camera off" else "Turn camera on", Modifier.size(26.dp))
                         }
                     }
                     // Live's slot: its button, and while it runs × (end it),
