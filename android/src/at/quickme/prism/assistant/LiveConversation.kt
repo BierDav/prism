@@ -408,7 +408,7 @@ internal class LiveConversation(
         finishLiveLine()
         session.close()
         if (ended) return
-        if (!started || liveRetry >= 2) {
+        if (!started || liveRetry >= 1) {
             useRealtime(
                 if (started) "GPT-Live dropped: Live goes on with gpt-realtime, without video."
                 else "GPT-Live couldn't connect: Live uses gpt-realtime, without video.",
