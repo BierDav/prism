@@ -301,6 +301,8 @@ internal class LiveConversation(
         connectionAttempt++
         if (!held) phase = if (started) Phase.Reconnecting else Phase.Connecting
         log("gpt-live connecting retry=$liveRetry")
+        // The call's mode first: GPT-Live's voice (a voice call's stream) is then Live's, not another app's call.
+        if (!held) startCommunicationAudio(output = false)
         val session = LiveRtc(context, scope, onEvent = { receiveLive(it) }, onLost = { liveLost(it) })
         rtc = session
         scope.launch {
@@ -332,6 +334,8 @@ internal class LiveConversation(
                 }
                 videoOn = false
                 onNotice(note)
+                // gpt-realtime brings its own speaker: the route starts again with it.
+                releaseCommunicationAudio()
                 connect()
             }
         }
