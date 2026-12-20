@@ -63,6 +63,8 @@ internal class LiveConversation(
     private val onUser: (String) -> Unit,
     private val onAnswer: (String) -> Unit,
     private val onEnd: (String?) -> Unit,
+    /** A note for the chat about the call itself (GPT-Live out of usage, say). */
+    private val onNotice: (String) -> Unit = {},
 ) {
     enum class Phase { Connecting, Reconnecting, Listening, Thinking, Speaking, OnHold }
 
@@ -84,6 +86,24 @@ internal class LiveConversation(
     val startedAt = System.currentTimeMillis()
 
     private var socket: WebSocket? = null
+    /** GPT-Live's WebRTC session while Live runs on it; null on gpt-realtime's socket. */
+    var rtc by mutableStateOf<LiveRtc?>(null)
+        private set
+    /** Whether the camera is on (GPT-Live only), and whether it shows the front one. */
+    var videoOn by mutableStateOf(false)
+        private set
+    var frontCamera by mutableStateOf(false)
+        private set
+    private var liveRetry = 0
+    private var liveLevels: Job? = null
+    /** GPT-Live's transcript as it comes: who is speaking and what so far. */
+    private var liveSpeaker: Boolean? = null
+    private val liveLine = StringBuilder()
+    private var liveIdle: Job? = null
+    /** Function calls each delegation asked for, run when its response completes. */
+    private val liveCalls = HashMap<String, MutableList<LiveThreadTools.Call>>()
+    private var gatewayUrl: okhttp3.HttpUrl? = null
+    private var gatewayKey = ""
     @Volatile private var captureSocket: WebSocket? = null
     private var deadline: Job? = null
     private var renewal: Job? = null
@@ -178,9 +198,9 @@ internal class LiveConversation(
         ended = ended,
         held = held,
         listening = phase == Phase.Listening,
-        ownerPending = speechActive || needsResponse || transcript.any { it.user && it.text == null },
+        ownerPending = speechActive || needsResponse || transcript.any { it.user && it.text == null } || liveSpeaker == true,
         responding = responseRequested || responseActive,
-        playing = playing?.isActive == true || playback != null,
+        playing = playing?.isActive == true || playback != null || (rtc != null && phase == Phase.Speaking),
         toolRunning = toolCall?.isActive == true,
         announcing = announcing != null,
         lastActivityMs = lastActivityMs,
@@ -201,6 +221,7 @@ internal class LiveConversation(
         val id = "live-inbox-${SystemClock.elapsedRealtime()}"
         announcing = done
         announcingId = id
+        rtc?.micEnabled(false)
         if (chime) earcons.liveUnmute()
         if (voice.speak(text, TextToSpeech.QUEUE_FLUSH, android.os.Bundle(), id) != TextToSpeech.SUCCESS) {
             finishAnnouncement(false)
@@ -213,6 +234,7 @@ internal class LiveConversation(
         val done = announcing ?: return
         announcing = null
         announcingId = null
+        rtc?.micEnabled(!muted && !held)
         announcementGate.outputEnded(SystemClock.elapsedRealtime())
         active()
         done(played)
@@ -259,7 +281,218 @@ internal class LiveConversation(
             .url(url.newBuilder().addPathSegments("v1/realtime").addQueryParameter("model", LiveConversationProtocol.MODEL).build())
             .header("Authorization", "Bearer $key")
             .build()
-        connect()
+        gatewayUrl = url
+        gatewayKey = key
+        val limited = gptLiveBackAt - System.currentTimeMillis()
+        if (limited > 0) {
+            onNotice("GPT-Live is out of voice usage for another ${minutes(limited)}: Live uses gpt-realtime, without video.")
+            connect()
+        } else connectLive()
+    }
+
+    private fun minutes(ms: Long): String {
+        val m = ((ms + 59_999) / 60_000).coerceAtLeast(1)
+        return if (m < 90) "$m min" else "${(m + 30) / 60} h"
+    }
+
+    /** Starts GPT-Live; if it can't start, Live goes on with gpt-realtime and says so in the chat. */
+    private fun connectLive() {
+        val url = gatewayUrl ?: return
+        connectionAttempt++
+        if (!held) phase = if (started) Phase.Reconnecting else Phase.Connecting
+        log("gpt-live connecting retry=$liveRetry")
+        val session = LiveRtc(context, scope, onEvent = { receiveLive(it) }, onLost = { liveLost(it) })
+        rtc = session
+        scope.launch {
+            try {
+                session.connect(url, gatewayKey, LiveConversationProtocol.liveSession(instructions, tools.schemas))
+                if (rtc !== session || ended) return@launch session.close()
+                liveReady(session)
+            } catch (e: CancellationException) {
+                session.close()
+                throw e
+            } catch (e: Exception) {
+                session.close()
+                if (rtc !== session || ended) return@launch
+                rtc = null
+                log("gpt-live unavailable " + ((e as? LiveRtc.Refused)?.let { "code=${it.code} ${it.body.take(300)}" } ?: e.toString()), warning = true)
+                val refused = e as? LiveRtc.Refused
+                if (refused?.code == 401 || refused?.code == 403) {
+                    end("The assistant gateway didn't authorize Live.")
+                    return@launch
+                }
+                val note = when {
+                    refused?.usageLimited == true -> {
+                        val wait = refused.resetsInMs ?: 30 * 60_000L
+                        gptLiveBackAt = System.currentTimeMillis() + wait
+                        "GPT-Live is out of voice usage for another ${minutes(wait)}: Live uses gpt-realtime, without video."
+                    }
+                    refused != null -> "GPT-Live didn't start (${refused.code}): Live uses gpt-realtime, without video."
+                    else -> "GPT-Live couldn't connect: Live uses gpt-realtime, without video."
+                }
+                videoOn = false
+                onNotice(note)
+                connect()
+            }
+        }
+    }
+
+    private fun liveReady(session: LiveRtc) {
+        liveRetry = 0
+        ready = true
+        startCommunicationAudio(output = false)
+        LiveConversationProtocol.liveHistory(history())?.let(session::send)
+        session.micEnabled(!muted && !held && announcing == null)
+        session.voiceEnabled(!held)
+        if (videoOn && !session.camera(true, back = !frontCamera)) videoOn = false
+        log("gpt-live ready video=${session.canSendVideo}")
+        if (!started) {
+            started = true
+            earcons.liveStart()
+            startVoice()
+            inbox.start()
+            waiting = scope.launch { snapshotFlow { phase }.collectLatest { if (it == Phase.Thinking) waitSounds() } }
+        }
+        phase = if (held) Phase.OnHold else Phase.Listening
+        liveLevels?.cancel()
+        liveLevels = scope.launch {
+            var quietSince = 0L
+            while (rtc === session) {
+                val mic = if (muted || held) 0f else session.micLevel
+                val voice = session.voiceLevel
+                level = (mic / 32768f * 5f).coerceIn(0f, 1f)
+                audioLevel = if (phase == Phase.Speaking) voice else mic
+                val now = SystemClock.elapsedRealtime()
+                if (voice > VOICE_FLOOR) {
+                    quietSince = 0L
+                    if (phase == Phase.Listening || phase == Phase.Thinking) phase = Phase.Speaking
+                    active()
+                } else if (phase == Phase.Speaking) {
+                    if (quietSince == 0L) quietSince = now
+                    else if (now - quietSince > SPEAKING_TAIL_MS) phase = if (toolCall?.isActive == true) Phase.Thinking else Phase.Listening
+                }
+                delay(50)
+            }
+        }
+    }
+
+    /** GPT-Live's session dropped: a new one (its context comes from the chat), or gpt-realtime after two tries. */
+    private fun liveLost(reason: String) {
+        val session = rtc ?: return
+        log("gpt-live disconnected reason=$reason", warning = true)
+        rtc = null
+        ready = false
+        liveLevels?.cancel()
+        toolCall?.cancel()
+        liveCalls.clear()
+        finishLiveLine()
+        session.close()
+        if (ended) return
+        if (!started || liveRetry >= 2) {
+            videoOn = false
+            if (started) onNotice("GPT-Live dropped: Live goes on with gpt-realtime, without video.")
+            else onNotice("GPT-Live couldn't connect: Live uses gpt-realtime, without video.")
+            // gpt-realtime brings its own speaker: the route starts again with it.
+            releaseCommunicationAudio()
+            connect()
+            return
+        }
+        if (!held) phase = Phase.Reconnecting
+        reconnecting?.cancel()
+        reconnecting = scope.launch {
+            delay(1_000L shl liveRetry)
+            liveRetry++
+            connectLive()
+        }
+    }
+
+    /** Turns the camera on or off; GPT-Live sees it, and the overlay shows it behind the composer. */
+    fun toggleVideo() {
+        val session = rtc ?: return
+        if (ended || !ready) return
+        val on = !videoOn
+        videoOn = if (on) session.camera(true, back = !frontCamera) else { session.camera(false); false }
+    }
+
+    fun flipCamera() {
+        val session = rtc ?: return
+        frontCamera = !frontCamera
+        if (videoOn) session.flipCamera()
+    }
+
+    /** What the owner and Live said, as GPT-Live transcribes it, a line at a time. */
+    private fun liveTranscript(user: Boolean, delta: String) {
+        if (delta.isEmpty()) return
+        if (liveSpeaker != user) finishLiveLine()
+        liveSpeaker = user
+        liveLine.append(delta)
+        if (user && phase == Phase.Speaking) phase = Phase.Listening
+        liveIdle?.cancel()
+        liveIdle = scope.launch {
+            delay(LINE_IDLE_MS)
+            finishLiveLine()
+        }
+    }
+
+    private fun finishLiveLine() {
+        liveIdle?.cancel()
+        val speaker = liveSpeaker ?: return
+        val text = liveLine.toString().trim()
+        liveSpeaker = null
+        liveLine.setLength(0)
+        if (text.isEmpty()) return
+        transcript.addLast(Line(user = speaker, item = null, text = text))
+        flushTranscript()
+    }
+
+    private fun receiveLive(event: JsonObject) {
+        val session = rtc ?: return
+        val type = event.string("type")
+        if (type.startsWith("session.") || type.startsWith("response.")) active()
+        when (type) {
+            "session.input_transcript.delta" -> if (!held) liveTranscript(true, event.liveText())
+            "session.output_transcript.delta" -> if (!held) liveTranscript(false, event.liveText())
+            "session.delegation.created" -> {
+                finishLiveLine()
+                if (!held) phase = Phase.Thinking
+            }
+            "response.event" -> {
+                val delegation = event.string("delegation_id")
+                val inner = event["event"] as? JsonObject ?: return
+                when (inner.string("type")) {
+                    "response.output_item.done" -> {
+                        val item = inner["item"] as? JsonObject ?: return
+                        val call = tools.completedCalls(JsonObject(mapOf("output" to kotlinx.serialization.json.JsonArray(listOf(item))))).firstOrNull()
+                        if (call != null && handledCalls.add(call.id)) liveCalls.getOrPut(delegation) { mutableListOf() } += call
+                    }
+                    "response.completed", "response.done" -> liveCalls.remove(delegation)?.let { runLiveTools(session, delegation, it) }
+                }
+            }
+            "error" -> {
+                val error = event["error"] as? JsonObject
+                log("gpt-live error code=" + error?.string("code") + " " + error?.string("message")?.take(200), warning = true)
+            }
+        }
+    }
+
+    private fun JsonObject.liveText() = string("delta").ifEmpty { string("text") }.ifEmpty { string("transcript") }
+
+    /** Runs a delegation's function calls one after another, then lets its model go on. */
+    private fun runLiveTools(session: LiveRtc, delegation: String, calls: List<LiveThreadTools.Call>) {
+        val previous = toolCall
+        fun current() = rtc === session && !held && !ended
+        toolCall = scope.launch {
+            previous?.join()
+            if (!held) phase = Phase.Thinking
+            for (call in calls) {
+                if (rtc !== session) return@launch
+                val result = if (current()) tools.run(call, ::current) else "The owner interrupted this request."
+                if (rtc !== session || !session.send(LiveConversationProtocol.liveToolOutput(delegation, call.id, result))) return@launch
+                tools.delivered(call.id)?.let { inbox.delivered(it) }
+                active()
+            }
+            session.send(LiveConversationProtocol.liveContinue(delegation))
+        }
     }
 
     private fun connect() {
@@ -398,6 +631,24 @@ internal class LiveConversation(
 
     fun hold() {
         if (!started || ended) return
+        rtc?.let { session ->
+            if (held) {
+                if (!takeFocus()) return
+                held = false
+                startCommunicationAudio(output = false)
+                phase = Phase.Listening
+            } else {
+                stopAnnouncement()
+                held = true
+                finishLiveLine()
+                phase = Phase.OnHold
+                releaseCommunicationAudio()
+                AssistFocus.release()
+            }
+            session.micEnabled(!held && !muted)
+            session.voiceEnabled(!held)
+            return
+        }
         if (held) {
             if (!takeFocus()) return
             held = false
@@ -422,6 +673,7 @@ internal class LiveConversation(
         if (ended) return
         muted = !muted
         if (muted) earcons.liveMute() else earcons.liveUnmute()
+        rtc?.micEnabled(!muted && !held && announcing == null)
         if (muted) {
             speechActive = false
             level = 0f
@@ -441,7 +693,7 @@ internal class LiveConversation(
         stopAnnouncement()
         active()
         turnVersion++
-        interrupt(cancel = true)
+        if (rtc == null) interrupt(cancel = true)
         if (!ready) return false
         val parts = buildList {
             if (text.isNotBlank()) add(LiveConversationProtocol.Part.Text(text))
@@ -457,9 +709,14 @@ internal class LiveConversation(
         }
         if (!send(LiveConversationProtocol.userMessage(parts))) return false
         val names = files.map { if (it.screenshot) "screenshot" else it.name.ifBlank { "attachment" } }
+        finishLiveLine()
         transcript.addLast(Line(user = true, item = null,
             text = listOf(text.trim()).filter { it.isNotEmpty() }.plus(names.map { "[$it]" }).joinToString(" ")))
         flushTranscript()
+        if (rtc != null) {
+            phase = Phase.Thinking
+            return send(LiveConversationProtocol.event("response.create"))
+        }
         needsResponse = true
         phase = Phase.Thinking
         respondWhenReady()
@@ -635,7 +892,8 @@ internal class LiveConversation(
         job.start()
     }
 
-    private fun startCommunicationAudio() {
+    /** The call's audio mode and route; with [output], this app's own speaker too (WebRTC plays GPT-Live itself). */
+    private fun startCommunicationAudio(output: Boolean = true) {
         if (communicationMode) return
         communicationMode = true
         AudioContext.liveCommunication = true
@@ -643,7 +901,7 @@ internal class LiveConversation(
         audioManager.addOnCommunicationDeviceChangedListener(context.mainExecutor, communicationRouteChanged)
         audioManager.registerAudioDeviceCallback(routeChanges, Handler(Looper.getMainLooper()))
         updateCommunicationRoute()
-        startOutput()
+        if (output) startOutput()
     }
 
     /** Starts the call's speaker; it plays silence until a reply comes. */
@@ -1034,6 +1292,7 @@ internal class LiveConversation(
     }
 
     private fun send(message: String): Boolean {
+        rtc?.let { return it.send(message) }
         val ws = socket ?: return false
         val queued = ws.queueSize()
         if (queued < MAX_SEND_QUEUE_BYTES && ws.send(message)) return true
@@ -1062,6 +1321,11 @@ internal class LiveConversation(
         interruptionCheck?.cancel()
         playing?.cancel()
         toolCall?.cancel()
+        liveLevels?.cancel()
+        finishLiveLine()
+        rtc?.close()
+        rtc = null
+        videoOn = false
         inbox.stop()
         finishAnnouncement(false)
         runCatching { tts?.stop(); tts?.shutdown() }
@@ -1082,6 +1346,14 @@ internal class LiveConversation(
         private val micGate = LiveMicGate()
         private val announcementGate = LiveMicGate()
         private const val NO_GATEWAY = "Set up an HTTPS assistant gateway to go Live."
+        /** Until when ChatGPT's voice limit keeps GPT-Live away (ms since the epoch): gpt-realtime till then. */
+        @Volatile private var gptLiveBackAt = 0L
+        /** GPT-Live's voice above this (16-bit RMS) counts as speaking. */
+        private const val VOICE_FLOOR = 300f
+        /** How long GPT-Live's voice is quiet before it counts as done. */
+        private const val SPEAKING_TAIL_MS = 1_200L
+        /** A transcript line ends after this long without a word. */
+        private const val LINE_IDLE_MS = 2_500L
 
         /** Why Live can't start with these settings, or null. */
         fun setupProblem(context: Context): String? {

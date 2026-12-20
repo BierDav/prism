@@ -1,0 +1,389 @@
+// GPT-Live over WebRTC: the gateway (CLIProxyAPI) relays one peer
+// connection to ChatGPT's Live: the microphone as Opus, the camera as H.264
+// constrained baseline (relayed as is, never transcoded), Live's voice back,
+// and its events on the "oai-events" data channel. The session starts with
+// one POST of the offer (/v1/live/sessions); there is no renegotiation, so
+// the video sender is there from the start and the camera only sets its track.
+
+package at.quickme.prism.assistant
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.MediaRecorder
+import android.util.Log
+import java.nio.ByteBuffer
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.webrtc.AudioTrack
+import org.webrtc.Camera2Enumerator
+import org.webrtc.CameraVideoCapturer
+import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoDecoderFactory
+import org.webrtc.DefaultVideoEncoderFactory
+import org.webrtc.EglBase
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpReceiver
+import org.webrtc.RtpTransceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoSink
+import org.webrtc.VideoSource
+import org.webrtc.VideoTrack
+import org.webrtc.audio.JavaAudioDeviceModule
+
+/** One GPT-Live session. Its callbacks come on [scope] (Main). */
+internal class LiveRtc(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val onEvent: (JsonObject) -> Unit,
+    private val onLost: (String) -> Unit,
+) {
+    /** The gateway or ChatGPT turned the session down: [code] and what it said. */
+    class Refused(val code: Int, val body: String) : Exception("GPT-Live refused the session ($code)") {
+        /** ChatGPT's voice limit: Live answers with gpt-realtime until it resets. */
+        val usageLimited get() = code == 429 || "usage_limit" in body
+        /** When the limit resets, in ms from now, if it said. */
+        val resetsInMs: Long? get() = Regex("\"resets_in_seconds\"\\s*:\\s*(\\d+)").find(body)?.groupValues?.get(1)?.toLongOrNull()?.times(1000)
+    }
+
+    init {
+        init(context)
+    }
+
+    /** The microphone's level, in 16-bit sample units (0..32768), as it is sent. */
+    @Volatile var micLevel = 0f
+        private set
+
+    private val adm = JavaAudioDeviceModule.builder(context)
+        .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+        .setUseHardwareAcousticEchoCanceler(true)
+        .setUseHardwareNoiseSuppressor(true)
+        .setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build(),
+        )
+        .setSamplesReadyCallback { samples -> micLevel = rms(samples.data) }
+        .createAudioDeviceModule()
+    private val factory: PeerConnectionFactory = PeerConnectionFactory.builder()
+        .setAudioDeviceModule(adm)
+        .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, true))
+        .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
+        .createPeerConnectionFactory()
+    private var peer: PeerConnection? = null
+    private var channel: DataChannel? = null
+    private var mic: AudioTrack? = null
+    private var voice: AudioTrack? = null
+    private var video: RtpTransceiver? = null
+    private var stats: Job? = null
+    private val gathered = CompletableDeferred<Unit>()
+    private val opened = CompletableDeferred<Unit>()
+    @Volatile private var closed = false
+
+    private var capturer: CameraVideoCapturer? = null
+    private var textures: SurfaceTextureHelper? = null
+    private var source: VideoSource? = null
+    /** The camera's track while it is on; previews follow it with [addPreview]. */
+    var camera: VideoTrack? = null
+        private set
+    private val previews = mutableSetOf<VideoSink>()
+    /** Live's voice level, in 16-bit sample units, as getStats last read it. */
+    var voiceLevel = 0f
+        private set
+    /** Whether the sender can carry H.264 (the gateway relays nothing else): the camera button's. */
+    var canSendVideo = false
+        private set
+
+    /** Opens the session with [session] (Live's settings) and returns ChatGPT's session object. */
+    suspend fun connect(base: HttpUrl, key: String, session: JsonObject): JsonObject {
+        val config = PeerConnection.RTCConfiguration(listOf(
+            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
+        )).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+        }
+        val pc = factory.createPeerConnection(config, observer) ?: error("WebRTC could not create a peer connection")
+        peer = pc
+        val audioSource = factory.createAudioSource(MediaConstraints())
+        mic = factory.createAudioTrack("mic", audioSource).also {
+            pc.addTransceiver(it, RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_RECV, listOf("live")))
+        }
+        // H.264 constrained baseline, packetization-mode 1, or no video at all.
+        val h264 = factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO).codecs.filter {
+            it.name.equals("H264", ignoreCase = true) &&
+                it.parameters["packetization-mode"] == "1" &&
+                it.parameters["profile-level-id"].orEmpty().lowercase().startsWith("42e0")
+        }
+        if (h264.isNotEmpty()) {
+            video = pc.addTransceiver(
+                MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
+                RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY, listOf("live")),
+            ).also { it.setCodecPreferences(h264) }
+            canSendVideo = true
+        } else Log.w(TAG, "No H.264 constrained baseline encoder: Live without video")
+        channel = pc.createDataChannel("oai-events", DataChannel.Init().apply { ordered = true }).also {
+            it.registerObserver(channelObserver(it))
+        }
+
+        val offer = pc.sdp<SessionDescription> { pc.createOffer(it, MediaConstraints()) }
+        pc.sdp<Unit> { pc.setLocalDescription(it, offer) }
+        // The relay takes the offer whole: no trickled candidates.
+        withTimeoutOrNull(GATHER_MS) { gathered.await() }
+        val sdp = pc.localDescription?.description ?: offer.description
+        val body = buildJsonObject {
+            put("session", session)
+            put("transport", buildJsonObject {
+                put("type", "webrtc")
+                put("sdp", sdp)
+            })
+        }
+        val (code, text) = withContext(Dispatchers.IO) {
+            http.newCall(
+                Request.Builder()
+                    .url(base.newBuilder().addPathSegments("v1/live/sessions").build())
+                    .header("Authorization", "Bearer $key")
+                    .post(body.toString().toRequestBody("application/json".toMediaType()))
+                    .build(),
+            ).execute().use { it.code to it.body.string() }
+        }
+        if (code !in 200..299) throw Refused(code, text.take(2_000))
+        val reply = Json.parseToJsonElement(text) as? JsonObject ?: throw Refused(code, "no session")
+        val answer = (reply["transport"] as? JsonObject)?.let { (it["sdp"] as? kotlinx.serialization.json.JsonPrimitive)?.content }
+            ?: throw Refused(code, "no answer SDP")
+        pc.sdp<Unit> { pc.setRemoteDescription(it, SessionDescription(SessionDescription.Type.ANSWER, answer)) }
+        if (withTimeoutOrNull(OPEN_MS) { opened.await() } == null) error("Live's event channel didn't open")
+        stats = scope.launch { readLevels() }
+        return reply["session"] as? JsonObject ?: JsonObject(emptyMap())
+    }
+
+    /** Sends [message] (one client event) on the event channel; false once it is gone. */
+    fun send(message: String): Boolean {
+        val dc = channel ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        return dc.send(DataChannel.Buffer(ByteBuffer.wrap(message.encodeToByteArray()), false))
+    }
+
+    /** Whether the microphone reaches Live (off while muted, held, or Prism's own voice speaks). */
+    fun micEnabled(on: Boolean) {
+        mic?.setEnabled(on)
+        if (!on) micLevel = 0f
+    }
+
+    /** Whether Live's voice plays (off while held). */
+    fun voiceEnabled(on: Boolean) {
+        voice?.setEnabled(on)
+    }
+
+    /** Turns the camera on ([back]: the main camera) or off; false if it couldn't start. */
+    fun camera(on: Boolean, back: Boolean = true): Boolean {
+        val sender = video?.sender ?: return false
+        if (!on) {
+            sender.setTrack(null, false)
+            stopCamera()
+            return true
+        }
+        if (capturer != null) return true
+        val enumerator = Camera2Enumerator(context)
+        val name = enumerator.deviceNames.firstOrNull { enumerator.isBackFacing(it) == back }
+            ?: enumerator.deviceNames.firstOrNull() ?: return false
+        val cam = enumerator.createCapturer(name, null) ?: return false
+        val helper = SurfaceTextureHelper.create("live-camera", egl.eglBaseContext)
+        val src = factory.createVideoSource(false)
+        return try {
+            cam.initialize(helper, context, src.capturerObserver)
+            cam.startCapture(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS)
+            val track = factory.createVideoTrack("camera", src)
+            previews.forEach(track::addSink)
+            sender.setTrack(track, false)
+            capturer = cam
+            textures = helper
+            source = src
+            camera = track
+            true
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Camera didn't start", e)
+            runCatching { cam.dispose() }
+            helper.dispose()
+            src.dispose()
+            false
+        }
+    }
+
+    /** Switches between the main and the front camera. */
+    fun flipCamera() {
+        capturer?.switchCamera(null)
+    }
+
+    fun addPreview(sink: VideoSink) {
+        previews += sink
+        camera?.addSink(sink)
+    }
+
+    fun removePreview(sink: VideoSink) {
+        previews -= sink
+        camera?.removeSink(sink)
+    }
+
+    private fun stopCamera() {
+        val cam = capturer ?: return
+        capturer = null
+        previews.forEach { camera?.removeSink(it) }
+        runCatching { cam.stopCapture() }
+        cam.dispose()
+        camera?.dispose()
+        camera = null
+        source?.dispose()
+        source = null
+        textures?.dispose()
+        textures = null
+    }
+
+    fun close() {
+        if (closed) return
+        closed = true
+        stats?.cancel()
+        stopCamera()
+        channel?.unregisterObserver()
+        channel?.close()
+        peer?.close()
+        channel?.dispose()
+        channel = null
+        peer?.dispose()
+        peer = null
+        factory.dispose()
+        adm.release()
+    }
+
+    /** Live's voice level from the inbound audio's stats, a few times a second. */
+    private suspend fun readLevels() {
+        while (scope.isActive && !closed) {
+            val pc = peer ?: return
+            val level = suspendCancellableCoroutine { cont ->
+                pc.getStats { report ->
+                    val inbound = report.statsMap.values.firstOrNull { it.type == "inbound-rtp" && it.members["kind"] == "audio" }
+                    cont.resume((inbound?.members?.get("audioLevel") as? Number)?.toFloat() ?: 0f)
+                }
+            }
+            voiceLevel = level * 32768f
+            delay(LEVEL_MS)
+        }
+    }
+
+    private val observer = object : PeerConnection.Observer {
+        override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
+        override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {}
+        override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+        override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
+            if (state == PeerConnection.IceGatheringState.COMPLETE) gathered.complete(Unit)
+        }
+        override fun onIceCandidate(candidate: IceCandidate?) {}
+        override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+        override fun onAddStream(stream: MediaStream?) {}
+        override fun onRemoveStream(stream: MediaStream?) {}
+        override fun onDataChannel(channel: DataChannel?) {}
+        override fun onRenegotiationNeeded() {}
+        override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
+            (receiver?.track() as? AudioTrack)?.let { voice = it }
+        }
+        override fun onConnectionChange(state: PeerConnection.PeerConnectionState?) {
+            when (state) {
+                PeerConnection.PeerConnectionState.FAILED,
+                PeerConnection.PeerConnectionState.CLOSED -> if (!closed) scope.launch { if (!closed) onLost("peer connection " + state.name.lowercase()) }
+                else -> {}
+            }
+        }
+    }
+
+    private fun channelObserver(dc: DataChannel) = object : DataChannel.Observer {
+        override fun onBufferedAmountChange(previousAmount: Long) {}
+        override fun onStateChange() {
+            when (dc.state()) {
+                DataChannel.State.OPEN -> opened.complete(Unit)
+                DataChannel.State.CLOSED -> if (!closed) scope.launch { if (!closed) onLost("event channel closed") }
+                else -> {}
+            }
+        }
+        override fun onMessage(buffer: DataChannel.Buffer) {
+            val bytes = ByteArray(buffer.data.remaining()).also(buffer.data::get)
+            val event = runCatching { Json.parseToJsonElement(bytes.decodeToString()) as? JsonObject }.getOrNull() ?: return
+            scope.launch { if (!closed) onEvent(event) }
+        }
+    }
+
+    private suspend fun <T> PeerConnection.sdp(start: (SdpObserver) -> Unit): T = suspendCancellableCoroutine { cont ->
+        start(object : SdpObserver {
+            @Suppress("UNCHECKED_CAST")
+            override fun onCreateSuccess(description: SessionDescription?) = cont.resume(description as T)
+            @Suppress("UNCHECKED_CAST")
+            override fun onSetSuccess() = cont.resume(Unit as T)
+            override fun onCreateFailure(error: String?) = cont.resumeWithException(IllegalStateException("SDP: $error"))
+            override fun onSetFailure(error: String?) = cont.resumeWithException(IllegalStateException("SDP: $error"))
+        })
+    }
+
+    companion object {
+        private const val TAG = "PrismLive"
+        private const val GATHER_MS = 3_000L
+        private const val OPEN_MS = 10_000L
+        private const val LEVEL_MS = 100L
+        private const val CAMERA_WIDTH = 1280
+        private const val CAMERA_HEIGHT = 720
+        private const val CAMERA_FPS = 24
+
+        /** The one EGL context the camera, its encoder and the previews share. */
+        val egl: EglBase by lazy {
+            PeerConnectionFactory.initialize(
+                PeerConnectionFactory.InitializationOptions.builder(appContext!!).createInitializationOptions(),
+            )
+            EglBase.create()
+        }
+        private var appContext: Context? = null
+
+        /** Loads WebRTC once, before the first session. */
+        fun init(context: Context) {
+            if (appContext == null) appContext = context.applicationContext
+            egl
+        }
+
+        private val http = OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).build()
+
+        private fun rms(pcm: ByteArray): Float {
+            var energy = 0.0
+            var i = 0
+            while (i + 1 < pcm.size) {
+                val sample = ((pcm[i].toInt() and 255) or (pcm[i + 1].toInt() shl 8)).toShort().toDouble()
+                energy += sample * sample
+                i += 2
+            }
+            return kotlin.math.sqrt(energy / maxOf(1, pcm.size / 2)).toFloat()
+        }
+    }
+}
