@@ -227,7 +227,7 @@ internal class LiveRtc(
         val enumerator = Camera2Enumerator(context)
         val name = enumerator.deviceNames.firstOrNull { enumerator.isBackFacing(it) == back }
             ?: enumerator.deviceNames.firstOrNull() ?: return false
-        val cam = enumerator.createCapturer(name, cameraEvents) ?: return false
+        val cam = enumerator.createCapturer(name, cameraEvents(++cameraGeneration)) ?: return false
         val helper = SurfaceTextureHelper.create("live-camera", egl.eglBaseContext)
         val src = factory.createVideoSource(false)
         return try {
@@ -254,7 +254,10 @@ internal class LiveRtc(
         }
     }
 
-    private val cameraEvents = object : CameraVideoCapturer.CameraEventsHandler {
+    /** Which capture is current: a late callback of an earlier one changes nothing. */
+    private var cameraGeneration = 0
+
+    private fun cameraEvents(generation: Int) = object : CameraVideoCapturer.CameraEventsHandler {
         override fun onCameraError(error: String?) = lost("error: $error")
         override fun onCameraDisconnected() = lost("disconnected")
         override fun onCameraFreezed(error: String?) {}
@@ -262,7 +265,7 @@ internal class LiveRtc(
         override fun onFirstFrameAvailable() {}
         override fun onCameraClosed() {}
         private fun lost(reason: String) {
-            scope.launch { if (!closed && capturer != null) onCameraLost(reason) }
+            scope.launch { if (!closed && capturer != null && generation == cameraGeneration) onCameraLost(reason) }
         }
     }
 
