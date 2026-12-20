@@ -5,32 +5,43 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.SystemClock
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** Buffers one reply. The audio worker owns the track, including its release. */
-internal class LivePlayback(initialRoute: AudioDeviceInfo?) {
+/** Buffers one reply until [LiveOutput] has played it. */
+internal class LivePlayback {
     private data class Chunk(val start: Int, val pcm: ByteArray) {
         val end get() = start + pcm.size
     }
 
     private val lock = Any()
-    val reference = LiveRenderReference()
     private val chunks = ArrayDeque<Chunk>()
     private var received = 0
     private var peakBufferedBytes = 0
-    @Volatile private var rebuilds = 0
     private var finished = false
-    @Volatile var route = initialRoute
+    /** What [LiveOutput] has given its track; behind [received] while the reply streams in. */
+    private var written = 0
     @Volatile var playedBytes = 0
         private set
-    @Volatile var routedDeviceId: Int? = null
+
+    /**
+     * Holds the reply where it is (a possible interruption): the speaker plays
+     * silence after what it already has queued, until [resume].
+     */
+    @Volatile var paused = false
         private set
+
+    fun pause() {
+        paused = true
+    }
+
+    fun resume() {
+        paused = false
+    }
 
     fun append(pcm: ByteArray): Boolean = synchronized(lock) {
         if (pcm.size > MAX_BUFFER_BYTES - (received - playedBytes)) return false
@@ -44,30 +55,92 @@ internal class LivePlayback(initialRoute: AudioDeviceInfo?) {
 
     fun diagnostics(): String = synchronized(lock) {
         val played = playedBytes
-        "preferredRouteType=" + route?.type + " playedBytes=$played bufferedBytes=" + (received - played) +
-            " peakBufferedBytes=$peakBufferedBytes rebuilds=$rebuilds"
+        "playedBytes=$played bufferedBytes=" + (received - played) + " peakBufferedBytes=$peakBufferedBytes"
     }
 
-    suspend fun play(
-        levelOf: (ByteArray, Int, Int) -> Float,
-        onRecovery: (String) -> Unit,
-        onLevel: (Float) -> Unit,
-    ) = withContext(Dispatchers.IO) {
-        outputLock.withLock {
-            var recoveryAt: Int? = null
-            while (true) {
-                val reason = playTrack(levelOf, onLevel) ?: break
-                val previous = recoveryAt
-                onRecovery(reason)
-                check(previous == null || playedBytes - previous >= BYTES_PER_SECOND) { "Audio output stopped advancing after recovery" }
-                recoveryAt = playedBytes
-                rebuilds++
-            }
+    /** Where the next [take] starts in the reply. */
+    internal val writtenBytes get() = synchronized(lock) { written }
+
+    /** Copies up to [max] bytes not yet written into [into]; 0 when none has arrived. */
+    internal fun take(into: ByteArray, max: Int): Int = synchronized(lock) {
+        while (chunks.firstOrNull()?.let { it.end <= playedBytes && it.end <= written } == true) chunks.removeFirst()
+        val next = chunks.firstOrNull { it.end > written } ?: return 0
+        val offset = written - next.start
+        val count = minOf(max, next.pcm.size - offset)
+        next.pcm.copyInto(into, 0, offset, offset + count)
+        written += count
+        count
+    }
+
+    internal fun played(bytes: Int) {
+        if (bytes > playedBytes) playedBytes = bytes
+    }
+
+    /** The track lost what it had queued: write it again from what was heard. */
+    internal fun rewind() = synchronized(lock) { written = playedBytes }
+
+    internal val done get() = synchronized(lock) { finished && playedBytes >= received }
+
+    private companion object {
+        const val MAX_BUFFER_BYTES = LiveOutput.BYTES_PER_SECOND * 5 * 60
+    }
+}
+
+/**
+ * Live's speaker for a whole call: one AudioTrack that never runs dry. It
+ * plays the current reply and silence around it, and every sample it is given
+ * enters [reference] from the speaker's first sample on. The echo canceller
+ * then sees one constant delay for the call. Each new track starts with a
+ * different delay (165 to 185 ms on a Pixel speaker), and a canceller
+ * adapted to the old one passes the new reply's echo while it readapts.
+ */
+internal class LiveOutput(initialRoute: AudioDeviceInfo?) {
+    private class Playing(val reply: LivePlayback, val levelOf: (ByteArray, Int, Int) -> Float, val onLevel: (Float) -> Unit) {
+        val done = CompletableDeferred<Unit>()
+    }
+
+    /** Reply audio in the track: [length] bytes from [replyStart] of [reply], at [trackStart]. */
+    private class Segment(val reply: LivePlayback, val trackStart: Long, val replyStart: Int, var length: Int)
+
+    val reference = LiveRenderReference()
+    @Volatile var route = initialRoute
+    @Volatile var routedDeviceId: Int? = null
+        private set
+    @Volatile private var playing: Playing? = null
+    @Volatile private var rebuilds = 0
+    @Volatile private var silenceBytes = 0L
+
+    fun diagnostics() = "preferredRouteType=" + route?.type + " routedDevice=$routedDeviceId rebuilds=$rebuilds silenceMs=" +
+        silenceBytes * 1_000 / BYTES_PER_SECOND
+
+    /** Plays [reply] to its end. Cancelling stops it after what the track already has queued. */
+    suspend fun play(reply: LivePlayback, levelOf: (ByteArray, Int, Int) -> Float, onLevel: (Float) -> Unit) {
+        val current = Playing(reply, levelOf, onLevel)
+        val previous = playing
+        playing = current
+        previous?.done?.cancel()
+        try {
+            current.done.await()
+        } finally {
+            if (playing === current) playing = null
         }
     }
 
-    /** Returns the reason to rebuild the track, or null once the reply has played. */
-    private suspend fun playTrack(levelOf: (ByteArray, Int, Int) -> Float, onLevel: (Float) -> Unit): String? {
+    /** Runs the speaker until cancelled; throws once the track stops advancing after a rebuild. */
+    suspend fun run(onRecovery: (String) -> Unit) = withContext(Dispatchers.IO) {
+        var nextRecoveryAt = 0L
+        while (true) {
+            val reason = playTrack()
+            val now = SystemClock.elapsedRealtime()
+            onRecovery(reason)
+            check(now >= nextRecoveryAt) { "Audio output stopped advancing after recovery" }
+            nextRecoveryAt = now + RECOVERY_INTERVAL_MS
+            rebuilds++
+        }
+    }
+
+    /** Returns the reason to rebuild the track. */
+    private suspend fun playTrack(): String {
         val rate = LiveConversationProtocol.SAMPLE_RATE
         val minimum = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
         check(minimum > 0)
@@ -75,17 +148,23 @@ internal class LivePlayback(initialRoute: AudioDeviceInfo?) {
             .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
             .setBufferSizeInBytes(maxOf(minimum, BYTES_PER_SECOND / 10)).setTransferMode(AudioTrack.MODE_STREAM).build()
+        val segments = ArrayDeque<Segment>()
+        val pcm = ByteArray(WRITE_BYTES)
+        var pendingReply: Playing? = null
+        var pendingStart = 0
+        var pendingOffset = 0
+        var pendingCount = 0
         try {
             if (player.state != AudioTrack.STATE_INITIALIZED) return "track_uninitialized"
-            // A short reply must play even when it cannot fill the track's buffer.
+            playing?.reply?.rewind()
             player.setStartThresholdInFrames(1)
             var appliedRoute = route
             player.setPreferredDevice(appliedRoute)
+            reference.begin()
             player.play()
-            val base = playedBytes
-            var written = base
+            var trackWritten = 0L
+            var head = 0L
             var advancedAt = SystemClock.elapsedRealtime()
-            var blockedAt: Long? = null
             var reportedAt = advancedAt
             var level = 0f
             var routeCheckedAt = Long.MIN_VALUE
@@ -102,41 +181,71 @@ internal class LivePlayback(initialRoute: AudioDeviceInfo?) {
                     routedDeviceId = player.routedDevice?.id
                     routeCheckedAt = now
                 }
-                val head = player.playbackHeadPosition.toLong() and 0xffffffffL
-                val played = (base + head * 2).coerceAtMost(written.toLong()).toInt()
-                if (played > playedBytes) {
-                    playedBytes = played
+                val position = (player.playbackHeadPosition.toLong() and 0xffffffffL) * 2
+                if (position > head) {
+                    head = position.coerceAtMost(trackWritten)
                     advancedAt = now
+                    reference.updateHead(head)
                 }
-                val audible = playedBytes < written
-                if (audible && now - advancedAt >= STALL_MS) return "playback_head_stalled"
+                while (true) {
+                    val segment = segments.firstOrNull() ?: break
+                    segment.reply.played(segment.replyStart + (head - segment.trackStart).coerceIn(0, segment.length.toLong()).toInt())
+                    if (segment.trackStart + segment.length > head) break
+                    segments.removeFirst()
+                }
+                if (now - advancedAt >= STALL_MS) {
+                    return if (trackWritten > head) "playback_head_stalled" else "track_write_stalled"
+                }
 
-                val next = synchronized(lock) {
-                    while (chunks.firstOrNull()?.let { it.end <= playedBytes } == true) chunks.removeFirst()
-                    if (finished && playedBytes == received) return null
-                    chunks.firstOrNull { it.end > written }
+                val current = playing
+                if (pendingReply !== current) {
+                    pendingReply = null
+                    pendingCount = 0
                 }
-                if (next != null) {
-                    val offset = written - next.start
-                    val count = player.write(next.pcm, offset, minOf(next.pcm.size - offset, WRITE_BYTES), AudioTrack.WRITE_NON_BLOCKING)
-                    if (count < 0) return "track_write_error_$count"
-                    if (count > 0) {
-                        if (!audible) advancedAt = now
-                        reference.write(next.pcm, offset, count)
-                        blockedAt = null
-                        written += count
+                if (current != null && current.reply.done) current.done.complete(Unit)
+                // Reply audio taken but not yet accepted by the track is written first.
+                if (pendingCount == 0 && current != null && !current.reply.paused) {
+                    pendingReply = current
+                    pendingStart = current.reply.writtenBytes
+                    pendingOffset = 0
+                    pendingCount = current.reply.take(pcm, WRITE_BYTES)
+                }
+                val reply = pendingReply
+                if (pendingCount > 0 && reply != null) {
+                    val accepted = player.write(pcm, pendingOffset, pendingCount, AudioTrack.WRITE_NON_BLOCKING)
+                    if (accepted < 0) return "track_write_error_$accepted"
+                    if (accepted > 0) {
+                        reference.write(pcm, pendingOffset, accepted)
+                        val replyStart = pendingStart + pendingOffset
+                        val last = segments.lastOrNull()
+                        if (last != null && last.reply === reply.reply && last.trackStart + last.length == trackWritten &&
+                            last.replyStart + last.length == replyStart
+                        ) last.length += accepted
+                        else segments.addLast(Segment(reply.reply, trackWritten, replyStart, accepted))
                         if (now - reportedAt >= 33) {
                             reportedAt = now
-                            level = levelOf(next.pcm, offset, count)
-                            onLevel(level)
+                            level = reply.levelOf(pcm, pendingOffset, accepted)
+                            reply.onLevel(level)
                         }
+                        trackWritten += accepted
+                        pendingOffset += accepted
+                        pendingCount -= accepted
                         continue
                     }
-                    val blocked = blockedAt ?: now.also { blockedAt = it }
-                    if (!audible && now - blocked >= STALL_MS) return "track_write_stalled"
-                } else if (!audible && level != 0f) {
-                    level = 0f
-                    onLevel(0f)
+                } else if (trackWritten - head < FED_BYTES) {
+                    // Nothing to say right now: silence keeps the track from running dry, which
+                    // would shift the speaker against the reference.
+                    val accepted = player.write(SILENCE, 0, SILENCE.size, AudioTrack.WRITE_NON_BLOCKING)
+                    if (accepted < 0) return "track_write_error_$accepted"
+                    if (accepted > 0) {
+                        reference.write(SILENCE, 0, accepted)
+                        trackWritten += accepted
+                        if (current != null) silenceBytes += accepted
+                    }
+                    if (level != 0f) {
+                        level = 0f
+                        current?.onLevel(0f)
+                    }
                 }
                 delay(10)
             }
@@ -149,11 +258,13 @@ internal class LivePlayback(initialRoute: AudioDeviceInfo?) {
     }
 
     companion object {
-        private const val BYTES_PER_SECOND = LiveConversationProtocol.SAMPLE_RATE * 2
-        private const val MAX_BUFFER_BYTES = BYTES_PER_SECOND * 5 * 60
+        const val BYTES_PER_SECOND = LiveConversationProtocol.SAMPLE_RATE * 2
         private const val WRITE_BYTES = BYTES_PER_SECOND / 50
+        /** Queued audio kept ahead of the speaker while there is nothing to say. */
+        private const val FED_BYTES = BYTES_PER_SECOND * 8 / 100
+        private val SILENCE = ByteArray(WRITE_BYTES)
         private const val STALL_MS = 2_000L
-        private val outputLock = Mutex()
+        private const val RECOVERY_INTERVAL_MS = 1_000L
         private val VOICE_PLAYBACK = AudioAttributes.Builder()
             // Communication routing, without counting Live as foreign voice playback.
             .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)
