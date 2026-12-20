@@ -95,6 +95,8 @@ internal class LiveConversation(
     var frontCamera by mutableStateOf(false)
         private set
     private var liveRetry = 0
+    /** GPT-Live sessions that dropped before [STABLE_SESSION_MS]: the second brings gpt-realtime. */
+    private var liveDrops = 0
     /** When the GPT-Live session in use became ready: one that held a while counts no drop against the next. */
     private var liveReadyAt = 0L
     private var liveLevels: Job? = null
@@ -400,7 +402,9 @@ internal class LiveConversation(
     private fun liveLost(reason: String) {
         val session = rtc ?: return
         log("gpt-live disconnected reason=$reason", warning = true)
-        if (ready && SystemClock.elapsedRealtime() - liveReadyAt > STABLE_SESSION_MS) liveRetry = 0
+        // A session that held a while dropped by chance; short ones count toward gpt-realtime.
+        if (ready && SystemClock.elapsedRealtime() - liveReadyAt >= STABLE_SESSION_MS) liveRetry = 0
+        else liveDrops++
         rtc = null
         ready = false
         liveLevels?.cancel()
@@ -408,7 +412,7 @@ internal class LiveConversation(
         finishLiveLine()
         session.close()
         if (ended) return
-        if (!started || liveRetry >= 1) {
+        if (!started || liveDrops >= 2) {
             useRealtime(
                 if (started) "GPT-Live dropped: Live goes on with gpt-realtime, without video."
                 else "GPT-Live couldn't connect: Live uses gpt-realtime, without video.",
