@@ -114,7 +114,9 @@ metadata:
     app: prism-worker
 spec:
   serviceName: prism-worker
-  replicas: 3
+  replicas: 2
+  ordinals:
+    start: 1
   podManagementPolicy: Parallel
   selector:
     matchLabels:
