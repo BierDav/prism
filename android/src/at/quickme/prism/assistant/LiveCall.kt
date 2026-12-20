@@ -66,6 +66,10 @@ internal object LiveCall {
             onUser = { target.liveSaid(id, it) },
             onAnswer = { target.liveAnswered(id, it) },
             onNotice = { target.liveNoted(id, it) },
+            // GPT-Live's tasks: the assistant model, with Live's thread tools while this call runs.
+            delegate = { task, camera, progress ->
+                target.liveDelegate(id, task, camera, tools.assistantTools { current === conversation }, progress)
+            },
             onEnd = { error ->
                 if (current === conversation) {
                     current = null

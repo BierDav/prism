@@ -164,6 +164,74 @@ class AssistantSession(
         apply(Event.Answer(text))
     }
 
+    /**
+     * Does a task GPT-Live handed on (LiveConversation.runDelegation) on the
+     * assistant model, with all of Prism's tools and Live's thread tools
+     * ([liveTools]): its tool calls show in the chat as work steps ([progress]
+     * hears each), and its answer goes back for Live to say, so Live's words
+     * are the chat's answer. [camera] is the camera's view while it is on.
+     */
+    internal suspend fun liveDelegate(
+        id: String,
+        task: String,
+        camera: AssistAttachment?,
+        liveTools: List<AssistantTool>,
+        progress: (String) -> Unit,
+    ): String = withContext(Dispatchers.Main.immediate) {
+        if (conversationId != id || handoff != null) return@withContext "This chat has moved on; Prism didn't do it."
+        val model = AssistantModel.forTurn(app) ?: return@withContext Problems.NO_MODEL
+        val m = matrix.also { matrixClient = it }
+        val phone = phoneTools(context, ScreenCapture.None, TurnGuard.turn(null)).filterNot { it.name == Tools.SCREENSHOT }
+        val delegates = phone + homeTools(app) + matrixTools(m) + t3Tools(app) + webTools(app) +
+            waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app)
+        val tools = listOf(prismRunTool(delegates)) + liveTools + browserTools(app) { context } +
+            uiTools({ ref -> transcript.modelSurface(ref) }, { ref -> transcript.surface(ref)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
+        val harness = Harness(
+            Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
+            tools = tools,
+            systemPrompt = {
+                SystemPrompt.build(
+                    SystemPrompt.Context(
+                        now = ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy, HH:mm", Locale.ENGLISH)),
+                        timeZone = ZonedDateTime.now().zone.id,
+                        device = Settings.deviceName(app),
+                        battery = batteryText(app),
+                        matrix = m.configured,
+                        call = AudioContext.now(app).describe(),
+                    ),
+                ) + SystemPrompt.LIVE_DELEGATE
+            },
+            prepareImage = ::scaleImage,
+        )
+        var answer = ""
+        try {
+            val result = harness.run(
+                history, task, listOfNotNull(camera),
+                emit = { e ->
+                    when (e) {
+                        // Live shows what the owner said and says the answer itself.
+                        is Event.Said, is Event.Failed -> Unit
+                        is Event.Answer -> answer = e.text
+                        else -> {
+                            if (e is Event.ToolStarted) progress(e.label)
+                            withContext(Dispatchers.Main) { if (conversationId == id) apply(e) }
+                        }
+                    }
+                },
+                saved = { if (conversationId == id) { history = it; save() } },
+            )
+            if (conversationId == id) history = result
+            answer.ifBlank { "Done." }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Live's task failed (${e.javaClass.simpleName})")
+            Problems.of(e.message.orEmpty(), model, connection = e is java.io.IOException || e.cause is java.io.IOException)
+        } finally {
+            harness.close()
+        }
+    }
+
     /** The conversation's ID in Rocky (Conversations.newId). */
     var conversationId: String by mutableStateOf((if (resume) memory.conversation() else null) ?: Conversations.newId())
         private set
