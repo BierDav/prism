@@ -383,7 +383,7 @@ internal class LiveConversation(
         if (undelivered.isNotEmpty()) {
             val late = undelivered.toList()
             undelivered.clear()
-            late.forEach { deliver(session, null, it) }
+            late.filterNot { deliver(session, null, it) }.let(undelivered::addAll)
         }
         session.micEnabled(!muted && !held && announcing == null)
         session.voiceEnabled(!held)

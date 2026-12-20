@@ -74,7 +74,8 @@ internal object LiveCall {
                 val read = ArrayList<LiveInboxItem>()
                 val done = target.liveDelegate(id, task, camera, tools.assistantTools(read) { current === conversation }, memory, progress)
                 memory = done.memory
-                LiveDelegate.Done(done.text, read)
+                // Reports from a task that failed may never have reached the model: they stay unread.
+                LiveDelegate.Done(done.text, if (done.failed) emptyList() else read)
             },
             onEnd = { error ->
                 if (current === conversation) {
