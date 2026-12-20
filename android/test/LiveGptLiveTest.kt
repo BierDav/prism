@@ -68,18 +68,30 @@ class LiveGptLiveTest {
     }
 
     @Test
-    fun typedTextIsAResponseItem() {
+    fun typedTextIsContextGptLiveAnswers() {
         val event = parse(LiveConversationProtocol.liveUserMessage(listOf(LiveConversationProtocol.Part.Text("hi"))))
-        assertEquals("response.item.create", event["type"]!!.jsonPrimitive.content)
-        assertEquals("user", event["item"]!!.jsonObject["role"]!!.jsonPrimitive.content)
+        assertEquals("session.context.append", event["type"]!!.jsonPrimitive.content)
+        assertNull(event["channel"])
         val both = parse(LiveConversationProtocol.liveUserMessage(listOf(
             LiveConversationProtocol.Part.Text("look"),
             LiveConversationProtocol.Part.Image("image/jpeg", byteArrayOf(1)),
         )))
-        val parts = both["item"]!!.jsonObject["content"]!!.jsonArray
+        val parts = both["content"]!!.jsonArray
         assertEquals(1, parts.size)
         assertEquals("input_text", parts.single().jsonObject["type"]!!.jsonPrimitive.content)
         assertTrue(parts.single().jsonObject["text"]!!.jsonPrimitive.content.startsWith("look\n"))
+    }
+
+    @Test
+    fun delegatedTasksCarryTheRecentConversation() {
+        val recent = List(12) { (if (it % 2 == 0) "user" to "line $it" else "assistant" to "reply $it") }
+        val task = LiveConversationProtocol.delegationTask("turn it off again", recent)
+        assertFalse(task.contains("line 2\n"))
+        assertTrue(task.contains("Owner: line 10\nLive: reply 11\n"))
+        assertTrue(task.contains("\"turn it off again\""))
+        assertTrue(task.endsWith("Do what the owner's latest words ask."))
+        // Typed text comes with no words heard.
+        assertFalse(LiveConversationProtocol.delegationTask("", recent).contains("as it heard them"))
     }
 
     @Test

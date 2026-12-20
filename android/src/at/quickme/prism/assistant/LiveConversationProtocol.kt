@@ -154,23 +154,42 @@ internal object LiveConversationProtocol {
     }
 
     /**
-     * What was typed, for GPT-Live: one text item (it takes one text part an
-     * item and no images), then a response.
+     * What was typed, for GPT-Live: one text part (it takes no images) as
+     * context it answers, as Codex sends typed text with client delegation
+     * (`response.item.create` needs Responses delegation).
      */
-    fun liveUserMessage(parts: List<Part>) = userMessage(
-        listOf(Part.Text(parts.joinToString("\n") { part ->
+    fun liveUserMessage(parts: List<Part>) = event("session.context.append") {
+        put("content", textContent(parts.joinToString("\n") { part ->
             when (part) {
                 is Part.Text -> part.text
                 is Part.Image -> "(The owner attached a photo, which GPT-Live can't see.)"
             }
-        })),
-        "response.item.create",
-    )
+        }.take(MAX_LIVE_APPEND_CHARS)))
+    }
+
+    /**
+     * A delegated task for the assistant model: GPT-Live hands on the owner's
+     * words as it heard them ([heard], empty for typed text), so the recent
+     * conversation ([recent], role to line, latest last) says what they ask.
+     */
+    fun delegationTask(heard: String, recent: List<Pair<String, String>>): String = buildString {
+        val lines = recent.takeLast(MAX_TASK_LINES)
+        if (lines.isNotEmpty()) {
+            appendLine("The conversation with Live so far, latest last:")
+            for ((role, line) in lines) appendLine((if (role == "user") "Owner: " else "Live: ") + line.replace('\n', ' ').take(MAX_TASK_LINE_CHARS))
+            appendLine()
+        }
+        if (heard.isNotBlank()) appendLine("Live handed you the owner's words as it heard them: \"${heard.trim()}\"")
+        append("Do what the owner's latest words ask.")
+    }
 
     /** About 500 tokens, GPT-Live's limit for one append. */
     private const val MAX_LIVE_APPEND_CHARS = 1_800
     /** What Codex sends in one delegation append. */
     private const val MAX_DELEGATION_APPEND_BYTES = 500
+    /** The chat lines a delegated task comes with, and how much of each. */
+    private const val MAX_TASK_LINES = 8
+    private const val MAX_TASK_LINE_CHARS = 600
     /** The chat lines a new GPT-Live session starts with. */
     private const val MAX_LIVE_HISTORY_LINES = 12
     const val LIVE_MODEL = "gpt-live-1.2"
