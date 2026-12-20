@@ -77,10 +77,10 @@ internal class LiveThreadTools(private val context: Context) {
     val schemas = specs.map(::json)
 
     /**
-     * The tools for GPT-Live's delegate, the assistant model (AssistantSession.liveDelegate),
-     * without the two the assistant's own T3 tools cover (list_t3_threads, send_to_t3_thread).
+     * The tools for GPT-Live's delegate, the assistant model (AssistantSession.liveDelegate).
+     * What check_inbox hands it goes to [read], marked read once Live has the task's result.
      */
-    fun assistantTools(current: () -> Boolean): List<AssistantTool> = specs.filter { it.name !in DELEGATE_COVERED }.map { spec ->
+    fun assistantTools(read: MutableList<LiveInboxItem>, current: () -> Boolean): List<AssistantTool> = specs.map { spec ->
         object : AssistantTool(
             spec.name,
             spec.description,
@@ -90,8 +90,7 @@ internal class LiveThreadTools(private val context: Context) {
             override suspend fun run(args: Args): ToolOutput {
                 val callId = "delegate-" + PrismClient.requestId()
                 val result = this@LiveThreadTools.run(Call(callId, spec.name, args.json), current)
-                // The model gets this result at once, so what check_inbox handed it is read.
-                delivered(callId)?.let { inbox?.delivered(it) }
+                delivered(callId)?.let(read::addAll)
                 return ToolOutput(result)
             }
         }
@@ -388,9 +387,6 @@ internal class LiveThreadTools(private val context: Context) {
         }
 
         private val SEND_MODES = setOf("queue", "steer", "restart")
-
-        /** Live's tools the delegate's own T3 tools already do. */
-        private val DELEGATE_COVERED = setOf("list_threads", "send_message")
 
         /** Live's instructions for the Realtime model. */
         const val INSTRUCTIONS =

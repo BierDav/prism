@@ -18,10 +18,11 @@ Android `LiveThreadTools.kt`, `LiveInbox.kt`, `LiveAttention.kt` and
 On GPT-Live, Live itself has no tools. It hands each task to Prism (client
 delegation, `delegation.created`), and Prism runs it on the assistant model
 picked on the Phone tab, with all of Prism's tools plus these thread tools
-(`AssistantSession.liveDelegate`). `list_threads` and `send_message` are left
-out there, because the assistant's own `list_t3_threads` and
-`send_to_t3_thread` do the same. The task's tool calls show in the chat as
-work steps, and its answer goes back to Live to say. When Live falls back to
+(`AssistantSession.liveDelegate`). These find and send to every T3 thread, so
+the assistant's narrower `list_t3_threads` and `send_to_t3_thread` are left
+out there. The task's tool calls show in the chat as work steps, and its
+answer goes back to Live to say. Reports that `check_inbox` handed the
+delegate are marked read only once Live has the task's result. When Live falls back to
 gpt-realtime, that model calls the thread tools directly, as before.
 
 ## Flow
