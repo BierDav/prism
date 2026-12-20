@@ -27,6 +27,7 @@ import at.quickme.prism.AudioContext
 import at.quickme.prism.Earcons
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.LiveConversationProtocol.string
+import at.quickme.prism.shared.LiveInboxItem
 import at.quickme.prism.wake.WakeWord
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
@@ -35,6 +36,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
@@ -55,9 +58,12 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 
-/** Runs a task GPT-Live hands on (AssistantSession.liveDelegate): what Live says back. */
+/** Runs a task GPT-Live hands on (AssistantSession.liveDelegate). */
 internal fun interface LiveDelegate {
-    suspend fun run(task: String, camera: AssistAttachment?, progress: (String) -> Unit): String
+    suspend fun run(task: String, camera: AssistAttachment?, progress: (String) -> Unit): Done
+
+    /** What the task came to: what Live says, and the inbox reports it read, marked read once Live has the result. */
+    class Done(val text: String, val read: List<LiveInboxItem> = emptyList())
 }
 
 /** One foreground voice call. Socket events and call state are consumed on Main. */
@@ -71,7 +77,7 @@ internal class LiveConversation(
     /** A note for the chat about the call itself (GPT-Live out of usage, say). */
     private val onNotice: (String) -> Unit = {},
     /** Who does GPT-Live's tasks: the assistant model, with all of Prism's tools. */
-    private val delegate: LiveDelegate = LiveDelegate { _, _, _ -> "Prism's assistant isn't available." },
+    private val delegate: LiveDelegate,
 ) {
     enum class Phase { Connecting, Reconnecting, Listening, Thinking, Speaking, OnHold }
 
@@ -127,6 +133,10 @@ internal class LiveConversation(
     private var recording: Job? = null
     private var playing: Job? = null
     private var toolCall: Job? = null
+    /** GPT-Live's tasks under way, all of them ended with the call. */
+    private val delegations = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+    /** Results that found no session to go to (a reconnect under way): the next session gets them. */
+    private val undelivered = ArrayList<LiveDelegate.Done>()
     private var announcedToolTurn: Int? = null
     private var waiting: Job? = null
     /** Gemini Live's sounds (Earcons.kt). */
@@ -370,6 +380,11 @@ internal class LiveConversation(
         liveReadyAt = SystemClock.elapsedRealtime()
         ready = true
         if (!held) startCommunicationAudio(output = false)
+        if (undelivered.isNotEmpty()) {
+            val late = undelivered.toList()
+            undelivered.clear()
+            late.forEach { deliver(session, null, it) }
+        }
         session.micEnabled(!muted && !held && announcing == null)
         session.voiceEnabled(!held)
         if (videoOn && (held || !session.camera(true, back = !frontCamera))) videoOn = false
@@ -500,13 +515,13 @@ internal class LiveConversation(
      */
     private fun runDelegation(session: LiveRtc, item: String, task: String) {
         val previous = toolCall
-        toolCall = scope.launch {
+        toolCall = delegations.launch {
             previous?.join()
             if (ended) return@launch
             if (!held) phase = Phase.Thinking
             log("gpt-live delegation started")
             val camera = if (videoOn && rtc === session) session.snapshot()?.let { AssistAttachment(it, "image/jpeg", "camera.jpg") } else null
-            val result = try {
+            val done = try {
                 delegate.run(task, camera) { step ->
                     if (rtc === session && !ended) LiveConversationProtocol.liveDelegationReply(item, step, commentary = true).forEach(session::send)
                 }
@@ -514,15 +529,22 @@ internal class LiveConversation(
                 throw e
             } catch (e: Exception) {
                 log("gpt-live delegation failed ${e.javaClass.simpleName}", warning = true)
-                "Prism's assistant couldn't do that."
+                LiveDelegate.Done("Prism's assistant couldn't do that.")
             }
             if (ended) return@launch
-            val now = rtc ?: return@launch
-            val reply = if (now === session) LiveConversationProtocol.liveDelegationReply(item, result, commentary = false)
-            else LiveConversationProtocol.liveLateResult(result)
-            reply.forEach(now::send)
+            val now = rtc
+            if (now == null || !ready || !deliver(now, item.takeIf { now === session }, done)) undelivered += done
             active()
         }
+    }
+
+    /** Sends [done] to [session]: as [item]'s result, or (null: its session is gone) as a result to say now. */
+    private fun deliver(session: LiveRtc, item: String?, done: LiveDelegate.Done): Boolean {
+        val messages = if (item != null) LiveConversationProtocol.liveDelegationReply(item, done.text, commentary = false)
+        else LiveConversationProtocol.liveLateResult(done.text)
+        val sent = messages.map(session::send).all { it }
+        if (sent && done.read.isNotEmpty()) inbox.delivered(done.read)
+        return sent
     }
 
     private fun connect() {
@@ -1356,6 +1378,7 @@ internal class LiveConversation(
         interruptionCheck?.cancel()
         playing?.cancel()
         toolCall?.cancel()
+        delegations.cancel()
         liveLevels?.cancel()
         finishLiveLine()
         rtc?.close()

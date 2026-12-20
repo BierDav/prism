@@ -549,6 +549,9 @@ class Harness(
         fun encodeEach(messages: List<Message>): List<String> =
             light(messages).map { json.encodeToString(Message.serializer(), it) }
 
+        /** [messages] without images and files (their names stay), as [encode] keeps them. */
+        fun withoutFiles(messages: List<Message>): List<Message> = light(messages)
+
         /** The conversation from its rows; messages that don't decode are left out. */
         fun decodeEach(rows: List<String>): List<Message> =
             sanitize(rows.mapNotNull { runCatching { json.decodeFromString(Message.serializer(), it) }.getOrNull() })
