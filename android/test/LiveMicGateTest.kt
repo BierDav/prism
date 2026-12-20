@@ -7,21 +7,28 @@ import kotlin.test.assertTrue
 
 class LiveMicGateTest {
     @Test
-    fun briefSoundsKeepTheReplyPlayingAndSustainedSpeechKeepsItsOnset() {
+    fun brokenUpSpeechInterruptsWithItsOnsetWhileEchoAndNoiseDoNot() {
         val interruption = LiveInterruption()
         val frame = ByteArray(4)
-        repeat(5) { assertTrue(interruption.accept(frame, 0.9f, 500f).isEmpty()) }
-        repeat(8) { assertTrue(interruption.accept(frame, 0.1f, 900f).isEmpty()) }
-        repeat(5) { i ->
-            frame[0] = (i + 1).toByte()
-            assertTrue(interruption.accept(frame, 0.9f, 500f).isEmpty())
+        // A brief sound, then echo residue of a loud reply, then loud noise that isn't speech.
+        repeat(4) { assertTrue(interruption.accept(frame, 0.9f, 500f, 2_000f).isEmpty()) }
+        repeat(6) { assertTrue(interruption.accept(frame, 0.95f, 200f, 8_000f).isEmpty()) }
+        repeat(10) { assertTrue(interruption.accept(frame, 0.1f, 900f, 2_000f).isEmpty()) }
+        // Speech that suppression during the reply broke up: every other frame.
+        for (i in 1..8) {
+            frame[0] = i.toByte()
+            val speech = i % 2 == 1
+            assertTrue(interruption.accept(frame, if (speech) 0.9f else 0.2f, if (speech) 300f else 5f, 2_000f).isEmpty())
         }
-        frame[0] = 6
-        val accepted = interruption.accept(frame, 0.9f, 500f)
-        assertEquals((1..6).toList(), accepted.takeLast(6).map { it[0].toInt() })
-        assertEquals(1, interruption.accept(frame, 0.1f, 0f).size)
+        frame[0] = 9
+        val accepted = interruption.accept(frame, 0.9f, 300f, 2_000f)
+        assertTrue(interruption.voiced)
+        assertEquals(12, accepted.size)
+        assertEquals((1..9).toList(), accepted.takeLast(9).map { it[0].toInt() })
+        assertEquals(1, interruption.accept(frame, 0.1f, 0f, 0f).size)
         interruption.reset()
-        assertTrue(interruption.accept(frame, 0.1f, 0f).isEmpty())
+        assertFalse(interruption.voiced)
+        assertTrue(interruption.accept(frame, 0.1f, 0f, 0f).isEmpty())
     }
 
     @Test

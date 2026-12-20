@@ -7,13 +7,28 @@ with no Android in them are tested on a plain JVM (`./kotlin test -m android`).
 ## Live
 
 Tap the waveform beside the composer to start Live in a Prism chat.
-You can interrupt a spoken reply by speaking. Live feeds the samples
-accepted by Android's playback track to Sonora's WebRTC AEC3 and uses
-Earshot to detect sustained speech in the cleaned microphone signal. When
-it detects an interruption, it forwards the buffered onset of the speech
-to the gateway. If the software processor is unavailable, Live sends
-silence during speaker playback and its tail. Live also suppresses microphone
-audio during chimes and local announcements. You can type into the same session,
+You can interrupt a spoken reply by speaking. On a headset, the microphone
+goes straight to the gateway. On the speaker, Live feeds the microphone and
+its own playback to WebRTC AEC3 (Sonora, `android/live/echo`), like Gemini's
+two-input echo canceller. Only sustained speech in the cleaned signal
+reaches the gateway, starting from its onset, while the reply plays and for
+250 ms after it stops. Otherwise Live sends silence. Speech pauses the reply
+at once. When the gateway also detects speech, the reply stops. When it
+doesn't, the reply resumes once the speech has been quiet for 1.5 s.
+
+The canceller works only while its reference matches the speaker
+(`LivePlayback.kt`, `LiveEcho.kt`). Live plays every reply through one
+AudioTrack for the whole call. Between and within replies, the track plays
+silence rather than running dry. The reference takes every sample written to
+the track, starting at the sample the speaker plays first. Each new track
+starts with a different output delay, 165 to 185 ms on a Pixel speaker, and
+a rebuilt track gets a fresh canceller. Without these steps, Pixel speaker
+recordings passed the reply's own voice through almost unreduced: when a
+streamed reply ran dry, and at the start of each new reply. `android/live/audio-demo/build.sh` builds the
+lab app that made those recordings. It records the raw microphone, the
+reference and the cleaned signal, and runs Live's detector during playback.
+Live also suppresses microphone audio during chimes and local announcements.
+Live's spoken replies are in English. You can type into the same session,
 attach photos, files or the screen with the + (images go to the model as
 images, text files as their text), or mute the microphone, whose button
 stays where the mic was. Prism streams voice through the configured

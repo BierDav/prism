@@ -1,7 +1,7 @@
 //! One WebRTC AEC3 instance and near-end voice detector per Live recorder.
 //! Live sends 20 ms of mono PCM per call. Sonora consumes two 10 ms blocks.
 
-use sonora::config::{EchoCanceller, NoiseSuppression};
+use sonora::config::{EchoCanceller, EchoCanceller3Config, NoiseSuppression};
 use sonora::{AudioProcessing, Config, StreamConfig};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -19,9 +19,17 @@ pub struct Echo {
 impl Echo {
     fn new() -> Self {
         let mono = StreamConfig::new(RATE, 1);
+        // Enter AEC3's transparent near-end state sooner, so an interruption
+        // survives suppression during the reply. Tuned on Pixel speaker recordings:
+        // quiet speech over a reply is detected sooner, with no added echo.
+        let mut aec3 = EchoCanceller3Config::default();
+        let nearend = &mut aec3.suppressor.dominant_nearend_detection;
+        nearend.snr_threshold = 10.0;
+        nearend.trigger_threshold = 6;
         let apm = AudioProcessing::builder()
             .capture_config(mono)
             .render_config(mono)
+            .echo_canceller3_config(aec3)
             .config(Config {
                 echo_canceller: Some(EchoCanceller::default()),
                 noise_suppression: Some(NoiseSuppression::default()),
@@ -93,6 +101,23 @@ pub unsafe extern "C" fn prism_echo_process(
     .ok()
     .flatten()
     .unwrap_or(-1.0)
+}
+
+/// # Safety
+/// The recorder owns a live handle and passes room for three floats:
+/// echo return loss and its enhancement in dB, then the delay in ms. NaN when unknown.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prism_echo_stats(echo: &Echo, out: *mut [f32; 3]) {
+    let stats = echo.apm.statistics();
+    let db = |value: Option<f64>| value.map_or(f32::NAN, |value| value as f32);
+    let delay = stats.delay_ms.map_or(f32::NAN, |ms| ms as f32);
+    unsafe {
+        out.write_unaligned([
+            db(stats.echo_return_loss),
+            db(stats.echo_return_loss_enhancement),
+            delay,
+        ])
+    };
 }
 
 /// # Safety
