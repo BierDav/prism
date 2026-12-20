@@ -457,8 +457,8 @@ internal class LiveConversation(
         videoOn = if (on) session.camera(true, back = !frontCamera) else { session.camera(false); false }
         // As OpenAI's guide does: GPT-Live knows the view started or ended, without announcing it.
         if (on == videoOn) session.send(LiveConversationProtocol.liveContext(
-            if (on) "The owner is sharing their camera with you now. Don't announce this."
-            else "The owner stopped sharing the camera; the last view may be out of date. Don't announce this.",
+            if (on) "The owner is sharing their camera now. You can't see it yourself: hand anything about what it shows to Prism, which sees the current view. Don't announce this."
+            else "The owner stopped sharing the camera. Don't announce this.",
         ))
     }
 
@@ -522,7 +522,7 @@ internal class LiveConversation(
             log("gpt-live delegation started")
             val camera = if (videoOn && rtc === session) session.snapshot()?.let { AssistAttachment(it, "image/jpeg", "camera.jpg") } else null
             val done = try {
-                delegate.run(task, camera) { step ->
+                delegate.run(LiveConversationProtocol.delegationTask(task, history()), camera) { step ->
                     if (rtc === session && !ended) LiveConversationProtocol.liveDelegationReply(item, step, commentary = true).forEach(session::send)
                 }
             } catch (e: CancellationException) {
@@ -770,9 +770,10 @@ internal class LiveConversation(
         transcript.addLast(Line(user = true, item = null,
             text = listOf(text.trim()).filter { it.isNotEmpty() }.plus(names.map { "[$it]" }).joinToString(" ")))
         flushTranscript()
+        // GPT-Live answers typed context by itself.
         if (rtc != null) {
             phase = Phase.Thinking
-            return send(LiveConversationProtocol.event("response.create"))
+            return true
         }
         needsResponse = true
         phase = Phase.Thinking
@@ -1414,7 +1415,7 @@ internal class LiveConversation(
                 "Always speak in English, even when the owner speaks another language; messages the owner asks you to send keep their language. " +
                 "Talk and answer what you know yourself. Hand everything else to Prism by delegating: the phone, calls and messages, " +
                 "the owner's mail, calendar and other accounts, the smart home, the web and anything current, " +
-                "T3 Code threads (finding, reading, sending to, watching), updates from watched threads, and what the camera shows when it needs a closer look. " +
+                "T3 Code threads (finding, reading, sending to, watching), updates from watched threads, and anything about what the owner's camera shows: you can't see it, Prism sees the current view. " +
                 "Put everything Prism needs into the task, in the owner's words. While Prism works, say at most one short sentence. " +
                 "Then tell the owner what Prism found, confirmed or couldn't do, in your own words; never claim more than it said. " +
                 "Updates from watched threads never interrupt you; when the owner asks for them, delegate."
