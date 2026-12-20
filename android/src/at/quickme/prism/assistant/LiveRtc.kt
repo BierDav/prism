@@ -174,6 +174,7 @@ internal class LiveRtc(
                 Request.Builder()
                     .url(base.newBuilder().addPathSegments("v1/live/sessions").build())
                     .header("Authorization", "Bearer $key")
+                    .header("OpenAI-Alpha", LiveConversationProtocol.LIVE_ALPHA)
                     .post(body.toString().toRequestBody("application/json".toMediaType()))
                     .build(),
             ).execute().use { it.code to it.body.string() }

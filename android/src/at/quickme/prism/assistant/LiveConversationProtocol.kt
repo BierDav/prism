@@ -54,12 +54,11 @@ internal object LiveConversationProtocol {
     }
 
     /**
-     * GPT-Live's session (POST /v1/live/sessions): the voice model, and its
-     * Responses delegate with Live's tools, which this app runs. The delegate
-     * gets up to eight camera frames per task while video is on.
+     * GPT-Live's session (POST /v1/live/sessions, with [LIVE_ALPHA]): the
+     * voice model, and its Responses delegate with Live's tools, which this
+     * app runs. No `type`: the gateway's quicksilver call takes none.
      */
     fun liveSession(instructions: String, tools: List<JsonObject>) = buildJsonObject {
-        put("type", "quicksilver")
         put("model", LIVE_MODEL)
         put("delegation", buildJsonObject {
             put("type", "responses")
@@ -73,22 +72,25 @@ internal object LiveConversationProtocol {
         })
     }
 
-    /** Earlier lines of the chat for a new GPT-Live session, as session-wide instructions. */
+    /** Earlier lines of the chat for a new GPT-Live session, as its context. */
     fun liveHistory(lines: List<Pair<String, String>>): String? {
         if (lines.isEmpty()) return null
         val text = lines.joinToString("\n") { (role, line) -> (if (role == "user") "Owner: " else "You: ") + line.replace('\n', ' ') }
-        return liveInstructions("Earlier in this conversation:\n" + text.takeLast(MAX_LIVE_APPEND_CHARS))
+        return liveContext("Earlier in this conversation:\n" + text.takeLast(MAX_LIVE_APPEND_CHARS))
     }
 
-    /** Session-wide steering for GPT-Live ([delegation] null) or about one task. */
-    fun liveInstructions(content: String, delegation: String? = null) = event("session.instructions.append") {
-        put("delegation_id", delegation?.let(::JsonPrimitive) ?: kotlinx.serialization.json.JsonNull)
-        put("content", content.take(MAX_LIVE_APPEND_CHARS))
+    /** Background for GPT-Live: known from now on, not said aloud. */
+    fun liveContext(text: String) = event("session.context.append") {
+        put("content", buildJsonArray {
+            add(buildJsonObject {
+                put("type", "input_text")
+                put("text", text.take(MAX_LIVE_APPEND_CHARS))
+            })
+        })
     }
 
-    /** A function call's result for GPT-Live's delegate; [liveContinue] resumes it. */
-    fun liveToolOutput(delegation: String, callId: String, output: String) = event("response.item.create") {
-        put("delegation_id", delegation)
+    /** A delegate's function call result; GPT-Live's delegate goes on by itself. */
+    fun liveToolOutput(callId: String, output: String) = event("delegation.function_call_output.create") {
         put("item", buildJsonObject {
             put("type", "function_call_output")
             put("call_id", callId)
@@ -96,13 +98,25 @@ internal object LiveConversationProtocol {
         })
     }
 
-    fun liveContinue(delegation: String) = event("response.create") {
-        put("delegation_id", delegation)
-    }
+    /**
+     * What was typed, for GPT-Live: one text item (it takes one text part an
+     * item and no images), then a response.
+     */
+    fun liveUserMessage(parts: List<Part>) = userMessage(
+        listOf(Part.Text(parts.joinToString("\n") { part ->
+            when (part) {
+                is Part.Text -> part.text
+                is Part.Image -> "(The owner attached a photo, which GPT-Live can't see.)"
+            }
+        })),
+        "response.item.create",
+    )
 
     /** About 500 tokens, GPT-Live's limit for one append. */
     private const val MAX_LIVE_APPEND_CHARS = 1_800
     const val LIVE_MODEL = "gpt-live-1.2"
+    /** The header ChatGPT's GPT-Live calls need (its second quicksilver protocol). */
+    const val LIVE_ALPHA = "quicksilver=v2"
     /** The Responses model GPT-Live hands tasks (and camera frames) to. */
     const val LIVE_DELEGATE = "gpt-6.3-astra"
 
@@ -126,7 +140,7 @@ internal object LiveConversationProtocol {
     }
 
     /** The user's message: [parts] in order (the Realtime API takes images as `input_image`). */
-    fun userMessage(parts: List<Part>) = event("conversation.item.create") {
+    fun userMessage(parts: List<Part>, type: String = "conversation.item.create") = event(type) {
         put("item", buildJsonObject {
             put("type", "message")
             put("role", "user")

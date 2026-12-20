@@ -96,12 +96,8 @@ internal class LiveConversation(
         private set
     private var liveRetry = 0
     private var liveLevels: Job? = null
-    /** GPT-Live's transcript as it comes: who is speaking and what so far. */
+    /** Who speaks in GPT-Live's turn under way: the owner (true), Live (false), or no one. */
     private var liveSpeaker: Boolean? = null
-    private val liveLine = StringBuilder()
-    private var liveIdle: Job? = null
-    /** Function calls each delegation asked for, run when its response completes. */
-    private val liveCalls = HashMap<String, MutableList<LiveThreadTools.Call>>()
     private var gatewayUrl: okhttp3.HttpUrl? = null
     private var gatewayKey = ""
     @Volatile private var captureSocket: WebSocket? = null
@@ -388,7 +384,6 @@ internal class LiveConversation(
         ready = false
         liveLevels?.cancel()
         toolCall?.cancel()
-        liveCalls.clear()
         finishLiveLine()
         session.close()
         if (ended) return
@@ -424,53 +419,42 @@ internal class LiveConversation(
         if (videoOn) session.flipCamera()
     }
 
-    /** What the owner and Live said, as GPT-Live transcribes it, a line at a time. */
-    private fun liveTranscript(user: Boolean, delta: String) {
-        if (delta.isEmpty()) return
-        if (liveSpeaker != user) finishLiveLine()
-        liveSpeaker = user
-        liveLine.append(delta)
-        if (user && phase == Phase.Speaking) phase = Phase.Listening
-        liveIdle?.cancel()
-        liveIdle = scope.launch {
-            delay(LINE_IDLE_MS)
-            finishLiveLine()
-        }
+    /** A turn GPT-Live finished, as it transcribed it: a line in the chat. */
+    private fun liveTurn(user: Boolean, text: String) {
+        if (liveSpeaker == user) liveSpeaker = null
+        val line = text.trim()
+        if (line.isEmpty()) return
+        transcript.addLast(Line(user = user, item = null, text = line))
+        flushTranscript()
     }
 
+    /** Ends the turn under way (a hold, a lost session): its words come no more. */
     private fun finishLiveLine() {
-        liveIdle?.cancel()
-        val speaker = liveSpeaker ?: return
-        val text = liveLine.toString().trim()
         liveSpeaker = null
-        liveLine.setLength(0)
-        if (text.isEmpty()) return
-        transcript.addLast(Line(user = speaker, item = null, text = text))
-        flushTranscript()
     }
 
     private fun receiveLive(event: JsonObject) {
         val session = rtc ?: return
         val type = event.string("type")
-        if (type.startsWith("session.") || type.startsWith("response.")) active()
+        if (type != "session.usage.updated") active()
         when (type) {
-            "session.input_transcript.delta" -> if (!held) liveTranscript(true, event.liveText())
-            "session.output_transcript.delta" -> if (!held) liveTranscript(false, event.liveText())
-            "session.delegation.created" -> {
-                finishLiveLine()
-                if (!held) phase = Phase.Thinking
+            // Who speaks now; the words come whole with turn.done.
+            "turn.created" -> if (!held) {
+                val user = (event["turn"] as? JsonObject)?.string("role") == "user"
+                liveSpeaker = user
+                phase = if (user) Phase.Listening else Phase.Speaking
             }
-            "response.event" -> {
-                val delegation = event.string("delegation_id")
-                val inner = event["event"] as? JsonObject ?: return
-                when (inner.string("type")) {
-                    "response.output_item.done" -> {
-                        val item = inner["item"] as? JsonObject ?: return
-                        val call = tools.completedCalls(JsonObject(mapOf("output" to kotlinx.serialization.json.JsonArray(listOf(item))))).firstOrNull()
-                        if (call != null && handledCalls.add(call.id)) liveCalls.getOrPut(delegation) { mutableListOf() } += call
-                    }
-                    "response.completed", "response.done" -> liveCalls.remove(delegation)?.let { runLiveTools(session, delegation, it) }
-                }
+            "turn.done" -> if (!held) {
+                val turn = event["turn"] as? JsonObject ?: return
+                liveTurn(turn.string("role") == "user", turn.string("transcript"))
+            }
+            "output_transcript.added" -> if (!held && phase != Phase.Speaking) phase = Phase.Speaking
+            "delegation.created" -> if (!held) phase = Phase.Thinking
+            // The delegate's own events come as they are: its function calls are this app's to run.
+            "response.output_item.done" -> {
+                val item = event["item"] as? JsonObject ?: return
+                val call = tools.completedCalls(JsonObject(mapOf("output" to kotlinx.serialization.json.JsonArray(listOf(item))))).firstOrNull()
+                if (call != null && handledCalls.add(call.id)) runLiveTool(session, call)
             }
             "error" -> {
                 val error = event["error"] as? JsonObject
@@ -479,23 +463,18 @@ internal class LiveConversation(
         }
     }
 
-    private fun JsonObject.liveText() = string("delta").ifEmpty { string("text") }.ifEmpty { string("transcript") }
-
-    /** Runs a delegation's function calls one after another, then lets its model go on. */
-    private fun runLiveTools(session: LiveRtc, delegation: String, calls: List<LiveThreadTools.Call>) {
+    /** Runs a delegate's function call after the ones before it; its result lets the delegate go on. */
+    private fun runLiveTool(session: LiveRtc, call: LiveThreadTools.Call) {
         val previous = toolCall
         fun current() = rtc === session && !held && !ended
         toolCall = scope.launch {
             previous?.join()
+            if (rtc !== session) return@launch
             if (!held) phase = Phase.Thinking
-            for (call in calls) {
-                if (rtc !== session) return@launch
-                val result = if (current()) tools.run(call, ::current) else "The owner interrupted this request."
-                if (rtc !== session || !session.send(LiveConversationProtocol.liveToolOutput(delegation, call.id, result))) return@launch
-                tools.delivered(call.id)?.let { inbox.delivered(it) }
-                active()
-            }
-            session.send(LiveConversationProtocol.liveContinue(delegation))
+            val result = if (current()) tools.run(call, ::current) else "The owner interrupted this request."
+            if (rtc !== session || !session.send(LiveConversationProtocol.liveToolOutput(call.id, result))) return@launch
+            tools.delivered(call.id)?.let { inbox.delivered(it) }
+            active()
         }
     }
 
@@ -711,7 +690,8 @@ internal class LiveConversation(
                 }
             }
         }
-        if (!send(LiveConversationProtocol.userMessage(parts))) return false
+        val message = if (rtc != null) LiveConversationProtocol.liveUserMessage(parts) else LiveConversationProtocol.userMessage(parts)
+        if (!send(message)) return false
         val names = files.map { if (it.screenshot) "screenshot" else it.name.ifBlank { "attachment" } }
         finishLiveLine()
         transcript.addLast(Line(user = true, item = null,
@@ -1356,8 +1336,6 @@ internal class LiveConversation(
         private const val VOICE_FLOOR = 300f
         /** How long GPT-Live's voice is quiet before it counts as done. */
         private const val SPEAKING_TAIL_MS = 1_200L
-        /** A transcript line ends after this long without a word. */
-        private const val LINE_IDLE_MS = 2_500L
 
         /** Why Live can't start with these settings, or null. */
         fun setupProblem(context: Context): String? {
