@@ -19,8 +19,8 @@ pub const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// one thread tens of seconds, and every other call queues behind it.
 pub const EVERY_ENV: &str = "PRISM_ROCKY_STATUS_EVERY";
 const SUMMARY_EVERY: Duration = Duration::from_secs(60 * 60);
-/// A status read waits behind the replica's other work; give up after this.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Report a slow status read while continuing to wait for Rocky to finish it.
+const SLOW_READ: Duration = Duration::from_secs(30);
 
 /// The status in one line: alerts and blockers.
 pub fn summary(status: &DatabaseStatus) -> String {
@@ -158,18 +158,28 @@ pub async fn watch(client: Arc<PrismClient>, data_dir: PathBuf, every: Duration)
     let mut summarized: Option<tokio::time::Instant> = None;
     loop {
         ticker.tick().await;
-        // Approves the rejoined workers' checkpoints after a Rocky
-        // replica-format migration (only an admin, pod 0, approves any).
-        match tokio::time::timeout(READ_TIMEOUT, client.approve_member_checkpoints()).await {
-            Ok(Ok(approved)) if !approved.is_empty() => {
-                eprintln!("prism-worker: approved members' checkpoints {approved:?}");
+        let read = client.rocky_status();
+        tokio::pin!(read);
+        // Rocky keeps processing an issued status request after its caller
+        // times out. Keep waiting so this loop never queues a second read.
+        let status = match tokio::time::timeout(SLOW_READ, &mut read).await {
+            Ok(result) => result,
+            Err(_) => {
+                eprintln!("prism-worker: Rocky status read still pending after 30 seconds");
+                read.await
             }
-            Ok(Err(err)) => eprintln!("prism-worker: approving members' checkpoints: {err}"),
-            _ => {}
-        }
-        let own = client.device_id().await.ok();
-        let line = match tokio::time::timeout(READ_TIMEOUT, client.rocky_status()).await {
-            Ok(Ok(status)) => {
+        };
+        let line = match status {
+            Ok(status) => {
+                // Use the same snapshot for checkpoint approval and logging.
+                match client.approve_member_checkpoints_from_status(&status).await {
+                    Ok(approved) if !approved.is_empty() => {
+                        eprintln!("prism-worker: approved members' checkpoints {approved:?}");
+                    }
+                    Err(err) => eprintln!("prism-worker: approving members' checkpoints: {err}"),
+                    Ok(_) => {}
+                }
+                let own = client.device_id().await.ok();
                 let trouble = match &own {
                     Some(own) => replica_trouble(&status, own),
                     None => replica_blockers(&status),
@@ -179,8 +189,7 @@ pub async fn watch(client: Arc<PrismClient>, data_dir: PathBuf, every: Duration)
                 }
                 summary(&status)
             }
-            Ok(Err(err)) => format!("unreadable ({err})"),
-            Err(_) => "unreadable (timed out)".into(),
+            Err(err) => format!("unreadable ({err})"),
         };
         let due = summarized.is_none_or(|at| at.elapsed() >= SUMMARY_EVERY);
         if last.as_deref() != Some(line.as_str()) || due {

@@ -1032,7 +1032,15 @@ impl PrismClient {
     /// the members; any other device approves none. Returns the approved
     /// checkpoints, hex.
     pub async fn approve_member_checkpoints(&self) -> Result<Vec<String>, PrismError> {
-        let status = self.db.status().await.map_err(storage_err)?;
+        let status = self.rocky_status().await?;
+        self.approve_member_checkpoints_from_status(&status).await
+    }
+
+    /// Approves member checkpoints using a status snapshot the caller already read.
+    pub async fn approve_member_checkpoints_from_status(
+        &self,
+        status: &rocky_sdk::DatabaseStatus,
+    ) -> Result<Vec<String>, PrismError> {
         let unlisted: Vec<(rocky_sdk::CheckpointId, String)> = status
             .blockers()
             .into_iter()
