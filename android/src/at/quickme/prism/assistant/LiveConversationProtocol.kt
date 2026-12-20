@@ -53,6 +53,59 @@ internal object LiveConversationProtocol {
         })
     }
 
+    /**
+     * GPT-Live's session (POST /v1/live/sessions): the voice model, and its
+     * Responses delegate with Live's tools, which this app runs. The delegate
+     * gets up to eight camera frames per task while video is on.
+     */
+    fun liveSession(instructions: String, tools: List<JsonObject>) = buildJsonObject {
+        put("type", "quicksilver")
+        put("model", LIVE_MODEL)
+        put("delegation", buildJsonObject {
+            put("type", "responses")
+            put("responses", buildJsonObject {
+                put("model", LIVE_DELEGATE)
+                put("instructions", instructions)
+                put("tools", buildJsonArray { tools.forEach { add(it) } })
+                put("tool_choice", "auto")
+                put("parallel_tool_calls", false)
+            })
+        })
+    }
+
+    /** Earlier lines of the chat for a new GPT-Live session, as session-wide instructions. */
+    fun liveHistory(lines: List<Pair<String, String>>): String? {
+        if (lines.isEmpty()) return null
+        val text = lines.joinToString("\n") { (role, line) -> (if (role == "user") "Owner: " else "You: ") + line.replace('\n', ' ') }
+        return liveInstructions("Earlier in this conversation:\n" + text.takeLast(MAX_LIVE_APPEND_CHARS))
+    }
+
+    /** Session-wide steering for GPT-Live ([delegation] null) or about one task. */
+    fun liveInstructions(content: String, delegation: String? = null) = event("session.instructions.append") {
+        put("delegation_id", delegation?.let(::JsonPrimitive) ?: kotlinx.serialization.json.JsonNull)
+        put("content", content.take(MAX_LIVE_APPEND_CHARS))
+    }
+
+    /** A function call's result for GPT-Live's delegate; [liveContinue] resumes it. */
+    fun liveToolOutput(delegation: String, callId: String, output: String) = event("response.item.create") {
+        put("delegation_id", delegation)
+        put("item", buildJsonObject {
+            put("type", "function_call_output")
+            put("call_id", callId)
+            put("output", output)
+        })
+    }
+
+    fun liveContinue(delegation: String) = event("response.create") {
+        put("delegation_id", delegation)
+    }
+
+    /** About 500 tokens, GPT-Live's limit for one append. */
+    private const val MAX_LIVE_APPEND_CHARS = 1_800
+    const val LIVE_MODEL = "gpt-live-1.2"
+    /** The Responses model GPT-Live hands tasks (and camera frames) to. */
+    const val LIVE_DELEGATE = "gpt-6.3-astra"
+
     fun text(role: String, text: String) = event("conversation.item.create") {
         put("item", buildJsonObject {
             put("type", "message")
