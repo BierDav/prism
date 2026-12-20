@@ -74,7 +74,11 @@ internal class LiveRtc(
 
     init {
         init(context)
+        // Its microphone is Live's: not another app's call (AudioContext),
+        // and the wake word's recorder pauses meanwhile.
+        at.quickme.prism.AudioContext.liveWebRtcRecording(context, active = true)
     }
+    private val wakeHold = at.quickme.prism.wake.WakeWord.audio.hold()
 
     /** The microphone's level, in 16-bit sample units (0..32768), as it is sent. */
     @Volatile var micLevel = 0f
@@ -280,6 +284,8 @@ internal class LiveRtc(
         peer = null
         factory.dispose()
         adm.release()
+        wakeHold.close()
+        at.quickme.prism.AudioContext.liveWebRtcRecording(context, active = false)
     }
 
     /** Live's voice level from the inbound audio's stats, a few times a second. */
