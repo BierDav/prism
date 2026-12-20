@@ -55,70 +55,146 @@ internal object LiveConversationProtocol {
 
     /**
      * GPT-Live's session (POST /v1/live/sessions, with [LIVE_ALPHA]): the
-     * voice model, and its Responses delegate with Live's tools, which this
-     * app runs. No `type`: the gateway's quicksilver call takes none.
+     * voice model, which hands tasks to this app (client delegation, as Codex
+     * does): Prism runs each on the assistant model. The chat so far comes as
+     * its first items. No `type`: the gateway's quicksilver call takes none.
      */
-    fun liveSession(instructions: String, tools: List<JsonObject>) = buildJsonObject {
+    fun liveSession(instructions: String, history: List<Pair<String, String>>) = buildJsonObject {
         put("model", LIVE_MODEL)
-        put("delegation", buildJsonObject {
-            put("type", "responses")
-            put("responses", buildJsonObject {
-                put("model", LIVE_DELEGATE)
-                put("instructions", instructions)
-                put("tools", buildJsonArray { tools.forEach { add(it) } })
-                put("tool_choice", "auto")
-                put("parallel_tool_calls", false)
+        put("instructions", instructions)
+        put("delegation", buildJsonObject { put("type", "client") })
+        val lines = history.takeLast(MAX_LIVE_HISTORY_LINES)
+        if (lines.isNotEmpty()) put("initial_items", buildJsonArray {
+            for ((role, text) in lines) add(buildJsonObject {
+                val user = role == "user"
+                put("type", "message")
+                put("role", if (user) "user" else "assistant")
+                put("content", buildJsonArray {
+                    add(buildJsonObject {
+                        put("type", if (user) "input_text" else "output_text")
+                        put("text", text.take(MAX_LIVE_APPEND_CHARS))
+                    })
+                })
             })
         })
     }
 
-    /** Earlier lines of the chat for a new GPT-Live session, as its context. */
-    fun liveHistory(lines: List<Pair<String, String>>): String? {
-        if (lines.isEmpty()) return null
-        val text = lines.joinToString("\n") { (role, line) -> (if (role == "user") "Owner: " else "You: ") + line.replace('\n', ' ') }
-        return liveContext("Earlier in this conversation:\n" + text.takeLast(MAX_LIVE_APPEND_CHARS))
-    }
-
-    /** Background for GPT-Live: known from now on, not said aloud. */
-    fun liveContext(text: String) = event("session.context.append") {
-        put("content", buildJsonArray {
-            add(buildJsonObject {
-                put("type", "input_text")
-                put("text", text.take(MAX_LIVE_APPEND_CHARS))
-            })
-        })
-    }
-
-    /** A delegate's function call result; GPT-Live's delegate goes on by itself. */
-    fun liveToolOutput(callId: String, output: String) = event("delegation.function_call_output.create") {
-        put("item", buildJsonObject {
-            put("type", "function_call_output")
-            put("call_id", callId)
-            put("output", output)
-        })
+    /** A task GPT-Live hands to this app (`delegation.created`): its item ID and what to do; null for another target. */
+    fun liveDelegation(event: JsonObject): Pair<String, String>? {
+        val item = event["item"] as? JsonObject ?: return null
+        if (item.string("type") != "delegation" || item.string("target") != "client") return null
+        val id = item.string("id").ifBlank { return null }
+        val task = (item["content"] as? JsonArray).orEmpty()
+            .mapNotNull { it as? JsonObject }
+            .filter { it.string("type") == "input_text" }
+            .joinToString("") { it.string("text") }
+        return id to task
     }
 
     /**
-     * What was typed, for GPT-Live: one text item (it takes one text part an
-     * item and no images), then a response.
+     * What a delegation found, for GPT-Live, in appends of at most
+     * [MAX_DELEGATION_APPEND_BYTES]: the result it says ([commentary] false),
+     * or a progress note it may mention while the task runs.
      */
-    fun liveUserMessage(parts: List<Part>) = userMessage(
-        listOf(Part.Text(parts.joinToString("\n") { part ->
+    fun liveDelegationReply(itemId: String, text: String, commentary: Boolean): List<String> =
+        utf8Chunks(text, MAX_DELEGATION_APPEND_BYTES).map { chunk ->
+            event("delegation.context.append") {
+                put("delegation_item_id", itemId)
+                put("channel", if (commentary) "commentary" else "speakable")
+                put("content", textContent(chunk))
+            }
+        }
+
+    /** Something GPT-Live should know from now on (the camera went on, say), as commentary rather than to say. */
+    fun liveContext(text: String) = event("session.context.append") {
+        put("channel", "commentary")
+        put("content", textContent(text.take(MAX_LIVE_APPEND_CHARS)))
+    }
+
+    /** A delegation's result whose session is gone, for the session now: GPT-Live says it. */
+    fun liveLateResult(text: String): List<String> = utf8Chunks(text, MAX_DELEGATION_APPEND_BYTES).map { chunk ->
+        event("session.context.append") {
+            put("channel", "speakable")
+            put("content", textContent(chunk))
+        }
+    }
+
+    private fun textContent(text: String) = buildJsonArray {
+        add(buildJsonObject {
+            put("type", "input_text")
+            put("text", text)
+        })
+    }
+
+    /** [text] in pieces of at most [maxBytes] UTF-8 bytes, never splitting a character. */
+    internal fun utf8Chunks(text: String, maxBytes: Int): List<String> {
+        if (text.isEmpty()) return listOf("")
+        val chunks = ArrayList<String>()
+        var start = 0
+        var bytes = 0
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val size = when {
+                cp < 0x80 -> 1
+                cp < 0x800 -> 2
+                cp < 0x10000 -> 3
+                else -> 4
+            }
+            if (bytes + size > maxBytes) {
+                chunks += text.substring(start, i)
+                start = i
+                bytes = 0
+            }
+            bytes += size
+            i += Character.charCount(cp)
+        }
+        chunks += text.substring(start)
+        return chunks
+    }
+
+    /**
+     * What was typed, for GPT-Live: one text part (it takes no images) as
+     * context it answers, as Codex sends typed text with client delegation
+     * (`response.item.create` needs Responses delegation).
+     */
+    fun liveUserMessage(parts: List<Part>) = event("session.context.append") {
+        put("content", textContent(parts.joinToString("\n") { part ->
             when (part) {
                 is Part.Text -> part.text
                 is Part.Image -> "(The owner attached a photo, which GPT-Live can't see.)"
             }
-        })),
-        "response.item.create",
-    )
+        }.take(MAX_LIVE_APPEND_CHARS)))
+    }
+
+    /**
+     * A delegated task for the assistant model: GPT-Live hands on the owner's
+     * words as it heard them ([heard], empty for typed text), so the recent
+     * conversation ([recent], role to line, latest last) says what they ask.
+     */
+    fun delegationTask(heard: String, recent: List<Pair<String, String>>): String = buildString {
+        val lines = recent.takeLast(MAX_TASK_LINES)
+        if (lines.isNotEmpty()) {
+            appendLine("The conversation with Live so far, latest last:")
+            for ((role, line) in lines) appendLine((if (role == "user") "Owner: " else "Live: ") + line.replace('\n', ' ').take(MAX_TASK_LINE_CHARS))
+            appendLine()
+        }
+        if (heard.isNotBlank()) appendLine("Live handed you the owner's words as it heard them: \"${heard.trim()}\"")
+        append("Do what the owner's latest words ask.")
+    }
 
     /** About 500 tokens, GPT-Live's limit for one append. */
     private const val MAX_LIVE_APPEND_CHARS = 1_800
+    /** What Codex sends in one delegation append. */
+    private const val MAX_DELEGATION_APPEND_BYTES = 500
+    /** The chat lines a delegated task comes with, and how much of each. */
+    private const val MAX_TASK_LINES = 8
+    private const val MAX_TASK_LINE_CHARS = 600
+    /** The chat lines a new GPT-Live session starts with. */
+    private const val MAX_LIVE_HISTORY_LINES = 12
     const val LIVE_MODEL = "gpt-live-1.2"
     /** The header ChatGPT's GPT-Live calls need (its second quicksilver protocol). */
     const val LIVE_ALPHA = "quicksilver=v2"
-    /** The Responses model GPT-Live hands tasks (and camera frames) to. */
-    const val LIVE_DELEGATE = "gpt-6.3-astra"
 
     fun text(role: String, text: String) = event("conversation.item.create") {
         put("item", buildJsonObject {

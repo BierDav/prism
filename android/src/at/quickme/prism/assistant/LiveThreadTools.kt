@@ -4,6 +4,7 @@ import android.content.Context
 import at.quickme.prism.PrismApi
 import at.quickme.prism.Settings
 import at.quickme.prism.assistant.LiveConversationProtocol.string
+import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.shared.LiveInboxItem
 import at.quickme.prism.shared.PrismClient
 import at.quickme.prism.shared.PrismError
@@ -43,7 +44,9 @@ internal class LiveThreadTools(private val context: Context) {
     private fun opt(name: String, description: String, type: String = "string", values: List<String>? = null) =
         Field(name, description, type, required = false, values = values)
 
-    val schemas = listOf(
+    private class Spec(val name: String, val description: String, val fields: List<Field>)
+
+    private val specs = listOf(
         schema("list_threads", "Find T3 threads by title or project.", f("query", "Title or project, or empty to list recent threads")),
         schema("read_thread", "Read a page of a T3 thread, newest first: its messages, or its file changes and commands (view `changes`) for a code walk. Pass `before` from the last page's earlierPosition for older items.",
             f("id", "Thread ID from list_threads"),
@@ -69,6 +72,36 @@ internal class LiveThreadTools(private val context: Context) {
             f("id", "Request ID from list_questions"),
             f("answers", "JSON object mapping each question item ID to an array of answers")),
     )
+
+    /** The tools as Realtime function schemas, for gpt-realtime. */
+    val schemas = specs.map(::json)
+
+    /**
+     * The tools for GPT-Live's delegate, the assistant model (AssistantSession.liveDelegate).
+     * What check_inbox hands it goes to [read], marked read once Live has the task's result.
+     */
+    fun assistantTools(read: MutableList<LiveInboxItem>, current: () -> Boolean): List<AssistantTool> = specs.map { spec ->
+        object : AssistantTool(
+            spec.name,
+            spec.description,
+            required = spec.fields.filter { it.required }.map(::parameter),
+            optional = spec.fields.filterNot { it.required }.map(::parameter),
+        ) {
+            override suspend fun run(args: Args): ToolOutput {
+                val callId = "delegate-" + PrismClient.requestId()
+                val result = this@LiveThreadTools.run(Call(callId, spec.name, args.json), current, read)
+                delivered(callId)?.let(read::addAll)
+                return ToolOutput(result)
+            }
+        }
+    }
+
+    private fun parameter(field: Field) = when {
+        field.values != null -> choiceParam(field.name, field.description, *field.values.toTypedArray())
+        field.type == "integer" -> intParam(field.name, field.description)
+        field.type == "boolean" -> boolParam(field.name, field.description)
+        else -> stringParam(field.name, field.description)
+    }
 
     fun completedCalls(response: JsonObject): List<Call> =
         (response["output"] as? JsonArray).orEmpty().mapNotNull { item ->
@@ -96,7 +129,8 @@ internal class LiveThreadTools(private val context: Context) {
         }
     }
 
-    suspend fun run(call: Call, current: () -> Boolean): String {
+    /** Runs [call]; check_inbox leaves out what [seen] has (a delegate's task holds reports until Live has its result). */
+    suspend fun run(call: Call, current: () -> Boolean, seen: List<LiveInboxItem> = emptyList()): String {
         val args = call.args ?: return "Invalid arguments."
         val id = args.string("id").trim()
         if (!current()) return "The owner interrupted this request."
@@ -125,7 +159,7 @@ internal class LiveThreadTools(private val context: Context) {
                     if (watch.isEmpty()) return "Provide a watch ID."
                     if (PrismApi.call(context) { cancelLiveWatch(watch) }) "Cancelled the watch." else "That watch had already ended."
                 }
-                "check_inbox" -> checkInbox(call.id)
+                "check_inbox" -> checkInbox(call.id, seen)
                 "set_attention" -> when (args.string("mode")) {
                     "focus" -> { inbox?.changeFocus(true); "Focus is on: updates wait silently until the owner asks." }
                     "normal" -> { inbox?.changeFocus(false); "Focus is off: Live may briefly announce watches the owner opted in to." }
@@ -261,10 +295,10 @@ internal class LiveThreadTools(private val context: Context) {
             (if (w.announce) " | announced" else " | silent")
     }.ifBlank { "No open watches." }
 
-    private suspend fun checkInbox(callId: String): String {
+    private suspend fun checkInbox(callId: String, seen: List<LiveInboxItem>): String {
         val inbox = inbox ?: return "Live's inbox isn't running."
         val (items, unread) = try {
-            inbox.unreadNow()
+            inbox.unreadNow { item -> seen.any { it.key == item.key && it.version == item.version } }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -322,20 +356,22 @@ internal class LiveThreadTools(private val context: Context) {
 
     private fun parse(text: String): JsonObject? = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull()
 
-    private fun schema(name: String, description: String, vararg fields: Field) = buildJsonObject {
+    private fun schema(name: String, description: String, vararg fields: Field) = Spec(name, description, fields.toList())
+
+    private fun json(spec: Spec) = buildJsonObject {
         put("type", "function")
-        put("name", name)
-        put("description", description)
+        put("name", spec.name)
+        put("description", spec.description)
         put("parameters", buildJsonObject {
             put("type", "object")
             put("properties", buildJsonObject {
-                for (field in fields) put(field.name, buildJsonObject {
+                for (field in spec.fields) put(field.name, buildJsonObject {
                     put("type", field.type)
                     put("description", field.description)
                     field.values?.let { values -> put("enum", buildJsonArray { values.forEach { add(JsonPrimitive(it)) } }) }
                 })
             })
-            put("required", buildJsonArray { for (field in fields.filter { it.required }) add(JsonPrimitive(field.name)) })
+            put("required", buildJsonArray { for (field in spec.fields.filter { it.required }) add(JsonPrimitive(field.name)) })
             put("additionalProperties", false)
         })
     }

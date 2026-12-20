@@ -30,6 +30,7 @@ import androidx.compose.runtime.snapshotFlow
 import at.quickme.prism.AudioContext
 import at.quickme.prism.PrismAssistantService
 import at.quickme.prism.R
+import at.quickme.prism.shared.LiveInboxItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -61,11 +62,21 @@ internal object LiveCall {
         }
         val id = target.conversationId
         lateinit var conversation: LiveConversation
+        // The delegate's memory across this call's tasks (they run one after another).
+        var memory: List<ai.koog.prompt.message.Message>? = null
         val tools = LiveThreadTools(app)
         conversation = LiveConversation(app, scope, tools,
             onUser = { target.liveSaid(id, it) },
             onAnswer = { target.liveAnswered(id, it) },
             onNotice = { target.liveNoted(id, it) },
+            // GPT-Live's tasks: the assistant model, with Live's thread tools while this call runs.
+            delegate = { task, camera, progress ->
+                val read = ArrayList<LiveInboxItem>()
+                val done = target.liveDelegate(id, task, camera, tools.assistantTools(read) { current === conversation }, memory, progress)
+                memory = done.memory
+                // Reports from a task that failed may never have reached the model: they stay unread.
+                LiveDelegate.Done(done.text, if (done.failed) emptyList() else read)
+            },
             onEnd = { error ->
                 if (current === conversation) {
                     current = null
