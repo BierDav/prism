@@ -35,6 +35,13 @@ object SystemPrompt {
         if (!c.matrix) appendLine("Matrix is unavailable on this phone.")
     }
 
+    /** What the assistant model is told when it works for Prism Live (AssistantSession.liveDelegate). */
+    const val LIVE_DELEGATE = "\nYou work for Prism Live: the owner is talking with Live, a voice model, which handed you this task in its own words. " +
+        "Do it with your tools, then answer in one to three short plain sentences that Live will say aloud: what you did, found or couldn't do. " +
+        "No Markdown, lists or links. Cards you show with show_ui appear in the owner's chat. " +
+        "If you need a decision from the owner, ask it in one sentence and stop. An attached camera.jpg is what the owner's camera shows right now. " +
+        "Here list_threads and send_message take the place of list_t3_threads and send_to_t3_thread: they reach every T3 thread, and send_message queues unless the owner said to steer or restart.\n"
+
     /** The phone's state for one turn. */
     data class Context(
         /** "Tuesday, 24 November 2026, 18:15", in the phone's time zone. */

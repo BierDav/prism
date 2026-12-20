@@ -54,6 +54,7 @@ import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoSink
 import org.webrtc.VideoSource
+import org.webrtc.VideoFrame
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
 
@@ -284,6 +285,56 @@ internal class LiveRtc(
         camera?.removeSink(sink)
     }
 
+    /** The camera's next frame as an upright JPEG, for a task Live hands on; null with the camera off or no frame in time. */
+    suspend fun snapshot(): ByteArray? {
+        val track = camera ?: return null
+        val shot = CompletableDeferred<ByteArray?>()
+        val sink = VideoSink { frame -> if (!shot.isCompleted) shot.complete(runCatching { jpeg(frame) }.getOrNull()) }
+        track.addSink(sink)
+        return try {
+            withTimeoutOrNull(SNAPSHOT_MS) { shot.await() }
+        } finally {
+            if (camera === track) track.removeSink(sink)
+        }
+    }
+
+    /** [frame] as a JPEG, turned upright. Runs on the capture thread, while the frame is valid. */
+    private fun jpeg(frame: VideoFrame): ByteArray {
+        val i420 = frame.buffer.toI420() ?: error("no I420 frame")
+        val bytes = try {
+            val width = i420.width
+            val height = i420.height
+            val chromaWidth = (width + 1) / 2
+            val chromaHeight = (height + 1) / 2
+            val nv21 = ByteArray(width * height + 2 * chromaWidth * chromaHeight)
+            val y = i420.dataY
+            for (row in 0 until height) {
+                y.position(row * i420.strideY)
+                y.get(nv21, row * width, width)
+            }
+            val u = i420.dataU
+            val v = i420.dataV
+            var out = width * height
+            for (row in 0 until chromaHeight) for (col in 0 until chromaWidth) {
+                nv21[out++] = v.get(row * i420.strideV + col)
+                nv21[out++] = u.get(row * i420.strideU + col)
+            }
+            val stream = java.io.ByteArrayOutputStream()
+            android.graphics.YuvImage(nv21, android.graphics.ImageFormat.NV21, width, height, null)
+                .compressToJpeg(android.graphics.Rect(0, 0, width, height), SNAPSHOT_QUALITY, stream)
+            stream.toByteArray()
+        } finally {
+            i420.release()
+        }
+        if (frame.rotation == 0) return bytes
+        val bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return bytes
+        val upright = android.graphics.Bitmap.createBitmap(
+            bitmap, 0, 0, bitmap.width, bitmap.height,
+            android.graphics.Matrix().apply { postRotate(frame.rotation.toFloat()) }, true,
+        )
+        return java.io.ByteArrayOutputStream().also { upright.compress(android.graphics.Bitmap.CompressFormat.JPEG, SNAPSHOT_QUALITY, it) }.toByteArray()
+    }
+
     private fun stopCamera() {
         val cam = capturer ?: return
         capturer = null
@@ -395,6 +446,8 @@ internal class LiveRtc(
         private const val CAMERA_WIDTH = 1280
         private const val CAMERA_HEIGHT = 720
         private const val CAMERA_FPS = 24
+        private const val SNAPSHOT_MS = 1_500L
+        private const val SNAPSHOT_QUALITY = 85
 
         /** The one EGL context the camera, its encoder and the previews share. */
         val egl: EglBase by lazy {

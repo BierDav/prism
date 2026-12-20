@@ -86,6 +86,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
@@ -162,6 +163,95 @@ class AssistantSession(
         val said = liveHistory().lastOrNull()?.takeIf { it.first == "user" }?.second
         if (said != null) history = Harness.withLocalExchange(history, said, text)
         apply(Event.Answer(text))
+    }
+
+    /** A task Live handed on, done: what Live says, and the delegate's memory for the call's next task. */
+    internal class LiveDelegation(val text: String, val memory: List<Message>, val failed: Boolean = false)
+
+    /**
+     * Does a task GPT-Live handed on (LiveConversation.runDelegation) on the
+     * assistant model, with all of Prism's tools and Live's thread tools
+     * ([liveTools], which find and send to every T3 thread, so the narrower
+     * list_t3_threads and send_to_t3_thread stay out). Its tool calls show in
+     * the chat as work steps ([progress] hears each), and its answer goes back
+     * for Live to say, so Live's words are the chat's answer. The delegate
+     * keeps its own [memory] for the call (the chat's history the first time):
+     * the chat's history gets Live's spoken exchanges, not the task's steps.
+     * [camera] is the camera's view while it is on; no frame stays in memory.
+     */
+    internal suspend fun liveDelegate(
+        id: String,
+        task: String,
+        camera: AssistAttachment?,
+        liveTools: List<AssistantTool>,
+        memory: List<Message>?,
+        progress: (String) -> Unit,
+    ): LiveDelegation = withContext(Dispatchers.Main.immediate) {
+        val start = memory ?: history
+        if (conversationId != id || handoff != null) return@withContext LiveDelegation("This chat has moved on; Prism didn't do it.", start, failed = true)
+        val model = AssistantModel.forTurn(app) ?: return@withContext LiveDelegation(Problems.NO_MODEL, start, failed = true)
+        val m = matrix.also { matrixClient = it }
+        val phone = phoneTools(context, ScreenCapture.None, TurnGuard.turn(null)).filterNot { it.name == Tools.SCREENSHOT }
+        val delegates = phone + homeTools(app) + matrixTools(m) +
+            t3Tools(app).filterNot { it.name == Tools.LIST_T3 || it.name == Tools.SEND_T3 } + webTools(app) +
+            waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app)
+        val tools = listOf(prismRunTool(delegates)) + liveTools + browserTools(app) { context } +
+            uiTools({ ref -> transcript.modelSurface(ref) }, { ref -> transcript.surface(ref)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
+        val harness = Harness(
+            Gateway(Settings.assistantUrl(app), Settings.assistantApiKey(app), model, Settings.deviceName(app)),
+            tools = tools,
+            systemPrompt = {
+                SystemPrompt.build(
+                    SystemPrompt.Context(
+                        now = ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy, HH:mm", Locale.ENGLISH)),
+                        timeZone = ZonedDateTime.now().zone.id,
+                        device = Settings.deviceName(app),
+                        battery = batteryText(app),
+                        matrix = m.configured,
+                        call = AudioContext.now(app).describe(),
+                    ),
+                ) + SystemPrompt.LIVE_DELEGATE
+            },
+            prepareImage = ::scaleImage,
+        )
+        var answer = ""
+        var kept = start
+        try {
+            kept = harness.run(
+                start, task, listOfNotNull(camera),
+                emit = { e ->
+                    when (e) {
+                        // Live shows what the owner said and says the answer itself.
+                        is Event.Said, is Event.Failed -> Unit
+                        is Event.Answer -> answer = e.text
+                        else -> {
+                            if (e is Event.ToolStarted) progress(e.label)
+                            withContext(Dispatchers.Main) { if (conversationId == id) apply(e) }
+                        }
+                    }
+                },
+                saved = { kept = it },
+            )
+            LiveDelegation(answer.ifBlank { "Done." }, Harness.withoutFiles(kept))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Live's task failed (${e.javaClass.simpleName})")
+            LiveDelegation(
+                Problems.of(e.message.orEmpty(), model, connection = e is java.io.IOException || e.cause is java.io.IOException),
+                Harness.withoutFiles(kept),
+                failed = true,
+            )
+        } finally {
+            harness.close()
+            // A step cut off (the call ended) shows as ended, not running.
+            withContext(NonCancellable) {
+                if (conversationId == id && !running) {
+                    transcript = transcript.settled()
+                    save()
+                }
+            }
+        }
     }
 
     /** The conversation's ID in Rocky (Conversations.newId). */
