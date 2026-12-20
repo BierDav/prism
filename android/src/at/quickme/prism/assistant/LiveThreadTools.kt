@@ -89,7 +89,7 @@ internal class LiveThreadTools(private val context: Context) {
         ) {
             override suspend fun run(args: Args): ToolOutput {
                 val callId = "delegate-" + PrismClient.requestId()
-                val result = this@LiveThreadTools.run(Call(callId, spec.name, args.json), current)
+                val result = this@LiveThreadTools.run(Call(callId, spec.name, args.json), current, read)
                 delivered(callId)?.let(read::addAll)
                 return ToolOutput(result)
             }
@@ -129,7 +129,8 @@ internal class LiveThreadTools(private val context: Context) {
         }
     }
 
-    suspend fun run(call: Call, current: () -> Boolean): String {
+    /** Runs [call]; check_inbox leaves out what [seen] has (a delegate's task holds reports until Live has its result). */
+    suspend fun run(call: Call, current: () -> Boolean, seen: List<LiveInboxItem> = emptyList()): String {
         val args = call.args ?: return "Invalid arguments."
         val id = args.string("id").trim()
         if (!current()) return "The owner interrupted this request."
@@ -158,7 +159,7 @@ internal class LiveThreadTools(private val context: Context) {
                     if (watch.isEmpty()) return "Provide a watch ID."
                     if (PrismApi.call(context) { cancelLiveWatch(watch) }) "Cancelled the watch." else "That watch had already ended."
                 }
-                "check_inbox" -> checkInbox(call.id)
+                "check_inbox" -> checkInbox(call.id, seen)
                 "set_attention" -> when (args.string("mode")) {
                     "focus" -> { inbox?.changeFocus(true); "Focus is on: updates wait silently until the owner asks." }
                     "normal" -> { inbox?.changeFocus(false); "Focus is off: Live may briefly announce watches the owner opted in to." }
@@ -294,10 +295,10 @@ internal class LiveThreadTools(private val context: Context) {
             (if (w.announce) " | announced" else " | silent")
     }.ifBlank { "No open watches." }
 
-    private suspend fun checkInbox(callId: String): String {
+    private suspend fun checkInbox(callId: String, seen: List<LiveInboxItem>): String {
         val inbox = inbox ?: return "Live's inbox isn't running."
         val (items, unread) = try {
-            inbox.unreadNow()
+            inbox.unreadNow { item -> seen.any { it.key == item.key && it.version == item.version } }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

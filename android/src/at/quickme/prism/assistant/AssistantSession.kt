@@ -166,7 +166,7 @@ class AssistantSession(
     }
 
     /** A task Live handed on, done: what Live says, and the delegate's memory for the call's next task. */
-    internal class LiveDelegation(val text: String, val memory: List<Message>)
+    internal class LiveDelegation(val text: String, val memory: List<Message>, val failed: Boolean = false)
 
     /**
      * Does a task GPT-Live handed on (LiveConversation.runDelegation) on the
@@ -188,8 +188,8 @@ class AssistantSession(
         progress: (String) -> Unit,
     ): LiveDelegation = withContext(Dispatchers.Main.immediate) {
         val start = memory ?: history
-        if (conversationId != id || handoff != null) return@withContext LiveDelegation("This chat has moved on; Prism didn't do it.", start)
-        val model = AssistantModel.forTurn(app) ?: return@withContext LiveDelegation(Problems.NO_MODEL, start)
+        if (conversationId != id || handoff != null) return@withContext LiveDelegation("This chat has moved on; Prism didn't do it.", start, failed = true)
+        val model = AssistantModel.forTurn(app) ?: return@withContext LiveDelegation(Problems.NO_MODEL, start, failed = true)
         val m = matrix.also { matrixClient = it }
         val phone = phoneTools(context, ScreenCapture.None, TurnGuard.turn(null)).filterNot { it.name == Tools.SCREENSHOT }
         val delegates = phone + homeTools(app) + matrixTools(m) +
@@ -240,6 +240,7 @@ class AssistantSession(
             LiveDelegation(
                 Problems.of(e.message.orEmpty(), model, connection = e is java.io.IOException || e.cause is java.io.IOException),
                 Harness.withoutFiles(kept),
+                failed = true,
             )
         } finally {
             harness.close()

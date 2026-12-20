@@ -107,9 +107,9 @@ internal class LiveInbox(
     }
 
     /** For `check_inbox`: the unread items now (the caller acks them once delivered). */
-    suspend fun unreadNow(limit: Int = 10): Pair<List<LiveInboxItem>, Int> {
+    suspend fun unreadNow(limit: Int = 10, skip: (LiveInboxItem) -> Boolean = { false }): Pair<List<LiveInboxItem>, Int> {
         loadInbox()
-        return items.take(limit) to unread
+        return items.filterNot(skip).take(limit) to unread
     }
 
     /** [delivered] reached the owner: read. */
