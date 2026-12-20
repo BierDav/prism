@@ -95,6 +95,8 @@ internal class LiveConversation(
     var frontCamera by mutableStateOf(false)
         private set
     private var liveRetry = 0
+    /** When the GPT-Live session in use became ready: one that held a while counts no drop against the next. */
+    private var liveReadyAt = 0L
     private var liveLevels: Job? = null
     /** Who speaks in GPT-Live's turn under way: the owner (true), Live (false), or no one. */
     private var liveSpeaker: Boolean? = null
@@ -299,7 +301,13 @@ internal class LiveConversation(
         log("gpt-live connecting retry=$liveRetry")
         // The call's mode first: GPT-Live's voice (a voice call's stream) is then Live's, not another app's call.
         if (!held) startCommunicationAudio(output = false)
-        val session = LiveRtc(context, scope, onEvent = { receiveLive(it) }, onLost = { liveLost(it) })
+        val session = try {
+            LiveRtc(context, scope, onEvent = { receiveLive(it) }, onLost = { liveLost(it) }, onCameraLost = ::cameraLost)
+        } catch (e: RuntimeException) {
+            log("gpt-live couldn't start WebRTC $e", warning = true)
+            useRealtime("GPT-Live couldn't start on this phone: Live uses gpt-realtime, without video.")
+            return
+        }
         rtc = session
         scope.launch {
             try {
@@ -328,23 +336,35 @@ internal class LiveConversation(
                     refused != null -> "GPT-Live didn't start (${refused.code}): Live uses gpt-realtime, without video."
                     else -> "GPT-Live couldn't connect: Live uses gpt-realtime, without video."
                 }
-                videoOn = false
-                onNotice(note)
-                // gpt-realtime brings its own speaker: the route starts again with it.
-                releaseCommunicationAudio()
-                connect()
+                useRealtime(note)
             }
         }
     }
 
+    /** Live goes on with gpt-realtime, [note] saying so in the chat. */
+    private fun useRealtime(note: String) {
+        videoOn = false
+        onNotice(note)
+        // gpt-realtime brings its own speaker: the route starts again with it.
+        releaseCommunicationAudio()
+        connect()
+    }
+
+    /** The camera failed or was taken: off, as the composer shows it. */
+    private fun cameraLost(reason: String) {
+        log("gpt-live camera lost $reason", warning = true)
+        rtc?.camera(false)
+        videoOn = false
+    }
+
     private fun liveReady(session: LiveRtc) {
-        liveRetry = 0
+        liveReadyAt = SystemClock.elapsedRealtime()
         ready = true
-        startCommunicationAudio(output = false)
+        if (!held) startCommunicationAudio(output = false)
         LiveConversationProtocol.liveHistory(history())?.let(session::send)
         session.micEnabled(!muted && !held && announcing == null)
         session.voiceEnabled(!held)
-        if (videoOn && !session.camera(true, back = !frontCamera)) videoOn = false
+        if (videoOn && (held || !session.camera(true, back = !frontCamera))) videoOn = false
         log("gpt-live ready video=${session.canSendVideo}")
         if (!started) {
             started = true
@@ -380,6 +400,7 @@ internal class LiveConversation(
     private fun liveLost(reason: String) {
         val session = rtc ?: return
         log("gpt-live disconnected reason=$reason", warning = true)
+        if (ready && SystemClock.elapsedRealtime() - liveReadyAt > STABLE_SESSION_MS) liveRetry = 0
         rtc = null
         ready = false
         liveLevels?.cancel()
@@ -388,12 +409,10 @@ internal class LiveConversation(
         session.close()
         if (ended) return
         if (!started || liveRetry >= 2) {
-            videoOn = false
-            if (started) onNotice("GPT-Live dropped: Live goes on with gpt-realtime, without video.")
-            else onNotice("GPT-Live couldn't connect: Live uses gpt-realtime, without video.")
-            // gpt-realtime brings its own speaker: the route starts again with it.
-            releaseCommunicationAudio()
-            connect()
+            useRealtime(
+                if (started) "GPT-Live dropped: Live goes on with gpt-realtime, without video."
+                else "GPT-Live couldn't connect: Live uses gpt-realtime, without video.",
+            )
             return
         }
         if (!held) phase = Phase.Reconnecting
@@ -624,6 +643,10 @@ internal class LiveConversation(
                 stopAnnouncement()
                 held = true
                 finishLiveLine()
+                if (videoOn) {
+                    session.camera(false)
+                    videoOn = false
+                }
                 phase = Phase.OnHold
                 releaseCommunicationAudio()
                 AssistFocus.release()
@@ -1332,6 +1355,8 @@ internal class LiveConversation(
         private const val NO_GATEWAY = "Set up an HTTPS assistant gateway to go Live."
         /** Until when ChatGPT's voice limit keeps GPT-Live away (ms since the epoch): gpt-realtime till then. */
         @Volatile private var gptLiveBackAt = 0L
+        /** A GPT-Live session up this long dropped by chance: its drop doesn't count toward gpt-realtime. */
+        private const val STABLE_SESSION_MS = 5 * 60_000L
         /** GPT-Live's voice above this (16-bit RMS) counts as speaking. */
         private const val VOICE_FLOOR = 300f
         /** How long GPT-Live's voice is quiet before it counts as done. */
