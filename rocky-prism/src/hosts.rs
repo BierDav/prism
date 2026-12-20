@@ -1153,10 +1153,13 @@ impl PrismClient {
         {
             return Ok(false);
         }
-        let hosts = self.hosts().await?;
-        Ok(hosts
-            .iter()
-            .any(|h| h.machine == machine && h.node.eq_ignore_ascii_case(&own_node)))
+        let registration = self
+            .get_setting(&format!("{HOST_SETTING_PREFIX}{machine}"))
+            .await?
+            .and_then(|value| serde_json::from_str::<HostEntry>(&value).ok());
+        Ok(registration.is_some_and(|host| {
+            host.machine == machine && host.node.eq_ignore_ascii_case(&own_node)
+        }))
     }
 
     async fn read_leader_mark(&self, key: &str) -> Result<Option<LeaderMark>, PrismError> {
