@@ -110,7 +110,7 @@ internal class LiveConversation(
     private var headsetRoute: Int? = null
     private val communicationRouteChanged = AudioManager.OnCommunicationDeviceChangedListener { device ->
         if (communicationMode) {
-            playback?.route = device
+            output?.route = device
             log("output route type=" + device?.type)
         }
     }
@@ -129,7 +129,14 @@ internal class LiveConversation(
     private var discardAudio = false
     private var turnVersion = 0
     private var playback: LivePlayback? = null
+    /** The call's speaker while communication audio is on; its reference feeds the echo canceller. */
+    private var output: LiveOutput? = null
+    private var outputJob: Job? = null
     @Volatile private var renderReference: LiveRenderReference? = null
+    /** Resumes a reply paused for speech the gateway didn't confirm (pauseForSpeech). */
+    private var interruptionCheck: Job? = null
+    /** When the microphone last heard speech while a reply was paused. */
+    private var heardSpeechAt = 0L
     private var playbackSocket: WebSocket? = null
     private var audioItem = ""
     private var contentIndex = 0
@@ -222,6 +229,9 @@ internal class LiveConversation(
         tts = TextToSpeech(context) { status ->
             scope.launch {
                 ttsReady = status == TextToSpeech.SUCCESS
+                if (ttsReady && (tts?.setLanguage(java.util.Locale.ENGLISH) ?: TextToSpeech.LANG_NOT_SUPPORTED) < TextToSpeech.LANG_AVAILABLE) {
+                    log("English TTS unavailable, using the default voice for local notices", warning = true)
+                }
                 tts?.setAudioAttributes(AudioContext.ASSISTANT)
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
@@ -633,6 +643,38 @@ internal class LiveConversation(
         audioManager.addOnCommunicationDeviceChangedListener(context.mainExecutor, communicationRouteChanged)
         audioManager.registerAudioDeviceCallback(routeChanges, Handler(Looper.getMainLooper()))
         updateCommunicationRoute()
+        startOutput()
+    }
+
+    /** Starts the call's speaker; it plays silence until a reply comes. */
+    private fun startOutput() {
+        if (outputJob?.isActive == true) return
+        val speaker = LiveOutput(audioManager.communicationDevice)
+        output = speaker
+        renderReference = speaker.reference
+        outputJob = scope.launch {
+            try {
+                speaker.run { reason ->
+                    val stats = speaker.diagnostics()
+                    scope.launch { log("output track stopped reason=$reason $stats", warning = true) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (output === speaker) {
+                    output = null
+                    renderReference = null
+                    if (playback != null) playbackFailed("audio output failed (" + e.javaClass.simpleName + ")")
+                }
+            }
+        }
+    }
+
+    private fun stopOutput() {
+        outputJob?.cancel()
+        outputJob = null
+        output = null
+        renderReference = null
     }
 
     private fun updateCommunicationRoute() {
@@ -668,6 +710,7 @@ internal class LiveConversation(
     }
 
     private fun releaseCommunicationAudio() {
+        stopOutput()
         if (!communicationMode) return
         communicationMode = false
         headsetRoute = null
@@ -699,8 +742,10 @@ internal class LiveConversation(
                     val rate = LiveConversationProtocol.SAMPLE_RATE
                     val minimum = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
                     check(minimum > 0)
+                    // Room for the main thread's stalls: a dropped mic frame would put the
+                    // microphone out of step with the playback reference.
                     val mic = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate,
-                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minimum, FRAME_BYTES * 4))
+                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minimum, FRAME_BYTES * 25))
                     val session = mic.audioSessionId
                     val micRoute = AudioRouting.OnRoutingChangedListener {
                         Log.d("PrismLive", "Microphone audio device type: ${it.routedDevice?.type}")
@@ -713,6 +758,7 @@ internal class LiveConversation(
                             echo = runCatching { AcousticEchoCanceler.create(session) }.getOrNull()
                             runCatching { echo?.setEnabled(true) }
                         }
+                        if (!softwareEcho.available) log("software echo cancellation unavailable", warning = true)
                         AudioContext.liveRecording(context, session, active = true)
                         mic.addOnRoutingChangedListener(micRoute, Handler(Looper.getMainLooper()))
                         mic.startRecording()
@@ -720,16 +766,41 @@ internal class LiveConversation(
                         val reference = ByteArray(FRAME_BYTES)
                         val interruption = LiveInterruption()
                         var previousSource: LiveRenderReference? = null
+                        var previousTrack = 0
+                        var replyFrames = 0
+                        var replyPeak = 0f
+                        // Leave two frames of headroom for capture and scheduling jitter.
+                        val overrunMs = mic.bufferSizeInFrames * 1_000L / rate - 40L
+                        var lastReadAt = SystemClock.elapsedRealtime()
                         while (isActive) {
+                            // A long main-thread stall can overflow AudioRecord. Discard its stale
+                            // backlog and align the next fresh frame with the current speaker head.
+                            if (SystemClock.elapsedRealtime() - lastReadAt >= overrunMs) {
+                                var remaining = mic.bufferSizeInFrames * 2
+                                while (remaining > 0 && isActive) {
+                                    val drained = mic.read(bytes, 0, minOf(bytes.size, remaining), AudioRecord.READ_NON_BLOCKING)
+                                    check(drained >= 0)
+                                    if (drained == 0) break
+                                    remaining -= drained
+                                }
+                                renderReference?.resync()
+                                softwareEcho.reset()
+                                interruption.reset()
+                                log("realigned echo reference after microphone stall")
+                            }
                             val capturedFor = captureSocket
                             val frameStartedAt = SystemClock.elapsedRealtime()
+                            lastReadAt = frameStartedAt
                             val count = mic.read(bytes, 0, bytes.size, AudioRecord.READ_BLOCKING)
                             check(count >= 0)
                             if (count > 0) {
                                 val source = renderReference
-                                if (source !== previousSource) {
+                                if (source != null && (source !== previousSource || source.track != previousTrack)) {
+                                    // A new speaker track plays with a new output delay.
+                                    softwareEcho.reset()
                                     interruption.reset()
                                     previousSource = source
+                                    previousTrack = source.track
                                 }
                                 val fullFrame = count == FRAME_BYTES
                                 if (fullFrame && softwareEcho.available) {
@@ -739,20 +810,35 @@ internal class LiveConversation(
                                 val clean = fullFrame && softwareEcho.available
                                 val pcm = if (clean) softwareEcho.clean else bytes
                                 val rms = pcmRms(pcm, 0, count)
-                                withContext(Dispatchers.Main) {
+                                val rawRms = if (clean) pcmRms(bytes, 0, count) else rms
+                                val replying = withContext(Dispatchers.Main) {
+                                    var audible = false
                                     if (capturedFor != null && socket === capturedFor && !held && !muted) {
                                         val now = SystemClock.elapsedRealtime()
                                         val localAudio = !announcementGate.allowsInput(frameStartedAt, now, announcing != null) ||
                                             earcons.mayBeAudible(frameStartedAt, LiveMicGate.TAIL_MS)
-                                        val fallbackAllows = allowsMicrophone(mic, frameStartedAt)
+                                        val player = playback
+                                        // A possible interruption paused the reply: the speaker is quiet.
+                                        val paused = player?.paused == true
+                                        val speakerAudible = !allowsMicrophone(mic, frameStartedAt)
+                                        audible = speakerAudible && !paused
                                         val frames = when {
                                             localAudio -> emptyList()
-                                            clean && source != null && source === renderReference ->
-                                                interruption.accept(pcm, softwareEcho.speechScore, rms)
-                                            fallbackAllows -> listOf(pcm)
+                                            paused -> {
+                                                if (clean) interruption.accept(pcm, softwareEcho.speechScore, rms, rawRms)
+                                                if (interruption.voiced) heardSpeechAt = now
+                                                listOf(pcm)
+                                            }
+                                            !speakerAudible -> listOf(pcm)
+                                            // Speech over the speaker must stand out from what the
+                                            // echo canceller leaves of the reply.
+                                            clean -> interruption.accept(pcm, softwareEcho.speechScore, rms, rawRms)
                                             else -> emptyList()
                                         }
-                                        if (localAudio) interruption.reset()
+                                        if (localAudio || (!speakerAudible && !paused)) interruption.reset()
+                                        if (speakerAudible && !paused && frames.isNotEmpty() && player != null && player in liveReplies) {
+                                            pauseForSpeech(player)
+                                        }
                                         val micLevel = if (frames.isEmpty()) 0f else rms
                                         level = (micLevel / 32768f * 5f).coerceIn(0f, 1f)
                                         if (phase != Phase.Speaking) audioLevel = micLevel
@@ -764,6 +850,15 @@ internal class LiveConversation(
                                             if (!send(LiveConversationProtocol.event("input_audio_buffer.append") { put("audio", encoded) })) break
                                         }
                                     } else interruption.reset()
+                                    audible
+                                }
+                                if (replying) {
+                                    replyFrames++
+                                    replyPeak = maxOf(replyPeak, rms)
+                                } else if (replyFrames > 0) {
+                                    logEcho(softwareEcho, replyFrames, replyPeak)
+                                    replyFrames = 0
+                                    replyPeak = 0f
                                 }
                             }
                             if (count == 0) delay(20)
@@ -785,13 +880,49 @@ internal class LiveConversation(
         }
     }
 
+    /** What the echo canceller left of the last speaker reply (speech over it included), for the call log. Recorder thread. */
+    private fun logEcho(echo: LiveEcho, frames: Int, peak: Float) {
+        val (erl, erle, delayMs) = echo.stats()
+        log("reply echo frames=$frames peakCleanRms=${peak.toInt()} erlDb=$erl erleDb=$erle delayMs=$delayMs")
+    }
+
+    /**
+     * Whether the microphone can go straight to the gateway: no reply audible
+     * on the speaker, and none in the last [LiveMicGate.TAIL_MS]. A reply on a
+     * headset, or one paused for a possible interruption, leaves it open.
+     */
     private fun allowsMicrophone(mic: AudioRecord, frameStartedAt: Long): Boolean {
-        val speakerReply = liveReplies.isNotEmpty() && run {
+        val audible = liveReplies.filter { !it.paused }
+        val speakerReply = audible.isNotEmpty() && run {
             val output = headsetRoute?.let { id -> audioManager.communicationDevice?.takeIf { it.id == id } }
             // A preferred device can fall back to the speaker. Require both actual routes.
-            output == null || mic.routedDevice?.type != output.type || liveReplies.any { it.routedDeviceId != output.id }
+            output == null || mic.routedDevice?.type != output.type || this.output?.routedDeviceId != output.id
         }
         return micGate.allowsInput(frameStartedAt, SystemClock.elapsedRealtime(), speakerReply)
+    }
+
+    /**
+     * Speech over a speaker reply, like Gemini's possible interruption: the
+     * reply pauses at once and the speech goes to the gateway. The gateway
+     * hearing speech too stops the reply (speech_started). Otherwise it
+     * resumes once the speech has been quiet for [CONFIRM_MS].
+     */
+    private fun pauseForSpeech(player: LivePlayback) {
+        player.pause()
+        heardSpeechAt = SystemClock.elapsedRealtime()
+        if (!held) phase = Phase.Listening
+        log("possible interruption, reply paused " + player.diagnostics())
+        interruptionCheck?.cancel()
+        interruptionCheck = scope.launch {
+            do {
+                delay(CONFIRM_MS - (SystemClock.elapsedRealtime() - heardSpeechAt))
+            } while (playback === player && player.paused && SystemClock.elapsedRealtime() - heardSpeechAt < CONFIRM_MS)
+            if (playback === player && player.paused) {
+                log("interruption not confirmed, reply resumed")
+                player.resume()
+                if (!held) phase = Phase.Speaking
+            }
+        }
     }
 
     private fun enqueueAudio(event: JsonObject) {
@@ -812,7 +943,9 @@ internal class LiveConversation(
             if (!current.append(bytes)) playbackFailed("reply audio exceeded the playback buffer")
             return
         }
-        val player = LivePlayback(audioManager.communicationDevice)
+        startOutput()
+        val speaker = output ?: return playbackFailed("audio output unavailable")
+        val player = LivePlayback()
         playback = player
         playbackSocket = socket
         if (!player.append(bytes)) {
@@ -822,20 +955,14 @@ internal class LiveConversation(
         phase = Phase.Speaking
         playing = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             liveReplies.add(player)
-            renderReference = player.reference
             try {
-                player.play(::pcmRms, onRecovery = { reason ->
-                    val stats = player.diagnostics()
-                    scope.launch {
-                        if (playback === player) log("output track stopped reason=$reason $stats", warning = true)
-                    }
-                }) { rms ->
+                speaker.play(player, ::pcmRms) { rms ->
                     scope.launch {
                         if (playback === player) audioLevel = rms
                     }
                 }
                 if (playback === player) {
-                    log("reply played " + player.diagnostics())
+                    log("reply played " + player.diagnostics() + " " + speaker.diagnostics())
                     clearPlayback()
                     if (!responseActive) finishPlayback()
                     respondWhenReady()
@@ -845,16 +972,16 @@ internal class LiveConversation(
             } catch (e: Exception) {
                 if (playback === player) playbackFailed("audio output failed (" + e.javaClass.simpleName + ")")
             } finally {
-                // Cancellation clears the reply UI before Android releases the actual track.
-                micGate.outputEnded(SystemClock.elapsedRealtime())
+                // What the track had queued still plays. A reply paused for speech
+                // has been quiet since the pause.
+                if (!player.paused) micGate.outputEnded(SystemClock.elapsedRealtime())
                 liveReplies.remove(player)
-                if (renderReference === player.reference) renderReference = null
             }
         }
     }
 
     private fun playbackFailed(reason: String) {
-        log("reply playback failed reason=$reason output=" + playback?.diagnostics(), warning = true)
+        log("reply playback failed reason=$reason reply=" + playback?.diagnostics() + " output=" + output?.diagnostics(), warning = true)
         earcons.liveError()
         interrupt(cancel = true)
         finishPlayback()
@@ -886,6 +1013,7 @@ internal class LiveConversation(
         val item = audioItem
         val index = contentIndex
         val played = playback?.playedBytes ?: 0
+        interruptionCheck?.cancel()
         playing?.cancel()
         clearPlayback()
         answer = ""
@@ -931,6 +1059,7 @@ internal class LiveConversation(
         renewal?.cancel()
         reconnecting?.cancel()
         recording?.cancel()
+        interruptionCheck?.cancel()
         playing?.cancel()
         toolCall?.cancel()
         inbox.stop()
@@ -967,6 +1096,8 @@ internal class LiveConversation(
         private val silence = ByteArray(FRAME_BYTES)
         private val silenceFrame = Base64.encodeToString(silence, Base64.NO_WRAP)
         private const val MAX_SEND_QUEUE_BYTES = 1_000_000L
+        /** How long a reply paused for speech waits for the gateway to confirm it, after the speech. */
+        private const val CONFIRM_MS = 1_500L
         /**
          * Waiting this long for an answer brings Gemini's waiting sounds; one
          * every [WAIT_PERIOD_MS]. (Gemini's own period is a server flag, its

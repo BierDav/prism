@@ -49,8 +49,8 @@ with wave.open(sys.argv[1]) as wav, open(sys.argv[2], "wb") as pcm:
     pcm.write(wav.readframes(wav.getnframes()))
 PY
 }
-sample reply Samantha 'The blue bicycle is next to the garden gate. The rain should stop this afternoon. We can take the quiet road home.'
-sample interruption Daniel 'Please stop. I want to ask a different question.'
+sample reply Samantha 'Here is what I found for tomorrow. The morning starts cloudy with a light breeze from the west, and temperatures stay around four degrees until noon. In the afternoon the clouds break up, and you can expect some sunshine between two and five. Your calendar has the social dance at the Tanzbogen from four to a quarter to six, so you might want to leave a little early. I also checked your watches: the build for the Prism app finished, and the review thread is waiting for your answer about the echo test.'
+sample interruption Daniel 'Wait, stop. I want to ask you something else instead.'
 
 cd "$project"
 "$root/kotlin" build -m app >&2

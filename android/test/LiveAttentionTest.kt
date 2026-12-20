@@ -1,4 +1,6 @@
 import at.quickme.prism.assistant.LiveAttention
+import at.quickme.prism.assistant.LiveThreadTools
+import at.quickme.prism.shared.PrismError
 import at.quickme.prism.shared.LiveInboxItem
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -7,6 +9,14 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class LiveAttentionTest {
+    @Test
+    fun inboxFailureIdentifiesTheUnavailableSourceWithoutExposingErrorDetails() {
+        val failure = LiveThreadTools.inboxFailure(PrismError(404, "missing", "private details"))
+        assertEquals("Live's inbox data source is unavailable (HTTP 404). Report the failure without retrying.", failure)
+        assertEquals("Live's inbox data source is unavailable. Report the failure without retrying.",
+            LiveThreadTools.inboxFailure(IllegalStateException("private details")))
+    }
+
     private val now = 1_000_000L
     private val open = LiveAttention.Policy(focus = false, dnd = false)
     private val quiet = LiveAttention.Floor(
