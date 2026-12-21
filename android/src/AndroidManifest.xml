@@ -64,6 +64,9 @@
          also lists the subscriptions, and READ_SMS reads the provider's
          message metadata. -->
     <uses-permission android:name="android.permission.READ_PHONE_NUMBERS" />
+    <!-- Live as a call in Telecom (assistant/LiveTelecom.kt): a self-managed
+         call, so the Pixel Buds' tap mutes Live as it mutes a call. -->
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
     <!-- The Pixel Buds' touch and hold opens the assistant (BudsAssistant.kt,
          docs/pixel-buds.md): their assistant channels over RFCOMM. Granted by
          Prism itself as the Device Owner. -->

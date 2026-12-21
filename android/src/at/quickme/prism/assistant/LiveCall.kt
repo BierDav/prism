@@ -62,6 +62,11 @@ internal object LiveCall {
         }
         val id = target.conversationId
         lateinit var conversation: LiveConversation
+        // Live as a call Android knows: the Pixel Buds' tap mutes it, as it mutes a call (LiveTelecom.kt).
+        val telecom = LiveTelecom(app,
+            onMute = { muted -> if (current === conversation) conversation.mute(muted) },
+            onDisconnect = { if (current === conversation) conversation.end() },
+        )
         // The delegate's memory across this call's tasks (they run one after another).
         var memory: List<ai.koog.prompt.message.Message>? = null
         val tools = LiveThreadTools(app)
@@ -78,6 +83,7 @@ internal object LiveCall {
                 LiveDelegate.Done(done.text, if (done.failed) emptyList() else read)
             },
             onEnd = { error ->
+                telecom.end()
                 if (current === conversation) {
                     current = null
                     conversationId = null
@@ -105,10 +111,15 @@ internal object LiveCall {
             endedWith = "Live couldn't start. Try again."
             return null
         }
-        watch = scope.launch { AudioContext.state.collect { audio -> audio.voiceOff()?.let { conversation.end(it) } } }
+        watch = scope.launch {
+            // Live's mute, from wherever it changed, is the call's: the buds show it too.
+            launch { snapshotFlow { conversation.muted }.collect(telecom::mute) }
+            AudioContext.state.collect { audio -> audio.voiceOff()?.let { conversation.end(it) } }
+        }
         conversation.start(instructions) {
             if (target.conversationId == id) target.liveHistory() else emptyList()
         }
+        if (current === conversation) telecom.start()
         return conversation
     }
 }
