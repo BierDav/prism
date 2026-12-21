@@ -129,6 +129,10 @@ private fun objectTests() {
     check(PushMessage.parse("""{"v":2,"type":"x"}""") == null && PushMessage.parse("nope") == null)
     val fired = PushMessage.parse("""{"v":1,"type":"subscription.fired","key":"subscription.fired:e-1"}""")
     check(fired?.notificationTag == subscriptionNotificationTag("e-1")) { "subscription tag: ${fired?.notificationTag}" }
+    // thread.cleared takes back the thread.finished of the same turn, by tag and turn.
+    val finished = PushMessage.parse("""{"v":1,"type":"thread.finished","key":"thread.finished:t1:run-1","threadId":"t1"}""")!!
+    val cleared = PushMessage.parse("""{"v":1,"type":"thread.cleared","key":"thread.cleared:t1:run-1","threadId":"t1"}""")!!
+    check(cleared.notificationTag == finished.notificationTag && cleared.turn == finished.turn && finished.turn == "t1:run-1") { "cleared: $cleared" }
 
     // A T3 profile picked as the launch's model: T3 resolves the id or label.
     check(ProfileChoice("review").model == ModelChoice("placement", "placement", "review")) { "profile launch: ${ProfileChoice("review").model}" }

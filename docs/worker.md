@@ -2057,6 +2057,16 @@ minute then runs out without input, the Mac writes `present` false and the
 turn is sent retroactively. A thread that runs again supersedes a turn still
 held. Rows stay a week.
 
+A turn that was sent is taken back (`thread.cleared`, the row `cleared`)
+once its notification no longer matters: the thread runs again (seen by a
+scan, or a later turn that ended between two scans, whatever becomes of
+that one), or T3's read of the thread shows the owner dealt with it: read
+after the turn ended (`lastVisitedAt`, on T3s that report it), settled,
+snoozed or archived. Each scan reads every thread sent in the last day for
+that; older ones are left alone. The phone removes the notification only if
+it is still that turn's, so a late `thread.cleared` never takes a newer
+turn's.
+
 ## Running threads
 
 The same scans keep `running_threads` (`worker/src/threads.rs`,

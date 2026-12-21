@@ -800,7 +800,7 @@ impl Notification {
             ("alert.firing", "warning") | ("agent.question", _) => 4,
             (
                 "alert.ended" | "agent.started" | "app.release" | "app.settings"
-                | "question.closed",
+                | "question.closed" | "thread.cleared",
                 _,
             ) => 1,
             _ => 3,
