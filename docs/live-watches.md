@@ -10,7 +10,7 @@ model's context unless the owner asks for them.
 Code: `rocky-prism/src/live.rs` (the store), `worker/src/live_watch.rs`
 (routes, dispatch, the milestone consumer, sweeps), `worker/src/mcp.rs`
 (`report`), `rocky-prism-ffi/src/api.rs` (the phone's replica routes), and on
-Android `LiveThreadTools.kt`, `LiveInbox.kt`, `LiveAttention.kt` and
+Android `ThreadTools.kt`, `LiveInbox.kt`, `LiveAttention.kt` and
 `LiveConversation.kt`.
 
 ## Who calls the tools
@@ -24,6 +24,16 @@ out there. The task's tool calls show in the chat as work steps, and its
 answer goes back to Live to say. Reports that `check_inbox` handed the
 delegate are marked read only once Live has the task's result. When Live falls back to
 gpt-realtime, that model calls the thread tools directly, as before.
+
+The chat's assistant has the same tools (`ThreadTools.chatTools`), in both
+its quick and its full tier, except `set_attention`, which only sets how
+Live speaks. Watches and the inbox belong to the device, so a watch set in
+the chat shows up in Live and the other way round. In the chat,
+`check_inbox` reads Prism's inbox directly (`PrismInbox`), and what it hands
+the model is marked read as the call returns. Only Live speaks reports. Here
+too `list_threads` and `send_message` replace `list_t3_threads` and
+`send_to_t3_thread`. `start_t3_agent` and `escalate_to_t3` stay for new
+work.
 
 ## Flow
 
