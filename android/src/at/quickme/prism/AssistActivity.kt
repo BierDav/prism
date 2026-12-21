@@ -2377,7 +2377,8 @@ private fun Composer(
     )
     // The conversation Live's controls show, kept while they fade out.
     var liveShownFor by remember { mutableStateOf(live) }
-    if (live != null) liveShownFor = live
+    // A new press forgets the last call's (its mute shows no more as it fades).
+    if (live != null) liveShownFor = live else if (liveComing) liveShownFor = null
     val borealisFrames = if (borealisOn) rememberBorealisFrames(borealis, live, starting = liveComing) { borealisOn = false } else null
     // Gemini's card's field: 20 sp without letter spacing (its text styles
     // have none), Google Sans at that optical size. The same in the card and
