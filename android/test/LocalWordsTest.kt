@@ -30,6 +30,25 @@ class LocalWordsTest {
     }
 
     @Test
+    fun showingOrHidingAThreadsStatusGoesToTheModelNotANewThread() {
+        for (said in listOf(
+            "Hide the T3 thread's status", "Stop showing the T3 status", "Show the status of my T3 thread",
+            "Zeig den Status vom T3-Thread", "Blende den T3 Status aus", "Remove the t3 status page",
+        )) {
+            assertTrue(ExplicitThread.managesStatus(said), said)
+            assertEquals(RouteDecision.Fallback(JevProtocol.THREAD_STATUS), JevProtocol.preRoute(said), said)
+        }
+        // A new thread asked for, or no status to show or hide: still a new thread at once.
+        for (said in listOf(
+            "T3", "T3 what's the status of the build", "Start a T3 thread that shows the cluster's status",
+            "Launch a T3 thread and show its status",
+        )) {
+            assertFalse(ExplicitThread.managesStatus(said), said)
+            assertEquals(RouteDecision.Fallback(JevProtocol.EXPLICIT_T3, needsAgent = true), JevProtocol.preRoute(said), said)
+        }
+    }
+
+    @Test
     fun aTimersLengthIsReadFromTheWords() {
         val cases = mapOf(
             "Timer 1 Stunde." to 3600,

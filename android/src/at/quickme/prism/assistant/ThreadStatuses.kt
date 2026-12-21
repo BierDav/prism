@@ -1,9 +1,9 @@
 // The live status of the T3 threads attached to a chat (StatusThreads,
 // ADR 0007), for the screens that show the chat (the overlay and its
 // full-screen chat, the history's chat): each thread read while the screen
-// shows it, a Prism agent from its activity (GET /v1/agents/{id}/activity,
-// every 1.5 s while it works, with the status surface it publishes), any
-// other thread from T3's scans (GET /v1/threads). The pager that shows them
+// is in front and the thread works, a Prism agent from its activity (GET
+// /v1/agents/{id}/activity, every 1.5 s, with the status surface it
+// publishes), any other thread from T3's scans (GET /v1/threads). The pager that shows them
 // is ThreadView.kt's.
 
 package at.quickme.prism.assistant
@@ -20,6 +20,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import at.quickme.prism.PrismApi
 import at.quickme.prism.PrismPush
 import at.quickme.prism.T3Activity
@@ -32,7 +35,8 @@ import kotlinx.coroutines.delay
 /**
  * One page of a chat's status pager: thread [id] ([title] as it was
  * attached), what it does now ([activity] for a Prism agent, [thread] for
- * any other T3 thread, as T3's scans saw it), or why it can't be read
+ * any other T3 thread, as T3's scans saw it; [scanned]: the scans were
+ * read, so no [thread] means they don't list it), or why it can't be read
  * ([error]). [onOpen] opens it in T3 (null until it is known where),
  * [onDismiss] takes its page out of the chat.
  */
@@ -44,14 +48,40 @@ class ThreadPage(
     val error: String?,
     val onOpen: (() -> Unit)?,
     val onDismiss: () -> Unit,
+    val scanned: Boolean = false,
 ) {
     /** Changes whenever the page does: the chat keeps its end in view. */
     val progress: List<Any?>
-        get() = listOf(activity?.items?.size, activity?.agent?.status, activity?.statusSurface, thread?.status, error)
+        get() = listOf(activity?.items?.size, activity?.agent?.status, activity?.statusSurface, thread?.status, scanned, error)
 }
 
-/** What was last read of one attached thread. */
-private class ThreadRead(val activity: AgentActivity? = null, val thread: RunningThread? = null, val agent: Boolean = true, val error: String? = null)
+/**
+ * What was last read of one attached thread: its [activity] (a Prism
+ * agent's), else the scans' [thread] ([scanned]: they were read).
+ */
+private class ThreadRead(
+    val activity: AgentActivity? = null,
+    val thread: RunningThread? = null,
+    val scanned: Boolean = false,
+    val error: String? = null,
+) {
+    /**
+     * Whether the next read asks for the activity again: a Prism agent's,
+     * and a thread the scans know as Prism's or not at all (a launch
+     * returns before its agent row replicates: a 404 then is not for good).
+     * Only a thread the scans show without an agent stays on the scans.
+     */
+    val agent: Boolean get() = activity != null || !scanned || thread == null || thread.agentId.isNotBlank()
+
+    /** Whether it is still at work: true, false once it is done, null while it is unknown (neither has it yet). */
+    val busy: Boolean?
+        get() = activity?.agent?.active ?: thread?.let { it.status in WORKING }
+}
+
+private val WORKING = setOf("preparing", "queued", "starting", "running", "waiting")
+
+/** How often a thread nothing knows yet is read again (a launch whose agent row hasn't come) before its page waits for a push. */
+private const val UNKNOWN_READS = 12
 
 object ThreadStatuses {
     /**
@@ -75,51 +105,56 @@ object ThreadStatuses {
         threads().firstOrNull { it.id == id || it.agentId == id } ?: recentThreads().firstOrNull { it.id == id || it.agentId == id }
     }
 
-    /** Whether [t] is still at work, as T3's scans see it. */
-    private fun RunningThread.working(): Boolean = status in setOf("preparing", "queued", "starting", "running", "waiting")
+    /** Thread [id] read once: its activity when [agent], else (or on a 404) the scans. */
+    private suspend fun read(c: Context, id: String, agent: Boolean): ThreadRead {
+        if (agent) {
+            try {
+                return ThreadRead(activity = PrismApi.call(c) { agentActivity(id) })
+            } catch (e: PrismError) {
+                if (e.status != 404) throw e
+            }
+        }
+        return ThreadRead(thread = scanned(c, id), scanned = true)
+    }
 
     /**
      * The pages of [session]'s status pager, read while this screen shows
-     * them; empty when no thread is attached. [open] starts the intent that
-     * opens a thread in T3 (T3 Code's app, else its web app: T3Activity).
+     * them (started: not while the phone sleeps or another app is in front)
+     * and, for each thread, until it is done; a push reads them again. Empty
+     * when no thread is attached. [open] starts the intent that opens a
+     * thread in T3 (T3 Code's app, else its web app: T3Activity).
      */
     @Composable
     fun pages(session: AssistantSession?, open: (Intent) -> Unit): List<ThreadPage> {
         val context = LocalContext.current
+        val cid = session?.conversationId
         val attached = session?.statusThreads.orEmpty()
-        val reads = remember(session?.conversationId) { mutableStateMapOf<String, ThreadRead>() }
+        val reads = remember(cid) { mutableStateMapOf<String, ThreadRead>() }
         var poke by remember { mutableIntStateOf(0) }
+        val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+        val shown = lifecycle.isAtLeast(Lifecycle.State.STARTED) && attached.isNotEmpty()
         // Read again on a push (the thread moved on, published a status).
-        DisposableEffect(attached.isNotEmpty()) {
+        DisposableEffect(shown) {
             val r = Runnable { poke++ }
-            if (attached.isNotEmpty()) PrismPush.listen(r)
+            if (shown) PrismPush.listen(r)
             onDispose { PrismPush.unlisten(r) }
         }
-        for (t in attached) key(t.id) {
-            LaunchedEffect(t.id, poke) {
-                var agent = reads[t.id]?.agent ?: true
+        if (shown) for (t in attached) key(cid, t.id) {
+            LaunchedEffect(cid, t.id, poke) {
+                var unknown = 0
                 while (true) {
+                    val was = reads[t.id]
                     val now = try {
-                        if (agent) {
-                            try {
-                                ThreadRead(activity = PrismApi.call(context) { agentActivity(t.id) })
-                            } catch (e: PrismError) {
-                                if (e.status != 404) throw e
-                                agent = false
-                                ThreadRead(thread = scanned(context, t.id), agent = false)
-                            }
-                        } else {
-                            ThreadRead(thread = scanned(context, t.id), agent = false)
-                        }
+                        read(context, t.id, was?.agent ?: true)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        val was = reads[t.id]
-                        ThreadRead(was?.activity, was?.thread, agent, e.message ?: "The thread couldn't be read.")
+                        ThreadRead(was?.activity, was?.thread, was?.scanned ?: false, e.message ?: "The thread couldn't be read.")
                     }
                     reads[t.id] = now
-                    val busy = now.activity?.agent?.active ?: now.thread?.working() ?: true
-                    delay(if (busy) (if (agent) 1500L else 5000L) else 15_000L)
+                    val busy = now.busy
+                    if (busy == false || (busy == null && ++unknown >= UNKNOWN_READS)) break
+                    delay(if (now.activity != null) 1500L else 5000L)
                 }
             }
         }
@@ -139,6 +174,7 @@ object ThreadStatuses {
                 error = read?.error,
                 onOpen = intent?.let { { open(it) } },
                 onDismiss = { session?.dismissStatus(t.id) },
+                scanned = read?.activity == null && read?.scanned == true,
             )
         }
     }

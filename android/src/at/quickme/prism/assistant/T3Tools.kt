@@ -26,7 +26,12 @@ import at.quickme.prism.shared.PrismClient
 /** Prism picks the machine (and, for "auto", the project) from the request. */
 internal const val AUTO = "auto"
 
-internal fun t3Tools(c: Context): List<AssistantTool> = listOf(
+/**
+ * [launchFiles] freezes the files a new thread gets for its request ID
+ * (AssistantLevelCoordinator.rememberLaunchFiles) as start_t3_agent runs:
+ * whether there are any.
+ */
+internal fun t3Tools(c: Context, launchFiles: suspend (requestId: String) -> Boolean = { false }): List<AssistantTool> = listOf(
     object : AssistantTool(
         Tools.T3_PROJECTS,
         "The projects (repositories and folders) T3 Code agents can work in, with their IDs, for start_t3_agent.",
@@ -58,6 +63,8 @@ internal fun t3Tools(c: Context): List<AssistantTool> = listOf(
             val profile = args.optString("profile")?.trim()?.takeIf { it.isNotEmpty() }
             val attach = args.optBoolean("status") == true
             val requestId = PrismClient.requestId()
+            // The files it gets are the conversation's now, not what is sent after.
+            val pictures = launchFiles(requestId)
             val start = SystemClock.elapsedRealtime()
             // The handoff card follows this request ID to the actual outcome.
             // Keep the assistant's turn moving once the request is queued.
@@ -65,7 +72,7 @@ internal fun t3Tools(c: Context): List<AssistantTool> = listOf(
             val status = if (agent.id.isEmpty()) "queued" else "started"
             Log.i(AssistantSession.LATENCY, "T3 handoff $status in ${SystemClock.elapsedRealtime() - start}ms (request $requestId)")
             PrismPush.changed()
-            val card = HandoffCard(request, requestId, agent.id, project, agent.title, profile = profile.orEmpty(), status = attach)
+            val card = HandoffCard(request, requestId, agent.id, project, agent.title, profile = profile.orEmpty(), pendingPictures = pictures, status = attach)
             val shown = if (attach) " Its live status is attached to the chat." else ""
             return ToolOutput(
                 if (agent.id.isNotEmpty()) "Started T3 agent ${agent.id}" + (agent.title.takeIf { it.isNotEmpty() }?.let { " (\"$it\")" } ?: "") + ".$shown"

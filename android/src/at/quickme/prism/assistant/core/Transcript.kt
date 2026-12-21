@@ -231,9 +231,20 @@ data class Transcript(val entries: List<Entry> = emptyList(), val next: Int = 0)
     fun unstarted(): List<Pair<String, HandoffCard>> =
         handoffs().filter { (_, card) -> card.agentId.isBlank() && card.requestId.isNotBlank() && card.failed.isBlank() }
 
-    /** Typed cards stored before A2UI as surfaces (their entry's ID the surface's). */
+    /**
+     * Typed cards stored before A2UI as surfaces (their entry's ID the
+     * surface's), and each new thread's card shown: one stored hidden
+     * (start_t3_agent's or prism_run's, before every started thread had its
+     * card in the chat) would leave the chat without its Open in T3.
+     */
     fun migrated(): Transcript =
-        copy(entries = entries.map { if (it is Entry.Shown) Entry.Ui(it.id, it.tool, CardSurfaces.surface(it.card, it.id), trusted = true) else it })
+        copy(entries = entries.map {
+            when {
+                it is Entry.Shown -> Entry.Ui(it.id, it.tool, CardSurfaces.surface(it.card, it.id), trusted = true)
+                it is Entry.Ui && it.hidden && it.trusted && (CardSurfaces.card(it.surface) as? HandoffCard)?.followUp == false -> it.copy(hidden = false)
+                else -> it
+            }
+        })
 
     /** Tool lines still marked running (a run that was cancelled), now stopped. */
     fun settled(): Transcript =

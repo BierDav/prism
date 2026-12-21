@@ -25,7 +25,7 @@ Under the overlay the owner has Chrome open (orf.at).
 ## escalate_to_t3 (tool description)
 
 ````text
-Start a new T3 thread on a computer with the owner's task: when the owner asks for T3, a thread or a hand-off, and for work that needs a computer (coding, changing an app or Prism itself, repositories, servers, the fleet, files on a machine, research over many steps, an exam or homework to solve). The conversation's files go with it. The chat stays yours: the thread gets a card in it (Open in T3), and you answer what follows.
+Start a new T3 thread on a computer with the owner's task: when the owner asks for new work on T3, a new thread or a hand-off (an existing thread: the thread tools), and for work that needs a computer (coding, changing an app or Prism itself, repositories, servers, the fleet, files on a machine, research over many steps, an exam or homework to solve). The conversation's files go with it. The chat stays yours: the thread gets a card in it (Open in T3), and you answer what follows.
 ````
 
 ## status (the start tools' parameter)

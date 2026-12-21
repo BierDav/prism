@@ -210,7 +210,7 @@ class AssistantSession(
         val m = matrix.also { matrixClient = it }
         val phone = phoneTools(context, ScreenCapture.None, TurnGuard.turn(null)).filterNot { it.name == Tools.SCREENSHOT }
         val delegates = phone + homeTools(app) + matrixTools(m) +
-            t3Agents() + webTools(app) +
+            t3Agents { requestId -> coordinator.rememberLaunchFiles(id, requestId, coordinator.liveFiles(camera)) } + webTools(app) +
             waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app)
         val tools = listOf(prismRunTool(delegates), statusTool()) + liveTools + browserTools(app) { context } +
             uiTools({ ref -> transcript.modelSurface(ref) }, { ref -> transcript.surface(ref)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
@@ -375,7 +375,10 @@ class AssistantSession(
         val home = homeTools(app)
         val chat = matrixTools(m)
         val tools = if (turn.background) {
-            val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + t3Agents() + webTools(app) +
+            val launchFiles: suspend (String) -> Boolean = { requestId ->
+                coordinator.rememberLaunchFiles(turn.conversation, requestId, coordinator.handoffFiles(turn))
+            }
+            val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + t3Agents(launchFiles) + webTools(app) +
                 waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app)
             listOf(prismRunTool(delegates), statusTool()) + ThreadTools(app).chatTools() +
                 browserTools(app) { context } +
@@ -423,11 +426,14 @@ class AssistantSession(
     }
 
     /**
-     * The T3 tools for starting agents. Existing threads are the thread
-     * tools' (ThreadTools: list_threads, send_message, which reach every T3
-     * thread), so the narrower list_t3_threads and send_to_t3_thread stay out.
+     * The T3 tools for starting agents; a new thread gets [launchFiles]'
+     * files (AssistantLevelCoordinator.rememberLaunchFiles). Existing threads
+     * are the thread tools' (ThreadTools: list_threads, send_message, which
+     * reach every T3 thread), so the narrower list_t3_threads and
+     * send_to_t3_thread stay out.
      */
-    private fun t3Agents() = t3Tools(app).filterNot { it.name == Tools.LIST_T3 || it.name == Tools.SEND_T3 }
+    private fun t3Agents(launchFiles: suspend (requestId: String) -> Boolean) =
+        t3Tools(app, launchFiles).filterNot { it.name == Tools.LIST_T3 || it.name == Tools.SEND_T3 }
 
     private fun prismRunTool(delegates: List<AssistantTool>): AssistantTool =
         buildPrismRunTool(delegates)
@@ -451,7 +457,7 @@ class AssistantSession(
             val hasPictures = files.isNotEmpty()
             // Each call its own thread: a second escalation in a turn is another thread, not the same launch again.
             val requestId = PrismClient.requestId()
-            if (hasPictures) coordinator.rememberEscalationPictures(turn, requestId, files)
+            coordinator.rememberLaunchFiles(turn.conversation, requestId, files)
             val status = args.optBoolean("status") == true
             return ToolOutput(
                 "A new T3 thread is starting with this request" + (if (status) "; its live status is attached to the chat." else ".") +
@@ -575,11 +581,11 @@ class AssistantSession(
 
     /**
      * Starts hand-off [entryId]'s thread; the same persisted request ID is
-     * retried while the leader is still launching it. Once it has an agent
-     * ID the card opens it, and its status shows in the chat when the card
-     * asks for that.
+     * retried while the leader is still launching it ([queued] hears that
+     * it is). Once it has an agent ID the card opens it, and its status
+     * shows in the chat when the card asks for that.
      */
-    private suspend fun startThread(mine: String, entryId: String, card: HandoffCard): String? {
+    private suspend fun startThread(mine: String, entryId: String, card: HandoffCard, queued: () -> Unit): String? {
         if (card.agentId.isNotBlank()) return card.agentId
         storing?.cancel()
         if (!ConversationStore.saveBeforeLaunch(app, snapshot()) || conversationId != mine) return null
@@ -599,6 +605,7 @@ class AssistantSession(
                 PrismPush.changed()
                 return agent.id
             }
+            queued()
             delay(wait)
             wait = (wait * 2).coerceAtMost(5000L)
         }
@@ -796,18 +803,17 @@ class AssistantSession(
     }
 
     /**
-     * A tool left a new T3 thread's card ([entryId]): a thread started
-     * already shows its status when the card asks for that; one that
-     * hasn't started yet is started now (escalate_to_t3, a start still queued).
+     * A tool left a new T3 thread's card ([entryId]), in a turn or for
+     * Live: a thread started already shows its status when the card asks
+     * for that; one that hasn't started yet is started now (escalate_to_t3,
+     * a start still queued); either gets the files frozen for it as its
+     * tool ran (AssistantLevelCoordinator.handoffShown).
      */
     private fun threadCard(entryId: String) {
         val card = transcript.card(entryId) as? HandoffCard ?: return
         if (card.followUp) return
-        if (card.agentId.isNotBlank()) {
-            if (card.status) attachStatus(card.agentId, card.title)
-        } else {
-            coordinator.handoffShown(entryId)
-        }
+        if (card.agentId.isNotBlank() && card.status) attachStatus(card.agentId, card.title)
+        coordinator.handoffShown(entryId)
     }
 
     /**
