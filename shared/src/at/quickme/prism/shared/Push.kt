@@ -30,7 +30,7 @@ import kotlinx.serialization.json.jsonPrimitive
 data class PushMessage(
     val v: Int = 0,
     /** `alert.firing`, `alert.ended`, `agent.started`, `agent.question`, `question.closed`,
-     *  `agent.finished`, `thread.finished`, `notice`,
+     *  `agent.finished`, `thread.finished`, `thread.cleared`, `notice`,
      *  `app.release`, `app.settings`, `subscription.fired`,
      *  or something newer. */
     val type: String = "",
@@ -66,12 +66,25 @@ data class PushMessage(
         get() = when (type) {
             "alert.firing", "alert.ended" -> "alert-$alertId"
             "agent.question", "agent.finished", "question.closed" -> "agent-" + agentId.ifEmpty { threadId }.ifEmpty { key }
-            // One per thread: its next turn's replaces the last.
-            "thread.finished" -> "thread-" + threadId.ifEmpty { key }
+            // One per thread: its next turn's replaces the last, and
+            // thread.cleared takes it back.
+            "thread.finished", "thread.cleared" -> "thread-" + threadId.ifEmpty { key }
             // One per notification, the event's id.
             "subscription.fired" -> "subscription-$key"
             else -> key
         }
+
+    /** thread.finished and thread.cleared: the turn they are about, the same in both. */
+    val turn: String
+        get() = key.removePrefix("$type:")
+
+    /**
+     * thread.cleared: whether it takes back the thread's notification showing
+     * [shownTurn] (null: posted by an app too old to record it), posted at
+     * [shownAt] (milliseconds). A later turn's notification stays.
+     */
+    fun clears(shownTurn: String?, shownAt: Long): Boolean =
+        if (shownTurn != null) shownTurn == turn else shownAt <= time * 1000
 
     companion object {
         /** The message in an ntfy message's body, or null when it is not one of version 1. */

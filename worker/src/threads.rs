@@ -12,14 +12,18 @@
 //! [`rocky_prism::finish_decision`] whether to send it now, keep holding it
 //! while the owner is at a Mac, or drop it because they used a Mac after it
 //! ended.
+//!
+//! A turn the phone was told about is taken back (`thread.cleared`) once it no
+//! longer matters: the thread runs again, or T3 shows the owner dealt with it
+//! (read it after it ended, settled, snoozed or archived it).
 
 use crate::push::Pusher;
 use crate::t3::T3Hub;
 use rocky_prism::{
     FinishDecision, Notification, PROJECT_ICON_CHECK_SECS, PROJECT_ICON_MAX_BYTES, PrismClient,
     ProjectIconRow, RUNNING_THREAD_REFRESH_SECS, RunningThreadRow, T3ClientSessionRow,
-    THREAD_ACTIVE, THREAD_HELD, THREAD_SEEN, THREAD_SENT, THREAD_SKIPPED, ThreadFinishRow,
-    finish_decision, truncate,
+    THREAD_ACTIVE, THREAD_CLEARED, THREAD_HELD, THREAD_SEEN, THREAD_SENT, THREAD_SKIPPED,
+    ThreadFinishRow, finish_decision, truncate,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -342,22 +346,20 @@ pub async fn track_thread_finishes(
             continue;
         }
         // Running again: a turn still held from before is superseded,
-        // its successor's end is what matters.
-        client
-            .save_thread_finish(&ThreadFinishRow {
-                thread_id: t.thread_id.clone(),
-                environment_id,
-                host: src.host.clone(),
-                client: src.client.clone(),
-                via: src.via.clone(),
-                title: t.title.clone(),
-                run_id: t.latest_run_id.clone(),
-                state: THREAD_ACTIVE.into(),
-                updated_at: now,
-                ..ThreadFinishRow::default()
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+        // its successor's end is what matters, and the phone drops the last one's.
+        let row = ThreadFinishRow {
+            thread_id: t.thread_id.clone(),
+            environment_id,
+            host: src.host.clone(),
+            client: src.client.clone(),
+            via: src.via.clone(),
+            title: t.title.clone(),
+            run_id: t.latest_run_id.clone(),
+            state: THREAD_ACTIVE.into(),
+            updated_at: now,
+            ..ThreadFinishRow::default()
+        };
+        replace_finish(client, rows.get(&t.thread_id), &row, now).await?;
     }
 
     // Watched threads no longer active on a T3 that answered: their turn ended.
@@ -372,7 +374,7 @@ pub async fn track_thread_finishes(
         let mut row = row.clone();
         row.client = source.into();
         row.via = via.into();
-        conclude(client, t3, row, false, now).await?;
+        conclude(client, t3, row, None, false, now).await?;
     }
 
     // Turns that started and ended between two scans (direct routes first, once per thread).
@@ -415,10 +417,100 @@ pub async fn track_thread_finishes(
                 updated_at: now,
                 ..ThreadFinishRow::default()
             };
-            conclude(client, t3, row, true, now).await?;
+            conclude(client, t3, row, rows.get(&t.thread_id), true, now).await?;
         }
     }
+
+    clear_dealt_with(client, t3, &covered, now).await
+}
+
+/// Saves `row` over `prior`. When the phone was told about `prior`'s turn
+/// and `row` is a later one, the same write takes that notification back.
+async fn replace_finish(
+    client: &PrismClient,
+    prior: Option<&ThreadFinishRow>,
+    row: &ThreadFinishRow,
+    now: i64,
+) -> Result<(), String> {
+    match prior {
+        Some(p) if p.state == THREAD_SENT && p.run_id != row.run_id => {
+            client
+                .save_thread_finish_with_push(row, &cleared_notification(p, now), now)
+                .await
+        }
+        _ => client.save_thread_finish(row).await,
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// Takes back the notifications of turns the owner dealt with in T3 since:
+/// the thread was read after the turn ended (`lastVisitedAt`, from T3s that
+/// report it), settled, snoozed or archived, or ran again between two scans.
+/// A turn the phone was told about a day ago is left alone, and so is one
+/// whose T3 didn't answer this scan (`covered`).
+async fn clear_dealt_with(
+    client: &PrismClient,
+    t3: &T3Hub,
+    covered: &BTreeSet<String>,
+    now: i64,
+) -> Result<(), String> {
+    let sent = client
+        .list_thread_finishes(&[THREAD_SENT])
+        .await
+        .map_err(|e| e.to_string())?;
+    for mut row in sent {
+        if now - row.updated_at > GIVE_UP_SECS {
+            continue;
+        }
+        let (source, via) = t3.thread_route(&row.host, &row.client, &row.via);
+        if !covered.contains(&format!("{source}\x00{via}")) {
+            continue;
+        }
+        let Ok(raw) = t3
+            .call(
+                source,
+                via,
+                "t3_thread_read",
+                json!({"threadId": row.thread_id, "view": "messages", "limit": 1, "runLimit": 1, "maxCharsPerItem": 1}),
+            )
+            .await
+        else {
+            // Try again next scan.
+            continue;
+        };
+        let read: ThreadRead = serde_json::from_value(raw).unwrap_or_default();
+        if !dealt_with(&row, &read.thread) {
+            continue;
+        }
+        let n = cleared_notification(&row, now);
+        row.state = THREAD_CLEARED.into();
+        row.updated_at = now;
+        client
+            .save_thread_finish_with_push(&row, &n, now)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
+}
+
+/// Whether T3's `thread` shows the owner no longer needs `row`'s notification.
+fn dealt_with(row: &ThreadFinishRow, thread: &ReadMeta) -> bool {
+    let ran_again = !thread.latest_run_id.is_empty() && thread.latest_run_id != row.run_id;
+    let read = parse_time(&thread.last_visited_at).is_some_and(|at| at >= row.finished_at);
+    ran_again || read || thread.settled || thread.snoozed || thread.archived
+}
+
+/// Tells the phone to drop the notification of `row`'s turn.
+pub fn cleared_notification(row: &ThreadFinishRow, now: i64) -> Notification {
+    Notification {
+        kind: "thread.cleared".into(),
+        key: format!("thread.cleared:{}:{}", row.thread_id, row.run_id),
+        time: now,
+        host: row.host.clone(),
+        environment_id: row.environment_id.clone(),
+        thread_id: row.thread_id.clone(),
+        ..Notification::default()
+    }
 }
 
 /// A T3 project as the phone's assistant overlay shows it.
@@ -743,6 +835,13 @@ struct ReadMeta {
     title: String,
     #[serde(default, deserialize_with = "null_default")]
     snoozed: bool,
+    #[serde(default, deserialize_with = "null_default")]
+    settled: bool,
+    #[serde(default, deserialize_with = "null_default")]
+    archived: bool,
+    /// When the owner last looked at the thread (T3s that report it).
+    #[serde(default, deserialize_with = "null_default")]
+    last_visited_at: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -938,10 +1037,12 @@ fn conversation_error(error: crate::t3::T3Error) -> (axum::http::StatusCode, &'s
 
 /// Reads how `row`'s thread ended and holds the turn, or skips it.
 /// `unseen`: the scans never saw it running, so only a recent end counts.
+/// `prior`: the thread's row before, whose notification goes if the phone has it.
 async fn conclude(
     client: &PrismClient,
     t3: &T3Hub,
     mut row: ThreadFinishRow,
+    prior: Option<&ThreadFinishRow>,
     unseen: bool,
     now: i64,
 ) -> Result<(), String> {
@@ -963,10 +1064,7 @@ async fn conclude(
         Err(_) if !unseen && now - row.updated_at > GIVE_UP_SECS => {
             row.state = THREAD_SKIPPED.into();
             row.updated_at = now;
-            return client
-                .save_thread_finish(&row)
-                .await
-                .map_err(|e| e.to_string());
+            return replace_finish(client, prior, &row, now).await;
         }
         // Try again next scan.
         Err(_) => return Ok(()),
@@ -1005,10 +1103,7 @@ async fn conclude(
     } else {
         THREAD_HELD.into()
     };
-    client
-        .save_thread_finish(&row)
-        .await
-        .map_err(|e| e.to_string())
+    replace_finish(client, prior, &row, now).await
 }
 
 /// The phone's notification of a turn that ended.
@@ -1208,6 +1303,11 @@ mod tests {
             deliver_thread_finishes(&self.client, &self.pusher, now)
                 .await
                 .unwrap();
+            // The leader's tick posts every pending push (`thread.cleared` too).
+            self.pusher
+                .deliver_pending(&self.client, now)
+                .await
+                .unwrap();
         }
 
         async fn tick(&self, now: i64) {
@@ -1233,6 +1333,23 @@ mod tests {
                 .map(|(_, body)| serde_json::from_str(body["message"].as_str().unwrap()).unwrap())
                 .filter(|m: &Value| m["type"] == "thread.finished")
                 .collect()
+        }
+
+        /// The `thread.cleared` pushes posted.
+        fn cleared(&self) -> Vec<Value> {
+            self.ntfy
+                .posts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, body)| serde_json::from_str(body["message"].as_str().unwrap()).unwrap())
+                .filter(|m: &Value| m["type"] == "thread.cleared")
+                .collect()
+        }
+
+        /// Changes T3's read of `thread` (its `thread` object).
+        fn set_read(&self, thread: &str, field: &str, value: Value) {
+            self.t3.reads.lock().unwrap().get_mut(thread).unwrap()["thread"][field] = value;
         }
 
         async fn state(&self, thread: &str) -> String {
@@ -1269,6 +1386,126 @@ mod tests {
         // Once only.
         r.scan(NOW + 60).await;
         assert_eq!(r.sent().len(), 1);
+    }
+
+    /// `t1`'s turn `run-1` ended at NOW + 20 and the phone was told.
+    async fn sent_rig() -> Rig {
+        let r = rig().await;
+        r.list("t1", "running", "run-1", NOW, json!({}));
+        r.scan(NOW).await;
+        r.ended("t1", "completed", "run-1", NOW + 20, "All done.");
+        r.scan(NOW + 30).await;
+        assert_eq!(r.state("t1").await, THREAD_SENT);
+        assert!(r.cleared().is_empty());
+        r
+    }
+
+    #[tokio::test]
+    async fn running_again_takes_the_last_turns_notification_back() {
+        let r = sent_rig().await;
+        r.list("t1", "running", "run-2", NOW + 40, json!({}));
+        r.scan(NOW + 60).await;
+        let cleared = r.cleared();
+        assert_eq!(cleared.len(), 1, "{cleared:?}");
+        assert_eq!(cleared[0]["key"], "thread.cleared:t1:run-1");
+        assert_eq!(cleared[0]["threadId"], "t1");
+        assert_eq!(r.state("t1").await, THREAD_ACTIVE);
+
+        // Its own end notifies again, and clears nothing more.
+        r.ended("t1", "completed", "run-2", NOW + 70, "Again.");
+        r.scan(NOW + 90).await;
+        assert_eq!(r.sent().len(), 2);
+        assert_eq!(r.cleared().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_turn_between_scans_takes_the_last_ones_back_even_when_seen() {
+        let r = sent_rig().await;
+        // Back at the Mac: the next short turn is seen there, not sent.
+        r.mac(true, NOW + 55, NOW + 55).await;
+        r.ended("t1", "completed", "run-2", NOW + 50, "Quick.");
+        r.scan(NOW + 60).await;
+        assert_eq!(r.state("t1").await, THREAD_SEEN);
+        assert_eq!(r.sent().len(), 1);
+        let cleared = r.cleared();
+        assert_eq!(cleared.len(), 1, "{cleared:?}");
+        assert_eq!(cleared[0]["key"], "thread.cleared:t1:run-1");
+    }
+
+    #[tokio::test]
+    async fn reading_it_after_the_end_takes_it_back() {
+        let r = sent_rig().await;
+        // Looked at before the turn ended: still news.
+        r.set_read("t1", "lastVisitedAt", json!(iso(NOW + 10)));
+        r.scan(NOW + 60).await;
+        assert!(r.cleared().is_empty());
+        assert_eq!(r.state("t1").await, THREAD_SENT);
+
+        r.set_read("t1", "lastVisitedAt", json!(iso(NOW + 80)));
+        r.scan(NOW + 90).await;
+        assert_eq!(r.cleared().len(), 1);
+        assert_eq!(r.state("t1").await, THREAD_CLEARED);
+        // Once only.
+        r.scan(NOW + 120).await;
+        assert_eq!(r.cleared().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn settling_snoozing_or_archiving_takes_it_back() {
+        for field in ["settled", "snoozed", "archived"] {
+            let r = sent_rig().await;
+            r.set_read("t1", field, json!(true));
+            r.scan(NOW + 60).await;
+            assert_eq!(r.cleared().len(), 1, "{field}");
+            assert_eq!(r.state("t1").await, THREAD_CLEARED, "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_push_still_pending_once_cleared_is_not_posted() {
+        let r = sent_rig().await;
+        let row = r
+            .client
+            .list_thread_finishes(&[THREAD_SENT])
+            .await
+            .unwrap()
+            .remove(0);
+        let finished = finished_notification(&row, NOW + 30);
+        assert!(
+            crate::push::still_current(&r.client, &finished, NOW + 40)
+                .await
+                .unwrap()
+        );
+        r.set_read("t1", "settled", json!(true));
+        r.scan(NOW + 60).await;
+        assert!(
+            !crate::push::still_current(&r.client, &finished, NOW + 70)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_t3_that_did_not_answer_the_scan_is_not_read() {
+        let r = sent_rig().await;
+        r.set_read("t1", "settled", json!(true));
+        let mut listing = list_active(&r.hub).await;
+        for s in &mut listing {
+            s.threads = None;
+        }
+        track_thread_finishes(&r.client, &r.hub, &listing, NOW + 60)
+            .await
+            .unwrap();
+        assert_eq!(r.state("t1").await, THREAD_SENT);
+    }
+
+    #[tokio::test]
+    async fn a_day_old_notification_is_left_alone() {
+        let r = sent_rig().await;
+        r.set_read("t1", "settled", json!(true));
+        r.scan(NOW + 30 + GIVE_UP_SECS + 1).await;
+        assert!(r.cleared().is_empty());
+        assert_eq!(r.state("t1").await, THREAD_SENT);
     }
 
     #[tokio::test]

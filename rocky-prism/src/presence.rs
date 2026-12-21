@@ -39,6 +39,9 @@ pub const THREAD_SENT: &str = "sent";
 pub const THREAD_SEEN: &str = "seen";
 /// Nothing to tell: stopped by someone, old news, or gone.
 pub const THREAD_SKIPPED: &str = "skipped";
+/// The phone was told, then told to drop it (`thread.cleared`): the thread
+/// ran again, or the owner read, settled, snoozed or archived it in T3.
+pub const THREAD_CLEARED: &str = "cleared";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresenceRow {
