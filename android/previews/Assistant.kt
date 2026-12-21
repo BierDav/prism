@@ -32,7 +32,7 @@ import androidx.compose.ui.unit.dp
 import at.quickme.prism.AssistComposer
 import at.quickme.prism.Tab
 import at.quickme.prism.assistant.AssistantTranscript
-import at.quickme.prism.assistant.FollowedAgent
+import at.quickme.prism.assistant.ThreadPage
 import at.quickme.prism.assistant.HistoryChat
 import at.quickme.prism.haloScrim
 import at.quickme.prism.assistant.core.AlarmCard
@@ -84,10 +84,10 @@ private val vienna = WeatherCard(
 )
 
 @Composable
-private fun Transcript(t: Transcript, running: Boolean = false, agent: FollowedAgent? = null) = Part {
+private fun Transcript(t: Transcript, running: Boolean = false, statuses: List<ThreadPage> = emptyList()) = Part {
     at.quickme.prism.GeminiColors {
         Box(Modifier.background(BottomSheetDefaults.ScrimColor).padding(12.dp)) {
-            AssistantTranscript(t, running, agent, onNew = {}, onAction = null, modifier = Modifier.fillMaxWidth(), now = { NOW + 75_000 })
+            AssistantTranscript(t, running, statuses, onNew = {}, onAction = null, modifier = Modifier.fillMaxWidth(), now = { NOW + 75_000 })
         }
     }
 }
@@ -154,7 +154,7 @@ private fun AssistantReadingPreview() = Transcript(
     ),
 )
 
-/** A hand-off to T3 Code by the model (start_t3_agent): in the overlay, the thread's status after the turn's answer. */
+/** A T3 thread the model started (start_t3_agent, status on): its card, the turn's answer, and its status page. */
 @PartPreviews
 @Composable
 private fun AssistantHandoffPreview() {
@@ -169,10 +169,10 @@ private fun AssistantHandoffPreview() {
     Transcript(
         transcript(
             Event.Said("The paperless backup is stale again, can you get someone on it"),
-            *ran("h", Tools.START_T3, HandoffCard("The Paperless backup on david-server hasn't run since Friday; find out why and fix it.", "r1", "a7", "paperless", agent.title)),
+            *ran("h", Tools.START_T3, HandoffCard("The Paperless backup on david-server hasn't run since Friday; find out why and fix it.", "r1", "a7", "paperless", agent.title, status = true)),
             Event.Answer("A T3 agent is on it in the Paperless project."),
         ),
-        agent = FollowedAgent("a7", agent.title, activity, emptyList(), null, onOpen = {}, onStop = {}, entryId = Transcript.TOOL_SURFACE + "h"),
+        statuses = listOf(ThreadPage("a7", agent.title, activity, null, null, onOpen = {}, onDismiss = {})),
     )
 }
 

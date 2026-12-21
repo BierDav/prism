@@ -152,9 +152,9 @@ import kotlinx.coroutines.launch
  * snackbar, 12 dp above the panel); the panel itself in Gemini's chip look
  * with 28 dp corners, 24 dp above the first line and 16 dp at its sides, its
  * edges fading over 48 dp where it scrolls, as tall as the screen allows and
- * growing as the answer does. [transcript] grows while [running]; [agent] is
- * the thread the chat was handed to, shown at its hand-off as [thread] says
- * (the overlay: its status only). [onAction] handles what the
+ * growing as the answer does. [transcript] grows while [running];
+ * [statuses] are the pages of the threads whose live status the chat shows
+ * (ThreadView.kt's pager, at its end). [onAction] handles what the
  * owner did on a surface (entry, A2UI action) and says why it couldn't;
  * without it the cards only show.
  */
@@ -162,7 +162,7 @@ import kotlinx.coroutines.launch
 fun AssistantTranscript(
     transcript: Transcript,
     running: Boolean,
-    agent: FollowedAgent?,
+    statuses: List<ThreadPage>,
     onNew: () -> Unit,
     onAction: (suspend (String, UiAction) -> String?)?,
     modifier: Modifier = Modifier,
@@ -184,8 +184,6 @@ fun AssistantTranscript(
     host: SurfaceHost? = null,
     /** In place of the last chat's chip and New chat: the overlay's recent-chats strip. */
     controls: (@Composable () -> Unit)? = null,
-    /** How the thread the chat was handed to shows: the overlay shows its status only. */
-    thread: ThreadShown = ThreadShown.STATUS,
 ) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < 0.5f
@@ -198,7 +196,7 @@ fun AssistantTranscript(
     val list = rememberLazyListState(entries.size, 100_000)
     val surfaces = rememberSurfaceHost(entries, onAction, host)
     val seen = rememberSeenRows(transcript, running)
-    LaunchedEffect(entries.size, (entries.lastOrNull() as? Entry.Answer)?.text?.length, running, agent?.progress) {
+    LaunchedEffect(entries.size, (entries.lastOrNull() as? Entry.Answer)?.text?.length, running, statuses.map { it.progress }) {
         if (entries.isEmpty()) return@LaunchedEffect
         // To the end of the last item, also once the panel has grown to fit
         // what was added (animateContentSize): a list scrolled past its end
@@ -247,7 +245,7 @@ fun AssistantTranscript(
                     },
                 ),
             ) {
-                transcriptItems(transcript, running, surfaces, agent, now, seen, thread)
+                transcriptItems(transcript, running, surfaces, statuses, now, seen)
             }
         }
     }
@@ -387,24 +385,23 @@ class Morph(val container: Modifier = Modifier, val background: Modifier = Modif
 /**
  * [transcript] as the overlay and the history screen show it
  * (TranscriptRows): each entry, and a turn's tools folded into one row,
- * live while [running]. Surfaces are drawn by [host]. [agent] is the thread
- * the chat was handed to: its hand-off's card gives way to the thread as
- * [thread] says (ThreadView.kt), its rows going on with the transcript's.
+ * live while [running]. Surfaces are drawn by [host]. After them, the live
+ * status of the threads attached to the chat ([statuses]: ThreadView.kt's
+ * pager); a thread's card stays where it was started.
  */
 fun androidx.compose.foundation.lazy.LazyListScope.transcriptItems(
     transcript: Transcript,
     running: Boolean,
     host: SurfaceHost,
-    agent: FollowedAgent?,
+    statuses: List<ThreadPage>,
     now: (() -> Long)? = null,
     /** The rows already shown ([rememberSeenRows]): those not in it yet arrive animated (Entrances.kt). */
     seen: MutableSet<String>? = null,
-    thread: ThreadShown = ThreadShown.ROWS,
 ) {
     val rows = TranscriptRows.of(transcript.entries, running)
     // The speaker under each turn's last answer, once the turn is done.
     val spoken = transcript.spokenAnswers(running)
-    fun rowItems(part: List<TranscriptRows.Row>) = items(part, key = { it.key }) { row ->
+    items(rows, key = { it.key }) { row ->
         val fresh = remember(row.key) { seen?.add(row.key) == true }
         val arrives = Modifier.animateItem().entrance(fresh, entranceOf(row))
         when (row) {
@@ -415,25 +412,9 @@ fun androidx.compose.foundation.lazy.LazyListScope.transcriptItems(
             is TranscriptRows.Work -> WorkRow(row, arrives)
         }
     }
-    // The hand-off's row: its card (one of its own) gives way to the thread;
-    // a turn whose model started it (its tools folded) has the thread after
-    // the rest of that turn (its answer), before the owner's next words.
-    val at = agent?.entryId?.let { id ->
-        rows.indexOfFirst { r -> r is TranscriptRows.One && r.entry.id == id || r is TranscriptRows.Work && r.lines.any { it.id == id } }
-    } ?: -1
-    if (agent == null || at < 0) {
-        rowItems(rows)
-        return
-    }
-    if (rows[at] is TranscriptRows.One) {
-        rowItems(rows.subList(0, at))
-        threadItems(agent, thread, now, seen)
-        rowItems(rows.subList(at + 1, rows.size))
-    } else {
-        val end = (at + 1 until rows.size).firstOrNull { val r = rows[it]; r is TranscriptRows.One && r.entry is Entry.User } ?: rows.size
-        rowItems(rows.subList(0, end))
-        threadItems(agent, thread, now, seen)
-        rowItems(rows.subList(end, rows.size))
+    if (statuses.isNotEmpty()) item(key = "t3-status") {
+        val fresh = remember { seen?.add("t3-status") == true }
+        ThreadStatusPager(statuses, Modifier.animateItem().entrance(fresh, Entrance.CARD))
     }
 }
 
@@ -471,14 +452,6 @@ fun TranscriptEntry(
         is Entry.Page -> PageCard(e)
         is Entry.Problem -> ProblemLine(e.text)
         is Entry.Ui -> if (!e.hidden) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (e.tool == Tools.ESCALATE_T3 && e.trusted) {
-                Text(
-                    Transcript.TRANSFER_NOTE,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.align(Alignment.CenterHorizontally),
-                )
-            }
             CompositionLocalProvider(LocalNow provides now) {
                 A2uiSurface(host, e.surface.surfaceId)
             }
@@ -580,9 +553,8 @@ private fun ProblemLine(text: String) {
 /**
  * The assistant's Markdown, rendered by enriched-markdown, the engine T3's
  * app uses (AssistantMarkdown.kt); links name their site. [streaming] while
- * the text still arrives: a T3 thread's answer T3 still runs
- * (ThreadView.kt). The assistant's own answers arrive whole
- * (Transcript.after adds an Entry.Answer once).
+ * the text still arrives (its unfinished end repaired). The assistant's own
+ * answers arrive whole (Transcript.after adds an Entry.Answer once).
  */
 @Composable
 fun MarkdownText(text: String, modifier: Modifier = Modifier, streaming: Boolean = false) {
@@ -599,15 +571,7 @@ private fun toolIcon(tool: String): ImageVector = when (tool) {
     Tools.TIMER -> PrismIcons.Clock
     Tools.CALENDAR -> Icons.Rounded.DateRange
     Tools.MEDIA -> Icons.Rounded.PlayArrow
-    Tools.START_T3, Tools.LIST_T3, Tools.SEND_T3, Tools.T3_PROJECTS -> Icons.Rounded.Build
-    // A T3 thread's steps (ThreadLines.entries), by T3's item type.
-    "command_execution" -> PrismIcons.Terminal
-    "file_change" -> Icons.Rounded.Edit
-    "t3", "plan", "todo_list" -> PrismIcons.Sparkle
-    else -> when {
-        tool.contains("search") -> Icons.Rounded.Search
-        tool.endsWith("tool_call") -> Icons.Rounded.Build
-        else -> Icons.Rounded.Settings
-    }
+    Tools.START_T3, Tools.ESCALATE_T3, Tools.LIST_T3, Tools.SEND_T3, Tools.T3_PROJECTS, Tools.SHOW_STATUS -> Icons.Rounded.Build
+    else -> if (tool.contains("search")) Icons.Rounded.Search else Icons.Rounded.Settings
 }
 

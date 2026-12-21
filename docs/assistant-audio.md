@@ -63,7 +63,9 @@ listening behind a call-style notification with a timer, its state, Hang up
 and Mute. On Android 16 and later it is a Live Update: a status bar chip shows
 how long Live has run. Tapping the notification opens Live's chat full screen;
 opening the assistant again returns to its chat. It ends with the
-field's ×, Hang up, a phone call, or a handoff. On Android 14 and later it
+field's ×, Hang up, or a phone call. A T3 thread started from the chat
+doesn't end it: the chat stays the assistant's
+([ADR 0007](decisions/0007-chat-stays-the-assistants.md)). On Android 14 and later it
 is also a call in Telecom (`assistant/LiveTelecom.kt`), so headsets treat it
 as one: the Pixel Buds' tap mutes and unmutes it (docs/pixel-buds.md, "Tap
 to mute in Live"), and a car's or watch's hang up ends it.
@@ -107,8 +109,8 @@ contain no audio, transcripts, or credentials.
 
 For a code walk, ask for a T3 thread by title or project, discuss its messages, or
 ask Prism to forward a decision or answer a pending question. Those actions
-keep the chat in Prism. A handoff ends Live and removes the waveform from
-that chat.
+keep the chat in Prism, and so does starting a new thread: it gets a card in
+the chat, and Live goes on.
 
 ## What Prism knows (`AudioContext.kt`, `core/AudioState.kt`)
 
