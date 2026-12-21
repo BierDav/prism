@@ -569,6 +569,8 @@ internal fun HistoryChat(
     onCollapse: (() -> Unit)? = null,
     /** Whether Back collapses the chat now (not while the overlay's + menu is open, which Back closes first). */
     collapseOnBack: Boolean = true,
+    /** Whether its handle shows and a pull down takes it back to the card (not while Live's camera fills the screen). */
+    pullDown: Boolean = true,
     /** The live status of the threads attached to the chat (ThreadView.kt's pager, at its end). */
     statuses: List<ThreadPage> = emptyList(),
     /** In place of the plain field: the overlay's card. */
@@ -727,7 +729,7 @@ internal fun HistoryChat(
     val cardSpace = with(density) { cardHeight.toDp() }
     // The pull down to the card: by the handle and the top bar, on an empty
     // chat anywhere, and by the list scrolled down past its top.
-    val collapse by androidx.compose.runtime.rememberUpdatedState(onCollapse)
+    val collapse by androidx.compose.runtime.rememberUpdatedState(onCollapse?.takeIf { pullDown })
     var fullHeight by remember { mutableIntStateOf(0) }
     /**
      * How far the chat's top has come down: with the finger (less and less
@@ -766,7 +768,7 @@ internal fun HistoryChat(
         androidx.compose.runtime.snapshotFlow { back.value > 0f || pulled > 0f }.collect { peekNow(it) }
     }
     val drag = rememberDraggableState { dy -> pull(dy) }
-    val pullDown = if (onCollapse == null) Modifier else Modifier.draggable(
+    val pullDownDrag = if (onCollapse == null || !pullDown) Modifier else Modifier.draggable(
         drag, Orientation.Vertical, onDragStopped = { velocity -> release(velocity) },
     )
     // The list's overscroll at its top goes into the pull, and a pull
@@ -820,17 +822,17 @@ internal fun HistoryChat(
                     Column(
                         Modifier.background(background)
                             .then(
-                                pullDown,
+                                pullDownDrag,
                             ),
                     ) {
                         if (onCollapse != null) {
                             // The overlay card's handle, now at the top: drag down for the card.
                             Box(
                                 Modifier.fillMaxWidth().statusBarsPadding().height(16.dp)
-                                    .semantics { contentDescription = "Drag handle" },
+                                    .then(if (pullDown) Modifier.semantics { contentDescription = "Drag handle" } else Modifier),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                DragHandle(handleModifier)
+                                if (pullDown) DragHandle(handleModifier)
                             }
                         }
                         TopAppBar(
@@ -863,7 +865,7 @@ internal fun HistoryChat(
                         PrismIcons.Sparkle, "New chat",
                         if (configured) "Ask Prism anything; it can act on this phone and hand work to T3."
                         else "The assistant isn't set up on this phone (assistant_api_key).",
-                        Modifier.fillMaxSize().then(pullDown).padding(padding).padding(bottom = cardSpace),
+                        Modifier.fillMaxSize().then(pullDownDrag).padding(padding).padding(bottom = cardSpace),
                     )
                     else -> androidx.compose.runtime.key(chatKey) {
                         // Gone with a field focused, the list says nothing more.

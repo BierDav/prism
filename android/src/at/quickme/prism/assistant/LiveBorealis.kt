@@ -342,9 +342,16 @@ internal class LiveBorealis(private val dark: Boolean, primary: Color) {
  * [done] once it has faded out with no conversation.
  */
 @Composable
-internal fun rememberBorealisFrames(borealis: LiveBorealis, live: LiveConversation?, done: () -> Unit): MutableLongState {
+internal fun rememberBorealisFrames(
+    borealis: LiveBorealis,
+    live: LiveConversation?,
+    /** Live is on its way (its button pressed, the call starting): Starting, before there is a conversation. */
+    starting: Boolean = false,
+    done: () -> Unit,
+): MutableLongState {
     val frames = remember(borealis) { mutableLongStateOf(0L) }
     val conversation by rememberUpdatedState(live)
+    val coming by rememberUpdatedState(starting)
     val finished by rememberUpdatedState(done)
     LaunchedEffect(borealis) {
         var last = 0L
@@ -352,9 +359,10 @@ internal fun rememberBorealisFrames(borealis: LiveBorealis, live: LiveConversati
             val seconds = if (last == 0L) 0f else (now - last) / 1_000_000_000f
             last = now
             val c = conversation
-            borealis.advance(seconds, c.borealisMode(), c?.muted == true, c?.audioLevel ?: 0f)
+            val mode = if (c == null && coming) LiveBorealis.Mode.Starting else c.borealisMode()
+            borealis.advance(seconds, mode, c?.muted == true, c?.audioLevel ?: 0f)
             frames.longValue = now
-            if (c == null && !borealis.visible) finished()
+            if (c == null && !coming && !borealis.visible) finished()
         }
     }
     return frames
