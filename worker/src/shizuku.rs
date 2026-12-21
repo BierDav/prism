@@ -701,16 +701,21 @@ pub async fn check(adb: &impl AdbOps, device: &Device, keeper: &mut Keeper, prob
 
     // The endpoint answers on every network, and finds adbd's port. Beside a
     // working adbd it is only probed: one transport per device on the server.
+    // After a `down` it is still tried, on a fresh connection: the phone
+    // sends `up` only once, and a host that missed it (its relay
+    // subscription dropped, the phone on cellular) would otherwise never use
+    // the endpoint again, though the server runs.
     let mut shizuku = None;
     let mut endpoint_up = false;
-    if let (Some(serial), Some(port)) = (&shizuku_serial, device.shizuku)
-        && !keeper.server_down
-    {
+    if let (Some(serial), Some(port)) = (&shizuku_serial, device.shizuku) {
         if adbd.is_some() {
             endpoint_up = adb.is_adbd_tls(addr, port).await;
         } else if ensure(adb, serial, probe).await.is_ok() {
             shizuku = Some(serial.clone());
             endpoint_up = true;
+        }
+        if endpoint_up {
+            keeper.server_down = false;
         }
     }
     if adbd.is_none()
@@ -1830,5 +1835,24 @@ mod tests {
         check(&fake, &phone(), &mut k, false, 2).await;
         assert_eq!(k.status.serial, None);
         assert!(fake.log().contains(&"disconnect p:15555".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_missed_up_still_finds_the_endpoint() {
+        // The phone said down, then its server came back, but this host
+        // never heard the one `up` (on cellular, no wireless debugging).
+        let fake = Fake {
+            endpoint: Some("p:15555".into()),
+            server: Mutex::new(true),
+            ..Fake::default()
+        };
+        let mut k = Keeper {
+            server_down: true,
+            ..Keeper::default()
+        };
+        check(&fake, &phone(), &mut k, false, 1).await;
+        assert_eq!(k.status.transport, Some(Transport::Shizuku));
+        assert_eq!(k.status.serial.as_deref(), Some("p:15555"));
+        assert!(!k.server_down);
     }
 }
