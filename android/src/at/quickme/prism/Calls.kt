@@ -92,7 +92,8 @@ object Calls {
         app.registerReceiver(object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE)
-                if (state == TelephonyManager.EXTRA_STATE_RINGING || state == TelephonyManager.EXTRA_STATE_OFFHOOK) bridge(app)
+                // Off hook counts Live's own call too (assistant/LiveTelecom.kt): only a SIM's call goes to the Mac.
+                if ((state == TelephonyManager.EXTRA_STATE_RINGING || state == TelephonyManager.EXTRA_STATE_OFFHOOK) && inCall(app)) bridge(app)
             }
         }, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED), Context.RECEIVER_EXPORTED)
         watching = true
@@ -120,9 +121,9 @@ object Calls {
         }
     }
 
-    /** A call rings or goes on, on any SIM. */
+    /** A call rings or goes on, on any SIM: a managed call, not a VoIP app's (or Live's) self-managed one. */
     private fun inCall(c: Context): Boolean = try {
-        c.getSystemService(TelecomManager::class.java)?.isInCall == true
+        c.getSystemService(TelecomManager::class.java)?.isInManagedCall == true
     } catch (e: SecurityException) {
         false
     }

@@ -1480,7 +1480,7 @@ internal class LiveConversation(
     fun end(message: String? = null) {
         if (ended) return
         ended = true
-        log("call ended phase=$phase error=" + (message != null))
+        log("call ended phase=$phase" + (message?.let { " error=$it" } ?: ""))
         waiting?.cancel()
         parking?.cancel()
         typedWhileParked.clear()

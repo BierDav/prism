@@ -189,9 +189,15 @@ object AudioContext {
         val foreignRecording = recordings.count { it.clientAudioSessionId > 0 && it.clientAudioSessionId !in ownRecordings } > webRtc ||
             recordings.size > ownRecordings.size + webRtc
         val notice = synchronized(notices) { notices.values.lastOrNull { it.incoming } ?: notices.values.lastOrNull() }
+        val telecomInCall = telecomInCall(a)
         return AudioInputs(
-            callState = callState(a),
-            telecomInCall = telecomInCall(a),
+            callState = callState(a).let {
+                // TelephonyManager's call state counts every ConnectionService's
+                // call, Live's own too: while that is up, off hook is a phone
+                // call only when Telecom has a managed (a SIM's) call.
+                if (liveTelecomCall && it == AudioState.CALL_STATE_OFFHOOK && !telecomInCall) AudioState.CALL_STATE_IDLE else it
+            },
+            telecomInCall = telecomInCall,
             mode = audio.mode,
             communicationDevice = audio.communicationDevice?.let { kind(a, it) },
             voiceStreamActive = foreignPlayback || foreignRecording,
