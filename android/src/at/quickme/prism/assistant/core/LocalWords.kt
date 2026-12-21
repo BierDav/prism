@@ -30,8 +30,15 @@ object ExplicitThread {
         RegexOption.IGNORE_CASE,
     )
 
-    /** A new thread asked for: "start", "launch", "new", "neuen", "starte". */
-    private val LAUNCH = Regex("""(?<![\p{L}\p{N}])(?:start\p{L}*|launch\p{L}*|new|neu\p{L}*)(?![\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
+    /**
+     * An instruction to start a thread: "start", "launch", "delegate",
+     * "kick off", "spin up", "starte", "hand off"; not "started" or "the
+     * new thread", which name one there is.
+     */
+    private val LAUNCH = Regex(
+        """(?<![\p{L}\p{N}])(?:start|launch|delegate|kick\s+off|spin\s+up|starte|starten|beauftrage)(?![\p{L}\p{N}])""",
+        RegexOption.IGNORE_CASE,
+    )
 
     fun asks(utterance: String): Boolean = T3.containsMatchIn(utterance) || HAND_OFF.containsMatchIn(utterance)
 
@@ -42,7 +49,8 @@ object ExplicitThread {
      * for too ("Start a T3 thread that shows the cluster's status").
      */
     fun managesStatus(utterance: String): Boolean =
-        STATUS.containsMatchIn(utterance) && SHOW_HIDE.containsMatchIn(utterance) && !LAUNCH.containsMatchIn(utterance)
+        STATUS.containsMatchIn(utterance) && SHOW_HIDE.containsMatchIn(utterance) &&
+            !LAUNCH.containsMatchIn(utterance) && !HAND_OFF.containsMatchIn(utterance)
 }
 
 /**

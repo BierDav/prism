@@ -27,11 +27,13 @@ import at.quickme.prism.shared.PrismClient
 internal const val AUTO = "auto"
 
 /**
- * [launchFiles] freezes the files a new thread gets for its request ID
- * (AssistantLevelCoordinator.rememberLaunchFiles) as start_t3_agent runs:
- * whether there are any.
+ * How start_t3_agent starts a thread: its start for a request ID, run with
+ * the files the thread gets frozen for it (whether there are any), and let
+ * go if the start fails (AssistantLevelCoordinator.withLaunchFiles).
  */
-internal fun t3Tools(c: Context, launchFiles: suspend (requestId: String) -> Boolean = { false }): List<AssistantTool> = listOf(
+internal typealias LaunchFiles = suspend (requestId: String, start: suspend (pictures: Boolean) -> ToolOutput) -> ToolOutput
+
+internal fun t3Tools(c: Context, launchFiles: LaunchFiles = { _, start -> start(false) }): List<AssistantTool> = listOf(
     object : AssistantTool(
         Tools.T3_PROJECTS,
         "The projects (repositories and folders) T3 Code agents can work in, with their IDs, for start_t3_agent.",
@@ -64,21 +66,27 @@ internal fun t3Tools(c: Context, launchFiles: suspend (requestId: String) -> Boo
             val attach = args.optBoolean("status") == true
             val requestId = PrismClient.requestId()
             // The files it gets are the conversation's now, not what is sent after.
-            val pictures = launchFiles(requestId)
-            val start = SystemClock.elapsedRealtime()
-            // The handoff card follows this request ID to the actual outcome.
-            // Keep the assistant's turn moving once the request is queued.
-            val agent = PrismApi.call(c, waitSeconds = 1) { startAgent("do", AUTO, request, requestId, t3ProfileModel(profile), project) }
-            val status = if (agent.id.isEmpty()) "queued" else "started"
-            Log.i(AssistantSession.LATENCY, "T3 handoff $status in ${SystemClock.elapsedRealtime() - start}ms (request $requestId)")
-            PrismPush.changed()
-            val card = HandoffCard(request, requestId, agent.id, project, agent.title, profile = profile.orEmpty(), pendingPictures = pictures, status = attach)
-            val shown = if (attach) " Its live status is attached to the chat." else ""
-            return ToolOutput(
-                if (agent.id.isNotEmpty()) "Started T3 agent ${agent.id}" + (agent.title.takeIf { it.isNotEmpty() }?.let { " (\"$it\")" } ?: "") + ".$shown"
-                else "The launch request is queued; its card shows the agent when it starts, or the error if it fails.$shown",
-                card,
-            )
+            return launchFiles(requestId) { pictures ->
+                val start = SystemClock.elapsedRealtime()
+                // The handoff card follows this request ID to the actual outcome.
+                // Keep the assistant's turn moving once the request is queued.
+                val agent = PrismApi.call(c, waitSeconds = AssistantLevelCoordinator.LAUNCH_WAIT_SECONDS) {
+                    startAgent("do", AUTO, request, requestId, t3ProfileModel(profile), project)
+                }
+                val status = if (agent.id.isEmpty()) "queued" else "started"
+                Log.i(AssistantSession.LATENCY, "T3 handoff $status in ${SystemClock.elapsedRealtime() - start}ms (request $requestId)")
+                PrismPush.changed()
+                val card = HandoffCard(
+                    request, requestId, agent.id, project, agent.title, profile = profile.orEmpty(),
+                    pendingPictures = pictures, status = attach, queued = agent.id.isEmpty(),
+                )
+                val shown = if (attach) " Its live status is attached to the chat." else ""
+                ToolOutput(
+                    if (agent.id.isNotEmpty()) "Started T3 agent ${agent.id}" + (agent.title.takeIf { it.isNotEmpty() }?.let { " (\"$it\")" } ?: "") + ".$shown"
+                    else "The launch request is queued; its card shows the agent when it starts, or the error if it fails.$shown",
+                    card,
+                )
+            }
         }
     },
     object : AssistantTool(

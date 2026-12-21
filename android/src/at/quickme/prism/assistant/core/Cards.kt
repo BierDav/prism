@@ -176,6 +176,8 @@ data class HandoffCard(
     val pendingPictures: Boolean = false,
     /** Attach the thread's live status to the chat once it starts (the start tools' `status`). */
     val status: Boolean = false,
+    /** The leader already has the request queued (start_t3_agent's answer): no need to wait to know it. */
+    val queued: Boolean = false,
 ) : Card
 
 /** T3 agents listed. */

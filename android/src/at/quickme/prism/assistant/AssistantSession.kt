@@ -210,7 +210,7 @@ class AssistantSession(
         val m = matrix.also { matrixClient = it }
         val phone = phoneTools(context, ScreenCapture.None, TurnGuard.turn(null)).filterNot { it.name == Tools.SCREENSHOT }
         val delegates = phone + homeTools(app) + matrixTools(m) +
-            t3Agents { requestId -> coordinator.rememberLaunchFiles(id, requestId, coordinator.liveFiles(camera)) } + webTools(app) +
+            t3Agents { requestId, start -> coordinator.withLaunchFiles(id, requestId, coordinator.liveFiles(camera), start) } + webTools(app) +
             waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app)
         val tools = listOf(prismRunTool(delegates), statusTool()) + liveTools + browserTools(app) { context } +
             uiTools({ ref -> transcript.modelSurface(ref) }, { ref -> transcript.surface(ref)?.trusted == true }, { ref -> transcript.cardEntry(ref) != null })
@@ -375,8 +375,8 @@ class AssistantSession(
         val home = homeTools(app)
         val chat = matrixTools(m)
         val tools = if (turn.background) {
-            val launchFiles: suspend (String) -> Boolean = { requestId ->
-                coordinator.rememberLaunchFiles(turn.conversation, requestId, coordinator.handoffFiles(turn))
+            val launchFiles: LaunchFiles = { requestId, start ->
+                coordinator.withLaunchFiles(turn.conversation, requestId, coordinator.handoffFiles(turn), start)
             }
             val delegates = phone.filterNot { it.name == Tools.SCREENSHOT } + home + chat + t3Agents(launchFiles) + webTools(app) +
                 waitTools(app) { conversationId } + subscriptionTools(app) + gatewayTools(app)
@@ -427,12 +427,12 @@ class AssistantSession(
 
     /**
      * The T3 tools for starting agents; a new thread gets [launchFiles]'
-     * files (AssistantLevelCoordinator.rememberLaunchFiles). Existing threads
+     * files (AssistantLevelCoordinator.withLaunchFiles). Existing threads
      * are the thread tools' (ThreadTools: list_threads, send_message, which
      * reach every T3 thread), so the narrower list_t3_threads and
      * send_to_t3_thread stay out.
      */
-    private fun t3Agents(launchFiles: suspend (requestId: String) -> Boolean) =
+    private fun t3Agents(launchFiles: LaunchFiles) =
         t3Tools(app, launchFiles).filterNot { it.name == Tools.LIST_T3 || it.name == Tools.SEND_T3 }
 
     private fun prismRunTool(delegates: List<AssistantTool>): AssistantTool =
@@ -590,26 +590,19 @@ class AssistantSession(
         storing?.cancel()
         if (!ConversationStore.saveBeforeLaunch(app, snapshot()) || conversationId != mine) return null
         val model = t3ProfileModel(card.profile)
-        val project = pickedProject(mine, entryId, card)
-        var wait = 1500L
-        while (conversationId == mine) {
-            val agent: Agent = PrismApi.call(app) {
+        // A request start_t3_agent already sent goes again as it was.
+        val project = if (card.queued) card.project else pickedProject(mine, entryId, card)
+        val agent: Agent = AssistantLevelCoordinator.launchUntilStarted({ conversationId == mine }, queued) { wait ->
+            PrismApi.call(app, wait) {
                 startAgent("do", AUTO, card.request, card.requestId, model, project)
-            }
-            if (conversationId != mine) return null
-            if (agent.id.isNotBlank()) {
-                transcript = transcript.bindHandoff(entryId, agent.id, agent.title)
-                if (card.status) attachStatus(agent.id, agent.title.ifBlank { card.title })
-                save()
-                store(now = true)
-                PrismPush.changed()
-                return agent.id
-            }
-            queued()
-            delay(wait)
-            wait = (wait * 2).coerceAtMost(5000L)
-        }
-        return null
+            }.takeIf { it.id.isNotBlank() }
+        } ?: return null
+        transcript = transcript.bindHandoff(entryId, agent.id, agent.title)
+        if (card.status) attachStatus(agent.id, agent.title.ifBlank { card.title })
+        save()
+        store(now = true)
+        PrismPush.changed()
+        return agent.id
     }
 
     /**

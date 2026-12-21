@@ -41,6 +41,8 @@ object ThreadStatus {
         WAITING("Waiting for you"),
         DONE("Done"),
         FAILED("Failed"),
+        /** Neither Prism's agents nor T3's scans know it, after a while of asking. */
+        MISSING("Not found"),
     }
 
     /** What a status page shows without the thread's own surface: its state, title and latest step or answer. */
@@ -73,19 +75,20 @@ object ThreadStatus {
 
     /**
      * The fallback for a T3 thread Prism didn't start ([thread], as T3's
-     * scans last saw it; null once it is no longer running), [title] until
-     * it is known: there is no activity to read, only its state.
+     * scans last saw it; null: neither the scans nor Prism's agents list
+     * it, after the page asked a while), [title] until it is known: there
+     * is no activity to read, only its state. Only a scan says it is done.
      */
     fun scanned(thread: RunningThread?, title: String): Fallback {
         val name = thread?.label?.takeIf { thread.title.isNotBlank() } ?: title.trim().ifEmpty { thread?.label ?: "T3 thread" }
-        val state = when (thread?.status) {
-            null -> State.DONE
+        if (thread == null) return Fallback(State.MISSING, name, "Prism can't find this thread now.")
+        val state = when (thread.status) {
             "waiting" -> State.WAITING
             "failed" -> State.FAILED
             "preparing", "queued", "starting", "running" -> State.WORKING
             else -> State.DONE
         }
-        return Fallback(state, name, thread?.project.orEmpty())
+        return Fallback(state, name, thread.project)
     }
 
     /**
