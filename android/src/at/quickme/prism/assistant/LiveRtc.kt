@@ -15,10 +15,12 @@ import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -132,8 +134,30 @@ internal class LiveRtc(
     var canSendVideo = false
         private set
 
-    /** Opens the session with [session] (Live's settings) and returns ChatGPT's session object. */
+    /** The coroutine in [connect], cancelled by [close]. */
+    private var connecting: Job? = null
+
+    /**
+     * Opens the session with [session] (Live's settings) and returns ChatGPT's
+     * session object. [close] cancels it: after a close it never touches the
+     * peer connection again (disposed, it is freed native memory).
+     */
     suspend fun connect(base: HttpUrl, key: String, session: JsonObject): JsonObject {
+        connecting = currentCoroutineContext()[Job]
+        try {
+            return open(base, key, session)
+        } finally {
+            connecting = null
+        }
+    }
+
+    /** Throws once [close] has run (a suspension resumed after it, e.g. a timeout). */
+    private fun stillOpen() {
+        if (closed) throw CancellationException("Live's session was closed")
+    }
+
+    private suspend fun open(base: HttpUrl, key: String, session: JsonObject): JsonObject {
+        stillOpen()
         val config = PeerConnection.RTCConfiguration(listOf(
             PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
         )).apply {
@@ -170,6 +194,7 @@ internal class LiveRtc(
         pc.sdp<Unit> { pc.setLocalDescription(it, offer) }
         // The relay takes the offer whole: no trickled candidates.
         withTimeoutOrNull(GATHER_MS) { gathered.await() }
+        stillOpen()
         val sdp = pc.localDescription?.description ?: offer.description
         val body = buildJsonObject {
             put("session", session)
@@ -188,12 +213,15 @@ internal class LiveRtc(
                     .build(),
             ).execute().use { it.code to it.body.string() }
         }
+        stillOpen()
         if (code !in 200..299) throw Refused(code, text.take(2_000))
         val reply = Json.parseToJsonElement(text) as? JsonObject ?: throw Refused(code, "no session")
         val answer = (reply["transport"] as? JsonObject)?.let { (it["sdp"] as? kotlinx.serialization.json.JsonPrimitive)?.content }
             ?: throw Refused(code, "no answer SDP")
         pc.sdp<Unit> { pc.setRemoteDescription(it, SessionDescription(SessionDescription.Type.ANSWER, answer)) }
-        if (withTimeoutOrNull(OPEN_MS) { opened.await() } == null) error("Live's event channel didn't open")
+        val open = withTimeoutOrNull(OPEN_MS) { opened.await() }
+        stillOpen()
+        if (open == null) error("Live's event channel didn't open")
         stats = scope.launch { readLevels() }
         return reply["session"] as? JsonObject ?: JsonObject(emptyMap())
     }
@@ -218,13 +246,16 @@ internal class LiveRtc(
 
     /** Turns the camera on ([back]: the main camera) or off; false if it couldn't start. */
     fun camera(on: Boolean, back: Boolean = true): Boolean {
+        if (closed) return false
         val sender = video?.sender ?: return false
         if (!on) {
             sender.setTrack(null, false)
-            stopCamera()
+            stopCamera(wait = false)
             return true
         }
         if (capturer != null) return true
+        // The last camera still closing (rapid off and on): this one waits for it.
+        cameraStopped()
         val enumerator = Camera2Enumerator(context)
         val name = enumerator.deviceNames.firstOrNull { enumerator.isBackFacing(it) == back }
             ?: enumerator.deviceNames.firstOrNull() ?: return false
@@ -335,25 +366,52 @@ internal class LiveRtc(
         return java.io.ByteArrayOutputStream().also { upright.compress(android.graphics.Bitmap.CompressFormat.JPEG, SNAPSHOT_QUALITY, it) }.toByteArray()
     }
 
-    private fun stopCamera() {
-        val cam = capturer ?: return
+    /**
+     * Stops the camera: at once as far as the overlay is concerned (no track,
+     * no previews), the capture itself on [cameraThread] unless [wait] (Camera2's
+     * stopCapture blocks until the device has closed, a few hundred ms that
+     * would freeze the overlay).
+     */
+    private fun stopCamera(wait: Boolean) {
+        val cam = capturer ?: return cameraStopped()
         capturer = null
-        previews.forEach { camera?.removeSink(it) }
-        runCatching { cam.stopCapture() }
-        cam.dispose()
-        camera?.dispose()
+        val track = camera
         camera = null
-        source?.dispose()
+        previews.forEach { track?.removeSink(it) }
+        val src = source
         source = null
-        textures?.dispose()
+        val helper = textures
         textures = null
+        val stop = cameraThread.submit {
+            runCatching { cam.stopCapture() }
+            cam.dispose()
+            track?.dispose()
+            src?.dispose()
+            helper?.dispose()
+        }
+        stopping = stop
+        if (wait) cameraStopped()
+    }
+
+    /** The camera's last stop, while it runs on [cameraThread]. */
+    private var stopping: java.util.concurrent.Future<*>? = null
+
+    /** Waits for the camera's last stop, if it is still under way. */
+    private fun cameraStopped() {
+        runCatching { stopping?.get() }
+        stopping = null
     }
 
     fun close() {
         if (closed) return
         closed = true
+        connecting?.cancel()
+        connecting = null
         stats?.cancel()
-        stopCamera()
+        // Before the factory goes: the camera's source and track are its.
+        stopCamera(wait = true)
+        video = null
+        voice = null
         channel?.unregisterObserver()
         channel?.close()
         peer?.close()
@@ -428,6 +486,7 @@ internal class LiveRtc(
     }
 
     private suspend fun <T> PeerConnection.sdp(start: (SdpObserver) -> Unit): T = suspendCancellableCoroutine { cont ->
+        stillOpen()
         start(object : SdpObserver {
             @Suppress("UNCHECKED_CAST")
             override fun onCreateSuccess(description: SessionDescription?) = cont.resume(description as T)
@@ -465,6 +524,9 @@ internal class LiveRtc(
         }
 
         private val http = OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).build()
+
+        /** Where cameras stop, off the main thread; one at a time, in order. */
+        private val cameraThread = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "live-camera-stop") }
 
         private fun rms(pcm: ByteArray): Float {
             var energy = 0.0
