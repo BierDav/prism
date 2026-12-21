@@ -451,7 +451,10 @@ away from their Macs: each Mac reports whether the owner is at it
 mode, displays asleep, or a minute without keyboard or mouse input means
 away). A turn that ends while they are at a Mac is held; input after it
 drops it, and the idle minute running out without input sends it then
-(docs/worker.md, "Finished threads").
+(docs/worker.md, "Finished threads"). The notification goes again by itself
+(`thread.cleared`) once the thread runs again, or once the owner settles,
+snoozes or archives it in T3, or reads it there on a T3 that reports
+`lastVisitedAt`.
 
 #### Questions
 

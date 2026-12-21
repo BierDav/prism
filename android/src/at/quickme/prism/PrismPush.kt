@@ -17,6 +17,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.Icon
 import android.net.Uri
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import at.quickme.prism.assistant.Waiter
@@ -49,6 +50,9 @@ object PrismPush {
     const val CHANNEL_AGENTS = "agents"
     const val CHANNEL_QUIET = "prism-quiet"
     const val CHANNEL_THREADS = "threads-finished"
+
+    /** A thread.finished notification's turn (PushMessage.turn), for thread.cleared. */
+    private const val EXTRA_TURN = "at.quickme.prism.turn"
 
     // A subscription's notifications, one channel per urgency (shared/'s Urgency).
     const val CHANNEL_SUB_SILENT = "subscriptions-silent"
@@ -261,8 +265,18 @@ object PrismPush {
                         .setCategory(Notification.CATEGORY_STATUS)
                         .setWhen(if (m.time > 0) m.time * 1000 else System.currentTimeMillis())
                         .setShowWhen(true)
+                        .addExtras(Bundle().apply { putString(EXTRA_TURN, m.turn) })
                         .build(),
                 )
+            }
+            // The thread ran again, or the owner dealt with it in T3: its
+            // notification goes, if it is still that turn's (a later turn's
+            // may have replaced it before this arrived).
+            "thread.cleared" -> {
+                val shown = nm.activeNotifications.firstOrNull { it.tag == tag && it.id == 0 }
+                if (shown != null && m.clears(shown.notification.extras?.getString(EXTRA_TURN), shown.notification.`when`)) {
+                    nm.cancel(tag, 0)
+                }
             }
             // Ended, or answered here, in T3 or elsewhere: its notification goes.
             "alert.ended", "question.closed" -> nm.cancel(tag, 0)

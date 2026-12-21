@@ -309,7 +309,8 @@ fn asks_owner(n: &Notification) -> bool {
 /// Whether a pending push still announces something true at `now`: at most
 /// [`PENDING_PUSH_MAX_AGE_SECS`] old (a question: whatever its age), and for
 /// a condition, the condition still holds: an approval or a question still
-/// open, an agent still running. A push of an event that ended something
+/// open, an agent still running, a finished thread's turn neither taken back
+/// (`thread.cleared`) nor superseded. A push of an event that ended something
 /// (an agent finished, an approval closed) is current for
 /// [`PENDING_EVENT_MAX_AGE_SECS`] only.
 pub async fn still_current(
@@ -328,6 +329,14 @@ pub async fn still_current(
             .get_agent(&n.agent_id)
             .await?
             .is_some_and(|a| a.state != "done"),
+        "thread.finished" => {
+            now - n.time <= PENDING_EVENT_MAX_AGE_SECS
+                && client
+                    .list_thread_finishes(&[rocky_prism::THREAD_SENT])
+                    .await?
+                    .iter()
+                    .any(|r| n.key == format!("thread.finished:{}:{}", r.thread_id, r.run_id))
+        }
         _ => now - n.time <= PENDING_EVENT_MAX_AGE_SECS,
     })
 }
