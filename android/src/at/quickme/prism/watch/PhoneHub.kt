@@ -20,8 +20,6 @@ import at.quickme.prism.assistant.AssistantSession
 import at.quickme.prism.assistant.Turns
 import at.quickme.prism.assistant.core.Entry
 import at.quickme.prism.assistant.core.Tools
-import at.quickme.prism.assistant.core.Transcript
-import at.quickme.prism.shared.ActivityItem
 import at.quickme.prism.shared.Agent
 import at.quickme.prism.shared.Approval
 import at.quickme.prism.shared.Approvals
@@ -276,12 +274,6 @@ object PhoneHub {
                     assistSent?.cancel()
                     assistJob?.cancel()
                     speech?.cancel()
-                    val runningId = assistAgentId ?: assistConversationId?.let { AssistantSession.live(it) }?.agentId
-                    if (runningId != null) {
-                        scope.launch {
-                            runCatching { PrismApi.call(app) { stopAgent(runningId, PrismClient.requestId()) } }
-                        }
-                    }
                 }
             }
             Watch.METRICS -> scope.launch(Dispatchers.IO) {
@@ -378,15 +370,12 @@ object PhoneHub {
 
     // --- The assistant, for the watch ---
 
-    private const val WATCH_POLL_MS = 1000L
     private const val WATCH_CONVERSATION = "conversation"
 
     private var assistJob: Job? = null // main thread
     private var assistSent: Turns.Sent? = null // main thread
     private var assistId: String? = null // main thread
     private var watchConversationId: String? = null // main thread: the watch's conversation ID (never a held session)
-    private var assistConversationId: String? = null // main thread: the active watch ask's conversation ID
-    private var assistAgentId: String? = null // main thread: the active watch ask's T3 agent ID, if streaming one
     private var speech: PhoneSpeech? = null // main thread
 
     private suspend fun resolveWatchSession(app: Context, conversationId: String?): AssistantSession =
@@ -401,14 +390,16 @@ object PhoneHub {
             }
         }
 
-    /** Runs one assistant turn and, after a transfer, streams the T3 thread's work. */
+    /**
+     * Runs one assistant turn. A T3 thread it starts shows as its card's
+     * line; the chat stays the assistant's (ADR 0007), so the watch shows
+     * the assistant's words, not the thread's.
+     */
     private fun assist(app: Context, node: String, r: AssistRequest) {
         assistSent?.cancel()
         assistSent = null
         assistJob?.cancel()
         speech?.cancel()
-        assistConversationId = null
-        assistAgentId = null
         if (r.fresh) {
             watchConversationId = null
             app.getSharedPreferences("watch-assistant", Context.MODE_PRIVATE)
@@ -429,24 +420,9 @@ object PhoneHub {
                 at.quickme.prism.PushService.inForeground(app) {
                     val prefs = app.getSharedPreferences("watch-assistant", Context.MODE_PRIVATE)
                     val wantedId = if (r.fresh) null else watchConversationId ?: prefs.getString(WATCH_CONVERSATION, null)
-                    var session = resolveWatchSession(app, wantedId)
-                    val initialId = session.conversationId
-                    val preAgentId = session.agentId
-                    val loadedExistingItems = preAgentId?.let { id ->
-                        try {
-                            PrismApi.call(app) { agentActivity(id) }.items.mapTo(HashSet()) { it.id }
-                        } catch (e: PrismError) {
-                            emptySet()
-                        }
-                    }.orEmpty()
-                    // Re-resolve after suspending on agentActivity in case the idle session was evicted or cleared meanwhile.
-                    if (preAgentId != null) {
-                        session = resolveWatchSession(app, initialId)
-                    }
-                    val existingItems = if (preAgentId != null && session.agentId == preAgentId) loadedExistingItems else emptySet()
+                    val session = resolveWatchSession(app, wantedId)
                     val conversationId = session.conversationId
                     watchConversationId = conversationId
-                    assistConversationId = conversationId
                     prefs.edit().putString(WATCH_CONVERSATION, conversationId).apply()
                     val from = session.transcript.entries.size
                     // A Stop or newer ask can cancel a queued message as well as a running turn.
@@ -467,26 +443,7 @@ object PhoneHub {
                     val entries = session.transcript.entries.drop(from)
                     val lines = assistantLines(entries)
                     entries.filterIsInstance<Entry.Answer>().forEach { spoken.answer(it.id, it.text) }
-                    val id = session.agentId
-                    assistAgentId = id
                     publish(lines)
-                    if (id == null || entries.lastOrNull() is Entry.Problem) return@inForeground
-                    val spokenIds = HashSet<String>()
-                    while (isActive) {
-                        val activity = PrismApi.call(app) { agentActivity(id) }
-                        val active = activity.agent.active
-                        val items = activity.items.filter { it.id !in existingItems }
-                        val preface = if (entries.any { it is Entry.User }) lines else listOf(AssistLine("user", r.text)) + lines
-                        publish(preface + activityLines(items.filterNot { it.type == "user_message" }), active)
-                        for (item in items) {
-                            if (item.type != "assistant_message" || item.text.isBlank()) continue
-                            if ((!active || item.status != "running") && spokenIds.add(item.id)) {
-                                spoken.answer(item.id, item.text)
-                            }
-                        }
-                        if (!active) break
-                        delay(WATCH_POLL_MS)
-                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -495,8 +452,6 @@ object PhoneHub {
             } finally {
                 if (assistId == r.id) {
                     assistSent = null
-                    assistConversationId = null
-                    assistAgentId = null
                 }
                 spoken.finish()
                 withContext(kotlinx.coroutines.NonCancellable) {
@@ -514,7 +469,6 @@ object PhoneHub {
             is Entry.Step -> AssistLine("step", e.label, running = e.running, failed = e.failed)
             is Entry.Problem -> AssistLine("problem", e.text)
             is Entry.Ui -> when {
-                e.tool == Tools.ESCALATE_T3 && e.trusted -> AssistLine("system", Transcript.TRANSFER_NOTE)
                 e.hidden -> AssistLine("step", e.label.ifEmpty { Tools.label(e.tool) })
                 else -> AssistLine("card", Tools.label(e.tool))
             }
@@ -525,18 +479,4 @@ object PhoneHub {
 
     private suspend fun send(app: Context, node: String, u: AssistUpdate) =
         reply(app, node, Watch.ASSIST_UPDATE, WireJson.encodeToString(AssistUpdate.serializer(), u).toByteArray())
-
-    /** T3 thread items as the watch shows them: words and one line per step. */
-    private fun activityLines(items: List<ActivityItem>): List<AssistLine> = items.map { item ->
-        when (item.type) {
-            "user_message" -> AssistLine("user", item.text)
-            "assistant_message" -> AssistLine("answer", item.text.trim())
-            else -> {
-                val label = item.title.ifBlank {
-                    item.text.lineSequence().firstOrNull { it.isNotBlank() }?.removePrefix("$ ").orEmpty()
-                }.ifBlank { item.type.replace('_', ' ') }
-                AssistLine("step", label, running = item.status == "running", failed = item.status == "failed")
-            }
-        }
-    }
 }

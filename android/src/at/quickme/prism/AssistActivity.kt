@@ -10,11 +10,11 @@
 // colour rise from the edges, a rim in the palette's energy colour runs round
 // the display, and after a second it is gone.
 //
-// After a hand-off the overlay stays and shows where its T3 thread is now
-// (its status: assistant/ThreadView.kt), what it asks inline (its question,
-// its approval: ThreadAsks.kt); the full-screen chat shows the thread's
-// transcript. The composer then sends follow-ups into its thread, by text or
-// by voice (Voice.kt).
+// A chat that starts a T3 thread stays the assistant's (ADR 0007): the
+// thread gets a card in it (Open in T3), and the live status of the threads
+// attached to the chat shows at its end, a page each in a pager the owner
+// swipes through (assistant/ThreadView.kt). The composer goes on talking to
+// the assistant, by text or by voice (Voice.kt).
 //
 // Dragged up, the card grows with the finger; past a threshold it grows on
 // into the conversation full screen (assistant/AssistHistory.kt's HistoryChat,
@@ -228,7 +228,6 @@ import at.quickme.prism.assistant.AssistantSession
 import at.quickme.prism.assistant.AssistantTranscript
 import at.quickme.prism.assistant.ConversationStore
 import at.quickme.prism.assistant.HistoryChat
-import at.quickme.prism.assistant.core.HandoffCard
 import at.quickme.prism.assistant.Attached
 import at.quickme.prism.assistant.AttachmentReader
 import at.quickme.prism.assistant.Grants
@@ -554,7 +553,6 @@ private fun Assist(
     var sending by remember { mutableStateOf(false) }
     // A Live send waiting for its attachments (send()).
     var liveSending by remember { mutableStateOf(false) }
-    var refresh by remember { mutableIntStateOf(0) }
     val voice = remember { VoiceInput(context) }
     DisposableEffect(voice) { onDispose { voice.cancel() } }
     // On a call, or while one rings, the overlay doesn't listen as it opens
@@ -572,29 +570,19 @@ private fun Assist(
     var session by remember {
         // While Live runs (as a call, the overlay closed), the overlay opens on its conversation.
         val inCall = LiveCall.conversationId?.let { AssistantSession.live(it) }?.also { it.attach(context, capture) }
-        mutableStateOf(inCall ?: AssistantSession.forOverlay(context, capture).also { resumed ->
-            val oldStart = memory.starting()
-            val oldId = memory.conversation()
-            when {
-                oldStart != null -> resumed.restoreHandoff(HandoffCard(oldStart.text, oldStart.id, project = oldStart.project))
-                oldId != null -> resumed.restoreHandoff(HandoffCard("", "", agentId = oldId))
-            }
-            memory.forgetConversation()
-        })
+        mutableStateOf(inCall ?: AssistantSession.forOverlay(context, capture))
     }
     DisposableEffect(session) {
         val shown = session
         onDispose { shown.detach() }
     }
     DisposableEffect(Unit) { onDispose { session.touch() } }
-    val handoff = session.handoff
-    val agentId = session.agentId
     val keyboard = LocalSoftwareKeyboardController.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     // Live, if it runs for this conversation. It runs on as a call with the
     // overlay closed (LiveCall.kt), and ends in its field, from its
-    // notification, or as the conversation is handed to T3.
+    // notification.
     val live = LiveCall.current?.takeIf { LiveCall.conversationId == session.conversationId }
     // GPT-Live's camera, edge to edge behind the composer: in place of what
     // is there (the app below, the panel and chips, the full chat) as soon as
@@ -606,9 +594,6 @@ private fun Assist(
     if (liveVideo == null) framed = null
     val cameraShown = if (liveVideo != null && framed === liveVideo) 1f else 0f
     val cameraFade = Modifier.graphicsLayer { alpha = 1f - cameraShown }
-    LaunchedEffect(live, handoff) {
-        if (handoff != null) live?.end()
-    }
     LaunchedEffect(Unit) {
         snapshotFlow { LiveCall.endedWith }.collect { error ->
             if (error != null) {
@@ -900,24 +885,15 @@ private fun Assist(
         if (!reducedMotion) clock.animateTo(GLOW_MS, tween(GLOW_MS.toInt(), easing = LinearEasing))
     }
 
-    // A transfer is owned by the session. The overlay follows its thread as
-    // it works: its status here, its transcript full screen, what it asks
-    // inline in both (assistant/ThreadFollow.kt).
-    val followed = at.quickme.prism.assistant.rememberFollowedAgent(
-        session, refresh,
-        onOpen = { agent ->
-            T3Activity.intent(context, agent)?.let { intent ->
-                scope.launch {
-                    if (!unlock()) return@launch
-                    context.startActivity(intent)
-                    onClose()
-                }
-            }
-        },
-        onExpand = { showFull(true) },
-        guard = unlock,
-    )
-    val activity = followed?.activity
+    // The live status of the threads attached to this chat, read while the
+    // overlay shows it (assistant/ThreadStatuses.kt); a page opens its thread in T3.
+    val statuses = at.quickme.prism.assistant.ThreadStatuses.pages(session) { intent ->
+        scope.launch {
+            if (!unlock()) return@launch
+            context.startActivity(intent)
+            onClose()
+        }
+    }
 
     /** Shows a different conversation without interrupting the one that was open. */
     fun showSession(s: AssistantSession) {
@@ -1055,7 +1031,7 @@ private fun Assist(
         val draft = text
         val request = (spoken ?: draft).trim()
         live?.let { conversation ->
-            if (spoken != null || handoff != null || liveSending) return
+            if (spoken != null || liveSending) return
             val items = attached.toList()
             if (request.isEmpty() && items.isEmpty()) return
             setAttachMenuOpen(false)
@@ -1118,17 +1094,11 @@ private fun Assist(
                     text = ""
                 }
                 attached.removeAll { it in items }
-                // Sent: first in the + menu's Recent row; into a thread, its chips kept for the thread's copy.
+                // Sent: first in the + menu's Recent row.
                 val kept = files.mapNotNull { it.sentFile() }
                 if (kept.isNotEmpty()) {
-                    target.agentId?.let { id ->
-                        // Named as the thread lists them (T3AssistantPrompt), to tell its messages apart.
-                        at.quickme.prism.assistant.ThreadSentFiles.sent(context, id, request, kept, files.filterNot { it.screenshot }.map { it.name.ifBlank { "attachment" } })
-                    }
                     launch(Dispatchers.IO) { at.quickme.prism.assistant.AttachmentStore.used(context, kept.map { it.id }) }
                 }
-                // Into the thread the chat was handed to: a sending bubble until the thread has it.
-                target.agentId?.let { id -> at.quickme.prism.assistant.ThreadSends.sent(id, request, followed?.takeIf { it.agentId == id }?.activity?.items.orEmpty()) }
                 // Debug builds' sample mode: what the Markdown renders (Sample.RENDER_COMMAND).
                 if (Sample.on(context) && request.trim() == Sample.RENDER_COMMAND) {
                     target.showSampleRender()
@@ -1138,7 +1108,6 @@ private fun Assist(
                 val sent = target.post(request, files, source)
                 sending = false
                 sent.join()
-                if (session === target) refresh++
             } finally {
                 sending = false
                 if (spokenTurn) voiceTurn = false
@@ -1254,7 +1223,7 @@ private fun Assist(
         }
     }
 
-    // Opened hands-free (the buds, the wake word): the T3 thread's answers
+    // Opened hands-free (the buds, the wake word): the assistant's answers
     // are read aloud as they come (Speaker.kt). Never when the power button
     // opened it; nor during a call (CallGuard.kt): it would sound into the call.
     if (handsFree && callLine == null && live == null) {
@@ -1262,18 +1231,6 @@ private fun Assist(
         LaunchedEffect(session.transcript, session.running) {
             session.transcript.spokenAnswers(session.running).forEach { (id, answer) ->
                 if (answers.add(id)) Speaker.enqueue(context, id, answer)
-            }
-        }
-        val read = remember(agentId) { HashSet<String>() }
-        LaunchedEffect(agentId, activity?.items, activity?.agent?.active) {
-            val items = activity?.items.orEmpty()
-            val active = activity?.agent?.active == true
-            for ((i, item) in items.withIndex()) {
-                if (item.type != "assistant_message" || item.text.isBlank()) continue
-                val streaming = active && i == items.lastIndex && item.status == "running"
-                if (!streaming && read.add(item.id)) {
-                    Speaker.enqueue(context, item.id, item.text)
-                }
             }
         }
     }
@@ -1445,7 +1402,6 @@ private fun Assist(
                     onClick = { if (menuOpen) setAttachMenuOpen(false) else close() },
                 ),
         )
-        val following = handoff != null
         val chatting = !session.transcript.isEmpty || session.running
         // Gemini's card spans the screen while an answer shows (its response
         // page, 16 dp from the sides) or the keyboard is up, and sits back in
@@ -1531,18 +1487,14 @@ private fun Assist(
             text = text,
             onText = { text = it; sendError = null },
             canSend = reading == 0,
-            sending = sending || session.running || activity?.agent?.active == true,
+            sending = sending || session.running,
             onSend = { send() },
-            onStop = when {
-                session.running -> session::stop
-                activity?.agent?.active == true -> followed.onStop
-                else -> null
-            },
+            onStop = if (session.running) session::stop else null,
             animate = !reducedMotion,
             flat = flat,
             error = if (showError) error else null,
             onDismissError = ::dismissError,
-            placeholder = if (following) "Reply to the agent" else "Ask Prism",
+            placeholder = "Ask Prism",
             voice = voice,
             onMic = ::listen,
             onLive = if (!ghost && session.canStartLive && !sending) ::goLive else null,
@@ -1681,7 +1633,7 @@ private fun Assist(
                         AssistantTranscript(
                             transcript = shown.transcript,
                             running = shown.running,
-                            agent = if (now) followed else null,
+                            statuses = if (now) statuses else emptyList(),
                             onNew = ::newChat,
                             onAction = act,
                             lastChat = lastChat?.second,
@@ -1868,7 +1820,7 @@ private fun Assist(
                         },
                         onCollapse = { showFull(false) },
                         collapseOnBack = !menuOpen && live == null,
-                        agent = followed,
+                        statuses = statuses,
                         composer = {
                             InputCard(Modifier, null, {}, Modifier.atMargin(FullFieldMargin - margin).fillMaxWidth().widthIn(max = 696.dp),
                                 flat = true, showError = true, plateModifier = fieldPlate, parts = parts)
@@ -1938,7 +1890,7 @@ private fun DrawScope.drawVeil(t: Float, gone: Float) {
  * A request as sent, to send it again with the same [id]: [target] is the
  * agent's ID for a follow-up; [attachments] what the owner attached.
  */
-/** What the overlay keeps on this phone: the draft and the agent it follows. */
+/** What the overlay keeps on this phone: the draft. */
 internal class AssistMemory(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("assistant", Context.MODE_PRIVATE)
 
@@ -1957,37 +1909,8 @@ internal class AssistMemory(context: Context) {
         prefs.edit().remove(DRAFT).apply()
     }
 
-    /** The agent the overlay followed last, if that was less than [RESUME_MS] ago. */
-    fun conversation(): String? {
-        val at = prefs.getLong(CONVERSATION_AT, 0L)
-        if (System.currentTimeMillis() - at > RESUME_MS) return null
-        return prefs.getString(CONVERSATION, null)?.takeIf { it.isNotEmpty() }
-    }
-
-    fun forgetConversation() {
-        prefs.edit().remove(CONVERSATION).remove(CONVERSATION_AT).remove(STARTING).apply()
-    }
-
-    /** A direct start the leader hadn't run yet when the overlay closed: its request ID, text and project, and whether it was spoken. */
-    data class Starting(val id: String, val text: String, val project: String, val spoken: Boolean)
-
-    fun starting(): Starting? {
-        if (System.currentTimeMillis() - prefs.getLong(CONVERSATION_AT, 0L) > RESUME_MS) return null
-        return try {
-            val o = JSONObject(prefs.getString(STARTING, null) ?: return null)
-            Starting(o.getString("id"), o.getString("text"), o.getString("project"), o.optBoolean("spoken", false))
-        } catch (_: org.json.JSONException) {
-            null
-        }
-    }
-
     companion object {
-        private const val STARTING = "starting"
         private const val DRAFT = "draft"
-        private const val CONVERSATION = "conversation"
-        private const val CONVERSATION_AT = "conversation_at"
-        /** Opened again within this, the overlay shows the same agent (and the assistant's conversation, AssistantMemory). */
-        private const val RESUME_MS = 60 * 1000L
     }
 }
 

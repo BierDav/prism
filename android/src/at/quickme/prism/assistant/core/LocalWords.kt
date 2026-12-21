@@ -9,8 +9,9 @@ package at.quickme.prism.assistant.core
  * "Hand to t3 thread and …", "Ich starte einen T3-Thread"): the message
  * goes to a new thread at once, photos or not, without asking System One,
  * which took a bare "T3" for chit-chat (0.68 to 0.92) and Koog then had to
- * be asked again. A follow-up in a conversation hands the whole
- * conversation over (AssistantLevelCoordinator's StartThread).
+ * be asked again. The thread gets the conversation so far with it and
+ * its live status attached, and the chat stays the assistant's
+ * (AssistantLevelCoordinator's StartThread, ADR 0007).
  */
 object ExplicitThread {
     /** "T3" as a word of its own, also "T-3", "t 3", "T three", "T drei". */
@@ -19,7 +20,27 @@ object ExplicitThread {
     /** "hand it off", "hand this over", "hand off". */
     private val HAND_OFF = Regex("""\bhand\s+(?:(?:it|this|that)\s+)?(?:off|over)\b""", RegexOption.IGNORE_CASE)
 
+    /** A thread's status, in English or German. */
+    private val STATUS = Regex("""(?<![\p{L}\p{N}])status(?![\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
+
+    /** Showing or hiding something in the chat: "show", "hide", "stop showing", "zeig", "anzeigen", "ausblenden". */
+    private val SHOW_HIDE = Regex(
+        """(?<![\p{L}\p{N}])(?:show\p{L}*|hide|hiding|unhide|remove|dismiss|attach|detach|pin|unpin|zeig\p{L}*|anzeigen|versteck\p{L}*|entfern\p{L}*|""" +
+            """(?:aus|ein)?blend\p{L}*|anheft\p{L}*)(?![\p{L}\p{N}])""",
+        RegexOption.IGNORE_CASE,
+    )
+
     fun asks(utterance: String): Boolean = T3.containsMatchIn(utterance) || HAND_OFF.containsMatchIn(utterance)
+
+    /**
+     * Showing or hiding a thread's live status in the chat ("Hide the T3
+     * thread's status", "Zeig den Status vom T3-Thread"): the model's
+     * (show_thread_status), not the new-thread shortcut. When the message
+     * asks for a new thread too, the model starts it with its status
+     * (SystemPrompt.THREAD_STATUS).
+     */
+    fun managesStatus(utterance: String): Boolean =
+        STATUS.containsMatchIn(utterance) && SHOW_HIDE.containsMatchIn(utterance)
 }
 
 /**

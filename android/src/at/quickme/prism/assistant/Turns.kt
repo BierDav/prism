@@ -17,8 +17,9 @@
 // (the chat strip swaps sessions) leaves this one's turn running in the
 // background, and what was sent for it stays queued here.
 //
-// Until the conversation is handed off to a T3 thread, Level 1 (System One:
-// LocalRouter, through [decide]) looks at every message the owner sends, as
+// Level 1 (System One: LocalRouter, through [decide]) looks at every
+// message the owner sends (a chat that started a T3 thread stays the
+// assistant's, ADR 0007), as
 // part of its preparation and one message at a time in send order, before it
 // steers or starts anything. It reads only the words, so it decides while the
 // screen capture and lookup run; a message it answers locally waits for
@@ -345,20 +346,15 @@ class Turns(
                 var verdict: LocalRouteResult? = null
                 if (decides != null) {
                     // One at a time, in send order: Level 1 acts (it may call
-                    // or switch a light). Once an earlier message in the same
-                    // conversation is already queued to hand off to a T3 thread
-                    // (forThread()), skip decide so a later message neither
-                    // acts locally ahead of the hand-off nor lands after it.
+                    // or switch a light).
                     previous?.join()
-                    if (!hasQueuedHandoffBefore(s)) {
-                        // Level 1 failing hands the message on, as its fallback does.
-                        verdict = try {
-                            decides(s.conversation, message)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            null
-                        }
+                    // Level 1 failing hands the message on, as its fallback does.
+                    verdict = try {
+                        decides(s.conversation, message)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
                     }
                 }
                 val ready = if (verdict is LocalRouteResult.Handled) {
@@ -419,15 +415,6 @@ class Turns(
 
     /** Level 1 answered it: no turn takes it. */
     private fun Sent.local() = message.level1 is LocalRouteResult.Handled
-
-    /** True when an earlier message in [s]'s conversation is already queued to hand off to a T3 thread. */
-    private fun hasQueuedHandoffBefore(s: Sent): Boolean = synchronized(queue) {
-        for (item in queue) {
-            if (item === s) break
-            if (item.conversation == s.conversation && !item.preparing && item.forThread()) return true
-        }
-        false
-    }
 
     /** It goes to a T3 thread as assistantRoute decides: it starts a turn of its own rather than steer Koog's. */
     private fun Sent.forThread() = when (val verdict = message.level1) {

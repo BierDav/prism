@@ -263,7 +263,7 @@ fun CardView(card: Card, act: CardAct) {
                     card.followUp -> "Sent into the thread"
                     card.failed.isNotEmpty() -> "Didn't start: ${card.failed}"
                     card.agentId.isEmpty() -> "Starting…"
-                    else -> "Agent started"
+                    else -> "Started in T3"
                 },
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
             )

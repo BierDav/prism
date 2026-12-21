@@ -3,9 +3,9 @@
 // (PrismApi, docs/prism-api.md), on the machine Prism picks ("auto"), in the
 // project the model chose. T3 owns the placement profiles: a profile the
 // owner named goes to T3 as they said it (T3 takes a profile's ID or label),
-// and without one T3's own default for the work applies. Follow-ups go into
-// an existing thread. The chat then follows the agent (ThreadView.kt) as it
-// does a direct start.
+// and without one T3's own default for the work applies. The chat stays the
+// assistant's (ADR 0007): the thread gets a card in it (Open in T3) and, when
+// the model asks for it (`status`), its live status in the chat's pager.
 
 package at.quickme.prism.assistant
 
@@ -18,6 +18,7 @@ import at.quickme.prism.assistant.core.AgentEntry
 import at.quickme.prism.assistant.core.AgentsCard
 import at.quickme.prism.assistant.core.Args
 import at.quickme.prism.assistant.core.HandoffCard
+import at.quickme.prism.assistant.core.SystemPrompt
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.t3ProfileModel
 import at.quickme.prism.shared.PrismClient
@@ -25,7 +26,14 @@ import at.quickme.prism.shared.PrismClient
 /** Prism picks the machine (and, for "auto", the project) from the request. */
 internal const val AUTO = "auto"
 
-internal fun t3Tools(c: Context): List<AssistantTool> = listOf(
+/**
+ * How start_t3_agent starts a thread: its start for a request ID, run with
+ * the files the thread gets frozen for it (whether there are any), and let
+ * go if the start fails (AssistantLevelCoordinator.withLaunchFiles).
+ */
+internal typealias LaunchFiles = suspend (requestId: String, start: suspend (pictures: Boolean) -> ToolOutput) -> ToolOutput
+
+internal fun t3Tools(c: Context, launchFiles: LaunchFiles = { _, start -> start(false) }): List<AssistantTool> = listOf(
     object : AssistantTool(
         Tools.T3_PROJECTS,
         "The projects (repositories and folders) T3 Code agents can work in, with their IDs, for start_t3_agent.",
@@ -41,33 +49,44 @@ internal fun t3Tools(c: Context): List<AssistantTool> = listOf(
     },
     object : AssistantTool(
         Tools.START_T3,
-        "Hand a request that needs a computer (coding, repositories, servers, the cluster, long research, anything beyond your tools) to a new T3 Code agent. The machine is chosen automatically. The overlay then shows the agent's progress.",
+        "Hand a request that needs a computer (coding, repositories, servers, the cluster, long research, anything beyond your tools) to a new T3 Code agent. The machine is chosen automatically. The chat shows its card (Open in T3), and its live status when you set status.",
         required = listOf(
             stringParam("request", "The task for the agent, standing alone: what to do and every detail it needs"),
             stringParam("project", "A project ID from list_t3_projects, \"\" for no project (scratch folder), or \"auto\" to let Prism choose"),
         ),
         optional = listOf(
             stringParam("profile", "Only when the owner names one: the T3 placement profile's ID or name, as they said it; left out, T3's default"),
+            boolParam("status", SystemPrompt.STATUS_PARAM),
         ),
     ) {
         override suspend fun run(args: Args): ToolOutput {
             val request = args.string("request")
             val project = args.optString("project")?.trim() ?: AUTO
             val profile = args.optString("profile")?.trim()?.takeIf { it.isNotEmpty() }
+            val attach = args.optBoolean("status") == true
             val requestId = PrismClient.requestId()
-            val start = SystemClock.elapsedRealtime()
-            // The handoff card follows this request ID to the actual outcome.
-            // Keep the assistant's turn moving once the request is queued.
-            val agent = PrismApi.call(c, waitSeconds = 1) { startAgent("do", AUTO, request, requestId, t3ProfileModel(profile), project) }
-            val status = if (agent.id.isEmpty()) "queued" else "started"
-            Log.i(AssistantSession.LATENCY, "T3 handoff $status in ${SystemClock.elapsedRealtime() - start}ms (request $requestId)")
-            PrismPush.changed()
-            val card = HandoffCard(request, requestId, agent.id, project, agent.title, profile = profile.orEmpty())
-            return ToolOutput(
-                if (agent.id.isNotEmpty()) "Started T3 agent ${agent.id}" + (agent.title.takeIf { it.isNotEmpty() }?.let { " (\"$it\")" } ?: "") + ". The overlay shows its progress."
-                else "The launch request is queued. The overlay will show the agent when it starts, or the error if it fails.",
-                card,
-            )
+            // The files it gets are the conversation's now, not what is sent after.
+            return launchFiles(requestId) { pictures ->
+                val start = SystemClock.elapsedRealtime()
+                // The handoff card follows this request ID to the actual outcome.
+                // Keep the assistant's turn moving once the request is queued.
+                val agent = PrismApi.call(c, waitSeconds = AssistantLevelCoordinator.LAUNCH_WAIT_SECONDS) {
+                    startAgent("do", AUTO, request, requestId, t3ProfileModel(profile), project)
+                }
+                val status = if (agent.id.isEmpty()) "queued" else "started"
+                Log.i(AssistantSession.LATENCY, "T3 handoff $status in ${SystemClock.elapsedRealtime() - start}ms (request $requestId)")
+                PrismPush.changed()
+                val card = HandoffCard(
+                    request, requestId, agent.id, project, agent.title, profile = profile.orEmpty(),
+                    pendingPictures = pictures, status = attach, queued = agent.id.isEmpty(),
+                )
+                val shown = if (attach) " Its live status is attached to the chat." else ""
+                ToolOutput(
+                    if (agent.id.isNotEmpty()) "Started T3 agent ${agent.id}" + (agent.title.takeIf { it.isNotEmpty() }?.let { " (\"$it\")" } ?: "") + ".$shown"
+                    else "The launch request is queued; its card shows the agent when it starts, or the error if it fails.$shown",
+                    card,
+                )
+            }
         }
     },
     object : AssistantTool(

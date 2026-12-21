@@ -38,6 +38,25 @@ primitives:
       - docs/decisions/0004-integrations-through-mcp-gateway.md
       - docs/decisions/0005-prism-mcp-replaces-sdk.md
       - docs/decisions/0006-home-changes-without-confirmation.md
+      - docs/decisions/0007-chat-stays-the-assistants.md
+
+  - id: assistant-t3-threads
+    group: clients
+    name: Assistant's T3 threads
+    summary: How the Android assistant starts T3 threads without giving up the chat (a card per started thread with Open in T3) and shows the live status of the threads attached to a chat in a horizontal pager, attached when the assistant decides the owner needs it.
+    code:
+      - android/src/at/quickme/prism/assistant/AssistantLevelCoordinator.kt
+      - android/src/at/quickme/prism/assistant/T3Tools.kt
+      - android/src/at/quickme/prism/assistant/StatusThreads.kt
+      - android/src/at/quickme/prism/assistant/ThreadStatuses.kt
+      - android/src/at/quickme/prism/assistant/ThreadView.kt
+      - android/src/at/quickme/prism/assistant/core/StatusThreads.kt
+      - android/src/at/quickme/prism/assistant/core/ThreadLines.kt
+    docs:
+      - android/prompts/README.md
+      - docs/prism-mcp.md
+    adrs:
+      - docs/decisions/0007-chat-stays-the-assistants.md
 
   - id: android-shell
     group: clients
