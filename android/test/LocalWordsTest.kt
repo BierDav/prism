@@ -37,6 +37,7 @@ class LocalWordsTest {
             "Zeig den Status vom T3-Thread", "Blende den T3 Status aus", "Remove the t3 status page",
             "Hide the status of the T3 thread I just started", "Show the status of the T3 thread I asked you to spin up",
             "Hand it off to T3 and show its status", "Launch a T3 thread and show its status",
+            "Kannst du mir den Status des T3-Threads anzeigen?", "Bitte den T3-Status nicht mehr anzeigen",
         )) {
             assertTrue(ExplicitThread.managesStatus(said), said)
             assertEquals(RouteDecision.Fallback(JevProtocol.THREAD_STATUS), JevProtocol.preRoute(said), said)
