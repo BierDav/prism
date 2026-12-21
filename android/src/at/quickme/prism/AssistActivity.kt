@@ -100,7 +100,7 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.isOutOfBounds
-import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.positionChangedIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -1837,7 +1837,7 @@ private fun Assist(
                         onCollapse = { showFull(false) },
                         collapseOnBack = !menuOpen && live == null,
                         // The camera's picture fills the screen: no handle to pull it down by.
-                        pullDown = liveVideo == null,
+                        pullDown = live?.videoOn != true,
                         statuses = statuses,
                         composer = {
                             InputCard(Modifier, null, {}, Modifier.atMargin(FullFieldMargin - margin).fillMaxWidth().widthIn(max = 696.dp),
@@ -2680,8 +2680,9 @@ private fun Composer(
                                     val outgoing = Modifier.clearAndSetSemantics {}
                                     val muteButton = @Composable {
                                         val l = liveShownFor
-                                        // Live on its way: its mic, unmuted, until the call is there to take the taps.
-                                        if (liveComing && liveShown > 0f) Box(
+                                        // Live on its way: its mic, unmuted, until the call is there to take the
+                                        // taps (and, the press let go, as it fades back into the mic).
+                                        if (live == null && liveShown > 0f && (liveComing || l == null)) Box(
                                             Modifier.size(48.dp).graphicsLayer { alpha = liveShown }.clearAndSetSemantics {},
                                             contentAlignment = Alignment.Center,
                                         ) {
@@ -2760,7 +2761,7 @@ private fun Composer(
                                         val event = awaitPointerEvent(PointerEventPass.Final)
                                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                         if (!change.pressed || change.isOutOfBounds(size, extendedTouchPadding)) break
-                                        if (change.isConsumed && change.positionChanged()) break
+                                        if (change.isConsumed && change.positionChangedIgnoreConsumed()) break
                                     }
                                 } finally {
                                     livePressed = false
