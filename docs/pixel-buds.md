@@ -95,4 +95,8 @@ The setting says it is limited to the Phone and Google Meet apps; dcservice
 has no allowlist for calls, only for apps that bind its SDK. While Live's
 call is up, Telecom holds the call's audio focus (Live's own focus hold
 gives way to it), and `AudioContext` counts only managed calls as another
-call. Another call, or a hang up from a car or watch, ends Live.
+call. TelephonyManager's call state goes off hook for Live's call too (it
+counts every ConnectionService's calls): while Live's call is up, off hook is
+a phone call only with a managed call in Telecom, or Live would end itself as
+"On a call" as it starts (`AudioContext`; `Calls.kt` likewise doesn't bridge
+it to the Mac). Another call, or a hang up from a car or watch, ends Live.
