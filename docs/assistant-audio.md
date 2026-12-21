@@ -63,7 +63,19 @@ listening behind a call-style notification with a timer, its state, Hang up
 and Mute. On Android 16 and later it is a Live Update: a status bar chip shows
 how long Live has run. Tapping the notification opens Live's chat full screen;
 opening the assistant again returns to its chat. It ends with the
-field's ×, Hang up, a phone call, or a handoff.
+field's ×, Hang up, a phone call, or a handoff. On Android 14 and later it
+is also a call in Telecom (`assistant/LiveTelecom.kt`), so headsets treat it
+as one: the Pixel Buds' tap mutes and unmutes it (docs/pixel-buds.md, "Tap
+to mute in Live"), and a car's or watch's hang up ends it.
+
+Muted, Live keeps its session only while something is still under way (a
+reply playing, a task Prism does for it, a line being written down). Once
+it has been quiet for 10 s it closes the session and every stream with it:
+GPT-Live's WebRTC connection or gpt-realtime's socket, the microphone, the
+camera. A long mute costs no voice minutes or tokens. The call stays
+(notification, audio route, announcements of watched threads in Android's
+own voice). Unmuting opens a new session with the chat as context; typing
+while muted opens one for that turn, which closes again once it is quiet.
 
 Live keeps its call and chat open with the screen locked or when the gateway
 connection drops. The call

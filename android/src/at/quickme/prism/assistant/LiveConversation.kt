@@ -92,9 +92,26 @@ internal class LiveConversation(
      */
     var audioLevel by mutableFloatStateOf(0f)
         private set
-    /** The microphone stays open but nothing it hears is sent. */
+    /**
+     * Nothing the microphone hears is sent; once the conversation has been
+     * quiet for [PARK_AFTER_MS], it is [parked].
+     */
     var muted by mutableStateOf(false)
         private set
+    /**
+     * Muted and quiet, Live has no session: no WebRTC or socket, no
+     * microphone, no camera, so a long mute uses no voice minutes or tokens.
+     * The call (its notification, the call's audio route) stays. Unmuting,
+     * or typing, connects again with the chat as context.
+     */
+    var parked by mutableStateOf(false)
+        private set
+    /** Parks the conversation once a mute has been quiet long enough. */
+    private var parking: Job? = null
+    /** Whether the parked conversation ran on GPT-Live: waking, it tries that again. */
+    private var parkedOnLive = false
+    /** What was typed while parked, sent once the session is back. */
+    private val typedWhileParked = ArrayList<Pair<String, List<AssistAttachment>>>()
     /** When the session began (wall clock), for the call notification's timer. */
     val startedAt = System.currentTimeMillis()
 
@@ -211,7 +228,8 @@ internal class LiveConversation(
 
     /** Where the conversation stands, for [LiveAttention]. */
     fun attention() = LiveAttention.Floor(
-        ready = ready,
+        // Parked, announcements (Android's own voice) still play.
+        ready = ready || parked,
         ended = ended,
         held = held,
         listening = phase == Phase.Listening,
@@ -397,6 +415,7 @@ internal class LiveConversation(
             waiting = scope.launch { snapshotFlow { phase }.collectLatest { if (it == Phase.Thinking) waitSounds() } }
         }
         phase = if (held) Phase.OnHold else Phase.Listening
+        sendTypedWhileParked()
         liveLevels?.cancel()
         liveLevels = scope.launch {
             var quietSince = 0L
@@ -591,6 +610,7 @@ internal class LiveConversation(
                             else if (recording?.isActive != true) listen()
                             else if (playing?.isActive == true) phase = Phase.Speaking
                             else finishPlayback()
+                            sendTypedWhileParked()
                         }
                         else -> receive(event)
                     }
@@ -676,7 +696,12 @@ internal class LiveConversation(
             end(unavailable)
             return false
         }
-        if (AssistFocus.take(context, forLiveCall = true) { end("Live stopped when another app took audio focus.") }) return true
+        // As a call in Telecom (LiveTelecom), the call's own focus replaces
+        // Live's, and nothing else gets focus while it lasts.
+        if (AssistFocus.take(context, forLiveCall = true) {
+                if (AudioContext.liveTelecomCall) log("audio focus went to Live's call")
+                else end("Live stopped when another app took audio focus.")
+            }) return true
         end("Live couldn't take audio focus.")
         return false
     }
@@ -725,18 +750,98 @@ internal class LiveConversation(
         AssistFocus.release()
     }
 
-    fun toggleMute() {
-        if (ended) return
-        muted = !muted
-        if (muted) earcons.liveMute() else earcons.liveUnmute()
+    fun toggleMute() = mute(!muted)
+
+    /** Mutes or unmutes, with Gemini's sound for it: from the overlay's button, the notification or the call (the buds' tap). */
+    fun mute(on: Boolean) {
+        if (ended || on == muted) return
+        muted = on
+        log("muted=$on parked=$parked")
+        if (on) earcons.liveMute() else earcons.liveUnmute()
         rtc?.micEnabled(!muted && !held && announcing == null)
+        active()
         if (muted) {
             speechActive = false
             level = 0f
             if (phase != Phase.Speaking) audioLevel = 0f
             // Before the session is set up nothing was sent yet.
             if (ready) send(LiveConversationProtocol.event("input_audio_buffer.clear"))
+            parkWhenQuiet()
+        } else {
+            parking?.cancel()
+            parking = null
+            wake()
         }
+    }
+
+    /** While muted: parks the conversation each time it has been quiet for [PARK_AFTER_MS] (after a typed turn, again). */
+    private fun parkWhenQuiet() {
+        parking?.cancel()
+        parking = scope.launch {
+            while (muted && !ended) {
+                val quietFor = SystemClock.elapsedRealtime() - lastActivityMs
+                if (!parked && started && quietFor >= PARK_AFTER_MS && quiet()) park()
+                delay(if (parked) PARK_AFTER_MS else (PARK_AFTER_MS - quietFor).coerceIn(250L, PARK_AFTER_MS))
+            }
+        }
+    }
+
+    /** Nothing under way that the session is needed for: no reply, no task, no line still being written down. */
+    private fun quiet() = !speechActive && !needsResponse && !responseRequested && !responseActive &&
+        playback == null && playing?.isActive != true && toolCall?.isActive != true &&
+        undelivered.isEmpty() && typedWhileParked.isEmpty() && transcript.isEmpty() &&
+        liveSpeaker == null && phase != Phase.Speaking
+
+    /** Ends the session and every stream with it (microphone, camera, voice); the call stays. */
+    private fun park() {
+        log("parked: session closed while muted live=${rtc != null}")
+        parked = true
+        parkedOnLive = rtc != null || (socket == null && gptLiveBackAt <= System.currentTimeMillis())
+        deadline?.cancel()
+        renewal?.cancel()
+        reconnecting?.cancel()
+        recording?.cancel()
+        liveLevels?.cancel()
+        finishLiveLine()
+        rtc?.let { session ->
+            rtc = null
+            session.close()
+        }
+        videoOn = false
+        val ws = socket
+        socket = null
+        captureSocket = null
+        ws?.close(1000, null)
+        ready = false
+        stopOutput()
+        flushTranscript(all = true)
+        level = 0f
+        audioLevel = 0f
+        // The overlay can still be typed into; the notification says "Mic muted".
+        phase = if (held) Phase.OnHold else Phase.Listening
+    }
+
+    /** Opens a new session for a parked conversation: GPT-Live if it ran on it (and may again), else gpt-realtime. */
+    private fun wake() {
+        if (!parked || ended) return
+        parked = false
+        log("waking from park live=$parkedOnLive")
+        if (parkedOnLive && gptLiveBackAt <= System.currentTimeMillis()) {
+            liveRetry = 0
+            connectLive()
+        } else {
+            retry = 0
+            phase = Phase.Reconnecting
+            connect()
+        }
+    }
+
+    /** Typed while parked: sent now that the session is back. */
+    private fun sendTypedWhileParked() {
+        if (typedWhileParked.isEmpty()) return
+        val typed = typedWhileParked.toList()
+        typedWhileParked.clear()
+        for ((text, files) in typed) sendText(text, files)
     }
 
     /**
@@ -745,7 +850,15 @@ internal class LiveConversation(
      * name only (Live can't read it).
      */
     fun sendText(text: String, files: List<AssistAttachment> = emptyList()): Boolean {
-        if (!ready || ended || held || (text.isBlank() && files.isEmpty())) return false
+        if (ended || held || (text.isBlank() && files.isEmpty())) return false
+        // Parked (muted, no session): the session comes back for it, still muted, and parks again once quiet.
+        if (parked) {
+            typedWhileParked += text to files
+            active()
+            wake()
+            return true
+        }
+        if (!ready) return false
         stopAnnouncement()
         active()
         turnVersion++
@@ -1369,6 +1482,8 @@ internal class LiveConversation(
         ended = true
         log("call ended phase=$phase error=" + (message != null))
         waiting?.cancel()
+        parking?.cancel()
+        typedWhileParked.clear()
         // Gemini's end sounds only for a session that began (its start played).
         if (started) if (message == null) earcons.liveEnd() else earcons.liveError()
         captureSocket = null
@@ -1421,6 +1536,8 @@ internal class LiveConversation(
                 "Updates from watched threads never interrupt you; when the owner asks for them, delegate."
         /** GPT-Live's voice above this (16-bit RMS) counts as speaking. */
         private const val VOICE_FLOOR = 300f
+        /** How long a muted conversation stays connected with nothing going on before it parks (closes its session). */
+        const val PARK_AFTER_MS = 10_000L
         /** How long GPT-Live's voice is quiet before it counts as done. */
         private const val SPEAKING_TAIL_MS = 1_200L
 
