@@ -70,7 +70,7 @@ internal fun interface LiveDelegate {
 internal class LiveConversation(
     private val context: Context,
     private val scope: CoroutineScope,
-    private val tools: LiveThreadTools,
+    private val tools: ThreadTools,
     private val onUser: (String) -> Unit,
     private val onAnswer: (String) -> Unit,
     private val onEnd: (String?) -> Unit,

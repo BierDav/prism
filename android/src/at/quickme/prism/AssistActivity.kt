@@ -1178,7 +1178,7 @@ private fun Assist(
             voice.cancel()
             Speaker.stop()
             sendError = null
-            LiveCall.start(context, target, at.quickme.prism.assistant.LiveThreadTools.INSTRUCTIONS)
+            LiveCall.start(context, target, at.quickme.prism.assistant.ThreadTools.INSTRUCTIONS)
         }
     }
 
@@ -2572,10 +2572,10 @@ private fun Composer(
                     if (animate) tween(250, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)) else snap(),
                     label = "plus",
                 )
-                // In Live, Gemini Live's camera in the +'s place (GPT-Live's
-                // camera: it shows edge to edge behind the composer),
-                // crossfaded with it as Live's controls come and go; while it
-                // is on, which camera, beside it.
+                // In Live, Gemini Live's camera beside the + (GPT-Live's
+                // camera: it shows edge to edge behind the composer), grown
+                // in and faded in as Live's controls come, out as they go;
+                // while it is on, which camera, beside it.
                 val toggleVideo = LocalLiveVideo.current
                 val camera = live?.takeIf { liveOn && it.rtc?.canSendVideo == true }
                 var cameraFor by remember { mutableStateOf(camera) }
@@ -2586,45 +2586,38 @@ private fun Composer(
                     label = "Live camera",
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.then(parts.plus), contentAlignment = Alignment.Center) {
-                        val outgoing = Modifier.clearAndSetSemantics {}
-                        val plusButton = @Composable {
-                            if (camera == null || cameraShown < 1f) IconButton(
-                                onClick = { if (camera == null) onPlus?.invoke() },
-                                enabled = onPlus != null && !(sending && onStop == null),
-                                colors = IconButtonDefaults.iconButtonColors(contentColor = colors.onSurface, disabledContentColor = colors.onSurface),
-                                modifier = Modifier.graphicsLayer { alpha = 1f - cameraShown }
-                                    .then(if (camera != null) outgoing else Modifier.semantics { selected = menuOpen }),
-                            ) {
-                                Icon(
-                                    GeminiIcons.Plus,
-                                    if (menuOpen) "Close the attach menu" else "Add photos, files and the screen",
-                                    Modifier.size(28.dp).graphicsLayer { rotationZ = turn },
-                                )
-                            }
-                        }
-                        val cameraButton = @Composable {
-                            val l = cameraFor
-                            if (l != null && (camera != null || cameraShown > 0f)) IconButton(
+                    IconButton(
+                        onClick = { onPlus?.invoke() },
+                        enabled = onPlus != null && !(sending && onStop == null),
+                        colors = IconButtonDefaults.iconButtonColors(contentColor = colors.onSurface, disabledContentColor = colors.onSurface),
+                        modifier = Modifier.then(parts.plus).semantics { selected = menuOpen },
+                    ) {
+                        Icon(
+                            GeminiIcons.Plus,
+                            if (menuOpen) "Close the attach menu" else "Add photos, files and the screen",
+                            Modifier.size(28.dp).graphicsLayer { rotationZ = turn },
+                        )
+                    }
+                    val l = cameraFor
+                    if (l != null && cameraShown > 0f) Layout(
+                        modifier = Modifier.clipToBounds(),
+                        content = {
+                            IconButton(
                                 onClick = { if (camera === l) toggleVideo(l) },
                                 colors = IconButtonDefaults.iconButtonColors(
                                     containerColor = if (l.videoOn) colors.onSurface.copy(alpha = 0.12f) else Color.Transparent,
                                     contentColor = colors.onSurface,
                                 ),
                                 modifier = Modifier.graphicsLayer { alpha = cameraShown }
-                                    .then(if (camera == null) outgoing else Modifier.semantics { selected = l.videoOn }),
+                                    .then(if (camera == null) Modifier.clearAndSetSemantics {} else Modifier.semantics { selected = l.videoOn }),
                             ) {
                                 Icon(GeminiIcons.Videocam, if (l.videoOn) "Turn camera off" else "Turn camera on", Modifier.size(28.dp))
                             }
-                        }
-                        // The one in use on top: it takes the taps.
-                        if (camera != null) {
-                            key("plus") { plusButton() }
-                            key("camera") { cameraButton() }
-                        } else {
-                            key("camera") { cameraButton() }
-                            key("plus") { plusButton() }
-                        }
+                        },
+                    ) { measurables, _ ->
+                        // As wide as it is shown: the text makes room as it comes.
+                        val button = measurables[0].measure(Constraints())
+                        layout((button.width * cameraShown.coerceAtMost(1f)).roundToInt(), button.height) { button.placeRelative(0, 0) }
                     }
                     if (camera != null && camera.videoOn) IconButton(onClick = { camera.flipCamera() }) {
                         Icon(GeminiIcons.FlipCamera, "Switch camera", Modifier.size(26.dp))
