@@ -13,6 +13,7 @@ import at.quickme.prism.assistant.core.LocalRouteResult
 import at.quickme.prism.assistant.core.SentFile
 import at.quickme.prism.assistant.core.Tools
 import at.quickme.prism.assistant.core.Transcript
+import at.quickme.prism.shared.PrismError
 import java.util.concurrent.Executors
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -48,6 +49,8 @@ class AssistantLevelsTest {
         var transcript = Transcript()
         var configured = true
         var deciding = false
+        /** What the launch under way calls once the leader queued it (startThread's `queued`). */
+        var queued: () -> Unit = {}
         /** What Level 1 read before each message: (conversation, earlier). */
         val level1Context = mutableListOf<Pair<String, String>>()
         /** The exchanges Level 1 answered that went into Koog's history. */
@@ -81,9 +84,10 @@ class AssistantLevelsTest {
             newHandoff = { request, requestId, title, pendingPictures, status ->
                 HandoffCard(request, requestId, title = title, pendingPictures = pendingPictures, status = status)
             },
-            startThread = { _, entryId, card ->
+            startThread = { _, entryId, card, queued ->
                 if (card.agentId.isNotBlank()) return@AssistantLevelCoordinator card.agentId
                 log.add("startThread:${card.requestId}")
+                this.queued = queued
                 val id = start(card)
                 if (id != null) {
                     transcript = transcript.bindHandoff(entryId, id, card.title)
@@ -658,7 +662,7 @@ class AssistantLevelsTest {
                 h.transcript = h.transcript.after(Event.Said(turn.message.text))
                 val files = h.coordinator.handoffFiles(turn)
                 request = AssistantLevelCoordinator.formatForThread("The owner wants T3 to check the photo.", screen, files)
-                h.coordinator.rememberEscalationPictures(turn, turn.message.requestId, files)
+                h.coordinator.rememberLaunchFiles(turn.conversation, turn.message.requestId, files)
                 h.transcript = h.transcript.after(Event.ToolStarted("c1", Tools.ESCALATE_T3, "T3"))
                 h.toolFinished(Event.ToolFinished("c1", Tools.ESCALATE_T3, "Starting", HandoffCard(request, turn.message.requestId, pendingPictures = files.isNotEmpty())))
             },
@@ -716,12 +720,15 @@ class AssistantLevelsTest {
         withHarness(
             level1 = { _, _ -> LocalRouteResult.Fallback("no_match") },
             kept = keptBy(photo),
-            // start_t3_agent launches the thread at once: its card comes back bound.
-            koog = { _, _ ->
+            // start_t3_agent, as AssistantSession runs it: its files frozen as it runs, then the
+            // thread launched at once, its card coming back bound.
+            koog = { turn, _ ->
+                if (turn.message.text != "have T3 type that up") return@withHarness
+                val pictures = h.coordinator.rememberLaunchFiles(turn.conversation, "s1", h.coordinator.handoffFiles(turn))
                 h.transcript = h.transcript.after(Event.ToolStarted("c1", Tools.PRISM_RUN, "T3"))
-                    .after(Event.ToolFinished("c1", Tools.PRISM_RUN, "Started", HandoffCard("Transcribe the whiteboard", "s1", agentId = "agent-s1")))
-                    .after(Event.ToolStarted("c2", Tools.PRISM_RUN, "T3"))
-                    .after(Event.ToolFinished("c2", Tools.PRISM_RUN, "Sent", HandoffCard("Follow up", "s2", agentId = "agent-s1", followUp = true)))
+                h.toolFinished(Event.ToolFinished("c1", Tools.PRISM_RUN, "Started", HandoffCard("Transcribe the whiteboard", "s1", agentId = "agent-s1", pendingPictures = pictures)))
+                h.transcript = h.transcript.after(Event.ToolStarted("c2", Tools.PRISM_RUN, "T3"))
+                h.toolFinished(Event.ToolFinished("c2", Tools.PRISM_RUN, "Sent", HandoffCard("Follow up", "s2", agentId = "agent-s1", followUp = true)))
             },
         ) { harness ->
             h = harness
@@ -766,5 +773,126 @@ class AssistantLevelsTest {
         val few = AssistantLevelCoordinator.conversationFiles(emptyList(), Transcript().after(Event.Said("first", files = listOf(photos[0].ref, gone, photos[0].ref))), keptBy(*photos.toTypedArray()))
         assertEquals(listOf("p1.jpg"), few.map { it.name }, "a file no longer on the phone is left out, a repeat sent once")
         photos.forEach { it.dir.deleteRecursively() }
+    }
+
+    // ---- Each launch's files are frozen as its tool runs; a launch never holds the chat ----
+
+    @Test
+    fun aPhotoSentAfterAnEscalationDoesntGoToItsThread() {
+        val koogGate = CompletableDeferred<Unit>()
+        lateinit var h: Harness
+        withHarness(
+            level1 = { _, _ -> LocalRouteResult.Fallback("no_match") },
+            // escalate_to_t3 with nothing attached, then the owner's photo steers the same turn.
+            koog = { turn, _ ->
+                if (turn.message.text == "fix the build") {
+                    val pictures = h.coordinator.rememberLaunchFiles(turn.conversation, "r1", h.coordinator.handoffFiles(turn))
+                    h.transcript = h.transcript.after(Event.ToolStarted("c1", Tools.ESCALATE_T3, "T3"))
+                    h.toolFinished(Event.ToolFinished("c1", Tools.ESCALATE_T3, "Starting", HandoffCard("Fix the build", "r1", pendingPictures = pictures)))
+                    koogGate.await()
+                    turn.drain()
+                }
+            },
+        ) { harness ->
+            h = harness
+            h.post("fix the build", requestId = "m1")
+            h.awaitUntil { h.log.contains("startThread:r1") }
+            h.post("here is my lunch", requestId = "m2", attachments = listOf(sampleImage("lunch.jpg")))
+            h.awaitUntil { h.log.contains("L1:here is my lunch+1") && !h.deciding }
+            koogGate.complete(Unit)
+            h.awaitIdle()
+
+            assertEquals("agent-r1", h.onMain { h.card() }.agentId)
+            assertTrue(h.onMain { h.picturesStaged.isEmpty() }, "the thread had no files when it was started: ${h.log}")
+            assertFalse(h.onMain { h.card() }.pendingPictures)
+        }
+    }
+
+    @Test
+    fun aThreadLiveStartsGetsTheConversationsFiles() {
+        val photo = KeptPhoto("abc123", "whiteboard.jpg", 4096)
+        withHarness(level1 = { _, _ -> LocalRouteResult.Fallback("no_match") }, kept = keptBy(photo)) { h ->
+            h.onMain { h.transcript = earlierTurnWith(photo) }
+            // Live's start_t3_agent (prism_run's t3.start), outside any turn: its files frozen as it runs, its card then shown.
+            val files = h.coordinator.liveFiles(camera = null)
+            h.onMain {
+                val pictures = h.coordinator.rememberLaunchFiles("c1", "s1", files)
+                h.transcript = h.transcript.after(Event.ToolStarted("c1", Tools.PRISM_RUN, "T3"))
+                h.toolFinished(Event.ToolFinished("c1", Tools.PRISM_RUN, "Started", HandoffCard("Type up the whiteboard", "s1", agentId = "agent-s1", pendingPictures = pictures)))
+            }
+            h.awaitUntil { h.picturesStaged.isNotEmpty() && !h.card().pendingPictures }
+
+            val staged = h.onMain { h.picturesStaged.toList() }
+            assertEquals(listOf("agent-s1" to "s1"), staged.map { it.first to it.second })
+            assertEquals(listOf("whiteboard.jpg"), ThreadFiles.fitting(staged.single().third).map { it.name })
+        }
+        photo.dir.deleteRecursively()
+    }
+
+    @Test
+    fun aQueuedLaunchEndsTheTurnAndStartsTheThreadOnItsOwn() {
+        val leader = CompletableDeferred<Unit>()
+        lateinit var h: Harness
+        withHarness(
+            level1 = { text, _ ->
+                if (text == "turn off the lights") LocalRouteResult.Handled("Lights off.")
+                else LocalRouteResult.Fallback("agent", needsAgent = true)
+            },
+            // The leader has the request but no computer takes it yet.
+            start = { card ->
+                h.queued()
+                leader.await()
+                "agent-${card.requestId}"
+            },
+        ) { harness ->
+            h = harness
+            h.post("fix the build", requestId = "r1")
+            h.awaitUntil { h.log.any { it.startsWith("answer:Queued") } }
+            h.post("turn off the lights", requestId = "r2")
+            h.awaitUntil { h.log.contains("answer:Lights off.") }
+            assertEquals("", h.onMain { h.card() }.agentId, "not started yet, and the chat goes on")
+
+            leader.complete(Unit)
+            h.awaitUntil { h.card().agentId == "agent-r1" }
+            h.awaitIdle()
+            assertEquals(
+                listOf(
+                    "L1:fix the build",
+                    "startThread:r1",
+                    "answer:Queued a T3 thread “fix the build”; it starts once a computer takes it, and its card and status show it then.",
+                    "L1:turn off the lights",
+                    "answer:Lights off.",
+                ),
+                h.onMain { h.log.toList() },
+            )
+        }
+    }
+
+    @Test
+    fun aLaunchTheLeaderFailedForGoodMarksItsCardAndIsntTriedAgain() {
+        var attempts = 0
+        withHarness(
+            level1 = { text, _ ->
+                if (text == "fix the build") LocalRouteResult.Fallback("agent", needsAgent = true)
+                else LocalRouteResult.Fallback("no_match")
+            },
+            start = {
+                attempts++
+                throw PrismError(400, "invalid", "Please keep the request under 10,000 characters.")
+            },
+        ) { h ->
+            h.post("fix the build", requestId = "r1")
+            h.awaitIdle()
+            val card = h.onMain { h.card() }
+            assertEquals("Please keep the request under 10,000 characters.", card.failed)
+            assertTrue(h.onMain { h.transcript.unstarted().isEmpty() })
+
+            h.post("thanks", requestId = "r2")
+            h.awaitIdle()
+            assertEquals(1, attempts, "a recorded failure gives the same again: no retry")
+            assertTrue(AssistantLevelCoordinator.definitive(PrismError(503, "failed", "T3 could not start it. Try again later.")))
+            assertFalse(AssistantLevelCoordinator.definitive(PrismError(503, "unavailable", "The replica failed")))
+            assertFalse(AssistantLevelCoordinator.definitive(java.io.IOException("offline")))
+        }
     }
 }

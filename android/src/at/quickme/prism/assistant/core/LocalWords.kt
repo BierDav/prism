@@ -20,7 +20,29 @@ object ExplicitThread {
     /** "hand it off", "hand this over", "hand off". */
     private val HAND_OFF = Regex("""\bhand\s+(?:(?:it|this|that)\s+)?(?:off|over)\b""", RegexOption.IGNORE_CASE)
 
+    /** A thread's status, in English or German. */
+    private val STATUS = Regex("""(?<![\p{L}\p{N}])status(?![\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
+
+    /** Showing or hiding something in the chat: "show", "hide", "stop showing", "zeig", "ausblenden". */
+    private val SHOW_HIDE = Regex(
+        """(?<![\p{L}\p{N}])(?:show\p{L}*|hide|hiding|unhide|remove|dismiss|attach|detach|pin|unpin|zeig\p{L}*|versteck\p{L}*|entfern\p{L}*|""" +
+            """(?:aus|ein)?blend\p{L}*|anheft\p{L}*)(?![\p{L}\p{N}])""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** A new thread asked for: "start", "launch", "new", "neuen", "starte". */
+    private val LAUNCH = Regex("""(?<![\p{L}\p{N}])(?:start\p{L}*|launch\p{L}*|new|neu\p{L}*)(?![\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
+
     fun asks(utterance: String): Boolean = T3.containsMatchIn(utterance) || HAND_OFF.containsMatchIn(utterance)
+
+    /**
+     * Showing or hiding a thread's live status in the chat ("Hide the T3
+     * thread's status", "Zeig den Status vom T3-Thread"): the model's
+     * (show_thread_status), not a new thread, unless a new one is asked
+     * for too ("Start a T3 thread that shows the cluster's status").
+     */
+    fun managesStatus(utterance: String): Boolean =
+        STATUS.containsMatchIn(utterance) && SHOW_HIDE.containsMatchIn(utterance) && !LAUNCH.containsMatchIn(utterance)
 }
 
 /**

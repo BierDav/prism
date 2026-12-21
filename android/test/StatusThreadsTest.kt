@@ -111,4 +111,25 @@ class StatusThreadsTest {
         assertEquals(more.entries, Conversations.transcript(Conversations.entryRows(more)).entries)
         assertEquals(Transcript(), Conversations.transcript(emptyList()))
     }
+
+    /**
+     * start_t3_agent's and prism_run's thread cards, as an older version stored them hidden (a
+     * line of the folded turn): loaded, each shows with its Open in T3; a follow-up's stays hidden.
+     */
+    @Test
+    fun aStoredHiddenThreadCardShowsWhenLoaded() {
+        fun handoff(id: String, tool: String, extra: String) =
+            """{"type":"ui","id":"$id","tool":"$tool","trusted":true,"hidden":true,"label":"T3","createSurface":{"surfaceId":"$id",""" +
+                """"catalogId":"https://prism.quickme.at/a2ui/catalog/v1","components":[{"id":"root","component":"Handoff","request":"fix it","requestId":"r-$id",$extra}]}}"""
+        val rows = listOf(
+            "e0" to """{"type":"user","id":"e0","text":"fix it","at":1}""",
+            "tool:c1" to handoff("tool:c1", "start_t3_agent", "\"agentId\":\"agent-1\""),
+            "tool:c2" to handoff("tool:c2", "prism_run", "\"agentId\":\"agent-2\""),
+            "tool:c3" to handoff("tool:c3", "prism_run", "\"agentId\":\"agent-1\",\"followUp\":true"),
+        )
+        val t = Conversations.transcript(rows)
+        val hidden = t.entries.filterIsInstance<Entry.Ui>().associate { it.id to it.hidden }
+        assertEquals(mapOf("tool:c1" to false, "tool:c2" to false, "tool:c3" to true), hidden)
+        assertEquals(listOf("agent-1", "agent-2"), t.handoffs().map { it.second.agentId })
+    }
 }

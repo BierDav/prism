@@ -343,12 +343,20 @@ object JevProtocol {
     /** The fallback reason of a local action picked for a message with photos or files. */
     const val WITH_ATTACHMENTS = "attachments"
 
+    /** The fallback reason of a message that names T3 to show or hide a thread's status ([ExplicitThread.managesStatus]). */
+    const val THREAD_STATUS = "thread_status"
+
     /**
      * What Level 1 does without asking the router: a message that names T3
-     * goes to a new thread ([ExplicitThread]); null for the router to decide.
+     * goes to a new thread ([ExplicitThread]), unless it shows or hides a
+     * thread's status, which is Koog's (show_thread_status); null for the
+     * router to decide.
      */
-    fun preRoute(utterance: String): RouteDecision? =
-        if (ExplicitThread.asks(utterance)) RouteDecision.Fallback(EXPLICIT_T3, needsAgent = true) else null
+    fun preRoute(utterance: String): RouteDecision? = when {
+        !ExplicitThread.asks(utterance) -> null
+        ExplicitThread.managesStatus(utterance) -> RouteDecision.Fallback(THREAD_STATUS)
+        else -> RouteDecision.Fallback(EXPLICIT_T3, needsAgent = true)
+    }
 
     /**
      * [decision] for a message with [attachments] photos or files: the

@@ -104,7 +104,8 @@ internal fun ThreadStatusView(page: ThreadPage, modifier: Modifier = Modifier) {
                 val host = rememberSurfaceHost(entries, onAction = null, displayOnly = true)
                 A2uiSurface(host, surface.surfaceId)
             } else {
-                val f = if (page.activity == null && page.thread != null) ThreadStatus.scanned(page.thread, page.title)
+                // Read from the scans (none listing it: done), else the activity or, before any read, starting.
+                val f = if (page.activity == null && (page.thread != null || page.scanned)) ThreadStatus.scanned(page.thread, page.title)
                 else ThreadStatus.fallback(page.activity, page.title)
                 ThreadFallback(f)
             }
