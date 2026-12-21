@@ -11,6 +11,9 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaRecorder
 import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -130,8 +133,12 @@ internal class LiveRtc(
     /** Live's voice level, in 16-bit sample units, as getStats last read it. */
     var voiceLevel = 0f
         private set
-    /** Whether the sender can carry H.264 (the gateway relays nothing else): the camera button's. */
-    var canSendVideo = false
+    /**
+     * Whether the sender can carry H.264 (the gateway relays nothing else):
+     * the camera button's. Known as the session is set up, before it has
+     * connected, and the camera can start from then on.
+     */
+    var canSendVideo by mutableStateOf(false)
         private set
 
     /** The coroutine in [connect], cancelled by [close]. */

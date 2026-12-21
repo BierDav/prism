@@ -40,6 +40,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -346,6 +347,13 @@ internal class LiveConversation(
             return
         }
         rtc = session
+        // The camera that was on (a session that dropped) or is turned on
+        // while this one connects shows as soon as the session can carry it,
+        // not once it has connected: the overlay shows its picture at once.
+        scope.launch {
+            snapshotFlow { session.canSendVideo || rtc !== session }.first { it }
+            if (rtc === session && !ended && !held && videoOn && !session.camera(true, back = !frontCamera)) videoOn = false
+        }
         scope.launch {
             try {
                 session.connect(url, gatewayKey, LiveConversationProtocol.liveSession(LIVE_INSTRUCTIONS, history()))
@@ -406,6 +414,8 @@ internal class LiveConversation(
         session.micEnabled(!muted && !held && announcing == null)
         session.voiceEnabled(!held)
         if (videoOn && (held || !session.camera(true, back = !frontCamera))) videoOn = false
+        // Turned on before the session connected: GPT-Live hears of it now.
+        if (videoOn) session.send(cameraContext(true))
         log("gpt-live ready video=${session.canSendVideo}")
         if (!started) {
             started = true
@@ -471,15 +481,19 @@ internal class LiveConversation(
     /** Turns the camera on or off; GPT-Live sees it, and the overlay shows it behind the composer. */
     fun toggleVideo() {
         val session = rtc ?: return
-        if (ended || !ready) return
+        // Also while the session still connects: the camera starts at once,
+        // and GPT-Live hears of it once it is ready (liveReady).
+        if (ended || held || !session.canSendVideo) return
         val on = !videoOn
         videoOn = if (on) session.camera(true, back = !frontCamera) else { session.camera(false); false }
-        // As OpenAI's guide does: GPT-Live knows the view started or ended, without announcing it.
-        if (on == videoOn) session.send(LiveConversationProtocol.liveContext(
-            if (on) "The owner is sharing their camera now. You can't see it yourself: hand anything about what it shows to Prism, which sees the current view. Don't announce this."
-            else "The owner stopped sharing the camera. Don't announce this.",
-        ))
+        if (ready && on == videoOn) session.send(cameraContext(on))
     }
+
+    /** As OpenAI's guide does: GPT-Live knows the view started or ended, without announcing it. */
+    private fun cameraContext(on: Boolean) = LiveConversationProtocol.liveContext(
+        if (on) "The owner is sharing their camera now. You can't see it yourself: hand anything about what it shows to Prism, which sees the current view. Don't announce this."
+        else "The owner stopped sharing the camera. Don't announce this.",
+    )
 
     fun flipCamera() {
         val session = rtc ?: return
