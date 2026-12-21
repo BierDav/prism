@@ -30,27 +30,17 @@ object ExplicitThread {
         RegexOption.IGNORE_CASE,
     )
 
-    /**
-     * An instruction to start a thread: "start", "launch", "delegate",
-     * "kick off", "spin up", "starte", "hand off"; not "started" or "the
-     * new thread", which name one there is.
-     */
-    private val LAUNCH = Regex(
-        """(?<![\p{L}\p{N}])(?:start|launch|delegate|kick\s+off|spin\s+up|starte|starten|beauftrage)(?![\p{L}\p{N}])""",
-        RegexOption.IGNORE_CASE,
-    )
-
     fun asks(utterance: String): Boolean = T3.containsMatchIn(utterance) || HAND_OFF.containsMatchIn(utterance)
 
     /**
      * Showing or hiding a thread's live status in the chat ("Hide the T3
      * thread's status", "Zeig den Status vom T3-Thread"): the model's
-     * (show_thread_status), not a new thread, unless a new one is asked
-     * for too ("Start a T3 thread that shows the cluster's status").
+     * (show_thread_status), not the new-thread shortcut. When the message
+     * asks for a new thread too, the model starts it with its status
+     * (SystemPrompt.THREAD_STATUS).
      */
     fun managesStatus(utterance: String): Boolean =
-        STATUS.containsMatchIn(utterance) && SHOW_HIDE.containsMatchIn(utterance) &&
-            !LAUNCH.containsMatchIn(utterance) && !HAND_OFF.containsMatchIn(utterance)
+        STATUS.containsMatchIn(utterance) && SHOW_HIDE.containsMatchIn(utterance)
 }
 
 /**
