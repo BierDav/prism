@@ -17,8 +17,10 @@ import at.quickme.prism.shared.PrismError
 import java.util.concurrent.Executors
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -37,6 +39,12 @@ class AssistantLevelsTest {
         private val start: suspend (HandoffCard) -> String? = { "agent-${it.requestId}" },
         private val pictures: suspend () -> Boolean = { true },
         private val kept: suspend (SentFile) -> AssistAttachment? = { null },
+        /**
+         * When set, launches go through the real launchUntilStarted against
+         * this leader: (card, wait in s) → the thread's ID, or null while
+         * it is queued.
+         */
+        private val leader: (suspend (HandoffCard, Int) -> String?)? = null,
     ) {
         private val main = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
         private val scope = CoroutineScope(SupervisorJob() + main)
@@ -49,8 +57,6 @@ class AssistantLevelsTest {
         var transcript = Transcript()
         var configured = true
         var deciding = false
-        /** What the launch under way calls once the leader queued it (startThread's `queued`). */
-        var queued: () -> Unit = {}
         /** What Level 1 read before each message: (conversation, earlier). */
         val level1Context = mutableListOf<Pair<String, String>>()
         /** The exchanges Level 1 answered that went into Koog's history. */
@@ -87,8 +93,9 @@ class AssistantLevelsTest {
             startThread = { _, entryId, card, queued ->
                 if (card.agentId.isNotBlank()) return@AssistantLevelCoordinator card.agentId
                 log.add("startThread:${card.requestId}")
-                this.queued = queued
-                val id = start(card)
+                val ask = leader
+                val id = if (ask == null) start(card)
+                else AssistantLevelCoordinator.launchUntilStarted({ conversationId == "c1" }, queued) { wait -> ask(card, wait) }
                 if (id != null) {
                     transcript = transcript.bindHandoff(entryId, id, card.title)
                 }
@@ -155,9 +162,10 @@ class AssistantLevelsTest {
         start: suspend (HandoffCard) -> String? = { "agent-${it.requestId}" },
         pictures: suspend () -> Boolean = { true },
         kept: suspend (SentFile) -> AssistAttachment? = { null },
+        leader: (suspend (HandoffCard, Int) -> String?)? = null,
         block: suspend (Harness) -> Unit,
     ) = runBlocking {
-        val h = Harness(level1, koog, start, pictures, kept)
+        val h = Harness(level1, koog, start, pictures, kept, leader)
         try {
             block(h)
         } finally {
@@ -831,40 +839,92 @@ class AssistantLevelsTest {
 
     @Test
     fun aQueuedLaunchEndsTheTurnAndStartsTheThreadOnItsOwn() {
-        val leader = CompletableDeferred<Unit>()
-        lateinit var h: Harness
+        val computer = CompletableDeferred<Unit>()
+        val waits = mutableListOf<Int>()
         withHarness(
             level1 = { text, _ ->
                 if (text == "turn off the lights") LocalRouteResult.Handled("Lights off.")
                 else LocalRouteResult.Fallback("agent", needsAgent = true)
             },
-            // The leader has the request but no computer takes it yet.
-            start = { card ->
-                h.queued()
-                leader.await()
-                "agent-${card.requestId}"
+            // The leader has the request; each ask waits as long as it is let, then says "queued" until a computer takes it.
+            leader = { card, wait ->
+                waits += wait
+                delay(wait * 1000L)
+                if (computer.isCompleted) "agent-${card.requestId}" else null
             },
-        ) { harness ->
-            h = harness
+        ) { h ->
             h.post("fix the build", requestId = "r1")
-            h.awaitUntil { h.log.any { it.startsWith("answer:Queued") } }
+            // Within awaitUntil's 5 s: a 20 s wait would never get here.
+            h.awaitUntil { h.log.any { it.startsWith("answer:Starting") } }
             h.post("turn off the lights", requestId = "r2")
             h.awaitUntil { h.log.contains("answer:Lights off.") }
             assertEquals("", h.onMain { h.card() }.agentId, "not started yet, and the chat goes on")
 
-            leader.complete(Unit)
-            h.awaitUntil { h.card().agentId == "agent-r1" }
+            computer.complete(Unit)
+            withTimeout(15_000) { while (h.onMain { h.card().agentId } != "agent-r1") delay(20) }
             h.awaitIdle()
+            assertTrue(waits.all { it == AssistantLevelCoordinator.LAUNCH_WAIT_SECONDS } && waits.size >= 2, waits.toString())
             assertEquals(
                 listOf(
                     "L1:fix the build",
                     "startThread:r1",
-                    "answer:Queued a T3 thread “fix the build”; it starts once a computer takes it, and its card and status show it then.",
+                    "answer:Starting a T3 thread “fix the build”; its card and status show it once it runs.",
                     "L1:turn off the lights",
                     "answer:Lights off.",
                 ),
                 h.onMain { h.log.toList() },
             )
+        }
+    }
+
+    @Test
+    fun aStartTheLeaderAlreadyQueuedDoesntHoldTheTurnAtAll() {
+        lateinit var h: Harness
+        withHarness(
+            level1 = { _, _ -> LocalRouteResult.Fallback("no_match") },
+            // start_t3_agent came back queued; the leader then never answers again.
+            koog = { turn, _ ->
+                if (turn.message.text == "fix the build") {
+                    h.transcript = h.transcript.after(Event.ToolStarted("c1", Tools.PRISM_RUN, "T3"))
+                    h.toolFinished(Event.ToolFinished("c1", Tools.PRISM_RUN, "Queued", HandoffCard("Fix the build", "s1", queued = true)))
+                }
+            },
+            leader = { _, _ -> CompletableDeferred<String?>().await() },
+        ) { harness ->
+            h = harness
+            h.post("fix the build", requestId = "m1")
+            h.awaitIdle()
+            assertTrue(h.onMain { h.log.contains("startThread:s1") })
+            h.post("thanks", requestId = "m2")
+            h.awaitIdle()
+            assertTrue(h.onMain { h.log.contains("koog:thanks") }, "the chat goes on while the thread waits: ${h.log}")
+        }
+    }
+
+    @Test
+    fun aStartThatFailsLetsItsFilesGo() {
+        withHarness(level1 = { _, _ -> LocalRouteResult.Fallback("no_match") }) { h ->
+            val camera = listOf(sampleImage("camera.jpg"))
+            assertFailsWith<IllegalStateException> {
+                h.coordinator.withLaunchFiles("c1", "s1", camera) { pictures ->
+                    assertTrue(pictures)
+                    throw IllegalStateException("offline")
+                }
+            }
+            assertFailsWith<CancellationException> {
+                h.coordinator.withLaunchFiles("c1", "s2", camera) { throw CancellationException("the call ended") }
+            }
+            h.coordinator.withLaunchFiles("c1", "s3", camera) { "started" }
+            // Each request's card, bound: only the start that went through has files to send.
+            h.onMain {
+                for ((call, request) in listOf("c1" to "s1", "c2" to "s2", "c3" to "s3")) {
+                    h.transcript = h.transcript.after(Event.ToolStarted(call, Tools.PRISM_RUN, "T3"))
+                    h.toolFinished(Event.ToolFinished(call, Tools.PRISM_RUN, "Started", HandoffCard("Look", request, agentId = "agent-$request", pendingPictures = true)))
+                }
+            }
+            h.awaitUntil { h.picturesStaged.isNotEmpty() }
+            h.awaitIdle()
+            assertEquals(listOf("agent-s3" to "s3"), h.onMain { h.picturesStaged.map { it.first to it.second } })
         }
     }
 

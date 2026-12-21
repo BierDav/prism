@@ -72,9 +72,15 @@ class ThreadLinesTest {
         assertEquals(ThreadStatus.Fallback(ThreadStatus.State.WAITING, "Rotate keys", "fleet"), ThreadStatus.scanned(waiting, "attached as"))
         assertEquals(ThreadStatus.State.WORKING, ThreadStatus.scanned(waiting.copy(status = "starting"), "").state)
         assertEquals("attached as", ThreadStatus.scanned(waiting.copy(title = ""), "attached as").title)
-        // No longer listed as running: done, under the title it was attached with.
-        assertEquals(ThreadStatus.Fallback(ThreadStatus.State.DONE, "Rotate keys", ""), ThreadStatus.scanned(null, "Rotate keys"))
+        // Done only when a scan says so; listed by none after the page stopped asking: not found, never done.
+        assertEquals(ThreadStatus.State.DONE, ThreadStatus.scanned(waiting.copy(status = "idle"), "").state)
+        assertEquals(
+            ThreadStatus.Fallback(ThreadStatus.State.MISSING, "Rotate keys", "Prism can't find this thread now."),
+            ThreadStatus.scanned(null, "Rotate keys"),
+        )
         assertEquals("T3 thread", ThreadStatus.scanned(null, "").title)
+        // Until then (a launch whose agent row hasn't come): starting, not done.
+        assertEquals(ThreadStatus.Fallback(ThreadStatus.State.WORKING, "Rotate keys", "Starting…"), ThreadStatus.fallback(null, "Rotate keys"))
     }
 
     private fun surface(components: String, catalog: String = PrismCatalog.ID) = Json.parseToJsonElement(

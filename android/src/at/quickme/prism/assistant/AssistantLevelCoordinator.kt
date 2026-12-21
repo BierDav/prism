@@ -25,6 +25,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -131,6 +132,27 @@ internal class AssistantLevelCoordinator(
     }
 
     /**
+     * A start tool's [start] for [requestId], with [files] frozen for it
+     * ([rememberLaunchFiles]; [start] hears whether there are any). A start
+     * that fails or is cancelled leaves no card to send them, so they are
+     * let go (a camera frame included).
+     */
+    internal suspend fun <T> withLaunchFiles(
+        conversation: String,
+        requestId: String,
+        files: List<AssistAttachment>,
+        start: suspend (pictures: Boolean) -> T,
+    ): T {
+        val pictures = rememberLaunchFiles(conversation, requestId, files)
+        try {
+            return start(pictures)
+        } catch (e: Throwable) {
+            pendingHandoffPictures.remove(requestId)
+            throw e
+        }
+    }
+
+    /**
      * What a new thread started in [turn] gets: the turn's files (the
      * screen, what the owner attached to its messages so far), then what
      * the owner attached earlier in the conversation ([conversationFiles]).
@@ -187,6 +209,8 @@ internal class AssistantLevelCoordinator(
      */
     private suspend fun startHandoff(mine: String, entryId: String, queued: () -> Unit = {}): String? {
         val card = transcript().card(entryId) as? HandoffCard ?: return null
+        // start_t3_agent's answer said so already: the turn needn't wait for another.
+        if (card.queued) queued()
         return try {
             val agent = startThread(mine, entryId, card, queued) ?: return null
             deliverPendingPictures(mine, entryId, agent, (transcript().card(entryId) as? HandoffCard) ?: card)
@@ -395,8 +419,30 @@ internal class AssistantLevelCoordinator(
          */
         internal fun queuedAnswer(title: String): Pair<String, String> {
             val named = title.trim().takeIf { it.isNotEmpty() }?.let { " “$it”" }.orEmpty()
-            val answer = "Queued a T3 thread$named; it starts once a computer takes it, and its card and status show it then."
-            return answer to "Queued a T3 thread$named; it has no ID yet. Its card and live status in this chat show it once it starts."
+            val answer = "Starting a T3 thread$named; its card and status show it once it runs."
+            return answer to "Starting a T3 thread$named: the leader has it queued, with no ID yet. Its card and live status in this chat show it once it runs."
+        }
+
+        /** How long each launch request lets the leader wait for the thread before it answers "queued", s (PrismApi's waitSeconds). */
+        internal const val LAUNCH_WAIT_SECONDS = 1
+
+        /**
+         * Asks the leader for a thread ([ask], each with [LAUNCH_WAIT_SECONDS]:
+         * the thread, or null while it is queued) until it has one or [mine]
+         * no longer holds (null then). [queued] hears of the first queued
+         * answer at once; asking goes on, more slowly.
+         */
+        internal suspend fun <T : Any> launchUntilStarted(mine: () -> Boolean, queued: () -> Unit, ask: suspend (waitSeconds: Int) -> T?): T? {
+            var pause = 1500L
+            while (mine()) {
+                val started = ask(LAUNCH_WAIT_SECONDS)
+                if (!mine()) return null
+                if (started != null) return started
+                queued()
+                delay(pause)
+                pause = (pause * 2).coerceAtMost(5000L)
+            }
+            return null
         }
 
         /**

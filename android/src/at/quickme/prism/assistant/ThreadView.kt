@@ -104,8 +104,8 @@ internal fun ThreadStatusView(page: ThreadPage, modifier: Modifier = Modifier) {
                 val host = rememberSurfaceHost(entries, onAction = null, displayOnly = true)
                 A2uiSurface(host, surface.surfaceId)
             } else {
-                // Read from the scans (none listing it: done), else the activity or, before any read, starting.
-                val f = if (page.activity == null && (page.thread != null || page.scanned)) ThreadStatus.scanned(page.thread, page.title)
+                // From the scans (not found once the page stopped asking), else the activity or, until either has it, starting.
+                val f = if (page.activity == null && (page.thread != null || page.missing)) ThreadStatus.scanned(page.thread, page.title)
                 else ThreadStatus.fallback(page.activity, page.title)
                 ThreadFallback(f)
             }
@@ -134,6 +134,7 @@ internal fun ThreadFallback(f: ThreadStatus.Fallback, modifier: Modifier = Modif
                 ThreadStatus.State.WAITING -> Icon(PrismIcons.Chat, null, Modifier.size(22.dp), tint = colors.tertiary)
                 ThreadStatus.State.FAILED -> Icon(Icons.Rounded.Warning, null, Modifier.size(22.dp), tint = colors.error)
                 ThreadStatus.State.DONE -> Icon(Icons.Rounded.Check, null, Modifier.size(22.dp), tint = colors.primary)
+                ThreadStatus.State.MISSING -> Icon(Icons.Rounded.Warning, null, Modifier.size(22.dp), tint = colors.onSurfaceVariant)
             }
         }
         Column(Modifier.weight(1f).padding(start = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {

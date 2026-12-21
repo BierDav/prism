@@ -35,9 +35,9 @@ import kotlinx.coroutines.delay
 /**
  * One page of a chat's status pager: thread [id] ([title] as it was
  * attached), what it does now ([activity] for a Prism agent, [thread] for
- * any other T3 thread, as T3's scans saw it; [scanned]: the scans were
- * read, so no [thread] means they don't list it), or why it can't be read
- * ([error]). [onOpen] opens it in T3 (null until it is known where),
+ * any other T3 thread, as T3's scans saw it; [missing]: neither knew it
+ * after the page asked a while, unlike a launch whose agent row hasn't
+ * come yet), or why it can't be read ([error]). [onOpen] opens it in T3 (null until it is known where),
  * [onDismiss] takes its page out of the chat.
  */
 class ThreadPage(
@@ -48,23 +48,32 @@ class ThreadPage(
     val error: String?,
     val onOpen: (() -> Unit)?,
     val onDismiss: () -> Unit,
-    val scanned: Boolean = false,
+    val missing: Boolean = false,
 ) {
     /** Changes whenever the page does: the chat keeps its end in view. */
     val progress: List<Any?>
-        get() = listOf(activity?.items?.size, activity?.agent?.status, activity?.statusSurface, thread?.status, scanned, error)
+        get() = listOf(activity?.items?.size, activity?.agent?.status, activity?.statusSurface, thread?.status, missing, error)
 }
 
 /**
  * What was last read of one attached thread: its [activity] (a Prism
- * agent's), else the scans' [thread] ([scanned]: they were read).
+ * agent's), else the scans' [thread] ([scanned]: they were read; [missing]:
+ * neither had it, read after read, until the page stopped asking).
  */
 private class ThreadRead(
     val activity: AgentActivity? = null,
     val thread: RunningThread? = null,
     val scanned: Boolean = false,
     val error: String? = null,
+    val missing: Boolean = false,
 ) {
+    /** As read again with nothing known yet: still missing when it was. */
+    fun missingAs(was: ThreadRead?): ThreadRead =
+        if (activity == null && thread == null && was?.missing == true) ThreadRead(null, null, scanned, error, missing = true) else this
+
+    /** As the page stops asking with nothing known: missing. */
+    fun gone(): ThreadRead = ThreadRead(activity, thread, scanned, error, missing = activity == null && thread == null)
+
     /**
      * Whether the next read asks for the activity again: a Prism agent's,
      * and a thread the scans know as Prism's or not at all (a launch
@@ -150,10 +159,14 @@ object ThreadStatuses {
                         throw e
                     } catch (e: Exception) {
                         ThreadRead(was?.activity, was?.thread, was?.scanned ?: false, e.message ?: "The thread couldn't be read.")
-                    }
+                    }.missingAs(was)
                     reads[t.id] = now
                     val busy = now.busy
-                    if (busy == false || (busy == null && ++unknown >= UNKNOWN_READS)) break
+                    if (busy == false) break
+                    if (busy == null && ++unknown >= UNKNOWN_READS) {
+                        reads[t.id] = now.gone()
+                        break
+                    }
                     delay(if (now.activity != null) 1500L else 5000L)
                 }
             }
@@ -174,7 +187,7 @@ object ThreadStatuses {
                 error = read?.error,
                 onOpen = intent?.let { { open(it) } },
                 onDismiss = { session?.dismissStatus(t.id) },
-                scanned = read?.activity == null && read?.scanned == true,
+                missing = read?.missing == true,
             )
         }
     }
