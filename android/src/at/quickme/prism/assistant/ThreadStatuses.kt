@@ -89,7 +89,12 @@ private class ThreadRead(
 
 private val WORKING = setOf("preparing", "queued", "starting", "running", "waiting")
 
-/** How often a thread nothing knows yet is read again (a launch whose agent row hasn't come) before its page waits for a push. */
+/**
+ * How many scans that don't list a thread nothing else knows (a launch
+ * whose agent row hasn't come) a page reads before it says "Not found" and
+ * waits for a push; also how many failed reads in a row it makes before it
+ * waits, without saying so.
+ */
 private const val UNKNOWN_READS = 12
 
 object ThreadStatuses {
@@ -150,23 +155,27 @@ object ThreadStatuses {
         }
         if (shown) for (t in attached) key(cid, t.id) {
             LaunchedEffect(cid, t.id, poke) {
-                var unknown = 0
+                // Scans that didn't list it, and failed reads in a row: only the first say it isn't there.
+                var misses = 0
+                var errors = 0
                 while (true) {
                     val was = reads[t.id]
                     val now = try {
-                        read(context, t.id, was?.agent ?: true)
+                        read(context, t.id, was?.agent ?: true).also { errors = 0 }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
+                        errors++
                         ThreadRead(was?.activity, was?.thread, was?.scanned ?: false, e.message ?: "The thread couldn't be read.")
                     }.missingAs(was)
                     reads[t.id] = now
                     val busy = now.busy
                     if (busy == false) break
-                    if (busy == null && ++unknown >= UNKNOWN_READS) {
+                    if (busy == null && now.error == null && ++misses >= UNKNOWN_READS) {
                         reads[t.id] = now.gone()
                         break
                     }
+                    if (errors >= UNKNOWN_READS) break
                     delay(if (now.activity != null) 1500L else 5000L)
                 }
             }

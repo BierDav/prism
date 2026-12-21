@@ -25,7 +25,8 @@ object SystemPrompt {
      */
     const val THREAD_STATUS = "A thread you start gets a card in the chat (Open in T3); its live status shows in the chat only when you attach it. " +
         "Decide whether the owner needs it: set status true on escalate_to_t3 or start_t3_agent when they will want to follow the work as it runs " +
-        "(long or multi-step work, they asked to be kept posted, they are waiting on it); leave it out for fire-and-forget requests. " +
+        "(long or multi-step work, they asked to be kept posted, they are waiting on it, or they ask for a new thread and its status in one message); " +
+        "leave it out for fire-and-forget requests. " +
         "show_thread_status attaches (show true) or detaches (show false) any thread's status, by an ID from list_threads: attach it when the owner " +
         "wants to follow a thread, detach it when they say they don't need it any more. Several attached threads show as pages the owner swipes through."
 
